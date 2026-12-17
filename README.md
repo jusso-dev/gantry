@@ -27,24 +27,27 @@
 ### Operations Dashboard & Real-Time Telemetry
 ![Gantry Operations Dashboard](docs/assets/screenshots/01-dashboard.png)
 
+### Zero-Trust Clean File Workbench (Inspect → Sanitise → Rebuild → Deliver)
+![Gantry Clean File CDR Workbench](docs/assets/screenshots/03-cdr-disarm.png)
+
+### Granular CDR Policy Management (`Allow` / `Sanitise` / `Disallow`)
+![Gantry CDR Policy Management](docs/assets/screenshots/07-cdr-policies.png)
+
 ### Nested Submission Detail, Recursive File Tree & MITRE ATT&CK Mapping
 ![Gantry Submission Detail](docs/assets/screenshots/02-submission-detail.png)
-
-### Pure-Rust Content Disarm & Reconstruction (CDR) — OOXML / PDF / HTML / SVG
-![Gantry CDR Disarm Modal](docs/assets/screenshots/03-cdr-disarm.png)
 
 ### Alert Triage Queue & Slide-Over Investigation Drawer
 ![Gantry Alerts Triage](docs/assets/screenshots/04-alerts-triage.png)
 
-### 12 Built-in Analysis Services (5-Stage DAG) & SIEM / Sentinel Output Sinks
+### 12 Built-in Analysis Services, RFC 3507 ICAP (`:1344`), OpenAPI 3.1 & SIEM Sinks
 <table>
   <tr>
     <td><img src="docs/assets/screenshots/05-services.png" alt="Analysis Services" /></td>
-    <td><img src="docs/assets/screenshots/06-siem-status.png" alt="SIEM Output Sinks & System Status" /></td>
+    <td><img src="docs/assets/screenshots/06-siem-status.png" alt="ICAP Server, OpenAPI 3.1 & SIEM Output Sinks" /></td>
   </tr>
   <tr>
     <td align="center"><sub>5-Stage DAG Analysis Services (FILTER → EXTRACT → CORE → SECONDARY → POST)</sub></td>
-    <td align="center"><sub>System Telemetry, SIEM/Sentinel Output Sinks & Service Health</sub></td>
+    <td align="center"><sub>Live RFC 3507 ICAP (:1344), OpenAPI 3.1, SIEM/Sentinel Sinks & Telemetry</sub></td>
   </tr>
 </table>
 
