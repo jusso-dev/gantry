@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   Archive,
+  BookOpen,
   Code,
+  Cpu,
   FileCheck2,
   FileSpreadsheet,
   FileText,
@@ -11,13 +13,16 @@ import {
   Plus,
   RotateCcw,
   Save,
+  Search,
   Shield,
   Trash2,
 } from 'lucide-react';
 import { cdrApi } from '../api/client';
 import type {
   ArchiveDisallowedAction,
+  CdrCatalogueEntry,
   CdrPolicy,
+  CdrSysPolicy,
   HtmlSvgPolicy,
   ImagePolicy,
   OoxmlPolicy,
@@ -37,6 +42,16 @@ interface RuleDefinition<K extends string> {
 }
 
 const BUILTIN_NAMES = new Set(['default', 'strict', 'permissive']);
+
+const BYTES_PER_MB = 1024 * 1024;
+
+const DEFAULT_SYS_LIMITS: CdrSysPolicy = {
+  max_input_bytes: 50 * BYTES_PER_MB,
+  max_stream_bytes: 64 * BYTES_PER_MB,
+  max_object_count: 50000,
+  max_expansion_ratio: 100,
+  timeout_secs: 30,
+};
 
 const PDF_RULES: Array<RuleDefinition<keyof PdfPolicy>> = [
   {
@@ -70,6 +85,30 @@ const PDF_RULES: Array<RuleDefinition<keyof PdfPolicy>> = [
     risk: 'Medium',
   },
   {
+    key: 'internal_hyperlinks',
+    label: 'Internal Hyperlinks',
+    description: 'Internal /GoTo destination links and cross-page navigation annotations within the PDF.',
+    risk: 'Low',
+  },
+  {
+    key: 'embedded_images',
+    label: 'Embedded Images',
+    description: 'Raster image XObjects inside PDF pages that may carry malformed decoder streams or steganography.',
+    risk: 'Low',
+  },
+  {
+    key: 'digital_signatures',
+    label: 'Digital Signatures',
+    description: 'Cryptographic /Sig dictionaries and byte-range signatures invalidated during structural rebuild.',
+    risk: 'Medium',
+  },
+  {
+    key: 'value_outside_reasonable_limits',
+    label: 'Out-of-Range Values',
+    description: 'Abnormal numeric coordinates, extreme recursion depths, or oversized dictionary fields targeting parsers.',
+    risk: 'Medium',
+  },
+  {
     key: 'metadata',
     label: 'Metadata',
     description: 'Document /Info dictionary and XMP XML streams containing author names, host paths, and tool versions.',
@@ -77,7 +116,7 @@ const PDF_RULES: Array<RuleDefinition<keyof PdfPolicy>> = [
   },
 ];
 
-const OOXML_RULES: Array<RuleDefinition<keyof OoxmlPolicy>> = [
+const OOXML_RULES: Array<RuleDefinition<Exclude<keyof OoxmlPolicy, 'dde_connections'>>> = [
   {
     key: 'macros',
     label: 'VBA Macros',
@@ -103,10 +142,58 @@ const OOXML_RULES: Array<RuleDefinition<keyof OoxmlPolicy>> = [
     risk: 'High',
   },
   {
+    key: 'internal_hyperlinks',
+    label: 'Internal Hyperlinks',
+    description: 'Intra-document bookmark, slide, and worksheet hyperlink references.',
+    risk: 'Low',
+  },
+  {
     key: 'dde',
     label: 'DDE & Data Connections',
     description: 'Dynamic Data Exchange fields, external workbook connections, and query tables.',
     risk: 'High',
+  },
+  {
+    key: 'field_codes',
+    label: 'Field Codes',
+    description: 'Dynamic Word/Office field instructions (INCLUDEPICTURE, INCLUDETEXT, DDEAUTO) evaluated on load.',
+    risk: 'High',
+  },
+  {
+    key: 'embedded_images',
+    label: 'Embedded Images',
+    description: 'Media images embedded under word/media, xl/media, or ppt/media that can be sanitised or stripped.',
+    risk: 'Low',
+  },
+  {
+    key: 'embedded_fonts',
+    label: 'Embedded Fonts',
+    description: 'Obfuscated TrueType/OpenType font binaries embedded in the package (font parser attack surface).',
+    risk: 'Medium',
+  },
+  {
+    key: 'review_comments',
+    label: 'Review Comments',
+    description: 'Author annotations and comment threads that can leak internal review discussions.',
+    risk: 'Low',
+  },
+  {
+    key: 'tracked_changes',
+    label: 'Tracked Changes',
+    description: 'Revision history (ins/del markup) preserving deleted drafts and editor identities.',
+    risk: 'Low',
+  },
+  {
+    key: 'hidden_data',
+    label: 'Hidden Data & Sheets',
+    description: 'Very-hidden Excel worksheets, hidden slides, and custom XML parts invisible during normal viewing.',
+    risk: 'Medium',
+  },
+  {
+    key: 'digital_signatures',
+    label: 'Digital Signatures',
+    description: 'OOXML _xmlsignatures parts invalidated once active elements are stripped during rebuild.',
+    risk: 'Medium',
   },
   {
     key: 'metadata',
@@ -153,13 +240,13 @@ const IMAGE_RULES: Array<RuleDefinition<keyof ImagePolicy>> = [
   {
     key: 'metadata',
     label: 'EXIF / XMP / Text Metadata',
-    description: 'APP1 EXIF, XMP, ICC comment segments, and PNG tEXt/zTXt/iTXt chunks carrying GPS data or stego payloads.',
+    description: 'APP1 EXIF, XMP, ICC comment segments, GIF/WebP metadata, and PNG tEXt/zTXt/iTXt chunks.',
     risk: 'Low',
   },
   {
     key: 'trailing_data',
     label: 'Trailing Polyglot Data',
-    description: 'Appended bytes after JPEG EOI (FFD9) or PNG IEND markers used to hide archives or executables.',
+    description: 'Appended bytes after image terminators (JPEG EOI, PNG IEND, GIF trailer) used to hide payloads.',
     risk: 'High',
   },
 ];
@@ -167,6 +254,7 @@ const IMAGE_RULES: Array<RuleDefinition<keyof ImagePolicy>> = [
 function createDefaultPolicy(name = 'default'): CdrPolicy {
   if (name === 'strict') {
     return {
+      schema_version: 1,
       name: 'strict',
       description: 'Zero-trust high-assurance policy — disallows active threats and enforces strict archive bounds.',
       builtin: true,
@@ -176,6 +264,10 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
         acroform: 'sanitise',
         embedded_files: 'disallow',
         external_links: 'sanitise',
+        internal_hyperlinks: 'allow',
+        embedded_images: 'sanitise',
+        digital_signatures: 'sanitise',
+        value_outside_reasonable_limits: 'disallow',
         metadata: 'sanitise',
       },
       ooxml: {
@@ -183,7 +275,15 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
         activex: 'disallow',
         embedded_files: 'disallow',
         external_links: 'sanitise',
+        internal_hyperlinks: 'allow',
         dde: 'disallow',
+        field_codes: 'disallow',
+        embedded_images: 'sanitise',
+        embedded_fonts: 'sanitise',
+        review_comments: 'sanitise',
+        tracked_changes: 'sanitise',
+        hidden_data: 'sanitise',
+        digital_signatures: 'sanitise',
         metadata: 'sanitise',
       },
       html_svg: {
@@ -195,20 +295,33 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
       },
       images: {
         metadata: 'sanitise',
-        trailing_data: 'sanitise',
+        trailing_data: 'disallow',
       },
       archive: {
         recursive: true,
         max_depth: 3,
         max_files: 100,
         executables: 'disallow',
+        unsafe_entry_paths: 'disallow',
         on_disallowed_member: 'disallow_archive',
+        max_uncompressed_bytes: 128 * BYTES_PER_MB,
+        max_nested_archives: 8,
+        write_manifest: true,
+        write_placeholders: true,
+      },
+      sys: {
+        max_input_bytes: 25 * BYTES_PER_MB,
+        max_stream_bytes: 32 * BYTES_PER_MB,
+        max_object_count: 25000,
+        max_expansion_ratio: 50,
+        timeout_secs: 20,
       },
     };
   }
 
   if (name === 'permissive') {
     return {
+      schema_version: 1,
       name: 'permissive',
       description: 'Balanced business continuity policy — sanitises active scripts/macros while preserving links and metadata.',
       builtin: true,
@@ -218,6 +331,10 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
         acroform: 'allow',
         embedded_files: 'sanitise',
         external_links: 'allow',
+        internal_hyperlinks: 'allow',
+        embedded_images: 'allow',
+        digital_signatures: 'allow',
+        value_outside_reasonable_limits: 'sanitise',
         metadata: 'allow',
       },
       ooxml: {
@@ -225,7 +342,15 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
         activex: 'sanitise',
         embedded_files: 'sanitise',
         external_links: 'allow',
+        internal_hyperlinks: 'allow',
         dde: 'sanitise',
+        field_codes: 'sanitise',
+        embedded_images: 'allow',
+        embedded_fonts: 'allow',
+        review_comments: 'allow',
+        tracked_changes: 'allow',
+        hidden_data: 'allow',
+        digital_signatures: 'allow',
         metadata: 'allow',
       },
       html_svg: {
@@ -244,12 +369,25 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
         max_depth: 5,
         max_files: 500,
         executables: 'sanitise',
+        unsafe_entry_paths: 'sanitise',
         on_disallowed_member: 'remove',
+        max_uncompressed_bytes: 512 * BYTES_PER_MB,
+        max_nested_archives: 32,
+        write_manifest: true,
+        write_placeholders: true,
+      },
+      sys: {
+        max_input_bytes: 100 * BYTES_PER_MB,
+        max_stream_bytes: 128 * BYTES_PER_MB,
+        max_object_count: 100000,
+        max_expansion_ratio: 150,
+        timeout_secs: 45,
       },
     };
   }
 
   return {
+    schema_version: 1,
     name,
     description: 'Recommended enterprise CDR baseline — sanitises active content across all formats while preserving business fidelity.',
     builtin: BUILTIN_NAMES.has(name),
@@ -259,6 +397,10 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
       acroform: 'sanitise',
       embedded_files: 'sanitise',
       external_links: 'sanitise',
+      internal_hyperlinks: 'allow',
+      embedded_images: 'allow',
+      digital_signatures: 'sanitise',
+      value_outside_reasonable_limits: 'sanitise',
       metadata: 'sanitise',
     },
     ooxml: {
@@ -266,7 +408,15 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
       activex: 'sanitise',
       embedded_files: 'sanitise',
       external_links: 'sanitise',
+      internal_hyperlinks: 'allow',
       dde: 'sanitise',
+      field_codes: 'sanitise',
+      embedded_images: 'allow',
+      embedded_fonts: 'allow',
+      review_comments: 'sanitise',
+      tracked_changes: 'sanitise',
+      hidden_data: 'sanitise',
+      digital_signatures: 'sanitise',
       metadata: 'sanitise',
     },
     html_svg: {
@@ -285,23 +435,74 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
       max_depth: 4,
       max_files: 256,
       executables: 'disallow',
+      unsafe_entry_paths: 'sanitise',
       on_disallowed_member: 'remove',
+      max_uncompressed_bytes: 256 * BYTES_PER_MB,
+      max_nested_archives: 16,
+      write_manifest: true,
+      write_placeholders: true,
     },
+    sys: { ...DEFAULT_SYS_LIMITS },
   };
 }
 
 function normalizePolicy(raw: Partial<CdrPolicy> & { name: string }): CdrPolicy {
   const base = createDefaultPolicy(raw.name);
+  const rawOoxml = raw.ooxml ?? ({} as Partial<OoxmlPolicy>);
+  const rawImages = raw.images ?? raw.image ?? ({} as Partial<ImagePolicy>);
+  const rawArchive = raw.archive ?? ({} as Partial<CdrPolicy['archive']>);
+  const rawSys = raw.sys ?? ({} as Partial<CdrSysPolicy>);
+
   return {
+    schema_version: raw.schema_version ?? base.schema_version ?? 1,
     name: raw.name,
     description: raw.description ?? base.description,
-    builtin: raw.builtin ?? BUILTIN_NAMES.has(raw.name),
+    builtin: raw.builtin ?? raw.is_builtin ?? BUILTIN_NAMES.has(raw.name),
     updated_at: raw.updated_at,
     pdf: { ...base.pdf, ...(raw.pdf ?? {}) },
-    ooxml: { ...base.ooxml, ...(raw.ooxml ?? {}) },
+    ooxml: {
+      ...base.ooxml,
+      ...rawOoxml,
+      dde: rawOoxml.dde ?? rawOoxml.dde_connections ?? base.ooxml.dde,
+    },
     html_svg: { ...base.html_svg, ...(raw.html_svg ?? {}) },
-    images: { ...base.images, ...(raw.images ?? {}) },
-    archive: { ...base.archive, ...(raw.archive ?? {}) },
+    images: { ...base.images, ...rawImages },
+    archive: {
+      ...base.archive,
+      ...rawArchive,
+      recursive: rawArchive.recursive ?? rawArchive.recursive_cdr ?? base.archive.recursive,
+      executables: rawArchive.executables ?? rawArchive.strip_executables ?? base.archive.executables,
+      unsafe_entry_paths: rawArchive.unsafe_entry_paths ?? base.archive.unsafe_entry_paths,
+      max_uncompressed_bytes: rawArchive.max_uncompressed_bytes ?? base.archive.max_uncompressed_bytes,
+      max_nested_archives: rawArchive.max_nested_archives ?? base.archive.max_nested_archives,
+      write_manifest: rawArchive.write_manifest ?? base.archive.write_manifest,
+      write_placeholders: rawArchive.write_placeholders ?? base.archive.write_placeholders,
+    },
+    sys: {
+      max_input_bytes: rawSys.max_input_bytes ?? base.sys?.max_input_bytes ?? DEFAULT_SYS_LIMITS.max_input_bytes,
+      max_stream_bytes: rawSys.max_stream_bytes ?? base.sys?.max_stream_bytes ?? DEFAULT_SYS_LIMITS.max_stream_bytes,
+      max_object_count: rawSys.max_object_count ?? base.sys?.max_object_count ?? DEFAULT_SYS_LIMITS.max_object_count,
+      max_expansion_ratio:
+        rawSys.max_expansion_ratio ?? base.sys?.max_expansion_ratio ?? DEFAULT_SYS_LIMITS.max_expansion_ratio,
+      timeout_secs: rawSys.timeout_secs ?? base.sys?.timeout_secs ?? DEFAULT_SYS_LIMITS.timeout_secs,
+    },
+  };
+}
+
+function buildSavePayload(policy: CdrPolicy): CdrPolicy {
+  return {
+    ...policy,
+    schema_version: policy.schema_version ?? 1,
+    ooxml: {
+      ...policy.ooxml,
+      dde_connections: policy.ooxml.dde,
+    },
+    image: policy.images,
+    archive: {
+      ...policy.archive,
+      recursive_cdr: policy.archive.recursive,
+      strip_executables: policy.archive.executables,
+    },
   };
 }
 
@@ -320,17 +521,18 @@ function normalizePolicyList(raw: unknown): CdrPolicy[] {
     .map((p) => normalizePolicy(p));
 }
 
-function RiskBadge({ risk }: { risk: RiskLevel }) {
+function RiskBadge({ risk }: { risk: RiskLevel | string }) {
+  const norm = risk.toLowerCase();
   const cls =
-    risk === 'High'
+    norm === 'high' || norm === 'critical'
       ? 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]'
-      : risk === 'Medium'
+      : norm === 'medium'
         ? 'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]'
         : 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]';
 
   return (
     <span
-      className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold uppercase tracking-[0.04em] ${cls}`}
+      className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase tracking-[0.04em] ${cls}`}
     >
       {risk}
     </span>
@@ -395,6 +597,38 @@ function ActionSegmentedControl({
   );
 }
 
+function BooleanToggleButton({
+  checked,
+  onToggle,
+  ariaLabel,
+}: {
+  checked: boolean;
+  onToggle: () => void;
+  ariaLabel: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      onClick={onToggle}
+      className={`inline-flex items-center gap-2 px-3 h-8 rounded-[var(--radius-sm)] border text-xs font-semibold transition-colors duration-[var(--dur-short)] cursor-pointer shrink-0 ${
+        checked
+          ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
+          : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]'
+      }`}
+    >
+      <span
+        className={`w-2 h-2 rounded-full ${
+          checked ? 'bg-[var(--color-teal)]' : 'bg-[var(--color-rule-strong)]'
+        }`}
+      />
+      {checked ? 'Enabled' : 'Disabled'}
+    </button>
+  );
+}
+
 function PolicyMatrixSection<T extends object>({
   title,
   subtitle,
@@ -416,13 +650,13 @@ function PolicyMatrixSection<T extends object>({
         <div className="flex items-center gap-2 min-w-0">
           <Icon className="w-4 h-4 text-[var(--color-accent)] shrink-0" strokeWidth={1.75} />
           <div className="min-w-0">
-            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
               {title}
             </h2>
             <p className="text-[11px] text-[var(--color-muted)]">{subtitle}</p>
           </div>
         </div>
-        <span className="font-mono text-[10px] tabular-nums text-[var(--color-muted)] whitespace-nowrap">
+        <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)] whitespace-nowrap">
           {rules.length} controls
         </span>
       </div>
@@ -479,6 +713,14 @@ export function PoliciesPage() {
   const [cloneSource, setCloneSource] = useState('default');
   const [creating, setCreating] = useState(false);
 
+  // Item ID Catalogue Modal
+  const [catalogueOpen, setCatalogueOpen] = useState(false);
+  const [catalogueLoading, setCatalogueLoading] = useState(false);
+  const [catalogueError, setCatalogueError] = useState<string | null>(null);
+  const [catalogueEntries, setCatalogueEntries] = useState<CdrCatalogueEntry[]>([]);
+  const [catalogueSearch, setCatalogueSearch] = useState('');
+  const [catalogueCategory, setCatalogueCategory] = useState<string>('all');
+
   const loadPolicies = useCallback(
     async (preferredName?: string) => {
       setLoading(true);
@@ -525,6 +767,47 @@ export function PoliciesPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const openCatalogue = async () => {
+    setCatalogueOpen(true);
+    if (catalogueEntries.length > 0 && !catalogueError) return;
+    setCatalogueLoading(true);
+    setCatalogueError(null);
+    try {
+      const res = await cdrApi.catalogue();
+      setCatalogueEntries(Array.isArray(res) ? res : []);
+    } catch (err) {
+      setCatalogueError(
+        err instanceof Error ? err.message : 'Unable to load CDR item ID catalogue from server.'
+      );
+    } finally {
+      setCatalogueLoading(false);
+    }
+  };
+
+  const catalogueCategories = useMemo(() => {
+    const cats = new Set<string>();
+    for (const entry of catalogueEntries) {
+      if (entry.category) cats.add(entry.category);
+    }
+    return Array.from(cats).sort();
+  }, [catalogueEntries]);
+
+  const filteredCatalogue = useMemo(() => {
+    const q = catalogueSearch.trim().toLowerCase();
+    return catalogueEntries.filter((entry) => {
+      if (catalogueCategory !== 'all' && entry.category !== catalogueCategory) return false;
+      if (!q) return true;
+      return (
+        String(entry.id).includes(q) ||
+        `#${entry.id}`.includes(q) ||
+        entry.code.toLowerCase().includes(q) ||
+        entry.category.toLowerCase().includes(q) ||
+        entry.risk_level.toLowerCase().includes(q) ||
+        entry.description.toLowerCase().includes(q)
+      );
+    });
+  }, [catalogueEntries, catalogueSearch, catalogueCategory]);
+
   const handleSelectPolicy = (policy: CdrPolicy) => {
     setSelectedName(policy.name);
     setDraft(structuredClone(policy));
@@ -549,7 +832,7 @@ export function PoliciesPage() {
     if (!draft) return;
     setSaving(true);
     try {
-      const saved = await cdrApi.savePolicy(draft.name, draft);
+      const saved = await cdrApi.savePolicy(draft.name, buildSavePayload(draft));
       const normalized = normalizePolicy(saved && saved.name ? saved : draft);
       setPolicies((prev) => {
         const idx = prev.findIndex((p) => p.name === normalized.name);
@@ -633,7 +916,7 @@ export function PoliciesPage() {
 
     setCreating(true);
     try {
-      const saved = await cdrApi.savePolicy(cleaned, createdPolicy);
+      const saved = await cdrApi.savePolicy(cleaned, buildSavePayload(createdPolicy));
       const normalized = normalizePolicy(saved && saved.name ? saved : createdPolicy);
       setPolicies((prev) => [...prev, normalized]);
       setSelectedName(normalized.name);
@@ -651,15 +934,16 @@ export function PoliciesPage() {
     }
   };
 
-  // Summary counts for active draft
+  // Summary counts for active draft across all PolicyAction controls
   const policyStats = useMemo(() => {
     if (!draft) return { allow: 0, sanitise: 0, disallow: 0 };
-    const actions: PolicyAction[] = [
-      ...Object.values(draft.pdf),
-      ...Object.values(draft.ooxml),
-      ...Object.values(draft.html_svg),
-      ...Object.values(draft.images),
+    const actions: Array<PolicyAction | undefined> = [
+      ...PDF_RULES.map((r) => draft.pdf[r.key]),
+      ...OOXML_RULES.map((r) => draft.ooxml[r.key]),
+      ...HTML_SVG_RULES.map((r) => draft.html_svg[r.key]),
+      ...IMAGE_RULES.map((r) => draft.images[r.key]),
       draft.archive.executables,
+      draft.archive.unsafe_entry_paths ?? 'sanitise',
     ];
     return {
       allow: actions.filter((a) => a === 'allow').length,
@@ -667,6 +951,18 @@ export function PoliciesPage() {
       disallow: actions.filter((a) => a === 'disallow').length,
     };
   }, [draft]);
+
+  const sysLimits = draft?.sys ?? DEFAULT_SYS_LIMITS;
+
+  const updateSys = (patch: Partial<CdrSysPolicy>) => {
+    updateDraft((p) => ({
+      ...p,
+      sys: {
+        ...(p.sys ?? DEFAULT_SYS_LIMITS),
+        ...patch,
+      },
+    }));
+  };
 
   return (
     <div className="space-y-5">
@@ -677,16 +973,24 @@ export function PoliciesPage() {
             <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
               CDR Policy Management
             </h1>
-            <span className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] font-mono text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-teal)]">
+            <span className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-teal)]">
               Content Management
             </span>
           </div>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Define per-format Content Disarm &amp; Reconstruction rules enforced across REST API, ICAP gateway, and Clean File workbench.
+            Define per-format Content Disarm &amp; Reconstruction rules and resource limits enforced across REST API, ICAP gateway, and Clean File workbench.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void openCatalogue()}
+            className="g-btn-secondary"
+          >
+            <BookOpen className="w-3.5 h-3.5" strokeWidth={1.75} />
+            Item ID Catalogue
+          </button>
           <Link to="/clean" className="g-btn-secondary">
             <FileCheck2 className="w-3.5 h-3.5" strokeWidth={1.75} />
             Test in Clean File
@@ -712,11 +1016,11 @@ export function PoliciesPage() {
           <div className="g-panel-header bg-[var(--color-paper-inset)]">
             <div className="flex items-center gap-2">
               <Shield className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-              <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
                 Saved Policies
               </h2>
             </div>
-            <span className="font-mono text-[10px] tabular-nums text-[var(--color-muted)]">
+            <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
               {policies.length}
             </span>
           </div>
@@ -743,11 +1047,11 @@ export function PoliciesPage() {
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-xs font-semibold text-[var(--color-ink)] truncate">
+                      <span className="text-xs font-semibold text-[var(--color-ink)] truncate">
                         {pol.name}
                       </span>
                       <span
-                        className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[9px] uppercase tracking-[0.04em] shrink-0 ${
+                        className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[9px] font-semibold uppercase tracking-[0.04em] shrink-0 ${
                           builtin
                             ? 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
                             : 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
@@ -776,14 +1080,17 @@ export function PoliciesPage() {
               <div className="p-4 flex flex-wrap items-start justify-between gap-4">
                 <div className="space-y-2 flex-1 min-w-[240px]">
                   <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="font-mono text-base font-bold text-[var(--color-ink)]">
+                    <h2 className="text-base font-bold text-[var(--color-ink)]">
                       {draft.name}
                     </h2>
-                    <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] font-mono text-[10px] uppercase text-[var(--color-ink-2)]">
+                    <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[10px] font-semibold uppercase text-[var(--color-ink-2)]">
                       {isBuiltin ? 'Built-in Policy' : 'Custom Policy'}
                     </span>
+                    <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium tabular-nums text-[var(--color-muted)]">
+                      Schema v{draft.schema_version ?? 1}
+                    </span>
                     {dirty && (
-                      <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] font-mono text-[10px] font-semibold uppercase text-[var(--verdict-suspicious)]">
+                      <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[10px] font-semibold uppercase text-[var(--verdict-suspicious)]">
                         Unsaved Changes
                       </span>
                     )}
@@ -850,26 +1157,26 @@ export function PoliciesPage() {
               {/* Policy Action Distribution Strip */}
               <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)] grid grid-cols-3 divide-x divide-[var(--color-rule)]">
                 <div className="px-4 py-2.5 flex items-center justify-between">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                  <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
                     Sanitise Rules
                   </span>
-                  <span className="font-mono text-sm font-bold tabular-nums text-[var(--color-accent)]">
+                  <span className="text-sm font-bold tabular-nums text-[var(--color-accent)]">
                     {policyStats.sanitise}
                   </span>
                 </div>
                 <div className="px-4 py-2.5 flex items-center justify-between">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                  <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
                     Disallow Rules
                   </span>
-                  <span className="font-mono text-sm font-bold tabular-nums text-[var(--verdict-critical)]">
+                  <span className="text-sm font-bold tabular-nums text-[var(--verdict-critical)]">
                     {policyStats.disallow}
                   </span>
                 </div>
                 <div className="px-4 py-2.5 flex items-center justify-between">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                  <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
                     Allow Rules
                   </span>
-                  <span className="font-mono text-sm font-bold tabular-nums text-[var(--verdict-safe)]">
+                  <span className="text-sm font-bold tabular-nums text-[var(--verdict-safe)]">
                     {policyStats.allow}
                   </span>
                 </div>
@@ -879,7 +1186,7 @@ export function PoliciesPage() {
             {/* Category 1: PDF Documents */}
             <PolicyMatrixSection
               title="PDF Documents"
-              subtitle="Structural controls for Adobe PDF streams, scripting, forms, and attachments."
+              subtitle="Structural controls for Adobe PDF streams, scripting, forms, links, signatures, and attachments."
               icon={FileText}
               rules={PDF_RULES}
               values={draft.pdf}
@@ -912,9 +1219,9 @@ export function PoliciesPage() {
               }
             />
 
-            {/* Category 4: Images (JPEG & PNG) */}
+            {/* Category 4: Images */}
             <PolicyMatrixSection
-              title="Images (JPEG & PNG)"
+              title="Images (JPEG / PNG / GIF / BMP / WebP)"
               subtitle="Binary segment reconstruction stripping metadata chunks and appended polyglot payloads."
               icon={ImageIcon}
               rules={IMAGE_RULES}
@@ -930,16 +1237,16 @@ export function PoliciesPage() {
                 <div className="flex items-center gap-2">
                   <Archive className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
                   <div>
-                    <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+                    <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
                       Archives (ZIP)
                     </h2>
                     <p className="text-[11px] text-[var(--color-muted)]">
-                      Recursive unpacking limits and containment rules for nested files inside ZIP archives.
+                      Recursive unpacking limits, Zip Slip containment, manifest generation, and nested member rules.
                     </p>
                   </div>
                 </div>
-                <span className="font-mono text-[10px] tabular-nums text-[var(--color-muted)]">
-                  5 controls
+                <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
+                  10 controls
                 </span>
               </div>
 
@@ -957,32 +1264,19 @@ export function PoliciesPage() {
                       Unpack archive members, apply this CDR policy recursively to every supported file, and rebuild a clean ZIP.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={draft.archive.recursive}
-                    onClick={() =>
+                  <BooleanToggleButton
+                    checked={draft.archive.recursive}
+                    ariaLabel="Archives — Recursive CDR"
+                    onToggle={() =>
                       updateDraft((p) => ({
                         ...p,
                         archive: { ...p.archive, recursive: !p.archive.recursive },
                       }))
                     }
-                    className={`inline-flex items-center gap-2 px-3 h-8 rounded-[var(--radius-sm)] border font-mono text-xs font-semibold transition-colors duration-[var(--dur-short)] cursor-pointer shrink-0 ${
-                      draft.archive.recursive
-                        ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
-                        : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]'
-                    }`}
-                  >
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        draft.archive.recursive ? 'bg-[var(--color-teal)]' : 'bg-[var(--color-rule-strong)]'
-                      }`}
-                    />
-                    {draft.archive.recursive ? 'Enabled' : 'Disabled'}
-                  </button>
+                  />
                 </div>
 
-                {/* Max Depth & Max Files */}
+                {/* Numeric Bounds: Max Depth, Max Files, Max Uncompressed MB, Max Nested Archives */}
                 <div className="px-4 py-3 grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="flex items-center justify-between gap-3">
                     <div className="space-y-0.5">
@@ -1011,7 +1305,7 @@ export function PoliciesPage() {
                           },
                         }))
                       }
-                      className="g-input !w-20 !h-8 text-right font-mono tabular-nums shrink-0"
+                      className="g-input !w-20 !h-8 text-right tabular-nums shrink-0"
                     />
                   </div>
 
@@ -1042,7 +1336,70 @@ export function PoliciesPage() {
                           },
                         }))
                       }
-                      className="g-input !w-24 !h-8 text-right font-mono tabular-nums shrink-0"
+                      className="g-input !w-24 !h-8 text-right tabular-nums shrink-0"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <label htmlFor="archive-max-uncompressed" className="text-xs font-semibold text-[var(--color-ink)]">
+                          Max Uncompressed (MB)
+                        </label>
+                        <RiskBadge risk="High" />
+                      </div>
+                      <p className="text-[11px] text-[var(--color-muted)]">
+                        Cumulative decompressed byte ceiling across all archive entries.
+                      </p>
+                    </div>
+                    <input
+                      id="archive-max-uncompressed"
+                      type="number"
+                      min={1}
+                      max={4096}
+                      value={Math.max(1, Math.round((draft.archive.max_uncompressed_bytes ?? 256 * BYTES_PER_MB) / BYTES_PER_MB))}
+                      onChange={(e) => {
+                        const mb = Math.max(1, Math.min(4096, Number(e.target.value) || 1));
+                        updateDraft((p) => ({
+                          ...p,
+                          archive: {
+                            ...p.archive,
+                            max_uncompressed_bytes: mb * BYTES_PER_MB,
+                          },
+                        }));
+                      }}
+                      className="g-input !w-24 !h-8 text-right tabular-nums shrink-0"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <label htmlFor="archive-max-nested" className="text-xs font-semibold text-[var(--color-ink)]">
+                          Max Nested Archives
+                        </label>
+                        <RiskBadge risk="Medium" />
+                      </div>
+                      <p className="text-[11px] text-[var(--color-muted)]">
+                        Total nested archive containers unpacked within a single top-level archive.
+                      </p>
+                    </div>
+                    <input
+                      id="archive-max-nested"
+                      type="number"
+                      min={1}
+                      max={256}
+                      value={draft.archive.max_nested_archives ?? 16}
+                      onChange={(e) =>
+                        updateDraft((p) => ({
+                          ...p,
+                          archive: {
+                            ...p.archive,
+                            max_nested_archives: Math.max(1, Math.min(256, Number(e.target.value) || 1)),
+                          },
+                        }))
+                      }
+                      className="g-input !w-24 !h-8 text-right tabular-nums shrink-0"
                     />
                   </div>
                 </div>
@@ -1072,6 +1429,31 @@ export function PoliciesPage() {
                   />
                 </div>
 
+                {/* Unsafe Entry Paths / Zip Slip */}
+                <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover">
+                  <div className="space-y-0.5 pr-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-[var(--color-ink)]">
+                        Unsafe Entry Paths / Zip Slip
+                      </span>
+                      <RiskBadge risk="High" />
+                    </div>
+                    <p className="text-[11px] text-[var(--color-muted)]">
+                      Directory traversal (../), absolute paths, drive prefixes, or null-byte paths inside archive headers.
+                    </p>
+                  </div>
+                  <ActionSegmentedControl
+                    value={draft.archive.unsafe_entry_paths ?? 'sanitise'}
+                    onChange={(next) =>
+                      updateDraft((p) => ({
+                        ...p,
+                        archive: { ...p.archive, unsafe_entry_paths: next },
+                      }))
+                    }
+                    ariaLabel="Archives — Unsafe Entry Paths / Zip Slip"
+                  />
+                </div>
+
                 {/* On Disallowed Member */}
                 <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover">
                   <div className="space-y-0.5 pr-2">
@@ -1097,12 +1479,192 @@ export function PoliciesPage() {
                         },
                       }))
                     }
-                    className="g-input !w-auto min-w-[200px] !h-8 font-mono text-xs shrink-0"
+                    className="g-input !w-auto min-w-[210px] !h-8 text-xs shrink-0"
                   >
                     <option value="remove">Remove disallowed member</option>
                     <option value="disallow_archive">Disallow entire archive</option>
                     <option value="pass_through">Pass through unchanged</option>
                   </select>
+                </div>
+
+                {/* Write manifest.json */}
+                <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-[var(--color-ink)]">
+                        Write manifest.json
+                      </span>
+                      <RiskBadge risk="Low" />
+                    </div>
+                    <p className="text-[11px] text-[var(--color-muted)]">
+                      Include a structured manifest.json inside the rebuilt archive listing every rebuilt and failed member.
+                    </p>
+                  </div>
+                  <BooleanToggleButton
+                    checked={draft.archive.write_manifest ?? true}
+                    ariaLabel="Archives — Write manifest.json"
+                    onToggle={() =>
+                      updateDraft((p) => ({
+                        ...p,
+                        archive: { ...p.archive, write_manifest: !(p.archive.write_manifest ?? true) },
+                      }))
+                    }
+                  />
+                </div>
+
+                {/* Write .txt Placeholders */}
+                <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 g-row-hover">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-[var(--color-ink)]">
+                        Write .txt Placeholders
+                      </span>
+                      <RiskBadge risk="Low" />
+                    </div>
+                    <p className="text-[11px] text-[var(--color-muted)]">
+                      Replace removed or disallowed archive members with explanatory .txt notice files so recipients know what was stripped.
+                    </p>
+                  </div>
+                  <BooleanToggleButton
+                    checked={draft.archive.write_placeholders ?? true}
+                    ariaLabel="Archives — Write .txt Placeholders"
+                    onToggle={() =>
+                      updateDraft((p) => ({
+                        ...p,
+                        archive: { ...p.archive, write_placeholders: !(p.archive.write_placeholders ?? true) },
+                      }))
+                    }
+                  />
+                </div>
+              </div>
+            </section>
+
+            {/* Category 6: Engine Resource Limits (sys) */}
+            <section className="g-surface overflow-hidden">
+              <div className="g-panel-header bg-[var(--color-paper-inset)]">
+                <div className="flex items-center gap-2">
+                  <Cpu className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
+                  <div>
+                    <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+                      Engine Resource Limits
+                    </h2>
+                    <p className="text-[11px] text-[var(--color-muted)]">
+                      Parser guardrails protecting worker threads against zip bombs, stream inflation, object floods, and stalls.
+                    </p>
+                  </div>
+                </div>
+                <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
+                  5 limits
+                </span>
+              </div>
+
+              <div className="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div className="space-y-1">
+                  <label htmlFor="sys-max-input" className="block text-xs font-semibold text-[var(--color-ink)]">
+                    Max Input Size (MB)
+                  </label>
+                  <input
+                    id="sys-max-input"
+                    type="number"
+                    min={1}
+                    max={2048}
+                    value={Math.max(1, Math.round(sysLimits.max_input_bytes / BYTES_PER_MB))}
+                    onChange={(e) => {
+                      const mb = Math.max(1, Math.min(2048, Number(e.target.value) || 1));
+                      updateSys({ max_input_bytes: mb * BYTES_PER_MB });
+                    }}
+                    className="g-input !h-8 tabular-nums"
+                  />
+                  <p className="text-[11px] text-[var(--color-muted)]">
+                    Maximum raw file size accepted by the CDR engine.
+                  </p>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="sys-max-stream" className="block text-xs font-semibold text-[var(--color-ink)]">
+                    Max Stream Size (MB)
+                  </label>
+                  <input
+                    id="sys-max-stream"
+                    type="number"
+                    min={1}
+                    max={2048}
+                    value={Math.max(1, Math.round(sysLimits.max_stream_bytes / BYTES_PER_MB))}
+                    onChange={(e) => {
+                      const mb = Math.max(1, Math.min(2048, Number(e.target.value) || 1));
+                      updateSys({ max_stream_bytes: mb * BYTES_PER_MB });
+                    }}
+                    className="g-input !h-8 tabular-nums"
+                  />
+                  <p className="text-[11px] text-[var(--color-muted)]">
+                    Decompressed byte limit for individual PDF/OOXML streams.
+                  </p>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="sys-max-objects" className="block text-xs font-semibold text-[var(--color-ink)]">
+                    Max Objects
+                  </label>
+                  <input
+                    id="sys-max-objects"
+                    type="number"
+                    min={100}
+                    max={2000000}
+                    value={sysLimits.max_object_count}
+                    onChange={(e) =>
+                      updateSys({
+                        max_object_count: Math.max(100, Math.min(2000000, Number(e.target.value) || 100)),
+                      })
+                    }
+                    className="g-input !h-8 tabular-nums"
+                  />
+                  <p className="text-[11px] text-[var(--color-muted)]">
+                    Maximum indirect PDF objects or XML nodes parsed per file.
+                  </p>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="sys-max-expansion" className="block text-xs font-semibold text-[var(--color-ink)]">
+                    Max Expansion Ratio
+                  </label>
+                  <input
+                    id="sys-max-expansion"
+                    type="number"
+                    min={2}
+                    max={10000}
+                    value={sysLimits.max_expansion_ratio}
+                    onChange={(e) =>
+                      updateSys({
+                        max_expansion_ratio: Math.max(2, Math.min(10000, Number(e.target.value) || 2)),
+                      })
+                    }
+                    className="g-input !h-8 tabular-nums"
+                  />
+                  <p className="text-[11px] text-[var(--color-muted)]">
+                    Abort inflation if uncompressed-to-compressed ratio exceeds this threshold.
+                  </p>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="sys-timeout" className="block text-xs font-semibold text-[var(--color-ink)]">
+                    Wall-Clock Timeout (secs)
+                  </label>
+                  <input
+                    id="sys-timeout"
+                    type="number"
+                    min={1}
+                    max={600}
+                    value={sysLimits.timeout_secs}
+                    onChange={(e) =>
+                      updateSys({
+                        timeout_secs: Math.max(1, Math.min(600, Number(e.target.value) || 1)),
+                      })
+                    }
+                    className="g-input !h-8 tabular-nums"
+                  />
+                  <p className="text-[11px] text-[var(--color-muted)]">
+                    Hard wall-clock budget for completing reconstruction of a single file.
+                  </p>
                 </div>
               </div>
             </section>
@@ -1145,7 +1707,7 @@ export function PoliciesPage() {
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               placeholder="e.g. finance-ingress"
-              className="g-input font-mono"
+              className="g-input"
             />
             <p className="text-[11px] text-[var(--color-muted)] mt-1">
               Lowercase identifier used in <code className="font-mono">?policy=&lt;name&gt;</code> API and ICAP URLs.
@@ -1160,7 +1722,7 @@ export function PoliciesPage() {
               id="new-policy-clone"
               value={cloneSource}
               onChange={(e) => setCloneSource(e.target.value)}
-              className="g-input font-mono"
+              className="g-input"
             >
               {policies.map((p) => (
                 <option key={p.name} value={p.name}>
@@ -1184,6 +1746,116 @@ export function PoliciesPage() {
             />
           </div>
         </form>
+      </Modal>
+
+      {/* Permanent CDR Item ID Catalogue Modal */}
+      <Modal
+        open={catalogueOpen}
+        onClose={() => setCatalogueOpen(false)}
+        title="CDR Item ID Catalogue"
+        subtitle="Permanent numeric item identifiers emitted in XML/JSON CDR reports for SIEM correlation and alerting"
+        maxWidth="max-w-4xl"
+        footer={
+          <div className="w-full flex items-center justify-between gap-3">
+            <span className="text-xs tabular-nums text-[var(--color-muted)]">
+              Showing {filteredCatalogue.length} of {catalogueEntries.length} items
+            </span>
+            <button type="button" onClick={() => setCatalogueOpen(false)} className="g-btn-secondary">
+              Close
+            </button>
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          {/* Search & Category Filter */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search
+                className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
+                strokeWidth={1.75}
+              />
+              <input
+                type="text"
+                value={catalogueSearch}
+                onChange={(e) => setCatalogueSearch(e.target.value)}
+                placeholder="Search by numeric ID (#2001), code, category, or description…"
+                className="g-input !h-8 pl-9!"
+              />
+            </div>
+
+            {catalogueCategories.length > 0 && (
+              <select
+                value={catalogueCategory}
+                onChange={(e) => setCatalogueCategory(e.target.value)}
+                className="g-input !h-8 !w-auto min-w-[150px] text-xs"
+              >
+                <option value="all">All Categories</option>
+                {catalogueCategories.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+
+          {catalogueLoading ? (
+            <div className="py-12 flex items-center justify-center gap-2 text-xs text-[var(--color-muted)]">
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--color-accent)]" />
+              Loading CDR item ID catalogue…
+            </div>
+          ) : catalogueError ? (
+            <div className="rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] p-4 text-xs text-[var(--verdict-critical)]">
+              {catalogueError}
+            </div>
+          ) : (
+            <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] overflow-hidden">
+              <div className="overflow-x-auto max-h-[52vh]">
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead className="sticky top-0 bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                    <tr>
+                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">ID</th>
+                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Code</th>
+                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Category</th>
+                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Risk</th>
+                      <th className="px-3.5 py-2 font-medium">Description</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
+                    {filteredCatalogue.map((entry) => (
+                      <tr key={entry.id} className="g-row-hover">
+                        <td className="px-3.5 py-2 text-[11px] font-semibold tabular-nums text-[var(--color-accent)] whitespace-nowrap">
+                          #{entry.id}
+                        </td>
+                        <td className="px-3.5 py-2 text-[11px] font-semibold text-[var(--color-ink)] whitespace-nowrap">
+                          {entry.code}
+                        </td>
+                        <td className="px-3.5 py-2 whitespace-nowrap">
+                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium uppercase text-[var(--color-ink-2)]">
+                            {entry.category}
+                          </span>
+                        </td>
+                        <td className="px-3.5 py-2 whitespace-nowrap">
+                          <RiskBadge risk={entry.risk_level} />
+                        </td>
+                        <td className="px-3.5 py-2 text-[var(--color-ink-2)] leading-relaxed">
+                          {entry.description}
+                        </td>
+                      </tr>
+                    ))}
+                    {filteredCatalogue.length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="px-4 py-10 text-center text-[var(--color-muted)]">
+                          No catalogue items match your search.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
       </Modal>
     </div>
   );

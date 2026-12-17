@@ -59,14 +59,14 @@ export function LoginPage() {
             />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="text-lg font-bold tracking-[0.14em] text-[var(--color-rail-ink)] leading-none">
+                <h1 className="text-lg font-semibold tracking-[0.06em] text-[var(--color-rail-ink)] leading-none">
                   GANTRY
                 </h1>
-                <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rail-rule)] bg-[var(--color-rail-surface)] font-mono text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-rail-accent)]">
+                <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rail-rule)] bg-[var(--color-rail-surface)] text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-rail-accent)]">
                   CDR
                 </span>
               </div>
-              <p className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-rail-muted)] mt-1.5">
+              <p className="text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--color-rail-muted)] mt-1.5">
                 Zero-Trust CDR &amp; Malware Triage
               </p>
             </div>
@@ -77,10 +77,10 @@ export function LoginPage() {
         {/* Sign-in Form */}
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
           <div className="flex items-center justify-between">
-            <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
+            <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
               Operator Sign In
             </span>
-            <span className="font-mono text-[10px] text-[var(--color-muted)]">
+            <span className="text-[10px] font-medium text-[var(--color-muted)]">
               API v4 · Local Session
             </span>
           </div>

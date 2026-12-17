@@ -277,7 +277,7 @@ export function SubmitPage() {
 
                   {files.length > 0 && (
                     <div className="space-y-1.5">
-                      <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
                         Queued Files ({files.length})
                       </div>
                       <ul className="divide-y divide-[var(--color-rule)] rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] overflow-hidden">
@@ -293,7 +293,7 @@ export function SubmitPage() {
                               </span>
                             </div>
                             <div className="flex items-center gap-3 shrink-0">
-                              <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                              <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                                 {bytesToSize(f.size)}
                               </span>
                               <button
@@ -314,7 +314,7 @@ export function SubmitPage() {
               ) : (
                 <div className="space-y-3.5">
                   <div>
-                    <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
                       URL, SHA256 Hash, or Raw Snippet
                     </label>
                     <textarea
@@ -326,7 +326,7 @@ export function SubmitPage() {
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
                       Optional Artifact Filename
                     </label>
                     <input
@@ -353,7 +353,7 @@ export function SubmitPage() {
             <div className="p-4 space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="md:col-span-2">
-                  <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
                     Description
                   </label>
                   <input
@@ -366,13 +366,13 @@ export function SubmitPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
                     Classification (TLP)
                   </label>
                   <select
                     value={classification}
                     onChange={(e) => setClassification(e.target.value)}
-                    className="g-input font-mono"
+                    className="g-input"
                   >
                     {TLP_OPTIONS.map((opt) => (
                       <option key={opt} value={opt}>
@@ -383,7 +383,7 @@ export function SubmitPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
                     Priority
                   </label>
                   <select
@@ -400,7 +400,7 @@ export function SubmitPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
                     TTL (Days)
                   </label>
                   <input
@@ -409,12 +409,12 @@ export function SubmitPage() {
                     max={365}
                     value={ttl}
                     onChange={(e) => setTtl(Number(e.target.value) || 30)}
-                    className="g-input font-mono tabular-nums"
+                    className="g-input tabular-nums"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
                     Max Extraction Depth
                   </label>
                   <input
@@ -423,7 +423,7 @@ export function SubmitPage() {
                     max={10}
                     value={maxDepth}
                     onChange={(e) => setMaxDepth(Math.max(0, Number(e.target.value) || 0))}
-                    className="g-input font-mono tabular-nums"
+                    className="g-input tabular-nums"
                   />
                 </div>
               </div>
@@ -469,7 +469,7 @@ export function SubmitPage() {
                 <h2 className="text-sm font-semibold text-[var(--color-ink)]">
                   Service Selection
                 </h2>
-                <span className="text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                   {selectedServices.size}/{services.length}
                 </span>
               </div>
@@ -515,7 +515,7 @@ export function SubmitPage() {
                         )}
                         <span>{category}</span>
                       </span>
-                      <span className="text-[10px] font-mono tabular-nums text-[var(--color-muted)]">
+                      <span className="text-[10px] tabular-nums text-[var(--color-muted)]">
                         {selectedInCat}/{catServices.length}
                       </span>
                     </button>
@@ -537,7 +537,7 @@ export function SubmitPage() {
                               />
                               <span className="truncate">{svc.name}</span>
                             </span>
-                            <span className="text-[10px] font-mono uppercase text-[var(--color-muted)] shrink-0">
+                            <span className="text-[10px] font-medium uppercase text-[var(--color-muted)] shrink-0">
                               {svc.stage}
                             </span>
                           </label>

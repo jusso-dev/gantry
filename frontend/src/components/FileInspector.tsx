@@ -107,13 +107,13 @@ function ServiceResultCard({
             {norm.serviceName}
           </span>
           {norm.serviceVersion && (
-            <span className="text-[11px] font-mono text-[var(--color-muted)] shrink-0">
+            <span className="text-[11px] tabular-nums text-[var(--color-muted)] shrink-0">
               v{norm.serviceVersion}
             </span>
           )}
           <VerdictBadge score={norm.score} compact />
         </div>
-        <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums text-[var(--color-muted)] shrink-0">
+        <div className="flex items-center gap-3 text-[11px] tabular-nums text-[var(--color-muted)] shrink-0">
           <span>
             {norm.sections.length} {norm.sections.length === 1 ? 'section' : 'sections'}
           </span>
@@ -141,7 +141,7 @@ function ServiceResultCard({
 
           {norm.extracted.length > 0 && (
             <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)]">
-              <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+              <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
                 Extracted Files ({norm.extracted.length})
               </div>
               <div className="divide-y divide-[var(--color-rule)]">
@@ -172,7 +172,7 @@ function ServiceResultCard({
 
           {norm.supplementary.length > 0 && (
             <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)]">
-              <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+              <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
                 Supplementary Artifacts ({norm.supplementary.length})
               </div>
               <div className="divide-y divide-[var(--color-rule)]">
@@ -181,7 +181,7 @@ function ServiceResultCard({
                     key={`${f.sha256}-${idx}`}
                     className="flex items-center justify-between gap-3 px-4 py-2 text-xs"
                   >
-                    <span className="font-mono text-[var(--color-ink-2)] truncate">
+                    <span className="font-medium text-[var(--color-ink-2)] truncate">
                       {f.name}
                     </span>
                     <a
@@ -382,7 +382,7 @@ export function FileInspector({
                 {fileName || sha256}
               </h3>
               <VerdictBadge score={totalScore} compact />
-              <span className="px-2 py-0.5 rounded-[3px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[11px] font-mono text-[var(--color-ink-2)]">
+              <span className="px-2 py-0.5 rounded-[3px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[11px] font-medium text-[var(--color-ink-2)]">
                 {fileType}
               </span>
             </div>
@@ -442,11 +442,11 @@ export function FileInspector({
           </div>
         </div>
 
-        {/* 2-Column Mono Hash & Entropy Ledger */}
+        {/* 2-Column Hash & Entropy Ledger */}
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-x-6 gap-y-1.5 px-4 py-3 bg-[var(--color-paper-inset)] text-xs">
           {hashRows.map((row) => (
             <div key={row.label} className="flex items-center justify-between gap-2 min-w-0">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
                 {row.label}
               </span>
               <span className="font-mono text-[11px] text-[var(--color-ink)] truncate flex-1">
@@ -456,15 +456,15 @@ export function FileInspector({
             </div>
           ))}
           <div className="flex items-center justify-between gap-2 min-w-0">
-            <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
               Size
             </span>
-            <span className="font-mono text-[11px] tabular-nums text-[var(--color-ink)] flex-1">
+            <span className="text-[11px] font-medium tabular-nums text-[var(--color-ink)] flex-1">
               {fileInfo ? `${bytesToSize(fileInfo.size)} (${fileInfo.size.toLocaleString()} B)` : '—'}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 min-w-0">
-            <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
               Entropy
             </span>
             <div className="flex-1 min-w-0">
@@ -507,7 +507,7 @@ export function FileInspector({
               <span>{item.label}</span>
               {'count' in item && (
                 <span
-                  className="font-mono text-[11px] tabular-nums"
+                  className="text-[11px] tabular-nums"
                   style={{
                     color:
                       item.id === 'errors' && item.count > 0
@@ -547,8 +547,11 @@ export function FileInspector({
       {tab === 'hex' && (
         <section className="g-surface overflow-hidden">
           <div className="g-panel-header text-xs">
-            <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
-              Offset 0x{hexOffset.toString(16).padStart(8, '0')}
+            <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
+              Offset{' '}
+              <span className="font-mono text-[var(--color-ink-2)]">
+                0x{hexOffset.toString(16).padStart(8, '0')}
+              </span>
               {hexData ? ` · Total ${bytesToSize(hexData.total_size)}` : ''}
             </span>
             <div className="flex items-center gap-1.5">
@@ -631,10 +634,10 @@ export function FileInspector({
                 max={64}
                 value={minLen}
                 onChange={(e) => setMinLen(Math.max(2, Number(e.target.value) || 4))}
-                className="g-input h-8 w-16 px-2 font-mono text-xs tabular-nums"
+                className="g-input h-8 w-16 px-2 text-xs tabular-nums"
               />
             </label>
-            <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+            <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
               {filteredStrings.length.toLocaleString()} strings
             </span>
           </div>
@@ -645,7 +648,7 @@ export function FileInspector({
             </div>
           ) : (
             <div className="overflow-auto max-h-[540px] bg-[var(--color-paper-inset)]">
-              <table className="w-full text-xs text-left font-mono border-collapse">
+              <table className="w-full text-xs text-left border-collapse">
                 <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-wider text-[var(--color-muted)]">
                   <tr>
                     <th className="px-3 py-2 w-24 font-medium">Offset</th>
@@ -653,7 +656,7 @@ export function FileInspector({
                     <th className="px-3 py-2 font-medium">String</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[var(--color-rule)]">
+                <tbody className="divide-y divide-[var(--color-rule)] font-mono">
                   {filteredStrings.map((s, idx) => (
                     <tr key={idx} className="g-row-hover">
                       <td className="px-3 py-1 text-[var(--color-muted)] tabular-nums whitespace-nowrap">
@@ -700,12 +703,12 @@ export function FileInspector({
               >
                 <div className="px-4 py-2.5 border-b border-[var(--color-rule)] flex items-center justify-between gap-2 text-xs">
                   <span
-                    className="font-mono font-semibold"
+                    className="font-semibold"
                     style={{ color: 'var(--verdict-critical)' }}
                   >
                     {err.service_name || err.response?.service_name} — {err.error_type || 'ERROR'}
                   </span>
-                  <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                  <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                     {formatRelativeTime(err.created)}
                   </span>
                 </div>
@@ -753,7 +756,7 @@ export function FileInspector({
               : 'Files matching this hash will be marked safe and short-circuited during future scans.'}
           </p>
           <div>
-            <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
               Analyst Reason
             </label>
             <input
@@ -819,7 +822,7 @@ export function FileInspector({
               <AlertTriangle className="w-4 h-4 shrink-0" />
               CDR reconstruction failed
             </div>
-            <p className="font-mono text-[var(--color-ink-2)] break-words">{cdrError}</p>
+            <p className="text-[var(--color-ink-2)] break-words">{cdrError}</p>
             <button
               type="button"
               onClick={() => void handleOpenCdr()}
@@ -877,16 +880,16 @@ export function FileInspector({
             <div className="rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] overflow-hidden">
               <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center">
                 <div className="px-4 py-3 min-w-0">
-                  <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
                     Source
                   </div>
                   <div
-                    className="mt-1 font-mono text-xs font-semibold text-[var(--color-ink)] truncate"
+                    className="mt-1 text-xs font-semibold text-[var(--color-ink)] truncate"
                     title={fileName || sha256}
                   >
                     {fileName || sha256.slice(0, 16)}
                   </div>
-                  <div className="mt-0.5 font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                  <div className="mt-0.5 text-[11px] tabular-nums text-[var(--color-muted)]">
                     {bytesToSize(cdrReport.original_size)} ({cdrReport.original_size.toLocaleString()} B)
                   </div>
                 </div>
@@ -896,16 +899,16 @@ export function FileInspector({
                 </div>
 
                 <div className="px-4 py-3 min-w-0 border-t sm:border-t-0 sm:border-l border-[var(--color-rule)]">
-                  <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
                     Reconstructed
                   </div>
                   <div
-                    className="mt-1 font-mono text-xs font-semibold text-[var(--color-ink)] truncate"
+                    className="mt-1 text-xs font-semibold text-[var(--color-ink)] truncate"
                     title={cdrReport.sanitized_filename}
                   >
                     {cdrReport.sanitized_filename}
                   </div>
-                  <div className="mt-0.5 font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                  <div className="mt-0.5 text-[11px] tabular-nums text-[var(--color-muted)]">
                     {bytesToSize(cdrReport.sanitized_size)} (
                     {cdrReport.original_size === cdrReport.sanitized_size
                       ? '0 B delta'
@@ -917,10 +920,10 @@ export function FileInspector({
                 </div>
               </div>
 
-              <div className="px-4 py-2 border-t border-[var(--color-rule)] bg-[var(--color-paper-2)] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[var(--color-muted)] tabular-nums">
+              <div className="px-4 py-2 border-t border-[var(--color-rule)] bg-[var(--color-paper-2)] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--color-muted)] tabular-nums">
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                   <span>
-                    Engine <span className="text-[var(--color-ink)]">{cdrReport.engine}</span>
+                    Engine <span className="font-medium text-[var(--color-ink)]">{cdrReport.engine}</span>
                   </span>
                   {cdrReport.mime && (
                     <span>
@@ -928,7 +931,7 @@ export function FileInspector({
                     </span>
                   )}
                 </div>
-                <span className="text-[var(--color-ink)]">
+                <span className="font-medium text-[var(--color-ink)]">
                   {cdrReport.disarmed_items.length}{' '}
                   {cdrReport.disarmed_items.length === 1
                     ? 'active element'
@@ -941,12 +944,12 @@ export function FileInspector({
             {/* Neutralized Elements Ledger Table */}
             {cdrReport.disarmed_items.length > 0 ? (
               <div className="rounded-[4px] border border-[var(--color-rule)] overflow-hidden">
-                <div className="px-3.5 py-2 bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                <div className="px-3.5 py-2 bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
                   Neutralized Elements ({cdrReport.disarmed_items.length})
                 </div>
                 <div className="overflow-x-auto max-h-[300px]">
                   <table className="w-full text-xs text-left border-collapse">
-                    <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                    <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-wider text-[var(--color-muted)]">
                       <tr>
                         <th className="px-3 py-2 font-medium whitespace-nowrap">Code</th>
                         <th className="px-3 py-2 font-medium whitespace-nowrap">Severity</th>
@@ -962,12 +965,12 @@ export function FileInspector({
                             key={`${item.code}-${item.location}-${idx}`}
                             className="g-row-hover"
                           >
-                            <td className="px-3 py-2 font-mono text-[11px] font-semibold whitespace-nowrap text-[var(--color-ink)]">
+                            <td className="px-3 py-2 text-[11px] font-semibold whitespace-nowrap text-[var(--color-ink)]">
                               {item.code}
                             </td>
                             <td className="px-3 py-2 whitespace-nowrap">
                               <span
-                                className="inline-flex items-center px-1.5 py-0.5 rounded-[3px] border text-[10px] font-mono font-semibold uppercase"
+                                className="inline-flex items-center px-1.5 py-0.5 rounded-[3px] border text-[10px] font-semibold uppercase"
                                 style={{
                                   color: sev.fg,
                                   backgroundColor: sev.bg,
@@ -977,7 +980,7 @@ export function FileInspector({
                                 {item.severity}
                               </span>
                             </td>
-                            <td className="px-3 py-2 font-mono text-[11px] text-[var(--color-ink-2)] whitespace-nowrap">
+                            <td className="px-3 py-2 text-[11px] text-[var(--color-ink-2)] whitespace-nowrap">
                               {item.location}
                             </td>
                             <td className="px-3 py-2 text-[var(--color-ink-2)]">

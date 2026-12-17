@@ -46,7 +46,7 @@ pub fn build_openapi_spec() -> Value {
             { "SessionCookie": [] }
         ],
         "tags": [
-            { "name": "Enterprise CDR", "description": "Policy-driven Content Disarm & Reconstruction (PDF, OOXML, HTML/SVG, JPEG/PNG, Recursive ZIP) and policy management" },
+            { "name": "Enterprise CDR", "description": "Policy-driven pure-Rust Content Disarm & Reconstruction (lopdf PDF, ECMA-376 OOXML, HTML/SVG, pixel-re-encoded JPEG/PNG/GIF/BMP/WebP, Recursive ZIP with manifest & placeholders), permanent item ID catalogue, and policy management" },
             { "name": "Fast-Path Ingress", "description": "Strelka-inspired synchronous scanning with optional inline CDR" },
             { "name": "Submissions", "description": "Asynchronous multi-stage submission pipeline, file trees, and summaries" },
             { "name": "Files & Artifacts", "description": "File inspection, hex viewer, strings extraction, raw/ZIP/disarmed downloads, and hash search" },
@@ -94,11 +94,35 @@ fn system_and_cdr_paths() -> Value {
                 }
             }
         },
+        "/api/v4/cdr/catalogue": {
+            "get": {
+                "tags": ["Enterprise CDR"],
+                "summary": "Retrieve the permanent immutable numeric CDR Item ID catalogue (`1001..9006`)",
+                "responses": {
+                    "200": {
+                        "description": "Array of permanent CDR catalogue entries wrapped in `ApiEnvelope`",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "api_response": {
+                                            "type": "array",
+                                            "items": { "$ref": "#/components/schemas/CdrCatalogueEntry" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/api/v4/cdr/protect": {
             "post": {
                 "tags": ["Enterprise CDR"],
-                "summary": "Synchronously sanitise and rebuild a file under a named CDR policy",
-                "description": "Accepts `multipart/form-data` (`bin` or `file` part) or raw binary body. Supports PDF, OOXML (DOCX/DOCM/XLSX/XLSM/PPTX/PPTM), HTML/SVG, JPEG/PNG, and recursive ZIP archives.",
+                "summary": "Synchronously sanitise and rebuild a file under a named or per-request dynamic CDR policy",
+                "description": "Accepts `multipart/form-data` (`bin` or `file` part, plus optional `policy`, `policy_json`, `format`, `name`) or raw binary body (with optional `X-Gantry-Policy-Json` header). Supports PDF (`lopdf`), OOXML (`quick-xml` ECMA-376 allow-list), HTML/SVG, JPEG/PNG/GIF/BMP/WebP pixel re-encoding, and recursive ZIP archives. Emits `X-Applied-Policy`, `X-Gantry-Result-Code`, `X-Gantry-Result-Label`, and `X-Gantry-CDR-*` headers on all responses.",
                 "parameters": [
                     {
                         "name": "policy",
@@ -109,13 +133,19 @@ fn system_and_cdr_paths() -> Value {
                     {
                         "name": "format",
                         "in": "query",
-                        "description": "Response format: `json` (envelope with report + base64 + XML), `xml` (Glasswall-style `<AnalysisReport>`), or `binary` (reconstructed file bytes, or HTTP 422 JSON report if disallowed)",
+                        "description": "Response format: `json` (envelope with report + base64 + XML), `xml` (structured `<AnalysisReport>`), or `binary` (reconstructed file bytes, or HTTP 422 JSON report if disallowed)",
                         "schema": { "type": "string", "enum": ["json", "xml", "binary"], "default": "json" }
                     },
                     {
                         "name": "name",
                         "in": "query",
                         "description": "Optional filename hint when sending raw request bodies",
+                        "schema": { "type": "string" }
+                    },
+                    {
+                        "name": "X-Gantry-Policy-Json",
+                        "in": "header",
+                        "description": "Optional per-request dynamic CDR policy override (raw JSON or base64-encoded JSON matching `CdrPolicy`)",
                         "schema": { "type": "string" }
                     }
                 ],
@@ -128,6 +158,7 @@ fn system_and_cdr_paths() -> Value {
                                 "properties": {
                                     "bin": { "type": "string", "format": "binary" },
                                     "policy": { "type": "string" },
+                                    "policy_json": { "type": "string", "description": "Per-request dynamic CDR policy JSON override" },
                                     "format": { "type": "string", "enum": ["json", "xml", "binary"] }
                                 }
                             }
@@ -140,6 +171,12 @@ fn system_and_cdr_paths() -> Value {
                 "responses": {
                     "200": {
                         "description": "CDR analysis report (JSON/XML) or reconstructed clean file bytes (binary)",
+                        "headers": {
+                            "X-Applied-Policy": { "description": "Applied policy name and source (`dynamic`, `named`, `default`, `fallback`)", "schema": { "type": "string" } },
+                            "X-Gantry-Result-Code": { "description": "Standardized numeric processing result code (`0`, `15`, `23`, `30`, `31`, `48`, `60`, `74`, etc.)", "schema": { "type": "integer" } },
+                            "X-Gantry-Result-Label": { "description": "Human-readable processing result label", "schema": { "type": "string" } },
+                            "X-Gantry-CDR-Outcome": { "description": "CDR outcome (`clean`, `sanitised`, `disallowed`, `unsupported`)", "schema": { "type": "string" } }
+                        },
                         "content": {
                             "application/json": {
                                 "schema": { "$ref": "#/components/schemas/CdrProtectEnvelope" }
@@ -515,7 +552,7 @@ fn catalog_sink_worker_mcp_paths() -> Value {
         "/api/v4/mcp": {
             "post": {
                 "tags": ["MCP"],
-                "summary": "Model Context Protocol (MCP) JSON-RPC 2.0 endpoint (16 tools including CDR policy & protect)",
+                "summary": "Model Context Protocol (MCP) JSON-RPC 2.0 endpoint (17 tools including CDR policy, catalogue & protect)",
                 "requestBody": {
                     "required": true,
                     "content": {
@@ -580,14 +617,36 @@ fn component_schemas() -> Value {
             "type": "string",
             "enum": ["clean", "sanitised", "disallowed", "unsupported"]
         },
+        "CdrCatalogueEntry": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer" },
+                "code": { "type": "string" },
+                "category": { "type": "string" },
+                "risk_level": { "type": "string" },
+                "description": { "type": "string" }
+            }
+        },
+        "SysPolicyLimits": {
+            "type": "object",
+            "properties": {
+                "max_input_bytes": { "type": "integer" },
+                "max_stream_bytes": { "type": "integer" },
+                "max_object_count": { "type": "integer" },
+                "max_expansion_ratio": { "type": "number" },
+                "timeout_secs": { "type": "integer" }
+            }
+        },
         "CdrPolicy": {
             "type": "object",
             "required": ["name", "pdf", "ooxml", "html_svg", "image", "archive"],
             "properties": {
+                "schema_version": { "type": "integer", "default": 1 },
                 "name": { "type": "string" },
                 "description": { "type": "string" },
                 "is_builtin": { "type": "boolean" },
                 "updated_at": { "type": "string", "format": "date-time" },
+                "sys": { "$ref": "#/components/schemas/SysPolicyLimits" },
                 "pdf": {
                     "type": "object",
                     "properties": {
@@ -596,7 +655,11 @@ fn component_schemas() -> Value {
                         "acroform": { "$ref": "#/components/schemas/PolicyAction" },
                         "embedded_files": { "$ref": "#/components/schemas/PolicyAction" },
                         "external_links": { "$ref": "#/components/schemas/PolicyAction" },
-                        "metadata": { "$ref": "#/components/schemas/PolicyAction" }
+                        "internal_hyperlinks": { "$ref": "#/components/schemas/PolicyAction" },
+                        "embedded_images": { "$ref": "#/components/schemas/PolicyAction" },
+                        "metadata": { "$ref": "#/components/schemas/PolicyAction" },
+                        "digital_signatures": { "$ref": "#/components/schemas/PolicyAction" },
+                        "value_outside_reasonable_limits": { "$ref": "#/components/schemas/PolicyAction" }
                     }
                 },
                 "ooxml": {
@@ -606,8 +669,16 @@ fn component_schemas() -> Value {
                         "activex": { "$ref": "#/components/schemas/PolicyAction" },
                         "embedded_files": { "$ref": "#/components/schemas/PolicyAction" },
                         "external_links": { "$ref": "#/components/schemas/PolicyAction" },
+                        "internal_hyperlinks": { "$ref": "#/components/schemas/PolicyAction" },
                         "dde_connections": { "$ref": "#/components/schemas/PolicyAction" },
-                        "metadata": { "$ref": "#/components/schemas/PolicyAction" }
+                        "metadata": { "$ref": "#/components/schemas/PolicyAction" },
+                        "embedded_images": { "$ref": "#/components/schemas/PolicyAction" },
+                        "review_comments": { "$ref": "#/components/schemas/PolicyAction" },
+                        "tracked_changes": { "$ref": "#/components/schemas/PolicyAction" },
+                        "hidden_data": { "$ref": "#/components/schemas/PolicyAction" },
+                        "digital_signatures": { "$ref": "#/components/schemas/PolicyAction" },
+                        "field_codes": { "$ref": "#/components/schemas/PolicyAction" },
+                        "embedded_fonts": { "$ref": "#/components/schemas/PolicyAction" }
                     }
                 },
                 "html_svg": {
@@ -634,7 +705,12 @@ fn component_schemas() -> Value {
                         "max_depth": { "type": "integer" },
                         "max_files": { "type": "integer" },
                         "on_disallowed_member": { "$ref": "#/components/schemas/PolicyAction" },
-                        "strip_executables": { "$ref": "#/components/schemas/PolicyAction" }
+                        "strip_executables": { "$ref": "#/components/schemas/PolicyAction" },
+                        "unsafe_entry_paths": { "$ref": "#/components/schemas/PolicyAction" },
+                        "max_uncompressed_bytes": { "type": "integer" },
+                        "max_nested_archives": { "type": "integer" },
+                        "write_manifest": { "type": "boolean" },
+                        "write_placeholders": { "type": "boolean" }
                     }
                 }
             }
@@ -642,12 +718,43 @@ fn component_schemas() -> Value {
         "CdrReportItem": {
             "type": "object",
             "properties": {
+                "item_id": { "type": "integer" },
                 "code": { "type": "string" },
                 "category": { "type": "string" },
                 "location": { "type": "string" },
                 "description": { "type": "string" },
                 "risk_level": { "type": "string" },
-                "action_taken": { "type": "string" }
+                "action_taken": { "type": "string" },
+                "instance_count": { "type": "integer" }
+            }
+        },
+        "ArchiveManifest": {
+            "type": "object",
+            "properties": {
+                "rebuilt": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "filename": { "type": "string" },
+                            "original_filename": { "type": "string" },
+                            "outcome": { "$ref": "#/components/schemas/CdrOutcome" },
+                            "reason": { "type": ["string", "null"] }
+                        }
+                    }
+                },
+                "failed": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "filename": { "type": "string" },
+                            "original_filename": { "type": "string" },
+                            "outcome": { "$ref": "#/components/schemas/CdrOutcome" },
+                            "reason": { "type": ["string", "null"] }
+                        }
+                    }
+                }
             }
         },
         "ArchiveMemberReport": {
@@ -666,6 +773,11 @@ fn component_schemas() -> Value {
             "properties": {
                 "outcome": { "$ref": "#/components/schemas/CdrOutcome" },
                 "policy_name": { "type": "string" },
+                "applied_policy_source": { "type": "string" },
+                "result_code": { "type": "integer" },
+                "result_label": { "type": "string" },
+                "complexity_level": { "type": "number" },
+                "file_type_detection_method": { "type": "string" },
                 "engine": { "type": "string" },
                 "file_type": { "type": "string" },
                 "original_filename": { "type": "string" },
@@ -678,9 +790,11 @@ fn component_schemas() -> Value {
                 "elapsed_ms": { "type": "integer" },
                 "content_items": { "type": "array", "items": { "$ref": "#/components/schemas/CdrReportItem" } },
                 "sanitisation_items": { "type": "array", "items": { "$ref": "#/components/schemas/CdrReportItem" } },
+                "allowed_items": { "type": "array", "items": { "$ref": "#/components/schemas/CdrReportItem" } },
                 "remedy_items": { "type": "array", "items": { "$ref": "#/components/schemas/CdrReportItem" } },
                 "issue_items": { "type": "array", "items": { "$ref": "#/components/schemas/CdrReportItem" } },
-                "archive_members": { "type": "array", "items": { "$ref": "#/components/schemas/ArchiveMemberReport" } }
+                "archive_members": { "type": "array", "items": { "$ref": "#/components/schemas/ArchiveMemberReport" } },
+                "archive_manifest": { "oneOf": [{ "$ref": "#/components/schemas/ArchiveManifest" }, { "type": "null" }] }
             }
         },
         "CdrProtectResponse": {

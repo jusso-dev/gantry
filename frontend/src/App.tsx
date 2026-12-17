@@ -29,7 +29,7 @@ function AuthGate() {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[var(--color-paper)] text-[var(--color-ink-2)] gap-3">
         <Loader2 className="w-6 h-6 animate-spin text-[var(--color-accent)]" strokeWidth={1.75} />
-        <span className="font-mono text-xs tracking-wider uppercase text-[var(--color-muted)]">
+        <span className="text-xs font-medium tracking-wider uppercase text-[var(--color-muted)]">
           Connecting to Gantry…
         </span>
       </div>

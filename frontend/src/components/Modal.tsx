@@ -114,7 +114,7 @@ export function SlideOver({
           <div className="min-w-0 flex-1">
             <h2 className="text-sm font-semibold text-[var(--color-ink)] truncate">{title}</h2>
             {subtitle && (
-              <p className="text-xs font-mono text-[var(--color-muted)] mt-0.5 truncate">
+              <p className="text-xs text-[var(--color-muted)] mt-0.5 truncate">
                 {subtitle}
               </p>
             )}

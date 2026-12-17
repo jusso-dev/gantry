@@ -93,7 +93,7 @@ export function AccountPage() {
           <div className="g-panel-header bg-[var(--color-paper-inset)]">
             <div className="flex items-center gap-2">
               <UserIcon className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-              <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
                 Operator Profile
               </h2>
             </div>
@@ -101,7 +101,7 @@ export function AccountPage() {
           <dl className="divide-y divide-[var(--color-rule)] text-xs">
             <div className="flex items-center justify-between px-4 py-2.5">
               <dt className="text-[var(--color-muted)]">Username</dt>
-              <dd className="font-mono font-semibold text-[var(--color-ink)]">{user?.username}</dd>
+              <dd className="font-semibold text-[var(--color-ink)]">{user?.username}</dd>
             </div>
             <div className="flex items-center justify-between px-4 py-2.5">
               <dt className="text-[var(--color-muted)]">Display Name</dt>
@@ -115,7 +115,7 @@ export function AccountPage() {
             </div>
             <div className="flex items-center justify-between px-4 py-2.5">
               <dt className="text-[var(--color-muted)]">Roles</dt>
-              <dd className="font-mono text-[var(--color-ink-2)]">
+              <dd className="text-[var(--color-ink-2)]">
                 {(user?.roles ?? ['user']).join(', ')}
               </dd>
             </div>
@@ -125,13 +125,13 @@ export function AccountPage() {
         {/* Console Theme */}
         <section className="flex flex-col">
           <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
               Console Theme
             </h2>
           </div>
           <div className="p-4 flex-1 flex flex-col justify-between gap-4">
             <p className="text-xs text-[var(--color-muted)] leading-relaxed">
-              Choose between the default warm iron-charcoal dark workbench or warm archival paper light mode.
+              Choose between the Light Executive alabaster portal or the Midnight Marine dark workbench.
             </p>
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -168,11 +168,11 @@ export function AccountPage() {
         <div className="g-panel-header bg-[var(--color-paper-inset)]">
           <div className="flex items-center gap-2">
             <KeyRound className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
               API Keys
             </h2>
           </div>
-          <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+          <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
             {apiKeys.length} active
           </span>
         </div>
@@ -195,7 +195,7 @@ export function AccountPage() {
                 value={keyName}
                 onChange={(e) => setKeyName(e.target.value)}
                 placeholder="e.g. mcp_agent_key"
-                className="g-input font-mono text-xs"
+                className="g-input text-xs"
               />
             </div>
             <div>
@@ -208,7 +208,7 @@ export function AccountPage() {
                   return (
                     <label
                       key={perm}
-                      className={`inline-flex items-center justify-center h-9 w-9 rounded-[var(--radius-sm)] border text-xs font-mono font-semibold cursor-pointer select-none transition-colors duration-[140ms] ${
+                      className={`inline-flex items-center justify-center h-9 w-9 rounded-[var(--radius-sm)] border text-xs font-semibold cursor-pointer select-none transition-colors duration-[140ms] ${
                         active
                           ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)]'
                           : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)] hover:text-[var(--color-ink)]'
@@ -236,7 +236,7 @@ export function AccountPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
                 <th className="px-4 py-2 font-medium">Key Name</th>
                 <th className="px-4 py-2 font-medium">ACL</th>
                 <th className="px-4 py-2 font-medium text-right">Revoke</th>
@@ -245,7 +245,7 @@ export function AccountPage() {
             <tbody className="divide-y divide-[var(--color-rule)]">
               {apiKeys.map(([name, rec]) => (
                 <tr key={name} className="g-row-hover">
-                  <td className="px-4 py-2.5 align-middle font-mono font-semibold text-[var(--color-ink)]">
+                  <td className="px-4 py-2.5 align-middle font-semibold text-[var(--color-ink)]">
                     {name}
                   </td>
                   <td className="px-4 py-2.5 align-middle">
@@ -253,7 +253,7 @@ export function AccountPage() {
                       {(rec.acl ?? []).map((p) => (
                         <span
                           key={p}
-                          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-mono text-[10px]"
+                          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-semibold text-[10px]"
                         >
                           {p}
                         </span>

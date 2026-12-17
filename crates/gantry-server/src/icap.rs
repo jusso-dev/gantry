@@ -261,8 +261,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     // If there is no encapsulated body (null-body) or empty body, pass through as clean.
     let Some(body) = encapsulated.body else {
         metrics.clean_count.fetch_add(1, Ordering::Relaxed);
+        let default_src = if policy_name.eq_ignore_ascii_case("default") {
+            "default"
+        } else {
+            "named"
+        };
         if allow_204 {
-            write_204(writer, "passthrough", policy_name).await?;
+            write_204(writer, "passthrough", policy_name, default_src, 0).await?;
         } else {
             let hdr = target_hdr_bytes.unwrap_or_default();
             let resp = format!(
@@ -270,8 +275,11 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                  ISTag: {ICAP_ISTAG}\r\n\
                  X-Gantry-CDR-Outcome: clean\r\n\
                  X-Gantry-CDR-Policy: {}\r\n\
+                 X-Applied-Policy: {} ({default_src})\r\n\
+                 X-Gantry-Result-Code: 0\r\n\
                  Encapsulated: {target_hdr_tag}=0, null-body={}\r\n\
                  \r\n",
+                sanitize_header_value(policy_name),
                 sanitize_header_value(policy_name),
                 hdr.len()
             );
@@ -284,8 +292,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
 
     if body.is_empty() {
         metrics.clean_count.fetch_add(1, Ordering::Relaxed);
+        let default_src = if policy_name.eq_ignore_ascii_case("default") {
+            "default"
+        } else {
+            "named"
+        };
         if allow_204 {
-            write_204(writer, "passthrough", policy_name).await?;
+            write_204(writer, "passthrough", policy_name, default_src, 0).await?;
         } else {
             let hdr = target_hdr_bytes.unwrap_or_default();
             let resp = format!(
@@ -293,8 +306,11 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                  ISTag: {ICAP_ISTAG}\r\n\
                  X-Gantry-CDR-Outcome: clean\r\n\
                  X-Gantry-CDR-Policy: {}\r\n\
+                 X-Applied-Policy: {} ({default_src})\r\n\
+                 X-Gantry-Result-Code: 0\r\n\
                  Encapsulated: {target_hdr_tag}=0, {target_body_tag}={}\r\n\
                  \r\n",
+                sanitize_header_value(policy_name),
                 sanitize_header_value(policy_name),
                 hdr.len()
             );
@@ -306,12 +322,18 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         return Ok(());
     }
 
-    let policy = storage
-        .db
-        .get_cdr_policy(policy_name)
-        .ok()
-        .flatten()
-        .unwrap_or_else(CdrPolicy::preset_default);
+    let (policy, policy_source): (CdrPolicy, &'static str) =
+        match storage.db.get_cdr_policy(policy_name).ok().flatten() {
+            Some(found) => {
+                let src = if policy_name.eq_ignore_ascii_case("default") {
+                    "default"
+                } else {
+                    "named"
+                };
+                (found, src)
+            }
+            None => (CdrPolicy::preset_default(), "fallback"),
+        };
 
     let filename = infer_filename_from_http(
         encapsulated.req_hdr.as_deref(),
@@ -334,7 +356,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     })
     .await;
 
-    let (report, sanitized_opt) = match cdr_res {
+    let (mut report, sanitized_opt) = match cdr_res {
         Ok(res) => res,
         Err(err) => {
             metrics.errors_count.fetch_add(1, Ordering::Relaxed);
@@ -343,12 +365,26 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
             return Ok(());
         }
     };
+    report.applied_policy_source = policy_source.to_string();
+
+    let applied_policy_hdr = format!(
+        "{} ({})",
+        sanitize_header_value(&report.policy_name),
+        sanitize_header_value(&report.applied_policy_source)
+    );
 
     match report.outcome {
         CdrOutcome::Clean | CdrOutcome::Unsupported => {
             metrics.clean_count.fetch_add(1, Ordering::Relaxed);
             if allow_204 {
-                write_204(writer, &report.engine, &report.policy_name).await?;
+                write_204(
+                    writer,
+                    &report.engine,
+                    &report.policy_name,
+                    &report.applied_policy_source,
+                    report.result_code,
+                )
+                .await?;
             } else {
                 let hdr = target_hdr_bytes.unwrap_or_else(|| {
                     if is_respmod {
@@ -363,10 +399,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                      X-Gantry-CDR-Outcome: clean\r\n\
                      X-Gantry-CDR-Engine: {}\r\n\
                      X-Gantry-CDR-Policy: {}\r\n\
+                     X-Applied-Policy: {applied_policy_hdr}\r\n\
+                     X-Gantry-Result-Code: {}\r\n\
                      Encapsulated: {target_hdr_tag}=0, {target_body_tag}={}\r\n\
                      \r\n",
                     sanitize_header_value(&report.engine),
                     sanitize_header_value(&report.policy_name),
+                    report.result_code,
                     hdr.len()
                 );
                 writer.write_all(icap_hdr.as_bytes()).await?;
@@ -395,11 +434,14 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                  X-Gantry-CDR-Outcome: sanitised\r\n\
                  X-Gantry-CDR-Engine: {}\r\n\
                  X-Gantry-CDR-Policy: {}\r\n\
+                 X-Applied-Policy: {applied_policy_hdr}\r\n\
+                 X-Gantry-Result-Code: {}\r\n\
                  X-Gantry-CDR-Sanitised-Count: {sanitised_count}\r\n\
                  Encapsulated: {target_hdr_tag}=0, {target_body_tag}={}\r\n\
                  \r\n",
                 sanitize_header_value(&report.engine),
                 sanitize_header_value(&report.policy_name),
+                report.result_code,
                 rewritten_hdr.len()
             );
 
@@ -416,11 +458,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                 .iter()
                 .map(|item| {
                     json!({
+                        "item_id": item.item_id,
                         "code": item.code,
                         "category": item.category,
                         "location": item.location,
                         "description": item.description,
                         "risk_level": item.risk_level,
+                        "instance_count": item.instance_count,
                     })
                 })
                 .collect();
@@ -432,7 +476,10 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                     report.original_filename, report.policy_name
                 ),
                 "outcome": "disallowed",
+                "result_code": report.result_code,
+                "result_label": report.result_label,
                 "policy": report.policy_name,
+                "applied_policy_source": report.applied_policy_source,
                 "engine": report.engine,
                 "filename": report.original_filename,
                 "issues": reasons,
@@ -447,10 +494,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                  X-Gantry-CDR-Outcome: disallowed\r\n\
                  X-Gantry-CDR-Engine: {}\r\n\
                  X-Gantry-CDR-Policy: {}\r\n\
+                 X-Applied-Policy: {applied_policy_hdr}\r\n\
+                 X-Gantry-Result-Code: {}\r\n\
                  \r\n",
                 block_body.len(),
                 sanitize_header_value(&report.engine),
                 sanitize_header_value(&report.policy_name),
+                report.result_code,
             );
 
             let icap_hdr = format!(
@@ -460,10 +510,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                  X-Gantry-CDR-Outcome: disallowed\r\n\
                  X-Gantry-CDR-Engine: {}\r\n\
                  X-Gantry-CDR-Policy: {}\r\n\
+                 X-Applied-Policy: {applied_policy_hdr}\r\n\
+                 X-Gantry-Result-Code: {}\r\n\
                  Encapsulated: res-hdr=0, res-body={}\r\n\
                  \r\n",
                 sanitize_header_value(&report.engine),
                 sanitize_header_value(&report.policy_name),
+                report.result_code,
                 http_403_hdr.len(),
             );
 
@@ -481,6 +534,8 @@ async fn write_204<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     engine: &str,
     policy_name: &str,
+    policy_source: &str,
+    result_code: u16,
 ) -> anyhow::Result<()> {
     let resp = format!(
         "ICAP/1.0 204 No Modifications Needed\r\n\
@@ -488,10 +543,14 @@ async fn write_204<W: AsyncWriteExt + Unpin>(
          X-Gantry-CDR-Outcome: clean\r\n\
          X-Gantry-CDR-Engine: {}\r\n\
          X-Gantry-CDR-Policy: {}\r\n\
+         X-Applied-Policy: {} ({})\r\n\
+         X-Gantry-Result-Code: {result_code}\r\n\
          Encapsulated: null-body=0\r\n\
          \r\n",
         sanitize_header_value(engine),
         sanitize_header_value(policy_name),
+        sanitize_header_value(policy_name),
+        sanitize_header_value(policy_source),
     );
     writer.write_all(resp.as_bytes()).await?;
     writer.flush().await?;
@@ -964,6 +1023,8 @@ fn rewrite_http_headers(raw_hdr: &[u8], new_len: usize, report: &CdrAnalysisRepo
                     | "x-gantry-cdr-engine"
                     | "x-gantry-cdr-policy"
                     | "x-gantry-cdr-sanitised-count"
+                    | "x-applied-policy"
+                    | "x-gantry-result-code"
             ) {
                 continue;
             }
@@ -982,6 +1043,12 @@ fn rewrite_http_headers(raw_hdr: &[u8], new_len: usize, report: &CdrAnalysisRepo
         "X-Gantry-CDR-Policy: {}\r\n",
         sanitize_header_value(&report.policy_name)
     ));
+    out.push_str(&format!(
+        "X-Applied-Policy: {} ({})\r\n",
+        sanitize_header_value(&report.policy_name),
+        sanitize_header_value(&report.applied_policy_source)
+    ));
+    out.push_str(&format!("X-Gantry-Result-Code: {}\r\n", report.result_code));
     out.push_str(&format!(
         "X-Gantry-CDR-Sanitised-Count: {}\r\n",
         report.sanitisation_items.len()

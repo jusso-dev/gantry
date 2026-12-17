@@ -275,70 +275,70 @@ export function AlertsPage() {
       {/* Compact Hairline-Divided Alert Telemetry Strip */}
       <div className="g-surface grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)]">
         <div className="md:col-span-2 px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
             Total
           </div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-[var(--color-ink)] mt-0.5">
+          <div className="text-2xl font-bold tabular-nums text-[var(--color-ink)] mt-0.5">
             {(stats?.total ?? total).toLocaleString()}
           </div>
         </div>
 
         <div className="md:col-span-4 px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
             By Status
           </div>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
             {statusEntries.map(([k, v]) => (
               <span
                 key={k}
-                className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] font-mono text-[10px] tabular-nums text-[var(--color-ink-2)]"
+                className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium tabular-nums text-[var(--color-ink-2)]"
               >
                 <span>{k}</span>
                 <span className="font-semibold text-[var(--color-ink)]">{v}</span>
               </span>
             ))}
             {statusEntries.length === 0 && (
-              <span className="font-mono text-xs text-[var(--color-muted)]">—</span>
+              <span className="text-xs text-[var(--color-muted)]">—</span>
             )}
           </div>
         </div>
 
         <div className="md:col-span-3 px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
             By Priority
           </div>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
             {priorityEntries.map(([k, v]) => (
               <span
                 key={k}
-                className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] tabular-nums ${priorityBadgeClass(k)}`}
+                className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-medium tabular-nums ${priorityBadgeClass(k)}`}
               >
                 <span>{k}</span>
                 <span className="font-semibold">{v}</span>
               </span>
             ))}
             {priorityEntries.length === 0 && (
-              <span className="font-mono text-xs text-[var(--color-muted)]">—</span>
+              <span className="text-xs text-[var(--color-muted)]">—</span>
             )}
           </div>
         </div>
 
         <div className="md:col-span-3 px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
             By Verdict
           </div>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
             {verdictEntries.map(([k, v]) => (
               <span
                 key={k}
-                className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] font-mono text-[10px] tabular-nums text-[var(--color-ink-2)]"
+                className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium tabular-nums text-[var(--color-ink-2)]"
               >
                 <span className="uppercase">{k}</span>
                 <span className="font-semibold text-[var(--color-ink)]">{v}</span>
               </span>
             ))}
             {verdictEntries.length === 0 && (
-              <span className="font-mono text-xs text-[var(--color-muted)]">—</span>
+              <span className="text-xs text-[var(--color-muted)]">—</span>
             )}
           </div>
         </div>
@@ -369,7 +369,7 @@ export function AlertsPage() {
         <select
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
-          className="g-input w-auto! min-w-[136px] font-mono text-xs"
+          className="g-input w-auto! min-w-[136px] text-xs"
         >
           <option value="">All Statuses</option>
           {STATUSES.map((s) => (
@@ -382,7 +382,7 @@ export function AlertsPage() {
         <select
           value={priorityFilter}
           onChange={(e) => setPriorityFilter(e.target.value)}
-          className="g-input w-auto! min-w-[136px] font-mono text-xs"
+          className="g-input w-auto! min-w-[136px] text-xs"
         >
           <option value="">All Priorities</option>
           {PRIORITIES.map((p) => (
@@ -395,7 +395,7 @@ export function AlertsPage() {
         <select
           value={verdictFilter}
           onChange={(e) => setVerdictFilter(e.target.value)}
-          className="g-input w-auto! min-w-[130px] font-mono text-xs"
+          className="g-input w-auto! min-w-[130px] text-xs"
         >
           <option value="">All Verdicts</option>
           <option value="malicious">Malicious</option>
@@ -408,7 +408,7 @@ export function AlertsPage() {
       {/* Inline Batch Action Bar */}
       {selectedIds.size > 0 && (
         <div className="rounded-[var(--radius-sm)] border border-[var(--color-accent)] bg-[var(--color-accent-soft)] px-3.5 py-2 flex flex-wrap items-center gap-2 text-xs">
-          <span className="font-mono font-semibold tabular-nums text-[var(--color-accent)] mr-1">
+          <span className="font-semibold tabular-nums text-[var(--color-accent)] mr-1">
             {selectedIds.size} selected
           </span>
 
@@ -418,7 +418,7 @@ export function AlertsPage() {
               if (e.target.value) void runBatch('status', e.target.value);
               e.target.value = '';
             }}
-            className="g-input h-8! w-auto! font-mono text-xs"
+            className="g-input h-8! w-auto! text-xs"
           >
             <option value="">Set Status…</option>
             {STATUSES.map((s) => (
@@ -434,7 +434,7 @@ export function AlertsPage() {
               if (e.target.value) void runBatch('priority', e.target.value);
               e.target.value = '';
             }}
-            className="g-input h-8! w-auto! font-mono text-xs"
+            className="g-input h-8! w-auto! text-xs"
           >
             <option value="">Set Priority…</option>
             {PRIORITIES.map((p) => (
@@ -450,7 +450,7 @@ export function AlertsPage() {
               value={batchLabel}
               onChange={(e) => setBatchLabel(e.target.value)}
               placeholder="Add label…"
-              className="g-input h-8! w-36! font-mono text-xs"
+              className="g-input h-8! w-36! text-xs"
             />
             <button
               type="button"
@@ -485,7 +485,7 @@ export function AlertsPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
                 <th className="px-3 py-2.5 w-9">
                   <input
                     type="checkbox"
@@ -544,7 +544,7 @@ export function AlertsPage() {
                         {(al.labels ?? []).slice(0, 4).map((lbl) => (
                           <span
                             key={lbl}
-                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-mono text-[10px] leading-none"
+                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] text-[10px] font-medium leading-none"
                           >
                             {lbl}
                           </span>
@@ -553,22 +553,22 @@ export function AlertsPage() {
                     </td>
                     <td className="px-3 py-2.5 align-middle whitespace-nowrap">
                       <span
-                        className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold uppercase ${priorityBadgeClass(al.priority)}`}
+                        className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${priorityBadgeClass(al.priority)}`}
                       >
                         {al.priority || 'UNSET'}
                       </span>
                     </td>
                     <td className="px-3 py-2.5 align-middle whitespace-nowrap">
                       <span
-                        className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold uppercase ${statusBadgeClass(al.status)}`}
+                        className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${statusBadgeClass(al.status)}`}
                       >
                         {al.status || 'ASSESS'}
                       </span>
                     </td>
-                    <td className="px-3 py-2.5 align-middle font-mono text-[var(--color-ink-2)] whitespace-nowrap">
+                    <td className="px-3 py-2.5 align-middle text-[var(--color-ink-2)] whitespace-nowrap">
                       {al.owner || '—'}
                     </td>
-                    <td className="px-3 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
+                    <td className="px-3 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                       {formatRelativeTime(al.reporting_ts || al.ts)}
                     </td>
                   </tr>
@@ -624,7 +624,7 @@ export function AlertsPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
+                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
                     Status
                   </label>
                   <select
@@ -632,7 +632,7 @@ export function AlertsPage() {
                     onChange={(e) =>
                       void handleSetStatus(activeAlert.alert_id, e.target.value as AlertStatus)
                     }
-                    className="g-input font-mono text-xs"
+                    className="g-input text-xs"
                   >
                     {STATUSES.map((s) => (
                       <option key={s} value={s}>
@@ -642,7 +642,7 @@ export function AlertsPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="block font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
+                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
                     Priority
                   </label>
                   <select
@@ -650,7 +650,7 @@ export function AlertsPage() {
                     onChange={(e) =>
                       void handleSetPriority(activeAlert.alert_id, e.target.value as AlertPriority)
                     }
-                    className="g-input font-mono text-xs"
+                    className="g-input text-xs"
                   >
                     {PRIORITIES.map((p) => (
                       <option key={p} value={p}>
@@ -662,13 +662,13 @@ export function AlertsPage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)] mr-auto">
+                <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mr-auto">
                   Analyst Verdict Vote
                 </span>
                 <button
                   type="button"
                   onClick={() => void handleVote(activeAlert.alert_id, 'malicious')}
-                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] font-mono text-xs font-semibold tabular-nums cursor-pointer transition-colors duration-[140ms] hover:bg-[var(--verdict-critical-rule)] whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] text-xs font-semibold tabular-nums cursor-pointer transition-colors duration-[140ms] hover:bg-[var(--verdict-critical-rule)] whitespace-nowrap"
                 >
                   <Bug className="w-3.5 h-3.5" strokeWidth={1.75} />
                   Malicious ({getMaliciousVotes(activeAlert).length})
@@ -676,7 +676,7 @@ export function AlertsPage() {
                 <button
                   type="button"
                   onClick={() => void handleVote(activeAlert.alert_id, 'non_malicious')}
-                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[var(--radius-sm)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] font-mono text-xs font-semibold tabular-nums cursor-pointer transition-colors duration-[140ms] hover:bg-[var(--verdict-safe-rule)] whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[var(--radius-sm)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] text-xs font-semibold tabular-nums cursor-pointer transition-colors duration-[140ms] hover:bg-[var(--verdict-safe-rule)] whitespace-nowrap"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                   Non-Malicious ({getNonMaliciousVotes(activeAlert).length})
@@ -686,7 +686,7 @@ export function AlertsPage() {
 
             {/* Section 2: Labels */}
             <section className="py-5 space-y-2.5">
-              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)] flex items-center gap-1.5">
+              <h3 className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)] flex items-center gap-1.5">
                 <TagIcon className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
                 Labels
               </h3>
@@ -695,7 +695,7 @@ export function AlertsPage() {
                   {(activeAlert.labels ?? []).map((lbl) => (
                     <span
                       key={lbl}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-ink)] font-mono text-[11px]"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-ink)] text-[11px] font-medium"
                     >
                       {lbl}
                       <button
@@ -722,7 +722,7 @@ export function AlertsPage() {
                   value={newLabel}
                   onChange={(e) => setNewLabel(e.target.value)}
                   placeholder="Add label (e.g. PHISHING, RANSOMWARE)…"
-                  className="g-input flex-1 font-mono text-xs"
+                  className="g-input flex-1 text-xs"
                 />
                 <button type="submit" className="g-btn-primary">
                   <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -733,15 +733,15 @@ export function AlertsPage() {
 
             {/* Section 3: File Hashes & Info */}
             <section className="py-5 space-y-2.5">
-              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
+              <h3 className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
                 File Hashes & Metadata
               </h3>
               <div className="g-surface-inset divide-y divide-[var(--color-rule)]">
                 <div className="flex items-center justify-between gap-2 px-3 py-2">
-                  <span className="font-mono text-[10px] uppercase text-[var(--color-muted)]">
+                  <span className="text-[10px] font-semibold uppercase text-[var(--color-muted)]">
                     Type / Size
                   </span>
-                  <span className="font-mono text-[11px] tabular-nums text-[var(--color-ink)]">
+                  <span className="text-[11px] font-medium tabular-nums text-[var(--color-ink)]">
                     {activeAlert.file?.file_type || activeAlert.file?.type || 'unknown'} ·{' '}
                     {bytesToSize(activeAlert.file?.size)}
                   </span>
@@ -750,7 +750,7 @@ export function AlertsPage() {
                   (h) =>
                     activeAlert.file?.[h] && (
                       <div key={h} className="flex items-center justify-between gap-2 px-3 py-2">
-                        <span className="font-mono text-[10px] uppercase text-[var(--color-muted)] shrink-0">
+                        <span className="text-[10px] font-semibold uppercase text-[var(--color-muted)] shrink-0">
                           {h}
                         </span>
                         <span className="font-mono text-[11px] text-[var(--color-ink)] truncate flex-1 text-right">
@@ -766,7 +766,7 @@ export function AlertsPage() {
             {/* Section 4: Attribution / YARA / ATT&CK / Heuristics / Behaviors / Network */}
             {activeAlert.al && (
               <section className="py-5 space-y-3">
-                <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
+                <h3 className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
                   Indicators & Detections
                 </h3>
                 {(
@@ -852,7 +852,7 @@ export function AlertsPage() {
                         {Array.from(new Set(group.items)).map((val) => (
                           <span
                             key={val}
-                            className={`px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[11px] break-all ${group.chipClass}`}
+                            className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[11px] break-all ${group.chipClass}`}
                           >
                             {val}
                           </span>
@@ -865,7 +865,7 @@ export function AlertsPage() {
 
             {/* Section 5: Event Audit Log */}
             <section className="pt-5 space-y-2.5">
-              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
+              <h3 className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
                 Event Audit Log
               </h3>
               {activeAlert.events && activeAlert.events.length > 0 ? (
@@ -877,7 +877,7 @@ export function AlertsPage() {
                           {ev.entity_name || ev.entity_id || 'system'}
                           {ev.action ? ` — ${ev.action}` : ''}
                         </span>
-                        <span className="font-mono text-[10px] tabular-nums text-[var(--color-muted)] whitespace-nowrap">
+                        <span className="text-[10px] tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                           {formatTimestamp(ev.ts)}
                         </span>
                       </div>

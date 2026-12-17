@@ -106,7 +106,7 @@ export function ServicesPage() {
         </div>
         <div className="flex items-center gap-3">
           {services.length > 0 && (
-            <span className="font-mono text-xs tabular-nums text-[var(--color-muted)]">
+            <span className="text-xs tabular-nums text-[var(--color-muted)]">
               <span className="font-semibold text-[var(--color-ink)]">{enabledCount}</span> /{' '}
               {services.length} enabled
             </span>
@@ -128,15 +128,15 @@ export function ServicesPage() {
           <section key={group.stage} className="g-surface overflow-hidden">
             <div className="g-panel-header bg-[var(--color-paper-inset)]">
               <div className="flex items-center gap-2.5 min-w-0">
-                <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--color-accent)]">
+                <span className="text-[11px] font-semibold uppercase tracking-[0.08em] tabular-nums text-[var(--color-accent)]">
                   STAGE {group.stageNumber}
                 </span>
                 <span className="text-[var(--color-rule-strong)]">·</span>
-                <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.08em] text-[var(--color-ink)]">
+                <h2 className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--color-ink)]">
                   {group.stage}
                 </h2>
               </div>
-              <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)] whitespace-nowrap">
+              <span className="text-[11px] tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                 {stageEnabled} / {group.items.length} active
               </span>
             </div>
@@ -178,13 +178,13 @@ export function ServicesPage() {
                             >
                               {svc.name}
                             </span>
-                            <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                            <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                               v{svc.version}
                             </span>
                             {svc.is_external && (
                               <span
                                 title="External worker service"
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] font-mono text-[10px] uppercase"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-[10px] font-semibold uppercase"
                               >
                                 <Globe className="w-3 h-3" strokeWidth={1.75} />
                                 Ext
@@ -206,9 +206,9 @@ export function ServicesPage() {
                         </td>
 
                         <td className="px-4 py-3 align-middle max-w-[240px]">
-                          <div className="flex items-center gap-2 font-mono text-[11px]">
+                          <div className="flex items-center gap-2 text-[11px]">
                             <span
-                              className="text-[var(--color-ink-2)] truncate"
+                              className="font-mono text-[var(--color-ink-2)] truncate"
                               title={`accepts: ${svc.accepts || '.*'}${svc.rejects ? ` | rejects: ${svc.rejects}` : ''}`}
                             >
                               {svc.accepts || '.*'}
@@ -228,12 +228,12 @@ export function ServicesPage() {
                           )}
                         </td>
 
-                        <td className="px-4 py-3 align-middle text-right font-mono tabular-nums text-[var(--color-ink)] whitespace-nowrap">
+                        <td className="px-4 py-3 align-middle text-right tabular-nums text-[var(--color-ink)] whitespace-nowrap">
                           {runs.toLocaleString()}
                         </td>
 
                         <td
-                          className={`px-4 py-3 align-middle text-right font-mono tabular-nums whitespace-nowrap ${
+                          className={`px-4 py-3 align-middle text-right tabular-nums whitespace-nowrap ${
                             errors > 0
                               ? 'text-[var(--verdict-critical)] font-semibold'
                               : 'text-[var(--color-muted)]'
@@ -326,7 +326,7 @@ export function ServicesPage() {
               max={600}
               value={timeoutVal}
               onChange={(e) => setTimeoutVal(Number(e.target.value) || 60)}
-              className="g-input font-mono tabular-nums"
+              className="g-input tabular-nums"
             />
           </div>
           <div>

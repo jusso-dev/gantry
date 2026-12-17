@@ -7,6 +7,7 @@ import type {
   AnalysisError,
   AnalysisResult,
   ApiEnvelope,
+  CdrCatalogueEntry,
   CdrPolicy,
   CdrProtectResponse,
   CdrReport,
@@ -420,6 +421,7 @@ export const cdrApi = {
     apiRequest<CdrPolicy>(`/api/v4/cdr/policy/${encodeURIComponent(name)}/reset/`, {
       method: 'POST',
     }),
+  catalogue: () => apiRequest<CdrCatalogueEntry[]>('/api/v4/cdr/catalogue/'),
   protectFile: (file: File, policy = 'default') => {
     const fd = new FormData();
     fd.append('bin', file, file.name);

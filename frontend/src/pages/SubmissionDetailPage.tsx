@@ -157,13 +157,13 @@ function FileTreeRow({
           >
             {displayName}
           </div>
-          <div className="text-[10px] font-mono text-[var(--color-muted)] truncate tabular-nums">
+          <div className="text-[10px] text-[var(--color-muted)] truncate tabular-nums">
             {typeLabel} · {bytesToSize(node.size)}
           </div>
         </div>
 
         <span
-          className="font-mono text-[11px] font-semibold tabular-nums px-1.5 py-0.5 rounded-[3px] border shrink-0 text-right min-w-[2.5rem]"
+          className="text-[11px] font-semibold tabular-nums px-1.5 py-0.5 rounded-[3px] border shrink-0 text-right min-w-[2.5rem]"
           style={{
             color: vStyle.fg,
             backgroundColor: vStyle.bg,
@@ -321,7 +321,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
       <div className="divide-y divide-[var(--color-rule)]">
         {summary.attacks.length > 0 && (
           <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
-            <div className="sm:w-32 shrink-0 text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
+            <div className="sm:w-32 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
               MITRE ATT&CK
             </div>
             <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
@@ -333,7 +333,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
                     key={a.id}
                     type="button"
                     onClick={() => toggleHighlight(key)}
-                    className="px-2 py-0.5 rounded-[3px] border text-[11px] font-mono transition-[background-color,border-color,color] cursor-pointer"
+                    className="px-2 py-0.5 rounded-[3px] border text-[11px] font-medium transition-[background-color,border-color,color] cursor-pointer"
                     style={
                       active
                         ? {
@@ -358,7 +358,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
 
         {summary.heuristics.length > 0 && (
           <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
-            <div className="sm:w-32 shrink-0 text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
+            <div className="sm:w-32 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
               Heuristics
             </div>
             <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
@@ -372,7 +372,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
                     key={h.id}
                     type="button"
                     onClick={() => toggleHighlight(key)}
-                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[3px] border text-[11px] font-mono tabular-nums transition-[background-color,border-color,color] cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[3px] border text-[11px] tabular-nums transition-[background-color,border-color,color] cursor-pointer"
                     style={
                       active
                         ? {
@@ -402,7 +402,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
 
         {summary.tags.length > 0 && (
           <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
-            <div className="sm:w-32 shrink-0 text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
+            <div className="sm:w-32 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
               Extracted IOCs
             </div>
             <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
@@ -413,7 +413,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
                     key={t.key}
                     type="button"
                     onClick={() => toggleHighlight(t.key)}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] border text-[11px] font-mono transition-[background-color,border-color,color] max-w-full cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] border text-[11px] transition-[background-color,border-color,color] max-w-full cursor-pointer"
                     style={
                       active
                         ? {
@@ -437,7 +437,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
                 <button
                   type="button"
                   onClick={() => setShowAllTags((v) => !v)}
-                  className="g-btn-ghost h-6 px-2 text-[11px] font-mono"
+                  className="g-btn-ghost h-6 px-2 text-[11px]"
                 >
                   {showAllTags
                     ? 'Show fewer'
@@ -572,7 +572,7 @@ export function SubmissionDetailPage() {
     return (
       <div className="py-20 flex flex-col items-center justify-center gap-3 text-[var(--color-muted)]">
         <Loader2 className="w-5 h-5 animate-spin" style={{ color: 'var(--color-accent)' }} />
-        <span className="text-xs font-mono">Loading submission {sid}…</span>
+        <span className="text-xs text-[var(--color-muted)]">Loading submission <span className="font-mono">{sid}</span>…</span>
       </div>
     );
   }
@@ -616,7 +616,7 @@ export function SubmissionDetailPage() {
         <header className="g-surface p-4 lg:p-5 space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="flex items-start gap-4 min-w-0 flex-1">
-              {/* Crisp Space Grotesk Score Block */}
+              {/* Crisp Verdict Score Block */}
               <div
                 className="rounded-[4px] border px-3.5 py-2.5 min-w-[120px] text-center shrink-0"
                 style={{
@@ -631,7 +631,7 @@ export function SubmissionDetailPage() {
                 >
                   {sub.max_score}
                 </div>
-                <div className="text-[10px] font-mono uppercase tracking-wider mt-1.5 font-semibold whitespace-nowrap">
+                <div className="text-[10px] uppercase tracking-wider mt-1.5 font-semibold whitespace-nowrap">
                   {vStyle.label}
                 </div>
               </div>
@@ -644,7 +644,7 @@ export function SubmissionDetailPage() {
                   <ClassificationBadge classification={sub.classification} />
                   <SubmissionStateBadge state={sub.state} errorCount={sub.error_count} />
                   {sub.state === 'submitted' && (
-                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[3px] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[11px] font-mono text-[var(--color-ink-2)]">
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[3px] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[11px] font-medium tabular-nums text-[var(--color-ink-2)]">
                       <span
                         className="w-1.5 h-1.5 rounded-full animate-pulse"
                         style={{ backgroundColor: 'var(--color-accent)' }}
@@ -654,11 +654,11 @@ export function SubmissionDetailPage() {
                   )}
                 </div>
 
-                {/* Compact Mono Metadata Row */}
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                {/* Compact Metadata Row */}
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] tabular-nums text-[var(--color-muted)]">
                   <span className="inline-flex items-center gap-1">
                     <span>SID</span>
-                    <span className="text-[var(--color-ink)]">{sub.sid}</span>
+                    <span className="font-mono text-[var(--color-ink)]">{sub.sid}</span>
                     <CopyButton value={sub.sid} />
                   </span>
                   {sub.params?.submitter && (
@@ -746,7 +746,7 @@ export function SubmissionDetailPage() {
                 <FolderTree className="w-3.5 h-3.5 text-[var(--color-muted)]" />
                 File Tree
               </div>
-              <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+              <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                 {fileCount} {fileCount === 1 ? 'file' : 'files'}
               </span>
             </div>

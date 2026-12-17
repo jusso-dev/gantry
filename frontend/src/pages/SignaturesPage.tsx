@@ -190,7 +190,7 @@ export function SignaturesPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">Status (click to toggle)</th>
                 <th className="px-4 py-2.5 font-medium">Rule Name</th>
                 <th className="px-4 py-2.5 font-medium">Source</th>
@@ -208,13 +208,13 @@ export function SignaturesPage() {
                       type="button"
                       onClick={() => void handleCycleStatus(sig)}
                       title="Click to cycle DEPLOYED -> NOISY -> DISABLED"
-                      className={`px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold cursor-pointer transition-opacity duration-[140ms] hover:opacity-80 ${sigStatusClass(sig.status)}`}
+                      className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold cursor-pointer transition-opacity duration-[140ms] hover:opacity-80 ${sigStatusClass(sig.status)}`}
                     >
                       {sig.status}
                     </button>
                   </td>
                   <td className="px-4 py-2.5 align-middle">
-                    <div className="font-mono font-semibold text-[var(--color-ink)]">
+                    <div className="font-semibold text-[var(--color-ink)]">
                       {sig.name}
                     </div>
                     {sig.description && (
@@ -223,16 +223,16 @@ export function SignaturesPage() {
                       </div>
                     )}
                   </td>
-                  <td className="px-4 py-2.5 align-middle font-mono text-[var(--color-ink-2)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle text-[var(--color-ink-2)] whitespace-nowrap">
                     {sig.source}
                   </td>
-                  <td className="px-4 py-2.5 align-middle font-mono uppercase text-[11px] text-[var(--color-muted)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle uppercase text-[11px] text-[var(--color-muted)] whitespace-nowrap">
                     {sig.sig_type || sig.type || 'yara'}
                   </td>
-                  <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-ink)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-ink)] whitespace-nowrap">
                     {(sig.stats?.count ?? 0).toLocaleString()}
                   </td>
-                  <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                     {formatRelativeTime(sig.last_modified)}
                   </td>
                   <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
@@ -308,7 +308,7 @@ export function SignaturesPage() {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Custom_Suspicious_Rule"
-                className="g-input font-mono"
+                className="g-input"
               />
             </div>
             <div>
@@ -319,7 +319,7 @@ export function SignaturesPage() {
                 type="text"
                 value={source}
                 onChange={(e) => setSource(e.target.value)}
-                className="g-input font-mono"
+                className="g-input"
               />
             </div>
             <div>
@@ -329,7 +329,7 @@ export function SignaturesPage() {
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as SignatureStatus)}
-                className="g-input font-mono"
+                className="g-input"
               >
                 <option value="DEPLOYED">DEPLOYED</option>
                 <option value="NOISY">NOISY</option>

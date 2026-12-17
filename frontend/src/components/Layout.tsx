@@ -175,12 +175,12 @@ export function Layout() {
             />
             <div className="flex items-baseline gap-2">
               <span
-                className="font-bold tracking-[0.12em] text-[15px] text-[var(--color-ink)] leading-none"
+                className="font-semibold tracking-[0.06em] text-[15px] text-[var(--color-ink)] leading-none"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
                 GANTRY
               </span>
-              <span className="hidden sm:inline font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--color-teal)]">
+              <span className="hidden sm:inline text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-teal)]">
                 CDR
               </span>
             </div>
@@ -202,7 +202,7 @@ export function Layout() {
               placeholder="Search hashes, submissions, alerts, YARA…"
               className="g-input !h-8 !pl-8 !pr-9 text-xs"
             />
-            <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono leading-none rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]">
+            <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-sans font-medium leading-none rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]">
               /
             </kbd>
           </div>
@@ -240,7 +240,7 @@ export function Layout() {
               onClick={() => setMenuOpen((o) => !o)}
               className="inline-flex items-center gap-2 h-8 pl-1.5 pr-2.5 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] text-xs cursor-pointer whitespace-nowrap"
             >
-              <span className="w-5 h-5 rounded-[var(--radius-xs)] bg-[var(--color-accent-soft)] border border-[var(--color-rule-strong)] text-[var(--color-accent)] font-mono font-semibold text-[10px] flex items-center justify-center uppercase shrink-0">
+              <span className="w-5 h-5 rounded-[var(--radius-xs)] bg-[var(--color-accent-soft)] border border-[var(--color-rule-strong)] text-[var(--color-accent)] font-semibold text-[10px] flex items-center justify-center uppercase shrink-0">
                 {(user?.username || 'OP').slice(0, 2)}
               </span>
               <span className="hidden md:inline font-medium text-[var(--color-ink)] max-w-[110px] truncate">
@@ -254,7 +254,7 @@ export function Layout() {
                   <p className="text-xs font-semibold text-[var(--color-ink)] truncate">
                     {user?.name || user?.username}
                   </p>
-                  <p className="text-[11px] font-mono text-[var(--color-muted)] truncate">
+                  <p className="text-[11px] text-[var(--color-muted)] truncate">
                     @{user?.username} {user?.no_auth ? '· local lab' : ''}
                   </p>
                 </div>
@@ -325,7 +325,7 @@ export function Layout() {
                 className="w-6 h-6 rounded-[var(--radius-sm)] border border-[var(--color-rail-rule)]"
               />
               <span
-                className="font-bold tracking-[0.12em] text-sm text-[var(--color-rail-ink)]"
+                className="font-semibold tracking-[0.06em] text-sm text-[var(--color-rail-ink)]"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
                 GANTRY
@@ -350,7 +350,7 @@ export function Layout() {
               return (
                 <div key={section.label} className="space-y-0.5">
                   {!collapsed && (
-                    <div className="px-2.5 pb-1 text-[10px] font-mono font-semibold uppercase tracking-[0.08em] text-[var(--color-rail-muted)]">
+                    <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-rail-muted)]">
                       {section.label}
                     </div>
                   )}

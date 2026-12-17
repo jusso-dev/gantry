@@ -93,12 +93,12 @@ export function VerdictDonutChart({ data }: { data: VerdictDistributionData }) {
         </svg>
         <div className="absolute inset-0 flex flex-col items-center justify-center">
           <span
-            className="text-2xl font-bold font-mono tabular-nums text-[var(--color-ink)] leading-none"
+            className="text-2xl font-bold tabular-nums text-[var(--color-ink)] leading-none"
             style={{ fontFamily: 'var(--font-display)' }}
           >
             {total}
           </span>
-          <span className="mt-1 text-[9px] font-mono uppercase tracking-[0.16em] text-[var(--color-muted)]">
+          <span className="mt-1 text-[9px] font-medium uppercase tracking-[0.12em] text-[var(--color-muted)]">
             Analyzed
           </span>
         </div>
@@ -117,7 +117,7 @@ export function VerdictDonutChart({ data }: { data: VerdictDistributionData }) {
                   />
                   {seg.label}
                 </span>
-                <span className="font-mono tabular-nums text-[var(--color-ink)] shrink-0">
+                <span className="font-medium tabular-nums text-[var(--color-ink)] shrink-0">
                   {seg.count}{' '}
                   <span className="text-[var(--color-muted)]">({pct}%)</span>
                 </span>
@@ -159,7 +159,7 @@ export function EntropyBar({ entropy }: { entropy?: number | null }) {
           style={{ width: `${pct}%`, backgroundColor: fillColor }}
         />
       </div>
-      <span className="font-mono text-xs tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
+      <span className="text-xs font-medium tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
         {val.toFixed(2)} / 8.0
       </span>
     </div>
@@ -192,7 +192,7 @@ export function ColormapGraph({
 
   return (
     <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+      <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-[var(--color-muted)]">
         <span className="truncate">{label || 'Block Entropy / Metric Profile'}</span>
         <span className="shrink-0">
           {min.toFixed(1)} – {max.toFixed(1)} ({safeValues.length} buckets)

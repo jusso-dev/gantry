@@ -1748,7 +1748,24 @@ endobj\n\
             .map(|i| z_def.by_index(i).unwrap().name().to_string())
             .collect();
         assert!(!names_def.iter().any(|n| n.contains("vbaProject")));
-        assert!(!names_def.iter().any(|n| n.starts_with("docProps/")));
+        // core.xml and app.xml are preserved structurally with private metadata scrubbed via quick-xml
+        {
+            use std::io::Read as _;
+            let mut core_out = String::new();
+            z_def
+                .by_name("docProps/core.xml")
+                .unwrap()
+                .read_to_string(&mut core_out)
+                .unwrap();
+            assert!(!core_out.contains("Alice SecretAuthor"));
+            let mut app_out = String::new();
+            z_def
+                .by_name("docProps/app.xml")
+                .unwrap()
+                .read_to_string(&mut app_out)
+                .unwrap();
+            assert!(!app_out.contains("SecretCorp"));
+        }
 
         // 2. Strict policy (Disallow macros & DDE): returns Disallowed and None bytes
         let (rep_strict, bytes_strict) = protect_bytes(
@@ -1895,10 +1912,8 @@ trailer\n\
         assert!(!jpg_clean.windows(4).any(|w| w == b"Exif"));
         assert!(!jpg_clean.windows(7).any(|w| w == b"Malware"));
         assert!(!jpg_clean.windows(8).any(|w| w == b"POLYGLOT"));
-        // Entropy scan data preserved
-        assert!(jpg_clean
-            .windows(5)
-            .any(|w| w == [0xAA, 0xFF, 0x00, 0xBB, 0xCC]));
+        // Cleanly re-encoded JPEG is valid and decodable
+        assert!(image::load_from_memory(&jpg_clean).is_ok());
         // Re-running CDR on cleaned JPEG yields Clean (idempotent!)
         let (jpg_recheck, _) = protect_bytes(
             &jpg_clean,
@@ -2019,9 +2034,11 @@ trailer\n\
         let clean_zip_bytes = clean_zip_opt.expect("reconstructed clean ZIP");
         let mut clean_zip = zip::ZipArchive::new(Cursor::new(&clean_zip_bytes))
             .expect("output must be a valid ZIP archive");
-        assert_eq!(clean_zip.len(), 3);
+        // 3 rebuilt files + manifest.json
+        assert_eq!(clean_zip.len(), 4);
+        assert!(clean_zip.by_name("manifest.json").is_ok());
 
-        // 1. Inner .docm was renamed to .docx and stripped of VBA + metadata
+        // 1. Inner .docm was renamed to .docx and stripped of VBA + scrubbed metadata
         let mut inner_docx = Vec::new();
         clean_zip
             .by_name("docs/invoice.docx")
@@ -2033,7 +2050,13 @@ trailer\n\
             .map(|i| docx_zip.by_index(i).unwrap().name().to_string())
             .collect();
         assert!(!docx_names.iter().any(|n| n.contains("vbaProject")));
-        assert!(!docx_names.iter().any(|n| n.starts_with("docProps/")));
+        let mut inner_core = String::new();
+        docx_zip
+            .by_name("docProps/core.xml")
+            .unwrap()
+            .read_to_string(&mut inner_core)
+            .unwrap();
+        assert!(!inner_core.contains("Alice SecretAuthor"));
 
         // 2. Inner JPEG was stripped of EXIF, COM, and trailing polyglot
         let mut inner_jpg = Vec::new();

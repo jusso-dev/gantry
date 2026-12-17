@@ -108,7 +108,7 @@ export function SubmissionsPage() {
           <h1 className="text-2xl font-bold tracking-tight text-[var(--color-ink)] leading-tight">
             Submissions
           </h1>
-          <p className="text-xs font-mono tabular-nums text-[var(--color-muted)] mt-1">
+          <p className="text-xs tabular-nums text-[var(--color-muted)] mt-1">
             {total.toLocaleString()} total submissions recorded
           </p>
         </div>
@@ -176,7 +176,7 @@ export function SubmissionsPage() {
 
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
-            <thead className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+            <thead className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-wider text-[var(--color-muted)]">
               <tr>
                 <th className="px-4 py-2.5 font-medium">Verdict</th>
                 <th className="px-4 py-2.5 font-medium">Score</th>
@@ -205,12 +205,12 @@ export function SubmissionsPage() {
                     <div className="font-medium text-[var(--color-ink)] truncate">
                       {sub.params?.description || sub.files?.[0]?.name || sub.sid}
                     </div>
-                    <div className="font-mono text-[10px] text-[var(--color-muted)] flex items-center gap-2 truncate">
-                      <span>{sub.sid}</span>
+                    <div className="text-[10px] text-[var(--color-muted)] flex items-center gap-2 truncate">
+                      <span className="font-mono">{sub.sid}</span>
                       {sub.params?.submitter && <span>· {sub.params.submitter}</span>}
                     </div>
                   </td>
-                  <td className="px-4 py-2.5 font-mono tabular-nums text-[var(--color-ink-2)] text-right whitespace-nowrap">
+                  <td className="px-4 py-2.5 tabular-nums text-[var(--color-ink-2)] text-right whitespace-nowrap">
                     {sub.file_count}
                   </td>
                   <td className="px-4 py-2.5 whitespace-nowrap">
@@ -220,7 +220,7 @@ export function SubmissionsPage() {
                     <SubmissionStateBadge state={sub.state} errorCount={sub.error_count} />
                   </td>
                   <td
-                    className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-[var(--color-muted)] text-right whitespace-nowrap"
+                    className="px-4 py-2.5 text-[11px] tabular-nums text-[var(--color-muted)] text-right whitespace-nowrap"
                     title={formatTimestamp(sub.times?.submitted)}
                   >
                     {formatRelativeTime(sub.times?.submitted)}
@@ -265,7 +265,7 @@ export function SubmissionsPage() {
 
         {/* Pagination Footer */}
         <div className="flex items-center justify-between px-4 py-2.5 border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-xs">
-          <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+          <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
             Page <span className="text-[var(--color-ink)] font-semibold">{currentPage}</span> of{' '}
             <span className="text-[var(--color-ink)] font-semibold">{totalPages}</span> ({total.toLocaleString()} total)
           </span>

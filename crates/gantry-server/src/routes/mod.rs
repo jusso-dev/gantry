@@ -32,7 +32,8 @@ pub fn api_router() -> Router<AppState> {
         // Health probe & Public OpenAPI 3.1.0 Specification (unauthenticated)
         .route("/healthz", get(system::healthz))
         .route("/api/v4/openapi.json", get(openapi::openapi_spec))
-        // Enterprise CDR Policies & Sync Protect
+        // Enterprise CDR Policies, Catalogue & Sync Protect
+        .route("/api/v4/cdr/catalogue", get(cdr::get_catalogue))
         .route("/api/v4/cdr/policy", get(cdr::list_policies))
         .route(
             "/api/v4/cdr/policy/{name}",

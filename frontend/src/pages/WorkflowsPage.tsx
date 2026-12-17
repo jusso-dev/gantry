@@ -161,7 +161,7 @@ export function WorkflowsPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">Name & Query</th>
                 <th className="px-4 py-2.5 font-medium">Actions Applied</th>
                 <th className="px-4 py-2.5 font-medium">State</th>
@@ -184,19 +184,19 @@ export function WorkflowsPage() {
                     <td className="px-4 py-3 align-middle">
                       <div className="flex flex-wrap gap-1">
                         {wf.priority && (
-                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] font-mono text-[10px]">
+                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-[10px] font-medium">
                             P:{wf.priority}
                           </span>
                         )}
                         {wf.status && (
-                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)] font-mono text-[10px]">
+                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)] text-[10px] font-medium">
                             S:{wf.status}
                           </span>
                         )}
                         {(wf.labels ?? []).map((l) => (
                           <span
                             key={l}
-                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-mono text-[10px]"
+                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] text-[10px] font-medium"
                           >
                             {l}
                           </span>
@@ -205,7 +205,7 @@ export function WorkflowsPage() {
                     </td>
                     <td className="px-4 py-3 align-middle whitespace-nowrap">
                       <span
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold ${
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
                           wf.enabled
                             ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
                             : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]'
@@ -219,10 +219,10 @@ export function WorkflowsPage() {
                         {wf.enabled ? 'Active' : 'Paused'}
                       </span>
                     </td>
-                    <td className="px-4 py-3 align-middle text-right font-mono tabular-nums text-[var(--color-ink)] whitespace-nowrap">
+                    <td className="px-4 py-3 align-middle text-right tabular-nums text-[var(--color-ink)] whitespace-nowrap">
                       {(wf.hit_count ?? 0).toLocaleString()}
                     </td>
-                    <td className="px-4 py-3 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
+                    <td className="px-4 py-3 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                       {formatRelativeTime(wf.last_seen)}
                     </td>
                     <td className="px-4 py-3 align-middle text-right whitespace-nowrap">
@@ -330,7 +330,7 @@ export function WorkflowsPage() {
               value={labelsInput}
               onChange={(e) => setLabelsInput(e.target.value)}
               placeholder="RANSOMWARE, ESCALATED"
-              className="g-input font-mono"
+              className="g-input"
             />
           </div>
           <div className="grid grid-cols-2 gap-3">
@@ -341,7 +341,7 @@ export function WorkflowsPage() {
               <select
                 value={priority}
                 onChange={(e) => setPriority(e.target.value as AlertPriority | '')}
-                className="g-input font-mono"
+                className="g-input"
               >
                 <option value="">No change</option>
                 <option value="LOW">LOW</option>
@@ -357,7 +357,7 @@ export function WorkflowsPage() {
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as AlertStatus | '')}
-                className="g-input font-mono"
+                className="g-input"
               >
                 <option value="">No change</option>
                 <option value="ASSESS">ASSESS</option>

@@ -204,7 +204,7 @@ export function DashboardPage() {
                   {typeof cell.value === 'number' ? cell.value.toLocaleString() : cell.value}
                 </span>
                 {cell.suffix && (
-                  <span className="text-[11px] font-mono tabular-nums text-[var(--color-muted)] truncate">
+                  <span className="text-[11px] tabular-nums text-[var(--color-muted)] truncate">
                     {cell.suffix}
                   </span>
                 )}
@@ -224,7 +224,7 @@ export function DashboardPage() {
                 <h2 className="text-sm font-semibold text-[var(--color-ink)] truncate">
                   Recent Submissions
                 </h2>
-                <span className="text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                   ({totalAnalyzed})
                 </span>
               </div>
@@ -261,7 +261,7 @@ export function DashboardPage() {
                     );
                   })}
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] tabular-nums text-[var(--color-muted)]">
                 <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
                   {VERDICT_TIERS.map((tier) => {
                     const count = verdictDistribution[tier.key] || 0;
@@ -286,7 +286,7 @@ export function DashboardPage() {
             {/* Submissions Ledger Table */}
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-left border-collapse">
-                <thead className="border-b border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                <thead className="border-b border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] uppercase tracking-wider text-[var(--color-muted)]">
                   <tr>
                     <th className="px-4 py-2 font-medium">Verdict</th>
                     <th className="px-4 py-2 font-medium">Description</th>
@@ -313,13 +313,13 @@ export function DashboardPage() {
                           {sub.sid}
                         </div>
                       </td>
-                      <td className="px-4 py-2.5 font-mono tabular-nums text-[var(--color-ink-2)] text-right whitespace-nowrap">
+                      <td className="px-4 py-2.5 tabular-nums text-[var(--color-ink-2)] text-right whitespace-nowrap">
                         {sub.file_count}
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap">
                         <SubmissionStateBadge state={sub.state} errorCount={sub.error_count} />
                       </td>
-                      <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-[var(--color-muted)] text-right whitespace-nowrap">
+                      <td className="px-4 py-2.5 text-[11px] tabular-nums text-[var(--color-muted)] text-right whitespace-nowrap">
                         {formatRelativeTime(sub.times?.submitted)}
                       </td>
                     </tr>
@@ -346,7 +346,7 @@ export function DashboardPage() {
                 <h2 className="text-sm font-semibold text-[var(--color-ink)]">
                   Pipeline Services
                 </h2>
-                <span className="text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                   {enabledServices}/{services.length} active
                 </span>
               </div>
@@ -381,7 +381,7 @@ export function DashboardPage() {
                   >
                     {svc.name}
                   </span>
-                  <span className="text-[10px] font-mono uppercase text-[var(--color-muted)]">
+                  <span className="text-[10px] font-medium uppercase text-[var(--color-muted)]">
                     {svc.stage}
                   </span>
                 </Link>
@@ -404,7 +404,7 @@ export function DashboardPage() {
                 <h2 className="text-sm font-semibold text-[var(--color-ink)]">
                   Active Alerts
                 </h2>
-                <span className="text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                   ({alerts.length})
                 </span>
               </div>
@@ -435,12 +435,12 @@ export function DashboardPage() {
                       <div className="flex items-center gap-1.5 min-w-0">
                         <ClassificationBadge classification={al.classification} size="xs" />
                         {al.priority && (
-                          <span className="px-1.5 py-0.5 rounded-[2px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] font-mono text-[10px] uppercase text-[var(--color-ink-2)]">
+                          <span className="px-1.5 py-0.5 rounded-[2px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium uppercase text-[var(--color-ink-2)]">
                             {al.priority}
                           </span>
                         )}
                       </div>
-                      <span className="font-mono text-[11px] tabular-nums whitespace-nowrap">
+                      <span className="text-[11px] tabular-nums whitespace-nowrap">
                         {formatRelativeTime(al.reporting_ts || al.ts)}
                       </span>
                     </div>

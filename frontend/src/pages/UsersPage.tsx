@@ -124,7 +124,7 @@ export function UsersPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">Username</th>
                 <th className="px-4 py-2.5 font-medium">Name & Email</th>
                 <th className="px-4 py-2.5 font-medium">Clearance</th>
@@ -137,7 +137,7 @@ export function UsersPage() {
             <tbody className="divide-y divide-[var(--color-rule)]">
               {users.map((u) => (
                 <tr key={u.username} className="g-row-hover">
-                  <td className="px-4 py-2.5 align-middle font-mono font-semibold text-[var(--color-ink)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle font-semibold text-[var(--color-ink)] whitespace-nowrap">
                     {u.username}
                   </td>
                   <td className="px-4 py-2.5 align-middle">
@@ -150,7 +150,7 @@ export function UsersPage() {
                   <td className="px-4 py-2.5 align-middle">
                     <div className="flex flex-wrap gap-1">
                       {u.is_admin && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)] font-mono text-[10px] font-semibold">
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)] text-[10px] font-semibold">
                           <Shield className="w-2.5 h-2.5" strokeWidth={1.75} />
                           admin
                         </span>
@@ -160,7 +160,7 @@ export function UsersPage() {
                         .map((r) => (
                           <span
                             key={r}
-                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-mono text-[10px]"
+                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] text-[10px] font-medium"
                           >
                             {r}
                           </span>
@@ -169,7 +169,7 @@ export function UsersPage() {
                   </td>
                   <td className="px-4 py-2.5 align-middle whitespace-nowrap">
                     <span
-                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold ${
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
                         u.is_active
                           ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
                           : 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]'
@@ -183,7 +183,7 @@ export function UsersPage() {
                       {u.is_active ? 'Active' : 'Disabled'}
                     </span>
                   </td>
-                  <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                     {formatRelativeTime(u.last_login || u.created)}
                   </td>
                   <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
@@ -245,7 +245,7 @@ export function UsersPage() {
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="jdoe"
-                className="g-input font-mono"
+                className="g-input"
               />
             </div>
             <div>
@@ -287,7 +287,7 @@ export function UsersPage() {
             <select
               value={classification}
               onChange={(e) => setClassification(e.target.value)}
-              className="g-input font-mono"
+              className="g-input"
             >
               {TLP_OPTIONS.map((opt) => (
                 <option key={opt} value={opt}>

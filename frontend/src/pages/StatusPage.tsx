@@ -306,49 +306,49 @@ export function StatusPage() {
       {/* Horizontal System Telemetry Strip */}
       <div className="g-surface grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
         <div className="px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
             Status
           </div>
           <div className="mt-1 flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-[var(--verdict-safe)] shrink-0" />
-            <span className="text-lg font-bold font-mono uppercase text-[var(--verdict-safe)]">
+            <span className="text-lg font-bold uppercase text-[var(--verdict-safe)]">
               {status?.status || 'ONLINE'}
             </span>
           </div>
         </div>
 
         <div className="px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
             Version
           </div>
-          <div className="mt-1 text-lg font-bold font-mono tabular-nums text-[var(--color-ink)]">
+          <div className="mt-1 text-lg font-bold tabular-nums text-[var(--color-ink)]">
             v{status?.version || '0.1.0'}
           </div>
         </div>
 
         <div className="px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
             Uptime
           </div>
-          <div className="mt-1 text-lg font-bold font-mono tabular-nums text-[var(--color-ink)]">
+          <div className="mt-1 text-lg font-bold tabular-nums text-[var(--color-ink)]">
             {formatUptime(status?.uptime_secs)}
           </div>
         </div>
 
         <div className="px-4 py-3">
-          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
             Queue Depth
           </div>
-          <div className="mt-1 text-lg font-bold font-mono tabular-nums text-[var(--color-ink)]">
+          <div className="mt-1 text-lg font-bold tabular-nums text-[var(--color-ink)]">
             {(status?.queue_depth ?? 0).toLocaleString()}
           </div>
         </div>
 
         <div className="px-4 py-3 col-span-2 sm:col-span-1">
-          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
             Storage Size
           </div>
-          <div className="mt-1 text-lg font-bold font-mono tabular-nums text-[var(--color-ink)]">
+          <div className="mt-1 text-lg font-bold tabular-nums text-[var(--color-ink)]">
             {bytesToSize(status?.storage_bytes)}
           </div>
         </div>
@@ -359,14 +359,14 @@ export function StatusPage() {
         <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
           <div className="flex items-center gap-2">
             <Network className="w-3.5 h-3.5 text-[var(--color-teal)]" strokeWidth={1.75} />
-            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
               ICAP Server (RFC 3507) &amp; OpenAPI 3.1
             </h2>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold uppercase ${
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${
                 icap?.enabled
                   ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
                   : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
@@ -394,59 +394,59 @@ export function StatusPage() {
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
           <div className="px-4 py-3">
-            <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+            <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
               ICAP Bind
             </div>
             <div className="mt-1 font-mono text-xs font-semibold text-[var(--color-ink)] truncate" title={icap?.bind || 'Disabled'}>
               {icap?.bind || '—'}
             </div>
-            <div className="font-mono text-[10px] text-[var(--color-muted)] mt-0.5 truncate">
+            <div className="text-[10px] text-[var(--color-muted)] mt-0.5 truncate">
               Policy: {icap?.default_policy || 'default'}
             </div>
           </div>
 
           <div className="px-4 py-3">
-            <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+            <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
               ICAP Requests
             </div>
-            <div className="mt-1 font-mono text-base font-bold tabular-nums text-[var(--color-ink)]">
+            <div className="mt-1 text-base font-bold tabular-nums text-[var(--color-ink)]">
               {(icap?.requests_total ?? 0).toLocaleString()}
             </div>
-            <div className="font-mono text-[10px] tabular-nums text-[var(--color-muted)] mt-0.5">
+            <div className="text-[10px] tabular-nums text-[var(--color-muted)] mt-0.5">
               Errors: {(icap?.errors_count ?? 0).toLocaleString()}
             </div>
           </div>
 
           <div className="px-4 py-3">
-            <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+            <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
               Clean
             </div>
-            <div className="mt-1 font-mono text-base font-bold tabular-nums text-[var(--verdict-safe)]">
+            <div className="mt-1 text-base font-bold tabular-nums text-[var(--verdict-safe)]">
               {(icap?.clean_count ?? 0).toLocaleString()}
             </div>
-            <div className="font-mono text-[10px] text-[var(--color-muted)] mt-0.5">
+            <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
               204 / Verified
             </div>
           </div>
 
           <div className="px-4 py-3">
-            <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+            <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
               Sanitised
             </div>
-            <div className="mt-1 font-mono text-base font-bold tabular-nums text-[var(--color-teal)]">
+            <div className="mt-1 text-base font-bold tabular-nums text-[var(--color-teal)]">
               {(icap?.sanitised_count ?? 0).toLocaleString()}
             </div>
-            <div className="font-mono text-[10px] text-[var(--color-muted)] mt-0.5">
+            <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
               200 / Rebuilt
             </div>
           </div>
 
           <div className="px-4 py-3">
-            <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+            <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
               Disallowed
             </div>
             <div
-              className={`mt-1 font-mono text-base font-bold tabular-nums ${
+              className={`mt-1 text-base font-bold tabular-nums ${
                 (icap?.disallowed_count ?? 0) > 0
                   ? 'text-[var(--verdict-critical)]'
                   : 'text-[var(--color-ink)]'
@@ -454,14 +454,14 @@ export function StatusPage() {
             >
               {(icap?.disallowed_count ?? 0).toLocaleString()}
             </div>
-            <div className="font-mono text-[10px] text-[var(--color-muted)] mt-0.5">
+            <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
               403 / Blocked
             </div>
           </div>
 
           <div className="px-4 py-3">
             <div className="flex items-center justify-between gap-1">
-              <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
                 OpenAPI Spec
               </span>
               <CopyButton value={openApiUrl} />
@@ -474,7 +474,7 @@ export function StatusPage() {
             >
               /api/v4/openapi.json
             </a>
-            <div className="font-mono text-[10px] text-[var(--color-muted)] mt-0.5">
+            <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
               REST v4 &amp; CDR Schema
             </div>
           </div>
@@ -486,11 +486,11 @@ export function StatusPage() {
         <div className="g-panel-header bg-[var(--color-paper-inset)]">
           <div className="flex items-center gap-2">
             <Database className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
               Collection Inventory
             </h2>
           </div>
-          <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+          <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
             {collectionEntries.length} collections
           </span>
         </div>
@@ -499,10 +499,10 @@ export function StatusPage() {
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-px bg-[var(--color-rule)]">
             {collectionEntries.map(([col, count]) => (
               <div key={col} className="bg-[var(--color-paper-2)] px-3.5 py-2.5">
-                <div className="font-mono text-[10px] uppercase tracking-[0.05em] text-[var(--color-muted)] truncate">
+                <div className="text-[10px] font-semibold uppercase tracking-[0.05em] text-[var(--color-muted)] truncate">
                   {col}
                 </div>
-                <div className="font-mono text-base font-semibold tabular-nums text-[var(--color-ink)] mt-0.5">
+                <div className="text-base font-semibold tabular-nums text-[var(--color-ink)] mt-0.5">
                   {Number(count).toLocaleString()}
                 </div>
               </div>
@@ -521,7 +521,7 @@ export function StatusPage() {
           <div>
             <div className="flex items-center gap-2">
               <Radio className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-              <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
                 SIEM / Sentinel Output Sinks
               </h2>
             </div>
@@ -542,7 +542,7 @@ export function StatusPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
                 <th className="px-4 py-2 font-medium">Sink</th>
                 <th className="px-4 py-2 font-medium">Type</th>
                 <th className="px-4 py-2 font-medium">Target</th>
@@ -574,7 +574,7 @@ export function StatusPage() {
                       </div>
                       {sink.last_error && (
                         <div
-                          className="text-[10px] font-mono text-[var(--verdict-critical)] truncate max-w-xs mt-0.5"
+                          className="text-[10px] text-[var(--verdict-critical)] truncate max-w-xs mt-0.5"
                           title={sink.last_error}
                         >
                           Last error: {sink.last_error}
@@ -583,7 +583,7 @@ export function StatusPage() {
                     </td>
                     <td className="px-4 py-2.5 align-middle whitespace-nowrap">
                       <span
-                        className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold ${kindInfo.badgeClass}`}
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${kindInfo.badgeClass}`}
                       >
                         {kindInfo.label}
                       </span>
@@ -594,11 +594,11 @@ export function StatusPage() {
                     >
                       {sink.target}
                     </td>
-                    <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
+                    <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
                       ≥ {sink.min_score}
                     </td>
                     <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+                      <div className="inline-flex items-center gap-1.5 tabular-nums">
                         <span className="text-[var(--verdict-safe)] font-semibold">
                           {sink.sent_count.toLocaleString()}
                         </span>
@@ -614,7 +614,7 @@ export function StatusPage() {
                         </span>
                       </div>
                       {sink.last_sent && (
-                        <div className="text-[10px] font-mono tabular-nums text-[var(--color-muted)] mt-0.5">
+                        <div className="text-[10px] tabular-nums text-[var(--color-muted)] mt-0.5">
                           {formatRelativeTime(sink.last_sent)}
                         </div>
                       )}
@@ -683,11 +683,11 @@ export function StatusPage() {
         <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
           <div className="flex items-center gap-2">
             <Zap className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
               Fast-Path Ingress (/api/v4/ingest/) & MCP (/api/v4/mcp)
             </h2>
           </div>
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] font-mono text-[10px] font-semibold">
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] text-[10px] font-semibold">
             <Shield className="w-3 h-3" strokeWidth={1.75} />
             TLP:RED Outbound Guard Active
           </span>
@@ -698,7 +698,7 @@ export function StatusPage() {
             {/* Ingest Endpoint */}
             <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] p-3.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
                   Synchronous Scan Ingress
                 </span>
                 <CopyButton value={ingestUrl} label="Copy URL" />
@@ -715,7 +715,7 @@ export function StatusPage() {
             {/* MCP Endpoint */}
             <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] p-3.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
                   <Bot className="w-3 h-3 text-[var(--color-accent)]" strokeWidth={1.75} />
                   Model Context Protocol (MCP)
                 </span>
@@ -790,18 +790,18 @@ export function StatusPage() {
         <div className="g-panel-header bg-[var(--color-paper-inset)]">
           <div className="flex items-center gap-2">
             <Cpu className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
               Service Health Ledger
             </h2>
           </div>
-          <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+          <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
             {(status?.services_summary ?? []).length} services
           </span>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
                 <th className="px-4 py-2 font-medium">Service</th>
                 <th className="px-4 py-2 font-medium">Stage</th>
                 <th className="px-4 py-2 font-medium">Status</th>
@@ -813,12 +813,12 @@ export function StatusPage() {
               {(status?.services_summary ?? []).map((svc) => (
                 <tr key={svc.name} className="g-row-hover">
                   <td className="px-4 py-2.5 font-semibold text-[var(--color-ink)]">{svc.name}</td>
-                  <td className="px-4 py-2.5 font-mono text-[11px] text-[var(--color-muted)]">
+                  <td className="px-4 py-2.5 text-[11px] font-medium text-[var(--color-muted)]">
                     {svc.stage}
                   </td>
                   <td className="px-4 py-2.5">
                     <span
-                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold ${
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
                         svc.enabled
                           ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
                           : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]'
@@ -832,11 +832,11 @@ export function StatusPage() {
                       {svc.enabled ? 'Enabled' : 'Disabled'}
                     </span>
                   </td>
-                  <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--color-ink)]">
+                  <td className="px-4 py-2.5 text-right tabular-nums text-[var(--color-ink)]">
                     {(svc.runs ?? 0).toLocaleString()}
                   </td>
                   <td
-                    className={`px-4 py-2.5 text-right font-mono tabular-nums ${
+                    className={`px-4 py-2.5 text-right tabular-nums ${
                       (svc.errors ?? 0) > 0
                         ? 'text-[var(--verdict-critical)] font-semibold'
                         : 'text-[var(--color-muted)]'
@@ -955,7 +955,7 @@ export function StatusPage() {
                 <select
                   value={syslogProto}
                   onChange={(e) => setSyslogProto(e.target.value === 'tcp' ? 'tcp' : 'udp')}
-                  className="g-input font-mono"
+                  className="g-input"
                 >
                   <option value="udp">UDP</option>
                   <option value="tcp">TCP</option>
@@ -985,7 +985,7 @@ export function StatusPage() {
                   required
                   value={syslogPort}
                   onChange={(e) => setSyslogPort(Number(e.target.value) || 514)}
-                  className="g-input font-mono tabular-nums"
+                  className="g-input tabular-nums"
                 />
               </div>
             </div>
@@ -1023,7 +1023,7 @@ export function StatusPage() {
                     value={sinkIndex}
                     onChange={(e) => setSinkIndex(e.target.value)}
                     placeholder="gantry-events"
-                    className="g-input font-mono"
+                    className="g-input"
                   />
                 </div>
               )}
@@ -1041,7 +1041,7 @@ export function StatusPage() {
                   value={sinkSecret}
                   onChange={(e) => setSinkSecret(e.target.value)}
                   placeholder="Stored server-side and redacted in API responses"
-                  className="g-input font-mono"
+                  className="g-input"
                 />
               </div>
             </div>
@@ -1059,7 +1059,7 @@ export function StatusPage() {
                 max={10000}
                 value={sinkMinScore}
                 onChange={(e) => setSinkMinScore(Math.max(0, Number(e.target.value) || 0))}
-                className="g-input w-28! font-mono tabular-nums"
+                className="g-input w-28! tabular-nums"
               />
               <span className="text-[11px] text-[var(--color-muted)]">
                 0 = all scans · 500 = suspicious & above · 1000 = malicious only

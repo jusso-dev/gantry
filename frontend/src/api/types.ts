@@ -604,6 +604,14 @@ export interface CdrReport {
 
 export type PolicyAction = 'sanitise' | 'allow' | 'disallow';
 
+export interface CdrCatalogueEntry {
+  id: number;
+  code: string;
+  category: string;
+  risk_level: string;
+  description: string;
+}
+
 export interface PdfPolicy {
   javascript: PolicyAction;
   actions: PolicyAction;
@@ -611,6 +619,10 @@ export interface PdfPolicy {
   embedded_files: PolicyAction;
   external_links: PolicyAction;
   metadata: PolicyAction;
+  internal_hyperlinks?: PolicyAction;
+  embedded_images?: PolicyAction;
+  digital_signatures?: PolicyAction;
+  value_outside_reasonable_limits?: PolicyAction;
 }
 
 export interface OoxmlPolicy {
@@ -619,7 +631,16 @@ export interface OoxmlPolicy {
   embedded_files: PolicyAction;
   external_links: PolicyAction;
   dde: PolicyAction;
+  dde_connections?: PolicyAction;
   metadata: PolicyAction;
+  internal_hyperlinks?: PolicyAction;
+  embedded_images?: PolicyAction;
+  review_comments?: PolicyAction;
+  tracked_changes?: PolicyAction;
+  hidden_data?: PolicyAction;
+  digital_signatures?: PolicyAction;
+  field_codes?: PolicyAction;
+  embedded_fonts?: PolicyAction;
 }
 
 export interface HtmlSvgPolicy {
@@ -639,34 +660,77 @@ export type ArchiveDisallowedAction = 'remove' | 'disallow_archive' | 'pass_thro
 
 export interface ArchivePolicy {
   recursive: boolean;
+  recursive_cdr?: boolean;
   max_depth: number;
   max_files: number;
   executables: PolicyAction;
+  strip_executables?: PolicyAction;
   on_disallowed_member: ArchiveDisallowedAction;
+  unsafe_entry_paths?: PolicyAction;
+  max_uncompressed_bytes?: number;
+  max_nested_archives?: number;
+  write_manifest?: boolean;
+  write_placeholders?: boolean;
+}
+
+export interface CdrSysPolicy {
+  max_input_bytes: number;
+  max_stream_bytes: number;
+  max_object_count: number;
+  max_expansion_ratio: number;
+  timeout_secs: number;
 }
 
 export interface CdrPolicy {
+  schema_version?: number;
   name: string;
   description?: string;
   builtin?: boolean;
+  is_builtin?: boolean;
   pdf: PdfPolicy;
   ooxml: OoxmlPolicy;
   html_svg: HtmlSvgPolicy;
   images: ImagePolicy;
+  image?: ImagePolicy;
   archive: ArchivePolicy;
+  sys?: CdrSysPolicy;
   updated_at?: string;
 }
 
 export type CdrOutcome = 'clean' | 'sanitised' | 'disallowed' | 'unsupported';
 
 export interface CdrReportItem {
+  item_id?: number;
   code: string;
   category?: string;
   location: string;
   description: string;
-  severity: 'high' | 'medium' | 'low' | 'info' | string;
+  severity?: 'high' | 'medium' | 'low' | 'info' | string;
+  risk_level?: 'high' | 'medium' | 'low' | 'info' | string;
   action?: PolicyAction | string;
+  action_taken?: PolicyAction | string;
   count?: number;
+  instance_count?: number;
+}
+
+export interface ArchiveManifestEntry {
+  filename?: string;
+  path?: string;
+  original_filename?: string | null;
+  original_path?: string | null;
+  file_type?: string;
+  engine?: string;
+  outcome?: CdrOutcome | string;
+  reason?: string;
+  placeholder?: string;
+  size?: number;
+  original_size?: number;
+  sanitized_size?: number;
+}
+
+export interface ArchiveManifest {
+  rebuilt: ArchiveManifestEntry[];
+  failed: ArchiveManifestEntry[];
 }
 
 export interface ArchiveMemberReport {
@@ -678,6 +742,7 @@ export interface ArchiveMemberReport {
   original_size: number;
   sanitized_size: number;
   sanitisation_count?: number;
+  sanitised_count?: number;
   remedy_count?: number;
   issue_count?: number;
   sanitisation_items?: CdrReportItem[];
@@ -688,24 +753,33 @@ export interface ArchiveMemberReport {
 
 export interface CdrAnalysisReport {
   policy_name: string;
+  applied_policy_source?: string;
   outcome: CdrOutcome;
+  result_code?: number;
+  result_label?: string;
   engine: string;
   filename: string;
+  original_filename?: string;
   sanitized_filename: string;
   file_type?: string;
+  file_type_detection_method?: string;
+  complexity_level?: number;
   mime: string;
   original_size: number;
   sanitized_size: number;
   original_sha256: string;
   sanitized_sha256?: string | null;
   processing_time_ms: number;
+  elapsed_ms?: number;
   modified?: boolean;
   supported?: boolean;
   sanitisation_items: CdrReportItem[];
+  allowed_items?: CdrReportItem[];
   remedy_items: CdrReportItem[];
   issue_items: CdrReportItem[];
   content_items: CdrReportItem[];
   archive_members?: ArchiveMemberReport[];
+  archive_manifest?: ArchiveManifest | null;
 }
 
 export interface CdrProtectResponse {

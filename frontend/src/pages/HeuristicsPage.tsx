@@ -80,7 +80,7 @@ export function HeuristicsPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">ID</th>
                 <th className="px-4 py-2.5 font-medium">Service</th>
                 <th className="px-4 py-2.5 font-medium">Name & Description</th>
@@ -93,7 +93,7 @@ export function HeuristicsPage() {
             <tbody className="divide-y divide-[var(--color-rule)]">
               {filtered.map((h) => (
                 <tr key={h.heur_id} className="g-row-hover">
-                  <td className="px-4 py-2.5 align-middle font-mono font-semibold text-[var(--color-accent)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle font-semibold text-[var(--color-accent)] whitespace-nowrap">
                     {h.heur_id}
                   </td>
                   <td className="px-4 py-2.5 align-middle font-medium text-[var(--color-ink-2)] whitespace-nowrap">
@@ -108,7 +108,7 @@ export function HeuristicsPage() {
                   <td className="px-4 py-2.5 align-middle whitespace-nowrap">
                     <ScorePill score={h.score} />
                   </td>
-                  <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                     {h.max_score ?? '—'}
                   </td>
                   <td className="px-4 py-2.5 align-middle">
@@ -116,17 +116,17 @@ export function HeuristicsPage() {
                       {(h.attack_id ?? []).map((att) => (
                         <span
                           key={att}
-                          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)] font-mono text-[10px]"
+                          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)] text-[10px] font-medium"
                         >
                           {att}
                         </span>
                       ))}
                       {(h.attack_id ?? []).length === 0 && (
-                        <span className="font-mono text-[var(--color-muted)]">—</span>
+                        <span className="text-[var(--color-muted)]">—</span>
                       )}
                     </div>
                   </td>
-                  <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-ink)] whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-ink)] whitespace-nowrap">
                     {(h.stats?.count ?? 0).toLocaleString()}
                   </td>
                 </tr>

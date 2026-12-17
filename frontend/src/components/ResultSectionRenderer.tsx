@@ -164,7 +164,7 @@ function ProcessTreeNode({ node, depth = 0 }: { node: ProcessNodeData; depth?: n
           ) : (
             <Terminal className="w-3.5 h-3.5 text-[var(--color-muted)]" />
           )}
-          <span className="font-mono tabular-nums px-1.5 py-0.5 rounded-[2px] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[11px] font-semibold text-[var(--color-ink-2)]">
+          <span className="tabular-nums px-1.5 py-0.5 rounded-[2px] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[11px] font-semibold text-[var(--color-ink-2)]">
             PID {pid}
           </span>
           <span className="font-semibold text-[var(--color-ink)]">{pname}</span>
@@ -249,10 +249,10 @@ export function SectionBodyRenderer({
             <tbody className="divide-y divide-[var(--color-rule)]">
               {entries.map(([k, v]) => (
                 <tr key={k} className="g-row-hover">
-                  <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--color-muted)] w-44 align-top bg-[var(--color-paper-2)] border-r border-[var(--color-rule)]">
+                  <td className="px-3 py-1.5 text-[11px] font-medium text-[var(--color-muted)] w-44 align-top bg-[var(--color-paper-2)] border-r border-[var(--color-rule)]">
                     {toTitleCase(k)}
                   </td>
-                  <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--color-ink)] break-all">
+                  <td className="px-3 py-1.5 text-[11px] tabular-nums text-[var(--color-ink)] break-all">
                     {renderCellValue(v)}
                   </td>
                 </tr>
@@ -273,10 +273,10 @@ export function SectionBodyRenderer({
             <tbody className="divide-y divide-[var(--color-rule)]">
               {parsed.map((pair, i) => (
                 <tr key={i} className="g-row-hover">
-                  <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--color-muted)] w-44 align-top bg-[var(--color-paper-2)] border-r border-[var(--color-rule)]">
+                  <td className="px-3 py-1.5 text-[11px] font-medium text-[var(--color-muted)] w-44 align-top bg-[var(--color-paper-2)] border-r border-[var(--color-rule)]">
                     {toTitleCase(String(pair?.[0] ?? ''))}
                   </td>
-                  <td className="px-3 py-1.5 font-mono text-[11px] text-[var(--color-ink)] break-all">
+                  <td className="px-3 py-1.5 text-[11px] tabular-nums text-[var(--color-ink)] break-all">
                     {renderCellValue(pair?.[1])}
                   </td>
                 </tr>
@@ -306,7 +306,7 @@ export function SectionBodyRenderer({
                 {cols.map((col) => (
                   <th
                     key={col}
-                    className="px-3 py-2 text-[10px] font-mono uppercase tracking-wider font-medium text-[var(--color-muted)] whitespace-nowrap"
+                    className="px-3 py-2 text-[10px] uppercase tracking-wider font-medium text-[var(--color-muted)] whitespace-nowrap"
                   >
                     {toTitleCase(col)}
                   </th>
@@ -319,7 +319,7 @@ export function SectionBodyRenderer({
                   {cols.map((col) => (
                     <td
                       key={col}
-                      className="px-3 py-1.5 font-mono text-[11px] text-[var(--color-ink)] break-words max-w-xs tabular-nums"
+                      className="px-3 py-1.5 text-[11px] text-[var(--color-ink)] break-words max-w-xs tabular-nums"
                     >
                       {renderCellValue(row?.[col])}
                     </td>
@@ -428,7 +428,7 @@ export function SectionBodyRenderer({
                 <Clock className="w-3 h-3 text-[var(--color-muted)]" />
                 <span>{item.title || 'Event'}</span>
                 {(item.opposite_content || item.timestamp) && (
-                  <span className="font-mono text-[11px] font-normal tabular-nums text-[var(--color-muted)]">
+                  <span className="text-[11px] font-normal tabular-nums text-[var(--color-muted)]">
                     {item.opposite_content || item.timestamp}
                   </span>
                 )}
@@ -468,7 +468,7 @@ export function SectionBodyRenderer({
                 </div>
               )}
               {(item.img?.description || item.img?.name) && (
-                <p className="text-[11px] font-mono text-[var(--color-muted)] mt-1.5 truncate">
+                <p className="text-[11px] text-[var(--color-muted)] mt-1.5 truncate">
                   {item.img.description || item.img.name}
                 </p>
               )}
@@ -585,7 +585,7 @@ export function ResultSectionRenderer({
             {section.title_text}
           </span>
         </div>
-        <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] shrink-0">
+        <span className="text-[10px] font-medium uppercase tracking-wider text-[var(--color-muted)] shrink-0">
           {section.body_format}
         </span>
       </button>
@@ -600,7 +600,7 @@ export function ResultSectionRenderer({
                 <button
                   type="button"
                   onClick={() => toggleHighlight(heurKey)}
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[3px] border text-[11px] font-mono tabular-nums transition-[background-color,border-color,color] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[3px] border text-[11px] tabular-nums transition-[background-color,border-color,color] cursor-pointer"
                   style={
                     isHighlighted(heurKey)
                       ? {
@@ -630,7 +630,7 @@ export function ResultSectionRenderer({
                 Object.entries(section.heuristic.signatures).map(([sigName, count]) => (
                   <span
                     key={sigName}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] text-[11px] font-mono tabular-nums"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] text-[11px] tabular-nums"
                   >
                     <Layers className="w-3 h-3 text-[var(--color-muted)]" />
                     {sigName}
@@ -646,7 +646,7 @@ export function ResultSectionRenderer({
                     key={attId}
                     type="button"
                     onClick={() => toggleHighlight(key)}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] border text-[11px] font-mono transition-[background-color,border-color,color] cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] border text-[11px] font-medium transition-[background-color,border-color,color] cursor-pointer"
                     style={
                       active
                         ? {
@@ -673,7 +673,7 @@ export function ResultSectionRenderer({
                     key={t.key}
                     type="button"
                     onClick={() => toggleHighlight(t.key)}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] border text-[11px] font-mono transition-[background-color,border-color,color] max-w-full cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] border text-[11px] transition-[background-color,border-color,color] max-w-full cursor-pointer"
                     style={
                       active
                         ? {

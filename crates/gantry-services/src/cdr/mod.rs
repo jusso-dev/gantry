@@ -1,0 +1,1144 @@
+mod archive;
+mod html_svg;
+mod image;
+mod ooxml;
+mod pdf;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use gantry_models::{
+    compute_complexity_level, ArchiveManifest, ArchiveMemberReport, CdrAnalysisReport, CdrOutcome,
+    CdrPolicy, CdrReportItem, PolicyAction, ProcessingResultCode, ServiceSpec, ServiceStage,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::sdk::{
+    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
+    ServiceOutput, ServiceRequest,
+};
+
+const SERVICE_NAME: &str = "CdrSanitizer";
+const SERVICE_VERSION: &str = "0.3.0";
+
+/// Single threat element stripped or neutralized during Content Disarm & Reconstruction (CDR).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisarmedElement {
+    pub code: String,
+    pub location: String,
+    pub description: String,
+    pub severity: String,
+}
+
+/// Legacy/compact result of running Gantry's pure-Rust CDR sanitizer (or optional Dangerzone CLI hook).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CdrReport {
+    pub supported: bool,
+    pub modified: bool,
+    pub engine: String,
+    pub sanitized_filename: String,
+    pub mime: String,
+    pub original_size: usize,
+    pub sanitized_size: usize,
+    pub disarmed_items: Vec<DisarmedElement>,
+    #[serde(skip_serializing, default)]
+    pub sanitized_bytes: Vec<u8>,
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_item(
+    item_id: u32,
+    code: impl Into<String>,
+    category: impl Into<String>,
+    location: impl Into<String>,
+    description: impl Into<String>,
+    risk_level: impl Into<String>,
+    action_taken: impl Into<String>,
+    instance_count: u32,
+) -> CdrReportItem {
+    CdrReportItem {
+        item_id,
+        code: code.into(),
+        category: category.into(),
+        location: location.into(),
+        description: description.into(),
+        risk_level: risk_level.into(),
+        action_taken: action_taken.into(),
+        instance_count: instance_count.max(1),
+    }
+}
+
+pub(crate) fn applied_policy_source(policy: &CdrPolicy) -> &'static str {
+    if policy.name.eq_ignore_ascii_case("default") {
+        "default"
+    } else if policy.name.eq_ignore_ascii_case("fallback") {
+        "fallback"
+    } else if policy.name.eq_ignore_ascii_case("dynamic") {
+        "dynamic"
+    } else {
+        "named"
+    }
+}
+
+pub(crate) fn is_timed_out(started: Instant, policy: &CdrPolicy) -> bool {
+    if policy.sys.timeout_secs == 0 {
+        return true;
+    }
+    started.elapsed() >= Duration::from_secs(policy.sys.timeout_secs)
+}
+
+pub(crate) struct ReportCollector {
+    pub content_items: Vec<CdrReportItem>,
+    pub sanitisation_items: Vec<CdrReportItem>,
+    pub allowed_items: Vec<CdrReportItem>,
+    pub remedy_items: Vec<CdrReportItem>,
+    pub issue_items: Vec<CdrReportItem>,
+    pub disallowed: bool,
+    pub modified: bool,
+    pub result_code_override: Option<ProcessingResultCode>,
+    pub object_count: usize,
+}
+
+impl ReportCollector {
+    pub(crate) fn new() -> Self {
+        Self {
+            content_items: Vec::new(),
+            sanitisation_items: Vec::new(),
+            allowed_items: Vec::new(),
+            remedy_items: Vec::new(),
+            issue_items: Vec::new(),
+            disallowed: false,
+            modified: false,
+            result_code_override: None,
+            object_count: 1,
+        }
+    }
+
+    /// Evaluate a policy action and record the item in the appropriate report bucket.
+    /// Returns `true` if the caller should strip/neutralize the construct.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply(
+        &mut self,
+        action: PolicyAction,
+        item_id: u32,
+        code: &str,
+        category: &str,
+        location: impl Into<String>,
+        description: impl Into<String>,
+        risk_level: &str,
+    ) -> bool {
+        self.apply_count(
+            action,
+            item_id,
+            code,
+            category,
+            location,
+            description,
+            risk_level,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_count(
+        &mut self,
+        action: PolicyAction,
+        item_id: u32,
+        code: &str,
+        category: &str,
+        location: impl Into<String>,
+        description: impl Into<String>,
+        risk_level: &str,
+        instance_count: u32,
+    ) -> bool {
+        let loc = location.into();
+        let desc = description.into();
+        match action {
+            PolicyAction::Sanitise => {
+                self.modified = true;
+                self.sanitisation_items.push(make_item(
+                    item_id,
+                    code,
+                    category,
+                    loc,
+                    desc,
+                    risk_level,
+                    "sanitised",
+                    instance_count,
+                ));
+                true
+            }
+            PolicyAction::Allow => {
+                let item = make_item(
+                    item_id,
+                    code,
+                    category,
+                    loc,
+                    desc,
+                    risk_level,
+                    "allowed",
+                    instance_count,
+                );
+                self.allowed_items.push(item.clone());
+                self.content_items.push(item);
+                false
+            }
+            PolicyAction::Disallow => {
+                self.disallowed = true;
+                if self.result_code_override.is_none() {
+                    self.result_code_override = Some(ProcessingResultCode::BlockedByCdr);
+                }
+                self.issue_items.push(make_item(
+                    item_id,
+                    code,
+                    category,
+                    loc,
+                    desc,
+                    risk_level,
+                    "disallowed",
+                    instance_count,
+                ));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn record_remedy(
+        &mut self,
+        item_id: u32,
+        code: &str,
+        category: &str,
+        location: impl Into<String>,
+        description: impl Into<String>,
+        risk_level: &str,
+    ) {
+        self.modified = true;
+        self.remedy_items.push(make_item(
+            item_id,
+            code,
+            category,
+            location,
+            description,
+            risk_level,
+            "remedied",
+            1,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_issue(
+        &mut self,
+        item_id: u32,
+        code: &str,
+        category: &str,
+        location: impl Into<String>,
+        description: impl Into<String>,
+        risk_level: &str,
+        result_code: ProcessingResultCode,
+    ) {
+        self.disallowed = true;
+        self.result_code_override = Some(result_code);
+        self.issue_items.push(make_item(
+            item_id,
+            code,
+            category,
+            location,
+            description,
+            risk_level,
+            "disallowed",
+            1,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn into_report(
+        self,
+        outcome: CdrOutcome,
+        policy: &CdrPolicy,
+        engine: &str,
+        file_type: &str,
+        original_filename: &str,
+        sanitized_filename: String,
+        mime: String,
+        original_size: usize,
+        sanitized_size: usize,
+        original_sha256: &str,
+        sanitized_sha256: String,
+        detection_method: &str,
+        started: Instant,
+        archive_members: Vec<ArchiveMemberReport>,
+        archive_manifest: Option<ArchiveManifest>,
+    ) -> CdrAnalysisReport {
+        let rc = match outcome {
+            CdrOutcome::Clean => ProcessingResultCode::NoThreatDetected,
+            CdrOutcome::Sanitised => ProcessingResultCode::Sanitised,
+            CdrOutcome::Unsupported => ProcessingResultCode::UnsupportedFileType,
+            CdrOutcome::Disallowed => self
+                .result_code_override
+                .unwrap_or(ProcessingResultCode::BlockedByCdr),
+        };
+        CdrAnalysisReport {
+            outcome,
+            policy_name: policy.name.clone(),
+            engine: engine.to_string(),
+            file_type: file_type.to_string(),
+            original_filename: original_filename.to_string(),
+            sanitized_filename,
+            mime,
+            original_size,
+            sanitized_size,
+            original_sha256: original_sha256.to_string(),
+            sanitized_sha256,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            complexity_level: compute_complexity_level(self.object_count.max(1)),
+            file_type_detection_method: detection_method.to_string(),
+            applied_policy_source: applied_policy_source(policy).to_string(),
+            result_code: rc.code(),
+            result_label: rc.label().to_string(),
+            content_items: self.content_items,
+            sanitisation_items: self.sanitisation_items,
+            allowed_items: self.allowed_items,
+            remedy_items: self.remedy_items,
+            issue_items: self.issue_items,
+            archive_members,
+            archive_manifest,
+        }
+    }
+}
+
+/// Optional Dangerzone pixel-rendering CLI hook (`GANTRY_DANGERZONE_CMD`).
+fn try_dangerzone_cli(bytes: &[u8], filename: &str) -> Option<CdrReport> {
+    let cmd = std::env::var("GANTRY_DANGERZONE_CMD").ok()?;
+    let cmd_trimmed = cmd.trim();
+    if cmd_trimmed.is_empty() {
+        return None;
+    }
+
+    let binary_path = resolve_executable(cmd_trimmed)?;
+
+    let unique = format!(
+        "gantry-dz-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let work_dir = std::env::temp_dir().join(unique);
+    if std::fs::create_dir_all(&work_dir).is_err() {
+        return None;
+    }
+
+    let safe_base = sanitize_filename_component(filename);
+    let in_path = work_dir.join(&safe_base);
+    let stem = Path::new(&safe_base)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document");
+    let out_name = format!("{stem}.safe.pdf");
+    let out_path = work_dir.join(&out_name);
+
+    let result = (|| -> Option<CdrReport> {
+        std::fs::write(&in_path, bytes).ok()?;
+        let status = Command::new(&binary_path)
+            .arg(&in_path)
+            .arg("--output-filename")
+            .arg(&out_path)
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        let pdf_bytes = std::fs::read(&out_path).ok()?;
+        if !pdf_bytes.starts_with(b"%PDF-") {
+            return None;
+        }
+        Some(CdrReport {
+            supported: true,
+            modified: true,
+            engine: "dangerzone-cli".to_string(),
+            sanitized_filename: out_name,
+            mime: "application/pdf".to_string(),
+            original_size: bytes.len(),
+            sanitized_size: pdf_bytes.len(),
+            disarmed_items: vec![DisarmedElement {
+                code: "CDR-PIXEL".to_string(),
+                location: safe_base,
+                description: "Document flattened to raw pixels and reconstructed as a clean PDF via Dangerzone CLI.".to_string(),
+                severity: "medium".to_string(),
+            }],
+            sanitized_bytes: pdf_bytes,
+        })
+    })();
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+    result
+}
+
+fn resolve_executable(cmd: &str) -> Option<PathBuf> {
+    let p = Path::new(cmd);
+    if p.components().count() > 1 {
+        return if p.is_file() {
+            Some(p.to_path_buf())
+        } else {
+            None
+        };
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(cmd);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn sanitize_filename_component(filename: &str) -> String {
+    let base = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "file.bin".to_string()
+    } else {
+        clean
+    }
+}
+
+pub(crate) fn default_mime_for_type(file_type: &str, filename: &str) -> String {
+    let lower_name = filename.to_ascii_lowercase();
+    if lower_name.ends_with(".docx") || lower_name.ends_with(".docm") {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            .to_string();
+    }
+    if lower_name.ends_with(".xlsx") || lower_name.ends_with(".xlsm") {
+        return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string();
+    }
+    if lower_name.ends_with(".pptx") || lower_name.ends_with(".pptm") {
+        return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            .to_string();
+    }
+    if lower_name.ends_with(".pdf") || file_type == "document/pdf" {
+        return "application/pdf".to_string();
+    }
+    if lower_name.ends_with(".svg") || file_type.starts_with("image/svg") {
+        return "image/svg+xml".to_string();
+    }
+    if lower_name.ends_with(".html") || lower_name.ends_with(".htm") || file_type == "code/html" {
+        return "text/html".to_string();
+    }
+    if lower_name.ends_with(".jpg") || lower_name.ends_with(".jpeg") || file_type == "image/jpeg" {
+        return "image/jpeg".to_string();
+    }
+    if lower_name.ends_with(".png") || file_type == "image/png" {
+        return "image/png".to_string();
+    }
+    if lower_name.ends_with(".gif") || file_type == "image/gif" {
+        return "image/gif".to_string();
+    }
+    if lower_name.ends_with(".bmp") || file_type == "image/bmp" {
+        return "image/bmp".to_string();
+    }
+    if lower_name.ends_with(".webp") || file_type == "image/webp" {
+        return "image/webp".to_string();
+    }
+    if lower_name.ends_with(".zip") || file_type == "archive/zip" {
+        return "application/zip".to_string();
+    }
+    "application/octet-stream".to_string()
+}
+
+pub(crate) fn is_zip_slip_path(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains('\0')
+        || name.contains(":\\")
+        || name.contains(":/")
+        || (name.len() >= 2
+            && name.as_bytes()[0].is_ascii_alphabetic()
+            && name.as_bytes()[1] == b':')
+    {
+        return true;
+    }
+    name.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// Enterprise policy-driven Content Disarm & Reconstruction entrypoint.
+///
+/// Supports 5 pure-Rust zero-FFI spec-driven CDR engines:
+/// 1. `ooxml-cdr` (DOCX/DOCM/XLSX/XLSM/PPTX/PPTM via `zip` + `quick-xml`)
+/// 2. `pdf-cdr` (PDF object-graph rebuilder via `lopdf` with malformed fallback)
+/// 3. `html-svg-cdr` (HTML & SVG scripts, frames, event handlers, URIs, XML entities)
+/// 4. `image-cdr` (JPEG, PNG, GIF, BMP, WebP pixel decode + clean re-encode)
+/// 5. `archive-cdr` (Recursive ZIP unpacking, Zip Slip handling, placeholders, `manifest.json`)
+///
+/// Returns `(CdrAnalysisReport, Option<Vec<u8>>)` where the byte payload is `None` when
+/// `report.outcome == CdrOutcome::Disallowed`.
+pub fn protect_bytes(
+    bytes: &[u8],
+    file_type: &str,
+    filename: &str,
+    policy: &CdrPolicy,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    let mut nested_archives = 0usize;
+    protect_bytes_with_depth(
+        bytes,
+        file_type,
+        filename,
+        policy,
+        0,
+        &mut nested_archives,
+        Instant::now(),
+    )
+}
+
+pub(crate) fn protect_bytes_with_depth(
+    bytes: &[u8],
+    file_type: &str,
+    filename: &str,
+    policy: &CdrPolicy,
+    depth: u32,
+    nested_archives: &mut usize,
+    started: Instant,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    let safe_name = sanitize_filename_component(filename);
+    let lower_name = safe_name.to_ascii_lowercase();
+    let original_sha256 = sha256_hex(bytes);
+
+    // Per-file resource limit guards
+    if bytes.is_empty() {
+        let mut collector = ReportCollector::new();
+        collector.record_issue(
+            9002,
+            "SYS-ZEROBYTES",
+            "sys.limits",
+            &safe_name,
+            "Rejected zero-byte input file",
+            "medium",
+            ProcessingResultCode::Rejected,
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "cdr-guard",
+                file_type,
+                filename,
+                safe_name.clone(),
+                default_mime_for_type(file_type, filename),
+                0,
+                0,
+                &original_sha256,
+                String::new(),
+                "input validation",
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
+
+    if bytes.len() > policy.sys.max_input_bytes {
+        let mut collector = ReportCollector::new();
+        collector.record_issue(
+            9001,
+            "SYS-TOOLARGE",
+            "sys.limits",
+            &safe_name,
+            format!(
+                "Input size ({} bytes) exceeds policy limit ({} bytes)",
+                bytes.len(),
+                policy.sys.max_input_bytes
+            ),
+            "high",
+            ProcessingResultCode::StructuralLimitExceeded,
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "cdr-guard",
+                file_type,
+                filename,
+                safe_name.clone(),
+                default_mime_for_type(file_type, filename),
+                bytes.len(),
+                0,
+                &original_sha256,
+                String::new(),
+                "input validation",
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
+
+    if is_timed_out(started, policy) {
+        let mut collector = ReportCollector::new();
+        collector.record_issue(
+            9005,
+            "SYS-TIMEOUT",
+            "sys.limits",
+            &safe_name,
+            format!(
+                "Per-file CDR wall-clock timeout ({}s) exceeded",
+                policy.sys.timeout_secs
+            ),
+            "high",
+            ProcessingResultCode::TimeoutExceeded,
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "cdr-guard",
+                file_type,
+                filename,
+                safe_name.clone(),
+                default_mime_for_type(file_type, filename),
+                bytes.len(),
+                0,
+                &original_sha256,
+                String::new(),
+                "input validation",
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
+
+    let is_zip = bytes.starts_with(b"PK\x03\x04");
+    let is_ooxml_candidate = is_zip
+        && (file_type.starts_with("document/office/")
+            || file_type == "archive/zip"
+            || lower_name.ends_with(".docx")
+            || lower_name.ends_with(".docm")
+            || lower_name.ends_with(".xlsx")
+            || lower_name.ends_with(".xlsm")
+            || lower_name.ends_with(".pptx")
+            || lower_name.ends_with(".pptm")
+            || lower_name.ends_with(".dotm")
+            || lower_name.ends_with(".xltm")
+            || lower_name.ends_with(".ppsm")
+            || lower_name.ends_with(".dotx")
+            || lower_name.ends_with(".xltx")
+            || lower_name.ends_with(".ppsx"));
+
+    if is_ooxml_candidate && ooxml::zip_contains_content_types(bytes) {
+        return ooxml::protect_ooxml(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            0,
+            started,
+        );
+    }
+
+    if is_zip {
+        return archive::protect_archive(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            depth,
+            nested_archives,
+            started,
+        );
+    }
+
+    if let Some((img_fmt, det_method)) = image::detect_image_format(bytes, file_type) {
+        return image::protect_image(
+            bytes,
+            img_fmt,
+            det_method,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
+    let pdf_header_found = pdf::find_pdf_header(bytes).is_some();
+    let is_pdf = file_type == "document/pdf" || lower_name.ends_with(".pdf") || pdf_header_found;
+
+    if is_pdf {
+        let det_method = if pdf_header_found {
+            "signature match"
+        } else {
+            "extension / metadata"
+        };
+        return pdf::protect_pdf(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            det_method,
+            policy,
+            started,
+        );
+    }
+
+    let is_svg_content = html_svg::looks_like_svg(bytes);
+    let is_svg =
+        file_type.starts_with("image/svg") || lower_name.ends_with(".svg") || is_svg_content;
+
+    if is_svg {
+        let det_method = if is_svg_content {
+            "content heuristic"
+        } else {
+            "extension / metadata"
+        };
+        return html_svg::protect_html_svg(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            true,
+            det_method,
+            policy,
+            started,
+        );
+    }
+
+    let is_html_content = html_svg::looks_like_html(bytes);
+    let is_html = file_type == "code/html"
+        || lower_name.ends_with(".html")
+        || lower_name.ends_with(".htm")
+        || is_html_content;
+
+    if is_html {
+        let det_method = if is_html_content {
+            "content heuristic"
+        } else {
+            "extension / metadata"
+        };
+        return html_svg::protect_html_svg(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            false,
+            det_method,
+            policy,
+            started,
+        );
+    }
+
+    let collector = ReportCollector::new();
+    let report = collector.into_report(
+        CdrOutcome::Unsupported,
+        policy,
+        "passthrough",
+        file_type,
+        filename,
+        safe_name,
+        default_mime_for_type(file_type, filename),
+        bytes.len(),
+        bytes.len(),
+        &original_sha256,
+        original_sha256.clone(),
+        "unrecognised",
+        started,
+        Vec::new(),
+        None,
+    );
+    (report, Some(bytes.to_vec()))
+}
+
+/// Disarm active content in supported document, image, web, and archive formats using pure-Rust
+/// structural CDR with the default enterprise policy (plus optional `GANTRY_DANGERZONE_CMD` hook).
+pub fn disarm_bytes(bytes: &[u8], file_type: &str, filename: &str) -> CdrReport {
+    let safe_name = sanitize_filename_component(filename);
+    let lower_name = safe_name.to_ascii_lowercase();
+
+    let is_zip = bytes.starts_with(b"PK\x03\x04");
+    let is_ooxml_candidate = is_zip
+        && (file_type.starts_with("document/office/")
+            || file_type == "archive/zip"
+            || lower_name.ends_with(".docx")
+            || lower_name.ends_with(".docm")
+            || lower_name.ends_with(".xlsx")
+            || lower_name.ends_with(".xlsm")
+            || lower_name.ends_with(".pptx")
+            || lower_name.ends_with(".pptm")
+            || lower_name.ends_with(".dotm")
+            || lower_name.ends_with(".xltm")
+            || lower_name.ends_with(".ppsm")
+            || lower_name.ends_with(".dotx")
+            || lower_name.ends_with(".xltx")
+            || lower_name.ends_with(".ppsx"));
+
+    let is_pdf = file_type == "document/pdf"
+        || lower_name.ends_with(".pdf")
+        || pdf::find_pdf_header(bytes).is_some();
+
+    if (is_ooxml_candidate || is_pdf) && std::env::var_os("GANTRY_DANGERZONE_CMD").is_some() {
+        if let Some(dz_report) = try_dangerzone_cli(bytes, &safe_name) {
+            return dz_report;
+        }
+    }
+
+    let policy = CdrPolicy::preset_default();
+    let (analysis, out_bytes) = protect_bytes(bytes, file_type, filename, &policy);
+
+    let mut disarmed_items = Vec::with_capacity(
+        analysis.sanitisation_items.len()
+            + analysis.remedy_items.len()
+            + analysis.issue_items.len(),
+    );
+    for item in analysis
+        .sanitisation_items
+        .iter()
+        .chain(analysis.remedy_items.iter())
+        .chain(analysis.issue_items.iter())
+    {
+        disarmed_items.push(DisarmedElement {
+            code: item.code.clone(),
+            location: item.location.clone(),
+            description: item.description.clone(),
+            severity: item.risk_level.clone(),
+        });
+    }
+
+    let sanitized_bytes = out_bytes.unwrap_or_else(|| bytes.to_vec());
+    let sanitized_size = sanitized_bytes.len();
+
+    CdrReport {
+        supported: analysis.outcome != CdrOutcome::Unsupported,
+        modified: analysis.outcome == CdrOutcome::Sanitised,
+        engine: analysis.engine,
+        sanitized_filename: analysis.sanitized_filename,
+        mime: analysis.mime,
+        original_size: analysis.original_size,
+        sanitized_size,
+        disarmed_items,
+        sanitized_bytes,
+    }
+}
+
+// ============================================================================
+// CdrSanitizerService (GantryService impl)
+// ============================================================================
+
+/// Post-stage Content Disarm & Reconstruction (CDR) service.
+#[derive(Debug, Default, Clone)]
+pub struct CdrSanitizerService;
+
+impl CdrSanitizerService {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DisarmedTableRow<'a> {
+    item_id: u32,
+    code: &'a str,
+    severity: &'a str,
+    location: &'a str,
+    description: &'a str,
+}
+
+#[async_trait]
+impl GantryService for CdrSanitizerService {
+    fn spec(&self) -> ServiceSpec {
+        service_spec(
+            SERVICE_NAME,
+            SERVICE_VERSION,
+            "Pure-Rust Content Disarm & Reconstruction (CDR) sanitizer for OOXML, PDF, HTML, SVG, JPEG/PNG/GIF/BMP/WebP images, and recursive ZIP archives.",
+            "Sanitization",
+            ServiceStage::Post,
+            "document/office/.*|document/pdf|code/html|image/svg.*|image/jpeg|image/png|image/gif|image/bmp|image/webp|archive/zip",
+            Some("empty|metadata/.*"),
+            60,
+            false,
+            Vec::new(),
+            vec![
+                heuristic_def(
+                    SERVICE_NAME,
+                    "CDR-1",
+                    "Macro / Active Content Disarmed",
+                    "CDR stripped macros, ActiveX, DDE links, auto-execution actions, image polyglots, or active document constructs.",
+                    ".*",
+                    200,
+                    Some(200),
+                    &["T1204.002"],
+                ),
+                heuristic_def(
+                    SERVICE_NAME,
+                    "CDR-2",
+                    "External Link / OLE / Embedded Object Disarmed",
+                    "CDR stripped external relationships, embedded OLE packages, embedded files, metadata, or active frames.",
+                    ".*",
+                    150,
+                    Some(150),
+                    &["T1221"],
+                ),
+                heuristic_def(
+                    SERVICE_NAME,
+                    "CDR-3",
+                    "Script / JavaScript Disarmed",
+                    "CDR neutralized embedded JavaScript, script blocks, DOM event handlers, or executable URI schemes.",
+                    ".*",
+                    200,
+                    Some(200),
+                    &["T1059.007"],
+                ),
+            ],
+        )
+    }
+
+    async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
+        if req.file_bytes.is_empty() {
+            return Ok(ServiceOutput::default());
+        }
+
+        let policy = match req
+            .service_params
+            .get("policy")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("strict") => CdrPolicy::preset_strict(),
+            Some("permissive") => CdrPolicy::preset_permissive(),
+            _ => CdrPolicy::preset_default(),
+        };
+
+        let (analysis, out_bytes) = protect_bytes(
+            &req.file_bytes,
+            &req.file_info.file_type,
+            &req.file_name,
+            &policy,
+        );
+
+        if matches!(
+            analysis.outcome,
+            CdrOutcome::Unsupported | CdrOutcome::Clean
+        ) {
+            return Ok(ServiceOutput::default());
+        }
+
+        let mut out = ResultBuilder::new();
+        let all_items: Vec<&CdrReportItem> = analysis
+            .sanitisation_items
+            .iter()
+            .chain(analysis.remedy_items.iter())
+            .chain(analysis.issue_items.iter())
+            .collect();
+
+        out.add_temp_data("cdr.engine", serde_json::json!(analysis.engine));
+        out.add_temp_data("cdr.outcome", serde_json::json!(analysis.outcome.as_str()));
+        out.add_temp_data("cdr.policy", serde_json::json!(analysis.policy_name));
+        out.add_temp_data("cdr.result_code", serde_json::json!(analysis.result_code));
+        out.add_temp_data("cdr.disarmed_count", serde_json::json!(all_items.len()));
+
+        if let Some(sanitized_bytes) = out_bytes {
+            if analysis.outcome == CdrOutcome::Sanitised {
+                let artifact_name = format!("sanitized_{}", analysis.sanitized_filename);
+                out.add_supplementary(
+                    artifact_name.clone(),
+                    sanitized_bytes,
+                    format!(
+                        "CDR sanitized copy produced by {} ({} element(s) disarmed)",
+                        analysis.engine,
+                        all_items.len()
+                    ),
+                );
+                out.add_temp_data("cdr.sanitized_filename", serde_json::json!(artifact_name));
+            }
+        }
+
+        let rows: Vec<DisarmedTableRow<'_>> = all_items
+            .iter()
+            .map(|el| DisarmedTableRow {
+                item_id: el.item_id,
+                code: &el.code,
+                severity: &el.risk_level,
+                location: &el.location,
+                description: &el.description,
+            })
+            .collect();
+
+        let mut cdr1_sigs: BTreeMap<String, u32> = BTreeMap::new();
+        let mut cdr2_sigs: BTreeMap<String, u32> = BTreeMap::new();
+        let mut cdr3_sigs: BTreeMap<String, u32> = BTreeMap::new();
+
+        for item in &all_items {
+            match item.code.as_str() {
+                "OOXML-VBA"
+                | "OOXML-XLM"
+                | "OOXML-ACTIVEX"
+                | "OOXML-DDE"
+                | "OOXML-ZIPSLIP"
+                | "OOXML-ZIPBOMB"
+                | "PDF-OPENACTION"
+                | "PDF-AA"
+                | "PDF-LAUNCH"
+                | "PDF-XFA"
+                | "PDF-ACROFORM"
+                | "PDF-ENCRYPTED"
+                | "SVG-XXE"
+                | "SVG-FOREIGNOBJECT"
+                | "CDR-PIXEL"
+                | "IMG-TRAILING"
+                | "IMG-CORRUPT"
+                | "IMG-DIMLIMIT"
+                | "ARCH-EXEC"
+                | "ARCH-ZIPSLIP"
+                | "ARCH-ZIPSLIP-NORM"
+                | "ARCH-ZIPSLIP-DENY"
+                | "ARCH-ZIPBOMB"
+                | "ARCH-DISALLOWED"
+                | "ARCH-MEMBER-DROPPED"
+                | "ARCH-PLACEHOLDER" => {
+                    *cdr1_sigs.entry(item.code.clone()).or_insert(0) += 1;
+                }
+                "OOXML-EXTREL"
+                | "OOXML-EXTLINK"
+                | "OOXML-OLE"
+                | "OOXML-CUSTOMXML"
+                | "OOXML-REL-STRIP"
+                | "OOXML-CONTENTTYPE"
+                | "OOXML-DUPENTRY"
+                | "OOXML-META"
+                | "OOXML-COMMENTS"
+                | "OOXML-TRACKED"
+                | "OOXML-HIDDEN"
+                | "OOXML-SIG"
+                | "OOXML-FIELD"
+                | "OOXML-FONT"
+                | "OOXML-IMAGE"
+                | "OOXML-NONSPEC"
+                | "OOXML-EMBED-RECURSE"
+                | "OOXML-INTLINK"
+                | "PDF-EMBEDDED"
+                | "PDF-RICHMEDIA"
+                | "PDF-ACTION"
+                | "PDF-POLYGLOT"
+                | "PDF-URI"
+                | "PDF-GOTO"
+                | "PDF-META"
+                | "PDF-SIG"
+                | "PDF-IMAGE"
+                | "PDF-PRUNE"
+                | "PDF-REPAIR"
+                | "HTML-IFRAME"
+                | "HTML-OBJECT"
+                | "HTML-EMBED"
+                | "HTML-APPLET"
+                | "IMG-EXIF"
+                | "IMG-COM"
+                | "IMG-METADATA"
+                | "IMG-REENCODE"
+                | "ARCH-DUPENTRY"
+                | "ARCH-MAXDEPTH"
+                | "ARCH-MAXFILES"
+                | "ARCH-LIMIT"
+                | "ARCH-MANIFEST" => {
+                    *cdr2_sigs.entry(item.code.clone()).or_insert(0) += 1;
+                }
+                "PDF-JS" | "PDF-HEXNAME" | "HTML-SCRIPT" | "HTML-EVENT" | "HTML-URI" => {
+                    *cdr3_sigs.entry(item.code.clone()).or_insert(0) += 1;
+                }
+                _ => {
+                    *cdr1_sigs.entry(item.code.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut table_sec = SectionBuilder::new(format!(
+            "CDR Sanitization Report ({} — {} — {} element(s))",
+            analysis.engine,
+            analysis.outcome.as_str(),
+            all_items.len()
+        ))
+        .table(&rows)
+        .tag(
+            "file.behavior",
+            format!("cdr_{}:{}", analysis.outcome.as_str(), analysis.engine),
+        );
+
+        let mut heuristics = Vec::new();
+        if !cdr1_sigs.is_empty() {
+            heuristics.push((
+                "CDR-1",
+                "Macro / Active Content Disarmed",
+                200,
+                &["T1204.002"][..],
+                cdr1_sigs,
+                "CDR stripped or blocked macros, ActiveX, DDE links, polyglots, or automatic execution triggers.",
+            ));
+        }
+        if !cdr2_sigs.is_empty() {
+            heuristics.push((
+                "CDR-2",
+                "External Link / OLE / Embedded Object Disarmed",
+                150,
+                &["T1221"][..],
+                cdr2_sigs,
+                "CDR stripped external relationships, embedded OLE/files, metadata, or active containers.",
+            ));
+        }
+        if !cdr3_sigs.is_empty() {
+            heuristics.push((
+                "CDR-3",
+                "Script / JavaScript Disarmed",
+                200,
+                &["T1059.007"][..],
+                cdr3_sigs,
+                "CDR neutralized embedded JavaScript, script blocks, DOM event handlers, or executable URIs.",
+            ));
+        }
+
+        let mut iter = heuristics.into_iter();
+        if let Some((hid, hname, score, attacks, sigs, desc)) = iter.next() {
+            table_sec =
+                table_sec.heuristic(section_heuristic(hid, hname, score, attacks, sigs, desc));
+        }
+        for (hid, hname, score, attacks, sigs, desc) in iter {
+            let sub = SectionBuilder::new(format!("{hname} ({hid})"))
+                .text(desc)
+                .heuristic(section_heuristic(hid, hname, score, attacks, sigs, desc));
+            table_sec = table_sec.subsection(sub);
+        }
+
+        out.add_section(table_sec);
+        Ok(out.build())
+    }
+}

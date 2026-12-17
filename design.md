@@ -66,11 +66,11 @@ A locked Hallmark design system for Gantry (enterprise Content Disarm & Reconstr
 - Malicious:  light `oklch(47% 0.180 26)`  / dark `oklch(68% 0.180 26)`
 - Critical:   light `oklch(43% 0.200 20)`  / dark `oklch(64% 0.205 20)`
 
-## Typography (2-Face Modern-Minimal System — Zero Inter, Zero Italic Headers)
+## Typography (Consistent `Geist` UI + Strict `Geist Mono` Data Slots — Zero Inter, Zero Italic Headers)
 - Display: `Geist`, weights 600 & 700, `font-style: normal`, tracking `-0.02em`
-- Body:    `Geist`, weights 400 & 500, line-height `1.5`
-- Mono:    `Geist Mono`, weights 400, 500, 600 (hashes, scores, XML/JSON CDR reports, hex dumps, YARA, Lucene queries, tabular numerals)
-- All data tables, KPI strips, timestamps, byte deltas, and score cells enforce `font-variant-numeric: tabular-nums`.
+- Body & UI Chrome: `Geist`, weights 400, 500, 600, line-height `1.5` — used consistently across EVERY UI element: page titles, panel headers, section headings, uppercase labels, table column headers, badges, verdict pills, risk pills, TLP pills, navigation items, buttons, tabs, form labels, policy names, timestamps, file sizes, counts, and scores.
+- Mono: `Geist Mono`, weights 400, 500, 600 — reserved STRICTLY for actual code & raw machine data: cryptographic hashes (`SHA256`, `SHA1`, `MD5`, `SSDEEP`), copyable Submission IDs (`SID`), hex viewer offsets/bytes/ASCII, extracted strings values, YARA rule code editor (`<textarea>`), raw XML / JSON `<pre>` blocks, API endpoint URLs / `curl` commands / env vars, Lucene query strings, and raw regex patterns (`accepts` / `rejects`).
+- All data tables, KPI strips, timestamps, byte deltas, and score cells enforce `font-variant-numeric: tabular-nums` in `Geist`.
 
 ## Spacing & Geometry
 - 4-pt named scale (`--space-3xs: 0.25rem` through `--space-xl: 3rem`).

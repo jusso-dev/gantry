@@ -1083,7 +1083,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let tools = mcp_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
 
     let (st, _, mcp_submit) = h
         .json_req(
@@ -2543,10 +2543,210 @@ async fn cdr_policies_sync_protect_openapi_mcp_and_live_icap_server() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["paths"]["/api/v4/cdr/catalogue"].is_object());
     assert!(spec["paths"]["/api/v4/cdr/protect"].is_object());
     assert!(spec["paths"]["/api/v4/cdr/policy"].is_object());
     assert!(spec["paths"]["/api/v4/system/icap"].is_object());
     assert!(spec["paths"]["/api/v4/mcp"].is_object());
+
+    // =========================================================================
+    // 3b. P0 CDR Catalogue, Expanded v1 Policy Round-Trip & Dynamic Overrides
+    // =========================================================================
+    let (st, _, cat_resp) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/cdr/catalogue/",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let cat_items = cat_resp["api_response"]
+        .as_array()
+        .expect("catalogue array");
+    assert!(
+        cat_items.len() >= 45,
+        "expected permanent CDR catalogue entries"
+    );
+    assert!(cat_items
+        .iter()
+        .any(|e| e["id"] == 1001 && e["code"] == "PDF-JS"));
+    assert!(cat_items
+        .iter()
+        .any(|e| e["id"] == 2001 && e["code"] == "OOXML-VBA"));
+    assert!(cat_items
+        .iter()
+        .any(|e| e["id"] == 5001 && e["code"] == "ARCH-ZIPSLIP-NORM"));
+    assert!(cat_items
+        .iter()
+        .any(|e| e["id"] == 9006 && e["code"] == "SYS-UNSUPPORTED"));
+
+    // Expanded v1 policy round-trip (41 switches + sys limits)
+    let (st, _, v1_saved) = h
+        .json_req(
+            Method::PUT,
+            "/api/v4/cdr/policy/custom-v1/",
+            Some(&admin_cookie),
+            Some(json!({
+                "schema_version": 1,
+                "description": "P0 expanded v1 policy test",
+                "sys": {
+                    "max_input_bytes": 10485760,
+                    "max_stream_bytes": 5242880,
+                    "max_object_count": 25000,
+                    "max_expansion_ratio": 50.0,
+                    "timeout_secs": 15
+                },
+                "pdf": {
+                    "internal_hyperlinks": "allow",
+                    "digital_signatures": "allow",
+                    "embedded_images": "sanitise",
+                    "value_outside_reasonable_limits": "disallow"
+                },
+                "ooxml": {
+                    "review_comments": "allow",
+                    "tracked_changes": "sanitise",
+                    "hidden_data": "sanitise",
+                    "field_codes": "sanitise",
+                    "embedded_fonts": "allow",
+                    "digital_signatures": "allow"
+                },
+                "archive": {
+                    "unsafe_entry_paths": "sanitise",
+                    "max_uncompressed_bytes": 52428800,
+                    "max_nested_archives": 12,
+                    "write_manifest": true,
+                    "write_placeholders": true
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "save custom-v1 failed: {v1_saved}");
+    assert_eq!(v1_saved["api_response"]["schema_version"], 1);
+    assert_eq!(v1_saved["api_response"]["sys"]["max_object_count"], 25000);
+    assert_eq!(v1_saved["api_response"]["sys"]["timeout_secs"], 15);
+    assert_eq!(
+        v1_saved["api_response"]["pdf"]["internal_hyperlinks"],
+        "allow"
+    );
+    assert_eq!(
+        v1_saved["api_response"]["pdf"]["embedded_images"],
+        "sanitise"
+    );
+    assert_eq!(
+        v1_saved["api_response"]["ooxml"]["review_comments"],
+        "allow"
+    );
+    assert_eq!(v1_saved["api_response"]["ooxml"]["embedded_fonts"], "allow");
+    assert_eq!(
+        v1_saved["api_response"]["archive"]["max_nested_archives"],
+        12
+    );
+    assert_eq!(v1_saved["api_response"]["archive"]["write_manifest"], true);
+
+    // Dynamic per-request override via X-Gantry-Policy-Json header (allow <script> on HTML -> allowed_items + X-Applied-Policy)
+    let dyn_html = b"<html><body><p>Dynamic</p><script>console.log(1)</script></body></html>";
+    let dyn_override = json!({
+        "name": "ephemeral-allow-js",
+        "html_svg": { "scripts": "allow" }
+    })
+    .to_string();
+    let req_dyn = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?format=json&name=dyn.html")
+        .header(COOKIE, &admin_cookie)
+        .header("x-gantry-policy-json", &dyn_override)
+        .body(Body::from(dyn_html.as_slice()))
+        .unwrap();
+    let (st, hdrs, bytes) = h.send(req_dyn).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("x-applied-policy").and_then(|v| v.to_str().ok()),
+        Some("ephemeral-allow-js (dynamic)")
+    );
+    assert_eq!(
+        hdrs.get("x-gantry-result-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    let dyn_json: Value = serde_json::from_slice(&bytes).unwrap();
+    let dyn_rep = &dyn_json["api_response"]["report"];
+    assert_eq!(dyn_rep["applied_policy_source"], "dynamic");
+    assert_eq!(dyn_rep["outcome"], "clean");
+    assert_eq!(dyn_rep["result_code"], 0);
+    assert!(dyn_rep["complexity_level"].as_f64().is_some());
+    assert!(
+        dyn_rep["allowed_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["item_id"] == 3001 && i["code"] == "HTML-SCRIPT"),
+        "expected allowed_items to record item_id 3001: {dyn_rep}"
+    );
+
+    // Protect ZIP with Zip Slip + HTML -> verify archive_manifest, item_id, X-Applied-Policy & X-Gantry-Result-Code
+    let zip_with_slip = make_zip(&[
+        (
+            "../evil/page.html",
+            b"<html><body>Safe<script>x()</script></body></html>",
+        ),
+        ("readme.txt", b"hello"),
+    ]);
+    let req_zip_p0 = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=custom-v1&format=json&name=bundle.zip")
+        .header(COOKIE, &admin_cookie)
+        .body(Body::from(zip_with_slip))
+        .unwrap();
+    let (st, hdrs, bytes) = h.send(req_zip_p0).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("x-applied-policy").and_then(|v| v.to_str().ok()),
+        Some("custom-v1 (named)")
+    );
+    assert_eq!(
+        hdrs.get("x-gantry-result-code")
+            .and_then(|v| v.to_str().ok()),
+        Some("48")
+    );
+    let zip_p0_json: Value = serde_json::from_slice(&bytes).unwrap();
+    let zip_p0_rep = &zip_p0_json["api_response"]["report"];
+    assert_eq!(zip_p0_rep["outcome"], "sanitised");
+    assert_eq!(zip_p0_rep["result_code"], 48);
+    assert!(zip_p0_rep["archive_manifest"].is_object());
+    assert!(
+        zip_p0_rep["archive_manifest"]["rebuilt"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+            >= 2
+    );
+    assert!(
+        zip_p0_rep["remedy_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["item_id"] == 5001 && i["code"] == "ARCH-ZIPSLIP-NORM"),
+        "expected Zip Slip normalisation remedy item 5001: {zip_p0_rep}"
+    );
+    assert!(
+        zip_p0_rep["sanitisation_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["item_id"] == 3001 && i["code"] == "HTML-SCRIPT"),
+        "expected inner HTML script sanitisation item 3001: {zip_p0_rep}"
+    );
+    // Clean up custom-v1 policy
+    let (st, _, _) = h
+        .json_req(
+            Method::DELETE,
+            "/api/v4/cdr/policy/custom-v1/",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
 
     let (st, _, icap_status) = h
         .json_req(
@@ -2796,6 +2996,8 @@ async fn cdr_policies_sync_protect_openapi_mcp_and_live_icap_server() {
     assert!(evil_icap_hdr.contains("X-Gantry-CDR-Outcome: sanitised"));
     assert!(evil_icap_hdr.contains("X-Gantry-CDR-Engine: html-svg-cdr"));
     assert!(evil_icap_hdr.contains("X-Gantry-CDR-Policy: default"));
+    assert!(evil_icap_hdr.contains("X-Applied-Policy: default (default)"));
+    assert!(evil_icap_hdr.contains("X-Gantry-Result-Code: 48"));
     let enc_line = evil_icap_hdr
         .lines()
         .find(|l| l.to_ascii_lowercase().starts_with("encapsulated:"))

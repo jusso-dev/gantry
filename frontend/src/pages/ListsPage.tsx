@@ -182,7 +182,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">Enabled</th>
                 <th className="px-4 py-2.5 font-medium">Type</th>
                 <th className="px-4 py-2.5 font-medium">Indicator (Hash / Tag)</th>
@@ -223,13 +223,15 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                         />
                       </button>
                     </td>
-                    <td className="px-4 py-2.5 align-middle font-mono uppercase text-[10px] whitespace-nowrap">
+                    <td className="px-4 py-2.5 align-middle uppercase text-[10px] font-medium whitespace-nowrap">
                       <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)]">
                         {kindType}
                       </span>
                     </td>
                     <td
-                      className="px-4 py-2.5 align-middle font-mono text-[var(--color-ink)] max-w-md truncate"
+                      className={`px-4 py-2.5 align-middle text-[var(--color-ink)] max-w-md truncate ${
+                        kindType === 'tag' ? '' : 'font-mono'
+                      }`}
                       title={indicator}
                     >
                       {indicator}
@@ -240,7 +242,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                     >
                       {reasons || '—'}
                     </td>
-                    <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
+                    <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                       {formatRelativeTime(entry.added)}
                     </td>
                     <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
@@ -343,7 +345,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                   value={tagType}
                   onChange={(e) => setTagType(e.target.value)}
                   placeholder="network.static.domain"
-                  className="g-input font-mono"
+                  className="g-input"
                 />
               </div>
               <div>
@@ -355,7 +357,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                   value={tagValue}
                   onChange={(e) => setTagValue(e.target.value)}
                   placeholder="evil.example.com"
-                  className="g-input font-mono"
+                  className="g-input"
                 />
               </div>
             </div>

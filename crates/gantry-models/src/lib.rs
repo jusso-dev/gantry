@@ -18,9 +18,10 @@ pub use alert::{
 };
 pub use attack::{all_attack_techniques, lookup_attack, AttackTechnique, ATTACK_TECHNIQUES};
 pub use cdr::{
-    ArchiveMemberReport, ArchivePolicyRules, CdrAnalysisReport, CdrOutcome, CdrPolicy,
-    CdrReportItem, HtmlSvgPolicyRules, ImagePolicyRules, OoxmlPolicyRules, PdfPolicyRules,
-    PolicyAction,
+    cdr_catalogue, compute_complexity_level, lookup_cdr_id, ArchiveManifest, ArchiveManifestEntry,
+    ArchiveMemberReport, ArchivePolicyRules, CdrAnalysisReport, CdrCatalogueEntry, CdrOutcome,
+    CdrPolicy, CdrReportItem, HtmlSvgPolicyRules, ImagePolicyRules, OoxmlPolicyRules,
+    PdfPolicyRules, PolicyAction, ProcessingResultCode, SysPolicyLimits,
 };
 pub use common::{
     error_cache_key, generate_sid, hash_params, list_entry_id, result_cache_key, ApiEnvelope,
@@ -282,14 +283,31 @@ mod tests {
             original_sha256: "a".repeat(64),
             sanitized_sha256: "b".repeat(64),
             elapsed_ms: 12,
+            complexity_level: compute_complexity_level(42),
+            file_type_detection_method: "signature match".to_string(),
+            applied_policy_source: "default".to_string(),
+            result_code: ProcessingResultCode::Sanitised.code(),
+            result_label: ProcessingResultCode::Sanitised.label().to_string(),
             content_items: vec![],
             sanitisation_items: vec![CdrReportItem {
+                item_id: 2001,
                 code: "OOXML-VBA".to_string(),
                 category: "ooxml.macros".to_string(),
                 location: "docs/a.docm::word/vbaProject.bin".to_string(),
                 description: "Removed <vba> & macros".to_string(),
                 risk_level: "high".to_string(),
                 action_taken: "sanitised".to_string(),
+                instance_count: 1,
+            }],
+            allowed_items: vec![CdrReportItem {
+                item_id: 2014,
+                code: "OOXML-IMAGE".to_string(),
+                category: "ooxml.embedded_images".to_string(),
+                location: "docs/a.docm::word/media/logo.png".to_string(),
+                description: "Allowed embedded PNG image".to_string(),
+                risk_level: "medium".to_string(),
+                action_taken: "allowed".to_string(),
+                instance_count: 1,
             }],
             remedy_items: vec![],
             issue_items: vec![],
@@ -301,20 +319,72 @@ mod tests {
                 sanitised_count: 1,
                 issue_count: 0,
             }],
+            archive_manifest: Some(ArchiveManifest {
+                rebuilt: vec![ArchiveManifestEntry {
+                    filename: "docs/a.docx".to_string(),
+                    original_filename: "docs/a.docm".to_string(),
+                    outcome: CdrOutcome::Sanitised,
+                    reason: None,
+                }],
+                failed: vec![],
+            }),
         };
 
         let xml = report.to_xml();
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
         assert!(xml.contains("<AnalysisReport "));
         assert!(xml.contains("<DocumentSummary>"));
+        assert!(xml.contains("<ComplexityLevel>1.62</ComplexityLevel>"));
+        assert!(xml.contains("<FileTypeDetectionMethod>signature match</FileTypeDetectionMethod>"));
+        assert!(xml.contains("<AppliedPolicySource>default</AppliedPolicySource>"));
+        assert!(xml.contains("<ProcessingResultCode>48</ProcessingResultCode>"));
         assert!(xml.contains("<OriginalFilename>bundle&lt;&amp;&gt;.zip</OriginalFilename>"));
         assert!(xml.contains("<ContentItems count=\"0\">"));
         assert!(xml.contains("<SanitisationItems count=\"1\">"));
+        assert!(xml.contains("<ItemId>2001</ItemId>"));
+        assert!(xml.contains("<InstanceCount>1</InstanceCount>"));
+        assert!(xml.contains("<AllowedItems count=\"1\">"));
+        assert!(xml.contains("<ItemId>2014</ItemId>"));
         assert!(xml.contains("Removed &lt;vba&gt; &amp; macros"));
         assert!(xml.contains("<RemedyItems count=\"0\">"));
         assert!(xml.contains("<IssueItems count=\"0\">"));
         assert!(xml.contains("<ArchiveMembers count=\"1\">"));
         assert!(xml.contains("path=\"docs/a.docm\""));
+        assert!(xml.contains("<ArchiveManifest>"));
+        assert!(xml.contains("filename=\"docs/a.docx\""));
         assert!(xml.contains("</AnalysisReport>"));
+
+        // Verify catalogue lookup & backwards-compatible legacy policy JSON deserialization
+        assert!(!cdr_catalogue().is_empty());
+        assert_eq!(lookup_cdr_id(1001).unwrap().code, "PDF-JS");
+        assert_eq!(lookup_cdr_id(2001).unwrap().code, "OOXML-VBA");
+        assert_eq!(lookup_cdr_id(3001).unwrap().code, "HTML-SCRIPT");
+        assert_eq!(lookup_cdr_id(4001).unwrap().code, "IMG-METADATA");
+        assert_eq!(lookup_cdr_id(5001).unwrap().code, "ARCH-ZIPSLIP-NORM");
+        assert_eq!(lookup_cdr_id(9001).unwrap().code, "SYS-TOOLARGE");
+        assert!(lookup_cdr_id(99999).is_none());
+
+        assert_eq!(ProcessingResultCode::BlockedByCdr.code(), 30);
+        assert_eq!(ProcessingResultCode::PasswordProtectedDocument.code(), 15);
+        assert_eq!(ProcessingResultCode::StructuralLimitExceeded.code(), 74);
+
+        let legacy_json = r#"{
+            "name": "legacy-policy",
+            "pdf": { "javascript": "disallow" },
+            "ooxml": { "macros": "disallow" },
+            "archive": { "recursive_cdr": true, "max_depth": 4, "max_files": 100 }
+        }"#;
+        let parsed: CdrPolicy = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.pdf.javascript, PolicyAction::Disallow);
+        assert_eq!(parsed.pdf.embedded_images, PolicyAction::Allow);
+        assert_eq!(parsed.pdf.digital_signatures, PolicyAction::Sanitise);
+        assert_eq!(parsed.ooxml.macros, PolicyAction::Disallow);
+        assert_eq!(parsed.ooxml.embedded_images, PolicyAction::Allow);
+        assert_eq!(parsed.ooxml.review_comments, PolicyAction::Sanitise);
+        assert_eq!(parsed.archive.unsafe_entry_paths, PolicyAction::Sanitise);
+        assert!(parsed.archive.write_manifest);
+        assert!(parsed.archive.write_placeholders);
+        assert_eq!(parsed.sys.max_object_count, 100_000);
     }
 }

@@ -181,7 +181,7 @@ export function SearchPage() {
         {showHelp && (
           <div className="g-surface overflow-hidden">
             <div className="g-panel-header bg-[var(--color-paper-inset)]">
-              <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
+              <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
                 Lucene Query Cheat-Sheet (click to execute)
               </span>
             </div>
@@ -236,7 +236,7 @@ export function SearchPage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <aside className="lg:col-span-3 g-surface overflow-hidden">
           <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-ink)]">
+            <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-ink)]">
               <Filter className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
               Facets
             </div>
@@ -249,7 +249,7 @@ export function SearchPage() {
             ) : (
               Object.entries(facets).map(([facetName, entries]) => (
                 <div key={facetName} className="space-y-1">
-                  <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)] px-1.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] px-1.5">
                     {facetName}
                   </div>
                   <div className="space-y-0.5">
@@ -261,7 +261,7 @@ export function SearchPage() {
                         className="w-full flex items-center justify-between gap-2 px-1.5 py-1 rounded-[var(--radius-xs)] text-xs text-left cursor-pointer hover:bg-[var(--color-paper-3)] transition-colors duration-[140ms]"
                       >
                         <span className="truncate text-[var(--color-ink-2)]">{e.value}</span>
-                        <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)] shrink-0">
+                        <span className="text-[11px] tabular-nums text-[var(--color-muted)] shrink-0">
                           {e.count.toLocaleString()}
                         </span>
                       </button>
@@ -278,7 +278,7 @@ export function SearchPage() {
             <span className="text-xs text-[var(--color-muted)] tabular-nums">
               {loading ? 'Searching…' : `${total.toLocaleString()} result(s) in `}
               {!loading && (
-                <span className="font-mono font-semibold text-[var(--color-ink)]">
+                <span className="font-semibold text-[var(--color-ink)]">
                   {activeIndex}
                 </span>
               )}
@@ -331,7 +331,7 @@ export function SearchPage() {
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] font-mono text-[10px] uppercase text-[var(--color-muted)] shrink-0">
+                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium uppercase text-[var(--color-muted)] shrink-0">
                           {kind}
                         </span>
                         {score !== undefined && <VerdictBadge score={score} compact />}
@@ -344,7 +344,7 @@ export function SearchPage() {
                           <ClassificationBadge classification={item.classification} size="xs" />
                         )}
                         {ts && (
-                          <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                          <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                             {formatRelativeTime(ts)}
                           </span>
                         )}
@@ -352,7 +352,7 @@ export function SearchPage() {
                       </div>
                     </div>
                     {detailLine && (
-                      <div className="mt-1 font-mono text-[11px] text-[var(--color-muted)] truncate">
+                      <div className="mt-1 text-[11px] text-[var(--color-muted)] truncate">
                         {detailLine}
                       </div>
                     )}

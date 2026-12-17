@@ -7,8 +7,9 @@ use axum::Json;
 use base64::Engine as _;
 use chrono::Utc;
 use gantry_models::{
-    ApiEnvelope, ArchivePolicyRules, CdrAnalysisReport, CdrOutcome, CdrPolicy, HtmlSvgPolicyRules,
-    ImagePolicyRules, OoxmlPolicyRules, PdfPolicyRules, PolicyAction,
+    cdr_catalogue, ApiEnvelope, ArchivePolicyRules, CdrAnalysisReport, CdrCatalogueEntry,
+    CdrOutcome, CdrPolicy, HtmlSvgPolicyRules, ImagePolicyRules, OoxmlPolicyRules, PdfPolicyRules,
+    PolicyAction, SysPolicyLimits,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -113,6 +114,7 @@ pub(crate) fn report_to_json(report: &CdrAnalysisReport) -> Value {
         for list_key in [
             "content_items",
             "sanitisation_items",
+            "allowed_items",
             "remedy_items",
             "issue_items",
         ] {
@@ -148,6 +150,44 @@ pub(crate) fn report_to_json(report: &CdrAnalysisReport) -> Value {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct SysPolicyInput {
+    #[serde(default)]
+    max_input_bytes: Option<usize>,
+    #[serde(default)]
+    max_stream_bytes: Option<u64>,
+    #[serde(default)]
+    max_object_count: Option<usize>,
+    #[serde(default)]
+    max_expansion_ratio: Option<f64>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PdfPolicyInput {
+    #[serde(default)]
+    javascript: Option<PolicyAction>,
+    #[serde(default)]
+    actions: Option<PolicyAction>,
+    #[serde(default)]
+    acroform: Option<PolicyAction>,
+    #[serde(default)]
+    embedded_files: Option<PolicyAction>,
+    #[serde(default)]
+    external_links: Option<PolicyAction>,
+    #[serde(default)]
+    internal_hyperlinks: Option<PolicyAction>,
+    #[serde(default)]
+    embedded_images: Option<PolicyAction>,
+    #[serde(default)]
+    metadata: Option<PolicyAction>,
+    #[serde(default)]
+    digital_signatures: Option<PolicyAction>,
+    #[serde(default)]
+    value_outside_reasonable_limits: Option<PolicyAction>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct OoxmlPolicyInput {
     #[serde(default)]
     macros: Option<PolicyAction>,
@@ -158,11 +198,49 @@ struct OoxmlPolicyInput {
     #[serde(default)]
     external_links: Option<PolicyAction>,
     #[serde(default)]
+    internal_hyperlinks: Option<PolicyAction>,
+    #[serde(default)]
     dde_connections: Option<PolicyAction>,
     #[serde(default)]
     dde: Option<PolicyAction>,
     #[serde(default)]
     metadata: Option<PolicyAction>,
+    #[serde(default)]
+    embedded_images: Option<PolicyAction>,
+    #[serde(default)]
+    review_comments: Option<PolicyAction>,
+    #[serde(default)]
+    tracked_changes: Option<PolicyAction>,
+    #[serde(default)]
+    hidden_data: Option<PolicyAction>,
+    #[serde(default)]
+    digital_signatures: Option<PolicyAction>,
+    #[serde(default)]
+    field_codes: Option<PolicyAction>,
+    #[serde(default)]
+    embedded_fonts: Option<PolicyAction>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct HtmlSvgPolicyInput {
+    #[serde(default)]
+    scripts: Option<PolicyAction>,
+    #[serde(default)]
+    embedded_objects: Option<PolicyAction>,
+    #[serde(default)]
+    event_handlers: Option<PolicyAction>,
+    #[serde(default)]
+    external_uris: Option<PolicyAction>,
+    #[serde(default)]
+    xml_entities: Option<PolicyAction>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ImagePolicyInput {
+    #[serde(default)]
+    metadata: Option<PolicyAction>,
+    #[serde(default)]
+    trailing_data: Option<PolicyAction>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -181,26 +259,208 @@ struct ArchivePolicyInput {
     strip_executables: Option<PolicyAction>,
     #[serde(default)]
     executables: Option<PolicyAction>,
+    #[serde(default)]
+    unsafe_entry_paths: Option<PolicyAction>,
+    #[serde(default)]
+    max_uncompressed_bytes: Option<u64>,
+    #[serde(default)]
+    max_nested_archives: Option<usize>,
+    #[serde(default)]
+    write_manifest: Option<bool>,
+    #[serde(default)]
+    write_placeholders: Option<bool>,
 }
 
-/// Flexible input payload for `PUT /api/v4/cdr/policy/{name}` accepting both canonical
-/// `gantry_models::CdrPolicy` and React UI (`frontend/src/api/types.ts`) field names.
+/// Flexible input payload for `PUT /api/v4/cdr/policy/{name}` and per-request dynamic policy
+/// overrides accepting both canonical `gantry_models::CdrPolicy` (schema v1) and React UI
+/// (`frontend/src/api/types.ts`) field names.
 #[derive(Debug, Deserialize, Default)]
 pub struct CdrPolicyInput {
     #[serde(default)]
+    pub schema_version: Option<u32>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
-    pub pdf: Option<PdfPolicyRules>,
+    sys: Option<SysPolicyInput>,
+    #[serde(default)]
+    pdf: Option<PdfPolicyInput>,
     #[serde(default)]
     ooxml: Option<OoxmlPolicyInput>,
     #[serde(default)]
-    pub html_svg: Option<HtmlSvgPolicyRules>,
+    html_svg: Option<HtmlSvgPolicyInput>,
     #[serde(default)]
-    pub image: Option<ImagePolicyRules>,
+    image: Option<ImagePolicyInput>,
     #[serde(default)]
-    pub images: Option<ImagePolicyRules>,
+    images: Option<ImagePolicyInput>,
     #[serde(default)]
     archive: Option<ArchivePolicyInput>,
+}
+
+fn merge_policy_input(
+    base: CdrPolicy,
+    input: CdrPolicyInput,
+    target_name: String,
+    is_builtin: bool,
+) -> ApiResult<CdrPolicy> {
+    let sys = match input.sys {
+        Some(s) => {
+            let max_expansion_ratio = s
+                .max_expansion_ratio
+                .unwrap_or(base.sys.max_expansion_ratio);
+            if !max_expansion_ratio.is_finite() || max_expansion_ratio < 1.0 {
+                return Err(ApiError::BadRequest(
+                    "sys.max_expansion_ratio must be a finite number >= 1.0".to_string(),
+                ));
+            }
+            SysPolicyLimits {
+                max_input_bytes: s
+                    .max_input_bytes
+                    .unwrap_or(base.sys.max_input_bytes)
+                    .clamp(1024, 2 * 1024 * 1024 * 1024),
+                max_stream_bytes: s
+                    .max_stream_bytes
+                    .unwrap_or(base.sys.max_stream_bytes)
+                    .clamp(1024, 2 * 1024 * 1024 * 1024),
+                max_object_count: s
+                    .max_object_count
+                    .unwrap_or(base.sys.max_object_count)
+                    .clamp(10, 5_000_000),
+                max_expansion_ratio: max_expansion_ratio.clamp(1.0, 10_000.0),
+                timeout_secs: s
+                    .timeout_secs
+                    .unwrap_or(base.sys.timeout_secs)
+                    .clamp(1, 600),
+            }
+        }
+        None => base.sys,
+    };
+
+    let pdf = match input.pdf {
+        Some(p) => PdfPolicyRules {
+            javascript: p.javascript.unwrap_or(base.pdf.javascript),
+            actions: p.actions.unwrap_or(base.pdf.actions),
+            acroform: p.acroform.unwrap_or(base.pdf.acroform),
+            embedded_files: p.embedded_files.unwrap_or(base.pdf.embedded_files),
+            external_links: p.external_links.unwrap_or(base.pdf.external_links),
+            internal_hyperlinks: p
+                .internal_hyperlinks
+                .unwrap_or(base.pdf.internal_hyperlinks),
+            embedded_images: p.embedded_images.unwrap_or(base.pdf.embedded_images),
+            metadata: p.metadata.unwrap_or(base.pdf.metadata),
+            digital_signatures: p.digital_signatures.unwrap_or(base.pdf.digital_signatures),
+            value_outside_reasonable_limits: p
+                .value_outside_reasonable_limits
+                .unwrap_or(base.pdf.value_outside_reasonable_limits),
+        },
+        None => base.pdf,
+    };
+
+    let ooxml = match input.ooxml {
+        Some(o) => OoxmlPolicyRules {
+            macros: o.macros.unwrap_or(base.ooxml.macros),
+            activex: o.activex.unwrap_or(base.ooxml.activex),
+            embedded_files: o.embedded_files.unwrap_or(base.ooxml.embedded_files),
+            external_links: o.external_links.unwrap_or(base.ooxml.external_links),
+            internal_hyperlinks: o
+                .internal_hyperlinks
+                .unwrap_or(base.ooxml.internal_hyperlinks),
+            dde_connections: o
+                .dde_connections
+                .or(o.dde)
+                .unwrap_or(base.ooxml.dde_connections),
+            metadata: o.metadata.unwrap_or(base.ooxml.metadata),
+            embedded_images: o.embedded_images.unwrap_or(base.ooxml.embedded_images),
+            review_comments: o.review_comments.unwrap_or(base.ooxml.review_comments),
+            tracked_changes: o.tracked_changes.unwrap_or(base.ooxml.tracked_changes),
+            hidden_data: o.hidden_data.unwrap_or(base.ooxml.hidden_data),
+            digital_signatures: o
+                .digital_signatures
+                .unwrap_or(base.ooxml.digital_signatures),
+            field_codes: o.field_codes.unwrap_or(base.ooxml.field_codes),
+            embedded_fonts: o.embedded_fonts.unwrap_or(base.ooxml.embedded_fonts),
+        },
+        None => base.ooxml,
+    };
+
+    let html_svg = match input.html_svg {
+        Some(h) => HtmlSvgPolicyRules {
+            scripts: h.scripts.unwrap_or(base.html_svg.scripts),
+            embedded_objects: h.embedded_objects.unwrap_or(base.html_svg.embedded_objects),
+            event_handlers: h.event_handlers.unwrap_or(base.html_svg.event_handlers),
+            external_uris: h.external_uris.unwrap_or(base.html_svg.external_uris),
+            xml_entities: h.xml_entities.unwrap_or(base.html_svg.xml_entities),
+        },
+        None => base.html_svg,
+    };
+
+    let image = match input.image.or(input.images) {
+        Some(i) => ImagePolicyRules {
+            metadata: i.metadata.unwrap_or(base.image.metadata),
+            trailing_data: i.trailing_data.unwrap_or(base.image.trailing_data),
+        },
+        None => base.image,
+    };
+
+    let archive = match input.archive {
+        Some(a) => {
+            let on_disallowed_member = match a.on_disallowed_member {
+                Some(raw) => parse_policy_action_str(&raw)?,
+                None => base.archive.on_disallowed_member,
+            };
+            ArchivePolicyRules {
+                recursive_cdr: a
+                    .recursive_cdr
+                    .or(a.recursive)
+                    .unwrap_or(base.archive.recursive_cdr),
+                max_depth: a.max_depth.unwrap_or(base.archive.max_depth).clamp(1, 16),
+                max_files: a.max_files.unwrap_or(base.archive.max_files).clamp(1, 5000),
+                on_disallowed_member,
+                strip_executables: a
+                    .strip_executables
+                    .or(a.executables)
+                    .unwrap_or(base.archive.strip_executables),
+                unsafe_entry_paths: a
+                    .unsafe_entry_paths
+                    .unwrap_or(base.archive.unsafe_entry_paths),
+                max_uncompressed_bytes: a
+                    .max_uncompressed_bytes
+                    .unwrap_or(base.archive.max_uncompressed_bytes)
+                    .clamp(1024, 4 * 1024 * 1024 * 1024),
+                max_nested_archives: a
+                    .max_nested_archives
+                    .unwrap_or(base.archive.max_nested_archives)
+                    .clamp(1, 1000),
+                write_manifest: a.write_manifest.unwrap_or(base.archive.write_manifest),
+                write_placeholders: a
+                    .write_placeholders
+                    .unwrap_or(base.archive.write_placeholders),
+            }
+        }
+        None => base.archive,
+    };
+
+    Ok(CdrPolicy {
+        schema_version: input.schema_version.unwrap_or(base.schema_version).max(1),
+        name: target_name,
+        description: input.description.unwrap_or(base.description),
+        is_builtin,
+        sys,
+        pdf,
+        ooxml,
+        html_svg,
+        image,
+        archive,
+        updated_at: Utc::now(),
+    })
+}
+
+/// `GET /api/v4/cdr/catalogue` — Permanent numeric CDR Item ID catalogue (`1001..9006`).
+pub async fn get_catalogue(
+    AuthUser(_user): AuthUser,
+) -> ApiResult<ApiJson<Vec<CdrCatalogueEntry>>> {
+    ok(cdr_catalogue().to_vec())
 }
 
 /// `GET /api/v4/cdr/policy`
@@ -250,57 +510,12 @@ pub async fn put_policy(
         .or_else(|| builtin_preset(&normalized_name))
         .unwrap_or_else(CdrPolicy::preset_default);
 
-    let ooxml = match input.ooxml {
-        Some(o) => OoxmlPolicyRules {
-            macros: o.macros.unwrap_or(base.ooxml.macros),
-            activex: o.activex.unwrap_or(base.ooxml.activex),
-            embedded_files: o.embedded_files.unwrap_or(base.ooxml.embedded_files),
-            external_links: o.external_links.unwrap_or(base.ooxml.external_links),
-            dde_connections: o
-                .dde_connections
-                .or(o.dde)
-                .unwrap_or(base.ooxml.dde_connections),
-            metadata: o.metadata.unwrap_or(base.ooxml.metadata),
-        },
-        None => base.ooxml,
-    };
-
-    let image = input.image.or(input.images).unwrap_or(base.image);
-
-    let archive = match input.archive {
-        Some(a) => {
-            let on_disallowed_member = match a.on_disallowed_member {
-                Some(raw) => parse_policy_action_str(&raw)?,
-                None => base.archive.on_disallowed_member,
-            };
-            ArchivePolicyRules {
-                recursive_cdr: a
-                    .recursive_cdr
-                    .or(a.recursive)
-                    .unwrap_or(base.archive.recursive_cdr),
-                max_depth: a.max_depth.unwrap_or(base.archive.max_depth).clamp(1, 16),
-                max_files: a.max_files.unwrap_or(base.archive.max_files).clamp(1, 5000),
-                on_disallowed_member,
-                strip_executables: a
-                    .strip_executables
-                    .or(a.executables)
-                    .unwrap_or(base.archive.strip_executables),
-            }
-        }
-        None => base.archive,
-    };
-
-    let policy = CdrPolicy {
-        name: normalized_name.clone(),
-        description: input.description.unwrap_or(base.description),
-        is_builtin: is_builtin_policy_name(&normalized_name),
-        pdf: input.pdf.unwrap_or(base.pdf),
-        ooxml,
-        html_svg: input.html_svg.unwrap_or(base.html_svg),
-        image,
-        archive,
-        updated_at: Utc::now(),
-    };
+    let policy = merge_policy_input(
+        base,
+        input,
+        normalized_name.clone(),
+        is_builtin_policy_name(&normalized_name),
+    )?;
 
     state.db().put_cdr_policy(&policy)?;
     ok(policy_to_json(&policy))
@@ -372,12 +587,51 @@ fn inject_cdr_headers(headers: &mut axum::http::HeaderMap, report: &CdrAnalysisR
     if let Ok(v) = HeaderValue::from_str(&report.sanitisation_items.len().to_string()) {
         headers.insert(HeaderName::from_static("x-gantry-cdr-sanitised-count"), v);
     }
+    let applied = format!(
+        "{} ({})",
+        sanitize_header_val(&report.policy_name),
+        sanitize_header_val(&report.applied_policy_source)
+    );
+    if let Ok(v) = HeaderValue::from_str(&applied) {
+        headers.insert(HeaderName::from_static("x-applied-policy"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&report.result_code.to_string()) {
+        headers.insert(HeaderName::from_static("x-gantry-result-code"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&sanitize_header_val(&report.result_label)) {
+        headers.insert(HeaderName::from_static("x-gantry-result-label"), v);
+    }
+}
+
+fn parse_dynamic_policy_json(raw: &str) -> ApiResult<CdrPolicyInput> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str::<CdrPolicyInput>(trimmed)
+            .map_err(|e| ApiError::BadRequest(format!("Invalid dynamic CDR policy JSON: {e}")));
+    }
+    // Also tolerate base64-encoded JSON in `X-Gantry-Policy-Json` headers.
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|e| {
+            ApiError::BadRequest(format!(
+                "Invalid dynamic CDR policy payload (expected JSON or base64 JSON): {e}"
+            ))
+        })?;
+    serde_json::from_slice::<CdrPolicyInput>(&decoded)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid decoded dynamic CDR policy JSON: {e}")))
 }
 
 /// `POST /api/v4/cdr/protect` — Synchronous policy-driven Content Disarm & Reconstruction.
 ///
-/// Accepts `multipart/form-data` (`bin` or `file` part) OR raw body bytes with query parameters:
-/// `?policy=default&format=json|xml|binary&name=...`
+/// Accepts `multipart/form-data` (`bin` or `file` part, plus optional `policy`, `policy_json`,
+/// `format`, `name`) OR raw body bytes with query parameters:
+/// `?policy=default&format=json|xml|binary&name=...` and optional `X-Gantry-Policy-Json` header.
+///
+/// Policy precedence:
+/// 1. Per-request dynamic override (`policy_json` multipart field or `X-Gantry-Policy-Json` header)
+/// 2. Named policy (`?policy=` or multipart `policy` field)
+/// 3. Default policy (`default` in datastore)
+/// 4. Engine built-in fallback (`CdrPolicy::preset_default()`)
 pub async fn protect(
     State(state): State<AppState>,
     AuthUser(_user): AuthUser,
@@ -395,6 +649,14 @@ pub async fn protect(
         .headers()
         .get("x-filename")
         .or_else(|| req.headers().get("x-file-name"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut dynamic_policy_raw = req
+        .headers()
+        .get("x-gantry-policy-json")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -434,6 +696,9 @@ pub async fn protect(
                 }
                 match field_name.as_str() {
                     "policy" if policy_name.is_none() => policy_name = Some(trimmed.to_string()),
+                    "policy_json" if dynamic_policy_raw.is_none() => {
+                        dynamic_policy_raw = Some(trimmed.to_string());
+                    }
                     "format" if format.is_none() => format = Some(trimmed.to_string()),
                     "name" if filename.is_none() => filename = Some(trimmed.to_string()),
                     _ => {}
@@ -463,13 +728,41 @@ pub async fn protect(
         ));
     }
 
-    let resolved_policy_name = policy_name.unwrap_or_else(|| "default".to_string());
-    let policy = state
-        .db()
-        .get_cdr_policy(&resolved_policy_name)?
-        .ok_or_else(|| {
-            ApiError::NotFound(format!("CDR policy '{resolved_policy_name}' not found"))
-        })?;
+    let (policy, applied_source): (CdrPolicy, &'static str) =
+        if let Some(raw_dyn) = dynamic_policy_raw {
+            let dyn_input = parse_dynamic_policy_json(&raw_dyn)?;
+            let base = if let Some(ref base_name) = policy_name {
+                state.db().get_cdr_policy(base_name)?.ok_or_else(|| {
+                    ApiError::NotFound(format!("CDR policy '{base_name}' not found"))
+                })?
+            } else {
+                state
+                    .db()
+                    .get_cdr_policy("default")?
+                    .unwrap_or_else(CdrPolicy::preset_default)
+            };
+            let target_name = dyn_input
+                .name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "dynamic".to_string());
+            let merged = merge_policy_input(base, dyn_input, target_name, false)?;
+            (merged, "dynamic")
+        } else if let Some(requested_name) = policy_name {
+            let found = state.db().get_cdr_policy(&requested_name)?.ok_or_else(|| {
+                ApiError::NotFound(format!("CDR policy '{requested_name}' not found"))
+            })?;
+            let src = if requested_name.eq_ignore_ascii_case("default") {
+                "default"
+            } else {
+                "named"
+            };
+            (found, src)
+        } else if let Some(default_pol) = state.db().get_cdr_policy("default")? {
+            (default_pol, "default")
+        } else {
+            (CdrPolicy::preset_default(), "fallback")
+        };
 
     let resolved_format = format
         .unwrap_or_else(|| "json".to_string())
@@ -485,7 +778,7 @@ pub async fn protect(
     let filename_for_cdr = final_filename.clone();
     let policy_for_cdr = policy.clone();
 
-    let (report, sanitized_opt) = tokio::task::spawn_blocking(move || {
+    let (mut report, sanitized_opt) = tokio::task::spawn_blocking(move || {
         let ident =
             gantry_identify::identify_bytes_with_name(&bytes_for_cdr, Some(&filename_for_cdr));
         gantry_services::cdr::protect_bytes(
@@ -497,6 +790,7 @@ pub async fn protect(
     })
     .await
     .map_err(|e| ApiError::Internal(format!("CDR protect worker task failed: {e}")))?;
+    report.applied_policy_source = applied_source.to_string();
 
     match resolved_format.as_str() {
         "binary" => {

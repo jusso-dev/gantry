@@ -296,6 +296,14 @@ fn mcp_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "get_cdr_catalogue",
+            "description": "Retrieve the permanent immutable numeric CDR Item ID catalogue (1001..9006) covering PDF, OOXML, HTML/SVG, Image, Archive, and System findings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
             "name": "protect_file",
             "description": "Run policy-driven Content Disarm & Reconstruction (CDR) on an ingested file by SHA-256 using a named policy (default 'default') and return the structured CdrAnalysisReport.",
             "inputSchema": {
@@ -693,6 +701,8 @@ async fn dispatch_tool(
 
             Ok(crate::routes::cdr::report_to_json(&report))
         }
+        "get_cdr_catalogue" => serde_json::to_value(gantry_models::cdr_catalogue())
+            .map_err(|e| format!("Failed to serialize CDR catalogue: {e}")),
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }

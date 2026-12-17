@@ -18,7 +18,7 @@ export function VerdictBadge({
   const meta = getVerdictMeta(typeof score === 'number' ? score : verdict);
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] font-mono tabular-nums tracking-tight whitespace-nowrap leading-none ${
+      className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] font-medium tabular-nums tracking-tight whitespace-nowrap leading-none ${
         compact ? 'px-1.5 py-[3px] text-[11px]' : 'px-2 py-1 text-[11px]'
       } ${meta.badgeClass} ${className}`}
     >
@@ -40,7 +40,7 @@ export function ScorePill({ score, className = '' }: { score: number; className?
   const meta = getVerdictMeta(score);
   return (
     <span
-      className={`inline-flex items-center justify-center min-w-[2.5rem] px-1.5 py-[3px] rounded-[var(--radius-sm)] border font-mono text-[11px] font-semibold tabular-nums whitespace-nowrap leading-none ${meta.softClass} ${className}`}
+      className={`inline-flex items-center justify-center min-w-[2.5rem] px-1.5 py-[3px] rounded-[var(--radius-sm)] border text-[11px] font-semibold tabular-nums whitespace-nowrap leading-none ${meta.softClass} ${className}`}
     >
       {score}
     </span>
@@ -56,7 +56,7 @@ export function SubmissionStateBadge({
 }) {
   if (state === 'submitted') {
     return (
-      <span className="inline-flex items-center gap-1.5 px-2 py-[3px] rounded-[var(--radius-sm)] font-mono text-[11px] font-medium whitespace-nowrap leading-none bg-[var(--verdict-info-bg)] text-[var(--verdict-info)] border border-[var(--verdict-info-rule)]">
+      <span className="inline-flex items-center gap-1.5 px-2 py-[3px] rounded-[var(--radius-sm)] text-[11px] font-medium whitespace-nowrap leading-none bg-[var(--verdict-info-bg)] text-[var(--verdict-info)] border border-[var(--verdict-info-rule)]">
         <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.75} />
         Analyzing
       </span>
@@ -64,7 +64,7 @@ export function SubmissionStateBadge({
   }
   if (state === 'error') {
     return (
-      <span className="inline-flex items-center gap-1.5 px-2 py-[3px] rounded-[var(--radius-sm)] font-mono text-[11px] font-medium whitespace-nowrap leading-none bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] border border-[var(--verdict-critical-rule)]">
+      <span className="inline-flex items-center gap-1.5 px-2 py-[3px] rounded-[var(--radius-sm)] text-[11px] font-medium whitespace-nowrap leading-none bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] border border-[var(--verdict-critical-rule)]">
         <AlertTriangle className="w-3 h-3" strokeWidth={1.75} />
         Error
       </span>
@@ -72,14 +72,14 @@ export function SubmissionStateBadge({
   }
   if (errorCount > 0) {
     return (
-      <span className="inline-flex items-center gap-1.5 px-2 py-[3px] rounded-[var(--radius-sm)] font-mono text-[11px] font-medium whitespace-nowrap leading-none tabular-nums bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] border border-[var(--verdict-suspicious-rule)]">
+      <span className="inline-flex items-center gap-1.5 px-2 py-[3px] rounded-[var(--radius-sm)] text-[11px] font-medium whitespace-nowrap leading-none tabular-nums bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] border border-[var(--verdict-suspicious-rule)]">
         <AlertTriangle className="w-3 h-3" strokeWidth={1.75} />
         {`Completed (${errorCount} err)`}
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1.5 px-2 py-[3px] rounded-[var(--radius-sm)] font-mono text-[11px] font-medium whitespace-nowrap leading-none bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] border border-[var(--verdict-safe-rule)]">
+    <span className="inline-flex items-center gap-1.5 px-2 py-[3px] rounded-[var(--radius-sm)] text-[11px] font-medium whitespace-nowrap leading-none bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] border border-[var(--verdict-safe-rule)]">
       <CheckCircle2 className="w-3 h-3" strokeWidth={1.75} />
       Completed
     </span>
