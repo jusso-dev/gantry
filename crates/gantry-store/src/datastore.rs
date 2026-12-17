@@ -914,10 +914,10 @@ impl Datastore {
         }
         let manager = SqliteConnectionManager::file(path).with_init(|conn| {
             conn.execute_batch(
-                "PRAGMA journal_mode = WAL;
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = NORMAL;
                  PRAGMA foreign_keys = ON;
-                 PRAGMA busy_timeout = 5000;
                  PRAGMA temp_store = MEMORY;",
             )
         });
@@ -2501,7 +2501,8 @@ impl Datastore {
     // ------------------------------------------------------------------------
 
     pub fn create_session(&self, username: &str, ttl_secs: i64) -> StoreResult<Session> {
-        let now = Utc::now();
+        let raw_now = Utc::now();
+        let now = DateTime::from_timestamp_micros(raw_now.timestamp_micros()).unwrap_or(raw_now);
         let session = Session {
             token: generate_session_token(),
             username: username.to_string(),

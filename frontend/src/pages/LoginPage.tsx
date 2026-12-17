@@ -40,11 +40,11 @@ export function LoginPage() {
 
       <div className="relative z-10 w-full max-w-md space-y-6">
         <div className="text-center space-y-2">
-          <div className="w-12 h-12 rounded-xl bg-sky-500/15 border border-sky-500/40 flex items-center justify-center mx-auto shadow-lg shadow-sky-950/50">
-            <svg viewBox="0 0 24 24" className="w-6 h-6 text-sky-400" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <path d="M3 6h18M6 6v13M18 6v13M9.5 6v5h5V6M12 11v7" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </div>
+          <img
+            src="/logo.png"
+            alt="Gantry"
+            className="w-16 h-16 rounded-2xl mx-auto shadow-lg shadow-orange-950/40 ring-1 ring-slate-700/70"
+          />
           <h1 className="font-mono text-2xl font-bold tracking-[0.22em] text-white">GANTRY</h1>
           <p className="text-xs font-mono uppercase tracking-widest text-slate-400">
             Malware Analysis & Threat Triage Console

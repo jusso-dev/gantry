@@ -137,11 +137,11 @@ export function Layout() {
           </button>
 
           <Link to="/" className="flex items-center gap-2.5 group">
-            <div className="w-8 h-8 rounded-lg bg-slate-900 dark:bg-sky-500/15 border border-slate-700 dark:border-sky-500/40 flex items-center justify-center shadow-xs">
-              <svg viewBox="0 0 24 24" className="w-4.5 h-4.5 text-sky-400" fill="none" stroke="currentColor" strokeWidth="2.2">
-                <path d="M3 6h18M6 6v13M18 6v13M9.5 6v5h5V6M12 11v7" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </div>
+            <img
+              src="/logo.png"
+              alt="Gantry"
+              className="w-8 h-8 rounded-lg shadow-xs ring-1 ring-slate-700/60"
+            />
             <div className="flex flex-col leading-none">
               <span className="font-mono font-bold tracking-[0.18em] text-sm text-slate-900 dark:text-white">
                 GANTRY
