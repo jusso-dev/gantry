@@ -1,11 +1,59 @@
-# Gantry
+<p align="center">
+  <img src="docs/assets/gantry-banner.png" alt="Gantry — Automated File Triage, CDR Sanitization & Malware Analysis" width="100%" />
+</p>
 
-*Automated file triage and malware analysis pipeline, forged in Rust with an embedded React console.*
+<p align="center">
+  <img src="docs/assets/gantry-logo.png" alt="Gantry Logo" width="76" />
+</p>
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.86%2B-orange.svg)](Cargo.toml)
-[![React](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61dafb.svg)](frontend/package.json)
-[![Tailwind CSS](https://img.shields.io/badge/Tailwind%20CSS-v4-38bdf8.svg)](frontend/package.json)
+<h1 align="center">Gantry</h1>
+
+<p align="center">
+  <em>Automated file triage, CDR sanitization, and malware analysis pipeline — forged in Rust with an embedded React console.</em>
+</p>
+
+<p align="center">
+  <a href="https://github.com/jusso-dev/gantry/actions/workflows/ci.yml"><img src="https://github.com/jusso-dev/gantry/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-Pure%20Rust-orange.svg" alt="Rust" /></a>
+  <a href="frontend/package.json"><img src="https://img.shields.io/badge/React-19%20%2B%20TypeScript-61dafb.svg" alt="React 19" /></a>
+  <a href="frontend/package.json"><img src="https://img.shields.io/badge/Tailwind%20CSS-v4-38bdf8.svg" alt="Tailwind CSS v4" /></a>
+</p>
+
+---
+
+## Screenshots
+
+### Operations Dashboard & Real-Time Telemetry
+![Gantry Operations Dashboard](docs/assets/screenshots/01-dashboard.png)
+
+### Nested Submission Detail, Recursive File Tree & MITRE ATT&CK Mapping
+![Gantry Submission Detail](docs/assets/screenshots/02-submission-detail.png)
+
+### Pure-Rust Content Disarm & Reconstruction (CDR) — OOXML / PDF / HTML / SVG
+![Gantry CDR Disarm Modal](docs/assets/screenshots/03-cdr-disarm.png)
+
+### Alert Triage Queue & Slide-Over Investigation Drawer
+![Gantry Alerts Triage](docs/assets/screenshots/04-alerts-triage.png)
+
+### 12 Built-in Analysis Services (5-Stage DAG) & SIEM / Sentinel Output Sinks
+<table>
+  <tr>
+    <td><img src="docs/assets/screenshots/05-services.png" alt="Analysis Services" /></td>
+    <td><img src="docs/assets/screenshots/06-siem-status.png" alt="SIEM Output Sinks & System Status" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>5-Stage DAG Analysis Services (FILTER → EXTRACT → CORE → SECONDARY → POST)</sub></td>
+    <td align="center"><sub>System Telemetry, SIEM/Sentinel Output Sinks & Service Health</sub></td>
+  </tr>
+</table>
+
+<details>
+<summary>Operator Authentication Screen</summary>
+
+![Gantry Operator Login](docs/assets/screenshots/00-login.png)
+
+</details>
 
 ---
 
