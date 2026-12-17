@@ -39,4 +39,12 @@ pub struct ServerConfig {
     /// Tracing log level / filter directive (e.g. `info`, `debug`, `gantry_server=debug,info`).
     #[arg(long, env = "GANTRY_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
+
+    /// Optional socket address to bind the built-in RFC 3507 ICAP CDR server on (e.g. `0.0.0.0:1344`).
+    #[arg(long, env = "GANTRY_ICAP_BIND")]
+    pub icap_bind: Option<String>,
+
+    /// Default CDR policy applied to ICAP requests without an explicit `?policy=<name>` parameter.
+    #[arg(long, env = "GANTRY_ICAP_POLICY", default_value = "default")]
+    pub icap_policy: String,
 }

@@ -9,9 +9,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use gantry_markings::ClassificationEngine;
 use gantry_models::{
     Alert, AlertPriority, AlertStatus, AnalysisError, AnalysisResult, ApiKeyRecord, BadlistEntry,
-    ErrorType, FileInfo, Heuristic, ListEntryType, OntologyRecord, SafelistEntry, SearchResult,
-    ServiceSpec, Signature, SignatureStatus, Submission, SubmissionState, User, UserSettings,
-    Workflow,
+    CdrPolicy, ErrorType, FileInfo, Heuristic, ListEntryType, OntologyRecord, SafelistEntry,
+    SearchResult, ServiceSpec, Signature, SignatureStatus, Submission, SubmissionState, User,
+    UserSettings, Workflow,
 };
 use r2d2::{Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -951,10 +951,12 @@ impl Datastore {
         Ok(self.pool.get()?)
     }
 
-    /// Execute idempotent schema migrations for all Gantry collections and indexes.
+    /// Execute idempotent schema migrations for all Gantry collections and indexes,
+    /// and seed built-in CDR policies (`default`, `strict`, `permissive`) if missing.
     pub fn run_migrations(&self) -> StoreResult<()> {
         let conn = self.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        seed_default_cdr_policies_on_conn(&conn)?;
         Ok(())
     }
 
@@ -2628,6 +2630,83 @@ impl Datastore {
     }
 
     // ------------------------------------------------------------------------
+    // CDR Policies
+    // ------------------------------------------------------------------------
+
+    /// List all stored CDR policies ordered with built-in presets first, then alphabetically by name.
+    pub fn list_cdr_policies(&self) -> StoreResult<Vec<CdrPolicy>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT data FROM cdr_policies ORDER BY is_builtin DESC, name ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch a single CDR policy by exact name.
+    pub fn get_cdr_policy(&self, name: &str) -> StoreResult<Option<CdrPolicy>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM cdr_policies WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    /// Insert or update a named CDR policy.
+    pub fn put_cdr_policy(&self, policy: &CdrPolicy) -> StoreResult<()> {
+        let trimmed = policy.name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidKey(
+                "CDR policy name must not be empty".to_string(),
+            ));
+        }
+        let conn = self.conn()?;
+        let data = serde_json::to_string(policy)?;
+        conn.execute(
+            "INSERT INTO cdr_policies (name, is_builtin, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                is_builtin = excluded.is_builtin,
+                updated_at = excluded.updated_at,
+                data = excluded.data",
+            params![
+                trimmed,
+                if policy.is_builtin { 1i64 } else { 0i64 },
+                fmt_dt(policy.updated_at),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a CDR policy by name. Refuses to delete the built-in `"default"` policy.
+    pub fn delete_cdr_policy(&self, name: &str) -> StoreResult<bool> {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("default") {
+            return Err(StoreError::InvalidKey(
+                "cannot delete built-in 'default' CDR policy".to_string(),
+            ));
+        }
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM cdr_policies WHERE name = ?1", params![trimmed])?;
+        Ok(deleted > 0)
+    }
+
+    /// Idempotently seed built-in CDR policies (`default`, `strict`, `permissive`) if missing.
+    /// Returns the number of newly inserted policies.
+    pub fn seed_default_cdr_policies(&self) -> StoreResult<usize> {
+        let conn = self.conn()?;
+        seed_default_cdr_policies_on_conn(&conn)
+    }
+
+    // ------------------------------------------------------------------------
     // Unified Search, Hash Search, System Counts & Expiry Housekeeping
     // ------------------------------------------------------------------------
 
@@ -3180,6 +3259,25 @@ fn signature_status_str(s: SignatureStatus) -> &'static str {
     }
 }
 
+fn seed_default_cdr_policies_on_conn(conn: &rusqlite::Connection) -> StoreResult<usize> {
+    let mut inserted = 0usize;
+    for policy in CdrPolicy::builtins() {
+        let data = serde_json::to_string(&policy)?;
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO cdr_policies (name, is_builtin, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                policy.name,
+                if policy.is_builtin { 1i64 } else { 0i64 },
+                fmt_dt(policy.updated_at),
+                data,
+            ],
+        )?;
+        inserted += changed;
+    }
+    Ok(inserted)
+}
+
 fn list_entry_type_str(t: ListEntryType) -> &'static str {
     match t {
         ListEntryType::File => "file",
@@ -3432,4 +3530,11 @@ CREATE TABLE IF NOT EXISTS submission_files (
 CREATE INDEX IF NOT EXISTS idx_subfiles_sid ON submission_files(sid);
 CREATE INDEX IF NOT EXISTS idx_subfiles_sha256 ON submission_files(sha256);
 CREATE INDEX IF NOT EXISTS idx_subfiles_parent ON submission_files(parent_sha256);
+
+CREATE TABLE IF NOT EXISTS cdr_policies (
+    name TEXT PRIMARY KEY,
+    is_builtin INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
 "#;

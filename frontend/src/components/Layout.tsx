@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
+  FileCheck2,
   FileSearch,
   FolderKanban,
   GitBranch,
@@ -19,6 +20,7 @@ import {
   ShieldBan,
   ShieldCheck,
   Sliders,
+  SlidersHorizontal,
   Sun,
   Upload,
   User as UserIcon,
@@ -42,6 +44,13 @@ interface NavSection {
 }
 
 const NAV_SECTIONS: NavSection[] = [
+  {
+    label: 'CDR & Rebuild',
+    items: [
+      { to: '/clean', label: 'Clean File', icon: FileCheck2 },
+      { to: '/manage/policies', label: 'CDR Policies', icon: SlidersHorizontal },
+    ],
+  },
   {
     label: 'Analyze',
     items: [
@@ -146,8 +155,8 @@ export function Layout() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--color-paper)] text-[var(--color-ink)] overflow-x-clip">
-      {/* Top Command Bar (52px) */}
-      <header className="sticky top-0 z-[var(--z-header)] h-[52px] border-b border-[var(--color-rule)] bg-[var(--color-paper)] px-3 lg:px-4 flex items-center justify-between gap-3 shrink-0">
+      {/* Top Command Bar (52px — flush at top, zero TLP banner) */}
+      <header className="sticky top-0 z-[var(--z-header)] h-[52px] border-b border-[var(--color-rule)] bg-[var(--color-paper-2)] px-3 lg:px-4 flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2.5 shrink-0">
           <button
             type="button"
@@ -164,12 +173,17 @@ export function Layout() {
               alt="Gantry"
               className="w-7 h-7 rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)] shrink-0"
             />
-            <span
-              className="font-bold tracking-[0.12em] text-[15px] text-[var(--color-ink)] leading-none"
-              style={{ fontFamily: 'var(--font-display)' }}
-            >
-              GANTRY
-            </span>
+            <div className="flex items-baseline gap-2">
+              <span
+                className="font-bold tracking-[0.12em] text-[15px] text-[var(--color-ink)] leading-none"
+                style={{ fontFamily: 'var(--font-display)' }}
+              >
+                GANTRY
+              </span>
+              <span className="hidden sm:inline font-mono text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--color-teal)]">
+                CDR
+              </span>
+            </div>
           </Link>
         </div>
 
@@ -199,7 +213,7 @@ export function Layout() {
           <Link
             to="/status"
             title={`Event stream: ${wsStatus}`}
-            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] hover:bg-[var(--color-paper-3)] text-xs font-medium whitespace-nowrap transition-colors duration-[var(--dur-short)]"
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] hover:bg-[var(--color-paper-3)] text-xs font-medium whitespace-nowrap transition-colors duration-[var(--dur-short)]"
           >
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${wsMeta.dot}`} />
             <span className={`hidden md:inline ${wsMeta.text}`}>{wsMeta.label}</span>
@@ -208,8 +222,8 @@ export function Layout() {
           <button
             type="button"
             onClick={toggleTheme}
-            title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
-            className="inline-flex items-center justify-center w-8 h-8 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-ink-2)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] cursor-pointer"
+            title={`Switch to ${theme === 'dark' ? 'Light Executive' : 'Midnight Marine Dark'} theme`}
+            className="inline-flex items-center justify-center w-8 h-8 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] cursor-pointer"
             aria-label="Toggle theme"
           >
             {theme === 'dark' ? (
@@ -224,7 +238,7 @@ export function Layout() {
             <button
               type="button"
               onClick={() => setMenuOpen((o) => !o)}
-              className="inline-flex items-center gap-2 h-8 pl-1.5 pr-2.5 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] text-xs cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-2 h-8 pl-1.5 pr-2.5 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] text-xs cursor-pointer whitespace-nowrap"
             >
               <span className="w-5 h-5 rounded-[var(--radius-xs)] bg-[var(--color-accent-soft)] border border-[var(--color-rule-strong)] text-[var(--color-accent)] font-mono font-semibold text-[10px] flex items-center justify-center uppercase shrink-0">
                 {(user?.username || 'OP').slice(0, 2)}
@@ -286,20 +300,20 @@ export function Layout() {
         {mobileOpen && (
           <div
             className="fixed inset-0 z-[var(--z-drawer)] lg:hidden"
-            style={{ backgroundColor: 'rgba(10, 9, 8, 0.72)' }}
+            style={{ backgroundColor: 'rgba(4, 15, 28, 0.72)' }}
             onClick={() => setMobileOpen(false)}
             aria-hidden="true"
           />
         )}
 
-        {/* Side-Rail N3 */}
+        {/* Deep Marine Executive Side-Rail N3 */}
         <aside
-          className={`fixed lg:sticky top-0 lg:top-[52px] left-0 z-[var(--z-drawer)] lg:z-[var(--z-base)] h-screen lg:h-[calc(100vh-52px)] border-r border-[var(--color-rule)] bg-[var(--color-paper-2)] flex flex-col shrink-0 transition-[transform,width] duration-[var(--dur-short)] ${
+          className={`fixed lg:sticky top-0 lg:top-[52px] left-0 z-[var(--z-drawer)] lg:z-[var(--z-base)] h-screen lg:h-[calc(100vh-52px)] border-r border-[var(--color-rail-rule)] bg-[var(--color-rail-bg)] text-[var(--color-rail-ink)] flex flex-col shrink-0 transition-[transform,width] duration-[var(--dur-short)] ${
             collapsed ? 'w-14' : 'w-56'
           } ${mobileOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'}`}
         >
           {/* Mobile Drawer Header */}
-          <div className="lg:hidden h-[52px] px-3 border-b border-[var(--color-rule)] flex items-center justify-between gap-2 shrink-0">
+          <div className="lg:hidden h-[52px] px-3 border-b border-[var(--color-rail-rule)] flex items-center justify-between gap-2 shrink-0">
             <Link
               to="/"
               onClick={() => setMobileOpen(false)}
@@ -308,10 +322,10 @@ export function Layout() {
               <img
                 src="/logo.png"
                 alt="Gantry"
-                className="w-6 h-6 rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)]"
+                className="w-6 h-6 rounded-[var(--radius-sm)] border border-[var(--color-rail-rule)]"
               />
               <span
-                className="font-bold tracking-[0.12em] text-sm text-[var(--color-ink)]"
+                className="font-bold tracking-[0.12em] text-sm text-[var(--color-rail-ink)]"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
                 GANTRY
@@ -320,7 +334,7 @@ export function Layout() {
             <button
               type="button"
               onClick={() => setMobileOpen(false)}
-              className="p-1.5 rounded-[var(--radius-sm)] text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] cursor-pointer"
+              className="p-1.5 rounded-[var(--radius-sm)] text-[var(--color-rail-muted)] hover:text-[var(--color-rail-ink)] hover:bg-[var(--color-rail-surface)] cursor-pointer"
               aria-label="Close navigation"
             >
               <X className="w-4 h-4" strokeWidth={1.75} />
@@ -336,7 +350,7 @@ export function Layout() {
               return (
                 <div key={section.label} className="space-y-0.5">
                   {!collapsed && (
-                    <div className="px-2.5 pb-1 text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                    <div className="px-2.5 pb-1 text-[10px] font-mono font-semibold uppercase tracking-[0.08em] text-[var(--color-rail-muted)]">
                       {section.label}
                     </div>
                   )}
@@ -352,8 +366,8 @@ export function Layout() {
                         className={({ isActive }) =>
                           `relative flex items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-[background-color,color] duration-[var(--dur-short)] ${
                             isActive
-                              ? "bg-[var(--color-paper-3)] text-[var(--color-ink)] before:content-[''] before:absolute before:left-0 before:top-1 before:bottom-1 before:w-[2px] before:bg-[var(--color-accent)]"
-                              : 'text-[var(--color-ink-2)] hover:bg-[var(--color-paper-3)] hover:text-[var(--color-ink)]'
+                              ? "bg-[var(--color-rail-surface)] text-[var(--color-rail-ink)] before:content-[''] before:absolute before:left-0 before:top-1 before:bottom-1 before:w-[2px] before:bg-[var(--color-rail-accent)]"
+                              : 'text-[var(--color-rail-muted)] hover:bg-[var(--color-rail-surface)] hover:text-[var(--color-rail-ink)]'
                           } ${collapsed ? 'justify-center px-0' : ''}`
                         }
                       >
@@ -367,11 +381,11 @@ export function Layout() {
             })}
           </nav>
 
-          <div className="p-2 border-t border-[var(--color-rule)] hidden lg:flex justify-end shrink-0">
+          <div className="p-2 border-t border-[var(--color-rail-rule)] hidden lg:flex justify-end shrink-0">
             <button
               type="button"
               onClick={() => setCollapsed((c) => !c)}
-              className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-[var(--radius-sm)] text-xs text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] cursor-pointer whitespace-nowrap"
+              className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-[var(--radius-sm)] text-xs text-[var(--color-rail-muted)] hover:text-[var(--color-rail-ink)] hover:bg-[var(--color-rail-surface)] transition-colors duration-[var(--dur-short)] cursor-pointer whitespace-nowrap"
               title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             >
               {collapsed ? (

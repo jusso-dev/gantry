@@ -1,5 +1,6 @@
 pub mod alert;
 pub mod attack;
+pub mod cdr;
 pub mod common;
 pub mod detection;
 pub mod events;
@@ -16,6 +17,11 @@ pub use alert::{
     ExtendedScanStatus, Workflow,
 };
 pub use attack::{all_attack_techniques, lookup_attack, AttackTechnique, ATTACK_TECHNIQUES};
+pub use cdr::{
+    ArchiveMemberReport, ArchivePolicyRules, CdrAnalysisReport, CdrOutcome, CdrPolicy,
+    CdrReportItem, HtmlSvgPolicyRules, ImagePolicyRules, OoxmlPolicyRules, PdfPolicyRules,
+    PolicyAction,
+};
 pub use common::{
     error_cache_key, generate_sid, hash_params, list_entry_id, result_cache_key, ApiEnvelope,
     SearchResult, Stats, Verdict, API_SERVER_VERSION, DEFAULT_CLASSIFICATION,
@@ -214,5 +220,101 @@ mod tests {
         assert_eq!(flat.len(), 2);
         assert_eq!(flat[0].depth, 0);
         assert_eq!(flat[1].depth, 1);
+    }
+
+    #[test]
+    fn cdr_policy_presets_and_xml_report_generation() {
+        assert_eq!(
+            serde_json::to_string(&PolicyAction::Sanitise).unwrap(),
+            "\"sanitise\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PolicyAction::Allow).unwrap(),
+            "\"allow\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PolicyAction::Disallow).unwrap(),
+            "\"disallow\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CdrOutcome::Sanitised).unwrap(),
+            "\"sanitised\""
+        );
+
+        let builtins = CdrPolicy::builtins();
+        assert_eq!(builtins.len(), 3);
+        let def = CdrPolicy::preset_default();
+        assert_eq!(def.name, "default");
+        assert!(def.is_builtin);
+        assert_eq!(def.ooxml.macros, PolicyAction::Sanitise);
+        assert_eq!(def.pdf.javascript, PolicyAction::Sanitise);
+        assert!(def.archive.recursive_cdr);
+        assert_eq!(def.archive.max_depth, 3);
+        assert_eq!(def.archive.max_files, 64);
+
+        let strict = CdrPolicy::preset_strict();
+        assert_eq!(strict.ooxml.macros, PolicyAction::Disallow);
+        assert_eq!(strict.ooxml.activex, PolicyAction::Disallow);
+        assert_eq!(strict.ooxml.dde_connections, PolicyAction::Disallow);
+        assert_eq!(strict.pdf.javascript, PolicyAction::Disallow);
+        assert_eq!(strict.html_svg.scripts, PolicyAction::Disallow);
+        assert_eq!(strict.image.trailing_data, PolicyAction::Disallow);
+
+        let perm = CdrPolicy::preset_permissive();
+        assert_eq!(perm.pdf.metadata, PolicyAction::Allow);
+        assert_eq!(perm.pdf.external_links, PolicyAction::Allow);
+        assert_eq!(perm.ooxml.metadata, PolicyAction::Allow);
+        assert_eq!(perm.ooxml.external_links, PolicyAction::Allow);
+        assert_eq!(perm.ooxml.macros, PolicyAction::Sanitise);
+        assert_eq!(perm.pdf.javascript, PolicyAction::Sanitise);
+        assert_eq!(perm.html_svg.scripts, PolicyAction::Sanitise);
+
+        let report = CdrAnalysisReport {
+            outcome: CdrOutcome::Sanitised,
+            policy_name: "default".to_string(),
+            engine: "archive-cdr".to_string(),
+            file_type: "archive/zip".to_string(),
+            original_filename: "bundle<&>.zip".to_string(),
+            sanitized_filename: "bundle___.zip".to_string(),
+            mime: "application/zip".to_string(),
+            original_size: 4096,
+            sanitized_size: 2048,
+            original_sha256: "a".repeat(64),
+            sanitized_sha256: "b".repeat(64),
+            elapsed_ms: 12,
+            content_items: vec![],
+            sanitisation_items: vec![CdrReportItem {
+                code: "OOXML-VBA".to_string(),
+                category: "ooxml.macros".to_string(),
+                location: "docs/a.docm::word/vbaProject.bin".to_string(),
+                description: "Removed <vba> & macros".to_string(),
+                risk_level: "high".to_string(),
+                action_taken: "sanitised".to_string(),
+            }],
+            remedy_items: vec![],
+            issue_items: vec![],
+            archive_members: vec![ArchiveMemberReport {
+                path: "docs/a.docm".to_string(),
+                file_type: "document/office/word".to_string(),
+                engine: "ooxml-cdr".to_string(),
+                outcome: CdrOutcome::Sanitised,
+                sanitised_count: 1,
+                issue_count: 0,
+            }],
+        };
+
+        let xml = report.to_xml();
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(xml.contains("<AnalysisReport "));
+        assert!(xml.contains("<DocumentSummary>"));
+        assert!(xml.contains("<OriginalFilename>bundle&lt;&amp;&gt;.zip</OriginalFilename>"));
+        assert!(xml.contains("<ContentItems count=\"0\">"));
+        assert!(xml.contains("<SanitisationItems count=\"1\">"));
+        assert!(xml.contains("Removed &lt;vba&gt; &amp; macros"));
+        assert!(xml.contains("<RemedyItems count=\"0\">"));
+        assert!(xml.contains("<IssueItems count=\"0\">"));
+        assert!(xml.contains("<ArchiveMembers count=\"1\">"));
+        assert!(xml.contains("path=\"docs/a.docm\""));
+        assert!(xml.contains("</AnalysisReport>"));
     }
 }

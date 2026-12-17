@@ -7,11 +7,14 @@ import type {
   AnalysisError,
   AnalysisResult,
   ApiEnvelope,
+  CdrPolicy,
+  CdrProtectResponse,
   CdrReport,
   FileHexResponse,
   FileInfo,
   FileStringsResponse,
   Heuristic,
+  IcapStatus,
   ListEntry,
   LoginResponse,
   PaginatedResponse,
@@ -400,8 +403,39 @@ export const userApi = {
     }),
 };
 
+export const cdrApi = {
+  listPolicies: () => apiRequest<CdrPolicy[]>('/api/v4/cdr/policy/'),
+  getPolicy: (name: string) =>
+    apiRequest<CdrPolicy>(`/api/v4/cdr/policy/${encodeURIComponent(name)}/`),
+  savePolicy: (name: string, policy: CdrPolicy) =>
+    apiRequest<CdrPolicy>(`/api/v4/cdr/policy/${encodeURIComponent(name)}/`, {
+      method: 'PUT',
+      body: policy,
+    }),
+  deletePolicy: (name: string) =>
+    apiRequest<{ success: boolean }>(`/api/v4/cdr/policy/${encodeURIComponent(name)}/`, {
+      method: 'DELETE',
+    }),
+  resetPolicy: (name: string) =>
+    apiRequest<CdrPolicy>(`/api/v4/cdr/policy/${encodeURIComponent(name)}/reset/`, {
+      method: 'POST',
+    }),
+  protectFile: (file: File, policy = 'default') => {
+    const fd = new FormData();
+    fd.append('bin', file, file.name);
+    return apiRequest<CdrProtectResponse>(
+      `/api/v4/cdr/protect/${buildQuery({ policy, format: 'json' })}`,
+      {
+        method: 'POST',
+        body: fd,
+      }
+    );
+  },
+};
+
 export const systemApi = {
   status: () => apiRequest<SystemStatusResponse>('/api/v4/system/status/'),
+  icap: () => apiRequest<IcapStatus>('/api/v4/system/icap/'),
   classification: () => apiRequest<Record<string, unknown>>('/api/v4/system/classification/'),
   configuration: () => apiRequest<Record<string, unknown>>('/api/v4/help/configuration/'),
   sinks: () => apiRequest<SinkStatus[]>('/api/v4/system/sinks/'),

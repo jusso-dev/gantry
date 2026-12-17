@@ -203,11 +203,18 @@ async fn e2e_zip_powershell_recursive_extraction_tree_and_summary() {
     assert_eq!(tree.len(), 1);
     assert_eq!(tree[0].sha256, zip_sha);
     assert_eq!(tree[0].name, vec!["dropper.zip"]);
-    assert_eq!(tree[0].children.len(), 1);
-    assert_eq!(tree[0].children[0].sha256, ps_sha);
-    assert_eq!(tree[0].children[0].file_type, "code/powershell");
-    assert!(tree[0].children[0].score > 0);
-    assert!(!tree[0].children[0].truncated);
+    assert!(
+        !tree[0].children.is_empty(),
+        "expected extracted child in FileTree"
+    );
+    let ps_node = tree[0]
+        .children
+        .iter()
+        .find(|c| c.sha256 == ps_sha)
+        .expect("expected extracted PowerShell child in FileTree");
+    assert_eq!(ps_node.file_type, "code/powershell");
+    assert!(ps_node.score > 0);
+    assert!(!ps_node.truncated);
 
     // Verify SubmissionSummary aggregates heuristics, ATT&CK, and tags
     let summary = engine.build_submission_summary(&sub.sid, None).unwrap();

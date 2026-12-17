@@ -602,6 +602,129 @@ export interface CdrReport {
   disarmed_items: DisarmedElement[];
 }
 
+export type PolicyAction = 'sanitise' | 'allow' | 'disallow';
+
+export interface PdfPolicy {
+  javascript: PolicyAction;
+  actions: PolicyAction;
+  acroform: PolicyAction;
+  embedded_files: PolicyAction;
+  external_links: PolicyAction;
+  metadata: PolicyAction;
+}
+
+export interface OoxmlPolicy {
+  macros: PolicyAction;
+  activex: PolicyAction;
+  embedded_files: PolicyAction;
+  external_links: PolicyAction;
+  dde: PolicyAction;
+  metadata: PolicyAction;
+}
+
+export interface HtmlSvgPolicy {
+  scripts: PolicyAction;
+  embedded_objects: PolicyAction;
+  event_handlers: PolicyAction;
+  external_uris: PolicyAction;
+  xml_entities: PolicyAction;
+}
+
+export interface ImagePolicy {
+  metadata: PolicyAction;
+  trailing_data: PolicyAction;
+}
+
+export type ArchiveDisallowedAction = 'remove' | 'disallow_archive' | 'pass_through' | string;
+
+export interface ArchivePolicy {
+  recursive: boolean;
+  max_depth: number;
+  max_files: number;
+  executables: PolicyAction;
+  on_disallowed_member: ArchiveDisallowedAction;
+}
+
+export interface CdrPolicy {
+  name: string;
+  description?: string;
+  builtin?: boolean;
+  pdf: PdfPolicy;
+  ooxml: OoxmlPolicy;
+  html_svg: HtmlSvgPolicy;
+  images: ImagePolicy;
+  archive: ArchivePolicy;
+  updated_at?: string;
+}
+
+export type CdrOutcome = 'clean' | 'sanitised' | 'disallowed' | 'unsupported';
+
+export interface CdrReportItem {
+  code: string;
+  category?: string;
+  location: string;
+  description: string;
+  severity: 'high' | 'medium' | 'low' | 'info' | string;
+  action?: PolicyAction | string;
+  count?: number;
+}
+
+export interface ArchiveMemberReport {
+  path: string;
+  file_type?: string;
+  mime?: string;
+  engine?: string;
+  outcome: CdrOutcome;
+  original_size: number;
+  sanitized_size: number;
+  sanitisation_count?: number;
+  remedy_count?: number;
+  issue_count?: number;
+  sanitisation_items?: CdrReportItem[];
+  remedy_items?: CdrReportItem[];
+  issue_items?: CdrReportItem[];
+  action_taken?: string;
+}
+
+export interface CdrAnalysisReport {
+  policy_name: string;
+  outcome: CdrOutcome;
+  engine: string;
+  filename: string;
+  sanitized_filename: string;
+  file_type?: string;
+  mime: string;
+  original_size: number;
+  sanitized_size: number;
+  original_sha256: string;
+  sanitized_sha256?: string | null;
+  processing_time_ms: number;
+  modified?: boolean;
+  supported?: boolean;
+  sanitisation_items: CdrReportItem[];
+  remedy_items: CdrReportItem[];
+  issue_items: CdrReportItem[];
+  content_items: CdrReportItem[];
+  archive_members?: ArchiveMemberReport[];
+}
+
+export interface CdrProtectResponse {
+  report: CdrAnalysisReport;
+  sanitized_base64?: string | null;
+  xml_report: string;
+}
+
+export interface IcapStatus {
+  enabled: boolean;
+  bind: string | null;
+  requests_total: number;
+  clean_count: number;
+  sanitised_count: number;
+  disallowed_count: number;
+  errors_count: number;
+  default_policy: string;
+}
+
 export type SinkKind =
   | 'cef_syslog'
   | 'sentinel_webhook'

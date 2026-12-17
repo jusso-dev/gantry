@@ -1,4 +1,5 @@
 use std::io::{Cursor, Read, Write};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
@@ -8,11 +9,14 @@ use axum::Router;
 use base64::Engine as _;
 use gantry_core::{EngineConfig, GantryEngine};
 use gantry_markings::ClassificationEngine;
-use gantry_server::{build_router, AppState};
+use gantry_server::{build_router, serve_icap, AppState, IcapMetrics, IcapRuntimeConfig};
 use gantry_store::Storage;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tower::ServiceExt;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -1079,7 +1083,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let tools = mcp_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 16);
 
     let (st, _, mcp_submit) = h
         .json_req(
@@ -1938,4 +1942,997 @@ async fn cdr_disarm_strelka_ingest_siem_sinks_and_new_mcp_tools() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert!(sinks_empty["api_response"].as_array().unwrap().is_empty());
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(payload);
+    let mut crc_input = Vec::with_capacity(4 + payload.len());
+    crc_input.extend_from_slice(chunk_type);
+    crc_input.extend_from_slice(payload);
+    out.extend_from_slice(&crc32_ieee(&crc_input).to_be_bytes());
+}
+
+fn make_dirty_png() -> Vec<u8> {
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    // 1x1 8-bit grayscale IHDR
+    let ihdr: [u8; 13] = [0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0];
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    // Metadata tEXt chunk (should be stripped by default policy)
+    push_png_chunk(&mut png, b"tEXt", b"Author\0EvilStegoActor");
+    // Minimal valid zlib-compressed IDAT for 1x1 pixel
+    let idat: [u8; 10] = [0x78, 0x9C, 0x63, 0x60, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01];
+    push_png_chunk(&mut png, b"IDAT", &idat);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    // Trailing polyglot bytes after IEND (stripped under default, disallowed under strict)
+    png.extend_from_slice(b"PK\x03\x04HIDDEN_POLYGLOT_PAYLOAD");
+    png
+}
+
+fn make_malicious_docm() -> Vec<u8> {
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>
+  <Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/>
+</Types>"#;
+
+    let root_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+    let doc_xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>Quarterly Financial Report</w:t></w:r></w:p></w:body>
+</w:document>"#;
+
+    let doc_rels = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdVba" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/>
+</Relationships>"#;
+
+    make_zip(&[
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", root_rels),
+        ("word/document.xml", doc_xml),
+        ("word/_rels/document.xml.rels", doc_rels),
+        ("word/vbaProject.bin", b"FAKE_VBA_MACRO_BINARY_STREAM"),
+    ])
+}
+
+async fn read_icap_response_head<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> String {
+    let mut head = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await.expect("read icap line");
+        assert!(n > 0, "unexpected EOF reading ICAP response header");
+        head.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    head
+}
+
+async fn read_icap_chunked<R: AsyncBufReadExt + AsyncReadExt + Unpin>(reader: &mut R) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.expect("read chunk size");
+        assert!(n > 0, "unexpected EOF reading ICAP chunk size");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let hex_str = trimmed.split(';').next().unwrap().trim();
+        let size = usize::from_str_radix(hex_str, 16).expect("valid hex chunk length");
+        if size == 0 {
+            let mut crlf = String::new();
+            let _ = reader.read_line(&mut crlf).await;
+            break;
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .await
+            .expect("chunk body");
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).await.expect("chunk crlf");
+    }
+    out
+}
+
+#[tokio::test]
+async fn cdr_policies_sync_protect_openapi_mcp_and_live_icap_server() {
+    let h = TestHarness::new(false);
+    let admin_cookie = h.login_admin().await;
+
+    // Create a non-admin analyst to verify RBAC on policy writes
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/user/cdr_analyst/",
+            Some(&admin_cookie),
+            Some(json!({
+                "name": "CDR Analyst",
+                "password": "cdr-password",
+                "classification": "TLP:CLEAR",
+                "is_admin": false,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, headers, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/auth/login/",
+            None,
+            Some(json!({ "user": "cdr_analyst", "password": "cdr-password" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let analyst_cookie = headers
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // =========================================================================
+    // 1. CDR Policies CRUD, Reset, and Built-in Delete Guard
+    // =========================================================================
+    let (st, _, pol_list) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/cdr/policy/",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let names: Vec<&str> = pol_list["api_response"]
+        .as_array()
+        .expect("policy list array")
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert!(names.contains(&"default"));
+    assert!(names.contains(&"strict"));
+    assert!(names.contains(&"permissive"));
+
+    // Non-admin cannot modify or delete policies
+    let (st, _, _) = h
+        .json_req(
+            Method::PUT,
+            "/api/v4/cdr/policy/custom-unauth/",
+            Some(&analyst_cookie),
+            Some(json!({ "description": "Forbidden" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Admin creates a custom policy using React UI alias fields (`images`, `ooxml.dde`, `archive.recursive`)
+    let (st, _, created_pol) = h
+        .json_req(
+            Method::PUT,
+            "/api/v4/cdr/policy/finance-ingress/",
+            Some(&admin_cookie),
+            Some(json!({
+                "name": "ignored-by-path",
+                "description": "Strict vendor invoice gateway policy",
+                "pdf": {
+                    "javascript": "disallow",
+                    "actions": "sanitise",
+                    "acroform": "sanitise",
+                    "embedded_files": "disallow",
+                    "external_links": "sanitise",
+                    "metadata": "sanitise"
+                },
+                "ooxml": {
+                    "macros": "disallow",
+                    "activex": "disallow",
+                    "embedded_files": "sanitise",
+                    "external_links": "sanitise",
+                    "dde": "disallow",
+                    "metadata": "sanitise"
+                },
+                "html_svg": {
+                    "scripts": "disallow",
+                    "embedded_objects": "sanitise",
+                    "event_handlers": "sanitise",
+                    "external_uris": "sanitise",
+                    "xml_entities": "sanitise"
+                },
+                "images": {
+                    "metadata": "sanitise",
+                    "trailing_data": "disallow"
+                },
+                "archive": {
+                    "recursive": true,
+                    "max_depth": 4,
+                    "max_files": 128,
+                    "executables": "disallow",
+                    "on_disallowed_member": "disallow_archive"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "PUT custom policy failed: {created_pol}"
+    );
+    assert_eq!(created_pol["api_response"]["name"], "finance-ingress");
+    assert_eq!(created_pol["api_response"]["is_builtin"], false);
+    assert_eq!(
+        created_pol["api_response"]["ooxml"]["dde_connections"],
+        "disallow"
+    );
+    assert_eq!(created_pol["api_response"]["ooxml"]["dde"], "disallow");
+    assert_eq!(
+        created_pol["api_response"]["image"]["trailing_data"],
+        "disallow"
+    );
+    assert_eq!(
+        created_pol["api_response"]["images"]["trailing_data"],
+        "disallow"
+    );
+    assert_eq!(
+        created_pol["api_response"]["archive"]["on_disallowed_member"],
+        "disallow"
+    );
+
+    let (st, _, fetched_pol) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/cdr/policy/finance-ingress/",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fetched_pol["api_response"]["name"], "finance-ingress");
+
+    let (st, _, del_custom) = h
+        .json_req(
+            Method::DELETE,
+            "/api/v4/cdr/policy/finance-ingress/",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_custom["api_response"]["success"], true);
+
+    let (st, _, _) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/cdr/policy/finance-ingress/",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Built-in policies cannot be deleted (400)
+    for builtin in ["default", "strict", "permissive"] {
+        let (st, _, _) = h
+            .json_req(
+                Method::DELETE,
+                &format!("/api/v4/cdr/policy/{builtin}/"),
+                Some(&admin_cookie),
+                None,
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "deleting '{builtin}' must return 400"
+        );
+    }
+
+    // Mutate `strict`, then reset it back to factory preset
+    let (st, _, mutated) = h
+        .json_req(
+            Method::PUT,
+            "/api/v4/cdr/policy/strict/",
+            Some(&admin_cookie),
+            Some(json!({
+                "description": "Temporarily loosened",
+                "ooxml": { "macros": "allow" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mutated["api_response"]["is_builtin"], true);
+    assert_eq!(mutated["api_response"]["ooxml"]["macros"], "allow");
+
+    let (st, _, reset_strict) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/cdr/policy/strict/reset/",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reset_strict["api_response"]["is_builtin"], true);
+    assert_eq!(reset_strict["api_response"]["ooxml"]["macros"], "disallow");
+
+    // =========================================================================
+    // 2. Sync CDR Protect (`POST /api/v4/cdr/protect/`): OOXML, PNG, ZIP
+    // =========================================================================
+
+    // 2a. OOXML .docm under `default` (JSON, XML, Binary) vs `strict` (JSON disallowed & Binary 422)
+    let docm_bytes = make_malicious_docm();
+    let mp_docm = build_multipart_body(
+        "----GantryProtectDocm",
+        &[("bin", "quarterly.docm", &docm_bytes)],
+        None,
+    );
+    let req_docm_def = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=default&format=json")
+        .header(COOKIE, &admin_cookie)
+        .header(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=----GantryProtectDocm",
+        )
+        .body(Body::from(mp_docm.clone()))
+        .unwrap();
+    let (st, _, bytes) = h.send(req_docm_def).await;
+    assert_eq!(st, StatusCode::OK);
+    let docm_json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(docm_json["api_response"]["report"]["outcome"], "sanitised");
+    assert_eq!(docm_json["api_response"]["report"]["engine"], "ooxml-cdr");
+    assert!(docm_json["api_response"]["xml_report"]
+        .as_str()
+        .unwrap()
+        .contains("<AnalysisReport"));
+    let docm_b64 = docm_json["api_response"]["sanitized_base64"]
+        .as_str()
+        .expect("sanitized_base64 for docm");
+    let rebuilt_docm = base64::engine::general_purpose::STANDARD
+        .decode(docm_b64.as_bytes())
+        .expect("valid base64 docm");
+    let rebuilt_zip =
+        ZipArchive::new(Cursor::new(&rebuilt_docm)).expect("rebuilt OOXML is valid zip");
+    assert!(
+        !(0..rebuilt_zip.len())
+            .any(|i| rebuilt_zip.name_for_index(i) == Some("word/vbaProject.bin")),
+        "vbaProject.bin must be stripped from rebuilt OOXML"
+    );
+
+    // OOXML .docm format=xml
+    let req_docm_xml = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=default&format=xml&name=quarterly.docm")
+        .header(COOKIE, &admin_cookie)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(docm_bytes.clone()))
+        .unwrap();
+    let (st, xml_headers, xml_bytes) = h.send(req_docm_xml).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(xml_headers
+        .get(CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("application/xml"));
+    let xml_str = String::from_utf8(xml_bytes).expect("utf-8 xml");
+    assert!(xml_str.contains("<AnalysisReport"));
+    assert!(xml_str.contains("<Outcome>sanitised</Outcome>"));
+
+    // OOXML .docm format=binary under `default`
+    let req_docm_bin = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=default&format=binary&name=quarterly.docm")
+        .header(COOKIE, &admin_cookie)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(docm_bytes.clone()))
+        .unwrap();
+    let (st, bin_headers, bin_bytes) = h.send(req_docm_bin).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        bin_headers.get("x-gantry-cdr-outcome").unwrap(),
+        "sanitised"
+    );
+    assert_eq!(bin_headers.get("x-gantry-cdr-engine").unwrap(), "ooxml-cdr");
+    assert_eq!(bin_headers.get("x-gantry-cdr-policy").unwrap(), "default");
+    assert!(bin_headers
+        .get(CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("attachment; filename=\""));
+    assert!(bin_bytes.starts_with(b"PK\x03\x04"));
+
+    // OOXML .docm under `strict` -> disallowed (JSON 200 + Binary 422)
+    let req_docm_strict = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=strict&format=json")
+        .header(COOKIE, &admin_cookie)
+        .header(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=----GantryProtectDocm",
+        )
+        .body(Body::from(mp_docm))
+        .unwrap();
+    let (st, _, bytes) = h.send(req_docm_strict).await;
+    assert_eq!(st, StatusCode::OK);
+    let strict_docm: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        strict_docm["api_response"]["report"]["outcome"],
+        "disallowed"
+    );
+    assert!(strict_docm["api_response"]["sanitized_base64"].is_null());
+    assert!(!strict_docm["api_response"]["report"]["issue_items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let req_docm_strict_bin = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=strict&format=binary&name=quarterly.docm")
+        .header(COOKIE, &admin_cookie)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .body(Body::from(docm_bytes))
+        .unwrap();
+    let (st, _, bytes) = h.send(req_docm_strict_bin).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let err_422: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(err_422["api_status_code"], 422);
+    assert_eq!(err_422["api_response"]["report"]["outcome"], "disallowed");
+
+    // 2b. Dirty PNG under `default` (sanitised) vs `strict` (disallowed)
+    let dirty_png = make_dirty_png();
+    let mp_png = build_multipart_body(
+        "----GantryProtectPng",
+        &[("file", "photo_polyglot.png", &dirty_png)],
+        None,
+    );
+    let req_png_def = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=default&format=json")
+        .header(COOKIE, &admin_cookie)
+        .header(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=----GantryProtectPng",
+        )
+        .body(Body::from(mp_png.clone()))
+        .unwrap();
+    let (st, _, bytes) = h.send(req_png_def).await;
+    assert_eq!(st, StatusCode::OK);
+    let png_def: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(png_def["api_response"]["report"]["outcome"], "sanitised");
+    assert_eq!(png_def["api_response"]["report"]["engine"], "image-cdr");
+    let rebuilt_png = base64::engine::general_purpose::STANDARD
+        .decode(
+            png_def["api_response"]["sanitized_base64"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(rebuilt_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(!String::from_utf8_lossy(&rebuilt_png).contains("HIDDEN_POLYGLOT_PAYLOAD"));
+
+    let req_png_strict = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=strict&format=json")
+        .header(COOKIE, &admin_cookie)
+        .header(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=----GantryProtectPng",
+        )
+        .body(Body::from(mp_png))
+        .unwrap();
+    let (st, _, bytes) = h.send(req_png_strict).await;
+    assert_eq!(st, StatusCode::OK);
+    let png_strict: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        png_strict["api_response"]["report"]["outcome"],
+        "disallowed"
+    );
+
+    // 2c. ZIP archive with malicious HTML under `default` (sanitised) vs `strict` (disallowed)
+    let archive_bytes = make_zip(&[
+        (
+            "index.html",
+            b"<html><body><h1>Hello</h1><script>alert('pwn')</script></body></html>",
+        ),
+        ("readme.txt", b"Clean text file"),
+    ]);
+    let mp_zip = build_multipart_body(
+        "----GantryProtectZip",
+        &[("bin", "bundle.zip", &archive_bytes)],
+        None,
+    );
+    let req_zip_def = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=default&format=json")
+        .header(COOKIE, &admin_cookie)
+        .header(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=----GantryProtectZip",
+        )
+        .body(Body::from(mp_zip.clone()))
+        .unwrap();
+    let (st, _, bytes) = h.send(req_zip_def).await;
+    assert_eq!(st, StatusCode::OK);
+    let zip_def: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(zip_def["api_response"]["report"]["outcome"], "sanitised");
+    assert_eq!(zip_def["api_response"]["report"]["engine"], "archive-cdr");
+    assert!(!zip_def["api_response"]["report"]["archive_members"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let rebuilt_zip_bytes = base64::engine::general_purpose::STANDARD
+        .decode(
+            zip_def["api_response"]["sanitized_base64"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    let mut rebuilt_archive = ZipArchive::new(Cursor::new(rebuilt_zip_bytes)).unwrap();
+    let mut inner_html = String::new();
+    rebuilt_archive
+        .by_name("index.html")
+        .unwrap()
+        .read_to_string(&mut inner_html)
+        .unwrap();
+    assert!(!inner_html.to_ascii_lowercase().contains("<script"));
+    assert!(inner_html.contains("Hello"));
+
+    let req_zip_strict = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=strict&format=json")
+        .header(COOKIE, &admin_cookie)
+        .header(
+            CONTENT_TYPE,
+            "multipart/form-data; boundary=----GantryProtectZip",
+        )
+        .body(Body::from(mp_zip))
+        .unwrap();
+    let (st, _, bytes) = h.send(req_zip_strict).await;
+    assert_eq!(st, StatusCode::OK);
+    let zip_strict: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        zip_strict["api_response"]["report"]["outcome"],
+        "disallowed"
+    );
+
+    // Unknown policy -> 404
+    let req_unknown = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/cdr/protect/?policy=nonexistent-policy&name=a.txt")
+        .header(COOKIE, &admin_cookie)
+        .body(Body::from("hello"))
+        .unwrap();
+    let (st, _, _) = h.send(req_unknown).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // =========================================================================
+    // 3. Public OpenAPI 3.1.0 Spec (`GET /api/v4/openapi.json`) & System ICAP
+    // =========================================================================
+    let (st, _, spec) = h
+        .json_req(Method::GET, "/api/v4/openapi.json", None, None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["paths"]["/api/v4/cdr/protect"].is_object());
+    assert!(spec["paths"]["/api/v4/cdr/policy"].is_object());
+    assert!(spec["paths"]["/api/v4/system/icap"].is_object());
+    assert!(spec["paths"]["/api/v4/mcp"].is_object());
+
+    let (st, _, icap_status) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/system/icap/",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(icap_status["api_response"]["enabled"], false);
+    assert_eq!(icap_status["api_response"]["default_policy"], "default");
+    assert_eq!(icap_status["api_response"]["requests_total"], 0);
+
+    // =========================================================================
+    // 4. MCP Tools (`list_cdr_policies` & `protect_file`)
+    // =========================================================================
+    let (st, _, html_sub) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/submit/",
+            Some(&admin_cookie),
+            Some(json!({
+                "content": "<html><body><p>MCP CDR</p><script>evil()</script></body></html>",
+                "name": "mcp_test.html",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let html_sid = html_sub["api_response"]["sid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let html_sha = html_sub["api_response"]["files"][0]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = h
+        .state
+        .engine
+        .wait_for_submission(&html_sid, Duration::from_secs(30))
+        .await
+        .expect("wait html sub");
+
+    let (st, _, mcp_pols) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/mcp",
+            Some(&admin_cookie),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": { "name": "list_cdr_policies", "arguments": {} }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_pols["result"]["isError"], false);
+    let pols_val: Value =
+        serde_json::from_str(mcp_pols["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(pols_val.as_array().unwrap().len() >= 3);
+
+    let (st, _, mcp_protect_def) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/mcp",
+            Some(&admin_cookie),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "protect_file",
+                    "arguments": {
+                        "sha256": html_sha,
+                        "policy": "default",
+                        "filename": "mcp_test.html"
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_protect_def["result"]["isError"], false);
+    let protect_def_val: Value = serde_json::from_str(
+        mcp_protect_def["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(protect_def_val["outcome"], "sanitised");
+    assert_eq!(protect_def_val["engine"], "html-svg-cdr");
+
+    let (st, _, mcp_protect_strict) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/mcp",
+            Some(&admin_cookie),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "protect_file",
+                    "arguments": {
+                        "sha256": html_sha,
+                        "policy": "strict",
+                        "filename": "mcp_test.html"
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_protect_strict["result"]["isError"], false);
+    let protect_strict_val: Value = serde_json::from_str(
+        mcp_protect_strict["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(protect_strict_val["outcome"], "disallowed");
+
+    // =========================================================================
+    // 5. Real Live TCP RFC 3507 ICAP Server Test (`127.0.0.1:0`)
+    // =========================================================================
+    let icap_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral ICAP port");
+    let icap_addr = icap_listener.local_addr().unwrap();
+    let icap_metrics = Arc::new(IcapMetrics::new());
+    let storage_arc = Arc::new(h.state.storage().clone());
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let icap_task = tokio::spawn({
+        let metrics = icap_metrics.clone();
+        async move {
+            serve_icap(
+                icap_listener,
+                storage_arc,
+                metrics,
+                "default".to_string(),
+                async move {
+                    while !*shutdown_rx.borrow() {
+                        if shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                },
+            )
+            .await
+            .expect("serve_icap clean exit");
+        }
+    });
+
+    // Also verify `AppState::with_icap` reports live ICAP metrics via `/api/v4/system/icap/`
+    let icap_state = h.state.clone().with_icap(
+        IcapRuntimeConfig {
+            enabled: true,
+            bind: Some(icap_addr.to_string()),
+            default_policy: "default".to_string(),
+        },
+        icap_metrics.clone(),
+    );
+    let icap_app = build_router(icap_state);
+
+    let stream = TcpStream::connect(icap_addr).await.expect("connect ICAP");
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // 5a. OPTIONS
+    let options_req = format!(
+        "OPTIONS icap://{icap_addr}/respmod ICAP/1.0\r\n\
+         Host: {icap_addr}\r\n\
+         User-Agent: Gantry-Test-Client/1.0\r\n\
+         Encapsulated: null-body=0\r\n\
+         \r\n"
+    );
+    write_half.write_all(options_req.as_bytes()).await.unwrap();
+    write_half.flush().await.unwrap();
+    let opt_resp = read_icap_response_head(&mut reader).await;
+    assert!(
+        opt_resp.starts_with("ICAP/1.0 200 OK\r\n"),
+        "OPTIONS failed: {opt_resp}"
+    );
+    assert!(opt_resp.contains("Methods: RESPMOD, REQMOD"));
+    assert!(opt_resp.contains("ISTag: \"GANTRY-0.1.0\""));
+    assert!(opt_resp.contains("Allow: 204"));
+    assert!(opt_resp.contains("Encapsulated: null-body=0"));
+
+    // 5b. RESPMOD with clean text + Allow: 204 -> 204 No Modifications Needed
+    let clean_http_hdr =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\n";
+    let clean_body = b"Hello world";
+    let respmod_clean = format!(
+        "RESPMOD icap://{icap_addr}/respmod ICAP/1.0\r\n\
+         Host: {icap_addr}\r\n\
+         Allow: 204\r\n\
+         Encapsulated: res-hdr=0, res-body={}\r\n\
+         \r\n\
+         {clean_http_hdr}\
+         {:x}\r\n",
+        clean_http_hdr.len(),
+        clean_body.len()
+    );
+    write_half
+        .write_all(respmod_clean.as_bytes())
+        .await
+        .unwrap();
+    write_half.write_all(clean_body).await.unwrap();
+    write_half.write_all(b"\r\n0; ieof\r\n\r\n").await.unwrap();
+    write_half.flush().await.unwrap();
+    let clean_resp = read_icap_response_head(&mut reader).await;
+    assert!(
+        clean_resp.starts_with("ICAP/1.0 204 No Modifications Needed\r\n"),
+        "expected 204 for clean text, got: {clean_resp}"
+    );
+
+    // 5c. RESPMOD with malicious HTML under default policy -> 200 OK + <script> stripped
+    let evil_html = b"<html><body><p>Safe Content</p><script>alert('xss')</script></body></html>";
+    let html_http_hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nContent-Length: {}\r\n\r\n",
+        evil_html.len()
+    );
+    let respmod_evil = format!(
+        "RESPMOD icap://{icap_addr}/respmod ICAP/1.0\r\n\
+         Host: {icap_addr}\r\n\
+         Allow: 204\r\n\
+         Encapsulated: res-hdr=0, res-body={}\r\n\
+         \r\n\
+         {html_http_hdr}\
+         {:x}\r\n",
+        html_http_hdr.len(),
+        evil_html.len()
+    );
+    write_half.write_all(respmod_evil.as_bytes()).await.unwrap();
+    write_half.write_all(evil_html).await.unwrap();
+    write_half.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+    write_half.flush().await.unwrap();
+
+    let evil_icap_hdr = read_icap_response_head(&mut reader).await;
+    assert!(
+        evil_icap_hdr.starts_with("ICAP/1.0 200 OK\r\n"),
+        "expected 200 OK for sanitised HTML, got: {evil_icap_hdr}"
+    );
+    assert!(evil_icap_hdr.contains("X-Gantry-CDR-Outcome: sanitised"));
+    assert!(evil_icap_hdr.contains("X-Gantry-CDR-Engine: html-svg-cdr"));
+    assert!(evil_icap_hdr.contains("X-Gantry-CDR-Policy: default"));
+    let enc_line = evil_icap_hdr
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("encapsulated:"))
+        .expect("Encapsulated header");
+    let res_body_off: usize = enc_line
+        .split("res-body=")
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut enc_http_hdr = vec![0u8; res_body_off];
+    reader.read_exact(&mut enc_http_hdr).await.unwrap();
+    let enc_http_hdr_str = String::from_utf8_lossy(&enc_http_hdr);
+    assert!(enc_http_hdr_str.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(enc_http_hdr_str.contains("X-Gantry-CDR-Outcome: sanitised"));
+    assert!(!enc_http_hdr_str
+        .to_ascii_lowercase()
+        .contains("transfer-encoding:"));
+    let sanitized_html_bytes = read_icap_chunked(&mut reader).await;
+    assert!(enc_http_hdr_str.contains(&format!("Content-Length: {}", sanitized_html_bytes.len())));
+    let sanitized_html_str = String::from_utf8_lossy(&sanitized_html_bytes);
+    assert!(sanitized_html_str.contains("Safe Content"));
+    assert!(!sanitized_html_str.to_ascii_lowercase().contains("<script"));
+
+    // 5d. RESPMOD ?policy=strict with malicious HTML -> 200 OK + HTTP 403 + X-Infection-Found
+    let respmod_strict = format!(
+        "RESPMOD icap://{icap_addr}/respmod?policy=strict ICAP/1.0\r\n\
+         Host: {icap_addr}\r\n\
+         Allow: 204\r\n\
+         Encapsulated: res-hdr=0, res-body={}\r\n\
+         \r\n\
+         {html_http_hdr}\
+         {:x}\r\n",
+        html_http_hdr.len(),
+        evil_html.len()
+    );
+    write_half
+        .write_all(respmod_strict.as_bytes())
+        .await
+        .unwrap();
+    write_half.write_all(evil_html).await.unwrap();
+    write_half.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+    write_half.flush().await.unwrap();
+
+    let strict_icap_hdr = read_icap_response_head(&mut reader).await;
+    assert!(strict_icap_hdr.starts_with("ICAP/1.0 200 OK\r\n"));
+    assert!(strict_icap_hdr
+        .contains("X-Infection-Found: Type=0; Resolution=2; Threat=Gantry-Policy-Disallowed;"));
+    assert!(strict_icap_hdr.contains("X-Gantry-CDR-Outcome: disallowed"));
+    let strict_enc_line = strict_icap_hdr
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("encapsulated:"))
+        .expect("Encapsulated header");
+    let strict_body_off: usize = strict_enc_line
+        .split("res-body=")
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut strict_http_hdr = vec![0u8; strict_body_off];
+    reader.read_exact(&mut strict_http_hdr).await.unwrap();
+    let strict_http_hdr_str = String::from_utf8_lossy(&strict_http_hdr);
+    assert!(
+        strict_http_hdr_str.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "expected HTTP 403 block page, got: {strict_http_hdr_str}"
+    );
+    let block_body = read_icap_chunked(&mut reader).await;
+    let block_json: Value = serde_json::from_slice(&block_body).expect("valid JSON block body");
+    assert_eq!(block_json["blocked"], true);
+    assert_eq!(block_json["outcome"], "disallowed");
+    assert_eq!(block_json["policy"], "strict");
+
+    // 5e. REQMOD with malicious HTML upload -> 200 OK + req-hdr/req-body sanitised
+    let req_http_hdr = format!(
+        "POST /upload/page.html HTTP/1.1\r\nHost: example.test\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n",
+        evil_html.len()
+    );
+    let reqmod_evil = format!(
+        "REQMOD icap://{icap_addr}/reqmod ICAP/1.0\r\n\
+         Host: {icap_addr}\r\n\
+         Connection: close\r\n\
+         Encapsulated: req-hdr=0, req-body={}\r\n\
+         \r\n\
+         {req_http_hdr}\
+         {:x}\r\n",
+        req_http_hdr.len(),
+        evil_html.len()
+    );
+    write_half.write_all(reqmod_evil.as_bytes()).await.unwrap();
+    write_half.write_all(evil_html).await.unwrap();
+    write_half.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+    write_half.flush().await.unwrap();
+
+    let reqmod_icap_hdr = read_icap_response_head(&mut reader).await;
+    assert!(reqmod_icap_hdr.starts_with("ICAP/1.0 200 OK\r\n"));
+    assert!(reqmod_icap_hdr.contains("X-Gantry-CDR-Outcome: sanitised"));
+    assert!(reqmod_icap_hdr.contains("Encapsulated: req-hdr=0, req-body="));
+    let req_enc_line = reqmod_icap_hdr
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("encapsulated:"))
+        .expect("Encapsulated header");
+    let req_body_off: usize = req_enc_line
+        .split("req-body=")
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut req_out_hdr = vec![0u8; req_body_off];
+    reader.read_exact(&mut req_out_hdr).await.unwrap();
+    let req_out_body = read_icap_chunked(&mut reader).await;
+    assert!(!String::from_utf8_lossy(&req_out_body)
+        .to_ascii_lowercase()
+        .contains("<script"));
+
+    // Verify live `/api/v4/system/icap/` counters reflect all 5 ICAP requests
+    let icap_status_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v4/system/icap/")
+        .header(COOKIE, &admin_cookie)
+        .body(Body::empty())
+        .unwrap();
+    let resp = icap_app.oneshot(icap_status_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp_bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let live_icap: Value = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(live_icap["api_response"]["enabled"], true);
+    assert_eq!(live_icap["api_response"]["bind"], icap_addr.to_string());
+    assert_eq!(live_icap["api_response"]["requests_total"], 5);
+    assert_eq!(live_icap["api_response"]["clean_count"], 1);
+    assert_eq!(live_icap["api_response"]["sanitised_count"], 2);
+    assert_eq!(live_icap["api_response"]["disallowed_count"], 1);
+    assert_eq!(live_icap["api_response"]["errors_count"], 0);
+
+    // Trigger graceful shutdown on ICAP server
+    let _ = shutdown_tx.send(true);
+    icap_task.await.expect("ICAP server task joined cleanly");
 }

@@ -8,6 +8,7 @@ use gantry_models::{
     ListSource, LiveEvent, SafelistEntry, SignatureEntry, SubmissionParams, TagEntry, User,
     API_SERVER_VERSION,
 };
+use gantry_store::BlobStore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -284,6 +285,27 @@ fn mcp_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {}
+            }
+        }),
+        json!({
+            "name": "list_cdr_policies",
+            "description": "List all configured Gantry CDR policies (built-in presets and custom policies) governing PDF, OOXML, HTML/SVG, Image, and Archive reconstruction.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "protect_file",
+            "description": "Run policy-driven Content Disarm & Reconstruction (CDR) on an ingested file by SHA-256 using a named policy (default 'default') and return the structured CdrAnalysisReport.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["sha256"],
+                "properties": {
+                    "sha256": { "type": "string", "description": "File SHA-256 hex digest" },
+                    "policy": { "type": "string", "description": "Named CDR policy (default 'default')" },
+                    "filename": { "type": "string", "description": "Optional filename hint for format detection" }
+                }
             }
         }),
     ]
@@ -587,6 +609,89 @@ async fn dispatch_tool(
         "list_sinks" => {
             let sinks = state.engine.sinks().status();
             serde_json::to_value(sinks).map_err(|e| e.to_string())
+        }
+        "list_cdr_policies" => {
+            let policies = state.db().list_cdr_policies().map_err(|e| e.to_string())?;
+            let payload: Vec<Value> = policies
+                .iter()
+                .map(crate::routes::cdr::policy_to_json)
+                .collect();
+            Ok(Value::Array(payload))
+        }
+        "protect_file" => {
+            let sha = args
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required argument 'sha256'".to_string())?;
+            let sha_lower = sha.trim().to_ascii_lowercase();
+            let policy_name = args
+                .get("policy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            let filename_hint = args
+                .get("filename")
+                .or_else(|| args.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let policy = state
+                .db()
+                .get_cdr_policy(policy_name)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("CDR policy '{policy_name}' not found"))?;
+
+            let file_info = state
+                .db()
+                .get_file(&sha_lower)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("File '{sha_lower}' not found"))?;
+            state
+                .ensure_accessible(user, &file_info.classification)
+                .map_err(|e| e.to_string())?;
+
+            let bytes = state
+                .filestore()
+                .get(&sha_lower)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("File blob '{sha_lower}' not found"))?;
+
+            let filename = filename_hint.unwrap_or_else(|| {
+                let ext = match file_info.file_type.as_str() {
+                    "document/pdf" => Some("pdf"),
+                    "code/html" => Some("html"),
+                    "image/svg" | "image/svg+xml" => Some("svg"),
+                    "document/office/word" => Some("docx"),
+                    "document/office/excel" => Some("xlsx"),
+                    "document/office/powerpoint" => Some("pptx"),
+                    "image/jpeg" => Some("jpg"),
+                    "image/png" => Some("png"),
+                    "archive/zip" => Some("zip"),
+                    _ => None,
+                };
+                match ext {
+                    Some(e) => format!("{sha_lower}.{e}"),
+                    None => sha_lower.clone(),
+                }
+            });
+            let file_type = file_info.file_type.clone();
+
+            let (report, _sanitized) = tokio::task::spawn_blocking(move || {
+                let effective_type = if file_type.is_empty() || file_type == "unknown" {
+                    gantry_identify::identify_bytes_with_name(&bytes, Some(&filename)).file_type
+                } else {
+                    file_type
+                };
+                gantry_services::cdr::protect_bytes(&bytes, &effective_type, &filename, &policy)
+            })
+            .await
+            .map_err(|e| format!("CDR protect task failed: {e}"))?;
+
+            Ok(crate::routes::cdr::report_to_json(&report))
         }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }

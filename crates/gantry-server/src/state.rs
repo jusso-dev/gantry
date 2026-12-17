@@ -7,9 +7,28 @@ use gantry_models::User;
 use gantry_store::{Datastore, EventHub, LocalFileStore, Storage};
 
 use crate::error::ApiError;
+use crate::icap::{IcapMetrics, IcapStatus};
 
 /// Default session cookie duration in seconds (24 hours).
 pub const DEFAULT_SESSION_DURATION_SECS: i64 = 86_400;
+
+/// Runtime configuration metadata for the built-in RFC 3507 ICAP CDR gateway.
+#[derive(Debug, Clone)]
+pub struct IcapRuntimeConfig {
+    pub enabled: bool,
+    pub bind: Option<String>,
+    pub default_policy: String,
+}
+
+impl Default for IcapRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: None,
+            default_policy: "default".to_string(),
+        }
+    }
+}
 
 /// Shared application state injected into every Axum route handler and extractor.
 #[derive(Clone)]
@@ -19,6 +38,8 @@ pub struct AppState {
     pub static_dir: Option<PathBuf>,
     pub alert_threshold: i32,
     pub session_duration_secs: i64,
+    pub icap_metrics: Arc<IcapMetrics>,
+    pub icap_config: IcapRuntimeConfig,
 }
 
 impl AppState {
@@ -34,7 +55,27 @@ impl AppState {
             static_dir,
             alert_threshold,
             session_duration_secs: DEFAULT_SESSION_DURATION_SECS,
+            icap_metrics: Arc::new(IcapMetrics::new()),
+            icap_config: IcapRuntimeConfig::default(),
         }
+    }
+
+    pub fn with_icap(
+        mut self,
+        icap_config: IcapRuntimeConfig,
+        icap_metrics: Arc<IcapMetrics>,
+    ) -> Self {
+        self.icap_config = icap_config;
+        self.icap_metrics = icap_metrics;
+        self
+    }
+
+    pub fn icap_status(&self) -> IcapStatus {
+        self.icap_metrics.snapshot(
+            self.icap_config.enabled,
+            self.icap_config.bind.clone(),
+            self.icap_config.default_policy.clone(),
+        )
     }
 
     pub fn storage(&self) -> &Storage {

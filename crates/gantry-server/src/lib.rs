@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod icap;
 pub mod response;
 pub mod routes;
 pub mod state;
@@ -14,7 +15,8 @@ use tower_http::normalize_path::NormalizePath;
 use tower_http::trace::TraceLayer;
 
 pub use config::ServerConfig;
-pub use state::AppState;
+pub use icap::{serve_icap, IcapMetrics, IcapStatus};
+pub use state::{AppState, IcapRuntimeConfig};
 
 /// Maximum accepted HTTP request body / multipart upload size (100 MiB).
 pub const MAX_BODY_SIZE_BYTES: usize = 100 * 1024 * 1024;

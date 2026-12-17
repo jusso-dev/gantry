@@ -1,12 +1,17 @@
+use std::sync::Arc;
+
 use anyhow::Context;
 use clap::Parser;
 use gantry_core::{EngineConfig, GantryEngine};
 use gantry_markings::ClassificationEngine;
 use gantry_models::API_SERVER_VERSION;
-use gantry_server::{build_router, AppState, ServerConfig};
+use gantry_server::{
+    build_router, serve_icap, AppState, IcapMetrics, IcapRuntimeConfig, ServerConfig,
+};
 use gantry_store::Storage;
 use tokio::net::TcpListener;
-use tracing::info;
+use tokio::sync::watch;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -38,6 +43,8 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let storage_for_icap = Arc::new(storage.clone());
+
     let engine_cfg = EngineConfig {
         alert_threshold: cfg.alert_threshold,
         ..EngineConfig::default()
@@ -48,12 +55,72 @@ async fn main() -> anyhow::Result<()> {
         .context("failed to bootstrap Gantry services, heuristics, and signatures")?;
     engine.start_housekeeping();
 
+    let (shutdown_tx, mut http_shutdown_rx) = watch::channel(false);
+    let icap_metrics = Arc::new(IcapMetrics::new());
+
+    let icap_bind_trimmed = cfg
+        .icap_bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (icap_config, icap_handle) = if let Some(bind_addr) = icap_bind_trimmed {
+        let icap_listener = TcpListener::bind(&bind_addr)
+            .await
+            .with_context(|| format!("failed to bind ICAP TCP listener on {bind_addr}"))?;
+        let icap_local = icap_listener.local_addr()?.to_string();
+        let mut icap_shutdown_rx = shutdown_tx.subscribe();
+        let metrics_clone = icap_metrics.clone();
+        let default_policy = cfg.icap_policy.clone();
+
+        let handle = tokio::spawn(async move {
+            let shutdown_fut = async move {
+                while !*icap_shutdown_rx.borrow() {
+                    if icap_shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            if let Err(err) = serve_icap(
+                icap_listener,
+                storage_for_icap,
+                metrics_clone,
+                default_policy,
+                shutdown_fut,
+            )
+            .await
+            {
+                warn!(error = %err, "ICAP server exited with error");
+            }
+        });
+
+        (
+            IcapRuntimeConfig {
+                enabled: true,
+                bind: Some(icap_local),
+                default_policy: cfg.icap_policy.clone(),
+            },
+            Some(handle),
+        )
+    } else {
+        (
+            IcapRuntimeConfig {
+                enabled: false,
+                bind: None,
+                default_policy: cfg.icap_policy.clone(),
+            },
+            None,
+        )
+    };
+
     let state = AppState::new(
         engine.clone(),
         cfg.no_auth,
         cfg.static_dir.clone(),
         cfg.alert_threshold,
-    );
+    )
+    .with_icap(icap_config.clone(), icap_metrics);
     let app = build_router(state);
 
     let listener = TcpListener::bind(&cfg.bind)
@@ -71,10 +138,16 @@ async fn main() -> anyhow::Result<()> {
         .as_ref()
         .map(|p| format!("disk ({})", p.display()))
         .unwrap_or_else(|| "embedded (rust-embed)".to_string());
+    let icap_mode = icap_config
+        .bind
+        .as_deref()
+        .map(|b| format!("icap://{b} (policy={})", icap_config.default_policy))
+        .unwrap_or_else(|| "disabled".to_string());
 
     info!(
         version = API_SERVER_VERSION,
         url = %format!("http://{local_addr}"),
+        icap = %icap_mode,
         auth = auth_mode,
         data_dir = %cfg.data_dir.display(),
         frontend = %spa_mode,
@@ -82,10 +155,28 @@ async fn main() -> anyhow::Result<()> {
         "Gantry server started and ready"
     );
 
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = signal_tx.send(true);
+    });
+
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            while !*http_shutdown_rx.borrow() {
+                if http_shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
         .await
         .context("Gantry HTTP server exited with error")?;
+
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = icap_handle {
+        info!("Waiting for ICAP server to shut down...");
+        let _ = handle.await;
+    }
 
     info!("Shutting down background housekeeping...");
     engine.stop_housekeeping().await;

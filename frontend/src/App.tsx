@@ -6,10 +6,12 @@ import { ToastProvider } from './context/ToastContext';
 import { Layout } from './components/Layout';
 import { AccountPage } from './pages/AccountPage';
 import { AlertsPage } from './pages/AlertsPage';
+import { CleanFilePage } from './pages/CleanFilePage';
 import { DashboardPage } from './pages/DashboardPage';
 import { HeuristicsPage } from './pages/HeuristicsPage';
 import { ListsPage } from './pages/ListsPage';
 import { LoginPage } from './pages/LoginPage';
+import { PoliciesPage } from './pages/PoliciesPage';
 import { SearchPage } from './pages/SearchPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { SignaturesPage } from './pages/SignaturesPage';
@@ -59,6 +61,7 @@ function AuthGate() {
     <Routes>
       <Route element={<Layout />}>
         <Route index element={<DashboardPage />} />
+        <Route path="clean" element={<CleanFilePage />} />
         <Route path="submit" element={<SubmitPage />} />
         <Route path="submissions" element={<SubmissionsPage />} />
         <Route path="submission/:sid" element={<SubmissionDetailPage />} />
@@ -67,6 +70,7 @@ function AuthGate() {
         <Route path="submission/detail/:sid/:sha256" element={<SubmissionDetailPage />} />
         <Route path="alerts" element={<AlertsPage />} />
         <Route path="search" element={<SearchPage />} />
+        <Route path="manage/policies" element={<PoliciesPage />} />
         <Route path="manage/services" element={<ServicesPage />} />
         <Route path="manage/signatures" element={<SignaturesPage />} />
         <Route path="manage/heuristics" element={<HeuristicsPage />} />

@@ -49,7 +49,7 @@ USER gantry
 WORKDIR /data
 
 VOLUME ["/data"]
-EXPOSE 8080
+EXPOSE 8080 1344
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/healthz >/dev/null || exit 1

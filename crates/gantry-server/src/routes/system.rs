@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 
 use crate::auth::{AdminUser, AuthUser};
 use crate::error::{ApiError, ApiResult};
+use crate::icap::IcapStatus;
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
@@ -133,6 +134,14 @@ pub async fn system_status(
         "storage_bytes": storage_bytes,
         "counts": counts,
     }))
+}
+
+/// `GET /api/v4/system/icap`
+pub async fn system_icap(
+    State(state): State<AppState>,
+    AuthUser(_user): AuthUser,
+) -> ApiResult<ApiJson<IcapStatus>> {
+    ok(state.icap_status())
 }
 
 /// `GET /api/v4/system/classification`

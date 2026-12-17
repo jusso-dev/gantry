@@ -15,7 +15,7 @@ use std::sync::Arc;
 use gantry_models::Signature;
 
 pub use binary_inspector::BinaryInspectorService;
-pub use cdr::{disarm_bytes, CdrReport, CdrSanitizerService, DisarmedElement};
+pub use cdr::{disarm_bytes, protect_bytes, CdrReport, CdrSanitizerService, DisarmedElement};
 pub use characterize::CharacterizeService;
 pub use clamav::{
     parse_clamd_response, ping_clamd_tcp, scan_clamd_tcp, version_clamd_tcp, ClamAvService,
@@ -1579,5 +1579,573 @@ endobj\n\
         assert!(empty_md.sections.is_empty());
         assert!(empty_vt.sections.is_empty());
         assert!(empty_cape.sections.is_empty());
+    }
+
+    fn make_dirty_jpeg(with_exif: bool, with_comment: bool, trailing: &[u8]) -> Vec<u8> {
+        let mut jpg = Vec::new();
+        // SOI
+        jpg.extend_from_slice(&[0xFF, 0xD8]);
+        // APP0 (JFIF) — must be preserved
+        let app0_payload = b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+        jpg.extend_from_slice(&[0xFF, 0xE0]);
+        jpg.extend_from_slice(&((app0_payload.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(app0_payload);
+        // Optional APP1 (EXIF) — metadata
+        if with_exif {
+            let exif_payload = b"Exif\x00\x00SecretAuthorGPS=37.7749,-122.4194";
+            jpg.extend_from_slice(&[0xFF, 0xE1]);
+            jpg.extend_from_slice(&((exif_payload.len() + 2) as u16).to_be_bytes());
+            jpg.extend_from_slice(exif_payload);
+        }
+        // Optional COM comment — metadata
+        if with_comment {
+            let com_payload = b"Created by MalwareToolkit v9";
+            jpg.extend_from_slice(&[0xFF, 0xFE]);
+            jpg.extend_from_slice(&((com_payload.len() + 2) as u16).to_be_bytes());
+            jpg.extend_from_slice(com_payload);
+        }
+        // DQT (minimal 65-byte quantization table)
+        let mut dqt = vec![0u8; 65];
+        dqt[0] = 0;
+        jpg.extend_from_slice(&[0xFF, 0xDB]);
+        jpg.extend_from_slice(&((dqt.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(&dqt);
+        // SOF0 (8-bit, 16x16, 1 component)
+        let sof0 = [0x08u8, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00];
+        jpg.extend_from_slice(&[0xFF, 0xC0]);
+        jpg.extend_from_slice(&((sof0.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(&sof0);
+        // SOS header + entropy-coded scan data including byte-stuffed 0xFF 0x00
+        let sos_hdr = [0x01u8, 0x01, 0x00, 0x00, 0x3F, 0x00];
+        jpg.extend_from_slice(&[0xFF, 0xDA]);
+        jpg.extend_from_slice(&((sos_hdr.len() + 2) as u16).to_be_bytes());
+        jpg.extend_from_slice(&sos_hdr);
+        jpg.extend_from_slice(&[0xAA, 0xFF, 0x00, 0xBB, 0xCC]);
+        // EOI
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        // Optional trailing polyglot payload
+        jpg.extend_from_slice(trailing);
+        jpg
+    }
+
+    fn push_png_chunk(buf: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        buf.extend_from_slice(chunk_type);
+        buf.extend_from_slice(data);
+        // Placeholder CRC32 (CDR preserves kept chunk bytes verbatim)
+        buf.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+
+    fn make_dirty_png(with_text: bool, with_exif: bool, trailing: &[u8]) -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        // IHDR: 4x4, 8-bit RGB
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        push_png_chunk(&mut png, b"IHDR", &ihdr);
+        // Safe color chunk: sRGB (must be preserved)
+        push_png_chunk(&mut png, b"sRGB", &[0]);
+        if with_text {
+            push_png_chunk(&mut png, b"tEXt", b"Author\x00InternalSecretUser");
+        }
+        if with_exif {
+            push_png_chunk(&mut png, b"eXIf", b"MM\x00\x2aSecretCameraSerial");
+        }
+        // IDAT
+        push_png_chunk(
+            &mut png,
+            b"IDAT",
+            &[0x78, 0x9C, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01],
+        );
+        // IEND
+        push_png_chunk(&mut png, b"IEND", &[]);
+        // Optional trailing polyglot bytes
+        png.extend_from_slice(trailing);
+        png
+    }
+
+    fn make_malicious_docm_with_metadata() -> Vec<u8> {
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>
+  <Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/>
+  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>
+  <Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>
+</Types>"#;
+
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>
+</Relationships>"#;
+
+        let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="https://evil.example/t.dotm" TargetMode="External"/>
+</Relationships>"#;
+
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Board Memo</w:t></w:r></w:p>
+    <ddeLink ddeService="cmd" ddeTopic="/c calc"/>
+  </w:body>
+</w:document>"#;
+
+        let core_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:creator>Alice SecretAuthor</dc:creator>
+</cp:coreProperties>"#;
+
+        let app_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+  <Company>SecretCorp</Company>
+</Properties>"#;
+
+        make_zip(&[
+            ("[Content_Types].xml", content_types.as_bytes()),
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("word/document.xml", doc_xml.as_bytes()),
+            ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+            ("word/vbaProject.bin", b"FAKE_VBA_BYTES"),
+            ("docProps/core.xml", core_xml.as_bytes()),
+            ("docProps/app.xml", app_xml.as_bytes()),
+        ])
+    }
+
+    #[test]
+    fn cdr_policy_allow_sanitise_disallow_on_ooxml_and_pdf() {
+        use gantry_models::{CdrOutcome, CdrPolicy, PolicyAction};
+
+        let docm = make_malicious_docm_with_metadata();
+
+        // 1. Default policy (Sanitise): strips VBA, DDE, external rel, AND docProps/core.xml + app.xml
+        let (rep_def, bytes_def) = protect_bytes(
+            &docm,
+            "document/office/word",
+            "memo.docm",
+            &CdrPolicy::preset_default(),
+        );
+        assert_eq!(rep_def.outcome, CdrOutcome::Sanitised);
+        assert_eq!(rep_def.sanitized_filename, "memo.docx");
+        let clean_docm = bytes_def.expect("sanitised bytes must be returned");
+        assert!(rep_def
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "OOXML-VBA"));
+        assert!(rep_def
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "OOXML-META"));
+        let mut z_def = zip::ZipArchive::new(Cursor::new(&clean_docm)).unwrap();
+        let names_def: Vec<String> = (0..z_def.len())
+            .map(|i| z_def.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(!names_def.iter().any(|n| n.contains("vbaProject")));
+        assert!(!names_def.iter().any(|n| n.starts_with("docProps/")));
+
+        // 2. Strict policy (Disallow macros & DDE): returns Disallowed and None bytes
+        let (rep_strict, bytes_strict) = protect_bytes(
+            &docm,
+            "document/office/word",
+            "memo.docm",
+            &CdrPolicy::preset_strict(),
+        );
+        assert_eq!(rep_strict.outcome, CdrOutcome::Disallowed);
+        assert!(bytes_strict.is_none());
+        assert_eq!(rep_strict.sanitized_size, 0);
+        assert!(rep_strict
+            .issue_items
+            .iter()
+            .any(|i| i.code == "OOXML-VBA" && i.action_taken == "disallowed"));
+
+        // 3. Permissive policy (Allow metadata & external_links, Sanitise macros & DDE)
+        let (rep_perm, bytes_perm) = protect_bytes(
+            &docm,
+            "document/office/word",
+            "memo.docm",
+            &CdrPolicy::preset_permissive(),
+        );
+        assert_eq!(rep_perm.outcome, CdrOutcome::Sanitised);
+        let perm_bytes = bytes_perm.unwrap();
+        let mut z_perm = zip::ZipArchive::new(Cursor::new(&perm_bytes)).unwrap();
+        let names_perm: Vec<String> = (0..z_perm.len())
+            .map(|i| z_perm.by_index(i).unwrap().name().to_string())
+            .collect();
+        // Macros stripped, metadata preserved!
+        assert!(!names_perm.iter().any(|n| n.contains("vbaProject")));
+        assert!(names_perm.contains(&"docProps/core.xml".to_string()));
+        assert!(names_perm.contains(&"docProps/app.xml".to_string()));
+        assert!(rep_perm
+            .content_items
+            .iter()
+            .any(|i| i.code == "OOXML-META" && i.action_taken == "allowed"));
+
+        // 4. All-Allow custom OOXML policy leaves docm untouched -> Clean
+        let mut allow_all = CdrPolicy::preset_default();
+        allow_all.name = "allow-all".to_string();
+        allow_all.ooxml.macros = PolicyAction::Allow;
+        allow_all.ooxml.activex = PolicyAction::Allow;
+        allow_all.ooxml.embedded_files = PolicyAction::Allow;
+        allow_all.ooxml.external_links = PolicyAction::Allow;
+        allow_all.ooxml.dde_connections = PolicyAction::Allow;
+        allow_all.ooxml.metadata = PolicyAction::Allow;
+        let (rep_allow, bytes_allow) =
+            protect_bytes(&docm, "document/office/word", "memo.docm", &allow_all);
+        assert_eq!(rep_allow.outcome, CdrOutcome::Clean);
+        assert_eq!(rep_allow.sanitized_filename, "memo.docm");
+        assert_eq!(bytes_allow.unwrap(), docm);
+
+        // 5. PDF Allow vs Sanitise vs Disallow (including /AcroForm, /URI, /Metadata, /Info, /JavaScript)
+        let pdf = b"%PDF-1.7\n\
+1 0 obj\n\
+<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R /Metadata 6 0 R /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\n\
+endobj\n\
+2 0 obj\n\
+<< /Type /Pages /Count 0 /Kids [] /A << /S /URI /URI (https://example.org/doc) >> >>\n\
+endobj\n\
+trailer\n\
+<< /Root 1 0 R /Info 7 0 R >>\n\
+%%EOF";
+
+        // Default sanitises all risky PDF keys including AcroForm, Metadata, Info, URI, JS
+        let (pdf_def, pdf_def_bytes) = protect_bytes(
+            pdf,
+            "document/pdf",
+            "form.pdf",
+            &CdrPolicy::preset_default(),
+        );
+        assert_eq!(pdf_def.outcome, CdrOutcome::Sanitised);
+        let pdf_def_str = String::from_utf8_lossy(&pdf_def_bytes.unwrap()).into_owned();
+        assert!(!pdf_def_str.contains("/JavaScript"));
+        assert!(!pdf_def_str.contains("/AcroForm"));
+        assert!(!pdf_def_str.contains("/Metadata"));
+        assert!(!pdf_def_str.contains("/Info"));
+        assert!(!pdf_def_str.contains("/URI"));
+        assert!(pdf_def
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "PDF-ACROFORM"));
+        assert!(pdf_def
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "PDF-META"));
+
+        // Strict disallows PDF JavaScript -> None bytes
+        let (pdf_strict, pdf_strict_bytes) =
+            protect_bytes(pdf, "document/pdf", "form.pdf", &CdrPolicy::preset_strict());
+        assert_eq!(pdf_strict.outcome, CdrOutcome::Disallowed);
+        assert!(pdf_strict_bytes.is_none());
+        assert!(pdf_strict
+            .issue_items
+            .iter()
+            .any(|i| i.code == "PDF-JS" && i.action_taken == "disallowed"));
+
+        // Permissive allows PDF metadata (/Info, /Metadata) and external_links (/URI) while stripping JS
+        let (pdf_perm, pdf_perm_bytes) = protect_bytes(
+            pdf,
+            "document/pdf",
+            "form.pdf",
+            &CdrPolicy::preset_permissive(),
+        );
+        assert_eq!(pdf_perm.outcome, CdrOutcome::Sanitised);
+        let pdf_perm_str = String::from_utf8_lossy(&pdf_perm_bytes.unwrap()).into_owned();
+        assert!(!pdf_perm_str.contains("/JavaScript"));
+        assert!(pdf_perm_str.contains("/URI"));
+        assert!(pdf_perm_str.contains("/Metadata"));
+        assert!(pdf_perm_str.contains("/Info"));
+    }
+
+    #[tokio::test]
+    async fn cdr_image_engine_strips_jpeg_and_png_metadata_and_trailing_polyglots() {
+        use gantry_models::{CdrOutcome, CdrPolicy};
+
+        // 1. Dirty JPEG with APP1 EXIF + COM comment + trailing polyglot ZIP payload after FF D9
+        let dirty_jpg = make_dirty_jpeg(true, true, b"PK\x03\x04POLYGLOT_PAYLOAD");
+        let (jpg_rep, jpg_clean_opt) = protect_bytes(
+            &dirty_jpg,
+            "image/jpeg",
+            "photo.jpg",
+            &CdrPolicy::preset_default(),
+        );
+        assert_eq!(jpg_rep.engine, "image-cdr");
+        assert_eq!(jpg_rep.outcome, CdrOutcome::Sanitised);
+        assert_eq!(jpg_rep.mime, "image/jpeg");
+        assert!(jpg_rep
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "IMG-EXIF"));
+        assert!(jpg_rep
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "IMG-COM"));
+        assert!(jpg_rep
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "IMG-TRAILING"));
+        let jpg_clean = jpg_clean_opt.expect("sanitised JPEG bytes");
+        assert!(jpg_clean.starts_with(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(jpg_clean.ends_with(&[0xFF, 0xD9]));
+        assert!(!jpg_clean.windows(4).any(|w| w == b"Exif"));
+        assert!(!jpg_clean.windows(7).any(|w| w == b"Malware"));
+        assert!(!jpg_clean.windows(8).any(|w| w == b"POLYGLOT"));
+        // Entropy scan data preserved
+        assert!(jpg_clean
+            .windows(5)
+            .any(|w| w == [0xAA, 0xFF, 0x00, 0xBB, 0xCC]));
+        // Re-running CDR on cleaned JPEG yields Clean (idempotent!)
+        let (jpg_recheck, _) = protect_bytes(
+            &jpg_clean,
+            "image/jpeg",
+            "photo.jpg",
+            &CdrPolicy::preset_default(),
+        );
+        assert_eq!(jpg_recheck.outcome, CdrOutcome::Clean);
+
+        // Strict policy disallows trailing polyglot data on JPEG
+        let (jpg_strict, jpg_strict_bytes) = protect_bytes(
+            &dirty_jpg,
+            "image/jpeg",
+            "photo.jpg",
+            &CdrPolicy::preset_strict(),
+        );
+        assert_eq!(jpg_strict.outcome, CdrOutcome::Disallowed);
+        assert!(jpg_strict_bytes.is_none());
+        assert!(jpg_strict
+            .issue_items
+            .iter()
+            .any(|i| i.code == "IMG-TRAILING"));
+
+        // 2. Dirty PNG with tEXt + eXIf + trailing polyglot after IEND
+        let dirty_png = make_dirty_png(true, true, b"TRAILING_SHELLCODE_PAYLOAD");
+        let (png_rep, png_clean_opt) = protect_bytes(
+            &dirty_png,
+            "image/png",
+            "diagram.png",
+            &CdrPolicy::preset_default(),
+        );
+        assert_eq!(png_rep.engine, "image-cdr");
+        assert_eq!(png_rep.outcome, CdrOutcome::Sanitised);
+        assert_eq!(png_rep.mime, "image/png");
+        assert!(png_rep
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "IMG-METADATA"));
+        assert!(png_rep
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "IMG-EXIF"));
+        assert!(png_rep
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "IMG-TRAILING"));
+        let png_clean = png_clean_opt.expect("sanitised PNG bytes");
+        assert!(png_clean.starts_with(b"\x89PNG\r\n\x1a\n"));
+        // Preserves IHDR, sRGB, IDAT, IEND
+        assert!(png_clean.windows(4).any(|w| w == b"IHDR"));
+        assert!(png_clean.windows(4).any(|w| w == b"sRGB"));
+        assert!(png_clean.windows(4).any(|w| w == b"IDAT"));
+        assert!(png_clean.windows(4).any(|w| w == b"IEND"));
+        // Stripped tEXt, eXIf, trailing payload
+        assert!(!png_clean.windows(4).any(|w| w == b"tEXt"));
+        assert!(!png_clean.windows(4).any(|w| w == b"eXIf"));
+        assert!(!png_clean.windows(9).any(|w| w == b"SHELLCODE"));
+        // Ends cleanly right after IEND chunk (12 bytes total for IEND)
+        let iend_pos = png_clean.windows(4).position(|w| w == b"IEND").unwrap();
+        assert_eq!(iend_pos + 8, png_clean.len());
+
+        // Re-running on clean PNG yields Clean
+        let (png_recheck, _) = protect_bytes(
+            &png_clean,
+            "image/png",
+            "diagram.png",
+            &CdrPolicy::preset_default(),
+        );
+        assert_eq!(png_recheck.outcome, CdrOutcome::Clean);
+
+        // Verify CdrSanitizerService accepts JPEG and produces supplementary artifact
+        let svc = CdrSanitizerService::new();
+        let accepts_re = Regex::new(&svc.spec().accepts).unwrap();
+        assert!(accepts_re.is_match("image/jpeg"));
+        assert!(accepts_re.is_match("image/png"));
+        let req = make_request(
+            "photo.jpg",
+            dirty_jpg,
+            Arc::new(NoopListLookup),
+            Arc::new(DefaultSignatureProvider),
+            false,
+        );
+        let svc_out = svc.execute(&req).await.unwrap();
+        assert_eq!(svc_out.extracted.len(), 1);
+        assert!(svc_out.extracted[0].is_supplementary);
+        assert_eq!(svc_out.extracted[0].name, "sanitized_photo.jpg");
+    }
+
+    #[test]
+    fn cdr_recursive_archive_sanitises_docm_jpeg_html_and_emits_xml_report() {
+        use gantry_models::{CdrOutcome, CdrPolicy};
+        use std::io::Read as _;
+
+        let docm = make_malicious_docm_with_metadata();
+        let dirty_jpg = make_dirty_jpeg(true, true, b"HIDDEN_TRAILER");
+        let evil_html = br#"<!DOCTYPE html><html><body onload="pwn()"><h1>Hello</h1><script>alert(1)</script><a href="javascript:steal()">Link</a></body></html>"#;
+
+        let bundle_zip = make_zip(&[
+            ("docs/invoice.docm", &docm),
+            ("images/photo.jpg", &dirty_jpg),
+            ("web/landing.html", evil_html),
+        ]);
+
+        let (report, clean_zip_opt) = protect_bytes(
+            &bundle_zip,
+            "archive/zip",
+            "bundle.zip",
+            &CdrPolicy::preset_default(),
+        );
+        assert_eq!(report.engine, "archive-cdr");
+        assert_eq!(report.outcome, CdrOutcome::Sanitised);
+        assert_eq!(report.archive_members.len(), 3);
+        assert!(report
+            .archive_members
+            .iter()
+            .all(|m| m.outcome == CdrOutcome::Sanitised && m.sanitised_count >= 1));
+
+        let clean_zip_bytes = clean_zip_opt.expect("reconstructed clean ZIP");
+        let mut clean_zip = zip::ZipArchive::new(Cursor::new(&clean_zip_bytes))
+            .expect("output must be a valid ZIP archive");
+        assert_eq!(clean_zip.len(), 3);
+
+        // 1. Inner .docm was renamed to .docx and stripped of VBA + metadata
+        let mut inner_docx = Vec::new();
+        clean_zip
+            .by_name("docs/invoice.docx")
+            .expect("docs/invoice.docm should be renamed to docs/invoice.docx")
+            .read_to_end(&mut inner_docx)
+            .unwrap();
+        let mut docx_zip = zip::ZipArchive::new(Cursor::new(&inner_docx)).unwrap();
+        let docx_names: Vec<String> = (0..docx_zip.len())
+            .map(|i| docx_zip.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(!docx_names.iter().any(|n| n.contains("vbaProject")));
+        assert!(!docx_names.iter().any(|n| n.starts_with("docProps/")));
+
+        // 2. Inner JPEG was stripped of EXIF, COM, and trailing polyglot
+        let mut inner_jpg = Vec::new();
+        clean_zip
+            .by_name("images/photo.jpg")
+            .unwrap()
+            .read_to_end(&mut inner_jpg)
+            .unwrap();
+        assert!(inner_jpg.starts_with(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(inner_jpg.ends_with(&[0xFF, 0xD9]));
+        assert!(!inner_jpg.windows(4).any(|w| w == b"Exif"));
+        assert!(!inner_jpg.windows(6).any(|w| w == b"HIDDEN"));
+
+        // 3. Inner HTML was stripped of script, onload, and javascript: URI
+        let mut inner_html = String::new();
+        clean_zip
+            .by_name("web/landing.html")
+            .unwrap()
+            .read_to_string(&mut inner_html)
+            .unwrap();
+        assert!(inner_html.contains("Hello"));
+        assert!(!inner_html.to_ascii_lowercase().contains("<script"));
+        assert!(!inner_html.to_ascii_lowercase().contains("onload="));
+        assert!(!inner_html.to_ascii_lowercase().contains("javascript:"));
+
+        // 4. Glasswall-style XML report check
+        let xml = report.to_xml();
+        assert!(xml.contains("<AnalysisReport "));
+        assert!(xml.contains("<DocumentSummary>"));
+        assert!(xml.contains("<Outcome>sanitised</Outcome>"));
+        assert!(xml.contains("<SanitisationItems "));
+        assert!(xml.contains("<ArchiveMembers count=\"3\">"));
+        assert!(xml.contains("path=\"docs/invoice.docm\""));
+        assert!(xml.contains("path=\"images/photo.jpg\""));
+        assert!(xml.contains("path=\"web/landing.html\""));
+        assert!(xml.contains("</AnalysisReport>"));
+
+        // 5. Strict policy blocks the whole archive when inner members are disallowed
+        let (strict_rep, strict_bytes) = protect_bytes(
+            &bundle_zip,
+            "archive/zip",
+            "bundle.zip",
+            &CdrPolicy::preset_strict(),
+        );
+        assert_eq!(strict_rep.outcome, CdrOutcome::Disallowed);
+        assert!(strict_bytes.is_none());
+        assert!(strict_rep
+            .issue_items
+            .iter()
+            .any(|i| i.code == "ARCH-DISALLOWED"));
+    }
+
+    #[test]
+    fn cdr_archive_strips_executables_drops_disallowed_members_and_recurses_nested_zips() {
+        use gantry_models::{CdrOutcome, CdrPolicy, PolicyAction};
+        use std::io::Read as _;
+
+        let pe = make_rich_pe32();
+        let dirty_png = make_dirty_png(true, false, b"PNG_TRAILER");
+        let nested_zip = make_zip(&[("nested/icon.png", &dirty_png)]);
+        let docm = make_malicious_docm_with_metadata();
+
+        let outer_zip = make_zip(&[
+            ("readme.txt", b"safe plain text"),
+            ("dropper.exe", &pe),
+            ("nested.zip", &nested_zip),
+            ("macro.docm", &docm),
+        ]);
+
+        // Custom policy: disallow macros, drop disallowed members & strip executables, keep rest
+        let mut policy = CdrPolicy::preset_default();
+        policy.name = "drop-disallowed".to_string();
+        policy.ooxml.macros = PolicyAction::Disallow;
+        policy.archive.on_disallowed_member = PolicyAction::Sanitise;
+        policy.archive.strip_executables = PolicyAction::Sanitise;
+
+        let (rep, out_opt) = protect_bytes(&outer_zip, "archive/zip", "outer.zip", &policy);
+        assert_eq!(rep.outcome, CdrOutcome::Sanitised);
+        assert!(rep.sanitisation_items.iter().any(|i| i.code == "ARCH-EXEC"));
+        assert!(rep
+            .sanitisation_items
+            .iter()
+            .any(|i| i.code == "ARCH-MEMBER-DROPPED"));
+        // Nested PNG inside nested.zip was also recursively sanitised!
+        assert!(rep
+            .archive_members
+            .iter()
+            .any(|m| m.path == "nested.zip/nested/icon.png" && m.outcome == CdrOutcome::Sanitised));
+
+        let out_bytes = out_opt.expect("rebuilt outer zip");
+        let mut z = zip::ZipArchive::new(Cursor::new(&out_bytes)).unwrap();
+        let names: Vec<String> = (0..z.len())
+            .map(|i| z.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.contains(&"readme.txt".to_string()));
+        assert!(names.contains(&"nested.zip".to_string()));
+        assert!(!names.contains(&"dropper.exe".to_string()));
+        assert!(!names.contains(&"macro.docm".to_string()));
+
+        // Verify inner nested.zip contains cleaned PNG without tEXt or trailer
+        let mut nested_out = Vec::new();
+        z.by_name("nested.zip")
+            .unwrap()
+            .read_to_end(&mut nested_out)
+            .unwrap();
+        let mut nz = zip::ZipArchive::new(Cursor::new(&nested_out)).unwrap();
+        let mut clean_png = Vec::new();
+        nz.by_name("nested/icon.png")
+            .unwrap()
+            .read_to_end(&mut clean_png)
+            .unwrap();
+        assert!(!clean_png.windows(4).any(|w| w == b"tEXt"));
+        assert!(!clean_png.windows(11).any(|w| w == b"PNG_TRAILER"));
     }
 }

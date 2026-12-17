@@ -1,10 +1,12 @@
 pub mod alert;
 pub mod auth;
+pub mod cdr;
 pub mod file;
 pub mod heuristic;
 pub mod ingest;
 pub mod lists;
 pub mod mcp;
+pub mod openapi;
 pub mod search;
 pub mod service;
 pub mod signature;
@@ -27,8 +29,19 @@ use crate::state::AppState;
 /// ensures both `/api/v4/foo` and `/api/v4/foo/` resolve cleanly.
 pub fn api_router() -> Router<AppState> {
     Router::new()
-        // Health probe (unauthenticated)
+        // Health probe & Public OpenAPI 3.1.0 Specification (unauthenticated)
         .route("/healthz", get(system::healthz))
+        .route("/api/v4/openapi.json", get(openapi::openapi_spec))
+        // Enterprise CDR Policies & Sync Protect
+        .route("/api/v4/cdr/policy", get(cdr::list_policies))
+        .route(
+            "/api/v4/cdr/policy/{name}",
+            get(cdr::get_policy)
+                .put(cdr::put_policy)
+                .delete(cdr::delete_policy),
+        )
+        .route("/api/v4/cdr/policy/{name}/reset", post(cdr::reset_policy))
+        .route("/api/v4/cdr/protect", post(cdr::protect))
         // Auth & Session
         .route("/api/v4/user/whoami", get(auth::whoami))
         .route("/api/v4/auth/login", post(auth::login))
@@ -174,6 +187,7 @@ pub fn api_router() -> Router<AppState> {
         )
         // System & Help
         .route("/api/v4/system/status", get(system::system_status))
+        .route("/api/v4/system/icap", get(system::system_icap))
         .route(
             "/api/v4/system/classification",
             get(system::system_classification),

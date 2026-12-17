@@ -1,0 +1,727 @@
+use axum::Json;
+use gantry_models::API_SERVER_VERSION;
+use serde_json::{json, Map, Value};
+
+/// `GET /api/v4/openapi.json` — Publicly readable OpenAPI 3.1.0 specification covering
+/// Gantry's REST v4 API, Enterprise CDR Policy & Sync Protect endpoints, Strelka Fast-Path
+/// Ingress, Alerts/Workflows, Search, SIEM Sinks, External Service Workers, and MCP server.
+pub async fn openapi_spec() -> Json<Value> {
+    Json(build_openapi_spec())
+}
+
+fn merge_paths(dst: &mut Map<String, Value>, src: Value) {
+    if let Value::Object(map) = src {
+        for (k, v) in map {
+            dst.insert(k, v);
+        }
+    }
+}
+
+pub fn build_openapi_spec() -> Value {
+    let mut paths = Map::new();
+    merge_paths(&mut paths, system_and_cdr_paths());
+    merge_paths(&mut paths, submission_and_ingest_paths());
+    merge_paths(&mut paths, file_and_artifact_paths());
+    merge_paths(&mut paths, alert_workflow_search_paths());
+    merge_paths(&mut paths, catalog_sink_worker_mcp_paths());
+
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Gantry Enterprise Threat Triage & Zero-Trust CDR API",
+            "version": API_SERVER_VERSION,
+            "summary": "Assemblyline v4-compatible automated malware triage, Strelka fast-path ingress, pure-Rust Zero-Trust Content Disarm & Reconstruction (CDR), RFC 3507 ICAP telemetry, SIEM sinks, and built-in MCP JSON-RPC 2.0 server.",
+            "description": "Gantry provides a unified single-binary file analysis and Content Disarm & Reconstruction (CDR) platform. All `/api/v4/*` JSON endpoints return the standard `ApiEnvelope` (`api_response`, `api_error_message`, `api_server_version`, `api_status_code`) except `/api/v4/openapi.json` and `/api/v4/mcp`.",
+            "license": { "name": "MIT" }
+        },
+        "servers": [
+            {
+                "url": "/",
+                "description": "Current Gantry Server instance"
+            }
+        ],
+        "security": [
+            { "BearerAuth": [] },
+            { "ApiKeyUser": [], "ApiKeySecret": [] },
+            { "SessionCookie": [] }
+        ],
+        "tags": [
+            { "name": "Enterprise CDR", "description": "Policy-driven Content Disarm & Reconstruction (PDF, OOXML, HTML/SVG, JPEG/PNG, Recursive ZIP) and policy management" },
+            { "name": "Fast-Path Ingress", "description": "Strelka-inspired synchronous scanning with optional inline CDR" },
+            { "name": "Submissions", "description": "Asynchronous multi-stage submission pipeline, file trees, and summaries" },
+            { "name": "Files & Artifacts", "description": "File inspection, hex viewer, strings extraction, raw/ZIP/disarmed downloads, and hash search" },
+            { "name": "Alerts & Workflows", "description": "Alert triage, statistics, batch actions, and Lucene automation workflows" },
+            { "name": "Search", "description": "Unified Lucene query engine across all Gantry collections" },
+            { "name": "Services, Signatures & Lists", "description": "Analysis services, YARA signatures, heuristics, badlist, and safelist" },
+            { "name": "SIEM Sinks", "description": "CEF Syslog, Microsoft Sentinel, Elastic ECS, and Webhook telemetry outputs" },
+            { "name": "System & ICAP", "description": "System health, classification markings, runtime metrics, and RFC 3507 ICAP gateway status" },
+            { "name": "External Workers", "description": "External service worker registration, task polling, and artifact transfer (v1)" },
+            { "name": "MCP", "description": "Built-in Model Context Protocol (MCP) JSON-RPC 2.0 endpoint for AI analysts" },
+            { "name": "Authentication & Users", "description": "Session cookies, API keys, and RBAC user management" }
+        ],
+        "paths": Value::Object(paths),
+        "components": {
+            "securitySchemes": security_schemes(),
+            "schemas": component_schemas(),
+        }
+    })
+}
+
+fn system_and_cdr_paths() -> Value {
+    json!({
+        "/healthz": {
+            "get": {
+                "tags": ["System & ICAP"],
+                "summary": "Unauthenticated liveness probe",
+                "security": [],
+                "responses": {
+                    "200": { "description": "Server is healthy" }
+                }
+            }
+        },
+        "/api/v4/openapi.json": {
+            "get": {
+                "tags": ["System & ICAP"],
+                "summary": "OpenAPI 3.1.0 specification document",
+                "security": [],
+                "responses": {
+                    "200": {
+                        "description": "OpenAPI 3.1.0 JSON schema",
+                        "content": {
+                            "application/json": { "schema": { "type": "object" } }
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v4/cdr/protect": {
+            "post": {
+                "tags": ["Enterprise CDR"],
+                "summary": "Synchronously sanitise and rebuild a file under a named CDR policy",
+                "description": "Accepts `multipart/form-data` (`bin` or `file` part) or raw binary body. Supports PDF, OOXML (DOCX/DOCM/XLSX/XLSM/PPTX/PPTM), HTML/SVG, JPEG/PNG, and recursive ZIP archives.",
+                "parameters": [
+                    {
+                        "name": "policy",
+                        "in": "query",
+                        "description": "Named CDR policy (e.g. `default`, `strict`, `permissive`, or a custom policy)",
+                        "schema": { "type": "string", "default": "default" }
+                    },
+                    {
+                        "name": "format",
+                        "in": "query",
+                        "description": "Response format: `json` (envelope with report + base64 + XML), `xml` (Glasswall-style `<AnalysisReport>`), or `binary` (reconstructed file bytes, or HTTP 422 JSON report if disallowed)",
+                        "schema": { "type": "string", "enum": ["json", "xml", "binary"], "default": "json" }
+                    },
+                    {
+                        "name": "name",
+                        "in": "query",
+                        "description": "Optional filename hint when sending raw request bodies",
+                        "schema": { "type": "string" }
+                    }
+                ],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "multipart/form-data": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "bin": { "type": "string", "format": "binary" },
+                                    "policy": { "type": "string" },
+                                    "format": { "type": "string", "enum": ["json", "xml", "binary"] }
+                                }
+                            }
+                        },
+                        "application/octet-stream": {
+                            "schema": { "type": "string", "format": "binary" }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": {
+                        "description": "CDR analysis report (JSON/XML) or reconstructed clean file bytes (binary)",
+                        "content": {
+                            "application/json": {
+                                "schema": { "$ref": "#/components/schemas/CdrProtectEnvelope" }
+                            },
+                            "application/xml": { "schema": { "type": "string" } },
+                            "application/octet-stream": { "schema": { "type": "string", "format": "binary" } }
+                        }
+                    },
+                    "404": { "description": "Requested CDR policy not found" },
+                    "422": { "description": "File disallowed by CDR policy when `format=binary`" }
+                }
+            }
+        },
+        "/api/v4/cdr/policy": {
+            "get": {
+                "tags": ["Enterprise CDR"],
+                "summary": "List all built-in and custom CDR policies",
+                "responses": {
+                    "200": {
+                        "description": "Array of CDR policies wrapped in `ApiEnvelope`",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "api_response": {
+                                            "type": "array",
+                                            "items": { "$ref": "#/components/schemas/CdrPolicy" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v4/cdr/policy/{name}": {
+            "parameters": [
+                { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }
+            ],
+            "get": {
+                "tags": ["Enterprise CDR"],
+                "summary": "Retrieve a CDR policy by name",
+                "responses": {
+                    "200": { "description": "Named CDR policy" },
+                    "404": { "description": "Policy not found" }
+                }
+            },
+            "put": {
+                "tags": ["Enterprise CDR"],
+                "summary": "Create or update a named CDR policy (Admin)",
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": { "schema": { "$ref": "#/components/schemas/CdrPolicy" } }
+                    }
+                },
+                "responses": {
+                    "200": { "description": "Saved CDR policy" },
+                    "403": { "description": "Administrator privileges required" }
+                }
+            },
+            "delete": {
+                "tags": ["Enterprise CDR"],
+                "summary": "Delete a custom CDR policy (Admin; built-in presets cannot be deleted)",
+                "responses": {
+                    "200": { "description": "Policy deleted" },
+                    "400": { "description": "Cannot delete built-in policy" },
+                    "404": { "description": "Policy not found" }
+                }
+            }
+        },
+        "/api/v4/cdr/policy/{name}/reset": {
+            "post": {
+                "tags": ["Enterprise CDR"],
+                "summary": "Reset a built-in CDR policy (`default`, `strict`, `permissive`) to factory defaults (Admin)",
+                "parameters": [
+                    { "name": "name", "in": "path", "required": true, "schema": { "type": "string", "enum": ["default", "strict", "permissive"] } }
+                ],
+                "responses": {
+                    "200": { "description": "Reset CDR policy" },
+                    "400": { "description": "Only built-in policies can be reset" }
+                }
+            }
+        },
+        "/api/v4/system/status": {
+            "get": {
+                "tags": ["System & ICAP"],
+                "summary": "System metrics, service stats, queue depth, and datastore counts",
+                "responses": { "200": { "description": "System status" } }
+            }
+        },
+        "/api/v4/system/icap": {
+            "get": {
+                "tags": ["System & ICAP", "Enterprise CDR"],
+                "summary": "Live RFC 3507 ICAP CDR server status and counters",
+                "responses": {
+                    "200": {
+                        "description": "ICAP runtime status wrapped in `ApiEnvelope`",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "api_response": { "$ref": "#/components/schemas/IcapStatus" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn submission_and_ingest_paths() -> Value {
+    json!({
+        "/api/v4/ingest": {
+            "post": {
+                "tags": ["Fast-Path Ingress"],
+                "summary": "Strelka-inspired synchronous file scanning with optional inline CDR",
+                "parameters": [
+                    { "name": "source", "in": "query", "schema": { "type": "string" } },
+                    { "name": "persist", "in": "query", "schema": { "type": "string", "enum": ["malicious_only", "always", "never"], "default": "malicious_only" } },
+                    { "name": "cdr", "in": "query", "schema": { "type": "boolean", "default": false } },
+                    { "name": "timeout", "in": "query", "schema": { "type": "integer", "default": 30 } },
+                    { "name": "name", "in": "query", "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": { "description": "Flat Strelka-style scan event with verdict, score, tags, and optional inline CDR payload" }
+                }
+            }
+        },
+        "/api/v4/submit": {
+            "post": {
+                "tags": ["Submissions"],
+                "summary": "Submit file(s) via multipart/form-data or JSON (`sha256`, `url`, `content`)",
+                "responses": { "200": { "description": "Created submission record" } }
+            }
+        },
+        "/api/v4/submission": {
+            "get": {
+                "tags": ["Submissions"],
+                "summary": "List and search submissions using Lucene syntax",
+                "responses": { "200": { "description": "Paginated submissions" } }
+            }
+        },
+        "/api/v4/submission/{sid}": {
+            "parameters": [{ "name": "sid", "in": "path", "required": true, "schema": { "type": "string" } }],
+            "get": { "tags": ["Submissions"], "summary": "Get submission metadata", "responses": { "200": { "description": "Submission" } } },
+            "delete": { "tags": ["Submissions"], "summary": "Delete submission", "responses": { "200": { "description": "Deleted" } } }
+        },
+        "/api/v4/submission/full/{sid}": {
+            "get": {
+                "tags": ["Submissions"],
+                "summary": "Get fully hydrated submission (files, results, errors, file tree, summary)",
+                "parameters": [{ "name": "sid", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Full submission report" } }
+            }
+        },
+        "/api/v4/submission/tree/{sid}": {
+            "get": {
+                "tags": ["Submissions"],
+                "summary": "Get hierarchical extracted file tree for a submission",
+                "parameters": [{ "name": "sid", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "File tree" } }
+            }
+        },
+        "/api/v4/submission/summary/{sid}": {
+            "get": {
+                "tags": ["Submissions"],
+                "summary": "Get executive summary (MITRE ATT&CK, heuristics, tags)",
+                "parameters": [{ "name": "sid", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Submission summary" } }
+            }
+        },
+        "/api/v4/submission/{sid}/resubmit": {
+            "post": {
+                "tags": ["Submissions"],
+                "summary": "Re-run an existing submission through the pipeline",
+                "parameters": [{ "name": "sid", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "New submission" } }
+            }
+        }
+    })
+}
+
+fn file_and_artifact_paths() -> Value {
+    json!({
+        "/api/v4/file/info/{sha256}": {
+            "get": {
+                "tags": ["Files & Artifacts"],
+                "summary": "Get file hashes, type, entropy, and classification",
+                "parameters": [{ "name": "sha256", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "File metadata" } }
+            }
+        },
+        "/api/v4/file/result/{sha256}": {
+            "get": {
+                "tags": ["Files & Artifacts"],
+                "summary": "Get all service results, heuristics, tags, parents, and children for a file",
+                "parameters": [{ "name": "sha256", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "File analysis results" } }
+            }
+        },
+        "/api/v4/file/hex/{sha256}": {
+            "get": {
+                "tags": ["Files & Artifacts"],
+                "summary": "Inspect binary hex dump slices",
+                "parameters": [{ "name": "sha256", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Hex dump lines" } }
+            }
+        },
+        "/api/v4/file/strings/{sha256}": {
+            "get": {
+                "tags": ["Files & Artifacts"],
+                "summary": "Extract ASCII and UTF-16LE printable strings",
+                "parameters": [{ "name": "sha256", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Extracted strings" } }
+            }
+        },
+        "/api/v4/file/download/{sha256}": {
+            "get": {
+                "tags": ["Files & Artifacts"],
+                "summary": "Download raw or ZIP-wrapped artifact bytes",
+                "parameters": [{ "name": "sha256", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Binary stream" } }
+            }
+        },
+        "/api/v4/file/disarm/{sha256}": {
+            "get": {
+                "tags": ["Files & Artifacts", "Enterprise CDR"],
+                "summary": "Download CDR-disarmed copy of an ingested file",
+                "parameters": [{ "name": "sha256", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Sanitised file stream" } }
+            }
+        },
+        "/api/v4/file/disarm/{sha256}/info": {
+            "get": {
+                "tags": ["Files & Artifacts", "Enterprise CDR"],
+                "summary": "Inspect CDR disarmament report for an ingested file",
+                "parameters": [{ "name": "sha256", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "CDR report" } }
+            }
+        },
+        "/api/v4/hash_search/{hash}": {
+            "get": {
+                "tags": ["Files & Artifacts"],
+                "summary": "Cross-collection lookup by SHA-256, SHA-1, or MD5",
+                "parameters": [{ "name": "hash", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Matching files, badlist, safelist, and submissions" } }
+            }
+        }
+    })
+}
+
+fn alert_workflow_search_paths() -> Value {
+    json!({
+        "/api/v4/alert": {
+            "get": {
+                "tags": ["Alerts & Workflows"],
+                "summary": "List and filter security alerts",
+                "responses": { "200": { "description": "Paginated alerts" } }
+            }
+        },
+        "/api/v4/alert/statistics": {
+            "get": {
+                "tags": ["Alerts & Workflows"],
+                "summary": "Aggregated alert counts by status, priority, verdict, labels, and signatures",
+                "responses": { "200": { "description": "Alert statistics" } }
+            }
+        },
+        "/api/v4/alert/batch": {
+            "post": {
+                "tags": ["Alerts & Workflows"],
+                "summary": "Apply batch triage actions to multiple alerts",
+                "responses": { "200": { "description": "Updated count" } }
+            }
+        },
+        "/api/v4/alert/{alert_id}": {
+            "get": {
+                "tags": ["Alerts & Workflows"],
+                "summary": "Get alert details and audit trail",
+                "parameters": [{ "name": "alert_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Alert record" } }
+            }
+        },
+        "/api/v4/workflow": {
+            "get": { "tags": ["Alerts & Workflows"], "summary": "List alert triage workflows", "responses": { "200": { "description": "Workflows" } } },
+            "post": { "tags": ["Alerts & Workflows"], "summary": "Create a triage workflow", "responses": { "200": { "description": "Created workflow" } } }
+        },
+        "/api/v4/workflow/{id}/run": {
+            "post": {
+                "tags": ["Alerts & Workflows"],
+                "summary": "Execute a workflow retroactively across existing alerts",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Matched and updated counts" } }
+            }
+        },
+        "/api/v4/search/fields": {
+            "get": { "tags": ["Search"], "summary": "List searchable Lucene fields per collection", "responses": { "200": { "description": "Field metadata" } } }
+        },
+        "/api/v4/search/{index}": {
+            "get": {
+                "tags": ["Search"],
+                "summary": "Run Lucene query against a collection or `all`",
+                "parameters": [
+                    { "name": "index", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "query", "in": "query", "schema": { "type": "string", "default": "*" } },
+                    { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0 } },
+                    { "name": "rows", "in": "query", "schema": { "type": "integer", "default": 25 } }
+                ],
+                "responses": { "200": { "description": "Paginated search results" } }
+            }
+        }
+    })
+}
+
+fn catalog_sink_worker_mcp_paths() -> Value {
+    json!({
+        "/api/v4/service/all": {
+            "get": { "tags": ["Services, Signatures & Lists"], "summary": "List all built-in and external analysis services", "responses": { "200": { "description": "Service specifications" } } }
+        },
+        "/api/v4/signature": {
+            "get": { "tags": ["Services, Signatures & Lists"], "summary": "Search YARA and detection signatures", "responses": { "200": { "description": "Paginated signatures" } } },
+            "post": { "tags": ["Services, Signatures & Lists"], "summary": "Create a YARA or detection signature", "responses": { "200": { "description": "Created signature ID" } } }
+        },
+        "/api/v4/heuristic": {
+            "get": { "tags": ["Services, Signatures & Lists"], "summary": "List scoring heuristics", "responses": { "200": { "description": "Paginated heuristics" } } }
+        },
+        "/api/v4/badlist": {
+            "get": { "tags": ["Services, Signatures & Lists"], "summary": "List badlist entries", "responses": { "200": { "description": "Badlist" } } },
+            "post": { "tags": ["Services, Signatures & Lists"], "summary": "Add hash or tag to badlist", "responses": { "200": { "description": "Created entry" } } }
+        },
+        "/api/v4/safelist": {
+            "get": { "tags": ["Services, Signatures & Lists"], "summary": "List safelist entries", "responses": { "200": { "description": "Safelist" } } },
+            "post": { "tags": ["Services, Signatures & Lists"], "summary": "Add hash, tag, or signature to safelist", "responses": { "200": { "description": "Created entry" } } }
+        },
+        "/api/v4/system/sinks": {
+            "get": { "tags": ["SIEM Sinks"], "summary": "List configured SIEM/telemetry sinks", "responses": { "200": { "description": "Sink statuses" } } },
+            "post": { "tags": ["SIEM Sinks"], "summary": "Add a SIEM/telemetry sink (Admin)", "responses": { "200": { "description": "Created sink status" } } }
+        },
+        "/api/v4/system/sinks/{id}": {
+            "delete": {
+                "tags": ["SIEM Sinks"],
+                "summary": "Delete a SIEM sink (Admin)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Deleted" } }
+            }
+        },
+        "/api/v4/system/sinks/{id}/test": {
+            "post": {
+                "tags": ["SIEM Sinks"],
+                "summary": "Send a synthetic test event to a SIEM sink (Admin)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Test delivery outcome" } }
+            }
+        },
+        "/api/v1/service/register": {
+            "put": { "tags": ["External Workers"], "summary": "Register an external analysis service worker", "responses": { "200": { "description": "Registered service spec" } } }
+        },
+        "/api/v1/service/task": {
+            "get": { "tags": ["External Workers"], "summary": "Poll next queued task for an external worker", "responses": { "200": { "description": "Task payload or null" } } },
+            "post": { "tags": ["External Workers"], "summary": "Submit completed result for a leased external task", "responses": { "200": { "description": "Accepted" } } }
+        },
+        "/api/v1/service/file/{sha256}": {
+            "parameters": [{ "name": "sha256", "in": "path", "required": true, "schema": { "type": "string" } }],
+            "get": { "tags": ["External Workers"], "summary": "Download file blob for external analysis", "responses": { "200": { "description": "Raw bytes" } } },
+            "put": { "tags": ["External Workers"], "summary": "Upload extracted/supplementary artifact blob", "responses": { "200": { "description": "Stored" } } }
+        },
+        "/api/v4/mcp": {
+            "post": {
+                "tags": ["MCP"],
+                "summary": "Model Context Protocol (MCP) JSON-RPC 2.0 endpoint (16 tools including CDR policy & protect)",
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": { "schema": { "$ref": "#/components/schemas/McpJsonRpcRequest" } }
+                    }
+                },
+                "responses": { "200": { "description": "JSON-RPC 2.0 response" } }
+            }
+        },
+        "/api/v4/auth/login": {
+            "post": {
+                "tags": ["Authentication & Users"],
+                "summary": "Authenticate with username/password and receive an HTTP-only session cookie",
+                "security": [],
+                "responses": { "200": { "description": "Login response" } }
+            }
+        },
+        "/api/v4/user/whoami": {
+            "get": {
+                "tags": ["Authentication & Users"],
+                "summary": "Return current authenticated user, roles, and classification clearance",
+                "responses": { "200": { "description": "Current user profile" } }
+            }
+        }
+    })
+}
+
+fn security_schemes() -> Value {
+    json!({
+        "BearerAuth": {
+            "type": "http",
+            "scheme": "bearer",
+            "description": "Gantry API key passed via `Authorization: Bearer <apikey>`"
+        },
+        "ApiKeyUser": {
+            "type": "apiKey",
+            "in": "header",
+            "name": "X-User",
+            "description": "Assemblyline-compatible username header paired with `X-Apikey`"
+        },
+        "ApiKeySecret": {
+            "type": "apiKey",
+            "in": "header",
+            "name": "X-Apikey",
+            "description": "Assemblyline-compatible API key header paired with `X-User`"
+        },
+        "SessionCookie": {
+            "type": "apiKey",
+            "in": "cookie",
+            "name": "gantry_session"
+        }
+    })
+}
+
+fn component_schemas() -> Value {
+    json!({
+        "PolicyAction": {
+            "type": "string",
+            "enum": ["sanitise", "allow", "disallow"]
+        },
+        "CdrOutcome": {
+            "type": "string",
+            "enum": ["clean", "sanitised", "disallowed", "unsupported"]
+        },
+        "CdrPolicy": {
+            "type": "object",
+            "required": ["name", "pdf", "ooxml", "html_svg", "image", "archive"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "is_builtin": { "type": "boolean" },
+                "updated_at": { "type": "string", "format": "date-time" },
+                "pdf": {
+                    "type": "object",
+                    "properties": {
+                        "javascript": { "$ref": "#/components/schemas/PolicyAction" },
+                        "actions": { "$ref": "#/components/schemas/PolicyAction" },
+                        "acroform": { "$ref": "#/components/schemas/PolicyAction" },
+                        "embedded_files": { "$ref": "#/components/schemas/PolicyAction" },
+                        "external_links": { "$ref": "#/components/schemas/PolicyAction" },
+                        "metadata": { "$ref": "#/components/schemas/PolicyAction" }
+                    }
+                },
+                "ooxml": {
+                    "type": "object",
+                    "properties": {
+                        "macros": { "$ref": "#/components/schemas/PolicyAction" },
+                        "activex": { "$ref": "#/components/schemas/PolicyAction" },
+                        "embedded_files": { "$ref": "#/components/schemas/PolicyAction" },
+                        "external_links": { "$ref": "#/components/schemas/PolicyAction" },
+                        "dde_connections": { "$ref": "#/components/schemas/PolicyAction" },
+                        "metadata": { "$ref": "#/components/schemas/PolicyAction" }
+                    }
+                },
+                "html_svg": {
+                    "type": "object",
+                    "properties": {
+                        "scripts": { "$ref": "#/components/schemas/PolicyAction" },
+                        "embedded_objects": { "$ref": "#/components/schemas/PolicyAction" },
+                        "event_handlers": { "$ref": "#/components/schemas/PolicyAction" },
+                        "external_uris": { "$ref": "#/components/schemas/PolicyAction" },
+                        "xml_entities": { "$ref": "#/components/schemas/PolicyAction" }
+                    }
+                },
+                "image": {
+                    "type": "object",
+                    "properties": {
+                        "metadata": { "$ref": "#/components/schemas/PolicyAction" },
+                        "trailing_data": { "$ref": "#/components/schemas/PolicyAction" }
+                    }
+                },
+                "archive": {
+                    "type": "object",
+                    "properties": {
+                        "recursive_cdr": { "type": "boolean" },
+                        "max_depth": { "type": "integer" },
+                        "max_files": { "type": "integer" },
+                        "on_disallowed_member": { "$ref": "#/components/schemas/PolicyAction" },
+                        "strip_executables": { "$ref": "#/components/schemas/PolicyAction" }
+                    }
+                }
+            }
+        },
+        "CdrReportItem": {
+            "type": "object",
+            "properties": {
+                "code": { "type": "string" },
+                "category": { "type": "string" },
+                "location": { "type": "string" },
+                "description": { "type": "string" },
+                "risk_level": { "type": "string" },
+                "action_taken": { "type": "string" }
+            }
+        },
+        "ArchiveMemberReport": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "file_type": { "type": "string" },
+                "engine": { "type": "string" },
+                "outcome": { "$ref": "#/components/schemas/CdrOutcome" },
+                "sanitised_count": { "type": "integer" },
+                "issue_count": { "type": "integer" }
+            }
+        },
+        "CdrAnalysisReport": {
+            "type": "object",
+            "properties": {
+                "outcome": { "$ref": "#/components/schemas/CdrOutcome" },
+                "policy_name": { "type": "string" },
+                "engine": { "type": "string" },
+                "file_type": { "type": "string" },
+                "original_filename": { "type": "string" },
+                "sanitized_filename": { "type": "string" },
+                "mime": { "type": "string" },
+                "original_size": { "type": "integer" },
+                "sanitized_size": { "type": "integer" },
+                "original_sha256": { "type": "string" },
+                "sanitized_sha256": { "type": "string" },
+                "elapsed_ms": { "type": "integer" },
+                "content_items": { "type": "array", "items": { "$ref": "#/components/schemas/CdrReportItem" } },
+                "sanitisation_items": { "type": "array", "items": { "$ref": "#/components/schemas/CdrReportItem" } },
+                "remedy_items": { "type": "array", "items": { "$ref": "#/components/schemas/CdrReportItem" } },
+                "issue_items": { "type": "array", "items": { "$ref": "#/components/schemas/CdrReportItem" } },
+                "archive_members": { "type": "array", "items": { "$ref": "#/components/schemas/ArchiveMemberReport" } }
+            }
+        },
+        "CdrProtectResponse": {
+            "type": "object",
+            "properties": {
+                "report": { "$ref": "#/components/schemas/CdrAnalysisReport" },
+                "sanitized_base64": { "type": ["string", "null"] },
+                "xml_report": { "type": "string" }
+            }
+        },
+        "CdrProtectEnvelope": {
+            "type": "object",
+            "properties": {
+                "api_response": { "$ref": "#/components/schemas/CdrProtectResponse" },
+                "api_error_message": { "type": "string" },
+                "api_server_version": { "type": "string" },
+                "api_status_code": { "type": "integer" }
+            }
+        },
+        "IcapStatus": {
+            "type": "object",
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "bind": { "type": ["string", "null"] },
+                "requests_total": { "type": "integer" },
+                "clean_count": { "type": "integer" },
+                "sanitised_count": { "type": "integer" },
+                "disallowed_count": { "type": "integer" },
+                "errors_count": { "type": "integer" },
+                "default_policy": { "type": "string" }
+            }
+        },
+        "McpJsonRpcRequest": {
+            "type": "object",
+            "required": ["jsonrpc", "method"],
+            "properties": {
+                "jsonrpc": { "type": "string", "const": "2.0" },
+                "id": {},
+                "method": { "type": "string", "enum": ["initialize", "ping", "tools/list", "tools/call"] },
+                "params": { "type": "object" }
+            }
+        }
+    })
+}

@@ -3,7 +3,10 @@ import {
   Bot,
   Cpu,
   Database,
+  ExternalLink,
+  FileCode2,
   Loader2,
+  Network,
   Plus,
   Radio,
   RefreshCw,
@@ -13,7 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { systemApi } from '../api/client';
-import type { AddSinkPayload, SinkStatus, SystemStatusResponse } from '../api/types';
+import type { AddSinkPayload, IcapStatus, SinkStatus, SystemStatusResponse } from '../api/types';
 import { bytesToSize, formatRelativeTime, formatUptime } from '../lib/format';
 import { useToast } from '../context/ToastContext';
 import { CopyButton } from '../components/CopyButton';
@@ -78,6 +81,7 @@ function formatSinkKind(kind: string): { label: string; badgeClass: string } {
 export function StatusPage() {
   const toast = useToast();
   const [status, setStatus] = useState<SystemStatusResponse | null>(null);
+  const [icap, setIcap] = useState<IcapStatus | null>(null);
   const [loading, setLoading] = useState(true);
 
   // SIEM Sinks state
@@ -123,9 +127,18 @@ export function StatusPage() {
     }
   }, [toast]);
 
+  const loadIcap = useCallback(async () => {
+    try {
+      const res = await systemApi.icap();
+      setIcap(res);
+    } catch {
+      // ICAP status endpoint may be unavailable during early startup
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
-    await Promise.all([load(), loadSinks()]);
-  }, [load, loadSinks]);
+    await Promise.all([load(), loadSinks(), loadIcap()]);
+  }, [load, loadSinks, loadIcap]);
 
   useEffect(() => {
     void refreshAll();
@@ -266,6 +279,7 @@ export function StatusPage() {
 
   const mcpUrl = `${window.location.origin}/api/v4/mcp`;
   const ingestUrl = `${window.location.origin}/api/v4/ingest/`;
+  const openApiUrl = `${window.location.origin}/api/v4/openapi.json`;
   const collectionEntries = Object.entries(status?.counts ?? {});
 
   return (
@@ -339,6 +353,133 @@ export function StatusPage() {
           </div>
         </div>
       </div>
+
+      {/* ICAP Server (RFC 3507) & OpenAPI 3.1 Telemetry Strip */}
+      <section className="g-surface overflow-hidden">
+        <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
+          <div className="flex items-center gap-2">
+            <Network className="w-3.5 h-3.5 text-[var(--color-teal)]" strokeWidth={1.75} />
+            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+              ICAP Server (RFC 3507) &amp; OpenAPI 3.1
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold uppercase ${
+                icap?.enabled
+                  ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
+                  : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  icap?.enabled ? 'bg-[var(--color-teal)]' : 'bg-[var(--color-rule-strong)]'
+                }`}
+              />
+              {icap?.enabled ? 'ICAP Active' : 'ICAP Standby'}
+            </span>
+            <a
+              href="/api/v4/openapi.json"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="g-btn-secondary !h-7 !px-2.5 !text-[11px]"
+            >
+              <FileCode2 className="w-3 h-3" strokeWidth={1.75} />
+              OpenAPI 3.1 JSON
+              <ExternalLink className="w-3 h-3" strokeWidth={1.75} />
+            </a>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
+          <div className="px-4 py-3">
+            <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              ICAP Bind
+            </div>
+            <div className="mt-1 font-mono text-xs font-semibold text-[var(--color-ink)] truncate" title={icap?.bind || 'Disabled'}>
+              {icap?.bind || '—'}
+            </div>
+            <div className="font-mono text-[10px] text-[var(--color-muted)] mt-0.5 truncate">
+              Policy: {icap?.default_policy || 'default'}
+            </div>
+          </div>
+
+          <div className="px-4 py-3">
+            <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              ICAP Requests
+            </div>
+            <div className="mt-1 font-mono text-base font-bold tabular-nums text-[var(--color-ink)]">
+              {(icap?.requests_total ?? 0).toLocaleString()}
+            </div>
+            <div className="font-mono text-[10px] tabular-nums text-[var(--color-muted)] mt-0.5">
+              Errors: {(icap?.errors_count ?? 0).toLocaleString()}
+            </div>
+          </div>
+
+          <div className="px-4 py-3">
+            <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              Clean
+            </div>
+            <div className="mt-1 font-mono text-base font-bold tabular-nums text-[var(--verdict-safe)]">
+              {(icap?.clean_count ?? 0).toLocaleString()}
+            </div>
+            <div className="font-mono text-[10px] text-[var(--color-muted)] mt-0.5">
+              204 / Verified
+            </div>
+          </div>
+
+          <div className="px-4 py-3">
+            <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              Sanitised
+            </div>
+            <div className="mt-1 font-mono text-base font-bold tabular-nums text-[var(--color-teal)]">
+              {(icap?.sanitised_count ?? 0).toLocaleString()}
+            </div>
+            <div className="font-mono text-[10px] text-[var(--color-muted)] mt-0.5">
+              200 / Rebuilt
+            </div>
+          </div>
+
+          <div className="px-4 py-3">
+            <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              Disallowed
+            </div>
+            <div
+              className={`mt-1 font-mono text-base font-bold tabular-nums ${
+                (icap?.disallowed_count ?? 0) > 0
+                  ? 'text-[var(--verdict-critical)]'
+                  : 'text-[var(--color-ink)]'
+              }`}
+            >
+              {(icap?.disallowed_count ?? 0).toLocaleString()}
+            </div>
+            <div className="font-mono text-[10px] text-[var(--color-muted)] mt-0.5">
+              403 / Blocked
+            </div>
+          </div>
+
+          <div className="px-4 py-3">
+            <div className="flex items-center justify-between gap-1">
+              <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                OpenAPI Spec
+              </span>
+              <CopyButton value={openApiUrl} />
+            </div>
+            <a
+              href="/api/v4/openapi.json"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-1 block font-mono text-xs font-semibold text-[var(--color-accent)] hover:underline truncate"
+            >
+              /api/v4/openapi.json
+            </a>
+            <div className="font-mono text-[10px] text-[var(--color-muted)] mt-0.5">
+              REST v4 &amp; CDR Schema
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Compact Hairline-Divided Collection Inventory Ledger */}
       <section className="g-surface overflow-hidden">

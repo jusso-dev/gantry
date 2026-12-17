@@ -102,12 +102,12 @@ mod tests {
     use gantry_markings::ClassificationDefinition;
     use gantry_models::{
         Alert, AlertAlMetadata, AlertFile, AlertPriority, AlertStatus, AnalysisError,
-        AnalysisResult, ApiKeyRecord, BadlistEntry, BodyFormat, ErrorType, FileInfo, Heuristic,
-        ListEntryType, ListHashes, ListSource, LiveEvent, OntologyFile, OntologyRecord,
-        OntologyService, OntologySubmission, ResultSection, SafelistEntry, ServiceSpec,
-        ServiceStage, Signature, SignatureEntry, SignatureStatus, Submission, SubmissionEvent,
-        SubmissionFile, SubmissionParams, SubmissionState, SubmissionTimes, TagEntry, Verdict,
-        Workflow,
+        AnalysisResult, ApiKeyRecord, BadlistEntry, BodyFormat, CdrPolicy, ErrorType, FileInfo,
+        Heuristic, ListEntryType, ListHashes, ListSource, LiveEvent, OntologyFile, OntologyRecord,
+        OntologyService, OntologySubmission, PolicyAction, ResultSection, SafelistEntry,
+        ServiceSpec, ServiceStage, Signature, SignatureEntry, SignatureStatus, Submission,
+        SubmissionEvent, SubmissionFile, SubmissionParams, SubmissionState, SubmissionTimes,
+        TagEntry, Verdict, Workflow,
     };
     use tempfile::tempdir;
 
@@ -1117,5 +1117,76 @@ mod tests {
         assert_eq!(fields_meta.len(), 10);
         assert!(fields_meta.contains_key("submission"));
         assert!(fields_meta.contains_key("alert"));
+    }
+
+    #[test]
+    fn cdr_policies_crud_seeding_and_default_delete_protection() {
+        let db = Datastore::in_memory().unwrap();
+
+        // Migrations automatically seed all 3 built-in policies
+        let policies = db.list_cdr_policies().unwrap();
+        assert_eq!(policies.len(), 3);
+        let names: Vec<&str> = policies.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"default"));
+        assert!(names.contains(&"strict"));
+        assert!(names.contains(&"permissive"));
+
+        // Second seed call is idempotent (0 newly inserted)
+        assert_eq!(db.seed_default_cdr_policies().unwrap(), 0);
+
+        let strict = db.get_cdr_policy("strict").unwrap().unwrap();
+        assert!(strict.is_builtin);
+        assert_eq!(strict.ooxml.macros, PolicyAction::Disallow);
+        assert_eq!(strict.pdf.javascript, PolicyAction::Disallow);
+
+        // Create and update a custom policy
+        let mut custom = CdrPolicy::preset_default();
+        custom.name = "finance-gateway".to_string();
+        custom.description = "Custom gateway policy".to_string();
+        custom.is_builtin = false;
+        custom.ooxml.macros = PolicyAction::Disallow;
+        custom.pdf.metadata = PolicyAction::Allow;
+        db.put_cdr_policy(&custom).unwrap();
+
+        let fetched = db.get_cdr_policy("finance-gateway").unwrap().unwrap();
+        assert_eq!(fetched.name, "finance-gateway");
+        assert!(!fetched.is_builtin);
+        assert_eq!(fetched.ooxml.macros, PolicyAction::Disallow);
+        assert_eq!(fetched.pdf.metadata, PolicyAction::Allow);
+        assert_eq!(db.list_cdr_policies().unwrap().len(), 4);
+
+        // Update existing custom policy
+        let mut updated = fetched;
+        updated.pdf.external_links = PolicyAction::Disallow;
+        db.put_cdr_policy(&updated).unwrap();
+        assert_eq!(
+            db.get_cdr_policy("finance-gateway")
+                .unwrap()
+                .unwrap()
+                .pdf
+                .external_links,
+            PolicyAction::Disallow
+        );
+
+        // Refuses deleting "default" (case-insensitive)
+        assert!(matches!(
+            db.delete_cdr_policy("default"),
+            Err(StoreError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            db.delete_cdr_policy("DEFAULT"),
+            Err(StoreError::InvalidKey(_))
+        ));
+        assert!(db.get_cdr_policy("default").unwrap().is_some());
+
+        // Custom policy can be deleted; deleting nonexistent returns false
+        assert!(db.delete_cdr_policy("finance-gateway").unwrap());
+        assert!(!db.delete_cdr_policy("finance-gateway").unwrap());
+        assert!(db.get_cdr_policy("finance-gateway").unwrap().is_none());
+
+        // Deleting a non-default builtin and re-seeding restores only the missing preset
+        assert!(db.delete_cdr_policy("permissive").unwrap());
+        assert_eq!(db.seed_default_cdr_policies().unwrap(), 1);
+        assert!(db.get_cdr_policy("permissive").unwrap().is_some());
     }
 }

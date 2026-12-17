@@ -1,36 +1,49 @@
 /* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5
- * Hallmark · genre: modern-minimal · macrostructure: Workbench · theme: custom-warm-iron-rust
+ * Hallmark · genre: modern-minimal · macrostructure: Workbench · theme: glasswall-enterprise-marine
  * design-system: design.md · designed-as-app · nav: N3 · contrast: pass (40–41) · slop: pass (1–58)
  */
 
 :root {
-  /* Light mode — Warm Archival Paper (hue 75° / 50°) */
-  --color-paper: oklch(97% 0.008 75);
-  --color-paper-2: oklch(94.5% 0.010 75);
-  --color-paper-3: oklch(91% 0.011 75);
-  --color-paper-inset: oklch(93% 0.010 75);
-  --color-rule: oklch(84% 0.010 70);
-  --color-rule-strong: oklch(72% 0.010 65);
+  /* Light Executive Mode (Default — inspired by Glasswall Halo & docs.glasswall.com) */
+  --color-paper: oklch(97.6% 0.004 240);
+  --color-paper-2: oklch(99.6% 0.002 240);
+  --color-paper-3: oklch(94.8% 0.008 238);
+  --color-paper-inset: oklch(95.8% 0.006 238);
+  --color-rule: oklch(89.5% 0.010 236);
+  --color-rule-strong: oklch(80% 0.014 236);
 
-  --color-ink: oklch(18% 0.010 50);
-  --color-ink-2: oklch(38% 0.010 50);
-  --color-muted: oklch(48% 0.009 50);
+  --color-ink: oklch(17% 0.025 238);
+  --color-ink-2: oklch(38% 0.020 238);
+  --color-muted: oklch(52% 0.016 236);
 
-  /* Signal Rust-Orange accent (≤ 3% viewport coverage) */
-  --color-accent: oklch(56% 0.180 38);
-  --color-accent-hover: oklch(50% 0.185 38);
-  --color-accent-soft: oklch(56% 0.180 38 / 0.10);
-  --color-accent-ink: oklch(98% 0.005 75);
-  --color-focus: oklch(56% 0.180 38);
+  /* Glasswall Enterprise Marine Blue primary accent */
+  --color-accent: oklch(43% 0.115 240);
+  --color-accent-hover: oklch(37% 0.118 240);
+  --color-accent-soft: oklch(43% 0.115 240 / 0.08);
+  --color-accent-ink: oklch(99% 0.002 240);
+  --color-focus: oklch(46% 0.120 240);
+
+  /* Secondary precision teal highlight for CDR Reconstructed / Safe accents */
+  --color-teal: oklch(62% 0.115 205);
+  --color-teal-soft: oklch(62% 0.115 205 / 0.10);
+  --color-teal-rule: oklch(62% 0.115 205 / 0.34);
+
+  /* Deep Marine Executive Sidebar Rail (Glasswall Halo signature navy rail) */
+  --color-rail-bg: oklch(18% 0.042 238);
+  --color-rail-surface: oklch(24% 0.044 238);
+  --color-rail-rule: oklch(28% 0.040 238);
+  --color-rail-ink: oklch(96% 0.006 230);
+  --color-rail-muted: oklch(71% 0.018 232);
+  --color-rail-accent: oklch(76% 0.115 205);
 
   /* Semantic verdict tokens — instrument-grade, high contrast */
   --verdict-safe: oklch(42% 0.130 152);
   --verdict-safe-bg: oklch(42% 0.130 152 / 0.10);
   --verdict-safe-rule: oklch(42% 0.130 152 / 0.30);
 
-  --verdict-info: oklch(44% 0.075 235);
-  --verdict-info-bg: oklch(44% 0.075 235 / 0.10);
-  --verdict-info-rule: oklch(44% 0.075 235 / 0.28);
+  --verdict-info: oklch(44% 0.095 235);
+  --verdict-info-bg: oklch(44% 0.095 235 / 0.10);
+  --verdict-info-rule: oklch(44% 0.095 235 / 0.28);
 
   --verdict-suspicious: oklch(49% 0.145 70);
   --verdict-suspicious-bg: oklch(54% 0.145 75 / 0.12);
@@ -45,7 +58,7 @@
   --verdict-critical-rule: oklch(43% 0.200 20 / 0.38);
 
   /* TLP Classification tokens */
-  --tlp-clear: oklch(45% 0.010 55);
+  --tlp-clear: oklch(45% 0.014 236);
   --tlp-green: oklch(42% 0.135 152);
   --tlp-amber: oklch(50% 0.150 70);
   --tlp-red: oklch(44% 0.195 22);
@@ -83,31 +96,44 @@
 }
 
 .dark {
-  /* Dark mode — Warm Iron-Charcoal Workbench (hue 45°) */
-  --color-paper: oklch(14% 0.008 45);
-  --color-paper-2: oklch(17.5% 0.009 45);
-  --color-paper-3: oklch(21.5% 0.010 45);
-  --color-paper-inset: oklch(12% 0.008 45);
-  --color-rule: oklch(26% 0.009 45);
-  --color-rule-strong: oklch(35% 0.010 45);
+  /* Midnight Marine Dark Mode (matching docs.glasswall.com dark theme) */
+  --color-paper: oklch(13% 0.022 238);
+  --color-paper-2: oklch(17.5% 0.024 238);
+  --color-paper-3: oklch(22% 0.024 238);
+  --color-paper-inset: oklch(11.5% 0.020 238);
+  --color-rule: oklch(26.5% 0.022 238);
+  --color-rule-strong: oklch(35% 0.024 238);
 
-  --color-ink: oklch(93.5% 0.006 60);
-  --color-ink-2: oklch(73% 0.008 50);
-  --color-muted: oklch(58% 0.008 48);
+  --color-ink: oklch(95% 0.006 230);
+  --color-ink-2: oklch(74% 0.014 236);
+  --color-muted: oklch(60% 0.015 236);
 
-  --color-accent: oklch(68% 0.165 42);
-  --color-accent-hover: oklch(72% 0.165 42);
-  --color-accent-soft: oklch(68% 0.165 42 / 0.14);
-  --color-accent-ink: oklch(14% 0.012 42);
-  --color-focus: oklch(74% 0.165 42);
+  /* Glasswall Precision Teal primary accent */
+  --color-accent: oklch(75% 0.118 205);
+  --color-accent-hover: oklch(80% 0.112 205);
+  --color-accent-soft: oklch(75% 0.118 205 / 0.12);
+  --color-accent-ink: oklch(14% 0.028 238);
+  --color-focus: oklch(75% 0.118 205);
+
+  --color-teal: oklch(75% 0.118 205);
+  --color-teal-soft: oklch(75% 0.118 205 / 0.14);
+  --color-teal-rule: oklch(75% 0.118 205 / 0.36);
+
+  /* Seamless Midnight Marine Rail */
+  --color-rail-bg: oklch(15% 0.026 238);
+  --color-rail-surface: oklch(21.5% 0.026 238);
+  --color-rail-rule: oklch(26.5% 0.022 238);
+  --color-rail-ink: oklch(95% 0.006 230);
+  --color-rail-muted: oklch(64% 0.016 236);
+  --color-rail-accent: oklch(75% 0.118 205);
 
   --verdict-safe: oklch(72% 0.130 152);
   --verdict-safe-bg: oklch(72% 0.130 152 / 0.13);
   --verdict-safe-rule: oklch(72% 0.130 152 / 0.34);
 
-  --verdict-info: oklch(70% 0.065 235);
-  --verdict-info-bg: oklch(70% 0.065 235 / 0.13);
-  --verdict-info-rule: oklch(70% 0.065 235 / 0.30);
+  --verdict-info: oklch(72% 0.085 225);
+  --verdict-info-bg: oklch(72% 0.085 225 / 0.13);
+  --verdict-info-rule: oklch(72% 0.085 225 / 0.30);
 
   --verdict-suspicious: oklch(78% 0.145 75);
   --verdict-suspicious-bg: oklch(78% 0.145 75 / 0.13);
@@ -121,7 +147,7 @@
   --verdict-critical-bg: oklch(64% 0.205 20 / 0.16);
   --verdict-critical-rule: oklch(64% 0.205 20 / 0.44);
 
-  --tlp-clear: oklch(70% 0.008 55);
+  --tlp-clear: oklch(70% 0.010 236);
   --tlp-green: oklch(72% 0.135 152);
   --tlp-amber: oklch(78% 0.145 75);
   --tlp-red: oklch(65% 0.200 22);
