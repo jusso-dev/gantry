@@ -49,10 +49,10 @@ A locked Hallmark design system for Gantry (file triage, CDR sanitization, and m
 - Malicious:  dark `oklch(65% 0.18 25)`  / light `oklch(48% 0.18 25)`
 - Critical:   dark `oklch(60% 0.21 20)`  / light `oklch(44% 0.20 20)`
 
-## Typography (2+1 Rule — Zero Inter, Zero Italic Headers)
-- Display: `Space Grotesk`, weights 500 & 700, `font-style: normal`, tracking `-0.025em`
-- Body:    `IBM Plex Sans`, weights 400, 500, 600, line-height `1.5`
-- Mono:    `IBM Plex Mono`, weights 400, 500, 600 (hashes, scores, hex dumps, YARA, Lucene queries, tabular numerals)
+## Typography (2-Face Modern-Minimal System — Zero Inter, Zero Italic Headers)
+- Display: `Geist`, weights 600 & 700, `font-style: normal`, tracking `-0.025em`
+- Body:    `Geist`, weights 400 & 500, line-height `1.5`
+- Mono:    `Geist Mono`, weights 400, 500, 600 (hashes, scores, hex dumps, YARA, Lucene queries, tabular numerals)
 - All data tables, KPI strips, timestamps, and score cells enforce `font-variant-numeric: tabular-nums`.
 
 ## Spacing & Geometry

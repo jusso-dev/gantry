@@ -190,7 +190,7 @@ export function DashboardPage() {
               to={cell.to}
               className="block px-4 py-3.5 bg-[var(--color-paper-2)] g-row-hover min-w-0"
             >
-              <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] truncate">
+              <div className="text-[11px] font-medium text-[var(--color-muted)] truncate">
                 {cell.label}
               </div>
               <div className="mt-1.5 flex items-baseline gap-1.5 min-w-0">

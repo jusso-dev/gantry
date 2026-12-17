@@ -50,10 +50,10 @@
   --tlp-amber: oklch(50% 0.150 70);
   --tlp-red: oklch(44% 0.195 22);
 
-  /* Typography — 2+1 rule (Space Grotesk + IBM Plex Sans + IBM Plex Mono) */
-  --font-display: "Space Grotesk", ui-sans-serif, sans-serif;
-  --font-body: "IBM Plex Sans", ui-sans-serif, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  /* Typography — Geist + Geist Mono (modern-minimal Swiss clarity) */
+  --font-display: "Geist", ui-sans-serif, sans-serif;
+  --font-body: "Geist", ui-sans-serif, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
 
   /* 4-pt spacing scale */
   --space-3xs: 0.25rem;

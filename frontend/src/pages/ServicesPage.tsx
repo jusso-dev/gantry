@@ -142,15 +142,23 @@ export function ServicesPage() {
             </div>
 
             <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left border-collapse">
+              <table className="w-full table-fixed text-xs text-left border-collapse">
+                <colgroup>
+                  <col className="w-[210px]" />
+                  <col />
+                  <col className="w-[210px]" />
+                  <col className="w-[68px]" />
+                  <col className="w-[68px]" />
+                  <col className="w-[176px]" />
+                </colgroup>
                 <thead>
-                  <tr className="border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    <th className="px-4 py-2 font-medium">Service</th>
-                    <th className="px-4 py-2 font-medium">Description</th>
-                    <th className="px-4 py-2 font-medium">Accepts / Timeout</th>
-                    <th className="px-4 py-2 font-medium text-right">Runs</th>
-                    <th className="px-4 py-2 font-medium text-right">Errors</th>
-                    <th className="px-4 py-2 font-medium text-right">Controls</th>
+                  <tr className="border-b border-[var(--color-rule)] text-[11px] uppercase tracking-[0.04em] text-[var(--color-muted)]">
+                    <th className="px-4 py-2.5 font-medium">Service</th>
+                    <th className="px-4 py-2.5 font-medium">Description</th>
+                    <th className="px-4 py-2.5 font-medium">Accepts / Timeout</th>
+                    <th className="px-4 py-2.5 font-medium text-right">Runs</th>
+                    <th className="px-4 py-2.5 font-medium text-right">Errors</th>
+                    <th className="px-4 py-2.5 font-medium text-right">Controls</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--color-rule)]">

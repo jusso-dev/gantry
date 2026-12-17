@@ -29,7 +29,6 @@ import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 import { useWebSocket } from '../hooks/useWebSocket';
 import type { GlobalWsEvent } from '../api/types';
-import { ClassificationBanner } from './ClassificationBadge';
 
 interface NavSection {
   label: string;
@@ -147,9 +146,6 @@ export function Layout() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--color-paper)] text-[var(--color-ink)] overflow-x-clip">
-      {/* Authoritative 26px Hairline TLP Classification Bar */}
-      <ClassificationBanner classification={user?.classification || 'TLP:CLEAR'} />
-
       {/* Top Command Bar (52px) */}
       <header className="sticky top-0 z-[var(--z-header)] h-[52px] border-b border-[var(--color-rule)] bg-[var(--color-paper)] px-3 lg:px-4 flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2.5 shrink-0">
@@ -190,7 +186,7 @@ export function Layout() {
               value={quickQuery}
               onChange={(e) => setQuickQuery(e.target.value)}
               placeholder="Search hashes, submissions, alerts, YARA…"
-              className="g-input !h-8 !pl-8 !pr-9 text-xs font-mono"
+              className="g-input !h-8 !pl-8 !pr-9 text-xs"
             />
             <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono leading-none rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]">
               /
@@ -203,7 +199,7 @@ export function Layout() {
           <Link
             to="/status"
             title={`Event stream: ${wsStatus}`}
-            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] hover:bg-[var(--color-paper-3)] text-[11px] font-mono whitespace-nowrap transition-colors duration-[var(--dur-short)]"
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] hover:bg-[var(--color-paper-3)] text-xs font-medium whitespace-nowrap transition-colors duration-[var(--dur-short)]"
           >
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${wsMeta.dot}`} />
             <span className={`hidden md:inline ${wsMeta.text}`}>{wsMeta.label}</span>
@@ -340,7 +336,7 @@ export function Layout() {
               return (
                 <div key={section.label} className="space-y-0.5">
                   {!collapsed && (
-                    <div className="px-2.5 pb-1 text-[10px] font-mono font-semibold uppercase tracking-[0.14em] text-[var(--color-muted)]">
+                    <div className="px-2.5 pb-1 text-[11px] font-medium uppercase tracking-[0.06em] text-[var(--color-muted)]">
                       {section.label}
                     </div>
                   )}
