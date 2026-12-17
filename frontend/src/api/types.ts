@@ -1,0 +1,640 @@
+// Strict TypeScript interfaces mirroring gantry-models & gantry/docs/api-contract.md
+
+export interface ApiEnvelope<T> {
+  api_response: T;
+  api_error_message: string;
+  api_server_version: string;
+  api_status_code: number;
+}
+
+export type VerdictKey = 'safe' | 'info' | 'suspicious' | 'malicious' | 'highly_malicious';
+
+export type SubmissionState = 'submitted' | 'completed' | 'error';
+
+export type BodyFormat =
+  | 'TEXT'
+  | 'MEMORY_DUMP'
+  | 'GRAPH_DATA'
+  | 'URL'
+  | 'JSON'
+  | 'KEY_VALUE'
+  | 'PROCESS_TREE'
+  | 'TABLE'
+  | 'IMAGE'
+  | 'MULTI'
+  | 'ORDERED_KEY_VALUE'
+  | 'TIMELINE'
+  | 'DIVIDER'
+  | 'HEX'
+  | string;
+
+export type ServiceStage = 'FILTER' | 'EXTRACT' | 'CORE' | 'SECONDARY' | 'POST';
+
+export type SignatureStatus = 'DEPLOYED' | 'NOISY' | 'DISABLED';
+
+export type AlertPriority = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+
+export type AlertStatus = 'MALICIOUS' | 'NON-MALICIOUS' | 'ASSESS' | 'TRIAGED';
+
+export interface ClassificationDefinition {
+  enforce?: boolean;
+  unrestricted?: string;
+  restricted?: string;
+  levels?: Array<{
+    lvl: number;
+    short_name: string;
+    name: string;
+    aliases?: string[];
+    styles?: { color?: string; banner?: string };
+  }>;
+  levels_map?: Record<string, number>;
+  [key: string]: unknown;
+}
+
+export interface ApiKeyRecord {
+  name?: string;
+  acl: string[];
+  created?: string;
+  last_used?: string;
+}
+
+export interface UserSettings {
+  classification?: string;
+  deep_scan?: boolean;
+  ignore_cache?: boolean;
+  ignore_filtering?: boolean;
+  generate_alert?: boolean;
+  priority?: number;
+  ttl?: number;
+  max_extracted?: number;
+  max_supplementary?: number;
+  theme?: 'dark' | 'light';
+  expand_min_score?: number;
+  submission_view?: 'details' | 'report';
+  [key: string]: unknown;
+}
+
+export interface WhoAmIResponse {
+  username: string;
+  name: string;
+  email?: string;
+  classification: string;
+  roles: string[];
+  is_admin: boolean;
+  is_active: boolean;
+  settings?: UserSettings;
+  classification_definition?: ClassificationDefinition;
+  system_config?: Record<string, unknown>;
+  no_auth?: boolean;
+}
+
+export interface LoginResponse {
+  username: string;
+  privileges: string[];
+  session_duration: number;
+}
+
+export interface User {
+  username: string;
+  name: string;
+  email?: string;
+  classification: string;
+  roles: string[];
+  is_admin: boolean;
+  is_active: boolean;
+  api_keys?: Record<string, ApiKeyRecord>;
+  settings?: UserSettings;
+  groups?: string[];
+  created?: string;
+  last_login?: string;
+}
+
+export interface SubmissionFile {
+  name: string;
+  sha256: string;
+  size: number;
+}
+
+export interface SubmissionParams {
+  classification: string;
+  description: string;
+  submitter?: string;
+  groups?: string[];
+  priority: number;
+  ttl: number;
+  max_extracted?: number;
+  max_supplementary?: number;
+  max_depth?: number;
+  deep_scan: boolean;
+  ignore_cache: boolean;
+  ignore_filtering?: boolean;
+  generate_alert?: boolean;
+  services?: {
+    selected?: string[];
+    excluded?: string[];
+    resubmit?: string[];
+  };
+  service_spec?: Record<string, Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface SubmissionTimes {
+  submitted: string;
+  completed?: string | null;
+}
+
+export interface Submission {
+  sid: string;
+  classification: string;
+  state: SubmissionState;
+  max_score: number;
+  verdict?: VerdictKey | { malicious?: string[]; non_malicious?: string[] };
+  file_count: number;
+  error_count: number;
+  files: SubmissionFile[];
+  params: SubmissionParams;
+  times: SubmissionTimes;
+  results?: string[];
+  errors?: string[];
+  metadata?: Record<string, string>;
+  expiry_ts?: string;
+  from_archive?: boolean;
+}
+
+export interface FileInfo {
+  sha256: string;
+  sha1?: string;
+  md5?: string;
+  ssdeep?: string;
+  tlsh?: string;
+  size: number;
+  file_type?: string;
+  type?: string;
+  mime?: string;
+  magic?: string;
+  entropy?: number;
+  ascii?: string;
+  hex?: string;
+  seen_first?: string;
+  seen_last?: string;
+  seen_count?: number;
+  seen?: { first?: string; last?: string; count?: number };
+  classification?: string;
+  expiry_ts?: string;
+  is_section_image?: boolean;
+}
+
+export interface ExtractedFile {
+  sha256: string;
+  name: string;
+  description?: string;
+  classification?: string;
+  is_section_image?: boolean;
+}
+
+export interface SectionHeuristic {
+  heur_id: string;
+  name: string;
+  score: number;
+  signatures?: Record<string, number>;
+  attack_ids?: string[];
+  attack?: Array<{ attack_id: string; pattern: string; categories: string[] }>;
+  description?: string;
+}
+
+export interface ResultSection {
+  title_text: string;
+  body?: string | null;
+  body_format: BodyFormat;
+  classification?: string;
+  depth?: number;
+  heuristic?: SectionHeuristic | null;
+  tags?: Record<string, string[]>;
+  auto_collapse?: boolean;
+  promote_to?: string | null;
+  subsections?: ResultSection[];
+}
+
+export interface AnalysisResult {
+  key?: string;
+  sha256: string;
+  service_name: string;
+  service_version?: string;
+  service_tool_version?: string;
+  classification?: string;
+  created?: string;
+  expiry_ts?: string;
+  score: number;
+  sections: ResultSection[];
+  extracted?: ExtractedFile[];
+  supplementary?: ExtractedFile[];
+  drop_file?: boolean;
+  temp_submission_data?: Record<string, unknown>;
+  result?: {
+    score: number;
+    sections: ResultSection[];
+  };
+  response?: {
+    service_name: string;
+    service_version?: string;
+    service_tool_version?: string;
+    extracted?: ExtractedFile[];
+    supplementary?: ExtractedFile[];
+  };
+}
+
+export interface AnalysisError {
+  key?: string;
+  sha256: string;
+  service_name: string;
+  service_version?: string;
+  created?: string;
+  error_type?: string;
+  message: string;
+  recoverable?: boolean;
+  classification?: string;
+  response?: {
+    service_name: string;
+    service_version?: string;
+    message: string;
+    status?: string;
+  };
+}
+
+export interface FileTreeNode {
+  sha256: string;
+  name: string[] | string;
+  type?: string;
+  file_type?: string;
+  size: number;
+  score: number;
+  truncated?: boolean;
+  children?: FileTreeNode[] | Record<string, FileTreeNode>;
+}
+
+export interface SummaryAttackItem {
+  attack_id: string;
+  name?: string;
+  pattern?: string;
+  tactics?: string[];
+  categories?: string[];
+}
+
+export interface SummaryHeuristicItem {
+  heur_id: string;
+  name: string;
+  score: number;
+  service_name?: string;
+  attack_ids?: string[];
+}
+
+export interface SubmissionSummary {
+  attack_matrix?: Record<string, Array<[string, string, string] | SummaryAttackItem>> | SummaryAttackItem[];
+  attacks?: SummaryAttackItem[];
+  heuristics?:
+    | Record<string, Array<[string, string] | SummaryHeuristicItem>>
+    | SummaryHeuristicItem[];
+  tags?: Record<string, Record<string, Array<[string, string, boolean?] | string>>> | Record<string, string[]>;
+  map?: Record<string, string[]>;
+  classification?: string;
+  filtered?: boolean;
+  partial?: boolean;
+}
+
+export interface SubmissionFull {
+  submission: Submission;
+  files: Record<string, FileInfo>;
+  results: Record<string, AnalysisResult>;
+  errors: Record<string, AnalysisError>;
+  file_tree: FileTreeNode[];
+  summary: SubmissionSummary;
+}
+
+export interface FileHexLine {
+  offset: number | string;
+  hex: string;
+  ascii: string;
+}
+
+export interface FileHexResponse {
+  sha256: string;
+  offset: number;
+  length: number;
+  total_size: number;
+  hex_lines: FileHexLine[];
+}
+
+export interface FileStringItem {
+  offset: number;
+  encoding: string;
+  value: string;
+}
+
+export interface FileStringsResponse {
+  sha256: string;
+  strings: FileStringItem[];
+}
+
+export interface AlertFile {
+  name: string;
+  sha256: string;
+  sha1?: string;
+  md5?: string;
+  size: number;
+  type?: string;
+  file_type?: string;
+}
+
+export interface AlertAlMetadata {
+  attrib?: string[];
+  av?: string[];
+  behavior?: string[];
+  domain?: string[];
+  domain_dynamic?: string[];
+  domain_static?: string[];
+  ip?: string[];
+  ip_dynamic?: string[];
+  ip_static?: string[];
+  uri?: string[];
+  uri_dynamic?: string[];
+  uri_static?: string[];
+  yara?: string[];
+  attack?: string[];
+  request_end_time?: string;
+  score?: number;
+  detailed?: Record<string, unknown>;
+}
+
+export interface AlertEvent {
+  entity_type?: string;
+  entity_id?: string;
+  entity_name?: string;
+  ts: string;
+  labels?: string[];
+  labels_removed?: string[];
+  status?: string;
+  priority?: string;
+  action?: string;
+  details?: string;
+}
+
+export interface Alert {
+  alert_id: string;
+  sid: string;
+  ts: string;
+  reporting_ts: string;
+  expiry_ts?: string;
+  classification: string;
+  file: AlertFile;
+  score?: number;
+  verdict?: VerdictKey | { malicious?: string[]; non_malicious?: string[] };
+  verdict_malicious?: string[];
+  verdict_non_malicious?: string[];
+  priority?: AlertPriority | null;
+  status?: AlertStatus | null;
+  owner?: string | null;
+  labels: string[];
+  al?: AlertAlMetadata;
+  attack_patterns?: string[];
+  attack_categories?: string[];
+  heuristics?: string[];
+  extended_scan?: string;
+  workflows_completed?: boolean;
+  events?: AlertEvent[];
+  metadata?: Record<string, string>;
+}
+
+export interface AlertStatistics {
+  total: number;
+  by_status: Record<string, number>;
+  by_priority: Record<string, number>;
+  by_verdict: Record<string, number>;
+  top_labels?: Array<{ label: string; count: number }> | Record<string, number>;
+  top_signatures?: Array<{ name: string; count: number }> | Record<string, number>;
+}
+
+export interface ServiceParam {
+  name: string;
+  type: 'bool' | 'int' | 'str' | 'list' | string;
+  default: unknown;
+  value: unknown;
+  list?: string[];
+  hide?: boolean;
+}
+
+export interface ServiceStats {
+  runs?: number;
+  total_runs?: number;
+  errors?: number;
+  avg_duration_ms?: number;
+  last_run?: string;
+}
+
+export interface ServiceSpec {
+  name: string;
+  version: string;
+  description: string;
+  category: string;
+  stage: ServiceStage;
+  enabled: boolean;
+  is_external?: boolean;
+  accepts: string;
+  rejects?: string;
+  timeout: number;
+  default_result_classification?: string;
+  submission_params?: ServiceParam[];
+  config?: Record<string, unknown>;
+  heuristics?: Heuristic[];
+  stats?: ServiceStats;
+}
+
+export interface HeuristicStats {
+  count?: number;
+  min?: number;
+  avg?: number;
+  max?: number;
+  first_hit?: string;
+  last_hit?: string;
+}
+
+export interface Heuristic {
+  heur_id: string;
+  name: string;
+  description: string;
+  filetype: string;
+  score: number;
+  max_score?: number | null;
+  signature_score_map?: Record<string, number>;
+  attack_id?: string[];
+  classification?: string;
+  service_name?: string;
+  stats?: HeuristicStats;
+}
+
+export interface Signature {
+  id: string;
+  signature_id?: string;
+  name: string;
+  source: string;
+  sig_type?: string;
+  type?: string;
+  data: string;
+  status: SignatureStatus;
+  classification?: string;
+  author?: string;
+  description?: string;
+  last_modified?: string;
+  order?: number;
+  stats?: HeuristicStats;
+}
+
+export interface ListSource {
+  name: string;
+  type: 'user' | 'external' | string;
+  reason?: string[];
+  classification?: string;
+}
+
+export interface ListEntry {
+  id: string;
+  entry_type?: 'file' | 'tag' | 'signature';
+  type?: 'file' | 'tag' | 'signature';
+  hashes?: {
+    sha256?: string;
+    sha1?: string;
+    md5?: string;
+    ssdeep?: string;
+    tlsh?: string;
+  };
+  tag?: {
+    type: string;
+    value: string;
+  };
+  signature?: {
+    name: string;
+  };
+  classification?: string;
+  enabled: boolean;
+  added?: string;
+  updated?: string;
+  expiry_ts?: string;
+  sources?: ListSource[];
+}
+
+export interface Workflow {
+  workflow_id: string;
+  id?: string;
+  name: string;
+  query: string;
+  classification?: string;
+  creator?: string;
+  creation_date?: string;
+  last_edit?: string;
+  edited_by?: string;
+  labels: string[];
+  priority?: AlertPriority | '' | null;
+  status?: AlertStatus | '' | null;
+  enabled: boolean;
+  hit_count?: number;
+  first_seen?: string;
+  last_seen?: string;
+  origin?: string;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  offset?: number;
+  rows?: number;
+  facets?: Record<string, Record<string, number> | Array<{ value: string; count: number }>>;
+}
+
+export interface SystemStatusResponse {
+  status: string;
+  version: string;
+  uptime_secs: number;
+  metrics?: Record<string, unknown>;
+  services_summary?: Array<{
+    name: string;
+    stage: string;
+    category?: string;
+    enabled: boolean;
+    version?: string;
+    is_external?: boolean;
+    runs?: number;
+    errors?: number;
+  }>;
+  queue_depth: number;
+  storage_bytes: number;
+  counts: Record<string, number>;
+}
+
+export interface SubmissionWsEvent {
+  type: 'start' | 'result' | 'error' | 'file_extracted' | 'completed';
+  sid: string;
+  sha256?: string;
+  service?: string;
+  score?: number;
+  key?: string;
+  submission?: Submission;
+}
+
+export interface GlobalWsEvent {
+  type: 'submission_created' | 'submission_completed' | 'alert_created' | 'alert_updated' | 'heartbeat';
+  payload?: unknown;
+}
+
+export interface DisarmedElement {
+  code: string;
+  location: string;
+  description: string;
+  severity: 'high' | 'medium' | 'low' | string;
+}
+
+export interface CdrReport {
+  supported: boolean;
+  modified: boolean;
+  engine: string;
+  sanitized_filename: string;
+  mime: string;
+  original_size: number;
+  sanitized_size: number;
+  disarmed_items: DisarmedElement[];
+}
+
+export type SinkKind =
+  | 'cef_syslog'
+  | 'sentinel_webhook'
+  | 'elastic_ecs'
+  | 'generic_webhook'
+  | string;
+
+export interface SinkStatus {
+  id: string;
+  name: string;
+  kind: SinkKind;
+  target: string;
+  min_score: number;
+  enabled: boolean;
+  sent_count: number;
+  error_count: number;
+  last_sent?: string | null;
+  last_error?: string | null;
+}
+
+export interface AddSinkPayload {
+  name: string;
+  kind: SinkKind;
+  target: string;
+  min_score?: number;
+  enabled?: boolean;
+  host?: string;
+  port?: number;
+  protocol?: 'udp' | 'tcp';
+  url?: string;
+  bearer_token?: string;
+  secret_header?: string;
+  index?: string;
+  ndjson_path?: string;
+  api_key?: string;
+}

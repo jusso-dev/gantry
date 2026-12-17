@@ -1,0 +1,100 @@
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use gantry_core::CoreError;
+use gantry_markings::MarkingsError;
+use gantry_models::ApiEnvelope;
+use gantry_store::StoreError;
+use thiserror::Error;
+
+/// Unified HTTP/API error type rendered inside the standard Assemblyline v4 `ApiEnvelope`.
+#[derive(Debug, Error)]
+pub enum ApiError {
+    #[error("{0}")]
+    BadRequest(String),
+
+    #[error("{0}")]
+    Unauthorized(String),
+
+    #[error("{0}")]
+    Forbidden(String),
+
+    #[error("{0}")]
+    NotFound(String),
+
+    #[error("{0}")]
+    Conflict(String),
+
+    #[error("{0}")]
+    PayloadTooLarge(String),
+
+    #[error("{0}")]
+    Internal(String),
+}
+
+impl ApiError {
+    pub fn status_code(&self) -> StatusCode {
+        match self {
+            ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
+            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = self.status_code();
+        let message = self.to_string();
+        if status.is_server_error() {
+            tracing::error!(status = status.as_u16(), error = %message, "API internal error");
+        }
+        let envelope = ApiEnvelope::error(status.as_u16(), message);
+        (status, Json(envelope)).into_response()
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::NotFound(m) => ApiError::NotFound(m),
+            StoreError::InvalidQuery(m)
+            | StoreError::InvalidIndex(m)
+            | StoreError::InvalidKey(m) => ApiError::BadRequest(m),
+            other => ApiError::Internal(other.to_string()),
+        }
+    }
+}
+
+impl From<CoreError> for ApiError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::NotFound(m) => ApiError::NotFound(m),
+            CoreError::InvalidInput(m) | CoreError::Workflow(m) => ApiError::BadRequest(m),
+            CoreError::FileTooLarge { size, max_size } => ApiError::PayloadTooLarge(format!(
+                "File size {size} bytes exceeds maximum allowed {max_size} bytes"
+            )),
+            CoreError::Markings(e) => ApiError::BadRequest(e.to_string()),
+            CoreError::Store(e) => e.into(),
+            other => ApiError::Internal(other.to_string()),
+        }
+    }
+}
+
+impl From<MarkingsError> for ApiError {
+    fn from(err: MarkingsError) -> Self {
+        ApiError::BadRequest(err.to_string())
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(err: serde_json::Error) -> Self {
+        ApiError::BadRequest(format!("Invalid JSON payload: {err}"))
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;

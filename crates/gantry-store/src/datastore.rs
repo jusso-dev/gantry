@@ -1,0 +1,3434 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::time::Duration;
+
+use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use gantry_markings::ClassificationEngine;
+use gantry_models::{
+    Alert, AlertPriority, AlertStatus, AnalysisError, AnalysisResult, ApiKeyRecord, BadlistEntry,
+    ErrorType, FileInfo, Heuristic, ListEntryType, OntologyRecord, SafelistEntry, SearchResult,
+    ServiceSpec, Signature, SignatureStatus, Submission, SubmissionState, User, UserSettings,
+    Workflow,
+};
+use r2d2::{Pool, PooledConnection};
+use r2d2_sqlite::SqliteConnectionManager;
+use rand::RngCore;
+use rusqlite::{params, OptionalExtension, ToSql};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{StoreError, StoreResult};
+use crate::query::{compile_query, compile_sort, FieldDef, FieldType, SqlValue, TableSchema};
+
+/// Authenticated browser/API session record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub token: String,
+    pub username: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Parent-child file relationship edge within a submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionFileEdge {
+    pub sid: String,
+    pub sha256: String,
+    pub parent_sha256: Option<String>,
+    pub name: String,
+    pub depth: u32,
+    #[serde(default)]
+    pub is_supplementary: bool,
+    #[serde(default)]
+    pub result_keys: Vec<String>,
+}
+
+/// Cross-collection hash lookup result (`GET /api/v4/hash_search/{hash}/`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HashSearchResult {
+    pub hash: String,
+    pub sha256: Option<String>,
+    pub files: Vec<FileInfo>,
+    pub badlist: Vec<BadlistEntry>,
+    pub safelist: Vec<SafelistEntry>,
+    pub submissions: Vec<Submission>,
+}
+
+/// Ranked label/signature counter item used in `AlertStatistics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelCount {
+    pub label: String,
+    pub count: u64,
+}
+
+/// Aggregated alert dashboard statistics (`GET /api/v4/alert/statistics/`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AlertStatistics {
+    pub total: u64,
+    pub by_status: BTreeMap<String, u64>,
+    pub by_priority: BTreeMap<String, u64>,
+    pub by_verdict: BTreeMap<String, u64>,
+    pub top_labels: Vec<LabelCount>,
+    pub top_signatures: Vec<LabelCount>,
+}
+
+/// Row counts per datastore table (`GET /api/v4/system/status/`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SystemCounts {
+    pub submissions: u64,
+    pub files: u64,
+    pub results: u64,
+    pub errors: u64,
+    pub alerts: u64,
+    pub workflows: u64,
+    pub services: u64,
+    pub heuristics: u64,
+    pub signatures: u64,
+    pub badlist: u64,
+    pub safelist: u64,
+    pub users: u64,
+    pub sessions: u64,
+    pub ontologies: u64,
+}
+
+/// Summary of expired rows purged by `Datastore::delete_expired`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ExpiryReport {
+    pub submissions: u64,
+    pub files: u64,
+    pub results: u64,
+    pub alerts: u64,
+    pub badlist: u64,
+    pub safelist: u64,
+    pub sessions: u64,
+    pub expired_file_sha256s: Vec<String>,
+}
+
+// ============================================================================
+// Table Schemas for Lucene Query & Sort Compilation
+// ============================================================================
+
+pub static SUBMISSIONS_SCHEMA: TableSchema = TableSchema {
+    index_name: "submission",
+    table: "submissions",
+    default_sort: "created DESC",
+    fulltext_column: "data",
+    fields: &[
+        FieldDef {
+            aliases: &["sid", "id"],
+            column: "sid",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["state"],
+            column: "state",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["max_score", "score"],
+            column: "max_score",
+            field_type: FieldType::Integer,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["verdict"],
+            column: "verdict",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["classification"],
+            column: "classification",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["owner", "submitter", "params.submitter"],
+            column: "owner",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["description", "params.description"],
+            column: "description",
+            field_type: FieldType::Substring,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["created", "submitted", "times.submitted"],
+            column: "created",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["completed", "times.completed"],
+            column: "completed",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["expiry_ts"],
+            column: "expiry_ts",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["file_count"],
+            column: "file_count",
+            field_type: FieldType::Integer,
+            sortable: true,
+        },
+    ],
+};
+
+pub static FILES_SCHEMA: TableSchema = TableSchema {
+    index_name: "file",
+    table: "files",
+    default_sort: "seen_last DESC",
+    fulltext_column: "data",
+    fields: &[
+        FieldDef {
+            aliases: &["sha256", "id"],
+            column: "sha256",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["sha1"],
+            column: "sha1",
+            field_type: FieldType::Keyword,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["md5"],
+            column: "md5",
+            field_type: FieldType::Keyword,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["ssdeep"],
+            column: "ssdeep",
+            field_type: FieldType::Substring,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["type", "file_type"],
+            column: "file_type",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["size"],
+            column: "size",
+            field_type: FieldType::Integer,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["entropy"],
+            column: "entropy",
+            field_type: FieldType::Float,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["classification"],
+            column: "classification",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["seen_first", "seen.first"],
+            column: "seen_first",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["seen_last", "seen.last"],
+            column: "seen_last",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["seen_count", "seen.count"],
+            column: "seen_count",
+            field_type: FieldType::Integer,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["expiry_ts"],
+            column: "expiry_ts",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+    ],
+};
+
+pub static RESULTS_SCHEMA: TableSchema = TableSchema {
+    index_name: "result",
+    table: "results",
+    default_sort: "created DESC",
+    fulltext_column: "data",
+    fields: &[
+        FieldDef {
+            aliases: &["key", "id"],
+            column: "key",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["sha256"],
+            column: "sha256",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["service_name", "service", "response.service_name"],
+            column: "service_name",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["service_version", "version", "response.service_version"],
+            column: "service_version",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["score", "result.score"],
+            column: "score",
+            field_type: FieldType::Integer,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["classification"],
+            column: "classification",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["created"],
+            column: "created",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["expiry_ts"],
+            column: "expiry_ts",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+    ],
+};
+
+pub static ERRORS_SCHEMA: TableSchema = TableSchema {
+    index_name: "error",
+    table: "errors",
+    default_sort: "created DESC",
+    fulltext_column: "data",
+    fields: &[
+        FieldDef {
+            aliases: &["key", "id"],
+            column: "key",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["sha256"],
+            column: "sha256",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["service_name", "service"],
+            column: "service_name",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["error_type", "type"],
+            column: "error_type",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["classification"],
+            column: "classification",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["created"],
+            column: "created",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+    ],
+};
+
+pub static ALERTS_SCHEMA: TableSchema = TableSchema {
+    index_name: "alert",
+    table: "alerts",
+    default_sort: "reporting_ts DESC",
+    fulltext_column: "data",
+    fields: &[
+        FieldDef {
+            aliases: &["alert_id", "id"],
+            column: "alert_id",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["sid"],
+            column: "sid",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["sha256", "file.sha256"],
+            column: "sha256",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["score", "al.score"],
+            column: "score",
+            field_type: FieldType::Integer,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["verdict"],
+            column: "verdict",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["priority"],
+            column: "priority",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["status"],
+            column: "status",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["owner"],
+            column: "owner",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["classification"],
+            column: "classification",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["reporting_ts"],
+            column: "reporting_ts",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["ts"],
+            column: "ts",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["expiry_ts"],
+            column: "expiry_ts",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["labels", "label", "labels_text"],
+            column: "labels_text",
+            field_type: FieldType::TokenList,
+            sortable: false,
+        },
+    ],
+};
+
+pub static WORKFLOWS_SCHEMA: TableSchema = TableSchema {
+    index_name: "workflow",
+    table: "workflows",
+    default_sort: "last_edit DESC",
+    fulltext_column: "data",
+    fields: &[
+        FieldDef {
+            aliases: &["workflow_id", "id"],
+            column: "workflow_id",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["name"],
+            column: "name",
+            field_type: FieldType::Substring,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["enabled"],
+            column: "enabled",
+            field_type: FieldType::Boolean,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["priority"],
+            column: "priority",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["status"],
+            column: "status",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["classification"],
+            column: "classification",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["hit_count"],
+            column: "hit_count",
+            field_type: FieldType::Integer,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["last_edit"],
+            column: "last_edit",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+    ],
+};
+
+pub static HEURISTICS_SCHEMA: TableSchema = TableSchema {
+    index_name: "heuristic",
+    table: "heuristics",
+    default_sort: "heur_id ASC",
+    fulltext_column: "data",
+    fields: &[
+        FieldDef {
+            aliases: &["heur_id", "id"],
+            column: "heur_id",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["service_name", "service"],
+            column: "service_name",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["name"],
+            column: "name",
+            field_type: FieldType::Substring,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["score"],
+            column: "score",
+            field_type: FieldType::Integer,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["classification"],
+            column: "classification",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+    ],
+};
+
+pub static SIGNATURES_SCHEMA: TableSchema = TableSchema {
+    index_name: "signature",
+    table: "signatures",
+    default_sort: "last_modified DESC",
+    fulltext_column: "data",
+    fields: &[
+        FieldDef {
+            aliases: &["id"],
+            column: "id",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["signature_id"],
+            column: "signature_id",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["name"],
+            column: "name",
+            field_type: FieldType::Substring,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["source"],
+            column: "source",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["sig_type", "type"],
+            column: "sig_type",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["status"],
+            column: "status",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["classification"],
+            column: "classification",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["last_modified"],
+            column: "last_modified",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+    ],
+};
+
+pub static BADLIST_SCHEMA: TableSchema = TableSchema {
+    index_name: "badlist",
+    table: "badlist",
+    default_sort: "updated DESC",
+    fulltext_column: "data",
+    fields: &[
+        FieldDef {
+            aliases: &["id"],
+            column: "id",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["entry_type", "type"],
+            column: "entry_type",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["hash_sha256", "sha256", "hashes.sha256"],
+            column: "hash_sha256",
+            field_type: FieldType::Keyword,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["hash_sha1", "sha1", "hashes.sha1"],
+            column: "hash_sha1",
+            field_type: FieldType::Keyword,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["hash_md5", "md5", "hashes.md5"],
+            column: "hash_md5",
+            field_type: FieldType::Keyword,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["tag_type", "tag.type"],
+            column: "tag_type",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["tag_value", "tag.value"],
+            column: "tag_value",
+            field_type: FieldType::Substring,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["enabled"],
+            column: "enabled",
+            field_type: FieldType::Boolean,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["classification"],
+            column: "classification",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["updated"],
+            column: "updated",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["expiry_ts"],
+            column: "expiry_ts",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+    ],
+};
+
+pub static SAFELIST_SCHEMA: TableSchema = TableSchema {
+    index_name: "safelist",
+    table: "safelist",
+    default_sort: "updated DESC",
+    fulltext_column: "data",
+    fields: &[
+        FieldDef {
+            aliases: &["id"],
+            column: "id",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["entry_type", "type"],
+            column: "entry_type",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["hash_sha256", "sha256", "hashes.sha256"],
+            column: "hash_sha256",
+            field_type: FieldType::Keyword,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["hash_sha1", "sha1", "hashes.sha1"],
+            column: "hash_sha1",
+            field_type: FieldType::Keyword,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["hash_md5", "md5", "hashes.md5"],
+            column: "hash_md5",
+            field_type: FieldType::Keyword,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["tag_type", "tag.type"],
+            column: "tag_type",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["tag_value", "tag.value"],
+            column: "tag_value",
+            field_type: FieldType::Substring,
+            sortable: false,
+        },
+        FieldDef {
+            aliases: &["sig_name", "signature.name"],
+            column: "sig_name",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["enabled"],
+            column: "enabled",
+            field_type: FieldType::Boolean,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["classification"],
+            column: "classification",
+            field_type: FieldType::Keyword,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["updated"],
+            column: "updated",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+        FieldDef {
+            aliases: &["expiry_ts"],
+            column: "expiry_ts",
+            field_type: FieldType::Date,
+            sortable: true,
+        },
+    ],
+};
+
+static ALL_SCHEMAS: [&TableSchema; 10] = [
+    &SUBMISSIONS_SCHEMA,
+    &FILES_SCHEMA,
+    &RESULTS_SCHEMA,
+    &ERRORS_SCHEMA,
+    &ALERTS_SCHEMA,
+    &WORKFLOWS_SCHEMA,
+    &HEURISTICS_SCHEMA,
+    &SIGNATURES_SCHEMA,
+    &BADLIST_SCHEMA,
+    &SAFELIST_SCHEMA,
+];
+
+/// All searchable index schemas keyed by canonical index name.
+pub fn all_schemas() -> &'static [&'static TableSchema] {
+    &ALL_SCHEMAS
+}
+
+/// Resolve an index name (singular or plural) to its `TableSchema`.
+pub fn schema_for_index(index: &str) -> Option<&'static TableSchema> {
+    match index.trim().to_ascii_lowercase().as_str() {
+        "submission" | "submissions" => Some(&SUBMISSIONS_SCHEMA),
+        "file" | "files" => Some(&FILES_SCHEMA),
+        "result" | "results" => Some(&RESULTS_SCHEMA),
+        "error" | "errors" => Some(&ERRORS_SCHEMA),
+        "alert" | "alerts" => Some(&ALERTS_SCHEMA),
+        "workflow" | "workflows" => Some(&WORKFLOWS_SCHEMA),
+        "heuristic" | "heuristics" => Some(&HEURISTICS_SCHEMA),
+        "signature" | "signatures" => Some(&SIGNATURES_SCHEMA),
+        "badlist" => Some(&BADLIST_SCHEMA),
+        "safelist" => Some(&SAFELIST_SCHEMA),
+        _ => None,
+    }
+}
+
+/// Export searchable field schemas for `GET /api/v4/search/fields/`.
+pub fn search_fields_metadata() -> BTreeMap<String, Vec<serde_json::Value>> {
+    let mut map = BTreeMap::new();
+    for schema in all_schemas() {
+        let fields = schema
+            .fields
+            .iter()
+            .map(|f| {
+                let kind = match f.field_type {
+                    FieldType::Keyword => "keyword",
+                    FieldType::Substring => "text",
+                    FieldType::TokenList => "list",
+                    FieldType::Integer => "integer",
+                    FieldType::Float => "float",
+                    FieldType::Boolean => "boolean",
+                    FieldType::Date => "date",
+                };
+                serde_json::json!({
+                    "name": f.aliases.first().copied().unwrap_or(f.column),
+                    "column": f.column,
+                    "aliases": f.aliases,
+                    "type": kind,
+                    "sortable": f.sortable,
+                })
+            })
+            .collect();
+        map.insert(schema.index_name.to_string(), fields);
+    }
+    map
+}
+
+// ============================================================================
+// Password & API Key Cryptography Helpers
+// ============================================================================
+
+/// Hash a plaintext password using Argon2id with a random cryptographic salt.
+pub fn hash_password(password: &str) -> StoreResult<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| StoreError::Crypto(format!("argon2 hash failed: {e}")))
+}
+
+/// Verify a plaintext password against a stored Argon2 PHC hash string.
+pub fn verify_password(password: &str, phc_hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(phc_hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+/// Compute a deterministic SHA-256 hex digest for API key storage & lookup.
+pub fn hash_api_key(raw_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_key.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn verify_api_key(raw_key: &str, stored_hash: &str) -> bool {
+    if stored_hash.is_empty() {
+        return false;
+    }
+    if stored_hash.starts_with("$argon2") {
+        return verify_password(raw_key, stored_hash);
+    }
+    let candidate = hash_api_key(raw_key);
+    constant_time_eq(
+        candidate.as_bytes(),
+        stored_hash.to_ascii_lowercase().as_bytes(),
+    ) || constant_time_eq(raw_key.as_bytes(), stored_hash.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+// ============================================================================
+// Datastore Implementation
+// ============================================================================
+
+/// Pooled SQLite datastore for all Gantry collections, tree edges, sessions, and search.
+pub struct Datastore {
+    pool: Pool<SqliteConnectionManager>,
+}
+
+impl Datastore {
+    /// Open (or create) a file-backed SQLite database in WAL mode with `busy_timeout = 5000ms`
+    /// and `foreign_keys = ON`, running idempotent schema migrations.
+    pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let manager = SqliteConnectionManager::file(path).with_init(|conn| {
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA temp_store = MEMORY;",
+            )
+        });
+        let pool = Pool::builder()
+            .max_size(16)
+            .connection_timeout(Duration::from_secs(10))
+            .build(manager)?;
+        let store = Self { pool };
+        store.run_migrations()?;
+        Ok(store)
+    }
+
+    /// Open an in-memory SQLite database (pool size 1 so all queries share the same DB).
+    pub fn in_memory() -> StoreResult<Self> {
+        let manager = SqliteConnectionManager::memory().with_init(|conn| {
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 PRAGMA busy_timeout = 5000;",
+            )
+        });
+        let pool = Pool::builder()
+            .max_size(1)
+            .connection_timeout(Duration::from_secs(10))
+            .build(manager)?;
+        let store = Self { pool };
+        store.run_migrations()?;
+        Ok(store)
+    }
+
+    fn conn(&self) -> StoreResult<PooledConnection<SqliteConnectionManager>> {
+        Ok(self.pool.get()?)
+    }
+
+    /// Execute idempotent schema migrations for all Gantry collections and indexes.
+    pub fn run_migrations(&self) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // Submissions
+    // ------------------------------------------------------------------------
+
+    pub fn put_submission(&self, submission: &Submission) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(submission)?;
+        conn.execute(
+            "INSERT INTO submissions (
+                sid, state, max_score, verdict, classification, owner,
+                description, created, completed, expiry_ts, file_count, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(sid) DO UPDATE SET
+                state = excluded.state,
+                max_score = excluded.max_score,
+                verdict = excluded.verdict,
+                classification = excluded.classification,
+                owner = excluded.owner,
+                description = excluded.description,
+                created = excluded.created,
+                completed = excluded.completed,
+                expiry_ts = excluded.expiry_ts,
+                file_count = excluded.file_count,
+                data = excluded.data",
+            params![
+                submission.sid,
+                submission_state_str(submission.state),
+                submission.max_score,
+                submission.verdict.as_str(),
+                submission.classification,
+                submission.params.submitter,
+                submission.params.description,
+                fmt_dt(submission.times.submitted),
+                submission.times.completed.map(fmt_dt),
+                submission.expiry_ts.map(fmt_dt),
+                i64::from(submission.file_count),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_submission(&self, sid: &str) -> StoreResult<Option<Submission>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM submissions WHERE sid = ?1",
+                params![sid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn delete_submission(&self, sid: &str) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM submission_files WHERE sid = ?1", params![sid])?;
+        tx.execute("DELETE FROM ontologies WHERE sid = ?1", params![sid])?;
+        let deleted = tx.execute("DELETE FROM submissions WHERE sid = ?1", params![sid])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    pub fn search_submissions(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<Submission>> {
+        self.search_typed(
+            &SUBMISSIONS_SCHEMA,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Submission File Tree Edges
+    // ------------------------------------------------------------------------
+
+    pub fn upsert_submission_file_edge(&self, edge: &SubmissionFileEdge) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let parent = edge
+            .parent_sha256
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let sha256 = edge.sha256.to_ascii_lowercase();
+        let result_keys_json = serde_json::to_string(&edge.result_keys)?;
+        conn.execute(
+            "INSERT INTO submission_files (
+                sid, sha256, parent_sha256, name, depth, is_supplementary, result_keys_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(sid, sha256, parent_sha256, name) DO UPDATE SET
+                depth = MIN(submission_files.depth, excluded.depth),
+                is_supplementary = submission_files.is_supplementary AND excluded.is_supplementary,
+                result_keys_json = excluded.result_keys_json",
+            params![
+                edge.sid,
+                sha256,
+                parent,
+                edge.name,
+                i64::from(edge.depth),
+                if edge.is_supplementary { 1i64 } else { 0i64 },
+                result_keys_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Append a result key to all edges matching `(sid, sha256)` (deduplicated).
+    pub fn append_result_key_to_edge(
+        &self,
+        sid: &str,
+        sha256: &str,
+        result_key: &str,
+    ) -> StoreResult<usize> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let sha_lower = sha256.to_ascii_lowercase();
+        let existing: Vec<(String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT parent_sha256, name, result_keys_json
+                 FROM submission_files
+                 WHERE sid = ?1 AND sha256 = ?2",
+            )?;
+            let rows = stmt.query_map(params![sid, sha_lower], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut updated = 0;
+        for (parent, name, keys_json) in existing {
+            let mut keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+            if !keys.iter().any(|k| k == result_key) {
+                keys.push(result_key.to_string());
+                let new_json = serde_json::to_string(&keys)?;
+                tx.execute(
+                    "UPDATE submission_files
+                     SET result_keys_json = ?1
+                     WHERE sid = ?2 AND sha256 = ?3 AND parent_sha256 = ?4 AND name = ?5",
+                    params![new_json, sid, sha_lower, parent, name],
+                )?;
+                updated += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn get_submission_tree_edges(&self, sid: &str) -> StoreResult<Vec<SubmissionFileEdge>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT sid, sha256, parent_sha256, name, depth, is_supplementary, result_keys_json
+             FROM submission_files
+             WHERE sid = ?1
+             ORDER BY depth ASC, name ASC",
+        )?;
+        let rows = stmt.query_map(params![sid], row_to_edge)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_file_parents(&self, sha256: &str) -> StoreResult<Vec<SubmissionFileEdge>> {
+        let conn = self.conn()?;
+        let sha_lower = sha256.to_ascii_lowercase();
+        let mut stmt = conn.prepare(
+            "SELECT sid, sha256, parent_sha256, name, depth, is_supplementary, result_keys_json
+             FROM submission_files
+             WHERE sha256 = ?1 AND parent_sha256 != ''
+             ORDER BY sid DESC",
+        )?;
+        let rows = stmt.query_map(params![sha_lower], row_to_edge)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_file_children(&self, sha256: &str) -> StoreResult<Vec<SubmissionFileEdge>> {
+        let conn = self.conn()?;
+        let sha_lower = sha256.to_ascii_lowercase();
+        let mut stmt = conn.prepare(
+            "SELECT sid, sha256, parent_sha256, name, depth, is_supplementary, result_keys_json
+             FROM submission_files
+             WHERE parent_sha256 = ?1
+             ORDER BY sid DESC, name ASC",
+        )?;
+        let rows = stmt.query_map(params![sha_lower], row_to_edge)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------------
+    // Files
+    // ------------------------------------------------------------------------
+
+    pub fn put_file(&self, file: &FileInfo) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(file)?;
+        conn.execute(
+            "INSERT INTO files (
+                sha256, sha1, md5, ssdeep, file_type, size, entropy,
+                classification, seen_first, seen_last, seen_count, expiry_ts, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(sha256) DO UPDATE SET
+                sha1 = excluded.sha1,
+                md5 = excluded.md5,
+                ssdeep = excluded.ssdeep,
+                file_type = excluded.file_type,
+                size = excluded.size,
+                entropy = excluded.entropy,
+                classification = excluded.classification,
+                seen_first = excluded.seen_first,
+                seen_last = excluded.seen_last,
+                seen_count = excluded.seen_count,
+                expiry_ts = excluded.expiry_ts,
+                data = excluded.data",
+            params![
+                file.sha256.to_ascii_lowercase(),
+                file.sha1.to_ascii_lowercase(),
+                file.md5.to_ascii_lowercase(),
+                file.ssdeep,
+                file.file_type,
+                file.size as i64,
+                file.entropy,
+                file.classification,
+                fmt_dt(file.seen_first),
+                fmt_dt(file.seen_last),
+                file.seen_count as i64,
+                file.expiry_ts.map(fmt_dt),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Save a new `FileInfo` or freshen an existing record (incrementing `seen_count`,
+    /// extending `expiry_ts`, updating `seen_last`, and taking the least restrictive
+    /// classification when `markings` is provided).
+    pub fn save_or_freshen_file(
+        &self,
+        incoming: &FileInfo,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<FileInfo> {
+        let sha_lower = incoming.sha256.to_ascii_lowercase();
+        let merged = if let Some(mut existing) = self.get_file(&sha_lower)? {
+            existing.seen_count = existing.seen_count.saturating_add(1);
+            if incoming.seen_first < existing.seen_first {
+                existing.seen_first = incoming.seen_first;
+            }
+            if incoming.seen_last > existing.seen_last {
+                existing.seen_last = incoming.seen_last;
+            }
+            existing.expiry_ts = match (existing.expiry_ts, incoming.expiry_ts) {
+                (None, _) | (_, None) => None,
+                (Some(a), Some(b)) => Some(a.max(b)),
+            };
+            existing.is_supplementary = existing.is_supplementary && incoming.is_supplementary;
+            if let Some(engine) = markings {
+                if let Ok(min_c) =
+                    engine.min_classification(&existing.classification, &incoming.classification)
+                {
+                    existing.classification = min_c;
+                }
+            }
+            for label in &incoming.labels {
+                if !existing.labels.contains(label) {
+                    existing.labels.push(label.clone());
+                }
+            }
+            existing
+        } else {
+            let mut copy = incoming.clone();
+            copy.sha256 = sha_lower;
+            copy.sha1 = copy.sha1.to_ascii_lowercase();
+            copy.md5 = copy.md5.to_ascii_lowercase();
+            copy
+        };
+
+        self.put_file(&merged)?;
+        Ok(merged)
+    }
+
+    pub fn get_file(&self, sha256: &str) -> StoreResult<Option<FileInfo>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM files WHERE sha256 = ?1",
+                params![sha256.to_ascii_lowercase()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn get_files_batch(&self, sha256s: &[String]) -> StoreResult<BTreeMap<String, FileInfo>> {
+        let mut out = BTreeMap::new();
+        if sha256s.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT data FROM files WHERE sha256 = ?1")?;
+        for sha in sha256s {
+            let key = sha.to_ascii_lowercase();
+            if let Some(data) = stmt
+                .query_row(params![&key], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                let file: FileInfo = serde_json::from_str(&data)?;
+                out.insert(file.sha256.clone(), file);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_file(&self, sha256: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM files WHERE sha256 = ?1",
+            params![sha256.to_ascii_lowercase()],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn search_files(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<FileInfo>> {
+        self.search_typed(
+            &FILES_SCHEMA,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Results
+    // ------------------------------------------------------------------------
+
+    pub fn put_result(&self, result: &AnalysisResult) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(result)?;
+        conn.execute(
+            "INSERT INTO results (
+                key, sha256, service_name, service_version, score,
+                classification, created, expiry_ts, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(key) DO UPDATE SET
+                sha256 = excluded.sha256,
+                service_name = excluded.service_name,
+                service_version = excluded.service_version,
+                score = excluded.score,
+                classification = excluded.classification,
+                created = excluded.created,
+                expiry_ts = excluded.expiry_ts,
+                data = excluded.data",
+            params![
+                result.key,
+                result.sha256.to_ascii_lowercase(),
+                result.service_name,
+                result.service_version,
+                result.score,
+                result.classification,
+                fmt_dt(result.created),
+                result.expiry_ts.map(fmt_dt),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_result(&self, key: &str) -> StoreResult<Option<AnalysisResult>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM results WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn get_results_batch(
+        &self,
+        keys: &[String],
+    ) -> StoreResult<BTreeMap<String, AnalysisResult>> {
+        let mut out = BTreeMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT data FROM results WHERE key = ?1")?;
+        for k in keys {
+            if let Some(data) = stmt
+                .query_row(params![k], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                let res: AnalysisResult = serde_json::from_str(&data)?;
+                out.insert(res.key.clone(), res);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_results_for_sha256(&self, sha256: &str) -> StoreResult<Vec<AnalysisResult>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT data FROM results WHERE sha256 = ?1 ORDER BY score DESC, created DESC",
+        )?;
+        let rows = stmt.query_map(params![sha256.to_ascii_lowercase()], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_result(&self, key: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM results WHERE key = ?1", params![key])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn search_results(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<AnalysisResult>> {
+        self.search_typed(
+            &RESULTS_SCHEMA,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Errors
+    // ------------------------------------------------------------------------
+
+    pub fn put_error(&self, error: &AnalysisError) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(error)?;
+        conn.execute(
+            "INSERT INTO errors (
+                key, sha256, service_name, error_type, classification, created, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(key) DO UPDATE SET
+                sha256 = excluded.sha256,
+                service_name = excluded.service_name,
+                error_type = excluded.error_type,
+                classification = excluded.classification,
+                created = excluded.created,
+                data = excluded.data",
+            params![
+                error.key,
+                error.sha256.to_ascii_lowercase(),
+                error.service_name,
+                error_type_str(error.error_type),
+                error.classification,
+                fmt_dt(error.created),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_error(&self, key: &str) -> StoreResult<Option<AnalysisError>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM errors WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn get_errors_batch(
+        &self,
+        keys: &[String],
+    ) -> StoreResult<BTreeMap<String, AnalysisError>> {
+        let mut out = BTreeMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT data FROM errors WHERE key = ?1")?;
+        for k in keys {
+            if let Some(data) = stmt
+                .query_row(params![k], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                let err: AnalysisError = serde_json::from_str(&data)?;
+                out.insert(err.key.clone(), err);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_errors_for_sha256(&self, sha256: &str) -> StoreResult<Vec<AnalysisError>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT data FROM errors WHERE sha256 = ?1 ORDER BY created DESC")?;
+        let rows = stmt.query_map(params![sha256.to_ascii_lowercase()], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_error(&self, key: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM errors WHERE key = ?1", params![key])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn search_errors(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<AnalysisError>> {
+        self.search_typed(
+            &ERRORS_SCHEMA,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Alerts
+    // ------------------------------------------------------------------------
+
+    pub fn put_alert(&self, alert: &Alert) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(alert)?;
+        let labels_text = format_labels_text(&alert.labels);
+        conn.execute(
+            "INSERT INTO alerts (
+                alert_id, sid, sha256, score, verdict, priority, status, owner,
+                classification, reporting_ts, ts, expiry_ts, labels_text, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(alert_id) DO UPDATE SET
+                sid = excluded.sid,
+                sha256 = excluded.sha256,
+                score = excluded.score,
+                verdict = excluded.verdict,
+                priority = excluded.priority,
+                status = excluded.status,
+                owner = excluded.owner,
+                classification = excluded.classification,
+                reporting_ts = excluded.reporting_ts,
+                ts = excluded.ts,
+                expiry_ts = excluded.expiry_ts,
+                labels_text = excluded.labels_text,
+                data = excluded.data",
+            params![
+                alert.alert_id,
+                alert.sid,
+                alert.file.sha256.to_ascii_lowercase(),
+                alert.score,
+                alert.verdict.as_str(),
+                alert.priority.map(alert_priority_str),
+                alert.status.map(alert_status_str),
+                alert.owner,
+                alert.classification,
+                fmt_dt(alert.reporting_ts),
+                fmt_dt(alert.ts),
+                alert.expiry_ts.map(fmt_dt),
+                labels_text,
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_alert(&self, alert_id: &str) -> StoreResult<Option<Alert>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM alerts WHERE alert_id = ?1",
+                params![alert_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn delete_alert(&self, alert_id: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM alerts WHERE alert_id = ?1", params![alert_id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn search_alerts(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<Alert>> {
+        self.search_typed(
+            &ALERTS_SCHEMA,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    /// Compute dashboard alert statistics (counts by status, priority, verdict, top labels,
+    /// and top signatures/YARA hits), honoring classification clearance if enforced.
+    pub fn alert_statistics(
+        &self,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<AlertStatistics> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT classification, data FROM alerts")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut stats = AlertStatistics::default();
+        let mut label_counts: HashMap<String, u64> = HashMap::new();
+        let mut sig_counts: HashMap<String, u64> = HashMap::new();
+
+        for row in rows {
+            let (c12n, data) = row?;
+            if !is_accessible_row(&c12n, user_classification, markings) {
+                continue;
+            }
+            let alert: Alert = serde_json::from_str(&data)?;
+            stats.total += 1;
+
+            let status_key = alert
+                .status
+                .map(alert_status_str)
+                .unwrap_or("UNASSIGNED")
+                .to_string();
+            *stats.by_status.entry(status_key).or_insert(0) += 1;
+
+            let prio_key = alert
+                .priority
+                .map(alert_priority_str)
+                .unwrap_or("UNASSIGNED")
+                .to_string();
+            *stats.by_priority.entry(prio_key).or_insert(0) += 1;
+
+            *stats
+                .by_verdict
+                .entry(alert.verdict.as_str().to_string())
+                .or_insert(0) += 1;
+
+            for lbl in &alert.labels {
+                *label_counts.entry(lbl.clone()).or_insert(0) += 1;
+            }
+            for sig in alert
+                .al
+                .yara
+                .iter()
+                .chain(alert.al.av.iter())
+                .chain(alert.heuristics.iter())
+            {
+                *sig_counts.entry(sig.clone()).or_insert(0) += 1;
+            }
+        }
+
+        stats.top_labels = top_k_counts(label_counts, 20);
+        stats.top_signatures = top_k_counts(sig_counts, 20);
+        Ok(stats)
+    }
+
+    // ------------------------------------------------------------------------
+    // Workflows
+    // ------------------------------------------------------------------------
+
+    pub fn put_workflow(&self, workflow: &Workflow) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(workflow)?;
+        conn.execute(
+            "INSERT INTO workflows (
+                workflow_id, name, enabled, priority, status,
+                classification, hit_count, last_edit, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(workflow_id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                priority = excluded.priority,
+                status = excluded.status,
+                classification = excluded.classification,
+                hit_count = excluded.hit_count,
+                last_edit = excluded.last_edit,
+                data = excluded.data",
+            params![
+                workflow.workflow_id,
+                workflow.name,
+                if workflow.enabled { 1i64 } else { 0i64 },
+                workflow.priority.map(alert_priority_str),
+                workflow.status.map(alert_status_str),
+                workflow.classification,
+                workflow.hit_count as i64,
+                fmt_dt(workflow.last_edit),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_workflow(&self, workflow_id: &str) -> StoreResult<Option<Workflow>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM workflows WHERE workflow_id = ?1",
+                params![workflow_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn delete_workflow(&self, workflow_id: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM workflows WHERE workflow_id = ?1",
+            params![workflow_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn list_enabled_workflows(&self) -> StoreResult<Vec<Workflow>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT data FROM workflows WHERE enabled = 1 ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn search_workflows(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<Workflow>> {
+        self.search_typed(
+            &WORKFLOWS_SCHEMA,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Services
+    // ------------------------------------------------------------------------
+
+    pub fn put_service(&self, service: &ServiceSpec) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(service)?;
+        conn.execute(
+            "INSERT INTO services (
+                name, stage, category, enabled, is_external, version, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(name) DO UPDATE SET
+                stage = excluded.stage,
+                category = excluded.category,
+                enabled = excluded.enabled,
+                is_external = excluded.is_external,
+                version = excluded.version,
+                data = excluded.data",
+            params![
+                service.name,
+                service.stage.as_str(),
+                service.category,
+                if service.enabled { 1i64 } else { 0i64 },
+                if service.is_external { 1i64 } else { 0i64 },
+                service.version,
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_service(&self, name: &str) -> StoreResult<Option<ServiceSpec>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM services WHERE name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn list_services(&self) -> StoreResult<Vec<ServiceSpec>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT data FROM services ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_service(&self, name: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM services WHERE name = ?1", params![name])?;
+        Ok(deleted > 0)
+    }
+
+    // ------------------------------------------------------------------------
+    // Heuristics
+    // ------------------------------------------------------------------------
+
+    pub fn put_heuristic(&self, heuristic: &Heuristic) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(heuristic)?;
+        conn.execute(
+            "INSERT INTO heuristics (
+                heur_id, service_name, name, score, classification, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(heur_id) DO UPDATE SET
+                service_name = excluded.service_name,
+                name = excluded.name,
+                score = excluded.score,
+                classification = excluded.classification,
+                data = excluded.data",
+            params![
+                heuristic.heur_id,
+                heuristic.service_name,
+                heuristic.name,
+                heuristic.score,
+                heuristic.classification,
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_heuristic(&self, heur_id: &str) -> StoreResult<Option<Heuristic>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM heuristics WHERE heur_id = ?1",
+                params![heur_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn delete_heuristic(&self, heur_id: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM heuristics WHERE heur_id = ?1",
+            params![heur_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn search_heuristics(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<Heuristic>> {
+        self.search_typed(
+            &HEURISTICS_SCHEMA,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Signatures
+    // ------------------------------------------------------------------------
+
+    pub fn put_signature(&self, sig: &Signature) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(sig)?;
+        conn.execute(
+            "INSERT INTO signatures (
+                id, signature_id, name, source, sig_type, status,
+                classification, last_modified, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                signature_id = excluded.signature_id,
+                name = excluded.name,
+                source = excluded.source,
+                sig_type = excluded.sig_type,
+                status = excluded.status,
+                classification = excluded.classification,
+                last_modified = excluded.last_modified,
+                data = excluded.data",
+            params![
+                sig.id,
+                sig.signature_id,
+                sig.name,
+                sig.source,
+                sig.sig_type,
+                signature_status_str(sig.status),
+                sig.classification,
+                fmt_dt(sig.last_modified),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_signature(&self, id: &str) -> StoreResult<Option<Signature>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM signatures WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn delete_signature(&self, id: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM signatures WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Return all `DEPLOYED` signatures (optionally filtered by `sig_type`, e.g. `Some("yara")`).
+    pub fn get_deployed_signatures(&self, sig_type: Option<&str>) -> StoreResult<Vec<Signature>> {
+        let conn = self.conn()?;
+        let mut out = Vec::new();
+        if let Some(st) = sig_type {
+            let mut stmt = conn.prepare(
+                "SELECT data FROM signatures
+                 WHERE status = 'DEPLOYED' AND LOWER(sig_type) = LOWER(?1)
+                 ORDER BY name ASC",
+            )?;
+            let rows = stmt.query_map(params![st], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                out.push(serde_json::from_str(&r?)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT data FROM signatures WHERE status = 'DEPLOYED' ORDER BY name ASC",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                out.push(serde_json::from_str(&r?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn search_signatures(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<Signature>> {
+        self.search_typed(
+            &SIGNATURES_SCHEMA,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Badlist
+    // ------------------------------------------------------------------------
+
+    pub fn put_badlist(&self, entry: &BadlistEntry) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(entry)?;
+        conn.execute(
+            "INSERT INTO badlist (
+                id, entry_type, hash_sha256, hash_sha1, hash_md5,
+                tag_type, tag_value, enabled, classification, updated, expiry_ts, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                entry_type = excluded.entry_type,
+                hash_sha256 = excluded.hash_sha256,
+                hash_sha1 = excluded.hash_sha1,
+                hash_md5 = excluded.hash_md5,
+                tag_type = excluded.tag_type,
+                tag_value = excluded.tag_value,
+                enabled = excluded.enabled,
+                classification = excluded.classification,
+                updated = excluded.updated,
+                expiry_ts = excluded.expiry_ts,
+                data = excluded.data",
+            params![
+                entry.id,
+                list_entry_type_str(entry.entry_type),
+                entry.hashes.sha256.as_deref().map(str::to_ascii_lowercase),
+                entry.hashes.sha1.as_deref().map(str::to_ascii_lowercase),
+                entry.hashes.md5.as_deref().map(str::to_ascii_lowercase),
+                entry.tag.as_ref().map(|t| t.tag_type.as_str()),
+                entry.tag.as_ref().map(|t| t.value.as_str()),
+                if entry.enabled { 1i64 } else { 0i64 },
+                entry.classification,
+                fmt_dt(entry.updated),
+                entry.expiry_ts.map(fmt_dt),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_badlist(&self, id: &str) -> StoreResult<Option<BadlistEntry>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row("SELECT data FROM badlist WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn set_badlist_enabled(&self, id: &str, enabled: bool) -> StoreResult<bool> {
+        let Some(mut entry) = self.get_badlist(id)? else {
+            return Ok(false);
+        };
+        entry.enabled = enabled;
+        entry.updated = Utc::now();
+        self.put_badlist(&entry)?;
+        Ok(true)
+    }
+
+    pub fn delete_badlist(&self, id: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM badlist WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Find an enabled, non-expired file badlist entry matching any of `sha256`, `sha1`, or `md5`.
+    pub fn find_badlist_by_hash(
+        &self,
+        sha256: Option<&str>,
+        sha1: Option<&str>,
+        md5: Option<&str>,
+    ) -> StoreResult<Option<BadlistEntry>> {
+        self.find_list_by_hash("badlist", sha256, sha1, md5)
+    }
+
+    /// Find an enabled, non-expired tag badlist entry matching `(tag_type, value)`.
+    pub fn find_badlist_by_tag(
+        &self,
+        tag_type: &str,
+        value: &str,
+    ) -> StoreResult<Option<BadlistEntry>> {
+        self.find_list_by_tag("badlist", tag_type, value)
+    }
+
+    pub fn search_badlist(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<BadlistEntry>> {
+        self.search_typed(
+            &BADLIST_SCHEMA,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    // ------------------------------------------------------------------------
+    // Safelist
+    // ------------------------------------------------------------------------
+
+    pub fn put_safelist(&self, entry: &SafelistEntry) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(entry)?;
+        conn.execute(
+            "INSERT INTO safelist (
+                id, entry_type, hash_sha256, hash_sha1, hash_md5,
+                tag_type, tag_value, sig_name, enabled, classification, updated, expiry_ts, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                entry_type = excluded.entry_type,
+                hash_sha256 = excluded.hash_sha256,
+                hash_sha1 = excluded.hash_sha1,
+                hash_md5 = excluded.hash_md5,
+                tag_type = excluded.tag_type,
+                tag_value = excluded.tag_value,
+                sig_name = excluded.sig_name,
+                enabled = excluded.enabled,
+                classification = excluded.classification,
+                updated = excluded.updated,
+                expiry_ts = excluded.expiry_ts,
+                data = excluded.data",
+            params![
+                entry.id,
+                list_entry_type_str(entry.entry_type),
+                entry.hashes.sha256.as_deref().map(str::to_ascii_lowercase),
+                entry.hashes.sha1.as_deref().map(str::to_ascii_lowercase),
+                entry.hashes.md5.as_deref().map(str::to_ascii_lowercase),
+                entry.tag.as_ref().map(|t| t.tag_type.as_str()),
+                entry.tag.as_ref().map(|t| t.value.as_str()),
+                entry.signature.as_ref().map(|s| s.name.as_str()),
+                if entry.enabled { 1i64 } else { 0i64 },
+                entry.classification,
+                fmt_dt(entry.updated),
+                entry.expiry_ts.map(fmt_dt),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_safelist(&self, id: &str) -> StoreResult<Option<SafelistEntry>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM safelist WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn set_safelist_enabled(&self, id: &str, enabled: bool) -> StoreResult<bool> {
+        let Some(mut entry) = self.get_safelist(id)? else {
+            return Ok(false);
+        };
+        entry.enabled = enabled;
+        entry.updated = Utc::now();
+        self.put_safelist(&entry)?;
+        Ok(true)
+    }
+
+    pub fn delete_safelist(&self, id: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM safelist WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Find an enabled, non-expired file safelist entry matching any of `sha256`, `sha1`, or `md5`.
+    pub fn find_safelist_by_hash(
+        &self,
+        sha256: Option<&str>,
+        sha1: Option<&str>,
+        md5: Option<&str>,
+    ) -> StoreResult<Option<SafelistEntry>> {
+        self.find_list_by_hash("safelist", sha256, sha1, md5)
+    }
+
+    /// Find an enabled, non-expired tag safelist entry matching `(tag_type, value)`.
+    pub fn find_safelist_by_tag(
+        &self,
+        tag_type: &str,
+        value: &str,
+    ) -> StoreResult<Option<SafelistEntry>> {
+        self.find_list_by_tag("safelist", tag_type, value)
+    }
+
+    /// Find an enabled, non-expired signature safelist entry matching `signature_name`.
+    pub fn find_safelist_by_signature(
+        &self,
+        signature_name: &str,
+    ) -> StoreResult<Option<SafelistEntry>> {
+        let conn = self.conn()?;
+        let now = fmt_dt(Utc::now());
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM safelist
+                 WHERE enabled = 1
+                   AND entry_type = 'signature'
+                   AND sig_name = ?1
+                   AND (expiry_ts IS NULL OR expiry_ts > ?2)
+                 LIMIT 1",
+                params![signature_name, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn search_safelist(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<SafelistEntry>> {
+        self.search_typed(
+            &SAFELIST_SCHEMA,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    fn find_list_by_hash<T: DeserializeOwned>(
+        &self,
+        table: &str,
+        sha256: Option<&str>,
+        sha1: Option<&str>,
+        md5: Option<&str>,
+    ) -> StoreResult<Option<T>> {
+        let mut conds = Vec::new();
+        let mut binds: Vec<SqlValue> = Vec::new();
+        if let Some(s) = sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            conds.push("hash_sha256 = ?");
+            binds.push(SqlValue::Text(s.to_ascii_lowercase()));
+        }
+        if let Some(s) = sha1.map(str::trim).filter(|s| !s.is_empty()) {
+            conds.push("hash_sha1 = ?");
+            binds.push(SqlValue::Text(s.to_ascii_lowercase()));
+        }
+        if let Some(s) = md5.map(str::trim).filter(|s| !s.is_empty()) {
+            conds.push("hash_md5 = ?");
+            binds.push(SqlValue::Text(s.to_ascii_lowercase()));
+        }
+        if conds.is_empty() {
+            return Ok(None);
+        }
+
+        let now = fmt_dt(Utc::now());
+        binds.push(SqlValue::Text(now));
+
+        let sql = format!(
+            "SELECT data FROM {table}
+             WHERE enabled = 1
+               AND ({})
+               AND (expiry_ts IS NULL OR expiry_ts > ?)
+             LIMIT 1",
+            conds.join(" OR ")
+        );
+        let conn = self.conn()?;
+        let param_refs: Vec<&dyn ToSql> = binds.iter().map(|v| v as &dyn ToSql).collect();
+        let data: Option<String> = conn
+            .query_row(&sql, param_refs.as_slice(), |r| r.get(0))
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    fn find_list_by_tag<T: DeserializeOwned>(
+        &self,
+        table: &str,
+        tag_type: &str,
+        value: &str,
+    ) -> StoreResult<Option<T>> {
+        let conn = self.conn()?;
+        let now = fmt_dt(Utc::now());
+        let sql = format!(
+            "SELECT data FROM {table}
+             WHERE enabled = 1
+               AND entry_type = 'tag'
+               AND LOWER(tag_type) = LOWER(?1)
+               AND tag_value = ?2
+               AND (expiry_ts IS NULL OR expiry_ts > ?3)
+             LIMIT 1"
+        );
+        let data: Option<String> = conn
+            .query_row(&sql, params![tag_type, value, now], |r| r.get(0))
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    // ------------------------------------------------------------------------
+    // Users, Auth, Sessions & Seeding
+    // ------------------------------------------------------------------------
+
+    pub fn put_user(&self, user: &User) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(user)?;
+        // Persist password_hash and api_key key_hashes out-of-band because
+        // `gantry_models::User` intentionally marks both `#[serde(skip_serializing)]`.
+        let key_hashes: BTreeMap<String, String> = user
+            .api_keys
+            .iter()
+            .map(|(k, rec)| (k.clone(), rec.key_hash.clone()))
+            .collect();
+        let key_hashes_json = serde_json::to_string(&key_hashes)?;
+
+        conn.execute(
+            "INSERT INTO users (
+                username, is_admin, is_active, classification, created,
+                password_hash, api_key_hashes_json, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(username) DO UPDATE SET
+                is_admin = excluded.is_admin,
+                is_active = excluded.is_active,
+                classification = excluded.classification,
+                created = excluded.created,
+                password_hash = excluded.password_hash,
+                api_key_hashes_json = excluded.api_key_hashes_json,
+                data = excluded.data",
+            params![
+                user.username,
+                if user.is_admin { 1i64 } else { 0i64 },
+                if user.is_active { 1i64 } else { 0i64 },
+                user.classification,
+                fmt_dt(user.created),
+                user.password_hash,
+                key_hashes_json,
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_user(&self, username: &str) -> StoreResult<Option<User>> {
+        let conn = self.conn()?;
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT data, password_hash, api_key_hashes_json
+                 FROM users WHERE username = ?1",
+                params![username],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(d, ph, kh)| hydrate_user(&d, ph, &kh)).transpose()
+    }
+
+    pub fn list_users(&self) -> StoreResult<Vec<User>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT data, password_hash, api_key_hashes_json FROM users ORDER BY username ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (d, ph, kh) = r?;
+            out.push(hydrate_user(&d, ph, &kh)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_user(&self, username: &str) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM sessions WHERE username = ?1",
+            params![username],
+        )?;
+        let deleted = tx.execute("DELETE FROM users WHERE username = ?1", params![username])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    /// Look up an active user by raw API key (supporting both SHA-256 and Argon2 stored hashes).
+    pub fn find_user_by_api_key(&self, raw_key: &str) -> StoreResult<Option<(User, ApiKeyRecord)>> {
+        if raw_key.trim().is_empty() {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        for user in self.list_users()? {
+            if !user.is_active {
+                continue;
+            }
+            for rec in user.api_keys.values() {
+                if rec.expiry_ts.is_some_and(|exp| exp <= now) {
+                    continue;
+                }
+                if verify_api_key(raw_key, &rec.key_hash) {
+                    return Ok(Some((user.clone(), rec.clone())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Look up a specific active user by username and raw API key.
+    pub fn find_user_by_username_and_api_key(
+        &self,
+        username: &str,
+        raw_key: &str,
+    ) -> StoreResult<Option<(User, ApiKeyRecord)>> {
+        let Some(user) = self.get_user(username)? else {
+            return Ok(None);
+        };
+        if !user.is_active {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        for rec in user.api_keys.values() {
+            if rec.expiry_ts.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            if verify_api_key(raw_key, &rec.key_hash) {
+                return Ok(Some((user.clone(), rec.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Idempotently seed the default `admin` account with an Argon2id-hashed password.
+    /// Returns `Ok(true)` if the admin account was created, or `Ok(false)` if it already exists.
+    pub fn seed_default_admin(&self, password: &str, classification: &str) -> StoreResult<bool> {
+        if self.get_user("admin")?.is_some() {
+            return Ok(false);
+        }
+
+        let password_hash = hash_password(password)?;
+        let admin = User {
+            username: "admin".to_string(),
+            name: "Administrator".to_string(),
+            email: Some("admin@gantry.local".to_string()),
+            classification: classification.to_string(),
+            roles: vec![
+                "administration".to_string(),
+                "submission_create".to_string(),
+                "submission_view".to_string(),
+                "submission_manage".to_string(),
+                "submission_delete".to_string(),
+                "alert_view".to_string(),
+                "alert_manage".to_string(),
+                "signature_view".to_string(),
+                "signature_manage".to_string(),
+                "badlist_view".to_string(),
+                "badlist_manage".to_string(),
+                "safelist_view".to_string(),
+                "safelist_manage".to_string(),
+                "workflow_view".to_string(),
+                "workflow_manage".to_string(),
+                "file_detail".to_string(),
+                "file_download".to_string(),
+            ],
+            is_admin: true,
+            is_active: true,
+            password_hash,
+            api_keys: BTreeMap::new(),
+            settings: UserSettings {
+                classification: classification.to_string(),
+                ..UserSettings::default()
+            },
+            groups: vec!["ADMINS".to_string()],
+            created: Utc::now(),
+            last_login: None,
+        };
+
+        self.put_user(&admin)?;
+        Ok(true)
+    }
+
+    // ------------------------------------------------------------------------
+    // Sessions
+    // ------------------------------------------------------------------------
+
+    pub fn create_session(&self, username: &str, ttl_secs: i64) -> StoreResult<Session> {
+        let now = Utc::now();
+        let session = Session {
+            token: generate_session_token(),
+            username: username.to_string(),
+            created_at: now,
+            expires_at: now + ChronoDuration::seconds(ttl_secs.max(1)),
+        };
+        self.put_session(&session)?;
+        Ok(session)
+    }
+
+    pub fn put_session(&self, session: &Session) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO sessions (token, username, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(token) DO UPDATE SET
+                username = excluded.username,
+                created_at = excluded.created_at,
+                expires_at = excluded.expires_at",
+            params![
+                session.token,
+                session.username,
+                fmt_dt(session.created_at),
+                fmt_dt(session.expires_at),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetch an active (non-expired) session by token. Returns `None` if missing or expired.
+    pub fn get_session(&self, token: &str) -> StoreResult<Option<Session>> {
+        let conn = self.conn()?;
+        let row: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT token, username, created_at, expires_at
+                 FROM sessions WHERE token = ?1",
+                params![token],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((tok, username, created_s, expires_s)) = row else {
+            return Ok(None);
+        };
+        let created_at = parse_dt(&created_s)?;
+        let expires_at = parse_dt(&expires_s)?;
+        if expires_at <= Utc::now() {
+            let _ = conn.execute("DELETE FROM sessions WHERE token = ?1", params![&tok]);
+            return Ok(None);
+        }
+        Ok(Some(Session {
+            token: tok,
+            username,
+            created_at,
+            expires_at,
+        }))
+    }
+
+    pub fn delete_session(&self, token: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM sessions WHERE token = ?1", params![token])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn purge_expired_sessions(&self, now: DateTime<Utc>) -> StoreResult<u64> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM sessions WHERE expires_at <= ?1",
+            params![fmt_dt(now)],
+        )?;
+        Ok(deleted as u64)
+    }
+
+    // ------------------------------------------------------------------------
+    // Ontologies
+    // ------------------------------------------------------------------------
+
+    pub fn put_ontology(&self, key: &str, record: &OntologyRecord) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(record)?;
+        conn.execute(
+            "INSERT INTO ontologies (key, sid, sha256, service_name, classification, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(key) DO UPDATE SET
+                sid = excluded.sid,
+                sha256 = excluded.sha256,
+                service_name = excluded.service_name,
+                classification = excluded.classification,
+                data = excluded.data",
+            params![
+                key,
+                record.submission.sid,
+                record.file.sha256.to_ascii_lowercase(),
+                record.service.name,
+                record.classification,
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_ontology(&self, key: &str) -> StoreResult<Option<OntologyRecord>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM ontologies WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn get_ontologies_for_submission(&self, sid: &str) -> StoreResult<Vec<OntologyRecord>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT data FROM ontologies WHERE sid = ?1 ORDER BY key ASC")?;
+        let rows = stmt.query_map(params![sid], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------------
+    // Unified Search, Hash Search, System Counts & Expiry Housekeeping
+    // ------------------------------------------------------------------------
+
+    /// Unified search across any named collection or `"all"`, enforcing classification
+    /// accessibility when `user_classification` and `markings` are provided.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_index(
+        &self,
+        index: &str,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<serde_json::Value>> {
+        let normalized = index.trim().to_ascii_lowercase();
+        if normalized == "all" {
+            return self.search_all_indexes(query, offset, rows, user_classification, markings);
+        }
+        let schema = schema_for_index(&normalized)
+            .ok_or_else(|| StoreError::InvalidIndex(format!("unknown search index: {index:?}")))?;
+        self.search_typed(
+            schema,
+            query,
+            offset,
+            rows,
+            sort,
+            user_classification,
+            markings,
+        )
+    }
+
+    fn search_all_indexes(
+        &self,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<serde_json::Value>> {
+        let target_schemas: &[&TableSchema] = &[
+            &SUBMISSIONS_SCHEMA,
+            &FILES_SCHEMA,
+            &ALERTS_SCHEMA,
+            &SIGNATURES_SCHEMA,
+            &HEURISTICS_SCHEMA,
+            &BADLIST_SCHEMA,
+            &SAFELIST_SCHEMA,
+            &WORKFLOWS_SCHEMA,
+        ];
+
+        let mut all_items: Vec<serde_json::Value> = Vec::new();
+        let mut index_facets: BTreeMap<String, u64> = BTreeMap::new();
+        let mut total = 0u64;
+
+        let cap = (offset.saturating_add(rows)).max(50);
+        for schema in target_schemas {
+            let res: SearchResult<serde_json::Value> =
+                match self.search_typed(schema, query, 0, cap, None, user_classification, markings)
+                {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+            index_facets.insert(schema.index_name.to_string(), res.total);
+            total = total.saturating_add(res.total);
+            for mut item in res.items {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert(
+                        "_index".to_string(),
+                        serde_json::Value::String(schema.index_name.to_string()),
+                    );
+                }
+                all_items.push(item);
+            }
+        }
+
+        let start = (offset as usize).min(all_items.len());
+        let end = start.saturating_add(rows as usize).min(all_items.len());
+        let page = all_items[start..end].to_vec();
+
+        let mut facets = BTreeMap::new();
+        facets.insert("index".to_string(), index_facets);
+
+        Ok(SearchResult {
+            items: page,
+            total,
+            offset,
+            rows,
+            facets,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_typed<T: DeserializeOwned>(
+        &self,
+        schema: &TableSchema,
+        query: &str,
+        offset: u64,
+        rows: u64,
+        sort: Option<&str>,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<SearchResult<T>> {
+        let compiled = compile_query(query, schema)?;
+        let order_by = compile_sort(sort, schema);
+        let conn = self.conn()?;
+
+        let enforce_c12n =
+            user_classification.is_some() && markings.is_some_and(ClassificationEngine::enforce);
+
+        let param_refs: Vec<&dyn ToSql> = compiled.params.iter().map(|p| p as &dyn ToSql).collect();
+
+        if !enforce_c12n {
+            // Fast SQL-level COUNT + LIMIT/OFFSET path.
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM {} WHERE {}",
+                schema.table, compiled.where_sql
+            );
+            let total: i64 = conn.query_row(&count_sql, param_refs.as_slice(), |row| row.get(0))?;
+
+            let mut items = Vec::new();
+            if rows > 0 {
+                let data_sql = format!(
+                    "SELECT data FROM {} WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
+                    schema.table, compiled.where_sql, order_by
+                );
+                let mut all_params = compiled.params;
+                all_params.push(SqlValue::Integer(rows as i64));
+                all_params.push(SqlValue::Integer(offset as i64));
+                let refs: Vec<&dyn ToSql> = all_params.iter().map(|p| p as &dyn ToSql).collect();
+
+                let mut stmt = conn.prepare(&data_sql)?;
+                let mapped = stmt.query_map(refs.as_slice(), |row| row.get::<_, String>(0))?;
+                for r in mapped {
+                    items.push(serde_json::from_str(&r?)?);
+                }
+            }
+
+            return Ok(SearchResult {
+                items,
+                total: total.max(0) as u64,
+                offset,
+                rows,
+                facets: BTreeMap::new(),
+            });
+        }
+
+        // Enforced classification filtering path: evaluate `ClassificationEngine::is_accessible`
+        // per row so `total`, `offset`, and `rows` are 100% exact without leaking inaccessible docs.
+        let sql = format!(
+            "SELECT classification, data FROM {} WHERE {} ORDER BY {}",
+            schema.table, compiled.where_sql, order_by
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mapped = stmt.query_map(param_refs.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut total = 0u64;
+        let mut items = Vec::new();
+        let end = offset.saturating_add(rows);
+
+        for r in mapped {
+            let (c12n, data) = r?;
+            if !is_accessible_row(&c12n, user_classification, markings) {
+                continue;
+            }
+            if total >= offset && total < end {
+                items.push(serde_json::from_str(&data)?);
+            }
+            total += 1;
+        }
+
+        Ok(SearchResult {
+            items,
+            total,
+            offset,
+            rows,
+            facets: BTreeMap::new(),
+        })
+    }
+
+    /// Cross-collection hash lookup across `files`, `badlist`, `safelist`, and `submissions`.
+    pub fn hash_search(
+        &self,
+        hash: &str,
+        user_classification: Option<&str>,
+        markings: Option<&ClassificationEngine>,
+    ) -> StoreResult<HashSearchResult> {
+        let norm = hash.trim().to_ascii_lowercase();
+        let conn = self.conn()?;
+
+        // 1. Files matching sha256, sha1, or md5
+        let mut files = Vec::new();
+        let mut resolved_sha256s = BTreeSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT classification, data FROM files
+                 WHERE sha256 = ?1 OR sha1 = ?1 OR md5 = ?1",
+            )?;
+            let rows = stmt.query_map(params![&norm], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (c12n, data) = r?;
+                if !is_accessible_row(&c12n, user_classification, markings) {
+                    continue;
+                }
+                let f: FileInfo = serde_json::from_str(&data)?;
+                resolved_sha256s.insert(f.sha256.to_ascii_lowercase());
+                files.push(f);
+            }
+        }
+        if norm.len() == 64 && norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            resolved_sha256s.insert(norm.clone());
+        }
+
+        // 2. Badlist entries matching hash or id
+        let mut badlist = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT classification, data FROM badlist
+                 WHERE id = ?1 OR hash_sha256 = ?1 OR hash_sha1 = ?1 OR hash_md5 = ?1",
+            )?;
+            let rows = stmt.query_map(params![&norm], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (c12n, data) = r?;
+                if is_accessible_row(&c12n, user_classification, markings) {
+                    badlist.push(serde_json::from_str(&data)?);
+                }
+            }
+        }
+
+        // 3. Safelist entries matching hash or id
+        let mut safelist = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT classification, data FROM safelist
+                 WHERE id = ?1 OR hash_sha256 = ?1 OR hash_sha1 = ?1 OR hash_md5 = ?1",
+            )?;
+            let rows = stmt.query_map(params![&norm], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for r in rows {
+                let (c12n, data) = r?;
+                if is_accessible_row(&c12n, user_classification, markings) {
+                    safelist.push(serde_json::from_str(&data)?);
+                }
+            }
+        }
+
+        // 4. Submissions referencing any resolved sha256 (via submission_files OR root submission JSON)
+        let mut seen_sids = BTreeSet::new();
+        let mut submissions = Vec::new();
+        for sha in &resolved_sha256s {
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT s.sid, s.classification, s.data
+                     FROM submissions s
+                     INNER JOIN submission_files sf ON sf.sid = s.sid
+                     WHERE sf.sha256 = ?1
+                     ORDER BY s.created DESC",
+                )?;
+                let rows = stmt.query_map(params![sha], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for r in rows {
+                    let (sid, c12n, data) = r?;
+                    if seen_sids.insert(sid)
+                        && is_accessible_row(&c12n, user_classification, markings)
+                    {
+                        submissions.push(serde_json::from_str(&data)?);
+                    }
+                }
+            }
+            {
+                let like_pattern = format!("%{sha}%");
+                let mut stmt = conn.prepare(
+                    "SELECT sid, classification, data FROM submissions
+                     WHERE LOWER(data) LIKE ?1
+                     ORDER BY created DESC",
+                )?;
+                let rows = stmt.query_map(params![like_pattern], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for r in rows {
+                    let (sid, c12n, data) = r?;
+                    if seen_sids.insert(sid)
+                        && is_accessible_row(&c12n, user_classification, markings)
+                    {
+                        submissions.push(serde_json::from_str(&data)?);
+                    }
+                }
+            }
+        }
+
+        let primary_sha256 = files
+            .first()
+            .map(|f| f.sha256.clone())
+            .or_else(|| resolved_sha256s.iter().next().cloned());
+
+        Ok(HashSearchResult {
+            hash: norm,
+            sha256: primary_sha256,
+            files,
+            badlist,
+            safelist,
+            submissions,
+        })
+    }
+
+    /// Return row counts across all core tables.
+    pub fn system_counts(&self) -> StoreResult<SystemCounts> {
+        let conn = self.conn()?;
+        let count_table = |tbl: &str| -> StoreResult<u64> {
+            let n: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))?;
+            Ok(n.max(0) as u64)
+        };
+        Ok(SystemCounts {
+            submissions: count_table("submissions")?,
+            files: count_table("files")?,
+            results: count_table("results")?,
+            errors: count_table("errors")?,
+            alerts: count_table("alerts")?,
+            workflows: count_table("workflows")?,
+            services: count_table("services")?,
+            heuristics: count_table("heuristics")?,
+            signatures: count_table("signatures")?,
+            badlist: count_table("badlist")?,
+            safelist: count_table("safelist")?,
+            users: count_table("users")?,
+            sessions: count_table("sessions")?,
+            ontologies: count_table("ontologies")?,
+        })
+    }
+
+    /// Delete all expired records (`expiry_ts <= now`) across submissions, files, results,
+    /// alerts, badlist, safelist, and expired sessions.
+    pub fn delete_expired(&self, now: DateTime<Utc>) -> StoreResult<ExpiryReport> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let now_s = fmt_dt(now);
+
+        // Collect expired submission IDs so we also clean up submission_files & ontologies.
+        let expired_sids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT sid FROM submissions WHERE expiry_ts IS NOT NULL AND expiry_ts <= ?1",
+            )?;
+            let rows = stmt.query_map(params![&now_s], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for sid in &expired_sids {
+            tx.execute("DELETE FROM submission_files WHERE sid = ?1", params![sid])?;
+            tx.execute("DELETE FROM ontologies WHERE sid = ?1", params![sid])?;
+        }
+        let submissions = tx.execute(
+            "DELETE FROM submissions WHERE expiry_ts IS NOT NULL AND expiry_ts <= ?1",
+            params![&now_s],
+        )? as u64;
+
+        // Collect expired file SHA-256s so callers can remove blobs from the filestore too.
+        let expired_file_sha256s: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT sha256 FROM files WHERE expiry_ts IS NOT NULL AND expiry_ts <= ?1",
+            )?;
+            let rows = stmt.query_map(params![&now_s], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let files = tx.execute(
+            "DELETE FROM files WHERE expiry_ts IS NOT NULL AND expiry_ts <= ?1",
+            params![&now_s],
+        )? as u64;
+
+        let results = tx.execute(
+            "DELETE FROM results WHERE expiry_ts IS NOT NULL AND expiry_ts <= ?1",
+            params![&now_s],
+        )? as u64;
+
+        let alerts = tx.execute(
+            "DELETE FROM alerts WHERE expiry_ts IS NOT NULL AND expiry_ts <= ?1",
+            params![&now_s],
+        )? as u64;
+
+        let badlist = tx.execute(
+            "DELETE FROM badlist WHERE expiry_ts IS NOT NULL AND expiry_ts <= ?1",
+            params![&now_s],
+        )? as u64;
+
+        let safelist = tx.execute(
+            "DELETE FROM safelist WHERE expiry_ts IS NOT NULL AND expiry_ts <= ?1",
+            params![&now_s],
+        )? as u64;
+
+        let sessions = tx.execute(
+            "DELETE FROM sessions WHERE expires_at <= ?1",
+            params![&now_s],
+        )? as u64;
+
+        tx.commit()?;
+
+        Ok(ExpiryReport {
+            submissions,
+            files,
+            results,
+            alerts,
+            badlist,
+            safelist,
+            sessions,
+            expired_file_sha256s,
+        })
+    }
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+fn fmt_dt(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+fn parse_dt(s: &str) -> StoreResult<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| StoreError::InvalidQuery(format!("invalid stored timestamp {s:?}: {e}")))
+}
+
+fn hydrate_user(data: &str, password_hash: String, key_hashes_json: &str) -> StoreResult<User> {
+    let mut user: User = serde_json::from_str(data)?;
+    user.password_hash = password_hash;
+    let key_hashes: BTreeMap<String, String> =
+        serde_json::from_str(key_hashes_json).unwrap_or_default();
+    for (name, rec) in &mut user.api_keys {
+        if let Some(h) = key_hashes.get(name) {
+            rec.key_hash = h.clone();
+        }
+    }
+    Ok(user)
+}
+
+fn is_accessible_row(
+    doc_classification: &str,
+    user_classification: Option<&str>,
+    markings: Option<&ClassificationEngine>,
+) -> bool {
+    let (Some(user_c), Some(engine)) = (user_classification, markings) else {
+        return true;
+    };
+    if !engine.enforce() {
+        return true;
+    }
+    engine
+        .is_accessible(user_c, doc_classification)
+        .unwrap_or(false)
+}
+
+fn format_labels_text(labels: &[String]) -> String {
+    if labels.is_empty() {
+        String::new()
+    } else {
+        format!(" {} ", labels.join(" "))
+    }
+}
+
+fn top_k_counts(counts: HashMap<String, u64>, k: usize) -> Vec<LabelCount> {
+    let mut vec: Vec<LabelCount> = counts
+        .into_iter()
+        .map(|(label, count)| LabelCount { label, count })
+        .collect();
+    vec.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+    vec.truncate(k);
+    vec
+}
+
+fn row_to_edge(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubmissionFileEdge> {
+    let parent_raw: String = row.get(2)?;
+    let keys_json: String = row.get(6)?;
+    let result_keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
+    Ok(SubmissionFileEdge {
+        sid: row.get(0)?,
+        sha256: row.get(1)?,
+        parent_sha256: if parent_raw.is_empty() {
+            None
+        } else {
+            Some(parent_raw)
+        },
+        name: row.get(3)?,
+        depth: row.get::<_, i64>(4)?.max(0) as u32,
+        is_supplementary: row.get::<_, i64>(5)? != 0,
+        result_keys,
+    })
+}
+
+fn submission_state_str(state: SubmissionState) -> &'static str {
+    match state {
+        SubmissionState::Submitted => "submitted",
+        SubmissionState::Completed => "completed",
+        SubmissionState::Error => "error",
+    }
+}
+
+fn error_type_str(err_type: ErrorType) -> &'static str {
+    match err_type {
+        ErrorType::Unknown => "UNKNOWN",
+        ErrorType::Exception => "EXCEPTION",
+        ErrorType::MaxDepthReached => "MAX_DEPTH_REACHED",
+        ErrorType::MaxFilesReached => "MAX_FILES_REACHED",
+        ErrorType::MaxRetryReached => "MAX_RETRY_REACHED",
+        ErrorType::ServiceBusy => "SERVICE_BUSY",
+        ErrorType::ServiceDown => "SERVICE_DOWN",
+        ErrorType::TaskPreempted => "TASK_PREEMPTED",
+    }
+}
+
+fn alert_priority_str(p: AlertPriority) -> &'static str {
+    match p {
+        AlertPriority::Low => "LOW",
+        AlertPriority::Medium => "MEDIUM",
+        AlertPriority::High => "HIGH",
+        AlertPriority::Critical => "CRITICAL",
+    }
+}
+
+fn alert_status_str(s: AlertStatus) -> &'static str {
+    match s {
+        AlertStatus::Malicious => "MALICIOUS",
+        AlertStatus::NonMalicious => "NON-MALICIOUS",
+        AlertStatus::Assess => "ASSESS",
+        AlertStatus::Triaged => "TRIAGED",
+    }
+}
+
+fn signature_status_str(s: SignatureStatus) -> &'static str {
+    match s {
+        SignatureStatus::Deployed => "DEPLOYED",
+        SignatureStatus::Noisy => "NOISY",
+        SignatureStatus::Disabled => "DISABLED",
+    }
+}
+
+fn list_entry_type_str(t: ListEntryType) -> &'static str {
+    match t {
+        ListEntryType::File => "file",
+        ListEntryType::Tag => "tag",
+        ListEntryType::Signature => "signature",
+    }
+}
+
+// ============================================================================
+// SQLite Schema Migration
+// ============================================================================
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS submissions (
+    sid TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    max_score INTEGER NOT NULL,
+    verdict TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    description TEXT NOT NULL,
+    created TEXT NOT NULL,
+    completed TEXT,
+    expiry_ts TEXT,
+    file_count INTEGER NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_submissions_created ON submissions(created);
+CREATE INDEX IF NOT EXISTS idx_submissions_state ON submissions(state);
+CREATE INDEX IF NOT EXISTS idx_submissions_max_score ON submissions(max_score);
+CREATE INDEX IF NOT EXISTS idx_submissions_verdict ON submissions(verdict);
+CREATE INDEX IF NOT EXISTS idx_submissions_owner ON submissions(owner);
+CREATE INDEX IF NOT EXISTS idx_submissions_expiry ON submissions(expiry_ts);
+
+CREATE TABLE IF NOT EXISTS files (
+    sha256 TEXT PRIMARY KEY,
+    sha1 TEXT NOT NULL,
+    md5 TEXT NOT NULL,
+    ssdeep TEXT NOT NULL,
+    file_type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    entropy REAL NOT NULL,
+    classification TEXT NOT NULL,
+    seen_first TEXT NOT NULL,
+    seen_last TEXT NOT NULL,
+    seen_count INTEGER NOT NULL,
+    expiry_ts TEXT,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_files_sha1 ON files(sha1);
+CREATE INDEX IF NOT EXISTS idx_files_md5 ON files(md5);
+CREATE INDEX IF NOT EXISTS idx_files_type ON files(file_type);
+CREATE INDEX IF NOT EXISTS idx_files_seen_last ON files(seen_last);
+CREATE INDEX IF NOT EXISTS idx_files_expiry ON files(expiry_ts);
+
+CREATE TABLE IF NOT EXISTS results (
+    key TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    service_name TEXT NOT NULL,
+    service_version TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    classification TEXT NOT NULL,
+    created TEXT NOT NULL,
+    expiry_ts TEXT,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_results_sha256 ON results(sha256);
+CREATE INDEX IF NOT EXISTS idx_results_service ON results(service_name);
+CREATE INDEX IF NOT EXISTS idx_results_score ON results(score);
+CREATE INDEX IF NOT EXISTS idx_results_created ON results(created);
+CREATE INDEX IF NOT EXISTS idx_results_expiry ON results(expiry_ts);
+
+CREATE TABLE IF NOT EXISTS errors (
+    key TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    service_name TEXT NOT NULL,
+    error_type TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    created TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_errors_sha256 ON errors(sha256);
+CREATE INDEX IF NOT EXISTS idx_errors_service ON errors(service_name);
+CREATE INDEX IF NOT EXISTS idx_errors_type ON errors(error_type);
+CREATE INDEX IF NOT EXISTS idx_errors_created ON errors(created);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    alert_id TEXT PRIMARY KEY,
+    sid TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    verdict TEXT NOT NULL,
+    priority TEXT,
+    status TEXT,
+    owner TEXT,
+    classification TEXT NOT NULL,
+    reporting_ts TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    expiry_ts TEXT,
+    labels_text TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_sid ON alerts(sid);
+CREATE INDEX IF NOT EXISTS idx_alerts_sha256 ON alerts(sha256);
+CREATE INDEX IF NOT EXISTS idx_alerts_score ON alerts(score);
+CREATE INDEX IF NOT EXISTS idx_alerts_verdict ON alerts(verdict);
+CREATE INDEX IF NOT EXISTS idx_alerts_priority ON alerts(priority);
+CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status);
+CREATE INDEX IF NOT EXISTS idx_alerts_owner ON alerts(owner);
+CREATE INDEX IF NOT EXISTS idx_alerts_reporting_ts ON alerts(reporting_ts);
+CREATE INDEX IF NOT EXISTS idx_alerts_expiry ON alerts(expiry_ts);
+
+CREATE TABLE IF NOT EXISTS workflows (
+    workflow_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    priority TEXT,
+    status TEXT,
+    classification TEXT NOT NULL,
+    hit_count INTEGER NOT NULL,
+    last_edit TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_workflows_enabled ON workflows(enabled);
+CREATE INDEX IF NOT EXISTS idx_workflows_last_edit ON workflows(last_edit);
+
+CREATE TABLE IF NOT EXISTS services (
+    name TEXT PRIMARY KEY,
+    stage TEXT NOT NULL,
+    category TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    is_external INTEGER NOT NULL,
+    version TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_services_stage ON services(stage);
+CREATE INDEX IF NOT EXISTS idx_services_enabled ON services(enabled);
+
+CREATE TABLE IF NOT EXISTS heuristics (
+    heur_id TEXT PRIMARY KEY,
+    service_name TEXT NOT NULL,
+    name TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    classification TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_heuristics_service ON heuristics(service_name);
+CREATE INDEX IF NOT EXISTS idx_heuristics_score ON heuristics(score);
+
+CREATE TABLE IF NOT EXISTS signatures (
+    id TEXT PRIMARY KEY,
+    signature_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    source TEXT NOT NULL,
+    sig_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    last_modified TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_signatures_type_status ON signatures(sig_type, status);
+CREATE INDEX IF NOT EXISTS idx_signatures_source ON signatures(source);
+CREATE INDEX IF NOT EXISTS idx_signatures_last_modified ON signatures(last_modified);
+
+CREATE TABLE IF NOT EXISTS badlist (
+    id TEXT PRIMARY KEY,
+    entry_type TEXT NOT NULL,
+    hash_sha256 TEXT,
+    hash_sha1 TEXT,
+    hash_md5 TEXT,
+    tag_type TEXT,
+    tag_value TEXT,
+    enabled INTEGER NOT NULL,
+    classification TEXT NOT NULL,
+    updated TEXT NOT NULL,
+    expiry_ts TEXT,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_badlist_sha256 ON badlist(hash_sha256);
+CREATE INDEX IF NOT EXISTS idx_badlist_sha1 ON badlist(hash_sha1);
+CREATE INDEX IF NOT EXISTS idx_badlist_md5 ON badlist(hash_md5);
+CREATE INDEX IF NOT EXISTS idx_badlist_tag ON badlist(tag_type, tag_value);
+CREATE INDEX IF NOT EXISTS idx_badlist_enabled ON badlist(enabled);
+CREATE INDEX IF NOT EXISTS idx_badlist_expiry ON badlist(expiry_ts);
+
+CREATE TABLE IF NOT EXISTS safelist (
+    id TEXT PRIMARY KEY,
+    entry_type TEXT NOT NULL,
+    hash_sha256 TEXT,
+    hash_sha1 TEXT,
+    hash_md5 TEXT,
+    tag_type TEXT,
+    tag_value TEXT,
+    sig_name TEXT,
+    enabled INTEGER NOT NULL,
+    classification TEXT NOT NULL,
+    updated TEXT NOT NULL,
+    expiry_ts TEXT,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_safelist_sha256 ON safelist(hash_sha256);
+CREATE INDEX IF NOT EXISTS idx_safelist_sha1 ON safelist(hash_sha1);
+CREATE INDEX IF NOT EXISTS idx_safelist_md5 ON safelist(hash_md5);
+CREATE INDEX IF NOT EXISTS idx_safelist_tag ON safelist(tag_type, tag_value);
+CREATE INDEX IF NOT EXISTS idx_safelist_sig ON safelist(sig_name);
+CREATE INDEX IF NOT EXISTS idx_safelist_enabled ON safelist(enabled);
+CREATE INDEX IF NOT EXISTS idx_safelist_expiry ON safelist(expiry_ts);
+
+CREATE TABLE IF NOT EXISTS users (
+    username TEXT PRIMARY KEY,
+    is_admin INTEGER NOT NULL,
+    is_active INTEGER NOT NULL,
+    classification TEXT NOT NULL,
+    created TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    api_key_hashes_json TEXT NOT NULL DEFAULT '{}',
+    data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS ontologies (
+    key TEXT PRIMARY KEY,
+    sid TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    service_name TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ontologies_sid ON ontologies(sid);
+CREATE INDEX IF NOT EXISTS idx_ontologies_sha256 ON ontologies(sha256);
+
+CREATE TABLE IF NOT EXISTS submission_files (
+    sid TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    parent_sha256 TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    depth INTEGER NOT NULL DEFAULT 0,
+    is_supplementary INTEGER NOT NULL DEFAULT 0,
+    result_keys_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (sid, sha256, parent_sha256, name)
+);
+CREATE INDEX IF NOT EXISTS idx_subfiles_sid ON submission_files(sid);
+CREATE INDEX IF NOT EXISTS idx_subfiles_sha256 ON submission_files(sha256);
+CREATE INDEX IF NOT EXISTS idx_subfiles_parent ON submission_files(parent_sha256);
+"#;

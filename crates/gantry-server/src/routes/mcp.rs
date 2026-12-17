@@ -1,0 +1,735 @@
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::Json;
+use chrono::Utc;
+use gantry_models::{
+    list_entry_id, AlertEvent, AlertPriority, AlertStatus, BadlistEntry, ListEntryType, ListHashes,
+    ListSource, LiveEvent, SafelistEntry, SignatureEntry, SubmissionParams, TagEntry, User,
+    API_SERVER_VERSION,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::auth::AuthUser;
+use crate::state::AppState;
+
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+#[derive(Debug, Deserialize)]
+pub struct JsonRpcRequest {
+    #[serde(default)]
+    pub jsonrpc: Option<String>,
+    #[serde(default)]
+    pub id: Option<Value>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Option<Value>,
+}
+
+fn rpc_result(id: Option<Value>, result: Value) -> Json<Value> {
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "result": result,
+    }))
+}
+
+fn rpc_error(id: Option<Value>, code: i64, message: impl Into<String>) -> Json<Value> {
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(Value::Null),
+        "error": {
+            "code": code,
+            "message": message.into(),
+        },
+    }))
+}
+
+fn tool_ok(payload: Value) -> Value {
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+    })
+}
+
+fn tool_err(message: impl Into<String>) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message.into() }],
+        "isError": true,
+    })
+}
+
+/// `POST /api/v4/mcp` — Built-in Model Context Protocol (MCP) JSON-RPC 2.0 endpoint.
+pub async fn handle_mcp(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<JsonRpcRequest>,
+) -> Json<Value> {
+    if let Some(ref v) = req.jsonrpc {
+        if v != "2.0" {
+            return rpc_error(req.id, -32600, "Invalid jsonrpc version; expected '2.0'");
+        }
+    }
+
+    match req.method.as_str() {
+        "initialize" => rpc_result(
+            req.id,
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {
+                        "listChanged": false
+                    }
+                },
+                "serverInfo": {
+                    "name": "gantry",
+                    "version": API_SERVER_VERSION,
+                }
+            }),
+        ),
+        "notifications/initialized" | "ping" => rpc_result(req.id, json!({})),
+        "tools/list" => rpc_result(req.id, json!({ "tools": mcp_tool_definitions() })),
+        "tools/call" => {
+            let Some(params) = req.params else {
+                return rpc_error(req.id, -32602, "Missing params for tools/call");
+            };
+            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                return rpc_error(req.id, -32602, "Missing 'name' in tools/call params");
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            match dispatch_tool(&state, &user, tool_name, arguments).await {
+                Ok(val) => rpc_result(req.id, tool_ok(val)),
+                Err(msg) => rpc_result(req.id, tool_err(msg)),
+            }
+        }
+        other => rpc_error(req.id, -32601, format!("Method not found: '{other}'")),
+    }
+}
+
+fn mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "search_submissions",
+            "description": "Search Gantry submissions using Lucene query syntax (e.g. 'max_score:>=500 AND state:completed').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Lucene search query (default '*')" },
+                    "offset": { "type": "integer", "description": "Pagination offset (default 0)" },
+                    "rows": { "type": "integer", "description": "Maximum rows to return (default 20)" },
+                    "sort": { "type": "string", "description": "Sort expression (e.g. 'created desc')" }
+                }
+            }
+        }),
+        json!({
+            "name": "search_alerts",
+            "description": "Search Gantry security alerts using Lucene query syntax (e.g. 'priority:CRITICAL OR labels:ransomware').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Lucene search query (default '*')" },
+                    "offset": { "type": "integer", "description": "Pagination offset (default 0)" },
+                    "rows": { "type": "integer", "description": "Maximum rows to return (default 20)" },
+                    "sort": { "type": "string", "description": "Sort expression (e.g. 'reporting_ts desc')" }
+                }
+            }
+        }),
+        json!({
+            "name": "get_submission",
+            "description": "Retrieve full hydrated details (submission, files, results, errors, file tree, summary) for a submission ID.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["sid"],
+                "properties": {
+                    "sid": { "type": "string", "description": "Submission ID" }
+                }
+            }
+        }),
+        json!({
+            "name": "get_submission_summary",
+            "description": "Retrieve the executive summary (heuristics, MITRE ATT&CK matrix, and tags) for a submission ID.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["sid"],
+                "properties": {
+                    "sid": { "type": "string", "description": "Submission ID" }
+                }
+            }
+        }),
+        json!({
+            "name": "get_file_info",
+            "description": "Retrieve metadata, hashes, entropy, and analysis results for a file by SHA-256.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["sha256"],
+                "properties": {
+                    "sha256": { "type": "string", "description": "File SHA-256 hex digest" }
+                }
+            }
+        }),
+        json!({
+            "name": "hash_lookup",
+            "description": "Cross-collection lookup of a SHA-256, SHA-1, or MD5 hash across files, badlist, safelist, and submissions.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["hash"],
+                "properties": {
+                    "hash": { "type": "string", "description": "SHA-256, SHA-1, or MD5 digest" }
+                }
+            }
+        }),
+        json!({
+            "name": "submit_content",
+            "description": "Submit raw text/script content for automated malware analysis through the Gantry service pipeline.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["content"],
+                "properties": {
+                    "content": { "type": "string", "description": "Raw text/script payload to analyze" },
+                    "name": { "type": "string", "description": "Filename hint (default 'snippet.txt')" },
+                    "description": { "type": "string", "description": "Submission description" },
+                    "wait": { "type": "boolean", "description": "If true, wait up to 30s for analysis completion (default false)" },
+                    "generate_alert": { "type": "boolean", "description": "Force alert creation regardless of score" }
+                }
+            }
+        }),
+        json!({
+            "name": "triage_alert",
+            "description": "Update an alert's triage status, priority, labels, verdict vote, or claim ownership.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["alert_id"],
+                "properties": {
+                    "alert_id": { "type": "string", "description": "Target alert ID" },
+                    "status": { "type": "string", "enum": ["MALICIOUS", "NON-MALICIOUS", "ASSESS", "TRIAGED"] },
+                    "priority": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"] },
+                    "labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to append" },
+                    "verdict": { "type": "string", "enum": ["malicious", "non_malicious"] },
+                    "claim_ownership": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "list_services",
+            "description": "List all configured Gantry analysis services, their stages, enabled status, and runtime stats.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "search_signatures",
+            "description": "Search YARA and detection signatures using Lucene syntax (e.g. 'status:DEPLOYED AND name:*EICAR*').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Lucene search query (default '*')" },
+                    "offset": { "type": "integer", "description": "Pagination offset (default 0)" },
+                    "rows": { "type": "integer", "description": "Maximum rows to return (default 25)" }
+                }
+            }
+        }),
+        json!({
+            "name": "add_badlist",
+            "description": "Add a file hash (sha256/sha1/md5) or IOC tag to the Gantry badlist.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sha256": { "type": "string", "description": "SHA-256 hash to badlist" },
+                    "sha1": { "type": "string", "description": "SHA-1 hash to badlist" },
+                    "md5": { "type": "string", "description": "MD5 hash to badlist" },
+                    "tag_type": { "type": "string", "description": "Tag type (e.g. 'network.static.domain')" },
+                    "tag_value": { "type": "string", "description": "Tag value (e.g. 'evil.example')" },
+                    "reason": { "type": "string", "description": "Reason for badlisting" }
+                }
+            }
+        }),
+        json!({
+            "name": "add_safelist",
+            "description": "Add a file hash (sha256/sha1/md5), IOC tag, or signature name to the Gantry safelist.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sha256": { "type": "string", "description": "SHA-256 hash to safelist" },
+                    "sha1": { "type": "string", "description": "SHA-1 hash to safelist" },
+                    "md5": { "type": "string", "description": "MD5 hash to safelist" },
+                    "tag_type": { "type": "string", "description": "Tag type" },
+                    "tag_value": { "type": "string", "description": "Tag value" },
+                    "signature_name": { "type": "string", "description": "Signature name to safelist" },
+                    "reason": { "type": "string", "description": "Reason for safelisting" }
+                }
+            }
+        }),
+        json!({
+            "name": "disarm_file",
+            "description": "Run Content Disarm & Reconstruction (CDR) on an ingested file by SHA-256 to neutralize active threats (VBA macros, PDF JavaScript/OpenAction, HTML/SVG scripts, external links) and return the CdrReport.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["sha256"],
+                "properties": {
+                    "sha256": { "type": "string", "description": "File SHA-256 hex digest" },
+                    "filename": { "type": "string", "description": "Optional filename hint for format detection" }
+                }
+            }
+        }),
+        json!({
+            "name": "list_sinks",
+            "description": "List all configured SIEM/telemetry output sinks (CEF Syslog, Microsoft Sentinel, Elastic ECS, Webhooks) with delivery counters and status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+    ]
+}
+
+async fn dispatch_tool(
+    state: &AppState,
+    user: &User,
+    tool_name: &str,
+    args: Value,
+) -> Result<Value, String> {
+    match tool_name {
+        "search_submissions" => {
+            let q = args.get("query").and_then(Value::as_str).unwrap_or("*");
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let rows = args
+                .get("rows")
+                .and_then(Value::as_u64)
+                .unwrap_or(20)
+                .min(200);
+            let sort = args.get("sort").and_then(Value::as_str);
+            let res = state
+                .db()
+                .search_submissions(
+                    q,
+                    offset,
+                    rows,
+                    sort,
+                    Some(&user.classification),
+                    Some(state.markings()),
+                )
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "search_alerts" => {
+            let q = args.get("query").and_then(Value::as_str).unwrap_or("*");
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let rows = args
+                .get("rows")
+                .and_then(Value::as_u64)
+                .unwrap_or(20)
+                .min(200);
+            let sort = args.get("sort").and_then(Value::as_str);
+            let res = state
+                .db()
+                .search_alerts(
+                    q,
+                    offset,
+                    rows,
+                    sort,
+                    Some(&user.classification),
+                    Some(state.markings()),
+                )
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "get_submission" => {
+            let sid = args
+                .get("sid")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required argument 'sid'".to_string())?;
+            let sub = state
+                .db()
+                .get_submission(sid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Submission '{sid}' not found"))?;
+            state
+                .ensure_accessible(user, &sub.classification)
+                .map_err(|e| e.to_string())?;
+            let full = state
+                .engine
+                .build_submission_full(sid, Some(&user.classification))
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Submission '{sid}' not found"))?;
+            serde_json::to_value(full).map_err(|e| e.to_string())
+        }
+        "get_submission_summary" => {
+            let sid = args
+                .get("sid")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required argument 'sid'".to_string())?;
+            let sub = state
+                .db()
+                .get_submission(sid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Submission '{sid}' not found"))?;
+            state
+                .ensure_accessible(user, &sub.classification)
+                .map_err(|e| e.to_string())?;
+            let summary = state
+                .engine
+                .build_submission_summary(sid, Some(&user.classification))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(summary).map_err(|e| e.to_string())
+        }
+        "get_file_info" => {
+            let sha = args
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required argument 'sha256'".to_string())?;
+            let file = state
+                .db()
+                .get_file(sha)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("File '{sha}' not found"))?;
+            state
+                .ensure_accessible(user, &file.classification)
+                .map_err(|e| e.to_string())?;
+            let results: Vec<_> = state
+                .db()
+                .get_results_for_sha256(sha)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|r| state.ensure_accessible(user, &r.classification).is_ok())
+                .collect();
+            Ok(json!({
+                "file_info": file,
+                "results": results,
+            }))
+        }
+        "hash_lookup" => {
+            let hash = args
+                .get("hash")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required argument 'hash'".to_string())?;
+            let res = state
+                .db()
+                .hash_search(hash, Some(&user.classification), Some(state.markings()))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "submit_content" => {
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required argument 'content'".to_string())?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("snippet.txt");
+            let description = args
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
+            let generate_alert = args
+                .get("generate_alert")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let params = SubmissionParams {
+                classification: state.markings().unrestricted().to_string(),
+                description,
+                generate_alert,
+                submitter: user.username.clone(),
+                ..SubmissionParams::default()
+            };
+
+            let sub = state
+                .engine
+                .submit_bytes(content.as_bytes().to_vec(), name, params, &user.username)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let final_sub = if wait {
+                state
+                    .engine
+                    .wait_for_submission(&sub.sid, Duration::from_secs(30))
+                    .await
+                    .unwrap_or(sub)
+            } else {
+                sub
+            };
+            serde_json::to_value(final_sub).map_err(|e| e.to_string())
+        }
+        "triage_alert" => {
+            let alert_id = args
+                .get("alert_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required argument 'alert_id'".to_string())?;
+            let mut alert = state
+                .db()
+                .get_alert(alert_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Alert '{alert_id}' not found"))?;
+            state
+                .ensure_accessible(user, &alert.classification)
+                .map_err(|e| e.to_string())?;
+
+            let mut event = AlertEvent {
+                entity_type: "user".to_string(),
+                entity_id: user.username.clone(),
+                entity_name: user.name.clone(),
+                ts: Utc::now(),
+                labels: Vec::new(),
+                labels_removed: Vec::new(),
+                status: None,
+                priority: None,
+            };
+
+            if let Some(st_val) = args.get("status").filter(|v| !v.is_null()) {
+                let st: AlertStatus =
+                    serde_json::from_value(st_val.clone()).map_err(|e| e.to_string())?;
+                alert.status = Some(st);
+                event.status = Some(st);
+            }
+            if let Some(pr_val) = args.get("priority").filter(|v| !v.is_null()) {
+                let pr: AlertPriority =
+                    serde_json::from_value(pr_val.clone()).map_err(|e| e.to_string())?;
+                alert.priority = Some(pr);
+                event.priority = Some(pr);
+            }
+            if let Some(arr) = args.get("labels").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(lbl) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !alert.labels.iter().any(|e| e == lbl) {
+                            alert.labels.push(lbl.to_string());
+                            event.labels.push(lbl.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(verdict) = args.get("verdict").and_then(Value::as_str) {
+                match verdict.to_ascii_lowercase().as_str() {
+                    "malicious" => {
+                        alert.verdict_non_malicious.retain(|u| u != &user.username);
+                        if !alert.verdict_malicious.contains(&user.username) {
+                            alert.verdict_malicious.push(user.username.clone());
+                        }
+                    }
+                    "non_malicious" | "non-malicious" => {
+                        alert.verdict_malicious.retain(|u| u != &user.username);
+                        if !alert.verdict_non_malicious.contains(&user.username) {
+                            alert.verdict_non_malicious.push(user.username.clone());
+                        }
+                    }
+                    other => return Err(format!("Invalid verdict '{other}'")),
+                }
+            }
+            if args
+                .get("claim_ownership")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                alert.owner = Some(user.username.clone());
+            }
+
+            alert.events.push(event);
+            state.db().put_alert(&alert).map_err(|e| e.to_string())?;
+            state
+                .events()
+                .publish_live(LiveEvent::AlertUpdated(Box::new(alert.clone())));
+            serde_json::to_value(alert).map_err(|e| e.to_string())
+        }
+        "list_services" => {
+            let specs = state
+                .engine
+                .registry()
+                .list_specs()
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(specs).map_err(|e| e.to_string())
+        }
+        "search_signatures" => {
+            let q = args.get("query").and_then(Value::as_str).unwrap_or("*");
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let rows = args
+                .get("rows")
+                .and_then(Value::as_u64)
+                .unwrap_or(25)
+                .min(200);
+            let res = state
+                .db()
+                .search_signatures(
+                    q,
+                    offset,
+                    rows,
+                    None,
+                    Some(&user.classification),
+                    Some(state.markings()),
+                )
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "add_badlist" => add_list_entry_mcp(state, user, args, true),
+        "add_safelist" => add_list_entry_mcp(state, user, args, false),
+        "disarm_file" => {
+            let sha = args
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required argument 'sha256'".to_string())?;
+            let filename = args
+                .get("filename")
+                .or_else(|| args.get("name"))
+                .and_then(Value::as_str);
+            let report = crate::routes::file::run_file_cdr(state, user, sha, filename)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "list_sinks" => {
+            let sinks = state.engine.sinks().status();
+            serde_json::to_value(sinks).map_err(|e| e.to_string())
+        }
+        other => Err(format!("Unknown MCP tool: '{other}'")),
+    }
+}
+
+fn add_list_entry_mcp(
+    state: &AppState,
+    user: &User,
+    args: Value,
+    is_badlist: bool,
+) -> Result<Value, String> {
+    let sha256 = args
+        .get("sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let sha1 = args
+        .get("sha1")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let md5 = args
+        .get("md5")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let tag_type = args
+        .get("tag_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let tag_value = args
+        .get("tag_value")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sig_name = args
+        .get("signature_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("Added via MCP")
+        .to_string();
+
+    let (entry_type, type_str, hashes, tag, signature) = if let (Some(tt), Some(tv)) =
+        (tag_type, tag_value)
+    {
+        (
+            ListEntryType::Tag,
+            "tag",
+            ListHashes::default(),
+            Some(TagEntry {
+                tag_type: tt,
+                value: tv,
+            }),
+            None,
+        )
+    } else if let Some(sn) = sig_name {
+        (
+            ListEntryType::Signature,
+            "signature",
+            ListHashes::default(),
+            None,
+            Some(SignatureEntry { name: sn }),
+        )
+    } else if sha256.is_some() || sha1.is_some() || md5.is_some() {
+        (
+            ListEntryType::File,
+            "file",
+            ListHashes {
+                sha256,
+                sha1,
+                md5,
+                ..ListHashes::default()
+            },
+            None,
+            None,
+        )
+    } else {
+        return Err("Provide sha256/sha1/md5, tag_type+tag_value, or signature_name".to_string());
+    };
+
+    let id = list_entry_id(
+        type_str,
+        Some(&hashes),
+        tag.as_ref(),
+        signature.as_ref().map(|s| s.name.as_str()),
+    );
+    let now = Utc::now();
+    let classification = state.markings().unrestricted().to_string();
+    let sources = vec![ListSource {
+        name: user.username.clone(),
+        source_type: "user".to_string(),
+        reason: vec![reason],
+        classification: classification.clone(),
+    }];
+
+    if is_badlist {
+        let entry = BadlistEntry {
+            id: id.clone(),
+            entry_type,
+            hashes,
+            tag,
+            signature,
+            file: None,
+            classification,
+            enabled: true,
+            added: now,
+            updated: now,
+            expiry_ts: None,
+            sources,
+        };
+        state.db().put_badlist(&entry).map_err(|e| e.to_string())?;
+    } else {
+        let entry = SafelistEntry {
+            id: id.clone(),
+            entry_type,
+            hashes,
+            tag,
+            signature,
+            file: None,
+            classification,
+            enabled: true,
+            added: now,
+            updated: now,
+            expiry_ts: None,
+            sources,
+        };
+        state.db().put_safelist(&entry).map_err(|e| e.to_string())?;
+    }
+
+    Ok(json!({
+        "id": id,
+        "hash": id,
+        "success": true,
+    }))
+}
