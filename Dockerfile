@@ -16,7 +16,7 @@ RUN npm run build
 # ==============================================================================
 # Stage 2: Build standalone Rust binary (embedding frontend/dist via rust-embed)
 # ==============================================================================
-FROM rust:1.86-bookworm AS rust-builder
+FROM rust:bookworm AS rust-builder
 
 WORKDIR /app
 
@@ -52,8 +52,6 @@ VOLUME ["/data"]
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/api/v4/system/status/ >/dev/null \
-     || curl -fsS http://127.0.0.1:8080/ >/dev/null \
-     || exit 1
+    CMD curl -fsS http://127.0.0.1:8080/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/gantry"]
