@@ -21,6 +21,14 @@ type VerdictFilter = 'all' | 'malicious' | 'suspicious' | 'info' | 'safe';
 
 const PAGE_SIZE = 20;
 
+const VERDICT_FILTERS: Array<{ id: VerdictFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'malicious', label: 'Malicious' },
+  { id: 'suspicious', label: 'Suspicious' },
+  { id: 'info', label: 'Info' },
+  { id: 'safe', label: 'Safe' },
+];
+
 export function SubmissionsPage() {
   const navigate = useNavigate();
   const toast = useToast();
@@ -95,102 +103,97 @@ export function SubmissionsPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-bold tracking-tight text-[var(--color-ink)] leading-tight">
             Submissions
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            {total.toLocaleString()} total submissions recorded in Gantry.
+          <p className="text-xs font-mono tabular-nums text-[var(--color-muted)] mt-1">
+            {total.toLocaleString()} total submissions recorded
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="g-btn-secondary"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
-          <Link
-            to="/submit"
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
-          >
+          <Link to="/submit" className="g-btn-primary">
             <Upload className="w-3.5 h-3.5" />
-            Submit Sample
+            Submit file
           </Link>
         </div>
       </div>
 
-      {/* Filter Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            setOffset(0);
-            setActiveQuery(searchInput.trim());
-          }}
-          className="relative flex-1 min-w-[240px] max-w-md"
-        >
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="Filter by filename, SID, hash, submitter…"
-            className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-          />
-        </form>
+      {/* Unified Filter Toolbar + Hairline Ledger Table */}
+      <section className="g-surface overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--color-rule)] flex flex-wrap items-center justify-between gap-3">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setOffset(0);
+              setActiveQuery(searchInput.trim());
+            }}
+            className="relative flex-1 min-w-[220px] max-w-md"
+          >
+            <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none" />
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Filter by filename, SID, hash, submitter…"
+              className="g-input h-8 pl-8 text-xs"
+            />
+          </form>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              { id: 'all', label: 'All' },
-              { id: 'malicious', label: 'Malicious' },
-              { id: 'suspicious', label: 'Suspicious' },
-              { id: 'info', label: 'Info' },
-              { id: 'safe', label: 'Safe' },
-            ] as const
-          ).map((pill) => (
-            <button
-              key={pill.id}
-              type="button"
-              onClick={() => setVerdictFilter(pill.id)}
-              className={`px-3 py-1 rounded-full text-xs font-medium border transition-colors ${
-                verdictFilter === pill.id
-                  ? 'bg-sky-600 text-white border-sky-600'
-                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              {pill.label}
-            </button>
-          ))}
+          <div
+            role="group"
+            aria-label="Filter by verdict"
+            className="inline-flex flex-wrap items-center rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-0.5"
+          >
+            {VERDICT_FILTERS.map((opt) => {
+              const active = verdictFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setVerdictFilter(opt.id)}
+                  className={`px-2.5 py-1 rounded-[3px] text-xs font-medium whitespace-nowrap transition-[background-color,color] ${
+                    active
+                      ? 'bg-[var(--color-paper-3)] text-[var(--color-ink)]'
+                      : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
 
-      {/* Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+          <table className="w-full text-xs text-left border-collapse">
+            <thead className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
               <tr>
-                <th className="px-4 py-3">Verdict</th>
-                <th className="px-4 py-3">Score</th>
-                <th className="px-4 py-3">Description / Filename</th>
-                <th className="px-4 py-3">Files</th>
-                <th className="px-4 py-3">Classification</th>
-                <th className="px-4 py-3">State</th>
-                <th className="px-4 py-3">Submitted</th>
-                <th className="px-4 py-3 text-right">Actions</th>
+                <th className="px-4 py-2.5 font-medium">Verdict</th>
+                <th className="px-4 py-2.5 font-medium">Score</th>
+                <th className="px-4 py-2.5 font-medium">Description / Sample</th>
+                <th className="px-4 py-2.5 font-medium text-right">Files</th>
+                <th className="px-4 py-2.5 font-medium">Classification</th>
+                <th className="px-4 py-2.5 font-medium">State</th>
+                <th className="px-4 py-2.5 font-medium text-right">Submitted</th>
+                <th className="px-4 py-2.5 font-medium text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-[var(--color-rule)]">
               {filteredItems.map((sub) => (
                 <tr
                   key={sub.sid}
                   onClick={() => navigate(`/submission/${sub.sid}`)}
-                  className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
+                  className="g-row-hover cursor-pointer"
                 >
                   <td className="px-4 py-2.5 whitespace-nowrap">
                     <VerdictBadge score={sub.max_score} showScore={false} />
@@ -199,15 +202,15 @@ export function SubmissionsPage() {
                     <ScorePill score={sub.max_score} />
                   </td>
                   <td className="px-4 py-2.5 max-w-md">
-                    <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                    <div className="font-medium text-[var(--color-ink)] truncate">
                       {sub.params?.description || sub.files?.[0]?.name || sub.sid}
                     </div>
-                    <div className="font-mono text-[10px] text-slate-400 flex items-center gap-2">
+                    <div className="font-mono text-[10px] text-[var(--color-muted)] flex items-center gap-2 truncate">
                       <span>{sub.sid}</span>
-                      {sub.params?.submitter && <span>• {sub.params.submitter}</span>}
+                      {sub.params?.submitter && <span>· {sub.params.submitter}</span>}
                     </div>
                   </td>
-                  <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-400">
+                  <td className="px-4 py-2.5 font-mono tabular-nums text-[var(--color-ink-2)] text-right whitespace-nowrap">
                     {sub.file_count}
                   </td>
                   <td className="px-4 py-2.5 whitespace-nowrap">
@@ -217,18 +220,19 @@ export function SubmissionsPage() {
                     <SubmissionStateBadge state={sub.state} errorCount={sub.error_count} />
                   </td>
                   <td
-                    className="px-4 py-2.5 text-slate-500 whitespace-nowrap"
+                    className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-[var(--color-muted)] text-right whitespace-nowrap"
                     title={formatTimestamp(sub.times?.submitted)}
                   >
                     {formatRelativeTime(sub.times?.submitted)}
                   </td>
                   <td className="px-4 py-2.5 whitespace-nowrap text-right">
-                    <div className="inline-flex items-center gap-1">
+                    <div className="inline-flex items-center gap-0.5">
                       <button
                         type="button"
                         onClick={(e) => void handleResubmit(e, sub.sid)}
                         title="Resubmit"
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                        aria-label={`Resubmit ${sub.sid}`}
+                        className="g-btn-ghost h-7 w-7 px-0"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
                       </button>
@@ -236,7 +240,8 @@ export function SubmissionsPage() {
                         type="button"
                         onClick={(e) => void handleDelete(e, sub.sid)}
                         title="Delete submission"
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+                        aria-label={`Delete ${sub.sid}`}
+                        className="g-btn-ghost h-7 w-7 px-0 hover:text-[var(--verdict-critical)]"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -246,7 +251,10 @@ export function SubmissionsPage() {
               ))}
               {!loading && filteredItems.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="px-4 py-12 text-center text-slate-500">
+                  <td
+                    colSpan={8}
+                    className="px-4 py-12 text-center text-xs text-[var(--color-muted)]"
+                  >
                     No matching submissions found.
                   </td>
                 </tr>
@@ -255,18 +263,18 @@ export function SubmissionsPage() {
           </table>
         </div>
 
-        {/* Pagination */}
-        <div className="flex items-center justify-between px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50 text-xs">
-          <span className="text-slate-500">
-            Page <span className="font-mono font-semibold">{currentPage}</span> of{' '}
-            <span className="font-mono font-semibold">{totalPages}</span> ({total} total)
+        {/* Pagination Footer */}
+        <div className="flex items-center justify-between px-4 py-2.5 border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-xs">
+          <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+            Page <span className="text-[var(--color-ink)] font-semibold">{currentPage}</span> of{' '}
+            <span className="text-[var(--color-ink)] font-semibold">{totalPages}</span> ({total.toLocaleString()} total)
           </span>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               disabled={offset === 0}
               onClick={() => setOffset((o) => Math.max(0, o - PAGE_SIZE))}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="g-btn-secondary h-7 px-2.5 text-xs"
             >
               <ChevronLeft className="w-3.5 h-3.5" /> Prev
             </button>
@@ -274,13 +282,13 @@ export function SubmissionsPage() {
               type="button"
               disabled={offset + PAGE_SIZE >= total}
               onClick={() => setOffset((o) => o + PAGE_SIZE)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="g-btn-secondary h-7 px-2.5 text-xs"
             >
               Next <ChevronRight className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
-      </div>
+      </section>
     </div>
   );
 }

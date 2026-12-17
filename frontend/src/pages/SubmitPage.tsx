@@ -6,7 +6,6 @@ import {
   Globe,
   Loader2,
   Send,
-  Settings2,
   Square,
   Trash2,
   Upload,
@@ -98,6 +97,14 @@ export function SubmitPage() {
     });
   };
 
+  const selectAllServices = () => {
+    setSelectedServices(new Set(services.map((s) => s.name)));
+  };
+
+  const clearAllServices = () => {
+    setSelectedServices(new Set());
+  };
+
   const addFiles = (list: FileList | null) => {
     if (!list) return;
     const incoming = Array.from(list);
@@ -172,49 +179,49 @@ export function SubmitPage() {
   };
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-6">
+    <form onSubmit={handleSubmit} className="space-y-5">
       <div>
-        <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+        <h1 className="text-2xl font-bold tracking-tight text-[var(--color-ink)] leading-tight">
           Submit for Analysis
         </h1>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-          Upload suspicious binaries, archives, documents, URLs, SHA256 hashes, or raw script snippets.
+        <p className="text-xs text-[var(--color-muted)] mt-1">
+          Submit binaries, archives, documents, URLs, SHA256 hashes, or raw script snippets to the triage pipeline.
         </p>
       </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-        {/* Left 2 cols: Intake & Parameters */}
-        <div className="xl:col-span-2 space-y-5">
-          {/* Tabbed Intake Card */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-            <div className="flex border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60">
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        {/* Left: Intake & Parameters */}
+        <div className="xl:col-span-8 min-w-0 space-y-5">
+          {/* Tabbed Intake Surface */}
+          <section className="g-surface overflow-hidden">
+            <div className="flex items-center border-b border-[var(--color-rule)] bg-[var(--color-paper-2)] px-2">
               <button
                 type="button"
                 onClick={() => setMode('file')}
-                className={`flex items-center gap-2 px-5 py-3 text-xs font-semibold border-b-2 transition-colors ${
+                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium border-b-2 transition-[color,border-color] whitespace-nowrap ${
                   mode === 'file'
-                    ? 'border-sky-500 text-sky-600 dark:text-sky-400 bg-white dark:bg-slate-900'
-                    : 'border-transparent text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'border-[var(--color-accent)] text-[var(--color-ink)]'
+                    : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
                 }`}
               >
-                <Upload className="w-4 h-4" />
+                <Upload className="w-3.5 h-3.5" />
                 File Upload
               </button>
               <button
                 type="button"
                 onClick={() => setMode('payload')}
-                className={`flex items-center gap-2 px-5 py-3 text-xs font-semibold border-b-2 transition-colors ${
+                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium border-b-2 transition-[color,border-color] whitespace-nowrap ${
                   mode === 'payload'
-                    ? 'border-sky-500 text-sky-600 dark:text-sky-400 bg-white dark:bg-slate-900'
-                    : 'border-transparent text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+                    ? 'border-[var(--color-accent)] text-[var(--color-ink)]'
+                    : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
                 }`}
               >
-                <Globe className="w-4 h-4" />
+                <Globe className="w-3.5 h-3.5" />
                 URL / Text / Hash
               </button>
             </div>
 
-            <div className="p-5">
+            <div className="p-4">
               {mode === 'file' ? (
                 <div className="space-y-4">
                   <div
@@ -228,12 +235,13 @@ export function SubmitPage() {
                       setDragOver(false);
                       addFiles(e.dataTransfer.files);
                     }}
-                    onClick={() => fileInputRef.current?.click()}
-                    className={`rounded-xl border-2 border-dashed p-8 text-center cursor-pointer transition-all ${
-                      dragOver
-                        ? 'border-sky-500 bg-sky-500/10'
-                        : 'border-slate-300 dark:border-slate-700 hover:border-sky-500/70 bg-slate-50/60 dark:bg-slate-950/50'
-                    }`}
+                    className="rounded-[4px] border p-6 transition-[background-color,border-color] duration-150"
+                    style={{
+                      backgroundColor: dragOver
+                        ? 'var(--color-accent-soft)'
+                        : 'var(--color-paper-inset)',
+                      borderColor: dragOver ? 'var(--color-accent)' : 'var(--color-rule-strong)',
+                    }}
                   >
                     <input
                       ref={fileInputRef}
@@ -242,38 +250,57 @@ export function SubmitPage() {
                       className="hidden"
                       onChange={(e) => addFiles(e.target.files)}
                     />
-                    <Upload className="w-8 h-8 mx-auto text-sky-500 mb-2.5" />
-                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                      Drag & drop files here, or click to select
-                    </p>
-                    <p className="text-xs text-slate-500 mt-1">
-                      Supports PE, ELF, Mach-O, PDF, Office, ZIP/TAR/GZIP, Scripts, and multi-file batches.
-                    </p>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <Upload
+                          className="w-4 h-4 mt-0.5 shrink-0"
+                          style={{ color: 'var(--color-accent)' }}
+                        />
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-[var(--color-ink)]">
+                            Drop samples here for analysis
+                          </p>
+                          <p className="text-xs text-[var(--color-muted)] mt-0.5">
+                            PE, ELF, Mach-O, PDF, OOXML documents, archives, scripts, and multi-file batches.
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="g-btn-secondary shrink-0"
+                      >
+                        Choose files
+                      </button>
+                    </div>
                   </div>
 
                   {files.length > 0 && (
-                    <div className="space-y-2">
-                      <div className="text-xs font-semibold text-slate-600 dark:text-slate-400">
-                        Selected Files ({files.length})
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                        Queued Files ({files.length})
                       </div>
-                      <ul className="divide-y divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
+                      <ul className="divide-y divide-[var(--color-rule)] rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] overflow-hidden">
                         {files.map((f, idx) => (
                           <li
                             key={`${f.name}-${idx}`}
-                            className="flex items-center justify-between gap-3 px-3.5 py-2 bg-slate-50/60 dark:bg-slate-950/50 text-xs"
+                            className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
                           >
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <FileIcon className="w-4 h-4 text-sky-500 shrink-0" />
-                              <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <FileIcon className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" />
+                              <span className="font-medium text-[var(--color-ink)] truncate">
                                 {f.name}
                               </span>
                             </div>
                             <div className="flex items-center gap-3 shrink-0">
-                              <span className="font-mono text-slate-500">{bytesToSize(f.size)}</span>
+                              <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                                {bytesToSize(f.size)}
+                              </span>
                               <button
                                 type="button"
                                 onClick={() => removeFile(idx)}
-                                className="text-slate-400 hover:text-red-500 transition-colors"
+                                className="g-btn-ghost h-6 w-6 px-0 text-[var(--color-muted)] hover:text-[var(--verdict-critical)]"
+                                aria-label={`Remove ${f.name}`}
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -285,21 +312,21 @@ export function SubmitPage() {
                   )}
                 </div>
               ) : (
-                <div className="space-y-3">
+                <div className="space-y-3.5">
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
                       URL, SHA256 Hash, or Raw Snippet
                     </label>
                     <textarea
                       rows={5}
                       value={payloadText}
                       onChange={(e) => setPayloadText(e.target.value)}
-                      placeholder="Paste https://malicious.example/payload, a 64-char SHA256 hash, or a suspicious PowerShell / JS / YARA snippet…"
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                      placeholder="Paste https://example.invalid/payload, a 64-char SHA256 hash, or a suspicious PowerShell / JS / YARA snippet…"
+                      className="g-textarea font-mono"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
                       Optional Artifact Filename
                     </label>
                     <input
@@ -307,177 +334,210 @@ export function SubmitPage() {
                       value={payloadName}
                       onChange={(e) => setPayloadName(e.target.value)}
                       placeholder="e.g. stage1.ps1 or invoice.url"
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+                      className="g-input"
                     />
                   </div>
                 </div>
               )}
             </div>
-          </div>
+          </section>
 
           {/* Submission Parameters */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-              <Settings2 className="w-4 h-4 text-sky-500" />
-              Submission Parameters
+          <section className="g-surface overflow-hidden">
+            <div className="g-panel-header">
+              <h2 className="text-sm font-semibold text-[var(--color-ink)]">
+                Submission Parameters
+              </h2>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="md:col-span-2">
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Description
-                </label>
-                <input
-                  type="text"
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  placeholder="Optional case number, ticket ID, or context"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
+            <div className="p-4 space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="md:col-span-2">
+                  <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                    Description
+                  </label>
+                  <input
+                    type="text"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    placeholder="Optional case number, ticket ID, or triage context"
+                    className="g-input"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                    Classification (TLP)
+                  </label>
+                  <select
+                    value={classification}
+                    onChange={(e) => setClassification(e.target.value)}
+                    className="g-input font-mono"
+                  >
+                    {TLP_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                    Priority
+                  </label>
+                  <select
+                    value={priority}
+                    onChange={(e) => setPriority(Number(e.target.value))}
+                    className="g-input"
+                  >
+                    {PRIORITY_OPTIONS.map((p) => (
+                      <option key={p.value} value={p.value}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                    TTL (Days)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={ttl}
+                    onChange={(e) => setTtl(Number(e.target.value) || 30)}
+                    className="g-input font-mono tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                    Max Extraction Depth
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={maxDepth}
+                    onChange={(e) => setMaxDepth(Math.max(0, Number(e.target.value) || 0))}
+                    className="g-input font-mono tabular-nums"
+                  />
+                </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Classification (TLP)
+              <div className="flex flex-wrap gap-5 pt-3 border-t border-[var(--color-rule)]">
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--color-ink-2)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={deepScan}
+                    onChange={(e) => setDeepScan(e.target.checked)}
+                    className="accent-[var(--color-accent)]"
+                  />
+                  Deep Scan
                 </label>
-                <select
-                  value={classification}
-                  onChange={(e) => setClassification(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
-                >
-                  {TLP_OPTIONS.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Priority
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--color-ink-2)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={ignoreCache}
+                    onChange={(e) => setIgnoreCache(e.target.checked)}
+                    className="accent-[var(--color-accent)]"
+                  />
+                  Ignore Cache
                 </label>
-                <select
-                  value={priority}
-                  onChange={(e) => setPriority(Number(e.target.value))}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-                >
-                  {PRIORITY_OPTIONS.map((p) => (
-                    <option key={p.value} value={p.value}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  TTL (Days to Live)
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--color-ink-2)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={generateAlert}
+                    onChange={(e) => setGenerateAlert(e.target.checked)}
+                    className="accent-[var(--color-accent)]"
+                  />
+                  Generate Alert
                 </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={365}
-                  value={ttl}
-                  onChange={(e) => setTtl(Number(e.target.value) || 30)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Max Extraction Depth
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={10}
-                  value={maxDepth}
-                  onChange={(e) => setMaxDepth(Math.max(0, Number(e.target.value) || 0))}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
-                />
               </div>
             </div>
-
-            <div className="flex flex-wrap gap-5 pt-2 border-t border-slate-200/70 dark:border-slate-800">
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={deepScan}
-                  onChange={(e) => setDeepScan(e.target.checked)}
-                  className="rounded border-slate-400 text-sky-600 focus:ring-sky-500"
-                />
-                Deep Scan
-              </label>
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={ignoreCache}
-                  onChange={(e) => setIgnoreCache(e.target.checked)}
-                  className="rounded border-slate-400 text-sky-600 focus:ring-sky-500"
-                />
-                Ignore Cache
-              </label>
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={generateAlert}
-                  onChange={(e) => setGenerateAlert(e.target.checked)}
-                  className="rounded border-slate-400 text-sky-600 focus:ring-sky-500"
-                />
-                Generate Alert
-              </label>
-            </div>
-          </div>
+          </section>
         </div>
 
-        {/* Right col: Service Selection Tree + Submit Button */}
-        <div className="space-y-4">
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Service Selection
-              </h2>
-              <span className="text-[11px] font-mono text-slate-500">
-                {selectedServices.size} / {services.length}
-              </span>
+        {/* Right: Grouped Service Selection Tree + Submit CTA */}
+        <div className="xl:col-span-4 min-w-0 space-y-4">
+          <section className="g-surface overflow-hidden">
+            <div className="g-panel-header">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-[var(--color-ink)]">
+                  Service Selection
+                </h2>
+                <span className="text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                  {selectedServices.size}/{services.length}
+                </span>
+              </div>
+              {services.length > 0 && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={selectAllServices}
+                    className="g-btn-ghost h-6 px-1.5 text-[11px]"
+                  >
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearAllServices}
+                    className="g-btn-ghost h-6 px-1.5 text-[11px]"
+                  >
+                    None
+                  </button>
+                </div>
+              )}
             </div>
 
-            <div className="space-y-4 max-h-[440px] overflow-y-auto pr-1">
+            <div className="divide-y divide-[var(--color-rule)] max-h-[460px] overflow-y-auto">
               {groupedServices.map(([category, catServices]) => {
                 const allSelected = catServices.every((s) => selectedServices.has(s.name));
+                const selectedInCat = catServices.filter((s) => selectedServices.has(s.name)).length;
                 return (
-                  <div key={category} className="space-y-1.5">
+                  <div key={category} className="px-4 py-3 space-y-2">
                     <button
                       type="button"
                       onClick={() => toggleCategory(catServices)}
-                      className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:text-sky-500 transition-colors"
+                      className="w-full flex items-center justify-between gap-2 text-xs font-semibold text-[var(--color-ink)] hover:text-[var(--color-accent)] transition-colors"
                     >
-                      {allSelected ? (
-                        <CheckSquare className="w-4 h-4 text-sky-500" />
-                      ) : (
-                        <Square className="w-4 h-4 text-slate-400" />
-                      )}
-                      <span>{category}</span>
+                      <span className="inline-flex items-center gap-2">
+                        {allSelected ? (
+                          <CheckSquare
+                            className="w-3.5 h-3.5 shrink-0"
+                            style={{ color: 'var(--color-accent)' }}
+                          />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 shrink-0 text-[var(--color-muted)]" />
+                        )}
+                        <span>{category}</span>
+                      </span>
+                      <span className="text-[10px] font-mono tabular-nums text-[var(--color-muted)]">
+                        {selectedInCat}/{catServices.length}
+                      </span>
                     </button>
-                    <div className="pl-6 space-y-1">
+
+                    <div className="pl-5 border-l border-[var(--color-rule)] ml-1.5 space-y-1">
                       {catServices.map((svc) => {
                         const checked = selectedServices.has(svc.name);
                         return (
                           <label
                             key={svc.name}
-                            className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer hover:text-slate-900 dark:hover:text-slate-200"
+                            className="flex items-center justify-between gap-2 py-0.5 text-xs text-[var(--color-ink-2)] hover:text-[var(--color-ink)] cursor-pointer select-none"
                           >
-                            <span className="inline-flex items-center gap-2 truncate">
+                            <span className="inline-flex items-center gap-2 min-w-0">
                               <input
                                 type="checkbox"
                                 checked={checked}
                                 onChange={() => toggleService(svc.name)}
-                                className="rounded border-slate-400 text-sky-600 focus:ring-sky-500"
+                                className="accent-[var(--color-accent)] shrink-0"
                               />
                               <span className="truncate">{svc.name}</span>
                             </span>
-                            <span className="text-[10px] font-mono uppercase text-slate-400">
+                            <span className="text-[10px] font-mono uppercase text-[var(--color-muted)] shrink-0">
                               {svc.stage}
                             </span>
                           </label>
@@ -488,22 +548,24 @@ export function SubmitPage() {
                 );
               })}
               {groupedServices.length === 0 && (
-                <p className="text-xs text-slate-500">Loading pipeline services…</p>
+                <p className="px-4 py-6 text-xs text-[var(--color-muted)]">
+                  Loading pipeline services…
+                </p>
               )}
             </div>
-          </div>
+          </section>
 
           <button
             type="submit"
             disabled={submitting}
-            className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-semibold text-sm shadow-lg shadow-sky-900/20 transition-colors disabled:opacity-50"
+            className="g-btn-primary w-full h-10 text-sm"
           >
             {submitting ? (
               <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
               <Send className="w-4 h-4" />
             )}
-            <span>{submitting ? 'Starting Analysis…' : 'Start Analysis'}</span>
+            <span>{submitting ? 'Starting analysis…' : 'Start analysis'}</span>
           </button>
         </div>
       </div>

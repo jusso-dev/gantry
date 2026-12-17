@@ -24,56 +24,61 @@ export const VERDICT_META: Record<VerdictKey, VerdictMeta> = {
     key: 'safe',
     label: 'Safe',
     shortLabel: 'SAFE',
-    badgeClass: 'bg-emerald-600 text-white dark:bg-emerald-500/90 dark:text-slate-950 font-semibold',
+    badgeClass:
+      'bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] border border-[var(--verdict-safe-rule)] font-medium',
     softClass:
-      'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70',
-    textClass: 'text-emerald-600 dark:text-emerald-400',
-    gutterClass: 'bg-emerald-500',
-    hexColor: '#10b981',
+      'bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] border-[var(--verdict-safe-rule)]',
+    textClass: 'text-[var(--verdict-safe)]',
+    gutterClass: 'bg-[var(--verdict-safe)]',
+    hexColor: 'var(--verdict-safe)',
   },
   info: {
     key: 'info',
     label: 'Info',
     shortLabel: 'INFO',
-    badgeClass: 'bg-slate-600 text-white dark:bg-sky-900/80 dark:text-sky-200 font-semibold',
+    badgeClass:
+      'bg-[var(--verdict-info-bg)] text-[var(--verdict-info)] border border-[var(--verdict-info-rule)] font-medium',
     softClass:
-      'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800/70 dark:text-slate-300 dark:border-slate-700',
-    textClass: 'text-slate-600 dark:text-sky-400',
-    gutterClass: 'bg-sky-500/70',
-    hexColor: '#38bdf8',
+      'bg-[var(--verdict-info-bg)] text-[var(--verdict-info)] border-[var(--verdict-info-rule)]',
+    textClass: 'text-[var(--verdict-info)]',
+    gutterClass: 'bg-[var(--verdict-info)]',
+    hexColor: 'var(--verdict-info)',
   },
   suspicious: {
     key: 'suspicious',
     label: 'Suspicious',
     shortLabel: 'SUSP',
-    badgeClass: 'bg-amber-500 text-slate-950 dark:bg-amber-500 dark:text-slate-950 font-semibold',
+    badgeClass:
+      'bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] border border-[var(--verdict-suspicious-rule)] font-semibold',
     softClass:
-      'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70',
-    textClass: 'text-amber-600 dark:text-amber-400',
-    gutterClass: 'bg-amber-500',
-    hexColor: '#f59e0b',
+      'bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] border-[var(--verdict-suspicious-rule)]',
+    textClass: 'text-[var(--verdict-suspicious)]',
+    gutterClass: 'bg-[var(--verdict-suspicious)]',
+    hexColor: 'var(--verdict-suspicious)',
   },
   malicious: {
     key: 'malicious',
     label: 'Malicious',
     shortLabel: 'MAL',
-    badgeClass: 'bg-red-600 text-white dark:bg-red-600 dark:text-white font-semibold',
+    badgeClass:
+      'bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)] border border-[var(--verdict-malicious-rule)] font-semibold',
     softClass:
-      'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/50 dark:text-red-300 dark:border-red-800/70',
-    textClass: 'text-red-600 dark:text-red-400',
-    gutterClass: 'bg-red-500',
-    hexColor: '#ef4444',
+      'bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)] border-[var(--verdict-malicious-rule)]',
+    textClass: 'text-[var(--verdict-malicious)]',
+    gutterClass: 'bg-[var(--verdict-malicious)]',
+    hexColor: 'var(--verdict-malicious)',
   },
   highly_malicious: {
     key: 'highly_malicious',
     label: 'Highly Malicious',
     shortLabel: 'CRIT',
-    badgeClass: 'bg-rose-800 text-white dark:bg-rose-700 dark:text-white font-bold',
+    badgeClass:
+      'bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] border border-[var(--verdict-critical-rule)] font-semibold',
     softClass:
-      'bg-rose-100 text-rose-900 border-rose-300 dark:bg-rose-950/70 dark:text-rose-200 dark:border-rose-700',
-    textClass: 'text-rose-700 dark:text-rose-300',
-    gutterClass: 'bg-rose-600',
-    hexColor: '#be123c',
+      'bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] border-[var(--verdict-critical-rule)]',
+    textClass: 'text-[var(--verdict-critical)]',
+    gutterClass: 'bg-[var(--verdict-critical)]',
+    hexColor: 'var(--verdict-critical)',
   },
 };
 

@@ -90,13 +90,13 @@ export function UsersPage() {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
             Users & Administration
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-xs text-[var(--color-muted)] mt-0.5">
             Manage analyst accounts, administrative roles, and maximum TLP clearance levels.
           </p>
         </div>
@@ -104,53 +104,55 @@ export function UsersPage() {
           <button
             type="button"
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium"
+            className="g-btn-secondary"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             Refresh
           </button>
           <button
             type="button"
             onClick={() => setModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
+            className="g-btn-primary"
           >
-            <Plus className="w-3.5 h-3.5" /> Create User
+            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+            Create user
           </button>
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+      <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="px-4 py-3">Username</th>
-                <th className="px-4 py-3">Name & Email</th>
-                <th className="px-4 py-3">Clearance</th>
-                <th className="px-4 py-3">Roles</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3">Last Login</th>
-                <th className="px-4 py-3 text-right">Actions</th>
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <th className="px-4 py-2.5 font-medium">Username</th>
+                <th className="px-4 py-2.5 font-medium">Name & Email</th>
+                <th className="px-4 py-2.5 font-medium">Clearance</th>
+                <th className="px-4 py-2.5 font-medium">Roles</th>
+                <th className="px-4 py-2.5 font-medium">Status</th>
+                <th className="px-4 py-2.5 font-medium text-right">Last Login</th>
+                <th className="px-4 py-2.5 font-medium text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-[var(--color-rule)]">
               {users.map((u) => (
-                <tr key={u.username} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="px-4 py-2.5 font-mono font-semibold text-slate-900 dark:text-slate-100">
+                <tr key={u.username} className="g-row-hover">
+                  <td className="px-4 py-2.5 align-middle font-mono font-semibold text-[var(--color-ink)] whitespace-nowrap">
                     {u.username}
                   </td>
-                  <td className="px-4 py-2.5">
-                    <div className="font-medium">{u.name}</div>
-                    <div className="text-[11px] text-slate-500">{u.email || '—'}</div>
+                  <td className="px-4 py-2.5 align-middle">
+                    <div className="font-medium text-[var(--color-ink)]">{u.name}</div>
+                    <div className="text-[11px] text-[var(--color-muted)]">{u.email || '—'}</div>
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td className="px-4 py-2.5 align-middle whitespace-nowrap">
                     <ClassificationBadge classification={u.classification} size="xs" />
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td className="px-4 py-2.5 align-middle">
                     <div className="flex flex-wrap gap-1">
                       {u.is_admin && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 font-mono text-[10px] font-semibold">
-                          <Shield className="w-2.5 h-2.5" /> admin
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)] font-mono text-[10px] font-semibold">
+                          <Shield className="w-2.5 h-2.5" strokeWidth={1.75} />
+                          admin
                         </span>
                       )}
                       {(u.roles ?? [])
@@ -158,40 +160,53 @@ export function UsersPage() {
                         .map((r) => (
                           <span
                             key={r}
-                            className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px]"
+                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-mono text-[10px]"
                           >
                             {r}
                           </span>
                         ))}
                     </div>
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td className="px-4 py-2.5 align-middle whitespace-nowrap">
                     <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold ${
                         u.is_active
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-red-500/15 text-red-700 dark:text-red-300'
+                          ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
+                          : 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]'
                       }`}
                     >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          u.is_active ? 'bg-[var(--verdict-safe)]' : 'bg-[var(--verdict-critical)]'
+                        }`}
+                      />
                       {u.is_active ? 'Active' : 'Disabled'}
                     </span>
                   </td>
-                  <td className="px-4 py-2.5 text-slate-500">
+                  <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                     {formatRelativeTime(u.last_login || u.created)}
                   </td>
-                  <td className="px-4 py-2.5 text-right">
+                  <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                     <button
                       type="button"
                       disabled={u.username === currentUser?.username}
                       onClick={() => void handleDelete(u.username)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-30"
+                      className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
                       title="Delete user"
+                      aria-label={`Delete ${u.username}`}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                     </button>
                   </td>
                 </tr>
               ))}
+              {!loading && users.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="px-4 py-12 text-center text-[var(--color-muted)]">
+                    No operator accounts found.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -206,7 +221,7 @@ export function UsersPage() {
             <button
               type="button"
               onClick={() => setModalOpen(false)}
-              className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+              className="g-btn-secondary"
             >
               Cancel
             </button>
@@ -214,61 +229,65 @@ export function UsersPage() {
               type="button"
               disabled={saving}
               onClick={() => void handleCreate()}
-              className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold disabled:opacity-50"
+              className="g-btn-primary"
             >
-              {saving ? 'Creating…' : 'Create User'}
+              {saving ? 'Creating…' : 'Create user'}
             </button>
           </>
         }
       >
-        <div className="space-y-3 text-xs">
+        <div className="space-y-3.5 text-xs">
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block font-medium mb-1">Username</label>
+              <label className="block font-medium text-[var(--color-ink-2)] mb-1">Username</label>
               <input
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="jdoe"
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                className="g-input font-mono"
               />
             </div>
             <div>
-              <label className="block font-medium mb-1">Full Name</label>
+              <label className="block font-medium text-[var(--color-ink-2)] mb-1">Full Name</label>
               <input
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Jane Doe"
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                className="g-input"
               />
             </div>
           </div>
           <div>
-            <label className="block font-medium mb-1">Email</label>
+            <label className="block font-medium text-[var(--color-ink-2)] mb-1">Email</label>
             <input
               type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="analyst@example.org"
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              className="g-input"
             />
           </div>
           <div>
-            <label className="block font-medium mb-1">Initial Password</label>
+            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
+              Initial Password
+            </label>
             <input
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              className="g-input"
             />
           </div>
           <div>
-            <label className="block font-medium mb-1">Max Classification</label>
+            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
+              Max Classification
+            </label>
             <select
               value={classification}
               onChange={(e) => setClassification(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+              className="g-input font-mono"
             >
               {TLP_OPTIONS.map((opt) => (
                 <option key={opt} value={opt}>
@@ -277,12 +296,12 @@ export function UsersPage() {
               ))}
             </select>
           </div>
-          <label className="inline-flex items-center gap-2 cursor-pointer pt-1">
+          <label className="inline-flex items-center gap-2 cursor-pointer pt-1 text-[var(--color-ink-2)]">
             <input
               type="checkbox"
               checked={isAdmin}
               onChange={(e) => setIsAdmin(e.target.checked)}
-              className="rounded border-slate-400"
+              className="accent-[var(--color-accent)] cursor-pointer"
             />
             <span>Grant Administrator privileges</span>
           </label>

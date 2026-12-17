@@ -1,12 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
-  Activity,
   Bot,
-  Clock,
   Cpu,
   Database,
-  HardDrive,
-  Layers,
   Loader2,
   Plus,
   Radio,
@@ -57,24 +53,25 @@ function formatSinkKind(kind: string): { label: string; badgeClass: string } {
   if (norm.includes('cef') || norm.includes('syslog')) {
     return {
       label: 'CEF Syslog',
-      badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
+      badgeClass: 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]',
     };
   }
   if (norm.includes('sentinel')) {
     return {
       label: 'Sentinel Webhook',
-      badgeClass: 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30',
+      badgeClass: 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)]',
     };
   }
   if (norm.includes('elastic') || norm.includes('ecs')) {
     return {
       label: 'Elastic ECS',
-      badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+      badgeClass:
+        'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
     };
   }
   return {
     label: 'Generic Webhook',
-    badgeClass: 'bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30',
+    badgeClass: 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)]',
   };
 }
 
@@ -269,208 +266,231 @@ export function StatusPage() {
 
   const mcpUrl = `${window.location.origin}/api/v4/mcp`;
   const ingestUrl = `${window.location.origin}/api/v4/ingest/`;
+  const collectionEntries = Object.entries(status?.counts ?? {});
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
             System Status & Telemetry
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Live Gantry server runtime health, datastore collections, SIEM sinks, fast-path ingress, and MCP integration.
+          <p className="text-xs text-[var(--color-muted)] mt-0.5">
+            Runtime health, datastore collection inventory, SIEM output sinks, fast-path ingress, and MCP endpoints.
           </p>
         </div>
         <button
           type="button"
           onClick={() => void refreshAll()}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+          className="g-btn-secondary"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
           Refresh
         </button>
       </div>
 
-      {/* Top Runtime Metrics */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Server Health</span>
-            <Activity className="w-4 h-4 text-emerald-500" />
+      {/* Horizontal System Telemetry Strip */}
+      <div className="g-surface grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
+        <div className="px-4 py-3">
+          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+            Status
           </div>
-          <div className="mt-2 flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-            <span className="text-xl font-bold font-mono uppercase text-emerald-600 dark:text-emerald-400">
+          <div className="mt-1 flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-[var(--verdict-safe)] shrink-0" />
+            <span className="text-lg font-bold font-mono uppercase text-[var(--verdict-safe)]">
               {status?.status || 'ONLINE'}
             </span>
           </div>
-          <div className="text-[11px] font-mono text-slate-400 mt-1">
+        </div>
+
+        <div className="px-4 py-3">
+          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+            Version
+          </div>
+          <div className="mt-1 text-lg font-bold font-mono tabular-nums text-[var(--color-ink)]">
             v{status?.version || '0.1.0'}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Uptime</span>
-            <Clock className="w-4 h-4 text-sky-500" />
+        <div className="px-4 py-3">
+          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+            Uptime
           </div>
-          <div className="mt-2 text-xl font-bold font-mono tabular-nums">
+          <div className="mt-1 text-lg font-bold font-mono tabular-nums text-[var(--color-ink)]">
             {formatUptime(status?.uptime_secs)}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Queue Depth</span>
-            <Layers className="w-4 h-4 text-amber-500" />
+        <div className="px-4 py-3">
+          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+            Queue Depth
           </div>
-          <div className="mt-2 text-xl font-bold font-mono tabular-nums">
-            {status?.queue_depth ?? 0}
+          <div className="mt-1 text-lg font-bold font-mono tabular-nums text-[var(--color-ink)]">
+            {(status?.queue_depth ?? 0).toLocaleString()}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>Filestore Usage</span>
-            <HardDrive className="w-4 h-4 text-purple-500" />
+        <div className="px-4 py-3 col-span-2 sm:col-span-1">
+          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+            Storage Size
           </div>
-          <div className="mt-2 text-xl font-bold font-mono tabular-nums">
+          <div className="mt-1 text-lg font-bold font-mono tabular-nums text-[var(--color-ink)]">
             {bytesToSize(status?.storage_bytes)}
           </div>
         </div>
       </div>
 
-      {/* Collection Counts */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <Database className="w-4 h-4 text-sky-500" />
-          Datastore Collection Counts
+      {/* Compact Hairline-Divided Collection Inventory Ledger */}
+      <section className="g-surface overflow-hidden">
+        <div className="g-panel-header bg-[var(--color-paper-inset)]">
+          <div className="flex items-center gap-2">
+            <Database className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+              Collection Inventory
+            </h2>
+          </div>
+          <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+            {collectionEntries.length} collections
+          </span>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
-          {Object.entries(status?.counts ?? {}).map(([col, count]) => (
-            <div
-              key={col}
-              className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3"
-            >
-              <div className="text-[11px] font-mono uppercase text-slate-500">{col}</div>
-              <div className="text-lg font-bold font-mono tabular-nums mt-0.5">
-                {Number(count).toLocaleString()}
+
+        {collectionEntries.length > 0 ? (
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-px bg-[var(--color-rule)]">
+            {collectionEntries.map(([col, count]) => (
+              <div key={col} className="bg-[var(--color-paper-2)] px-3.5 py-2.5">
+                <div className="font-mono text-[10px] uppercase tracking-[0.05em] text-[var(--color-muted)] truncate">
+                  {col}
+                </div>
+                <div className="font-mono text-base font-semibold tabular-nums text-[var(--color-ink)] mt-0.5">
+                  {Number(count).toLocaleString()}
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
-      </div>
+            ))}
+          </div>
+        ) : (
+          <div className="px-4 py-6 text-center text-xs text-[var(--color-muted)]">
+            No collection metrics reported yet.
+          </div>
+        )}
+      </section>
 
       {/* SIEM / Sentinel Output Sinks */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+      <section className="g-surface overflow-hidden">
+        <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
           <div>
-            <div className="flex items-center gap-2 text-sm font-semibold">
-              <Radio className="w-4 h-4 text-indigo-500" />
-              SIEM / Sentinel Output Sinks
+            <div className="flex items-center gap-2">
+              <Radio className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+              <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+                SIEM / Sentinel Output Sinks
+              </h2>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
               Stream completed triage verdicts & alerts directly to Microsoft Sentinel, CEF Syslog, Elastic ECS, or SOAR webhooks.
             </p>
           </div>
           <button
             type="button"
             onClick={() => setAddOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors"
+            className="g-btn-primary h-8!"
           >
-            <Plus className="w-3.5 h-3.5" />
-            Add Sink
+            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+            Add sink
           </button>
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="px-4 py-2.5">Sink</th>
-                <th className="px-4 py-2.5">Type</th>
-                <th className="px-4 py-2.5">Target</th>
-                <th className="px-4 py-2.5">Min Score</th>
-                <th className="px-4 py-2.5">Sent / Errors</th>
-                <th className="px-4 py-2.5 text-right">Actions</th>
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <th className="px-4 py-2 font-medium">Sink</th>
+                <th className="px-4 py-2 font-medium">Type</th>
+                <th className="px-4 py-2 font-medium">Target</th>
+                <th className="px-4 py-2 font-medium text-right">Min Score</th>
+                <th className="px-4 py-2 font-medium text-right">Sent / Errors</th>
+                <th className="px-4 py-2 font-medium text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-[var(--color-rule)]">
               {sinks.map((sink) => {
                 const kindInfo = formatSinkKind(sink.kind);
                 const isTesting = testingId === sink.id;
                 const isDeleting = deletingId === sink.id;
                 return (
-                  <tr key={sink.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-2.5">
+                  <tr key={sink.id} className="g-row-hover">
+                    <td className="px-4 py-2.5 align-middle">
                       <div className="flex items-center gap-2">
                         <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            sink.enabled ? 'bg-emerald-500' : 'bg-slate-400'
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            sink.enabled
+                              ? 'bg-[var(--verdict-safe)]'
+                              : 'bg-[var(--color-rule-strong)]'
                           }`}
                           title={sink.enabled ? 'Enabled' : 'Disabled'}
                         />
-                        <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        <span className="font-semibold text-[var(--color-ink)]">
                           {sink.name}
                         </span>
                       </div>
                       {sink.last_error && (
                         <div
-                          className="text-[10px] font-mono text-red-600 dark:text-red-400 truncate max-w-xs mt-0.5"
+                          className="text-[10px] font-mono text-[var(--verdict-critical)] truncate max-w-xs mt-0.5"
                           title={sink.last_error}
                         >
                           Last error: {sink.last_error}
                         </div>
                       )}
                     </td>
-                    <td className="px-4 py-2.5 whitespace-nowrap">
+                    <td className="px-4 py-2.5 align-middle whitespace-nowrap">
                       <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-semibold ${kindInfo.badgeClass}`}
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold ${kindInfo.badgeClass}`}
                       >
                         {kindInfo.label}
                       </span>
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-300 max-w-xs truncate" title={sink.target}>
+                    <td
+                      className="px-4 py-2.5 align-middle font-mono text-[11px] text-[var(--color-ink-2)] max-w-xs truncate"
+                      title={sink.target}
+                    >
                       {sink.target}
                     </td>
-                    <td className="px-4 py-2.5 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
                       ≥ {sink.min_score}
                     </td>
-                    <td className="px-4 py-2.5 whitespace-nowrap">
-                      <div className="flex items-center gap-2 font-mono tabular-nums">
-                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                          {sink.sent_count.toLocaleString()} sent
+                    <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+                        <span className="text-[var(--verdict-safe)] font-semibold">
+                          {sink.sent_count.toLocaleString()}
                         </span>
-                        <span className="text-slate-300 dark:text-slate-700">/</span>
+                        <span className="text-[var(--color-rule-strong)]">/</span>
                         <span
                           className={
                             sink.error_count > 0
-                              ? 'text-red-600 dark:text-red-400 font-semibold'
-                              : 'text-slate-500'
+                              ? 'text-[var(--verdict-critical)] font-semibold'
+                              : 'text-[var(--color-muted)]'
                           }
                         >
-                          {sink.error_count.toLocaleString()} err
+                          {sink.error_count.toLocaleString()}
                         </span>
                       </div>
                       {sink.last_sent && (
-                        <div className="text-[10px] text-slate-400 mt-0.5">
-                          Last sent {formatRelativeTime(sink.last_sent)}
+                        <div className="text-[10px] font-mono tabular-nums text-[var(--color-muted)] mt-0.5">
+                          {formatRelativeTime(sink.last_sent)}
                         </div>
                       )}
                     </td>
-                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                    <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
                           disabled={isTesting || isDeleting}
                           onClick={() => void handleTestSink(sink)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                          className="g-btn-secondary h-7! px-2.5! text-[11px]!"
                           title="Send synthetic test event to this sink"
                         >
                           {isTesting ? (
                             <Loader2 className="w-3 h-3 animate-spin" />
                           ) : (
-                            <Send className="w-3 h-3" />
+                            <Send className="w-3 h-3" strokeWidth={1.75} />
                           )}
                           Test
                         </button>
@@ -478,13 +498,13 @@ export function StatusPage() {
                           type="button"
                           disabled={isDeleting || isTesting}
                           onClick={() => void handleDeleteSink(sink)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-red-200 dark:border-red-900/70 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 disabled:opacity-50 transition-colors"
+                          className="g-btn-danger h-7! px-2.5! text-[11px]!"
                           title="Delete sink"
                         >
                           {isDeleting ? (
                             <Loader2 className="w-3 h-3 animate-spin" />
                           ) : (
-                            <Trash2 className="w-3 h-3" />
+                            <Trash2 className="w-3 h-3" strokeWidth={1.75} />
                           )}
                           Delete
                         </button>
@@ -497,16 +517,16 @@ export function StatusPage() {
               {!sinksLoading && sinks.length === 0 && (
                 <tr>
                   <td colSpan={6} className="px-5 py-8 text-center">
-                    <div className="text-xs text-slate-500 dark:text-slate-400 space-y-1">
-                      <p className="font-medium text-slate-700 dark:text-slate-300">
+                    <div className="text-xs text-[var(--color-muted)] space-y-1">
+                      <p className="font-medium text-[var(--color-ink-2)]">
                         No SIEM output sinks configured yet.
                       </p>
                       <p>
-                        Click <span className="font-semibold">Add Sink</span> above or configure via{' '}
-                        <code className="font-mono text-[11px]">GANTRY_SYSLOG_ADDR</code>,{' '}
-                        <code className="font-mono text-[11px]">GANTRY_SENTINEL_WEBHOOK_URL</code>,{' '}
-                        <code className="font-mono text-[11px]">GANTRY_ELASTIC_URL</code>, or{' '}
-                        <code className="font-mono text-[11px]">GANTRY_WEBHOOK_URL</code>.
+                        Click <span className="font-semibold text-[var(--color-ink)]">Add sink</span> above or configure via{' '}
+                        <code className="font-mono text-[11px] text-[var(--color-ink-2)]">GANTRY_SYSLOG_ADDR</code>,{' '}
+                        <code className="font-mono text-[11px] text-[var(--color-ink-2)]">GANTRY_SENTINEL_WEBHOOK_URL</code>,{' '}
+                        <code className="font-mono text-[11px] text-[var(--color-ink-2)]">GANTRY_ELASTIC_URL</code>, or{' '}
+                        <code className="font-mono text-[11px] text-[var(--color-ink-2)]">GANTRY_WEBHOOK_URL</code>.
                       </p>
                     </div>
                   </td>
@@ -515,53 +535,179 @@ export function StatusPage() {
             </tbody>
           </table>
         </div>
-      </div>
+      </section>
 
-      {/* Service Health Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2 text-sm font-semibold">
-          <Cpu className="w-4 h-4 text-sky-500" />
-          Service Health Summary
+      {/* Fast-Path Ingress (/api/v4/ingest/) & MCP (/api/v4/mcp) Technical Reference Panel */}
+      <section className="g-surface overflow-hidden">
+        <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
+          <div className="flex items-center gap-2">
+            <Zap className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+              Fast-Path Ingress (/api/v4/ingest/) & MCP (/api/v4/mcp)
+            </h2>
+          </div>
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] font-mono text-[10px] font-semibold">
+            <Shield className="w-3 h-3" strokeWidth={1.75} />
+            TLP:RED Outbound Guard Active
+          </span>
+        </div>
+
+        <div className="p-4 space-y-4 bg-[var(--color-paper-inset)]">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {/* Ingest Endpoint */}
+            <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                  Synchronous Scan Ingress
+                </span>
+                <CopyButton value={ingestUrl} label="Copy URL" />
+              </div>
+              <div className="font-mono text-xs text-[var(--color-ink)] truncate">
+                POST {ingestUrl}
+              </div>
+              <p className="text-[11px] text-[var(--color-ink-2)] leading-relaxed">
+                Strelka-inspired synchronous endpoint for email gateways, ICAP proxies, and Zeek/Suricata pipelines. Returns flat JSON verdicts with configurable persistence (
+                <code className="font-mono text-[var(--color-ink)]">persist=malicious|always|never</code>).
+              </p>
+            </div>
+
+            {/* MCP Endpoint */}
+            <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                  <Bot className="w-3 h-3 text-[var(--color-accent)]" strokeWidth={1.75} />
+                  Model Context Protocol (MCP)
+                </span>
+                <CopyButton value={mcpUrl} label="Copy URL" />
+              </div>
+              <div className="font-mono text-xs text-[var(--color-ink)] truncate">
+                POST {mcpUrl}
+              </div>
+              <p className="text-[11px] text-[var(--color-ink-2)] leading-relaxed">
+                JSON-RPC 2.0 server (<code className="font-mono text-[var(--color-ink)]">initialize</code>,{' '}
+                <code className="font-mono text-[var(--color-ink)]">tools/list</code>,{' '}
+                <code className="font-mono text-[var(--color-ink)]">tools/call</code>) for AI-assisted sample submission, search, alert triage, badlist/safelist management, and signature lookups.
+              </p>
+            </div>
+          </div>
+
+          {/* External Engines Technical Reference Ledger */}
+          <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] overflow-hidden grid grid-cols-1 md:grid-cols-2 gap-px bg-[var(--color-rule)]">
+            <div className="bg-[var(--color-paper-2)] p-3 space-y-1">
+              <div className="text-xs font-semibold text-[var(--color-ink)]">
+                ClamAV (<code className="font-mono">clamd</code> INSTREAM)
+              </div>
+              <p className="text-[11px] text-[var(--color-muted)]">
+                Pure-Rust TCP <code className="font-mono text-[var(--color-ink-2)]">zINSTREAM</code> scanner (zero C deps). Configure via{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_CLAMD_ADDR</code> or{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">ClamAvService</code> config{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">addr</code>.
+              </p>
+            </div>
+
+            <div className="bg-[var(--color-paper-2)] p-3 space-y-1">
+              <div className="text-xs font-semibold text-[var(--color-ink)]">
+                OPSWAT MetaDefender Cloud v4
+              </div>
+              <p className="text-[11px] text-[var(--color-muted)]">
+                Multi-engine AV hash lookup (<code className="font-mono text-[var(--color-ink-2)]">/v4/hash/&#123;sha256&#125;</code>). Set{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_METADEFENDER_API_KEY</code> or{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">MetaDefenderService</code>{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">api_key</code>.
+              </p>
+            </div>
+
+            <div className="bg-[var(--color-paper-2)] p-3 space-y-1">
+              <div className="text-xs font-semibold text-[var(--color-ink)]">
+                VirusTotal v3
+              </div>
+              <p className="text-[11px] text-[var(--color-muted)]">
+                Hash reputation & engine breakdown (<code className="font-mono text-[var(--color-ink-2)]">/api/v3/files/&#123;sha256&#125;</code>). Set{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_VT_API_KEY</code> or{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">VirusTotalService</code>{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">api_key</code>.
+              </p>
+            </div>
+
+            <div className="bg-[var(--color-paper-2)] p-3 space-y-1">
+              <div className="text-xs font-semibold text-[var(--color-ink)]">
+                CAPEv2 Sandbox & CDR Hook
+              </div>
+              <p className="text-[11px] text-[var(--color-muted)]">
+                Dynamic detonation & process trees via{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_CAPE_URL</code> /{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_CAPE_TOKEN</code>; optional pixel CDR via{' '}
+                <code className="font-mono text-[var(--color-ink-2)]">GANTRY_DANGERZONE_CMD</code>.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Service Health Ledger */}
+      <section className="g-surface overflow-hidden">
+        <div className="g-panel-header bg-[var(--color-paper-inset)]">
+          <div className="flex items-center gap-2">
+            <Cpu className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+              Service Health Ledger
+            </h2>
+          </div>
+          <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+            {(status?.services_summary ?? []).length} services
+          </span>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="px-4 py-2.5">Service</th>
-                <th className="px-4 py-2.5">Stage</th>
-                <th className="px-4 py-2.5">Status</th>
-                <th className="px-4 py-2.5">Runs</th>
-                <th className="px-4 py-2.5">Errors</th>
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <th className="px-4 py-2 font-medium">Service</th>
+                <th className="px-4 py-2 font-medium">Stage</th>
+                <th className="px-4 py-2 font-medium">Status</th>
+                <th className="px-4 py-2 font-medium text-right">Runs</th>
+                <th className="px-4 py-2 font-medium text-right">Errors</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-[var(--color-rule)]">
               {(status?.services_summary ?? []).map((svc) => (
-                <tr key={svc.name}>
-                  <td className="px-4 py-2.5 font-semibold">{svc.name}</td>
-                  <td className="px-4 py-2.5 font-mono text-slate-500">{svc.stage}</td>
+                <tr key={svc.name} className="g-row-hover">
+                  <td className="px-4 py-2.5 font-semibold text-[var(--color-ink)]">{svc.name}</td>
+                  <td className="px-4 py-2.5 font-mono text-[11px] text-[var(--color-muted)]">
+                    {svc.stage}
+                  </td>
                   <td className="px-4 py-2.5">
                     <span
-                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold ${
                         svc.enabled
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                          ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
+                          : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]'
                       }`}
                     >
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${
-                          svc.enabled ? 'bg-emerald-500' : 'bg-slate-400'
+                          svc.enabled ? 'bg-[var(--verdict-safe)]' : 'bg-[var(--color-rule-strong)]'
                         }`}
                       />
                       {svc.enabled ? 'Enabled' : 'Disabled'}
                     </span>
                   </td>
-                  <td className="px-4 py-2.5 font-mono">{svc.runs ?? 0}</td>
-                  <td className="px-4 py-2.5 font-mono">{svc.errors ?? 0}</td>
+                  <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--color-ink)]">
+                    {(svc.runs ?? 0).toLocaleString()}
+                  </td>
+                  <td
+                    className={`px-4 py-2.5 text-right font-mono tabular-nums ${
+                      (svc.errors ?? 0) > 0
+                        ? 'text-[var(--verdict-critical)] font-semibold'
+                        : 'text-[var(--color-muted)]'
+                    }`}
+                  >
+                    {(svc.errors ?? 0).toLocaleString()}
+                  </td>
                 </tr>
               ))}
               {(status?.services_summary ?? []).length === 0 && (
                 <tr>
-                  <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={5} className="px-4 py-8 text-center text-[var(--color-muted)]">
                     No service telemetry reported yet.
                   </td>
                 </tr>
@@ -569,92 +715,7 @@ export function StatusPage() {
             </tbody>
           </table>
         </div>
-      </div>
-
-      {/* Fast-Path Ingress & External Engines Info Card */}
-      <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-sm font-semibold text-emerald-800 dark:text-emerald-300">
-            <Zap className="w-4 h-4" />
-            Fast-Path Ingress (/api/v4/ingest/) & External Engines
-          </div>
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">
-            <Shield className="w-3 h-3" />
-            TLP:RED Outbound Guard Active
-          </span>
-        </div>
-
-        <p className="text-xs text-slate-600 dark:text-slate-400">
-          Strelka-inspired synchronous scanning endpoint for email gateways, ICAP proxies, and Zeek/Suricata pipelines. Returns flat JSON verdicts with configurable persistence (<code className="font-mono">persist=malicious|always|never</code>) so clean traffic never bloats storage.
-        </p>
-
-        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 font-mono text-xs">
-          <span className="truncate">POST {ingestUrl}</span>
-          <CopyButton value={ingestUrl} label="Copy URL" />
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-          <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-950/60 p-3 space-y-1">
-            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-              ClamAV (<code className="font-mono">clamd</code> INSTREAM)
-            </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Pure-Rust TCP <code className="font-mono">zINSTREAM</code> scanner (zero C deps). Configure via{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">GANTRY_CLAMD_ADDR</code> or{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">ClamAvService</code> config <code className="font-mono">addr</code>.
-            </p>
-          </div>
-
-          <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-950/60 p-3 space-y-1">
-            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-              OPSWAT MetaDefender Cloud v4
-            </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Multi-engine AV hash lookup (<code className="font-mono">/v4/hash/&#123;sha256&#125;</code>). Set{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">GANTRY_METADEFENDER_API_KEY</code> or{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">MetaDefenderService</code> <code className="font-mono">api_key</code>.
-            </p>
-          </div>
-
-          <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-950/60 p-3 space-y-1">
-            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-              VirusTotal v3
-            </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Hash reputation & engine breakdown (<code className="font-mono">/api/v3/files/&#123;sha256&#125;</code>). Set{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">GANTRY_VT_API_KEY</code> or{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">VirusTotalService</code> <code className="font-mono">api_key</code>.
-            </p>
-          </div>
-
-          <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white/80 dark:bg-slate-950/60 p-3 space-y-1">
-            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-              CAPEv2 Sandbox & CDR Hook
-            </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Dynamic detonation & process trees via{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">GANTRY_CAPE_URL</code> /{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">GANTRY_CAPE_TOKEN</code>; optional pixel CDR via{' '}
-              <code className="font-mono text-slate-700 dark:text-slate-300">GANTRY_DANGERZONE_CMD</code>.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      {/* Built-in MCP Server Info Card */}
-      <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-5 space-y-3">
-        <div className="flex items-center gap-2 text-sm font-semibold text-sky-700 dark:text-sky-300">
-          <Bot className="w-4 h-4" />
-          Built-in Model Context Protocol (MCP) Server
-        </div>
-        <p className="text-xs text-slate-600 dark:text-slate-400">
-          Connect AI agents directly to Gantry via JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) for automated sample submission, search, alert triage, badlist/safelist management, and signature lookups.
-        </p>
-        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 font-mono text-xs">
-          <span className="truncate">POST {mcpUrl}</span>
-          <CopyButton value={mcpUrl} label="Copy URL" />
-        </div>
-      </div>
+      </section>
 
       {/* Add SIEM Sink Modal */}
       <Modal
@@ -674,7 +735,7 @@ export function StatusPage() {
                 setAddOpen(false);
                 resetAddForm();
               }}
-              className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="g-btn-secondary"
             >
               Cancel
             </button>
@@ -682,10 +743,10 @@ export function StatusPage() {
               type="submit"
               form="add-sink-form"
               disabled={addBusy}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-sky-600 hover:bg-sky-500 disabled:opacity-50"
+              className="g-btn-primary"
             >
               {addBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              {addBusy ? 'Saving…' : 'Create Sink'}
+              {addBusy ? 'Saving…' : 'Create sink'}
             </button>
           </>
         }
@@ -693,7 +754,7 @@ export function StatusPage() {
         <form id="add-sink-form" onSubmit={(e) => void handleAddSink(e)} className="space-y-4">
           {/* Sink Type Grid */}
           <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+            <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
               Sink Type
             </label>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -704,14 +765,14 @@ export function StatusPage() {
                     key={opt.value}
                     type="button"
                     onClick={() => setSinkKind(opt.value)}
-                    className={`text-left p-2.5 rounded-lg border transition-colors ${
+                    className={`text-left p-2.5 rounded-[var(--radius-sm)] border cursor-pointer transition-colors duration-[140ms] ${
                       selected
-                        ? 'border-sky-500 bg-sky-500/10 text-slate-900 dark:text-white'
-                        : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-700 dark:text-slate-300'
+                        ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
+                        : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] hover:border-[var(--color-rule-strong)] text-[var(--color-ink-2)]'
                     }`}
                   >
-                    <div className="text-xs font-semibold">{opt.label}</div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    <div className="text-xs font-semibold text-[var(--color-ink)]">{opt.label}</div>
+                    <div className="text-[11px] text-[var(--color-muted)] mt-0.5">
                       {opt.subtitle}
                     </div>
                   </button>
@@ -722,7 +783,7 @@ export function StatusPage() {
 
           {/* Sink Name */}
           <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
               Display Name
             </label>
             <input
@@ -739,7 +800,7 @@ export function StatusPage() {
                   ? 'e.g. SOC Elastic ECS Cluster'
                   : 'e.g. SOAR Triage Webhook'
               }
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+              className="g-input"
             />
           </div>
 
@@ -747,20 +808,20 @@ export function StatusPage() {
           {sinkKind === 'cef_syslog' ? (
             <div className="grid grid-cols-12 gap-2.5">
               <div className="col-span-3">
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
                   Protocol
                 </label>
                 <select
                   value={syslogProto}
                   onChange={(e) => setSyslogProto(e.target.value === 'tcp' ? 'tcp' : 'udp')}
-                  className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="g-input font-mono"
                 >
                   <option value="udp">UDP</option>
                   <option value="tcp">TCP</option>
                 </select>
               </div>
               <div className="col-span-6">
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
                   Syslog Host / IP
                 </label>
                 <input
@@ -769,11 +830,11 @@ export function StatusPage() {
                   value={syslogHost}
                   onChange={(e) => setSyslogHost(e.target.value)}
                   placeholder="10.0.10.25"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="g-input font-mono"
                 />
               </div>
               <div className="col-span-3">
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
                   Port
                 </label>
                 <input
@@ -783,14 +844,14 @@ export function StatusPage() {
                   required
                   value={syslogPort}
                   onChange={(e) => setSyslogPort(Number(e.target.value) || 514)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="g-input font-mono tabular-nums"
                 />
               </div>
             </div>
           ) : (
             <div className="space-y-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
                   {sinkKind === 'elastic_ecs'
                     ? 'Elasticsearch URL or Local NDJSON Path'
                     : 'Target Webhook URL'}
@@ -807,13 +868,13 @@ export function StatusPage() {
                       ? 'https://elastic.internal:9200 or /var/log/gantry-ecs.ndjson'
                       : 'https://soar.internal/hooks/gantry'
                   }
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="g-input font-mono"
                 />
               </div>
 
               {sinkKind === 'elastic_ecs' && (
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
                     Index / Data Stream Name
                   </label>
                   <input
@@ -821,13 +882,13 @@ export function StatusPage() {
                     value={sinkIndex}
                     onChange={(e) => setSinkIndex(e.target.value)}
                     placeholder="gantry-events"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                    className="g-input font-mono"
                   />
                 </div>
               )}
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
                   {sinkKind === 'sentinel_webhook'
                     ? 'Bearer Token (optional)'
                     : sinkKind === 'elastic_ecs'
@@ -839,7 +900,7 @@ export function StatusPage() {
                   value={sinkSecret}
                   onChange={(e) => setSinkSecret(e.target.value)}
                   placeholder="Stored server-side and redacted in API responses"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                  className="g-input font-mono"
                 />
               </div>
             </div>
@@ -847,20 +908,20 @@ export function StatusPage() {
 
           {/* Minimum Score */}
           <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
               Minimum Score Threshold
             </label>
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <input
                 type="number"
                 min={0}
                 max={10000}
                 value={sinkMinScore}
                 onChange={(e) => setSinkMinScore(Math.max(0, Number(e.target.value) || 0))}
-                className="w-28 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-sky-500"
+                className="g-input w-28! font-mono tabular-nums"
               />
-              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                0 = all scans • 500 = suspicious & above • 1000 = malicious only
+              <span className="text-[11px] text-[var(--color-muted)]">
+                0 = all scans · 500 = suspicious & above · 1000 = malicious only
               </span>
             </div>
           </div>

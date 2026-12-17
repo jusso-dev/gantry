@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useState } from 'react';
-import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import { X } from 'lucide-react';
 
 export type ToastKind = 'success' | 'error' | 'info';
 
@@ -40,31 +40,38 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const error = useCallback((msg: string) => push('error', msg), [push]);
   const info = useCallback((msg: string) => push('info', msg), [push]);
 
+  const indicatorClass = (kind: ToastKind) =>
+    kind === 'success'
+      ? 'bg-[var(--verdict-safe)]'
+      : kind === 'error'
+        ? 'bg-[var(--verdict-critical)]'
+        : 'bg-[var(--verdict-info)]';
+
   return (
     <ToastContext.Provider value={{ push, success, error, info }}>
       {children}
-      <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-md w-full pointer-events-none px-2">
+      <div
+        aria-live="polite"
+        className="fixed bottom-4 right-4 z-[var(--z-toast)] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
+      >
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={`pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg border shadow-lg text-sm backdrop-blur-md transition-all ${
-              t.kind === 'success'
-                ? 'bg-emerald-950/90 border-emerald-700/80 text-emerald-100'
-                : t.kind === 'error'
-                  ? 'bg-red-950/90 border-red-700/80 text-red-100'
-                  : 'bg-slate-900/95 border-slate-700 text-slate-100'
-            }`}
+            role="status"
+            className="pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 rounded-[var(--radius-md)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-xs text-[var(--color-ink)]"
           >
-            {t.kind === 'success' && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />}
-            {t.kind === 'error' && <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />}
-            {t.kind === 'info' && <Info className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />}
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 mt-1 ${indicatorClass(t.kind)}`}
+              aria-hidden="true"
+            />
             <span className="flex-1 leading-snug">{t.message}</span>
             <button
+              type="button"
               onClick={() => dismiss(t.id)}
-              className="text-slate-400 hover:text-white transition-colors"
+              className="rounded-[var(--radius-xs)] p-0.5 text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] cursor-pointer shrink-0"
               aria-label="Dismiss notification"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5" strokeWidth={1.75} />
             </button>
           </div>
         ))}

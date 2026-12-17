@@ -76,172 +76,205 @@ export function AccountPage() {
   const apiKeys = Object.entries(profile?.api_keys ?? {});
 
   return (
-    <div className="space-y-6 max-w-4xl">
+    <div className="space-y-5 max-w-4xl">
       <div>
-        <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+        <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
           Account & API Keys
         </h1>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+        <p className="text-xs text-[var(--color-muted)] mt-0.5">
           Operator profile, clearance, interface preferences, and programmatic API credentials.
         </p>
       </div>
 
-      {/* Profile & Preferences */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-          <div className="flex items-center gap-2 text-sm font-semibold">
-            <UserIcon className="w-4 h-4 text-sky-500" />
-            Operator Profile
+      {/* Profile & Console Theme */}
+      <div className="g-surface overflow-hidden grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)]">
+        {/* Operator Profile */}
+        <section>
+          <div className="g-panel-header bg-[var(--color-paper-inset)]">
+            <div className="flex items-center gap-2">
+              <UserIcon className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+              <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+                Operator Profile
+              </h2>
+            </div>
           </div>
-          <dl className="space-y-2 text-xs">
-            <div className="flex justify-between">
-              <dt className="text-slate-500">Username</dt>
-              <dd className="font-mono font-semibold">{user?.username}</dd>
+          <dl className="divide-y divide-[var(--color-rule)] text-xs">
+            <div className="flex items-center justify-between px-4 py-2.5">
+              <dt className="text-[var(--color-muted)]">Username</dt>
+              <dd className="font-mono font-semibold text-[var(--color-ink)]">{user?.username}</dd>
             </div>
-            <div className="flex justify-between">
-              <dt className="text-slate-500">Display Name</dt>
-              <dd>{user?.name || user?.username}</dd>
+            <div className="flex items-center justify-between px-4 py-2.5">
+              <dt className="text-[var(--color-muted)]">Display Name</dt>
+              <dd className="text-[var(--color-ink)]">{user?.name || user?.username}</dd>
             </div>
-            <div className="flex justify-between">
-              <dt className="text-slate-500">Clearance</dt>
+            <div className="flex items-center justify-between px-4 py-2.5">
+              <dt className="text-[var(--color-muted)]">Clearance</dt>
               <dd>
                 <ClassificationBadge classification={user?.classification} size="xs" />
               </dd>
             </div>
-            <div className="flex justify-between">
-              <dt className="text-slate-500">Roles</dt>
-              <dd className="font-mono">{(user?.roles ?? ['user']).join(', ')}</dd>
+            <div className="flex items-center justify-between px-4 py-2.5">
+              <dt className="text-[var(--color-muted)]">Roles</dt>
+              <dd className="font-mono text-[var(--color-ink-2)]">
+                {(user?.roles ?? ['user']).join(', ')}
+              </dd>
             </div>
           </dl>
-        </div>
+        </section>
 
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
-          <div className="text-sm font-semibold">Console Theme</div>
-          <p className="text-xs text-slate-500">
-            Choose between the dark-first SOC theme or high-contrast light mode.
-          </p>
-          <div className="grid grid-cols-2 gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => setTheme('dark')}
-              className={`flex items-center justify-center gap-2 py-2.5 rounded-lg border text-xs font-semibold transition-colors ${
-                theme === 'dark'
-                  ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-300'
-                  : 'border-slate-200 dark:border-slate-800 text-slate-500'
-              }`}
-            >
-              <Moon className="w-4 h-4" /> Dark Console
-            </button>
-            <button
-              type="button"
-              onClick={() => setTheme('light')}
-              className={`flex items-center justify-center gap-2 py-2.5 rounded-lg border text-xs font-semibold transition-colors ${
-                theme === 'light'
-                  ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-300'
-                  : 'border-slate-200 dark:border-slate-800 text-slate-500'
-              }`}
-            >
-              <Sun className="w-4 h-4" /> Light Mode
-            </button>
+        {/* Console Theme */}
+        <section className="flex flex-col">
+          <div className="g-panel-header bg-[var(--color-paper-inset)]">
+            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+              Console Theme
+            </h2>
           </div>
-        </div>
-      </div>
-
-      {/* API Keys Generator & Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <KeyRound className="w-4 h-4 text-sky-500" />
-          API Keys
-        </div>
-        <p className="text-xs text-slate-500">
-          Authenticate CLI tools, CI pipelines, or MCP clients using{' '}
-          <code className="font-mono">X-User</code> + <code className="font-mono">X-Apikey</code>{' '}
-          or <code className="font-mono">Authorization: Bearer &lt;key&gt;</code>.
-        </p>
-
-        <form onSubmit={handleCreateKey} className="flex flex-wrap items-end gap-3 pt-1">
-          <div className="flex-1 min-w-[200px]">
-            <label className="block text-xs font-medium mb-1">Key Name</label>
-            <input
-              type="text"
-              value={keyName}
-              onChange={(e) => setKeyName(e.target.value)}
-              placeholder="e.g. mcp_agent_key"
-              className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs"
-            />
-          </div>
-          <div>
-            <div className="text-xs font-medium mb-1">ACL Permissions</div>
-            <div className="flex items-center gap-2">
-              {(['R', 'W', 'E'] as const).map((perm) => (
-                <label
-                  key={perm}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-mono cursor-pointer ${
-                    acl.includes(perm)
-                      ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                      : 'border-slate-200 dark:border-slate-700 text-slate-500'
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={acl.includes(perm)}
-                    onChange={() => toggleAcl(perm)}
-                    className="hidden"
-                  />
-                  {perm}
-                </label>
-              ))}
+          <div className="p-4 flex-1 flex flex-col justify-between gap-4">
+            <p className="text-xs text-[var(--color-muted)] leading-relaxed">
+              Choose between the default warm iron-charcoal dark workbench or warm archival paper light mode.
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setTheme('dark')}
+                className={`flex items-center justify-center gap-2 h-9 rounded-[var(--radius-sm)] border text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors duration-[140ms] ${
+                  theme === 'dark'
+                    ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
+                    : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)] hover:text-[var(--color-ink)]'
+                }`}
+              >
+                <Moon className="w-3.5 h-3.5" strokeWidth={1.75} />
+                Dark Console
+              </button>
+              <button
+                type="button"
+                onClick={() => setTheme('light')}
+                className={`flex items-center justify-center gap-2 h-9 rounded-[var(--radius-sm)] border text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors duration-[140ms] ${
+                  theme === 'light'
+                    ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
+                    : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)] hover:text-[var(--color-ink)]'
+                }`}
+              >
+                <Sun className="w-3.5 h-3.5" strokeWidth={1.75} />
+                Light Mode
+              </button>
             </div>
           </div>
-          <button
-            type="submit"
-            disabled={creating}
-            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold disabled:opacity-50"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            {creating ? 'Generating…' : 'Generate Key'}
-          </button>
-        </form>
+        </section>
+      </div>
 
-        <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="px-4 py-2.5">Key Name</th>
-                <th className="px-4 py-2.5">ACL</th>
-                <th className="px-4 py-2.5 text-right">Revoke</th>
+      {/* API Keys Generator & Ledger */}
+      <section className="g-surface overflow-hidden">
+        <div className="g-panel-header bg-[var(--color-paper-inset)]">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+            <h2 className="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+              API Keys
+            </h2>
+          </div>
+          <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+            {apiKeys.length} active
+          </span>
+        </div>
+
+        <div className="p-4 border-b border-[var(--color-rule)] space-y-3.5">
+          <p className="text-xs text-[var(--color-muted)]">
+            Authenticate CLI tools, CI pipelines, or MCP clients using{' '}
+            <code className="font-mono text-[var(--color-ink-2)]">X-User</code> +{' '}
+            <code className="font-mono text-[var(--color-ink-2)]">X-Apikey</code> or{' '}
+            <code className="font-mono text-[var(--color-ink-2)]">Authorization: Bearer &lt;key&gt;</code>.
+          </p>
+
+          <form onSubmit={handleCreateKey} className="flex flex-wrap items-end gap-3">
+            <div className="flex-1 min-w-[200px]">
+              <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                Key Name
+              </label>
+              <input
+                type="text"
+                value={keyName}
+                onChange={(e) => setKeyName(e.target.value)}
+                placeholder="e.g. mcp_agent_key"
+                className="g-input font-mono text-xs"
+              />
+            </div>
+            <div>
+              <div className="text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                ACL Permissions
+              </div>
+              <div className="flex items-center gap-1.5">
+                {(['R', 'W', 'E'] as const).map((perm) => {
+                  const active = acl.includes(perm);
+                  return (
+                    <label
+                      key={perm}
+                      className={`inline-flex items-center justify-center h-9 w-9 rounded-[var(--radius-sm)] border text-xs font-mono font-semibold cursor-pointer select-none transition-colors duration-[140ms] ${
+                        active
+                          ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)]'
+                          : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)] hover:text-[var(--color-ink)]'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={active}
+                        onChange={() => toggleAcl(perm)}
+                        className="sr-only"
+                      />
+                      {perm}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+            <button type="submit" disabled={creating} className="g-btn-primary">
+              <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+              {creating ? 'Generating…' : 'Generate key'}
+            </button>
+          </form>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <th className="px-4 py-2 font-medium">Key Name</th>
+                <th className="px-4 py-2 font-medium">ACL</th>
+                <th className="px-4 py-2 font-medium text-right">Revoke</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-[var(--color-rule)]">
               {apiKeys.map(([name, rec]) => (
-                <tr key={name}>
-                  <td className="px-4 py-2.5 font-mono font-semibold">{name}</td>
-                  <td className="px-4 py-2.5">
+                <tr key={name} className="g-row-hover">
+                  <td className="px-4 py-2.5 align-middle font-mono font-semibold text-[var(--color-ink)]">
+                    {name}
+                  </td>
+                  <td className="px-4 py-2.5 align-middle">
                     <div className="flex gap-1">
                       {(rec.acl ?? []).map((p) => (
                         <span
                           key={p}
-                          className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px]"
+                          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-mono text-[10px]"
                         >
                           {p}
                         </span>
                       ))}
                     </div>
                   </td>
-                  <td className="px-4 py-2.5 text-right">
+                  <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                     <button
                       type="button"
                       onClick={() => void handleRevoke(name)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                      className="g-btn-danger h-7! px-2.5! text-[11px]!"
                     >
-                      <Trash2 className="w-3.5 h-3.5" /> Revoke
+                      <Trash2 className="w-3 h-3" strokeWidth={1.75} />
+                      Revoke
                     </button>
                   </td>
                 </tr>
               ))}
               {apiKeys.length === 0 && (
                 <tr>
-                  <td colSpan={3} className="px-4 py-6 text-center text-slate-500">
+                  <td colSpan={3} className="px-4 py-8 text-center text-[var(--color-muted)]">
                     No active API keys.
                   </td>
                 </tr>
@@ -249,7 +282,7 @@ export function AccountPage() {
             </tbody>
           </table>
         </div>
-      </div>
+      </section>
 
       {/* Copy-Once API Key Modal */}
       <Modal
@@ -261,7 +294,7 @@ export function AccountPage() {
           <button
             type="button"
             onClick={() => setGeneratedKey(null)}
-            className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
+            className="g-btn-primary"
           >
             Done
           </button>
@@ -269,10 +302,10 @@ export function AccountPage() {
       >
         {generatedKey && (
           <div className="space-y-3 text-xs">
-            <p className="text-amber-600 dark:text-amber-400 font-medium">
+            <p className="text-[var(--verdict-suspicious)] font-medium">
               This secret will only be displayed once. Store it securely before closing this dialog.
             </p>
-            <div className="flex items-center justify-between gap-2 p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950 text-emerald-300 font-mono break-all">
+            <div className="g-surface-inset flex items-center justify-between gap-2 p-3 font-mono text-[var(--color-ink)] break-all">
               <span>{generatedKey.apikey}</span>
               <CopyButton value={generatedKey.apikey} label="Copy" />
             </div>

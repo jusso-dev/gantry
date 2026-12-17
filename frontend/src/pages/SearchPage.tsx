@@ -134,51 +134,58 @@ export function SearchPage() {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div>
-        <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+        <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
           Global Search
         </h1>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+        <p className="text-xs text-[var(--color-muted)] mt-0.5">
           Full-text & Lucene structured search across submissions, files, results, alerts, YARA, and lists.
         </p>
       </div>
 
-      {/* Search Box */}
-      <div className="relative">
+      {/* Search Bar */}
+      <div className="space-y-2">
         <form onSubmit={handleSubmit} className="flex gap-2">
           <div className="relative flex-1">
-            <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+            <Search
+              className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
+              strokeWidth={1.75}
+            />
             <input
               type="text"
               value={queryInput}
               onChange={(e) => setQueryInput(e.target.value)}
               placeholder='Lucene query e.g. score:>=500 AND type:executable/*'
-              className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+              className="g-input pl-9! pr-9! font-mono text-xs"
             />
             <button
               type="button"
               onClick={() => setShowHelp((s) => !s)}
               title="Lucene syntax cheat-sheet"
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-sky-500"
+              aria-label="Toggle Lucene syntax cheat-sheet"
+              className={`absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-[var(--radius-xs)] cursor-pointer transition-colors duration-[140ms] ${
+                showHelp
+                  ? 'text-[var(--color-accent)]'
+                  : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
+              }`}
             >
-              <HelpCircle className="w-4 h-4" />
+              <HelpCircle className="w-4 h-4" strokeWidth={1.75} />
             </button>
           </div>
-          <button
-            type="submit"
-            className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors"
-          >
+          <button type="submit" className="g-btn-primary">
             Search
           </button>
         </form>
 
         {showHelp && (
-          <div className="mt-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-lg space-y-2">
-            <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-              Lucene Query Cheat-Sheet (click to try)
+          <div className="g-surface overflow-hidden">
+            <div className="g-panel-header bg-[var(--color-paper-inset)]">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
+                Lucene Query Cheat-Sheet (click to execute)
+              </span>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-px bg-[var(--color-rule)]">
               {CHEATSHEET.map((item) => (
                 <button
                   key={item.syntax}
@@ -188,12 +195,12 @@ export function SearchPage() {
                     setActiveQuery(item.syntax);
                     setShowHelp(false);
                   }}
-                  className="text-left p-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-sky-500/60 bg-slate-50 dark:bg-slate-950/60 transition-colors"
+                  className="text-left px-3.5 py-2.5 bg-[var(--color-paper-2)] hover:bg-[var(--color-paper-3)] cursor-pointer transition-colors duration-[140ms]"
                 >
-                  <div className="font-mono text-xs text-sky-600 dark:text-sky-400">
+                  <div className="font-mono text-xs text-[var(--color-accent)]">
                     {item.syntax}
                   </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">{item.desc}</div>
+                  <div className="text-[11px] text-[var(--color-muted)] mt-0.5">{item.desc}</div>
                 </button>
               ))}
             </div>
@@ -201,133 +208,158 @@ export function SearchPage() {
         )}
       </div>
 
-      {/* Index Tabs */}
-      <div className="flex flex-wrap gap-1 border-b border-slate-200 dark:border-slate-800 pb-2">
-        {INDEX_TABS.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => {
-              setActiveIndex(t.id);
-              setSearchParams({ q: activeQuery, index: t.id });
-            }}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-              activeIndex === t.id
-                ? 'bg-sky-600 text-white'
-                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
+      {/* Underline Index Tabs */}
+      <div className="flex flex-wrap gap-1 border-b border-[var(--color-rule)]">
+        {INDEX_TABS.map((t) => {
+          const isActive = activeIndex === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => {
+                setActiveIndex(t.id);
+                setSearchParams({ q: activeQuery, index: t.id });
+              }}
+              className={`px-3 py-2 text-xs font-medium border-b-2 -mb-px cursor-pointer whitespace-nowrap transition-colors duration-[140ms] ${
+                isActive
+                  ? 'border-[var(--color-accent)] text-[var(--color-ink)] font-semibold'
+                  : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:border-[var(--color-rule-strong)]'
+              }`}
+            >
+              {t.label}
+            </button>
+          );
+        })}
       </div>
 
       {/* Results + Facet Sidebar */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <aside className="lg:col-span-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-4">
-          <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
-            <Filter className="w-3.5 h-3.5 text-sky-500" />
-            Facets
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <aside className="lg:col-span-3 g-surface overflow-hidden">
+          <div className="g-panel-header bg-[var(--color-paper-inset)]">
+            <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-ink)]">
+              <Filter className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+              Facets
+            </div>
           </div>
-          {Object.keys(facets).length === 0 ? (
-            <p className="text-xs text-slate-500">
-              No facet aggregations for this query. Try filtering by index tab or Lucene field.
-            </p>
-          ) : (
-            Object.entries(facets).map(([facetName, entries]) => (
-              <div key={facetName} className="space-y-1.5">
-                <div className="text-[11px] font-mono uppercase text-slate-400">{facetName}</div>
-                <div className="space-y-1">
-                  {entries.slice(0, 8).map((e) => (
-                    <button
-                      key={e.value}
-                      type="button"
-                      onClick={() => applyFacet(facetName, e.value)}
-                      className="w-full flex items-center justify-between px-2 py-1 rounded text-xs hover:bg-slate-100 dark:hover:bg-slate-800 text-left"
-                    >
-                      <span className="truncate text-slate-700 dark:text-slate-300">{e.value}</span>
-                      <span className="font-mono text-[11px] text-slate-400">{e.count}</span>
-                    </button>
-                  ))}
+          <div className="p-3.5 space-y-4">
+            {Object.keys(facets).length === 0 ? (
+              <p className="text-xs text-[var(--color-muted)] leading-relaxed">
+                No facet aggregations for this query. Try filtering by index tab or Lucene field.
+              </p>
+            ) : (
+              Object.entries(facets).map(([facetName, entries]) => (
+                <div key={facetName} className="space-y-1">
+                  <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)] px-1.5">
+                    {facetName}
+                  </div>
+                  <div className="space-y-0.5">
+                    {entries.slice(0, 8).map((e) => (
+                      <button
+                        key={e.value}
+                        type="button"
+                        onClick={() => applyFacet(facetName, e.value)}
+                        className="w-full flex items-center justify-between gap-2 px-1.5 py-1 rounded-[var(--radius-xs)] text-xs text-left cursor-pointer hover:bg-[var(--color-paper-3)] transition-colors duration-[140ms]"
+                      >
+                        <span className="truncate text-[var(--color-ink-2)]">{e.value}</span>
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)] shrink-0">
+                          {e.count.toLocaleString()}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            ))
-          )}
+              ))
+            )}
+          </div>
         </aside>
 
-        <div className="lg:col-span-9 space-y-3">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>
+        <div className="lg:col-span-9 g-surface overflow-hidden">
+          <div className="g-panel-header bg-[var(--color-paper-inset)]">
+            <span className="text-xs text-[var(--color-muted)] tabular-nums">
               {loading ? 'Searching…' : `${total.toLocaleString()} result(s) in `}
-              <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                {activeIndex}
-              </span>
+              {!loading && (
+                <span className="font-mono font-semibold text-[var(--color-ink)]">
+                  {activeIndex}
+                </span>
+              )}
+            </span>
+            <span className="font-mono text-[11px] text-[var(--color-muted)] truncate max-w-xs">
+              {activeQuery}
             </span>
           </div>
 
           {loading ? (
-            <div className="py-16 flex items-center justify-center gap-2 text-xs text-slate-500">
-              <Loader2 className="w-4 h-4 animate-spin text-sky-500" /> Executing query…
+            <div className="py-16 flex items-center justify-center gap-2 text-xs text-[var(--color-muted)]">
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--color-accent)]" />
+              Executing query…
             </div>
           ) : items.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-800 p-12 text-center text-sm text-slate-500">
-              No results matched <code className="font-mono">{activeQuery}</code>.
+            <div className="p-12 text-center text-xs text-[var(--color-muted)]">
+              No results matched{' '}
+              <code className="font-mono text-[var(--color-ink)]">{activeQuery}</code>.
             </div>
           ) : (
-            items.map((item, idx) => {
-              const score =
-                typeof item.max_score === 'number'
-                  ? item.max_score
-                  : typeof item.score === 'number'
-                    ? item.score
-                    : undefined;
-              const kind = String(item._index || item.index || activeIndex);
-              const ts =
-                (item.times as Record<string, string> | undefined)?.submitted ||
-                (item.reporting_ts as string | undefined) ||
-                (item.created as string | undefined) ||
-                (item.added as string | undefined);
-              const href = getItemLink(item, activeIndex);
+            <div className="divide-y divide-[var(--color-rule)]">
+              {items.map((item, idx) => {
+                const score =
+                  typeof item.max_score === 'number'
+                    ? item.max_score
+                    : typeof item.score === 'number'
+                      ? item.score
+                      : undefined;
+                const kind = String(item._index || item.index || activeIndex);
+                const ts =
+                  (item.times as Record<string, string> | undefined)?.submitted ||
+                  (item.reporting_ts as string | undefined) ||
+                  (item.created as string | undefined) ||
+                  (item.added as string | undefined);
+                const href = getItemLink(item, activeIndex);
+                const detailLine = String(
+                  item.description ||
+                    item.sha256 ||
+                    item.sid ||
+                    item.service_name ||
+                    item.query ||
+                    ''
+                );
 
-              return (
-                <Link
-                  key={String(item.sid || item.alert_id || item.sha256 || item.id || idx)}
-                  to={href}
-                  className="block rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 hover:border-sky-500/60 transition-colors"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px] uppercase text-slate-600 dark:text-slate-400">
-                        {kind}
-                      </span>
-                      {score !== undefined && <VerdictBadge score={score} compact />}
-                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {getItemTitle(item)}
-                      </span>
+                return (
+                  <Link
+                    key={String(item.sid || item.alert_id || item.sha256 || item.id || idx)}
+                    to={href}
+                    className="block px-4 py-3 g-row-hover"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] font-mono text-[10px] uppercase text-[var(--color-muted)] shrink-0">
+                          {kind}
+                        </span>
+                        {score !== undefined && <VerdictBadge score={score} compact />}
+                        <span className="text-xs font-semibold text-[var(--color-ink)] truncate">
+                          {getItemTitle(item)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        {typeof item.classification === 'string' && (
+                          <ClassificationBadge classification={item.classification} size="xs" />
+                        )}
+                        {ts && (
+                          <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                            {formatRelativeTime(ts)}
+                          </span>
+                        )}
+                        <ExternalLink className="w-3.5 h-3.5 text-[var(--color-muted)]" strokeWidth={1.75} />
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      {typeof item.classification === 'string' && (
-                        <ClassificationBadge classification={item.classification} size="xs" />
-                      )}
-                      {ts && (
-                        <span className="text-[11px] text-slate-400">{formatRelativeTime(ts)}</span>
-                      )}
-                      <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
-                    </div>
-                  </div>
-                  <div className="mt-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                    {String(
-                      item.description ||
-                        item.sha256 ||
-                        item.sid ||
-                        item.service_name ||
-                        item.query ||
-                        ''
+                    {detailLine && (
+                      <div className="mt-1 font-mono text-[11px] text-[var(--color-muted)] truncate">
+                        {detailLine}
+                      </div>
                     )}
-                  </div>
-                </Link>
-              );
-            })
+                  </Link>
+                );
+              })}
+            </div>
           )}
         </div>
       </div>

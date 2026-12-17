@@ -25,9 +25,9 @@ function AuthGate() {
 
   if (status === 'loading') {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-950 text-slate-300 gap-3">
-        <Loader2 className="w-7 h-7 animate-spin text-sky-400" />
-        <span className="font-mono text-xs tracking-widest uppercase text-slate-400">
+      <div className="min-h-screen flex flex-col items-center justify-center bg-[var(--color-paper)] text-[var(--color-ink-2)] gap-3">
+        <Loader2 className="w-6 h-6 animate-spin text-[var(--color-accent)]" strokeWidth={1.75} />
+        <span className="font-mono text-xs tracking-wider uppercase text-[var(--color-muted)]">
           Connecting to Gantry…
         </span>
       </div>
@@ -36,19 +36,15 @@ function AuthGate() {
 
   if (status === 'error') {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-950 text-slate-200 p-4">
-        <div className="max-w-md w-full rounded-xl border border-red-800/70 bg-slate-900 p-6 text-center space-y-4">
-          <AlertTriangle className="w-8 h-8 text-amber-400 mx-auto" />
-          <div className="space-y-1">
-            <h1 className="text-base font-semibold">Gantry API Unreachable</h1>
-            <p className="text-xs text-slate-400">{errorMessage}</p>
+      <div className="min-h-screen flex items-center justify-center bg-[var(--color-paper)] text-[var(--color-ink)] p-4">
+        <div className="max-w-md w-full g-surface p-6 space-y-4">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-[var(--verdict-suspicious)] shrink-0" strokeWidth={1.75} />
+            <h1 className="text-base font-semibold">Gantry API unreachable</h1>
           </div>
-          <button
-            type="button"
-            onClick={() => void refresh()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
-          >
-            <RefreshCw className="w-3.5 h-3.5" /> Retry Connection
+          <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">{errorMessage}</p>
+          <button type="button" onClick={() => void refresh()} className="g-btn-primary">
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} /> Retry connection
           </button>
         </div>
       </div>

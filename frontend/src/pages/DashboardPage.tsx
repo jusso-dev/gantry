@@ -1,26 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import {
-  Activity,
-  ArrowRight,
-  Bell,
-  Cpu,
-  Database,
-  FolderKanban,
-  Layers,
-  Loader2,
-  RefreshCw,
-  ShieldAlert,
-  Upload,
-} from 'lucide-react';
+import { ArrowRight, Loader2, RefreshCw, Upload } from 'lucide-react';
 import { alertApi, serviceApi, submissionApi, systemApi } from '../api/client';
-import type { Alert, ServiceSpec, Submission, SystemStatusResponse } from '../api/types';
+import type { Alert, ServiceSpec, Submission, SystemStatusResponse, VerdictKey } from '../api/types';
 import { scoreToVerdict } from '../lib/verdict';
 import { bytesToSize, formatRelativeTime } from '../lib/format';
 import { useToast } from '../context/ToastContext';
-import { VerdictDonutChart, type VerdictDistributionData } from '../components/Charts';
+import type { VerdictDistributionData } from '../components/Charts';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { SubmissionStateBadge, VerdictBadge } from '../components/VerdictBadge';
+
+const VERDICT_TIERS: Array<{ key: VerdictKey; label: string; colorVar: string }> = [
+  { key: 'highly_malicious', label: 'Critical', colorVar: 'var(--verdict-critical)' },
+  { key: 'malicious', label: 'Malicious', colorVar: 'var(--verdict-malicious)' },
+  { key: 'suspicious', label: 'Suspicious', colorVar: 'var(--verdict-suspicious)' },
+  { key: 'info', label: 'Info', colorVar: 'var(--verdict-info)' },
+  { key: 'safe', label: 'Safe', colorVar: 'var(--verdict-safe)' },
+];
 
 export function DashboardPage() {
   const navigate = useNavigate();
@@ -80,10 +76,10 @@ export function DashboardPage() {
     return dist;
   }, [submissions]);
 
-  const highScoreSubmissions = useMemo(() => {
+  const recentSubmissions = useMemo(() => {
     return [...submissions]
       .sort((a, b) => (b.max_score ?? 0) - (a.max_score ?? 0))
-      .slice(0, 8);
+      .slice(0, 10);
   }, [submissions]);
 
   const quickUpload = async (fileList: FileList | null) => {
@@ -112,321 +108,412 @@ export function DashboardPage() {
   const enabledServices = services.filter((s) => s.enabled).length;
   const maliciousCount =
     verdictDistribution.malicious + verdictDistribution.highly_malicious;
+  const totalAnalyzed = submissions.length;
 
-  const kpis = [
+  const telemetryCells = [
     {
-      label: 'Total Submissions',
+      label: 'Submissions',
       value: status?.counts?.submissions ?? status?.counts?.submission ?? submissions.length,
-      icon: FolderKanban,
-      accent: 'text-sky-500',
       to: '/submissions',
     },
     {
       label: 'Active Alerts',
       value: status?.counts?.alerts ?? status?.counts?.alert ?? alerts.length,
-      icon: Bell,
-      accent: 'text-amber-500',
+      tone:
+        (status?.counts?.alerts ?? status?.counts?.alert ?? alerts.length) > 0
+          ? 'var(--verdict-suspicious)'
+          : undefined,
       to: '/alerts',
     },
     {
-      label: 'Malicious Detections',
+      label: 'Malicious',
       value: maliciousCount,
-      icon: ShieldAlert,
-      accent: 'text-red-500',
+      tone: maliciousCount > 0 ? 'var(--verdict-malicious)' : undefined,
       to: '/submissions',
     },
     {
-      label: 'Enabled Services',
-      value: `${enabledServices} / ${services.length}`,
-      icon: Cpu,
-      accent: 'text-emerald-500',
+      label: 'Services',
+      value: enabledServices,
+      suffix: `/ ${services.length}`,
       to: '/manage/services',
     },
     {
       label: 'Stored Files',
       value: status?.counts?.files ?? status?.counts?.file ?? 0,
-      sub: status ? bytesToSize(status.storage_bytes) : undefined,
-      icon: Database,
-      accent: 'text-purple-500',
+      suffix: status ? bytesToSize(status.storage_bytes) : undefined,
       to: '/status',
     },
     {
-      label: 'Queue Depth',
+      label: 'Queue',
       value: status?.queue_depth ?? 0,
-      icon: Layers,
-      accent: 'text-cyan-500',
       to: '/status',
     },
   ];
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Operations Dashboard
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-bold tracking-tight text-[var(--color-ink)] leading-tight">
+            Operations
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Real-time malware analysis pipeline telemetry, triage queues, and quick intake.
+          <p className="text-xs text-[var(--color-muted)] mt-1">
+            Real-time file triage telemetry, threat queues, and quick intake.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => void loadAll()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="g-btn-secondary"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
-          <Link
-            to="/submit"
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors"
-          >
+          <Link to="/submit" className="g-btn-primary">
             <Upload className="w-3.5 h-3.5" />
-            New Submission
+            Submit file
           </Link>
         </div>
       </div>
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
-        {kpis.map((k) => {
-          const Icon = k.icon;
-          return (
+      {/* Single Horizontal Telemetry Strip */}
+      <section
+        aria-label="Pipeline telemetry"
+        className="g-surface overflow-hidden"
+      >
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-[1px] bg-[var(--color-rule)]">
+          {telemetryCells.map((cell) => (
             <Link
-              key={k.label}
-              to={k.to}
-              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 hover:border-sky-500/50 transition-all group"
+              key={cell.label}
+              to={cell.to}
+              className="block px-4 py-3.5 bg-[var(--color-paper-2)] g-row-hover min-w-0"
             >
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  {k.label}
-                </span>
-                <Icon className={`w-4 h-4 ${k.accent}`} />
+              <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] truncate">
+                {cell.label}
               </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                  {k.value}
-                </span>
-                {k.sub && (
-                  <span className="text-[11px] font-mono text-slate-400">{k.sub}</span>
-                )}
-              </div>
-            </Link>
-          );
-        })}
-      </div>
-
-      {/* Middle Grid: Verdict Chart + Quick Submit Dropzone */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Verdict Distribution
-              </h2>
-              <p className="text-xs text-slate-500">Recent {submissions.length} submissions by threat tier</p>
-            </div>
-            <Link
-              to="/submissions"
-              className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline inline-flex items-center gap-1"
-            >
-              All Submissions <ArrowRight className="w-3.5 h-3.5" />
-            </Link>
-          </div>
-          <VerdictDonutChart data={verdictDistribution} />
-        </div>
-
-        {/* Quick Submit Dropzone */}
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={handleDrop}
-          onClick={() => fileInputRef.current?.click()}
-          className={`rounded-xl border-2 border-dashed p-6 flex flex-col items-center justify-center text-center cursor-pointer transition-all ${
-            dragOver
-              ? 'border-sky-500 bg-sky-500/10'
-              : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-sky-500/60'
-          }`}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => void quickUpload(e.target.files)}
-          />
-          <div className="w-11 h-11 rounded-xl bg-sky-500/10 border border-sky-500/30 flex items-center justify-center mb-3">
-            {uploading ? (
-              <Loader2 className="w-5 h-5 text-sky-500 animate-spin" />
-            ) : (
-              <Upload className="w-5 h-5 text-sky-500" />
-            )}
-          </div>
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            {uploading ? 'Submitting Sample…' : 'Quick File Scan'}
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-[230px]">
-            Drop suspicious files here or click to browse for immediate automated analysis.
-          </p>
-          <Link
-            to="/submit"
-            onClick={(e) => e.stopPropagation()}
-            className="mt-4 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
-          >
-            Configure advanced scan options →
-          </Link>
-        </div>
-      </div>
-
-      {/* Bottom Grid: High-Score Submissions + Active Alerts */}
-      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-        <div className="xl:col-span-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Recent High-Score Submissions
-            </h2>
-            <Link to="/submissions" className="text-xs text-sky-600 dark:text-sky-400 hover:underline">
-              View all
-            </Link>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead className="bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                <tr>
-                  <th className="px-4 py-2.5">Verdict</th>
-                  <th className="px-4 py-2.5">Description / Sample</th>
-                  <th className="px-4 py-2.5">Files</th>
-                  <th className="px-4 py-2.5">State</th>
-                  <th className="px-4 py-2.5">Submitted</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
-                {highScoreSubmissions.map((sub) => (
-                  <tr
-                    key={sub.sid}
-                    onClick={() => navigate(`/submission/${sub.sid}`)}
-                    className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
-                  >
-                    <td className="px-4 py-2.5 whitespace-nowrap">
-                      <VerdictBadge score={sub.max_score} compact />
-                    </td>
-                    <td className="px-4 py-2.5 max-w-xs">
-                      <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                        {sub.params?.description || sub.files?.[0]?.name || sub.sid}
-                      </div>
-                      <div className="font-mono text-[10px] text-slate-400">{sub.sid}</div>
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-400">
-                      {sub.file_count}
-                    </td>
-                    <td className="px-4 py-2.5 whitespace-nowrap">
-                      <SubmissionStateBadge state={sub.state} errorCount={sub.error_count} />
-                    </td>
-                    <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">
-                      {formatRelativeTime(sub.times?.submitted)}
-                    </td>
-                  </tr>
-                ))}
-                {highScoreSubmissions.length === 0 && (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-10 text-center text-slate-500">
-                      No submissions yet. Drop a file above to run your first analysis.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        {/* Active Alerts Queue */}
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden flex flex-col">
-          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Recent Alerts Queue
-            </h2>
-            <Link to="/alerts" className="text-xs text-sky-600 dark:text-sky-400 hover:underline">
-              Triage Queue
-            </Link>
-          </div>
-          <div className="divide-y divide-slate-200/70 dark:divide-slate-800/70 flex-1">
-            {alerts.map((al) => {
-              const score = al.score ?? al.al?.score ?? 0;
-              return (
-                <Link
-                  key={al.alert_id}
-                  to={`/alerts?id=${encodeURIComponent(al.alert_id)}`}
-                  className="block px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+              <div className="mt-1.5 flex items-baseline gap-1.5 min-w-0">
+                <span
+                  className="text-2xl font-bold tabular-nums leading-none tracking-tight"
+                  style={{
+                    fontFamily: 'var(--font-display)',
+                    color: cell.tone ?? 'var(--color-ink)',
+                  }}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                      {al.file?.name || al.alert_id}
-                    </span>
-                    <VerdictBadge score={score} compact />
-                  </div>
-                  <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                    <div className="flex items-center gap-1.5">
-                      <ClassificationBadge classification={al.classification} size="xs" />
-                      {al.priority && (
-                        <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px]">
-                          {al.priority}
-                        </span>
-                      )}
-                    </div>
-                    <span>{formatRelativeTime(al.reporting_ts || al.ts)}</span>
-                  </div>
-                </Link>
-              );
-            })}
-            {alerts.length === 0 && (
-              <div className="p-10 text-center text-xs text-slate-500">
-                No active alerts in queue.
+                  {typeof cell.value === 'number' ? cell.value.toLocaleString() : cell.value}
+                </span>
+                {cell.suffix && (
+                  <span className="text-[11px] font-mono tabular-nums text-[var(--color-muted)] truncate">
+                    {cell.suffix}
+                  </span>
+                )}
               </div>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Service Health Pills */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-        <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4 text-sky-500" />
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Analysis Pipeline Services
-            </h2>
-          </div>
-          <Link to="/manage/services" className="text-xs text-sky-600 dark:text-sky-400 hover:underline">
-            Manage Services
-          </Link>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          {services.map((svc) => (
-            <Link
-              key={svc.name}
-              to="/manage/services"
-              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs transition-colors ${
-                svc.enabled
-                  ? 'border-emerald-300/70 dark:border-emerald-800/70 bg-emerald-50/60 dark:bg-emerald-950/30 text-slate-800 dark:text-slate-200'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-950 text-slate-500'
-              }`}
-            >
-              <span
-                className={`w-2 h-2 rounded-full ${svc.enabled ? 'bg-emerald-500' : 'bg-slate-400'}`}
-              />
-              <span className="font-semibold">{svc.name}</span>
-              <span className="text-[10px] font-mono uppercase opacity-70">{svc.stage}</span>
             </Link>
           ))}
-          {services.length === 0 && (
-            <span className="text-xs text-slate-500">No services registered.</span>
-          )}
+        </div>
+      </section>
+
+      {/* Asymmetric 7/5 Workbench Split */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        {/* Left (7 cols): Recent Submissions Ledger + Integrated Verdict Bar */}
+        <div className="xl:col-span-7 min-w-0 space-y-5">
+          <section className="g-surface overflow-hidden">
+            <div className="g-panel-header">
+              <div className="flex items-center gap-2 min-w-0">
+                <h2 className="text-sm font-semibold text-[var(--color-ink)] truncate">
+                  Recent Submissions
+                </h2>
+                <span className="text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                  ({totalAnalyzed})
+                </span>
+              </div>
+              <Link
+                to="/submissions"
+                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--color-ink-2)] hover:text-[var(--color-ink)] transition-colors whitespace-nowrap"
+              >
+                All submissions
+                <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+            </div>
+
+            {/* Integrated Compact Verdict Distribution Strip */}
+            <div className="px-4 py-2.5 border-b border-[var(--color-rule)] bg-[var(--color-paper-inset)] space-y-2">
+              <div
+                className="flex h-1.5 w-full overflow-hidden rounded-[2px] bg-[var(--color-paper-3)]"
+                role="img"
+                aria-label="Verdict distribution across recent submissions"
+              >
+                {totalAnalyzed > 0 &&
+                  VERDICT_TIERS.map((tier) => {
+                    const count = verdictDistribution[tier.key] || 0;
+                    if (count === 0) return null;
+                    const pct = (count / totalAnalyzed) * 100;
+                    return (
+                      <div
+                        key={tier.key}
+                        title={`${tier.label}: ${count}`}
+                        style={{
+                          width: `${pct}%`,
+                          backgroundColor: tier.colorVar,
+                        }}
+                      />
+                    );
+                  })}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
+                  {VERDICT_TIERS.map((tier) => {
+                    const count = verdictDistribution[tier.key] || 0;
+                    return (
+                      <span key={tier.key} className="inline-flex items-center gap-1.5">
+                        <span
+                          className="w-2 h-2 rounded-[1px] shrink-0"
+                          style={{ backgroundColor: tier.colorVar }}
+                        />
+                        <span className="text-[var(--color-ink-2)]">{tier.label}</span>
+                        <span>{count}</span>
+                      </span>
+                    );
+                  })}
+                </div>
+                <span className="text-[10px] uppercase tracking-wider">
+                  Last {totalAnalyzed}
+                </span>
+              </div>
+            </div>
+
+            {/* Submissions Ledger Table */}
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left border-collapse">
+                <thead className="border-b border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                  <tr>
+                    <th className="px-4 py-2 font-medium">Verdict</th>
+                    <th className="px-4 py-2 font-medium">Description</th>
+                    <th className="px-4 py-2 font-medium text-right">Files</th>
+                    <th className="px-4 py-2 font-medium">State</th>
+                    <th className="px-4 py-2 font-medium text-right">Submitted</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--color-rule)]">
+                  {recentSubmissions.map((sub) => (
+                    <tr
+                      key={sub.sid}
+                      onClick={() => navigate(`/submission/${sub.sid}`)}
+                      className="g-row-hover cursor-pointer"
+                    >
+                      <td className="px-4 py-2.5 whitespace-nowrap">
+                        <VerdictBadge score={sub.max_score} compact />
+                      </td>
+                      <td className="px-4 py-2.5 max-w-[260px]">
+                        <div className="font-medium text-[var(--color-ink)] truncate">
+                          {sub.params?.description || sub.files?.[0]?.name || sub.sid}
+                        </div>
+                        <div className="font-mono text-[10px] text-[var(--color-muted)] truncate">
+                          {sub.sid}
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono tabular-nums text-[var(--color-ink-2)] text-right whitespace-nowrap">
+                        {sub.file_count}
+                      </td>
+                      <td className="px-4 py-2.5 whitespace-nowrap">
+                        <SubmissionStateBadge state={sub.state} errorCount={sub.error_count} />
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-[var(--color-muted)] text-right whitespace-nowrap">
+                        {formatRelativeTime(sub.times?.submitted)}
+                      </td>
+                    </tr>
+                  ))}
+                  {recentSubmissions.length === 0 && (
+                    <tr>
+                      <td
+                        colSpan={5}
+                        className="px-4 py-10 text-center text-xs text-[var(--color-muted)]"
+                      >
+                        No submissions yet. Drop a file on the intake strip to begin analysis.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Compact Pipeline Services Ledger Strip */}
+          <section className="g-surface overflow-hidden">
+            <div className="g-panel-header">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-[var(--color-ink)]">
+                  Pipeline Services
+                </h2>
+                <span className="text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                  {enabledServices}/{services.length} active
+                </span>
+              </div>
+              <Link
+                to="/manage/services"
+                className="text-xs font-medium text-[var(--color-ink-2)] hover:text-[var(--color-ink)] transition-colors whitespace-nowrap"
+              >
+                Manage services
+              </Link>
+            </div>
+            <div className="p-3 flex flex-wrap gap-1.5">
+              {services.map((svc) => (
+                <Link
+                  key={svc.name}
+                  to="/manage/services"
+                  className="inline-flex items-center gap-2 px-2.5 py-1 rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] hover:border-[var(--color-rule-strong)] text-xs transition-colors"
+                >
+                  <span
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{
+                      backgroundColor: svc.enabled
+                        ? 'var(--verdict-safe)'
+                        : 'var(--color-muted)',
+                    }}
+                  />
+                  <span
+                    className={
+                      svc.enabled
+                        ? 'font-medium text-[var(--color-ink)]'
+                        : 'text-[var(--color-muted)]'
+                    }
+                  >
+                    {svc.name}
+                  </span>
+                  <span className="text-[10px] font-mono uppercase text-[var(--color-muted)]">
+                    {svc.stage}
+                  </span>
+                </Link>
+              ))}
+              {services.length === 0 && (
+                <span className="text-xs text-[var(--color-muted)] px-1 py-1">
+                  No analysis services registered.
+                </span>
+              )}
+            </div>
+          </section>
+        </div>
+
+        {/* Right (5 cols): Active Alerts Queue + Compact Drop-to-Scan Intake Strip */}
+        <div className="xl:col-span-5 min-w-0 space-y-5">
+          {/* Active Alerts Queue */}
+          <section className="g-surface overflow-hidden">
+            <div className="g-panel-header">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-[var(--color-ink)]">
+                  Active Alerts
+                </h2>
+                <span className="text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                  ({alerts.length})
+                </span>
+              </div>
+              <Link
+                to="/alerts"
+                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--color-ink-2)] hover:text-[var(--color-ink)] transition-colors whitespace-nowrap"
+              >
+                Triage queue
+                <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+            </div>
+            <div className="divide-y divide-[var(--color-rule)]">
+              {alerts.map((al) => {
+                const score = al.score ?? al.al?.score ?? 0;
+                return (
+                  <Link
+                    key={al.alert_id}
+                    to={`/alerts?id=${encodeURIComponent(al.alert_id)}`}
+                    className="block px-4 py-3 g-row-hover"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[var(--color-ink)] truncate">
+                        {al.file?.name || al.alert_id}
+                      </span>
+                      <VerdictBadge score={score} compact className="shrink-0" />
+                    </div>
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--color-muted)]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <ClassificationBadge classification={al.classification} size="xs" />
+                        {al.priority && (
+                          <span className="px-1.5 py-0.5 rounded-[2px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] font-mono text-[10px] uppercase text-[var(--color-ink-2)]">
+                            {al.priority}
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono text-[11px] tabular-nums whitespace-nowrap">
+                        {formatRelativeTime(al.reporting_ts || al.ts)}
+                      </span>
+                    </div>
+                  </Link>
+                );
+              })}
+              {alerts.length === 0 && (
+                <div className="px-4 py-8 text-center text-xs text-[var(--color-muted)]">
+                  No active alerts in queue.
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Dangerzone-Inspired Compact Drop-to-Scan Intake Strip */}
+          <section
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={handleDrop}
+            aria-label="Quick file scan intake"
+            className="rounded-[6px] border p-4 transition-[background-color,border-color] duration-150"
+            style={{
+              backgroundColor: dragOver ? 'var(--color-accent-soft)' : 'var(--color-paper-2)',
+              borderColor: dragOver ? 'var(--color-accent)' : 'var(--color-rule)',
+            }}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => void quickUpload(e.target.files)}
+            />
+            <div className="flex items-center gap-2">
+              {uploading ? (
+                <Loader2
+                  className="w-4 h-4 animate-spin shrink-0"
+                  style={{ color: 'var(--color-accent)' }}
+                />
+              ) : (
+                <Upload
+                  className="w-4 h-4 shrink-0"
+                  style={{ color: 'var(--color-accent)' }}
+                />
+              )}
+              <h2 className="text-sm font-semibold text-[var(--color-ink)]">
+                {uploading ? 'Submitting sample…' : 'Drop to scan'}
+              </h2>
+            </div>
+            <p className="text-xs text-[var(--color-ink-2)] mt-1.5">
+              Drop files onto this panel for immediate automated inspection and CDR preview.
+            </p>
+            <div className="mt-3 pt-3 border-t border-[var(--color-rule)] flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+                className="g-btn-secondary h-8"
+              >
+                Choose file
+              </button>
+              <Link
+                to="/submit"
+                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--color-ink-2)] hover:text-[var(--color-ink)] transition-colors whitespace-nowrap"
+              >
+                Advanced options
+                <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+            </div>
+          </section>
         </div>
       </div>
     </div>

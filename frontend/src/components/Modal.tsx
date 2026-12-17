@@ -30,36 +30,37 @@ export function Modal({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-[var(--z-modal)] flex items-center justify-center p-4">
       <div
-        className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs"
+        className="fixed inset-0"
+        style={{ backgroundColor: 'rgba(10, 9, 8, 0.72)' }}
         onClick={onClose}
         aria-hidden="true"
       />
       <div
         role="dialog"
         aria-modal="true"
-        className={`relative z-10 w-full ${maxWidth} rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl flex flex-col max-h-[88vh]`}
+        className={`relative z-10 w-full ${maxWidth} rounded-[var(--radius-md)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] flex flex-col max-h-[88vh]`}
       >
-        <div className="flex items-start justify-between gap-4 px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+        <div className="flex items-start justify-between gap-4 px-5 py-3.5 border-b border-[var(--color-rule)]">
           <div className="min-w-0">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">{title}</h2>
+            <h2 className="text-sm font-semibold text-[var(--color-ink)]">{title}</h2>
             {subtitle && (
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">{subtitle}</p>
+              <p className="text-xs text-[var(--color-muted)] mt-0.5 truncate">{subtitle}</p>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:text-slate-200 dark:hover:bg-slate-800 transition-colors"
+            className="rounded-[var(--radius-sm)] p-1 text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] cursor-pointer shrink-0"
             aria-label="Close modal"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4" strokeWidth={1.75} />
           </button>
         </div>
-        <div className="p-5 overflow-y-auto flex-1">{children}</div>
+        <div className="p-5 overflow-y-auto flex-1 text-[var(--color-ink)]">{children}</div>
         {footer && (
-          <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2 bg-slate-50/70 dark:bg-slate-950/40 rounded-b-xl">
+          <div className="px-5 py-3 border-t border-[var(--color-rule)] flex items-center justify-end gap-2 bg-[var(--color-paper)] rounded-b-[var(--radius-md)]">
             {footer}
           </div>
         )}
@@ -97,24 +98,23 @@ export function SlideOver({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
+    <div className="fixed inset-0 z-[var(--z-modal)] flex justify-end">
       <div
-        className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs"
+        className="fixed inset-0"
+        style={{ backgroundColor: 'rgba(10, 9, 8, 0.72)' }}
         onClick={onClose}
         aria-hidden="true"
       />
       <div
         role="dialog"
         aria-modal="true"
-        className={`relative z-10 w-full ${widthClass} h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col`}
+        className={`relative z-10 w-full ${widthClass} h-full bg-[var(--color-paper-2)] border-l border-[var(--color-rule-strong)] flex flex-col`}
       >
-        <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/50">
+        <div className="flex items-start justify-between gap-3 px-5 py-3.5 border-b border-[var(--color-rule)] bg-[var(--color-paper)]">
           <div className="min-w-0 flex-1">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
-              {title}
-            </h2>
+            <h2 className="text-sm font-semibold text-[var(--color-ink)] truncate">{title}</h2>
             {subtitle && (
-              <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+              <p className="text-xs font-mono text-[var(--color-muted)] mt-0.5 truncate">
                 {subtitle}
               </p>
             )}
@@ -124,14 +124,14 @@ export function SlideOver({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 dark:hover:text-slate-200 dark:hover:bg-slate-800 transition-colors"
+              className="rounded-[var(--radius-sm)] p-1.5 text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] cursor-pointer"
               aria-label="Close drawer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-4 h-4" strokeWidth={1.75} />
             </button>
           </div>
         </div>
-        <div className="flex-1 overflow-y-auto p-5">{children}</div>
+        <div className="flex-1 overflow-y-auto p-5 text-[var(--color-ink)]">{children}</div>
       </div>
     </div>
   );

@@ -10,10 +10,7 @@ import {
   FileJson,
   FolderTree,
   Loader2,
-  Radio,
   RotateCcw,
-  ShieldAlert,
-  Tag as TagIcon,
   Trash2,
   X,
 } from 'lucide-react';
@@ -24,6 +21,7 @@ import type {
   FileTreeNode,
   SubmissionFull,
   SubmissionWsEvent,
+  VerdictKey,
 } from '../api/types';
 import {
   bytesToSize,
@@ -32,16 +30,54 @@ import {
   getFileTypeLabel,
   normalizeTreeNodeNames,
 } from '../lib/format';
-import { getVerdictMeta } from '../lib/verdict';
+import { scoreToVerdict } from '../lib/verdict';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { HighlightProvider, useHighlight } from '../context/HighlightContext';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { CopyButton } from '../components/CopyButton';
 import { FileInspector } from '../components/FileInspector';
-import { SubmissionStateBadge, VerdictBadge } from '../components/VerdictBadge';
+import { SubmissionStateBadge } from '../components/VerdictBadge';
 
-function normalizeChildren(children?: FileTreeNode[] | Record<string, FileTreeNode>): FileTreeNode[] {
+const VERDICT_STYLE: Record<
+  VerdictKey,
+  { fg: string; bg: string; rule: string; label: string }
+> = {
+  safe: {
+    fg: 'var(--verdict-safe)',
+    bg: 'var(--verdict-safe-bg)',
+    rule: 'var(--verdict-safe-rule)',
+    label: 'SAFE',
+  },
+  info: {
+    fg: 'var(--verdict-info)',
+    bg: 'var(--verdict-info-bg)',
+    rule: 'var(--verdict-info-rule)',
+    label: 'INFO',
+  },
+  suspicious: {
+    fg: 'var(--verdict-suspicious)',
+    bg: 'var(--verdict-suspicious-bg)',
+    rule: 'var(--verdict-suspicious-rule)',
+    label: 'SUSPICIOUS',
+  },
+  malicious: {
+    fg: 'var(--verdict-malicious)',
+    bg: 'var(--verdict-malicious-bg)',
+    rule: 'var(--verdict-malicious-rule)',
+    label: 'MALICIOUS',
+  },
+  highly_malicious: {
+    fg: 'var(--verdict-critical)',
+    bg: 'var(--verdict-critical-bg)',
+    rule: 'var(--verdict-critical-rule)',
+    label: 'HIGHLY MALICIOUS',
+  },
+};
+
+function normalizeChildren(
+  children?: FileTreeNode[] | Record<string, FileTreeNode>
+): FileTreeNode[] {
   if (!children) return [];
   if (Array.isArray(children)) return children;
   return Object.values(children);
@@ -66,19 +102,23 @@ function FileTreeRow({
   const isSelected = selectedSha === node.sha256;
   const highlighted = isHighlighted(node.sha256);
   const typeLabel = getFileTypeLabel(node);
+  const vStyle = VERDICT_STYLE[scoreToVerdict(node.score ?? 0)];
 
   return (
     <div>
       <div
         onClick={() => onSelect(node.sha256, displayName)}
-        style={{ paddingLeft: `${depth * 14 + 8}px` }}
-        className={`flex items-center gap-1.5 pr-2 py-1.5 rounded-lg cursor-pointer text-xs transition-colors ${
-          isSelected
-            ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/35'
+        style={{
+          paddingLeft: `${depth * 14 + 10}px`,
+          backgroundColor: isSelected
+            ? 'var(--color-paper-3)'
             : highlighted
-              ? 'bg-amber-500/15 border border-amber-500/40 text-slate-900 dark:text-slate-100'
-              : 'hover:bg-slate-100 dark:hover:bg-slate-800/70 border border-transparent text-slate-700 dark:text-slate-300'
-        }`}
+              ? 'var(--color-accent-soft)'
+              : undefined,
+          borderLeftColor:
+            isSelected || highlighted ? 'var(--color-accent)' : 'transparent',
+        }}
+        className="flex items-center gap-1.5 pr-3 py-2 border-l-2 cursor-pointer text-xs g-row-hover"
       >
         {children.length > 0 ? (
           <button
@@ -87,34 +127,55 @@ function FileTreeRow({
               e.stopPropagation();
               setExpanded((v) => !v);
             }}
-            className="p-0.5 text-slate-400 hover:text-slate-800 dark:hover:text-slate-100"
+            className="p-0.5 text-[var(--color-muted)] hover:text-[var(--color-ink)] shrink-0"
+            aria-label={expanded ? 'Collapse children' : 'Expand children'}
           >
-            {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            {expanded ? (
+              <ChevronDown className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5" />
+            )}
           </button>
         ) : (
           <span className="w-4 shrink-0" />
         )}
 
         {typeLabel.startsWith('code/') || typeLabel.startsWith('executable/') ? (
-          <FileCode className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+          <FileCode className="w-3.5 h-3.5 text-[var(--color-ink-2)] shrink-0" />
         ) : (
-          <FileIcon className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          <FileIcon className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" />
         )}
 
         <div className="min-w-0 flex-1">
-          <div className="font-medium truncate" title={names.join(' | ')}>
+          <div
+            className={`truncate ${
+              isSelected
+                ? 'font-semibold text-[var(--color-ink)]'
+                : 'font-medium text-[var(--color-ink)]'
+            }`}
+            title={names.join(' | ')}
+          >
             {displayName}
           </div>
-          <div className="text-[10px] font-mono text-slate-400 truncate">
-            {typeLabel} • {bytesToSize(node.size)}
+          <div className="text-[10px] font-mono text-[var(--color-muted)] truncate tabular-nums">
+            {typeLabel} · {bytesToSize(node.size)}
           </div>
         </div>
 
-        <VerdictBadge score={node.score} compact className="shrink-0" />
+        <span
+          className="font-mono text-[11px] font-semibold tabular-nums px-1.5 py-0.5 rounded-[3px] border shrink-0 text-right min-w-[2.5rem]"
+          style={{
+            color: vStyle.fg,
+            backgroundColor: vStyle.bg,
+            borderColor: vStyle.rule,
+          }}
+        >
+          {node.score}
+        </span>
       </div>
 
       {expanded && children.length > 0 && (
-        <div className="border-l border-slate-200 dark:border-slate-800 ml-3.5">
+        <div className="border-l border-[var(--color-rule)] ml-4">
           {children.map((child, idx) => (
             <FileTreeRow
               key={`${child.sha256}-${idx}`}
@@ -216,8 +277,11 @@ function buildSummaryFromFull(full: SubmissionFull | null): ExtractedSummary {
   };
 }
 
+const DEFAULT_VISIBLE_IOCS = 14;
+
 function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
   const { isHighlighted, toggleHighlight, clearHighlights, hasHighlights } = useHighlight();
+  const [showAllTags, setShowAllTags] = useState(false);
 
   if (
     summary.attacks.length === 0 &&
@@ -227,91 +291,164 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
     return null;
   }
 
+  const visibleTags = showAllTags
+    ? summary.tags
+    : summary.tags.slice(0, DEFAULT_VISIBLE_IOCS);
+
   return (
-    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          Detection Summary (Click any chip to highlight matching files & sections)
-        </span>
+    <section className="g-surface overflow-hidden">
+      <div className="g-panel-header">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--color-ink)]">
+            Detection Summary
+          </h2>
+          <span className="text-[11px] text-[var(--color-muted)]">
+            Select any indicator to highlight matching files and sections
+          </span>
+        </div>
         {hasHighlights && (
           <button
             type="button"
             onClick={clearHighlights}
-            className="inline-flex items-center gap-1 text-xs text-sky-600 dark:text-sky-400 hover:underline"
+            className="g-btn-ghost h-6 px-2 text-[11px] text-[var(--color-accent)]"
           >
-            <X className="w-3.5 h-3.5" /> Clear highlight
+            <X className="w-3 h-3" />
+            Clear highlight
           </button>
         )}
       </div>
 
-      {summary.attacks.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-semibold text-slate-500 mr-1">MITRE ATT&CK:</span>
-          {summary.attacks.map((a) => {
-            const key = `attack__${a.id}`;
-            return (
-              <button
-                key={a.id}
-                type="button"
-                onClick={() => toggleHighlight(key)}
-                className={`px-2 py-0.5 rounded border text-[11px] font-mono transition-colors ${
-                  isHighlighted(key)
-                    ? 'bg-sky-600 text-white border-sky-500'
-                    : 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300'
-                }`}
-              >
-                {a.label}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <div className="divide-y divide-[var(--color-rule)]">
+        {summary.attacks.length > 0 && (
+          <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
+            <div className="sm:w-32 shrink-0 text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
+              MITRE ATT&CK
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
+              {summary.attacks.map((a) => {
+                const key = `attack__${a.id}`;
+                const active = isHighlighted(key);
+                return (
+                  <button
+                    key={a.id}
+                    type="button"
+                    onClick={() => toggleHighlight(key)}
+                    className="px-2 py-0.5 rounded-[3px] border text-[11px] font-mono transition-[background-color,border-color,color] cursor-pointer"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: 'var(--verdict-malicious-bg)',
+                            borderColor: 'var(--verdict-malicious-rule)',
+                            color: 'var(--verdict-malicious)',
+                          }
+                        : {
+                            backgroundColor: 'var(--color-paper-inset)',
+                            borderColor: 'var(--color-rule)',
+                            color: 'var(--color-ink-2)',
+                          }
+                    }
+                  >
+                    {a.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
-      {summary.heuristics.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-semibold text-slate-500 mr-1">Heuristics:</span>
-          {summary.heuristics.slice(0, 14).map((h) => {
-            const key = `heuristic__${h.id}`;
-            const meta = getVerdictMeta(h.score);
-            return (
-              <button
-                key={h.id}
-                type="button"
-                onClick={() => toggleHighlight(key)}
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono transition-colors ${
-                  isHighlighted(key) ? 'bg-sky-600 text-white border-sky-500' : meta.softClass
-                }`}
-              >
-                <ShieldAlert className="w-3 h-3" />
-                {h.id}: {h.name} ({h.score})
-              </button>
-            );
-          })}
-        </div>
-      )}
+        {summary.heuristics.length > 0 && (
+          <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
+            <div className="sm:w-32 shrink-0 text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
+              Heuristics
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
+              {summary.heuristics.slice(0, 14).map((h) => {
+                const key = `heuristic__${h.id}`;
+                const active = isHighlighted(key);
+                const vStyle = VERDICT_STYLE[scoreToVerdict(h.score)];
+                const scorePrefix = `${h.score >= 0 ? '+' : ''}${h.score}`;
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    onClick={() => toggleHighlight(key)}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[3px] border text-[11px] font-mono tabular-nums transition-[background-color,border-color,color] cursor-pointer"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: 'var(--color-accent-soft)',
+                            borderColor: 'var(--color-accent)',
+                            color: 'var(--color-ink)',
+                          }
+                        : {
+                            backgroundColor: 'var(--color-paper-inset)',
+                            borderColor: 'var(--color-rule)',
+                            color: 'var(--color-ink-2)',
+                          }
+                    }
+                  >
+                    <span className="font-semibold" style={{ color: vStyle.fg }}>
+                      {scorePrefix}
+                    </span>
+                    <span className="text-[var(--color-ink)]">{h.id}</span>
+                    <span className="text-[var(--color-muted)]">·</span>
+                    <span className="truncate max-w-[240px]">{h.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
-      {summary.tags.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-semibold text-slate-500 mr-1">Tags:</span>
-          {summary.tags.slice(0, 20).map((t) => (
-            <button
-              key={t.key}
-              type="button"
-              onClick={() => toggleHighlight(t.key)}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono transition-colors ${
-                isHighlighted(t.key)
-                  ? 'bg-sky-600 text-white border-sky-500'
-                  : 'border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:border-sky-400'
-              }`}
-            >
-              <TagIcon className="w-2.5 h-2.5 opacity-60" />
-              <span className="opacity-65">{t.type}:</span>
-              <span className="truncate max-w-[180px]">{t.value}</span>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
+        {summary.tags.length > 0 && (
+          <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
+            <div className="sm:w-32 shrink-0 text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
+              Extracted IOCs
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
+              {visibleTags.map((t) => {
+                const active = isHighlighted(t.key);
+                return (
+                  <button
+                    key={t.key}
+                    type="button"
+                    onClick={() => toggleHighlight(t.key)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] border text-[11px] font-mono transition-[background-color,border-color,color] max-w-full cursor-pointer"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: 'var(--color-accent-soft)',
+                            borderColor: 'var(--color-accent)',
+                            color: 'var(--color-ink)',
+                          }
+                        : {
+                            backgroundColor: 'var(--color-paper-inset)',
+                            borderColor: 'var(--color-rule)',
+                            color: 'var(--color-ink-2)',
+                          }
+                    }
+                  >
+                    <span className="text-[var(--color-muted)]">{t.type}:</span>
+                    <span className="truncate max-w-[200px]">{t.value}</span>
+                  </button>
+                );
+              })}
+              {summary.tags.length > DEFAULT_VISIBLE_IOCS && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllTags((v) => !v)}
+                  className="g-btn-ghost h-6 px-2 text-[11px] font-mono"
+                >
+                  {showAllTags
+                    ? 'Show fewer'
+                    : `Show all ${summary.tags.length}`}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -433,8 +570,8 @@ export function SubmissionDetailPage() {
 
   if (loading) {
     return (
-      <div className="py-20 flex flex-col items-center justify-center gap-3 text-slate-500">
-        <Loader2 className="w-6 h-6 animate-spin text-sky-500" />
+      <div className="py-20 flex flex-col items-center justify-center gap-3 text-[var(--color-muted)]">
+        <Loader2 className="w-5 h-5 animate-spin" style={{ color: 'var(--color-accent)' }} />
         <span className="text-xs font-mono">Loading submission {sid}…</span>
       </div>
     );
@@ -442,22 +579,23 @@ export function SubmissionDetailPage() {
 
   if (error || !full) {
     return (
-      <div className="rounded-xl border border-red-300 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 p-6 text-center space-y-3">
-        <p className="text-sm font-semibold text-red-700 dark:text-red-300">
+      <div
+        className="g-surface p-6 text-center space-y-3"
+        style={{ borderColor: 'var(--verdict-critical-rule)' }}
+      >
+        <p className="text-sm font-semibold" style={{ color: 'var(--verdict-critical)' }}>
           {error || 'Submission not found'}
         </p>
-        <Link
-          to="/submissions"
-          className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
-        >
-          <ArrowLeft className="w-3.5 h-3.5" /> Back to Submissions
+        <Link to="/submissions" className="g-btn-secondary inline-flex">
+          <ArrowLeft className="w-3.5 h-3.5" />
+          Back to submissions
         </Link>
       </div>
     );
   }
 
   const sub = full.submission;
-  const verdictMeta = getVerdictMeta(sub.max_score);
+  const vStyle = VERDICT_STYLE[scoreToVerdict(sub.max_score ?? 0)];
   const treeNodes: FileTreeNode[] =
     full.file_tree && full.file_tree.length > 0
       ? full.file_tree
@@ -469,109 +607,150 @@ export function SubmissionDetailPage() {
           file_type: full.files?.[f.sha256]?.file_type,
         }));
 
+  const fileCount = Object.keys(full.files ?? {}).length || sub.file_count;
+
   return (
     <HighlightProvider highlightMap={summary.highlightMap}>
       <div className="space-y-4">
-        {/* Verdict Summary Header */}
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 lg:p-5 space-y-4">
+        {/* Compact Authoritative Header Panel */}
+        <header className="g-surface p-4 lg:p-5 space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="flex items-start gap-4 min-w-0">
+            <div className="flex items-start gap-4 min-w-0 flex-1">
+              {/* Crisp Space Grotesk Score Block */}
               <div
-                className={`rounded-xl px-4 py-3 text-center shrink-0 border ${verdictMeta.softClass}`}
+                className="rounded-[4px] border px-3.5 py-2.5 min-w-[120px] text-center shrink-0"
+                style={{
+                  backgroundColor: vStyle.bg,
+                  borderColor: vStyle.rule,
+                  color: vStyle.fg,
+                }}
               >
-                <div className="text-2xl font-bold font-mono tabular-nums leading-none">
+                <div
+                  className="text-2xl font-bold tabular-nums leading-none tracking-tight"
+                  style={{ fontFamily: 'var(--font-display)' }}
+                >
                   {sub.max_score}
                 </div>
-                <div className="text-[10px] font-mono uppercase tracking-wider mt-1 font-semibold">
-                  {verdictMeta.label}
+                <div className="text-[10px] font-mono uppercase tracking-wider mt-1.5 font-semibold whitespace-nowrap">
+                  {vStyle.label}
                 </div>
               </div>
 
-              <div className="min-w-0 space-y-1.5">
+              <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="text-base lg:text-lg font-bold text-slate-900 dark:text-white break-words">
+                  <h1 className="text-base lg:text-lg font-bold text-[var(--color-ink)] leading-snug">
                     {sub.params?.description || sub.files?.[0]?.name || sub.sid}
                   </h1>
                   <ClassificationBadge classification={sub.classification} />
                   <SubmissionStateBadge state={sub.state} errorCount={sub.error_count} />
                   {sub.state === 'submitted' && (
-                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-mono bg-sky-500/15 text-sky-500 border border-sky-500/30">
-                      <Radio className="w-3 h-3 animate-pulse" />
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[3px] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[11px] font-mono text-[var(--color-ink-2)]">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full animate-pulse"
+                        style={{ backgroundColor: 'var(--color-accent)' }}
+                      />
                       WS {wsStatus} ({liveEventsCount})
                     </span>
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-                  <span className="inline-flex items-center gap-1 font-mono">
-                    SID: <span className="text-slate-800 dark:text-slate-200">{sub.sid}</span>
+                {/* Compact Mono Metadata Row */}
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono tabular-nums text-[var(--color-muted)]">
+                  <span className="inline-flex items-center gap-1">
+                    <span>SID</span>
+                    <span className="text-[var(--color-ink)]">{sub.sid}</span>
                     <CopyButton value={sub.sid} />
                   </span>
-                  {sub.params?.submitter && <span>Submitter: {sub.params.submitter}</span>}
-                  <span>Submitted: {formatTimestamp(sub.times?.submitted)}</span>
-                  {sub.times?.completed && (
-                    <span>Completed: {formatTimestamp(sub.times.completed)}</span>
+                  {sub.params?.submitter && (
+                    <span>
+                      Submitter{' '}
+                      <span className="text-[var(--color-ink-2)]">{sub.params.submitter}</span>
+                    </span>
                   )}
-                  <span>Files: {sub.file_count}</span>
+                  <span>
+                    Submitted{' '}
+                    <span className="text-[var(--color-ink-2)]">
+                      {formatTimestamp(sub.times?.submitted)}
+                    </span>
+                  </span>
+                  {sub.times?.completed && (
+                    <span>
+                      Completed{' '}
+                      <span className="text-[var(--color-ink-2)]">
+                        {formatTimestamp(sub.times.completed)}
+                      </span>
+                    </span>
+                  )}
+                  <span>
+                    Files <span className="text-[var(--color-ink-2)]">{sub.file_count}</span>
+                  </span>
                 </div>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
+            {/* Single-line Action Buttons */}
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => void handleResubmit()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="g-btn-secondary h-8 px-2.5 text-xs"
               >
-                <RotateCcw className="w-3.5 h-3.5" /> Resubmit
+                <RotateCcw className="w-3.5 h-3.5" />
+                Resubmit
               </button>
               <button
                 type="button"
                 onClick={() => downloadJsonFile(`gantry-submission-${sub.sid}.json`, full)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="g-btn-secondary h-8 px-2.5 text-xs"
               >
-                <FileJson className="w-3.5 h-3.5" /> Export JSON
+                <FileJson className="w-3.5 h-3.5" />
+                JSON
               </button>
               <button
                 type="button"
                 onClick={() => void handleExportOntology()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="g-btn-secondary h-8 px-2.5 text-xs"
               >
-                <Download className="w-3.5 h-3.5" /> Ontology
+                <Download className="w-3.5 h-3.5" />
+                Ontology
               </button>
               <button
                 type="button"
                 onClick={() => void handleDelete()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-800 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                className="g-btn-danger h-8 px-2.5 text-xs"
               >
-                <Trash2 className="w-3.5 h-3.5" /> Delete
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete
               </button>
             </div>
           </div>
 
           {sub.state === 'submitted' && (
-            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-              <div className="h-full w-2/3 bg-sky-500 animate-pulse rounded-full" />
+            <div className="w-full h-1 rounded-[2px] bg-[var(--color-paper-3)] overflow-hidden">
+              <div
+                className="h-full w-2/3 animate-pulse"
+                style={{ backgroundColor: 'var(--color-accent)' }}
+              />
             </div>
           )}
-        </div>
+        </header>
 
-        {/* Detection Summary Strip */}
+        {/* Structured Detection Summary Ledger */}
         <SummaryStrip summary={summary} />
 
-        {/* Split-Pane Workspace: Interactive File Tree (left) + File Inspector (right) */}
+        {/* Split-Pane Workbench: File Tree (4 cols) + File Inspector (8 cols) */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          <div className="lg:col-span-4 xl:col-span-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden lg:sticky lg:top-20">
-            <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
-                <FolderTree className="w-4 h-4 text-sky-500" />
+          <aside className="lg:col-span-4 min-w-0 g-surface overflow-hidden lg:sticky lg:top-16">
+            <div className="g-panel-header">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--color-ink)]">
+                <FolderTree className="w-3.5 h-3.5 text-[var(--color-muted)]" />
                 File Tree
               </div>
-              <span className="font-mono text-[11px] text-slate-500">
-                {Object.keys(full.files ?? {}).length || sub.file_count} files
+              <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                {fileCount} {fileCount === 1 ? 'file' : 'files'}
               </span>
             </div>
-            <div className="p-2 max-h-[70vh] overflow-y-auto space-y-0.5">
+            <div className="divide-y divide-[var(--color-rule)] max-h-[72vh] overflow-y-auto py-1">
               {treeNodes.map((node, idx) => (
                 <FileTreeRow
                   key={`${node.sha256}-${idx}`}
@@ -584,9 +763,9 @@ export function SubmissionDetailPage() {
                 />
               ))}
             </div>
-          </div>
+          </aside>
 
-          <div className="lg:col-span-8 xl:col-span-9 min-w-0">
+          <div className="lg:col-span-8 min-w-0">
             {selectedSha ? (
               <FileInspector
                 sha256={selectedSha}
@@ -604,7 +783,7 @@ export function SubmissionDetailPage() {
                 }}
               />
             ) : (
-              <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-800 p-12 text-center text-sm text-slate-500">
+              <div className="g-surface p-12 text-center text-xs text-[var(--color-muted)]">
                 Select a file in the File Tree to inspect analysis results, hex bytes, and strings.
               </div>
             )}

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
+  ArrowRight,
   Binary,
   CheckCircle2,
   ChevronDown,
@@ -35,15 +36,32 @@ import { VerdictBadge } from './VerdictBadge';
 
 type InspectorTab = 'results' | 'hex' | 'strings' | 'errors';
 
-function cdrSeverityBadgeClass(severity: string): string {
+function cdrSeverityTokens(severity: string): { fg: string; bg: string; rule: string } {
   switch (severity.toLowerCase()) {
-    case 'high':
     case 'critical':
-      return 'bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30';
+      return {
+        fg: 'var(--verdict-critical)',
+        bg: 'var(--verdict-critical-bg)',
+        rule: 'var(--verdict-critical-rule)',
+      };
+    case 'high':
+      return {
+        fg: 'var(--verdict-malicious)',
+        bg: 'var(--verdict-malicious-bg)',
+        rule: 'var(--verdict-malicious-rule)',
+      };
     case 'medium':
-      return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30';
+      return {
+        fg: 'var(--verdict-suspicious)',
+        bg: 'var(--verdict-suspicious-bg)',
+        rule: 'var(--verdict-suspicious-rule)',
+      };
     default:
-      return 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30';
+      return {
+        fg: 'var(--verdict-info)',
+        bg: 'var(--verdict-info-bg)',
+        rule: 'var(--verdict-info-rule)',
+      };
   }
 }
 
@@ -73,32 +91,34 @@ function ServiceResultCard({
   const [open, setOpen] = useState(!isEmpty);
 
   return (
-    <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden shadow-xs">
+    <section className="g-surface overflow-hidden">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="w-full flex items-center justify-between gap-3 px-4 py-2.5 bg-slate-50/80 dark:bg-slate-950/60 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 transition-colors text-left"
+        className="w-full flex items-center justify-between gap-3 px-3.5 py-2.5 bg-[var(--color-paper-2)] g-row-hover text-left cursor-pointer"
       >
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           {open ? (
-            <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+            <ChevronDown className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" />
           ) : (
-            <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+            <ChevronRight className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" />
           )}
-          <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
+          <span className="font-semibold text-xs text-[var(--color-ink)] truncate">
             {norm.serviceName}
           </span>
           {norm.serviceVersion && (
-            <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+            <span className="text-[11px] font-mono text-[var(--color-muted)] shrink-0">
               v{norm.serviceVersion}
             </span>
           )}
           <VerdictBadge score={norm.score} compact />
         </div>
-        <div className="flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400 shrink-0">
-          <span>{norm.sections.length} sections</span>
+        <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums text-[var(--color-muted)] shrink-0">
+          <span>
+            {norm.sections.length} {norm.sections.length === 1 ? 'section' : 'sections'}
+          </span>
           {norm.extracted.length > 0 && (
-            <span className="text-sky-600 dark:text-sky-400 font-medium">
+            <span style={{ color: 'var(--color-accent)' }}>
               +{norm.extracted.length} extracted
             </span>
           )}
@@ -106,11 +126,13 @@ function ServiceResultCard({
       </button>
 
       {open && (
-        <div className="p-4 space-y-3 border-t border-slate-200/80 dark:border-slate-800">
+        <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-2)]">
           {norm.sections.length === 0 ? (
-            <p className="text-xs text-slate-500 italic">No result sections emitted.</p>
+            <p className="px-4 py-3 text-xs text-[var(--color-muted)]">
+              No result sections emitted.
+            </p>
           ) : (
-            <div className="space-y-2.5">
+            <div className="divide-y divide-[var(--color-rule)]">
               {norm.sections.map((sec, idx) => (
                 <ResultSectionRenderer key={idx} section={sec} />
               ))}
@@ -118,27 +140,28 @@ function ServiceResultCard({
           )}
 
           {norm.extracted.length > 0 && (
-            <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800">
-              <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+            <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)]">
+              <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
                 Extracted Files ({norm.extracted.length})
-              </h4>
-              <div className="space-y-1.5">
+              </div>
+              <div className="divide-y divide-[var(--color-rule)]">
                 {norm.extracted.map((f, idx) => (
                   <div
                     key={`${f.sha256}-${idx}`}
-                    className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-xs"
+                    className="flex items-center justify-between gap-3 px-4 py-2 text-xs g-row-hover"
                   >
                     <button
                       type="button"
                       onClick={() => onSelectFile?.(f.sha256)}
-                      className="text-left font-medium text-sky-600 dark:text-sky-400 hover:underline truncate"
+                      className="text-left font-medium hover:underline truncate cursor-pointer"
+                      style={{ color: 'var(--color-accent)' }}
                     >
                       {f.name}
                     </button>
-                    <span className="text-[11px] text-slate-500 truncate max-w-xs hidden md:inline">
+                    <span className="text-[11px] text-[var(--color-muted)] truncate max-w-xs hidden md:inline">
                       {f.description}
                     </span>
-                    <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                    <span className="font-mono text-[11px] text-[var(--color-muted)] shrink-0">
                       {f.sha256.slice(0, 12)}
                     </span>
                   </div>
@@ -148,22 +171,23 @@ function ServiceResultCard({
           )}
 
           {norm.supplementary.length > 0 && (
-            <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800">
-              <h4 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+            <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)]">
+              <div className="px-4 py-2 border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
                 Supplementary Artifacts ({norm.supplementary.length})
-              </h4>
-              <div className="space-y-1.5">
+              </div>
+              <div className="divide-y divide-[var(--color-rule)]">
                 {norm.supplementary.map((f, idx) => (
                   <div
                     key={`${f.sha256}-${idx}`}
-                    className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-xs"
+                    className="flex items-center justify-between gap-3 px-4 py-2 text-xs"
                   >
-                    <span className="font-mono text-slate-700 dark:text-slate-300 truncate">
+                    <span className="font-mono text-[var(--color-ink-2)] truncate">
                       {f.name}
                     </span>
                     <a
                       href={fileApi.downloadUrl(f.sha256, 'raw', f.name)}
-                      className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400 hover:underline shrink-0"
+                      className="inline-flex items-center gap-1 text-xs font-medium hover:underline shrink-0 whitespace-nowrap"
+                      style={{ color: 'var(--color-accent)' }}
                     >
                       <Download className="w-3.5 h-3.5" />
                       Download
@@ -175,7 +199,7 @@ function ServiceResultCard({
           )}
         </div>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -302,7 +326,9 @@ export function FileInspector({
           {
             name: 'analyst',
             type: 'user',
-            reason: [listReason.trim() || `Added from file inspector (${fileName || sha256.slice(0, 12)})`],
+            reason: [
+              listReason.trim() || `Added from file inspector (${fileName || sha256.slice(0, 12)})`,
+            ],
           },
         ],
         enabled: true,
@@ -326,7 +352,8 @@ export function FileInspector({
       const report = await fileApi.disarmInfo(sha256, fileName);
       setCdrReport(report);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to analyze file for CDR disarmament';
+      const msg =
+        err instanceof Error ? err.message : 'Failed to analyze file for CDR disarmament';
       setCdrError(msg);
       toast.error(msg);
     } finally {
@@ -337,123 +364,122 @@ export function FileInspector({
   const fileType = getFileTypeLabel(fileInfo);
   const totalScore = sortedResults.reduce((acc, r) => acc + normalizeResult(r).score, 0);
 
+  const hashRows = [
+    { label: 'SHA256', value: sha256, copy: true },
+    ...(fileInfo?.sha1 ? [{ label: 'SHA1', value: fileInfo.sha1, copy: true }] : []),
+    ...(fileInfo?.md5 ? [{ label: 'MD5', value: fileInfo.md5, copy: true }] : []),
+    ...(fileInfo?.ssdeep ? [{ label: 'SSDEEP', value: fileInfo.ssdeep, copy: true }] : []),
+  ];
+
   return (
     <div className="space-y-4">
-      {/* File Metadata Header */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
+      {/* File Metadata Header & Compact 2-Column Hash/Entropy Ledger */}
+      <section className="g-surface overflow-hidden">
+        <div className="p-4 flex flex-wrap items-start justify-between gap-3 border-b border-[var(--color-rule)]">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 break-all">
+              <h3 className="text-sm font-bold text-[var(--color-ink)] break-all">
                 {fileName || sha256}
               </h3>
               <VerdictBadge score={totalScore} compact />
-              <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] font-mono text-slate-700 dark:text-slate-300">
+              <span className="px-2 py-0.5 rounded-[3px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[11px] font-mono text-[var(--color-ink-2)]">
                 {fileType}
               </span>
             </div>
             {fileInfo?.magic && (
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{fileInfo.magic}</p>
+              <p className="text-xs text-[var(--color-muted)] mt-1">{fileInfo.magic}</p>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <a
               href={fileApi.downloadUrl(sha256, 'raw', fileName)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className="g-btn-secondary h-8 px-2.5 text-xs"
             >
               <Download className="w-3.5 h-3.5" />
               Raw
             </a>
             <a
               href={fileApi.downloadUrl(sha256, 'zip', fileName ? `${fileName}.zip` : undefined)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className="g-btn-secondary h-8 px-2.5 text-xs"
               title="Download password-protected ZIP (password: infected)"
             >
               <Archive className="w-3.5 h-3.5" />
-              Infected ZIP
+              ZIP
             </a>
             <button
               type="button"
               onClick={() => void handleOpenCdr()}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-sky-300 dark:border-sky-800/80 bg-sky-50/80 dark:bg-sky-950/40 text-xs font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 transition-colors"
-              title="Preview Content Disarm & Reconstruction (CDR) report and download sanitized file"
+              className="g-btn-secondary h-8 px-2.5 text-xs font-semibold"
+              style={{ borderColor: 'var(--color-accent)' }}
+              title="Preview Content Disarm & Reconstruction (CDR) report and download clean copy"
             >
-              <ShieldCheck className="w-3.5 h-3.5" />
+              <ShieldCheck className="w-3.5 h-3.5" style={{ color: 'var(--color-accent)' }} />
               CDR Disarm
             </button>
             <button
               type="button"
               onClick={() => setListModal('badlist')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-red-300 dark:border-red-800/80 bg-red-50/70 dark:bg-red-950/40 text-xs font-medium text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors"
+              className="g-btn-secondary h-8 px-2.5 text-xs"
             >
-              <ShieldBan className="w-3.5 h-3.5" />
+              <ShieldBan
+                className="w-3.5 h-3.5"
+                style={{ color: 'var(--verdict-malicious)' }}
+              />
               Badlist
             </button>
             <button
               type="button"
               onClick={() => setListModal('safelist')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/40 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors"
+              className="g-btn-secondary h-8 px-2.5 text-xs"
             >
-              <ShieldCheck className="w-3.5 h-3.5" />
+              <ShieldCheck
+                className="w-3.5 h-3.5"
+                style={{ color: 'var(--verdict-safe)' }}
+              />
               Safelist
             </button>
           </div>
         </div>
 
-        {/* Hashes & Properties Grid */}
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-x-6 gap-y-1.5 pt-2 border-t border-slate-200/70 dark:border-slate-800 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-500 w-16 shrink-0">SHA256</span>
-            <span className="font-mono text-[11px] text-slate-800 dark:text-slate-200 truncate flex-1">
-              {sha256}
+        {/* 2-Column Mono Hash & Entropy Ledger */}
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-x-6 gap-y-1.5 px-4 py-3 bg-[var(--color-paper-inset)] text-xs">
+          {hashRows.map((row) => (
+            <div key={row.label} className="flex items-center justify-between gap-2 min-w-0">
+              <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
+                {row.label}
+              </span>
+              <span className="font-mono text-[11px] text-[var(--color-ink)] truncate flex-1">
+                {row.value}
+              </span>
+              {row.copy && <CopyButton value={row.value} />}
+            </div>
+          ))}
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
+              Size
             </span>
-            <CopyButton value={sha256} />
-          </div>
-          {fileInfo?.sha1 && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-500 w-16 shrink-0">SHA1</span>
-              <span className="font-mono text-[11px] text-slate-800 dark:text-slate-200 truncate flex-1">
-                {fileInfo.sha1}
-              </span>
-              <CopyButton value={fileInfo.sha1} />
-            </div>
-          )}
-          {fileInfo?.md5 && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-500 w-16 shrink-0">MD5</span>
-              <span className="font-mono text-[11px] text-slate-800 dark:text-slate-200 truncate flex-1">
-                {fileInfo.md5}
-              </span>
-              <CopyButton value={fileInfo.md5} />
-            </div>
-          )}
-          {fileInfo?.ssdeep && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-slate-500 w-16 shrink-0">SSDEEP</span>
-              <span className="font-mono text-[11px] text-slate-800 dark:text-slate-200 truncate flex-1">
-                {fileInfo.ssdeep}
-              </span>
-              <CopyButton value={fileInfo.ssdeep} />
-            </div>
-          )}
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-500 w-16 shrink-0">Size</span>
-            <span className="font-mono text-slate-800 dark:text-slate-200 flex-1">
+            <span className="font-mono text-[11px] tabular-nums text-[var(--color-ink)] flex-1">
               {fileInfo ? `${bytesToSize(fileInfo.size)} (${fileInfo.size.toLocaleString()} B)` : '—'}
             </span>
           </div>
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-500 w-16 shrink-0">Entropy</span>
-            <div className="flex-1">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)] w-14 shrink-0">
+              Entropy
+            </span>
+            <div className="flex-1 min-w-0">
               <EntropyBar entropy={fileInfo?.entropy} />
             </div>
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* Tabs */}
-      <div className="flex items-center gap-1 border-b border-slate-200 dark:border-slate-800">
+      {/* Crisp Underline Tabs */}
+      <div
+        role="tablist"
+        aria-label="File inspection views"
+        className="flex items-center gap-1 border-b border-[var(--color-rule)] overflow-x-auto"
+      >
         {(
           [
             { id: 'results', label: 'Analysis Results', count: sortedResults.length, icon: Layers },
@@ -468,24 +494,28 @@ export function FileInspector({
             <button
               key={item.id}
               type="button"
+              role="tab"
+              aria-selected={active}
               onClick={() => setTab(item.id)}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium border-b-2 transition-colors ${
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium border-b-2 whitespace-nowrap transition-[color,border-color] cursor-pointer ${
                 active
-                  ? 'border-sky-500 text-sky-600 dark:text-sky-400'
-                  : 'border-transparent text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  ? 'border-[var(--color-accent)] text-[var(--color-ink)]'
+                  : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
               }`}
             >
               <Icon className="w-3.5 h-3.5" />
-              {item.label}
+              <span>{item.label}</span>
               {'count' in item && (
                 <span
-                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                    item.id === 'errors' && item.count > 0
-                      ? 'bg-red-500/20 text-red-500'
-                      : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                  }`}
+                  className="font-mono text-[11px] tabular-nums"
+                  style={{
+                    color:
+                      item.id === 'errors' && item.count > 0
+                        ? 'var(--verdict-critical)'
+                        : 'var(--color-muted)',
+                  }}
                 >
-                  {item.count}
+                  ({item.count})
                 </span>
               )}
             </button>
@@ -493,12 +523,12 @@ export function FileInspector({
         })}
       </div>
 
-      {/* Tab Content */}
+      {/* Tab Content: Analysis Results */}
       {tab === 'results' && (
         <div className="space-y-3">
           {sortedResults.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-800 p-8 text-center text-sm text-slate-500">
-              <FileText className="w-6 h-6 mx-auto mb-2 opacity-40" />
+            <div className="g-surface p-10 text-center text-xs text-[var(--color-muted)]">
+              <FileText className="w-5 h-5 mx-auto mb-2 opacity-50" />
               No service results recorded for this file yet.
             </div>
           ) : (
@@ -513,19 +543,20 @@ export function FileInspector({
         </div>
       )}
 
+      {/* Tab Content: Hex Viewer */}
       {tab === 'hex' && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 text-xs">
-            <span className="font-mono text-slate-600 dark:text-slate-400">
+        <section className="g-surface overflow-hidden">
+          <div className="g-panel-header text-xs">
+            <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
               Offset 0x{hexOffset.toString(16).padStart(8, '0')}
-              {hexData ? ` • Total ${bytesToSize(hexData.total_size)}` : ''}
+              {hexData ? ` · Total ${bytesToSize(hexData.total_size)}` : ''}
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 disabled={hexOffset === 0 || hexLoading}
                 onClick={() => setHexOffset((o) => Math.max(0, o - 2048))}
-                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="g-btn-secondary h-7 px-2.5 text-xs"
               >
                 Previous 2 KB
               </button>
@@ -533,7 +564,7 @@ export function FileInspector({
                 type="button"
                 disabled={hexLoading || (hexData ? hexOffset + 2048 >= hexData.total_size : false)}
                 onClick={() => setHexOffset((o) => o + 2048)}
-                className="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="g-btn-secondary h-7 px-2.5 text-xs"
               >
                 Next 2 KB
               </button>
@@ -541,11 +572,11 @@ export function FileInspector({
           </div>
 
           {hexLoading ? (
-            <div className="p-8 flex items-center justify-center gap-2 text-xs text-slate-500">
+            <div className="p-8 flex items-center justify-center gap-2 text-xs text-[var(--color-muted)]">
               <Loader2 className="w-4 h-4 animate-spin" /> Loading hex dump…
             </div>
           ) : (
-            <div className="p-4 overflow-x-auto bg-slate-950 text-slate-200 font-mono text-[11px] leading-5 max-h-[540px]">
+            <div className="p-4 overflow-x-auto bg-[var(--color-paper-inset)] font-mono text-[11px] leading-5 max-h-[540px]">
               {hexData && hexData.hex_lines.length > 0 ? (
                 <table className="w-full border-collapse">
                   <tbody>
@@ -555,10 +586,14 @@ export function FileInspector({
                           ? line.offset.toString(16).padStart(8, '0')
                           : line.offset;
                       return (
-                        <tr key={i} className="hover:bg-slate-900">
-                          <td className="pr-4 text-sky-400/80 select-none whitespace-nowrap">{off}</td>
-                          <td className="pr-5 text-slate-200 whitespace-pre">{line.hex}</td>
-                          <td className="text-emerald-400/90 border-l border-slate-800 pl-4 whitespace-pre">
+                        <tr key={i} className="g-row-hover">
+                          <td className="pr-4 text-[var(--color-muted)] select-none whitespace-nowrap tabular-nums">
+                            {off}
+                          </td>
+                          <td className="pr-5 text-[var(--color-ink)] whitespace-pre">
+                            {line.hex}
+                          </td>
+                          <td className="text-[var(--color-ink-2)] border-l border-[var(--color-rule)] pl-4 whitespace-pre">
                             {line.ascii}
                           </td>
                         </tr>
@@ -567,27 +602,28 @@ export function FileInspector({
                   </tbody>
                 </table>
               ) : (
-                <p className="text-slate-500">Empty binary or no bytes in range.</p>
+                <p className="text-[var(--color-muted)]">Empty binary or no bytes in range.</p>
               )}
             </div>
           )}
-        </div>
+        </section>
       )}
 
+      {/* Tab Content: Strings Viewer */}
       {tab === 'strings' && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-          <div className="flex flex-wrap items-center gap-3 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 text-xs">
+        <section className="g-surface overflow-hidden">
+          <div className="flex flex-wrap items-center gap-3 px-4 py-2.5 border-b border-[var(--color-rule)] bg-[var(--color-paper-2)] text-xs">
             <div className="relative flex-1 min-w-[200px]">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none" />
               <input
                 type="text"
                 value={stringFilter}
                 onChange={(e) => setStringFilter(e.target.value)}
                 placeholder="Filter extracted strings…"
-                className="w-full pl-8 pr-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs focus:outline-none focus:ring-1 focus:ring-sky-500"
+                className="g-input h-8 pl-8 text-xs"
               />
             </div>
-            <label className="inline-flex items-center gap-2 text-slate-600 dark:text-slate-400">
+            <label className="inline-flex items-center gap-2 text-[var(--color-ink-2)]">
               <span>Min length</span>
               <input
                 type="number"
@@ -595,45 +631,48 @@ export function FileInspector({
                 max={64}
                 value={minLen}
                 onChange={(e) => setMinLen(Math.max(2, Number(e.target.value) || 4))}
-                className="w-16 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs"
+                className="g-input h-8 w-16 px-2 font-mono text-xs tabular-nums"
               />
             </label>
-            <span className="font-mono text-slate-500">
-              {filteredStrings.length} strings
+            <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+              {filteredStrings.length.toLocaleString()} strings
             </span>
           </div>
 
           {stringsLoading ? (
-            <div className="p-8 flex items-center justify-center gap-2 text-xs text-slate-500">
+            <div className="p-8 flex items-center justify-center gap-2 text-xs text-[var(--color-muted)]">
               <Loader2 className="w-4 h-4 animate-spin" /> Extracting ASCII & UTF-16 strings…
             </div>
           ) : (
-            <div className="overflow-auto max-h-[540px]">
-              <table className="w-full text-xs text-left font-mono">
-                <thead className="sticky top-0 bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+            <div className="overflow-auto max-h-[540px] bg-[var(--color-paper-inset)]">
+              <table className="w-full text-xs text-left font-mono border-collapse">
+                <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-wider text-[var(--color-muted)]">
                   <tr>
-                    <th className="px-3 py-2 w-24">Offset</th>
-                    <th className="px-3 py-2 w-20">Enc</th>
-                    <th className="px-3 py-2">String</th>
+                    <th className="px-3 py-2 w-24 font-medium">Offset</th>
+                    <th className="px-3 py-2 w-20 font-medium">Enc</th>
+                    <th className="px-3 py-2 font-medium">String</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800/60">
+                <tbody className="divide-y divide-[var(--color-rule)]">
                   {filteredStrings.map((s, idx) => (
-                    <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
-                      <td className="px-3 py-1 text-sky-600 dark:text-sky-400">
+                    <tr key={idx} className="g-row-hover">
+                      <td className="px-3 py-1 text-[var(--color-muted)] tabular-nums whitespace-nowrap">
                         0x{s.offset.toString(16).padStart(6, '0')}
                       </td>
-                      <td className="px-3 py-1 text-slate-500 uppercase text-[10px]">
+                      <td className="px-3 py-1 text-[var(--color-muted)] uppercase text-[10px] whitespace-nowrap">
                         {s.encoding}
                       </td>
-                      <td className="px-3 py-1 text-slate-800 dark:text-slate-200 break-all">
+                      <td className="px-3 py-1 text-[var(--color-ink)] break-all">
                         {s.value}
                       </td>
                     </tr>
                   ))}
                   {filteredStrings.length === 0 && (
                     <tr>
-                      <td colSpan={3} className="px-4 py-8 text-center text-slate-500 font-sans">
+                      <td
+                        colSpan={3}
+                        className="px-4 py-8 text-center text-[var(--color-muted)] font-sans"
+                      >
                         No matching strings found.
                       </td>
                     </tr>
@@ -642,28 +681,35 @@ export function FileInspector({
               </table>
             </div>
           )}
-        </div>
+        </section>
       )}
 
+      {/* Tab Content: Errors */}
       {tab === 'errors' && (
         <div className="space-y-2.5">
           {errors.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-800 p-8 text-center text-sm text-slate-500">
+            <div className="g-surface p-8 text-center text-xs text-[var(--color-muted)]">
               No service errors for this file.
             </div>
           ) : (
             errors.map((err, idx) => (
               <div
                 key={err.key || idx}
-                className="rounded-xl border border-red-300 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 p-4 space-y-2"
+                className="g-surface overflow-hidden border-l-2"
+                style={{ borderLeftColor: 'var(--verdict-critical)' }}
               >
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-semibold text-red-700 dark:text-red-300">
+                <div className="px-4 py-2.5 border-b border-[var(--color-rule)] flex items-center justify-between gap-2 text-xs">
+                  <span
+                    className="font-mono font-semibold"
+                    style={{ color: 'var(--verdict-critical)' }}
+                  >
                     {err.service_name || err.response?.service_name} — {err.error_type || 'ERROR'}
                   </span>
-                  <span className="text-slate-500">{formatRelativeTime(err.created)}</span>
+                  <span className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                    {formatRelativeTime(err.created)}
+                  </span>
                 </div>
-                <pre className="text-xs font-mono text-red-900 dark:text-red-200 whitespace-pre-wrap break-words bg-white/60 dark:bg-slate-950/60 p-2.5 rounded">
+                <pre className="p-3 text-xs font-mono text-[var(--color-ink)] bg-[var(--color-paper-inset)] whitespace-pre-wrap break-words">
                   {err.message || err.response?.message}
                 </pre>
               </div>
@@ -683,7 +729,7 @@ export function FileInspector({
             <button
               type="button"
               onClick={() => setListModal(null)}
-              className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="g-btn-secondary"
             >
               Cancel
             </button>
@@ -691,25 +737,23 @@ export function FileInspector({
               type="button"
               disabled={listBusy}
               onClick={() => void handleAddToList()}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white disabled:opacity-50 ${
-                listModal === 'badlist'
-                  ? 'bg-red-600 hover:bg-red-500'
-                  : 'bg-emerald-600 hover:bg-emerald-500'
-              }`}
+              className={listModal === 'badlist' ? 'g-btn-danger' : 'g-btn-primary'}
             >
-              {listBusy ? 'Saving…' : `Confirm ${listModal === 'badlist' ? 'Badlist' : 'Safelist'}`}
+              {listBusy
+                ? 'Saving…'
+                : `Confirm ${listModal === 'badlist' ? 'badlist' : 'safelist'}`}
             </button>
           </>
         }
       >
         <div className="space-y-3">
-          <p className="text-xs text-slate-600 dark:text-slate-400">
+          <p className="text-xs text-[var(--color-ink-2)]">
             {listModal === 'badlist'
               ? 'Files matching this hash will be flagged immediately by the SafelistBadlist service with a malicious score.'
               : 'Files matching this hash will be marked safe and short-circuited during future scans.'}
           </p>
           <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label className="block text-[11px] font-mono uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
               Analyst Reason
             </label>
             <input
@@ -717,25 +761,25 @@ export function FileInspector({
               value={listReason}
               onChange={(e) => setListReason(e.target.value)}
               placeholder="e.g. Confirmed Emotet loader / Verified signed vendor binary"
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm focus:outline-none focus:ring-2 focus:ring-sky-500"
+              className="g-input"
             />
           </div>
         </div>
       </Modal>
 
-      {/* CDR Disarm Preview Modal */}
+      {/* Dangerzone-Inspired CDR Disarm Modal */}
       <Modal
         open={cdrOpen}
         onClose={() => setCdrOpen(false)}
-        title="Content Disarm & Reconstruction (CDR)"
+        title="Content Disarm & Reconstruction"
         subtitle={fileName || sha256}
-        maxWidth="max-w-2xl"
+        maxWidth="max-w-3xl"
         footer={
           <>
             <button
               type="button"
               onClick={() => setCdrOpen(false)}
-              className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="g-btn-secondary"
             >
               Close
             </button>
@@ -743,168 +787,211 @@ export function FileInspector({
               <a
                 href={fileApi.disarmDownloadUrl(sha256, fileName)}
                 download={cdrReport.sanitized_filename || undefined}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold text-white bg-sky-600 hover:bg-sky-500 transition-colors"
+                className="g-btn-primary"
               >
                 <Download className="w-3.5 h-3.5" />
-                Download Sanitized File
+                Download clean copy
               </a>
             )}
           </>
         }
       >
         {cdrLoading ? (
-          <div className="py-10 flex flex-col items-center justify-center gap-2.5 text-xs text-slate-500">
-            <Loader2 className="w-5 h-5 animate-spin text-sky-500" />
-            <span>Running structural CDR sanitization preview…</span>
+          <div className="py-12 flex flex-col items-center justify-center gap-2.5 text-xs text-[var(--color-muted)]">
+            <Loader2
+              className="w-5 h-5 animate-spin"
+              style={{ color: 'var(--color-accent)' }}
+            />
+            <span>Inspecting document structure and rebuilding clean copy…</span>
           </div>
         ) : cdrError ? (
-          <div className="rounded-xl border border-red-300 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 p-4 space-y-2.5 text-xs">
-            <div className="flex items-center gap-2 font-semibold text-red-700 dark:text-red-300">
+          <div
+            className="rounded-[4px] border border-l-2 bg-[var(--color-paper-inset)] p-4 space-y-2.5 text-xs"
+            style={{
+              borderColor: 'var(--color-rule)',
+              borderLeftColor: 'var(--verdict-critical)',
+            }}
+          >
+            <div
+              className="flex items-center gap-2 font-semibold"
+              style={{ color: 'var(--verdict-critical)' }}
+            >
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              CDR preview failed
+              CDR reconstruction failed
             </div>
-            <p className="text-red-800 dark:text-red-200 font-mono break-words">{cdrError}</p>
+            <p className="font-mono text-[var(--color-ink-2)] break-words">{cdrError}</p>
             <button
               type="button"
               onClick={() => void handleOpenCdr()}
-              className="px-2.5 py-1 rounded-lg border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 font-medium"
+              className="g-btn-secondary h-7 px-2.5 text-xs"
             >
-              Retry
+              Retry preview
             </button>
           </div>
         ) : cdrReport ? (
           <div className="space-y-4">
-            {/* Status Banner */}
-            {!cdrReport.supported ? (
-              <div className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3.5 text-xs">
-                <Info className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
-                <div>
-                  <div className="font-semibold text-slate-800 dark:text-slate-200">
-                    Unsupported format — passthrough mode
-                  </div>
-                  <p className="text-slate-500 dark:text-slate-400 mt-0.5">
-                    Structural CDR currently targets Office OOXML documents, PDFs, HTML, and SVG files. Downloading will return the original file unchanged.
-                  </p>
+            {/* Calm Editorial Reconstruction Summary Banner */}
+            <div
+              className="rounded-[4px] border border-l-2 bg-[var(--color-paper-inset)] px-4 py-3 text-xs flex items-start gap-3"
+              style={{
+                borderColor: 'var(--color-rule)',
+                borderLeftColor: !cdrReport.supported
+                  ? 'var(--color-muted)'
+                  : 'var(--verdict-safe)',
+              }}
+            >
+              {!cdrReport.supported ? (
+                <Info className="w-4 h-4 text-[var(--color-muted)] shrink-0 mt-0.5" />
+              ) : cdrReport.modified ? (
+                <ShieldCheck
+                  className="w-4 h-4 shrink-0 mt-0.5"
+                  style={{ color: 'var(--verdict-safe)' }}
+                />
+              ) : (
+                <CheckCircle2
+                  className="w-4 h-4 shrink-0 mt-0.5"
+                  style={{ color: 'var(--verdict-safe)' }}
+                />
+              )}
+              <div className="min-w-0">
+                <div className="font-semibold text-[var(--color-ink)]">
+                  {!cdrReport.supported
+                    ? 'Format not eligible for structural CDR — passthrough'
+                    : cdrReport.modified
+                      ? `Safe copy reconstructed — ${cdrReport.disarmed_items.length} active ${
+                          cdrReport.disarmed_items.length === 1 ? 'element' : 'elements'
+                        } neutralized`
+                      : 'Document structure verified clean — no active content detected'}
                 </div>
-              </div>
-            ) : cdrReport.modified ? (
-              <div className="flex items-start gap-2.5 rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 p-3.5 text-xs">
-                <ShieldCheck className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                <div>
-                  <div className="font-semibold text-amber-900 dark:text-amber-200">
-                    Active threats stripped ({cdrReport.disarmed_items.length}{' '}
-                    {cdrReport.disarmed_items.length === 1 ? 'element' : 'elements'} disarmed)
-                  </div>
-                  <p className="text-amber-800/90 dark:text-amber-300/80 mt-0.5">
-                    Executable macros, scripts, external links, or active triggers were neutralized into a reconstructed safe copy.
-                  </p>
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-start gap-2.5 rounded-xl border border-emerald-300 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 text-xs">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                <div>
-                  <div className="font-semibold text-emerald-900 dark:text-emerald-200">
-                    Clean structure — no active threats found
-                  </div>
-                  <p className="text-emerald-800/90 dark:text-emerald-300/80 mt-0.5">
-                    The CDR engine inspected this document and found no active macros, scripts, or unsafe external triggers to remove.
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {/* Engine & Size Metadata */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                  CDR Engine
-                </div>
-                <div className="mt-1 font-mono font-semibold text-sky-600 dark:text-sky-400">
-                  {cdrReport.engine}
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                  Original → Sanitized
-                </div>
-                <div className="mt-1 font-mono font-semibold text-slate-800 dark:text-slate-100">
-                  {bytesToSize(cdrReport.original_size)} → {bytesToSize(cdrReport.sanitized_size)}
-                </div>
-                <div className="text-[10px] font-mono text-slate-500 mt-0.5">
-                  {cdrReport.original_size === cdrReport.sanitized_size
-                    ? '0 B delta'
-                    : `${cdrReport.sanitized_size - cdrReport.original_size > 0 ? '+' : ''}${(
-                        cdrReport.sanitized_size - cdrReport.original_size
-                      ).toLocaleString()} B`}
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3 min-w-0">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                  Output Artifact
-                </div>
-                <div
-                  className="mt-1 font-mono font-semibold text-slate-800 dark:text-slate-100 truncate"
-                  title={cdrReport.sanitized_filename}
-                >
-                  {cdrReport.sanitized_filename}
-                </div>
-                <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5">
-                  {cdrReport.mime || 'application/octet-stream'}
-                </div>
+                <p className="text-[var(--color-ink-2)] mt-0.5">
+                  {!cdrReport.supported
+                    ? 'Structural CDR currently sanitizes Office OOXML documents, PDFs, HTML, and SVG files. Downloading returns the original bytes unchanged.'
+                    : cdrReport.modified
+                      ? 'Macros, embedded scripts, external templates, and active triggers were stripped from the reconstructed artifact.'
+                      : 'The CDR engine parsed this file and confirmed there were no macros, scripts, or unsafe triggers to strip.'}
+                </p>
               </div>
             </div>
 
-            {/* Disarmed Elements Table */}
+            {/* Source -> Reconstructed 2-Column Ledger */}
+            <div className="rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] overflow-hidden">
+              <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-center">
+                <div className="px-4 py-3 min-w-0">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                    Source
+                  </div>
+                  <div
+                    className="mt-1 font-mono text-xs font-semibold text-[var(--color-ink)] truncate"
+                    title={fileName || sha256}
+                  >
+                    {fileName || sha256.slice(0, 16)}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                    {bytesToSize(cdrReport.original_size)} ({cdrReport.original_size.toLocaleString()} B)
+                  </div>
+                </div>
+
+                <div className="hidden sm:flex items-center justify-center px-2 text-[var(--color-muted)]">
+                  <ArrowRight className="w-4 h-4" />
+                </div>
+
+                <div className="px-4 py-3 min-w-0 border-t sm:border-t-0 sm:border-l border-[var(--color-rule)]">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                    Reconstructed
+                  </div>
+                  <div
+                    className="mt-1 font-mono text-xs font-semibold text-[var(--color-ink)] truncate"
+                    title={cdrReport.sanitized_filename}
+                  >
+                    {cdrReport.sanitized_filename}
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+                    {bytesToSize(cdrReport.sanitized_size)} (
+                    {cdrReport.original_size === cdrReport.sanitized_size
+                      ? '0 B delta'
+                      : `${cdrReport.sanitized_size - cdrReport.original_size > 0 ? '+' : ''}${(
+                          cdrReport.sanitized_size - cdrReport.original_size
+                        ).toLocaleString()} B`}
+                    )
+                  </div>
+                </div>
+              </div>
+
+              <div className="px-4 py-2 border-t border-[var(--color-rule)] bg-[var(--color-paper-2)] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[var(--color-muted)] tabular-nums">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span>
+                    Engine <span className="text-[var(--color-ink)]">{cdrReport.engine}</span>
+                  </span>
+                  {cdrReport.mime && (
+                    <span>
+                      MIME <span className="text-[var(--color-ink-2)]">{cdrReport.mime}</span>
+                    </span>
+                  )}
+                </div>
+                <span className="text-[var(--color-ink)]">
+                  {cdrReport.disarmed_items.length}{' '}
+                  {cdrReport.disarmed_items.length === 1
+                    ? 'active element'
+                    : 'active elements'}{' '}
+                  neutralized
+                </span>
+              </div>
+            </div>
+
+            {/* Neutralized Elements Ledger Table */}
             {cdrReport.disarmed_items.length > 0 ? (
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-                <div className="px-3.5 py-2 bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                  Disarmed Elements ({cdrReport.disarmed_items.length})
+              <div className="rounded-[4px] border border-[var(--color-rule)] overflow-hidden">
+                <div className="px-3.5 py-2 bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
+                  Neutralized Elements ({cdrReport.disarmed_items.length})
                 </div>
                 <div className="overflow-x-auto max-h-[300px]">
-                  <table className="w-full text-xs text-left">
-                    <thead className="sticky top-0 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                  <table className="w-full text-xs text-left border-collapse">
+                    <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)] text-[10px] font-mono uppercase tracking-wider text-[var(--color-muted)]">
                       <tr>
-                        <th className="px-3 py-2">Code</th>
-                        <th className="px-3 py-2">Severity</th>
-                        <th className="px-3 py-2">Location</th>
-                        <th className="px-3 py-2">Description</th>
+                        <th className="px-3 py-2 font-medium whitespace-nowrap">Code</th>
+                        <th className="px-3 py-2 font-medium whitespace-nowrap">Severity</th>
+                        <th className="px-3 py-2 font-medium whitespace-nowrap">Location</th>
+                        <th className="px-3 py-2 font-medium">Action taken</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
-                      {cdrReport.disarmed_items.map((item, idx) => (
-                        <tr
-                          key={`${item.code}-${item.location}-${idx}`}
-                          className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
-                        >
-                          <td className="px-3 py-2 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-800 dark:text-slate-200">
-                            {item.code}
-                          </td>
-                          <td className="px-3 py-2 whitespace-nowrap">
-                            <span
-                              className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-semibold uppercase ${cdrSeverityBadgeClass(
-                                item.severity
-                              )}`}
-                            >
-                              {item.severity}
-                            </span>
-                          </td>
-                          <td className="px-3 py-2 font-mono text-[11px] text-slate-600 dark:text-slate-400 break-all">
-                            {item.location}
-                          </td>
-                          <td className="px-3 py-2 text-slate-700 dark:text-slate-300">
-                            {item.description}
-                          </td>
-                        </tr>
-                      ))}
+                    <tbody className="divide-y divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
+                      {cdrReport.disarmed_items.map((item, idx) => {
+                        const sev = cdrSeverityTokens(item.severity);
+                        return (
+                          <tr
+                            key={`${item.code}-${item.location}-${idx}`}
+                            className="g-row-hover"
+                          >
+                            <td className="px-3 py-2 font-mono text-[11px] font-semibold whitespace-nowrap text-[var(--color-ink)]">
+                              {item.code}
+                            </td>
+                            <td className="px-3 py-2 whitespace-nowrap">
+                              <span
+                                className="inline-flex items-center px-1.5 py-0.5 rounded-[3px] border text-[10px] font-mono font-semibold uppercase"
+                                style={{
+                                  color: sev.fg,
+                                  backgroundColor: sev.bg,
+                                  borderColor: sev.rule,
+                                }}
+                              >
+                                {item.severity}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 font-mono text-[11px] text-[var(--color-ink-2)] whitespace-nowrap">
+                              {item.location}
+                            </td>
+                            <td className="px-3 py-2 text-[var(--color-ink-2)]">
+                              {item.description}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
               </div>
             ) : (
-              <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-800 p-6 text-center text-xs text-slate-500">
+              <div className="rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-6 text-center text-xs text-[var(--color-muted)]">
                 {cdrReport.supported
                   ? 'No active threats found in this document.'
                   : 'No disarmed elements — unsupported format for structural CDR.'}

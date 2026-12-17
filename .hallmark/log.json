@@ -1,0 +1,13 @@
+[
+  {
+    "date": "2026-12-17",
+    "scope": "app",
+    "genre": "modern-minimal",
+    "macrostructure": "Workbench",
+    "theme": "custom-warm-iron-rust",
+    "nav": "N3 side-rail + inline command bar",
+    "footer": "none (app shell)",
+    "enrichment": "none",
+    "brief": "Gantry · Malware triage, CDR sanitization, and threat analysis console (Assemblyline 4 / Dangerzone / CAPEv2 inspired)"
+  }
+]

@@ -28,12 +28,16 @@ export function CopyButton({
       type="button"
       onClick={handleCopy}
       title={copied ? 'Copied!' : `Copy ${label || 'value'}`}
-      className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:text-slate-100 dark:hover:bg-slate-800 transition-colors ${className}`}
+      className={`inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-xs whitespace-nowrap cursor-pointer transition-colors duration-[var(--dur-short)] ${
+        copied
+          ? 'text-[var(--verdict-safe)] bg-[var(--verdict-safe-bg)]'
+          : 'text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)]'
+      } ${className}`}
     >
       {copied ? (
-        <Check className="w-3.5 h-3.5 text-emerald-500" />
+        <Check className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
       ) : (
-        <Copy className="w-3.5 h-3.5" />
+        <Copy className="w-3.5 h-3.5 shrink-0" strokeWidth={1.5} />
       )}
       {label && <span>{copied ? 'Copied' : label}</span>}
     </button>

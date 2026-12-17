@@ -127,13 +127,13 @@ export function WorkflowsPage() {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
             Alert Triage Workflows
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-xs text-[var(--color-muted)] mt-0.5">
             Automated alert labeling, prioritization, and status rules — with one-click retroactive execution.
           </p>
         </div>
@@ -141,114 +141,128 @@ export function WorkflowsPage() {
           <button
             type="button"
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium"
+            className="g-btn-secondary"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             Refresh
           </button>
           <button
             type="button"
             onClick={openCreate}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
+            className="g-btn-primary"
           >
-            <Plus className="w-3.5 h-3.5" /> New Workflow
+            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+            Create workflow
           </button>
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+      <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="px-4 py-3">Name & Query</th>
-                <th className="px-4 py-3">Actions Applied</th>
-                <th className="px-4 py-3">Enabled</th>
-                <th className="px-4 py-3">Hits</th>
-                <th className="px-4 py-3">Last Seen</th>
-                <th className="px-4 py-3 text-right">Controls</th>
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <th className="px-4 py-2.5 font-medium">Name & Query</th>
+                <th className="px-4 py-2.5 font-medium">Actions Applied</th>
+                <th className="px-4 py-2.5 font-medium">State</th>
+                <th className="px-4 py-2.5 font-medium text-right">Hits</th>
+                <th className="px-4 py-2.5 font-medium text-right">Last Seen</th>
+                <th className="px-4 py-2.5 font-medium text-right">Controls</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-[var(--color-rule)]">
               {items.map((wf) => {
                 const id = wf.workflow_id || wf.id || wf.name;
                 return (
-                  <tr key={id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-3 max-w-md">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">
-                        {wf.name}
-                      </div>
-                      <code className="text-[11px] font-mono text-sky-600 dark:text-sky-400 break-all">
+                  <tr key={id} className="g-row-hover">
+                    <td className="px-4 py-3 align-middle max-w-md">
+                      <div className="font-semibold text-[var(--color-ink)]">{wf.name}</div>
+                      <code className="text-[11px] font-mono text-[var(--color-accent)] break-all">
                         {wf.query}
                       </code>
                     </td>
-                    <td className="px-4 py-3">
+                    <td className="px-4 py-3 align-middle">
                       <div className="flex flex-wrap gap-1">
                         {wf.priority && (
-                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-mono text-[10px]">
+                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] font-mono text-[10px]">
                             P:{wf.priority}
                           </span>
                         )}
                         {wf.status && (
-                          <span className="px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 font-mono text-[10px]">
+                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)] font-mono text-[10px]">
                             S:{wf.status}
                           </span>
                         )}
                         {(wf.labels ?? []).map((l) => (
                           <span
                             key={l}
-                            className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 font-mono text-[10px]"
+                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-mono text-[10px]"
                           >
                             {l}
                           </span>
                         ))}
                       </div>
                     </td>
-                    <td className="px-4 py-3">
+                    <td className="px-4 py-3 align-middle whitespace-nowrap">
                       <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold ${
                           wf.enabled
-                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                            ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
+                            : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]'
                         }`}
                       >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            wf.enabled ? 'bg-[var(--verdict-safe)]' : 'bg-[var(--color-rule-strong)]'
+                          }`}
+                        />
                         {wf.enabled ? 'Active' : 'Paused'}
                       </span>
                     </td>
-                    <td className="px-4 py-3 font-mono">{wf.hit_count ?? 0}</td>
-                    <td className="px-4 py-3 text-slate-500">{formatRelativeTime(wf.last_seen)}</td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        disabled={runningId === id}
-                        onClick={() => void handleRunRetroactive(wf)}
-                        title="Run Retroactively against existing alerts"
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-[11px] font-medium hover:bg-sky-500/20 mr-1 disabled:opacity-50"
-                      >
-                        <Play className="w-3 h-3" />
-                        {runningId === id ? 'Running…' : 'Run Retroactively'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openEdit(wf)}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDelete(wf)}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                    <td className="px-4 py-3 align-middle text-right font-mono tabular-nums text-[var(--color-ink)] whitespace-nowrap">
+                      {(wf.hit_count ?? 0).toLocaleString()}
+                    </td>
+                    <td className="px-4 py-3 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
+                      {formatRelativeTime(wf.last_seen)}
+                    </td>
+                    <td className="px-4 py-3 align-middle text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={runningId === id}
+                          onClick={() => void handleRunRetroactive(wf)}
+                          title="Run Retroactively against existing alerts"
+                          className="g-btn-secondary h-7! px-2.5! text-[11px]!"
+                        >
+                          <Play className="w-3 h-3 text-[var(--color-accent)]" strokeWidth={1.75} />
+                          {runningId === id ? 'Running…' : 'Run retroactively'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEdit(wf)}
+                          className="g-btn-ghost h-7! w-7! p-0!"
+                          title="Edit workflow"
+                          aria-label={`Edit ${wf.name}`}
+                        >
+                          <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(wf)}
+                          className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
+                          title="Delete workflow"
+                          aria-label={`Delete ${wf.name}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
               })}
               {!loading && items.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-12 text-center text-slate-500">
+                  <td colSpan={6} className="px-4 py-12 text-center text-[var(--color-muted)]">
                     No triage workflows configured.
                   </td>
                 </tr>
@@ -267,7 +281,7 @@ export function WorkflowsPage() {
             <button
               type="button"
               onClick={() => setModalOpen(false)}
-              className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+              className="g-btn-secondary"
             >
               Cancel
             </button>
@@ -275,16 +289,16 @@ export function WorkflowsPage() {
               type="button"
               disabled={saving}
               onClick={() => void handleSave()}
-              className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold disabled:opacity-50"
+              className="g-btn-primary"
             >
-              {saving ? 'Saving…' : 'Save Workflow'}
+              {saving ? 'Saving…' : 'Save workflow'}
             </button>
           </>
         }
       >
-        <div className="space-y-3 text-xs">
+        <div className="space-y-3.5 text-xs">
           <div>
-            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
               Workflow Name
             </label>
             <input
@@ -292,11 +306,11 @@ export function WorkflowsPage() {
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Auto-escalate Ransomware"
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              className="g-input"
             />
           </div>
           <div>
-            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
               Match Query (Lucene)
             </label>
             <input
@@ -304,11 +318,11 @@ export function WorkflowsPage() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="score:>=800 AND yara:ransom*"
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+              className="g-input font-mono"
             />
           </div>
           <div>
-            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
               Labels to Apply (comma-separated)
             </label>
             <input
@@ -316,18 +330,18 @@ export function WorkflowsPage() {
               value={labelsInput}
               onChange={(e) => setLabelsInput(e.target.value)}
               placeholder="RANSOMWARE, ESCALATED"
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+              className="g-input font-mono"
             />
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
                 Set Priority
               </label>
               <select
                 value={priority}
                 onChange={(e) => setPriority(e.target.value as AlertPriority | '')}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                className="g-input font-mono"
               >
                 <option value="">No change</option>
                 <option value="LOW">LOW</option>
@@ -337,13 +351,13 @@ export function WorkflowsPage() {
               </select>
             </div>
             <div>
-              <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
                 Set Status
               </label>
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as AlertStatus | '')}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                className="g-input font-mono"
               >
                 <option value="">No change</option>
                 <option value="ASSESS">ASSESS</option>
@@ -353,12 +367,12 @@ export function WorkflowsPage() {
               </select>
             </div>
           </div>
-          <label className="inline-flex items-center gap-2 cursor-pointer pt-1">
+          <label className="inline-flex items-center gap-2 cursor-pointer pt-1 text-[var(--color-ink-2)]">
             <input
               type="checkbox"
               checked={enabled}
               onChange={(e) => setEnabled(e.target.checked)}
-              className="rounded border-slate-400"
+              className="accent-[var(--color-accent)] cursor-pointer"
             />
             <span>Workflow enabled for incoming alerts</span>
           </label>

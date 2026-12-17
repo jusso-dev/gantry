@@ -1,0 +1,128 @@
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5
+ * Hallmark · genre: modern-minimal · macrostructure: Workbench · theme: custom-warm-iron-rust
+ * design-system: design.md · designed-as-app · nav: N3 · contrast: pass (40–41) · slop: pass (1–58)
+ */
+
+:root {
+  /* Light mode — Warm Archival Paper (hue 75° / 50°) */
+  --color-paper: oklch(97% 0.008 75);
+  --color-paper-2: oklch(94.5% 0.010 75);
+  --color-paper-3: oklch(91% 0.011 75);
+  --color-paper-inset: oklch(93% 0.010 75);
+  --color-rule: oklch(84% 0.010 70);
+  --color-rule-strong: oklch(72% 0.010 65);
+
+  --color-ink: oklch(18% 0.010 50);
+  --color-ink-2: oklch(38% 0.010 50);
+  --color-muted: oklch(48% 0.009 50);
+
+  /* Signal Rust-Orange accent (≤ 3% viewport coverage) */
+  --color-accent: oklch(56% 0.180 38);
+  --color-accent-hover: oklch(50% 0.185 38);
+  --color-accent-soft: oklch(56% 0.180 38 / 0.10);
+  --color-accent-ink: oklch(98% 0.005 75);
+  --color-focus: oklch(56% 0.180 38);
+
+  /* Semantic verdict tokens — instrument-grade, high contrast */
+  --verdict-safe: oklch(42% 0.130 152);
+  --verdict-safe-bg: oklch(42% 0.130 152 / 0.10);
+  --verdict-safe-rule: oklch(42% 0.130 152 / 0.30);
+
+  --verdict-info: oklch(44% 0.075 235);
+  --verdict-info-bg: oklch(44% 0.075 235 / 0.10);
+  --verdict-info-rule: oklch(44% 0.075 235 / 0.28);
+
+  --verdict-suspicious: oklch(49% 0.145 70);
+  --verdict-suspicious-bg: oklch(54% 0.145 75 / 0.12);
+  --verdict-suspicious-rule: oklch(50% 0.145 72 / 0.34);
+
+  --verdict-malicious: oklch(47% 0.180 26);
+  --verdict-malicious-bg: oklch(47% 0.180 26 / 0.11);
+  --verdict-malicious-rule: oklch(47% 0.180 26 / 0.34);
+
+  --verdict-critical: oklch(43% 0.200 20);
+  --verdict-critical-bg: oklch(43% 0.200 20 / 0.12);
+  --verdict-critical-rule: oklch(43% 0.200 20 / 0.38);
+
+  /* TLP Classification tokens */
+  --tlp-clear: oklch(45% 0.010 55);
+  --tlp-green: oklch(42% 0.135 152);
+  --tlp-amber: oklch(50% 0.150 70);
+  --tlp-red: oklch(44% 0.195 22);
+
+  /* Typography — 2+1 rule (Space Grotesk + IBM Plex Sans + IBM Plex Mono) */
+  --font-display: "Space Grotesk", ui-sans-serif, sans-serif;
+  --font-body: "IBM Plex Sans", ui-sans-serif, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+
+  /* 4-pt spacing scale */
+  --space-3xs: 0.25rem;
+  --space-2xs: 0.5rem;
+  --space-xs: 0.75rem;
+  --space-sm: 1rem;
+  --space-md: 1.5rem;
+  --space-lg: 2rem;
+  --space-xl: 3rem;
+
+  /* Tight architectural geometry */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-short: 140ms;
+
+  /* Named z-index scale */
+  --z-base: 1;
+  --z-sticky: 20;
+  --z-header: 30;
+  --z-drawer: 40;
+  --z-modal: 50;
+  --z-toast: 60;
+}
+
+.dark {
+  /* Dark mode — Warm Iron-Charcoal Workbench (hue 45°) */
+  --color-paper: oklch(14% 0.008 45);
+  --color-paper-2: oklch(17.5% 0.009 45);
+  --color-paper-3: oklch(21.5% 0.010 45);
+  --color-paper-inset: oklch(12% 0.008 45);
+  --color-rule: oklch(26% 0.009 45);
+  --color-rule-strong: oklch(35% 0.010 45);
+
+  --color-ink: oklch(93.5% 0.006 60);
+  --color-ink-2: oklch(73% 0.008 50);
+  --color-muted: oklch(58% 0.008 48);
+
+  --color-accent: oklch(68% 0.165 42);
+  --color-accent-hover: oklch(72% 0.165 42);
+  --color-accent-soft: oklch(68% 0.165 42 / 0.14);
+  --color-accent-ink: oklch(14% 0.012 42);
+  --color-focus: oklch(74% 0.165 42);
+
+  --verdict-safe: oklch(72% 0.130 152);
+  --verdict-safe-bg: oklch(72% 0.130 152 / 0.13);
+  --verdict-safe-rule: oklch(72% 0.130 152 / 0.34);
+
+  --verdict-info: oklch(70% 0.065 235);
+  --verdict-info-bg: oklch(70% 0.065 235 / 0.13);
+  --verdict-info-rule: oklch(70% 0.065 235 / 0.30);
+
+  --verdict-suspicious: oklch(78% 0.145 75);
+  --verdict-suspicious-bg: oklch(78% 0.145 75 / 0.13);
+  --verdict-suspicious-rule: oklch(78% 0.145 75 / 0.35);
+
+  --verdict-malicious: oklch(68% 0.180 26);
+  --verdict-malicious-bg: oklch(68% 0.180 26 / 0.14);
+  --verdict-malicious-rule: oklch(68% 0.180 26 / 0.38);
+
+  --verdict-critical: oklch(64% 0.205 20);
+  --verdict-critical-bg: oklch(64% 0.205 20 / 0.16);
+  --verdict-critical-rule: oklch(64% 0.205 20 / 0.44);
+
+  --tlp-clear: oklch(70% 0.008 55);
+  --tlp-green: oklch(72% 0.135 152);
+  --tlp-amber: oklch(78% 0.145 75);
+  --tlp-red: oklch(65% 0.200 22);
+}

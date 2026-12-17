@@ -123,19 +123,19 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
   });
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
           {isBadlist ? (
-            <ShieldBan className="w-6 h-6 text-red-500" />
+            <ShieldBan className="w-5 h-5 text-[var(--verdict-critical)] shrink-0" strokeWidth={1.75} />
           ) : (
-            <ShieldCheck className="w-6 h-6 text-emerald-500" />
+            <ShieldCheck className="w-5 h-5 text-[var(--verdict-safe)] shrink-0" strokeWidth={1.75} />
           )}
           <div>
-            <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+            <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
               {title}
             </h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
+            <p className="text-xs text-[var(--color-muted)] mt-0.5">
               {isBadlist
                 ? 'Known-malicious hashes and IOC tags that trigger immediate malicious verdicts.'
                 : 'Known-benign hashes and IOC tags that suppress false positives and short-circuit scans.'}
@@ -146,50 +146,52 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
           <button
             type="button"
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium"
+            className="g-btn-secondary"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             Refresh
           </button>
           <button
             type="button"
             onClick={() => setModalOpen(true)}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-white text-xs font-semibold ${
-              isBadlist ? 'bg-red-600 hover:bg-red-500' : 'bg-emerald-600 hover:bg-emerald-500'
-            }`}
+            className="g-btn-primary"
           >
-            <Plus className="w-3.5 h-3.5" /> Add Entry
+            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+            Add entry
           </button>
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
+      <div className="g-surface p-2.5">
         <div className="relative max-w-md">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <Search
+            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
+            strokeWidth={1.75}
+          />
           <input
             type="text"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Filter by hash, tag type, or value…"
-            className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+            className="g-input pl-9!"
           />
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+      <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="px-4 py-3">Enabled</th>
-                <th className="px-4 py-3">Type</th>
-                <th className="px-4 py-3">Indicator (Hash / Tag)</th>
-                <th className="px-4 py-3">Sources & Reason</th>
-                <th className="px-4 py-3">Added</th>
-                <th className="px-4 py-3 text-right">Actions</th>
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <th className="px-4 py-2.5 font-medium">Enabled</th>
+                <th className="px-4 py-2.5 font-medium">Type</th>
+                <th className="px-4 py-2.5 font-medium">Indicator (Hash / Tag)</th>
+                <th className="px-4 py-2.5 font-medium">Sources & Reason</th>
+                <th className="px-4 py-2.5 font-medium text-right">Added</th>
+                <th className="px-4 py-2.5 font-medium text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-[var(--color-rule)]">
               {filtered.map((entry) => {
                 const kindType = entry.entry_type || entry.type || (entry.tag ? 'tag' : 'file');
                 const indicator =
@@ -200,45 +202,56 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                   .flatMap((s) => s.reason ?? [])
                   .join('; ');
                 return (
-                  <tr key={entry.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-2.5">
+                  <tr key={entry.id} className={`g-row-hover ${entry.enabled ? '' : 'opacity-65'}`}>
+                    <td className="px-4 py-2.5 align-middle">
                       <button
                         type="button"
                         role="switch"
                         aria-checked={entry.enabled}
+                        aria-label={`${entry.enabled ? 'Disable' : 'Enable'} entry ${entry.id}`}
                         onClick={() => void handleToggle(entry)}
-                        className={`relative inline-flex h-5 w-9 rounded-full border-2 border-transparent transition-colors ${
-                          entry.enabled ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'
+                        className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full p-[2px] cursor-pointer transition-colors duration-[140ms] ${
+                          entry.enabled
+                            ? 'bg-[var(--color-accent)]'
+                            : 'bg-[var(--color-rule-strong)]'
                         }`}
                       >
                         <span
-                          className={`inline-block h-4 w-4 rounded-full bg-white shadow transform transition-transform ${
-                            entry.enabled ? 'translate-x-4' : 'translate-x-0'
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-[var(--color-paper)] transition-transform duration-[140ms] ${
+                            entry.enabled ? 'translate-x-3.5' : 'translate-x-0'
                           }`}
                         />
                       </button>
                     </td>
-                    <td className="px-4 py-2.5 font-mono uppercase text-[10px]">
-                      <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
+                    <td className="px-4 py-2.5 align-middle font-mono uppercase text-[10px] whitespace-nowrap">
+                      <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)]">
                         {kindType}
                       </span>
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-slate-900 dark:text-slate-100 max-w-md truncate">
+                    <td
+                      className="px-4 py-2.5 align-middle font-mono text-[var(--color-ink)] max-w-md truncate"
+                      title={indicator}
+                    >
                       {indicator}
                     </td>
-                    <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400 max-w-xs truncate">
+                    <td
+                      className="px-4 py-2.5 align-middle text-[var(--color-ink-2)] max-w-xs truncate"
+                      title={reasons || undefined}
+                    >
                       {reasons || '—'}
                     </td>
-                    <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">
+                    <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                       {formatRelativeTime(entry.added)}
                     </td>
-                    <td className="px-4 py-2.5 text-right">
+                    <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => void handleDelete(entry)}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40"
+                        className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
+                        title={`Delete from ${title}`}
+                        aria-label={`Delete entry ${entry.id}`}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                       </button>
                     </td>
                   </tr>
@@ -246,7 +259,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
               })}
               {!loading && filtered.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-12 text-center text-slate-500">
+                  <td colSpan={6} className="px-4 py-12 text-center text-[var(--color-muted)]">
                     No {kind} entries found.
                   </td>
                 </tr>
@@ -265,7 +278,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
             <button
               type="button"
               onClick={() => setModalOpen(false)}
-              className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+              className="g-btn-secondary"
             >
               Cancel
             </button>
@@ -273,24 +286,22 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
               type="button"
               disabled={saving}
               onClick={() => void handleAdd()}
-              className={`px-4 py-1.5 rounded-lg text-white text-xs font-semibold disabled:opacity-50 ${
-                isBadlist ? 'bg-red-600 hover:bg-red-500' : 'bg-emerald-600 hover:bg-emerald-500'
-              }`}
+              className="g-btn-primary"
             >
               {saving ? 'Adding…' : `Add to ${title}`}
             </button>
           </>
         }
       >
-        <div className="space-y-3 text-xs">
-          <div className="flex gap-2">
+        <div className="space-y-3.5 text-xs">
+          <div className="grid grid-cols-2 border-b border-[var(--color-rule)]">
             <button
               type="button"
               onClick={() => setEntryType('file')}
-              className={`flex-1 py-2 rounded-lg border font-semibold ${
+              className={`py-2 text-xs font-medium border-b-2 -mb-px cursor-pointer transition-colors duration-[140ms] ${
                 entryType === 'file'
-                  ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-300'
-                  : 'border-slate-200 dark:border-slate-700 text-slate-500'
+                  ? 'border-[var(--color-accent)] text-[var(--color-ink)] font-semibold'
+                  : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
               }`}
             >
               File Hash
@@ -298,10 +309,10 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
             <button
               type="button"
               onClick={() => setEntryType('tag')}
-              className={`flex-1 py-2 rounded-lg border font-semibold ${
+              className={`py-2 text-xs font-medium border-b-2 -mb-px cursor-pointer transition-colors duration-[140ms] ${
                 entryType === 'tag'
-                  ? 'border-sky-500 bg-sky-500/10 text-sky-600 dark:text-sky-300'
-                  : 'border-slate-200 dark:border-slate-700 text-slate-500'
+                  ? 'border-[var(--color-accent)] text-[var(--color-ink)] font-semibold'
+                  : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
               }`}
             >
               IOC Tag
@@ -310,7 +321,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
 
           {entryType === 'file' ? (
             <div>
-              <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
                 File Hash (SHA256 / SHA1 / MD5)
               </label>
               <input
@@ -318,13 +329,13 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                 value={hashValue}
                 onChange={(e) => setHashValue(e.target.value)}
                 placeholder="64-character SHA256 hex digest"
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                className="g-input font-mono"
               />
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label className="block font-medium text-[var(--color-ink-2)] mb-1">
                   Tag Type
                 </label>
                 <input
@@ -332,11 +343,11 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                   value={tagType}
                   onChange={(e) => setTagType(e.target.value)}
                   placeholder="network.static.domain"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                  className="g-input font-mono"
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+                <label className="block font-medium text-[var(--color-ink-2)] mb-1">
                   Tag Value
                 </label>
                 <input
@@ -344,14 +355,14 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                   value={tagValue}
                   onChange={(e) => setTagValue(e.target.value)}
                   placeholder="evil.example.com"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                  className="g-input font-mono"
                 />
               </div>
             </div>
           )}
 
           <div>
-            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
               Reason
             </label>
             <input
@@ -359,7 +370,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
               value={reason}
               onChange={(e) => setReason(e.target.value)}
               placeholder="Analyst justification"
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              className="g-input"
             />
           </div>
         </div>

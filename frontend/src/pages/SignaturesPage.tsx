@@ -15,11 +15,11 @@ const STATUS_CYCLE: Record<SignatureStatus, SignatureStatus> = {
 function sigStatusClass(status: SignatureStatus): string {
   switch (status) {
     case 'DEPLOYED':
-      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30';
+      return 'bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] border-[var(--verdict-safe-rule)]';
     case 'NOISY':
-      return 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30';
+      return 'bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] border-[var(--verdict-suspicious-rule)]';
     case 'DISABLED':
-      return 'bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30';
+      return 'bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] border-[var(--verdict-critical-rule)]';
   }
 }
 
@@ -140,13 +140,13 @@ export function SignaturesPage() {
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
             YARA Signatures
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-xs text-[var(--color-muted)] mt-0.5">
             Manage detection rules, toggle deployment state in 1 click, and author custom YARA rules.
           </p>
         </div>
@@ -154,107 +154,115 @@ export function SignaturesPage() {
           <button
             type="button"
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium"
+            className="g-btn-secondary"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             Refresh
           </button>
           <button
             type="button"
             onClick={openCreate}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
+            className="g-btn-primary"
           >
-            <Plus className="w-3.5 h-3.5" /> New Signature
+            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+            New signature
           </button>
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
+      <div className="g-surface p-2.5">
         <div className="relative max-w-md">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <Search
+            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
+            strokeWidth={1.75}
+          />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter signatures by name, source, status…"
-            className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+            className="g-input pl-9!"
           />
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+      <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="px-4 py-3">Status (click to toggle)</th>
-                <th className="px-4 py-3">Rule Name</th>
-                <th className="px-4 py-3">Source</th>
-                <th className="px-4 py-3">Type</th>
-                <th className="px-4 py-3">Hits</th>
-                <th className="px-4 py-3">Modified</th>
-                <th className="px-4 py-3 text-right">Actions</th>
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <th className="px-4 py-2.5 font-medium">Status (click to toggle)</th>
+                <th className="px-4 py-2.5 font-medium">Rule Name</th>
+                <th className="px-4 py-2.5 font-medium">Source</th>
+                <th className="px-4 py-2.5 font-medium">Type</th>
+                <th className="px-4 py-2.5 font-medium text-right">Hits</th>
+                <th className="px-4 py-2.5 font-medium text-right">Modified</th>
+                <th className="px-4 py-2.5 font-medium text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-[var(--color-rule)]">
               {items.map((sig) => (
-                <tr key={sig.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="px-4 py-2.5">
+                <tr key={sig.id} className="g-row-hover">
+                  <td className="px-4 py-2.5 align-middle whitespace-nowrap">
                     <button
                       type="button"
                       onClick={() => void handleCycleStatus(sig)}
                       title="Click to cycle DEPLOYED -> NOISY -> DISABLED"
-                      className={`px-2 py-0.5 rounded border font-mono text-[10px] font-semibold transition-opacity hover:opacity-80 ${sigStatusClass(sig.status)}`}
+                      className={`px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold cursor-pointer transition-opacity duration-[140ms] hover:opacity-80 ${sigStatusClass(sig.status)}`}
                     >
                       {sig.status}
                     </button>
                   </td>
-                  <td className="px-4 py-2.5">
-                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                  <td className="px-4 py-2.5 align-middle">
+                    <div className="font-mono font-semibold text-[var(--color-ink)]">
                       {sig.name}
                     </div>
                     {sig.description && (
-                      <div className="text-[11px] text-slate-500 truncate max-w-md">
+                      <div className="text-[11px] text-[var(--color-muted)] truncate max-w-md mt-0.5">
                         {sig.description}
                       </div>
                     )}
                   </td>
-                  <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-400">
+                  <td className="px-4 py-2.5 align-middle font-mono text-[var(--color-ink-2)] whitespace-nowrap">
                     {sig.source}
                   </td>
-                  <td className="px-4 py-2.5 font-mono uppercase text-[11px] text-slate-500">
+                  <td className="px-4 py-2.5 align-middle font-mono uppercase text-[11px] text-[var(--color-muted)] whitespace-nowrap">
                     {sig.sig_type || sig.type || 'yara'}
                   </td>
-                  <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-400">
-                    {sig.stats?.count ?? 0}
+                  <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-ink)] whitespace-nowrap">
+                    {(sig.stats?.count ?? 0).toLocaleString()}
                   </td>
-                  <td className="px-4 py-2.5 text-slate-500">
+                  <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                     {formatRelativeTime(sig.last_modified)}
                   </td>
-                  <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => openEdit(sig)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-sky-500 hover:bg-slate-100 dark:hover:bg-slate-800"
-                      title="Edit YARA rule"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDelete(sig)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40"
-                      title="Delete signature"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                  <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => openEdit(sig)}
+                        className="g-btn-ghost h-7! w-7! p-0!"
+                        title="Edit YARA rule"
+                        aria-label={`Edit ${sig.name}`}
+                      >
+                        <Pencil className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDelete(sig)}
+                        className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
+                        title="Delete signature"
+                        aria-label={`Delete ${sig.name}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
               {!loading && items.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-12 text-center text-slate-500">
-                    No signatures found. Click "New Signature" to add a YARA rule.
+                  <td colSpan={7} className="px-4 py-12 text-center text-[var(--color-muted)]">
+                    No signatures found. Click &ldquo;New signature&rdquo; to add a YARA rule.
                   </td>
                 </tr>
               )}
@@ -274,7 +282,7 @@ export function SignaturesPage() {
             <button
               type="button"
               onClick={() => setModalOpen(false)}
-              className="px-3.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium"
+              className="g-btn-secondary"
             >
               Cancel
             </button>
@@ -282,17 +290,17 @@ export function SignaturesPage() {
               type="button"
               disabled={saving}
               onClick={() => void handleSave()}
-              className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold disabled:opacity-50"
+              className="g-btn-primary"
             >
-              {saving ? 'Saving…' : 'Save Signature'}
+              {saving ? 'Saving…' : 'Save signature'}
             </button>
           </>
         }
       >
-        <div className="space-y-3 text-xs">
+        <div className="space-y-3.5 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
                 Rule Name
               </label>
               <input
@@ -300,28 +308,28 @@ export function SignaturesPage() {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Custom_Suspicious_Rule"
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                className="g-input font-mono"
               />
             </div>
             <div>
-              <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
                 Source
               </label>
               <input
                 type="text"
                 value={source}
                 onChange={(e) => setSource(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                className="g-input font-mono"
               />
             </div>
             <div>
-              <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+              <label className="block font-medium text-[var(--color-ink-2)] mb-1">
                 Status
               </label>
               <select
                 value={status}
                 onChange={(e) => setStatus(e.target.value as SignatureStatus)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                className="g-input font-mono"
               >
                 <option value="DEPLOYED">DEPLOYED</option>
                 <option value="NOISY">NOISY</option>
@@ -331,7 +339,7 @@ export function SignaturesPage() {
           </div>
 
           <div>
-            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
               Description
             </label>
             <input
@@ -339,12 +347,12 @@ export function SignaturesPage() {
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Short explanation of what this rule detects"
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              className="g-input"
             />
           </div>
 
           <div>
-            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label className="block font-medium text-[var(--color-ink-2)] mb-1">
               YARA Rule Definition
             </label>
             <textarea
@@ -352,7 +360,7 @@ export function SignaturesPage() {
               value={data}
               onChange={(e) => setData(e.target.value)}
               spellCheck={false}
-              className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-950 text-emerald-300 font-mono text-xs leading-5 focus:outline-none focus:ring-2 focus:ring-sky-500"
+              className="g-textarea font-mono text-xs leading-5 text-[var(--color-ink)]"
             />
           </div>
         </div>

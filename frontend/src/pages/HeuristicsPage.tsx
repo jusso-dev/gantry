@@ -40,93 +40,100 @@ export function HeuristicsPage() {
   });
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
             Detection Heuristics
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-xs text-[var(--color-muted)] mt-0.5">
             Scoring rules, caps, MITRE ATT&CK mappings, and hit statistics across all registered services.
           </p>
         </div>
         <button
           type="button"
           onClick={() => void load()}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium"
+          className="g-btn-secondary"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
           Refresh
         </button>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
+      <div className="g-surface p-2.5">
         <div className="relative max-w-md">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <Search
+            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
+            strokeWidth={1.75}
+          />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter by heuristic ID, service, ATT&CK ID, or description…"
-            className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+            className="g-input pl-9!"
           />
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+      <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="px-4 py-3">ID</th>
-                <th className="px-4 py-3">Service</th>
-                <th className="px-4 py-3">Name & Description</th>
-                <th className="px-4 py-3">Score</th>
-                <th className="px-4 py-3">Max</th>
-                <th className="px-4 py-3">ATT&CK</th>
-                <th className="px-4 py-3">Hits</th>
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <th className="px-4 py-2.5 font-medium">ID</th>
+                <th className="px-4 py-2.5 font-medium">Service</th>
+                <th className="px-4 py-2.5 font-medium">Name & Description</th>
+                <th className="px-4 py-2.5 font-medium">Score</th>
+                <th className="px-4 py-2.5 font-medium text-right">Max</th>
+                <th className="px-4 py-2.5 font-medium">ATT&CK</th>
+                <th className="px-4 py-2.5 font-medium text-right">Hits</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-[var(--color-rule)]">
               {filtered.map((h) => (
-                <tr key={h.heur_id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                  <td className="px-4 py-2.5 font-mono font-semibold text-sky-600 dark:text-sky-400 whitespace-nowrap">
+                <tr key={h.heur_id} className="g-row-hover">
+                  <td className="px-4 py-2.5 align-middle font-mono font-semibold text-[var(--color-accent)] whitespace-nowrap">
                     {h.heur_id}
                   </td>
-                  <td className="px-4 py-2.5 font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                  <td className="px-4 py-2.5 align-middle font-medium text-[var(--color-ink-2)] whitespace-nowrap">
                     {h.service_name || h.heur_id.split('.')[0]}
                   </td>
-                  <td className="px-4 py-2.5 max-w-md">
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">{h.name}</div>
-                    <div className="text-[11px] text-slate-500 mt-0.5">{h.description}</div>
+                  <td className="px-4 py-2.5 align-middle max-w-md">
+                    <div className="font-semibold text-[var(--color-ink)]">{h.name}</div>
+                    <div className="text-[11px] text-[var(--color-muted)] mt-0.5">
+                      {h.description}
+                    </div>
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td className="px-4 py-2.5 align-middle whitespace-nowrap">
                     <ScorePill score={h.score} />
                   </td>
-                  <td className="px-4 py-2.5 font-mono text-slate-500">
+                  <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                     {h.max_score ?? '—'}
                   </td>
-                  <td className="px-4 py-2.5">
+                  <td className="px-4 py-2.5 align-middle">
                     <div className="flex flex-wrap gap-1">
                       {(h.attack_id ?? []).map((att) => (
                         <span
                           key={att}
-                          className="px-1.5 py-0.5 rounded bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 font-mono text-[10px]"
+                          className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)] font-mono text-[10px]"
                         >
                           {att}
                         </span>
                       ))}
-                      {(h.attack_id ?? []).length === 0 && <span className="text-slate-400">—</span>}
+                      {(h.attack_id ?? []).length === 0 && (
+                        <span className="font-mono text-[var(--color-muted)]">—</span>
+                      )}
                     </div>
                   </td>
-                  <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-400">
-                    {h.stats?.count ?? 0}
+                  <td className="px-4 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-ink)] whitespace-nowrap">
+                    {(h.stats?.count ?? 0).toLocaleString()}
                   </td>
                 </tr>
               ))}
               {!loading && filtered.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-12 text-center text-slate-500">
+                  <td colSpan={7} className="px-4 py-12 text-center text-[var(--color-muted)]">
                     No heuristics registered or matching filter.
                   </td>
                 </tr>

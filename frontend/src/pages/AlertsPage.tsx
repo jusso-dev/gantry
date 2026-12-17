@@ -26,28 +26,28 @@ const PRIORITIES: AlertPriority[] = ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
 function priorityBadgeClass(p?: string | null): string {
   switch (p) {
     case 'CRITICAL':
-      return 'bg-red-600/15 text-red-600 dark:text-red-400 border-red-500/30';
+      return 'bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] border-[var(--verdict-critical-rule)]';
     case 'HIGH':
-      return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30';
+      return 'bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)] border-[var(--verdict-malicious-rule)]';
     case 'MEDIUM':
-      return 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30';
+      return 'bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] border-[var(--verdict-suspicious-rule)]';
     case 'LOW':
-      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30';
+      return 'bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] border-[var(--verdict-safe-rule)]';
     default:
-      return 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700';
+      return 'bg-[var(--color-paper-inset)] text-[var(--color-muted)] border-[var(--color-rule)]';
   }
 }
 
 function statusBadgeClass(s?: string | null): string {
   switch (s) {
     case 'MALICIOUS':
-      return 'bg-red-600 text-white';
+      return 'bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] border-[var(--verdict-critical-rule)]';
     case 'NON-MALICIOUS':
-      return 'bg-emerald-600 text-white';
+      return 'bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] border-[var(--verdict-safe-rule)]';
     case 'TRIAGED':
-      return 'bg-sky-600 text-white';
+      return 'bg-[var(--verdict-info-bg)] text-[var(--verdict-info)] border-[var(--verdict-info-rule)]';
     default:
-      return 'bg-slate-600 text-white';
+      return 'bg-[var(--color-paper-3)] text-[var(--color-ink-2)] border-[var(--color-rule-strong)]';
   }
 }
 
@@ -247,78 +247,105 @@ export function AlertsPage() {
     }
   };
 
+  const statusEntries = Object.entries(stats?.by_status ?? {});
+  const priorityEntries = Object.entries(stats?.by_priority ?? {});
+  const verdictEntries = Object.entries(stats?.by_verdict ?? {});
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
             Alerts & Triage
           </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          <p className="text-xs text-[var(--color-muted)] mt-0.5">
             Investigate escalated detections, vote verdicts, assign priority, and batch-triage alerts.
           </p>
         </div>
         <button
           type="button"
           onClick={() => void load()}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+          className="g-btn-secondary"
         >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
           Refresh
         </button>
       </div>
 
-      {/* Statistics Header Bar */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5">
-          <div className="text-[11px] text-slate-500">Total Alerts</div>
-          <div className="text-2xl font-bold font-mono tabular-nums mt-1">
-            {stats?.total ?? total}
+      {/* Compact Hairline-Divided Alert Telemetry Strip */}
+      <div className="g-surface grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)]">
+        <div className="md:col-span-2 px-4 py-3">
+          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+            Total
+          </div>
+          <div className="text-2xl font-bold font-mono tabular-nums text-[var(--color-ink)] mt-0.5">
+            {(stats?.total ?? total).toLocaleString()}
           </div>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5">
-          <div className="text-[11px] text-slate-500">By Status</div>
+
+        <div className="md:col-span-4 px-4 py-3">
+          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+            By Status
+          </div>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
-            {Object.entries(stats?.by_status ?? {}).map(([k, v]) => (
-              <span key={k} className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px]">
-                {k}: <b>{v}</b>
+            {statusEntries.map(([k, v]) => (
+              <span
+                key={k}
+                className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] font-mono text-[10px] tabular-nums text-[var(--color-ink-2)]"
+              >
+                <span>{k}</span>
+                <span className="font-semibold text-[var(--color-ink)]">{v}</span>
               </span>
             ))}
-            {Object.keys(stats?.by_status ?? {}).length === 0 && (
-              <span className="text-xs text-slate-400">—</span>
+            {statusEntries.length === 0 && (
+              <span className="font-mono text-xs text-[var(--color-muted)]">—</span>
             )}
           </div>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5">
-          <div className="text-[11px] text-slate-500">By Priority</div>
+
+        <div className="md:col-span-3 px-4 py-3">
+          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+            By Priority
+          </div>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
-            {Object.entries(stats?.by_priority ?? {}).map(([k, v]) => (
-              <span key={k} className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px]">
-                {k}: <b>{v}</b>
+            {priorityEntries.map(([k, v]) => (
+              <span
+                key={k}
+                className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] tabular-nums ${priorityBadgeClass(k)}`}
+              >
+                <span>{k}</span>
+                <span className="font-semibold">{v}</span>
               </span>
             ))}
-            {Object.keys(stats?.by_priority ?? {}).length === 0 && (
-              <span className="text-xs text-slate-400">—</span>
+            {priorityEntries.length === 0 && (
+              <span className="font-mono text-xs text-[var(--color-muted)]">—</span>
             )}
           </div>
         </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5">
-          <div className="text-[11px] text-slate-500">By Verdict</div>
+
+        <div className="md:col-span-3 px-4 py-3">
+          <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-[var(--color-muted)]">
+            By Verdict
+          </div>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
-            {Object.entries(stats?.by_verdict ?? {}).map(([k, v]) => (
-              <span key={k} className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[10px]">
-                {k}: <b>{v}</b>
+            {verdictEntries.map(([k, v]) => (
+              <span
+                key={k}
+                className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] font-mono text-[10px] tabular-nums text-[var(--color-ink-2)]"
+              >
+                <span className="uppercase">{k}</span>
+                <span className="font-semibold text-[var(--color-ink)]">{v}</span>
               </span>
             ))}
-            {Object.keys(stats?.by_verdict ?? {}).length === 0 && (
-              <span className="text-xs text-slate-400">—</span>
+            {verdictEntries.length === 0 && (
+              <span className="font-mono text-xs text-[var(--color-muted)]">—</span>
             )}
           </div>
         </div>
       </div>
 
       {/* Filter Controls */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 flex flex-wrap items-center gap-2.5">
+      <div className="g-surface p-2.5 flex flex-wrap items-center gap-2">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -326,20 +353,23 @@ export function AlertsPage() {
           }}
           className="relative flex-1 min-w-[220px]"
         >
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <Search
+            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
+            strokeWidth={1.75}
+          />
           <input
             type="text"
             value={queryInput}
             onChange={(e) => setQueryInput(e.target.value)}
             placeholder="Filter alerts (filename, hash, IOC, label)…"
-            className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs focus:outline-none focus:ring-2 focus:ring-sky-500"
+            className="g-input pl-9!"
           />
         </form>
 
         <select
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
-          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+          className="g-input w-auto! min-w-[136px] font-mono text-xs"
         >
           <option value="">All Statuses</option>
           {STATUSES.map((s) => (
@@ -352,7 +382,7 @@ export function AlertsPage() {
         <select
           value={priorityFilter}
           onChange={(e) => setPriorityFilter(e.target.value)}
-          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+          className="g-input w-auto! min-w-[136px] font-mono text-xs"
         >
           <option value="">All Priorities</option>
           {PRIORITIES.map((p) => (
@@ -365,7 +395,7 @@ export function AlertsPage() {
         <select
           value={verdictFilter}
           onChange={(e) => setVerdictFilter(e.target.value)}
-          className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+          className="g-input w-auto! min-w-[130px] font-mono text-xs"
         >
           <option value="">All Verdicts</option>
           <option value="malicious">Malicious</option>
@@ -375,10 +405,10 @@ export function AlertsPage() {
         </select>
       </div>
 
-      {/* Batch Action Toolbar */}
+      {/* Inline Batch Action Bar */}
       {selectedIds.size > 0 && (
-        <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 px-4 py-2.5 flex flex-wrap items-center gap-2.5 text-xs">
-          <span className="font-semibold text-sky-700 dark:text-sky-300">
+        <div className="rounded-[var(--radius-sm)] border border-[var(--color-accent)] bg-[var(--color-accent-soft)] px-3.5 py-2 flex flex-wrap items-center gap-2 text-xs">
+          <span className="font-mono font-semibold tabular-nums text-[var(--color-accent)] mr-1">
             {selectedIds.size} selected
           </span>
 
@@ -388,7 +418,7 @@ export function AlertsPage() {
               if (e.target.value) void runBatch('status', e.target.value);
               e.target.value = '';
             }}
-            className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+            className="g-input h-8! w-auto! font-mono text-xs"
           >
             <option value="">Set Status…</option>
             {STATUSES.map((s) => (
@@ -404,7 +434,7 @@ export function AlertsPage() {
               if (e.target.value) void runBatch('priority', e.target.value);
               e.target.value = '';
             }}
-            className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+            className="g-input h-8! w-auto! font-mono text-xs"
           >
             <option value="">Set Priority…</option>
             {PRIORITIES.map((p) => (
@@ -414,18 +444,18 @@ export function AlertsPage() {
             ))}
           </select>
 
-          <div className="inline-flex items-center gap-1">
+          <div className="inline-flex items-center gap-1.5">
             <input
               type="text"
               value={batchLabel}
               onChange={(e) => setBatchLabel(e.target.value)}
               placeholder="Add label…"
-              className="w-32 px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+              className="g-input h-8! w-36! font-mono text-xs"
             />
             <button
               type="button"
               onClick={() => batchLabel.trim() && void runBatch('label', batchLabel.trim().toUpperCase())}
-              className="px-2.5 py-1 rounded-lg bg-sky-600 text-white font-medium hover:bg-sky-500"
+              className="g-btn-primary h-8! px-3!"
             >
               Add
             </button>
@@ -434,36 +464,46 @@ export function AlertsPage() {
           <button
             type="button"
             onClick={() => void runBatch('ownership')}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-500/40 bg-white dark:bg-slate-900 text-sky-700 dark:text-sky-300 font-medium hover:bg-sky-500/10"
+            className="g-btn-secondary h-8!"
           >
-            <UserCheck className="w-3.5 h-3.5" /> Claim Ownership
+            <UserCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
+            Claim ownership
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSelectedIds(new Set())}
+            className="g-btn-ghost ml-auto"
+          >
+            Clear
           </button>
         </div>
       )}
 
-      {/* Alerts Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+      {/* Alerts Ledger Table */}
+      <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-slate-800 text-slate-500">
-              <tr>
-                <th className="px-3 py-3 w-8">
+          <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <th className="px-3 py-2.5 w-9">
                   <input
                     type="checkbox"
                     checked={alerts.length > 0 && selectedIds.size === alerts.length}
                     onChange={toggleAll}
-                    className="rounded border-slate-400"
+                    aria-label="Select all alerts"
+                    className="accent-[var(--color-accent)] cursor-pointer"
                   />
                 </th>
-                <th className="px-3 py-3">Verdict</th>
-                <th className="px-3 py-3">Sample & Labels</th>
-                <th className="px-3 py-3">Priority</th>
-                <th className="px-3 py-3">Status</th>
-                <th className="px-3 py-3">Owner</th>
-                <th className="px-3 py-3">Reported</th>
+                <th className="px-3 py-2.5 font-medium">Verdict</th>
+                <th className="px-3 py-2.5 font-medium">Sample & Labels</th>
+                <th className="px-3 py-2.5 font-medium">Priority</th>
+                <th className="px-3 py-2.5 font-medium">Status</th>
+                <th className="px-3 py-2.5 font-medium">Owner</th>
+                <th className="px-3 py-2.5 font-medium text-right">Reported</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70">
+            <tbody className="divide-y divide-[var(--color-rule)]">
               {alerts.map((al) => {
                 const score = al.score ?? al.al?.score ?? 0;
                 const checked = selectedIds.has(al.alert_id);
@@ -471,10 +511,12 @@ export function AlertsPage() {
                   <tr
                     key={al.alert_id}
                     onClick={() => setActiveAlert(al)}
-                    className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition-colors"
+                    className={`g-row-hover cursor-pointer ${
+                      checked ? 'bg-[var(--color-accent-soft)]' : ''
+                    }`}
                   >
                     <td
-                      className="px-3 py-2.5"
+                      className="px-3 py-2.5 align-middle"
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleSelect(al.alert_id);
@@ -484,48 +526,49 @@ export function AlertsPage() {
                         type="checkbox"
                         checked={checked}
                         onChange={() => {}}
-                        className="rounded border-slate-400"
+                        aria-label={`Select alert ${al.alert_id}`}
+                        className="accent-[var(--color-accent)] cursor-pointer"
                       />
                     </td>
-                    <td className="px-3 py-2.5 whitespace-nowrap">
+                    <td className="px-3 py-2.5 align-middle whitespace-nowrap">
                       <VerdictBadge score={score} compact />
                     </td>
-                    <td className="px-3 py-2.5 max-w-md">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    <td className="px-3 py-2.5 align-middle max-w-md">
+                      <div className="font-semibold text-[var(--color-ink)] truncate">
                         {al.file?.name || al.alert_id}
                       </div>
-                      <div className="flex flex-wrap items-center gap-1 mt-1">
-                        <span className="font-mono text-[10px] text-slate-400">
+                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                        <span className="font-mono text-[10px] text-[var(--color-muted)]">
                           {al.file?.sha256?.slice(0, 14)}
                         </span>
                         {(al.labels ?? []).slice(0, 4).map((lbl) => (
                           <span
                             key={lbl}
-                            className="px-1.5 py-0.2 rounded bg-sky-500/10 text-sky-700 dark:text-sky-300 border border-sky-500/20 font-mono text-[10px]"
+                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] font-mono text-[10px] leading-none"
                           >
                             {lbl}
                           </span>
                         ))}
                       </div>
                     </td>
-                    <td className="px-3 py-2.5 whitespace-nowrap">
+                    <td className="px-3 py-2.5 align-middle whitespace-nowrap">
                       <span
-                        className={`px-2 py-0.5 rounded border font-mono text-[11px] font-semibold ${priorityBadgeClass(al.priority)}`}
+                        className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold uppercase ${priorityBadgeClass(al.priority)}`}
                       >
                         {al.priority || 'UNSET'}
                       </span>
                     </td>
-                    <td className="px-3 py-2.5 whitespace-nowrap">
+                    <td className="px-3 py-2.5 align-middle whitespace-nowrap">
                       <span
-                        className={`px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${statusBadgeClass(al.status)}`}
+                        className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[10px] font-semibold uppercase ${statusBadgeClass(al.status)}`}
                       >
                         {al.status || 'ASSESS'}
                       </span>
                     </td>
-                    <td className="px-3 py-2.5 text-slate-600 dark:text-slate-400 font-mono">
+                    <td className="px-3 py-2.5 align-middle font-mono text-[var(--color-ink-2)] whitespace-nowrap">
                       {al.owner || '—'}
                     </td>
-                    <td className="px-3 py-2.5 text-slate-500 whitespace-nowrap">
+                    <td className="px-3 py-2.5 align-middle text-right font-mono tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                       {formatRelativeTime(al.reporting_ts || al.ts)}
                     </td>
                   </tr>
@@ -533,7 +576,7 @@ export function AlertsPage() {
               })}
               {!loading && alerts.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-12 text-center text-slate-500">
+                  <td colSpan={7} className="px-4 py-12 text-center text-[var(--color-muted)]">
                     No alerts match your filters.
                   </td>
                 </tr>
@@ -543,7 +586,7 @@ export function AlertsPage() {
         </div>
       </div>
 
-      {/* Alert Detail Slide-Over Drawer */}
+      {/* Alert Investigation SlideOver Drawer */}
       <SlideOver
         open={activeAlert !== null}
         onClose={closeDrawer}
@@ -553,17 +596,17 @@ export function AlertsPage() {
           activeAlert && (
             <Link
               to={`/submission/${activeAlert.sid}`}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium"
+              className="g-btn-primary h-7! px-2.5! text-xs!"
             >
-              Submission <ExternalLink className="w-3.5 h-3.5" />
+              Submission <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.75} />
             </Link>
           )
         }
       >
         {activeAlert && (
-          <div className="space-y-5 text-xs">
-            {/* Top Meta & Verdict Voting */}
-            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-3">
+          <div className="divide-y divide-[var(--color-rule)] text-xs -my-1">
+            {/* Section 1: Verdict, Status, Priority, Ownership & Analyst Voting */}
+            <section className="pb-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <VerdictBadge score={activeAlert.score ?? activeAlert.al?.score ?? 0} />
@@ -572,22 +615,24 @@ export function AlertsPage() {
                 <button
                   type="button"
                   onClick={() => void handleClaim(activeAlert.alert_id)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
+                  className="g-btn-secondary h-7! px-2.5! text-xs!"
                 >
-                  <UserCheck className="w-3.5 h-3.5 text-sky-500" />
-                  {activeAlert.owner ? `Owner: ${activeAlert.owner}` : 'Claim Ownership'}
+                  <UserCheck className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+                  {activeAlert.owner ? `Owner: ${activeAlert.owner}` : 'Claim ownership'}
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200/80 dark:border-slate-800">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] text-slate-500 mb-1">Status</label>
+                  <label className="block font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
+                    Status
+                  </label>
                   <select
                     value={activeAlert.status || 'ASSESS'}
                     onChange={(e) =>
                       void handleSetStatus(activeAlert.alert_id, e.target.value as AlertStatus)
                     }
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                    className="g-input font-mono text-xs"
                   >
                     {STATUSES.map((s) => (
                       <option key={s} value={s}>
@@ -597,13 +642,15 @@ export function AlertsPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[11px] text-slate-500 mb-1">Priority</label>
+                  <label className="block font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
+                    Priority
+                  </label>
                   <select
                     value={activeAlert.priority || 'MEDIUM'}
                     onChange={(e) =>
                       void handleSetPriority(activeAlert.alert_id, e.target.value as AlertPriority)
                     }
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                    className="g-input font-mono text-xs"
                   >
                     {PRIORITIES.map((p) => (
                       <option key={p} value={p}>
@@ -614,50 +661,55 @@ export function AlertsPage() {
                 </div>
               </div>
 
-              {/* Analyst Verdict Voting */}
-              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-800">
-                <span className="text-[11px] text-slate-500 mr-auto">Analyst Verdict Vote:</span>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)] mr-auto">
+                  Analyst Verdict Vote
+                </span>
                 <button
                   type="button"
                   onClick={() => void handleVote(activeAlert.alert_id, 'malicious')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600/15 hover:bg-red-600/25 border border-red-500/40 text-red-700 dark:text-red-300 font-semibold"
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] font-mono text-xs font-semibold tabular-nums cursor-pointer transition-colors duration-[140ms] hover:bg-[var(--verdict-critical-rule)] whitespace-nowrap"
                 >
-                  <Bug className="w-3.5 h-3.5" />
+                  <Bug className="w-3.5 h-3.5" strokeWidth={1.75} />
                   Malicious ({getMaliciousVotes(activeAlert).length})
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleVote(activeAlert.alert_id, 'non_malicious')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/15 hover:bg-emerald-600/25 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-semibold"
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-[var(--radius-sm)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)] font-mono text-xs font-semibold tabular-nums cursor-pointer transition-colors duration-[140ms] hover:bg-[var(--verdict-safe-rule)] whitespace-nowrap"
                 >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                   Non-Malicious ({getNonMaliciousVotes(activeAlert).length})
                 </button>
               </div>
-            </div>
+            </section>
 
-            {/* Labels */}
-            <div className="space-y-2">
-              <h3 className="font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                <TagIcon className="w-3.5 h-3.5 text-sky-500" /> Labels
+            {/* Section 2: Labels */}
+            <section className="py-5 space-y-2.5">
+              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)] flex items-center gap-1.5">
+                <TagIcon className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+                Labels
               </h3>
-              <div className="flex flex-wrap gap-1.5">
-                {(activeAlert.labels ?? []).map((lbl) => (
-                  <span
-                    key={lbl}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30 font-mono text-[11px]"
-                  >
-                    {lbl}
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveLabel(activeAlert.alert_id, lbl)}
-                      className="hover:text-red-500"
+              {(activeAlert.labels ?? []).length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {(activeAlert.labels ?? []).map((lbl) => (
+                    <span
+                      key={lbl}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-ink)] font-mono text-[11px]"
                     >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
+                      {lbl}
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveLabel(activeAlert.alert_id, lbl)}
+                        aria-label={`Remove label ${lbl}`}
+                        className="text-[var(--color-muted)] hover:text-[var(--verdict-critical)] cursor-pointer transition-colors duration-[140ms]"
+                      >
+                        <X className="w-3 h-3" strokeWidth={1.75} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -670,34 +722,38 @@ export function AlertsPage() {
                   value={newLabel}
                   onChange={(e) => setNewLabel(e.target.value)}
                   placeholder="Add label (e.g. PHISHING, RANSOMWARE)…"
-                  className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs"
+                  className="g-input flex-1 font-mono text-xs"
                 />
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Add
+                <button type="submit" className="g-btn-primary">
+                  <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  Add
                 </button>
               </form>
-            </div>
+            </section>
 
-            {/* File Metadata */}
-            <div className="space-y-2">
-              <h3 className="font-semibold text-slate-700 dark:text-slate-300">File Info</h3>
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 divide-y divide-slate-200 dark:divide-slate-800">
-                <div className="flex items-center justify-between px-3 py-1.5">
-                  <span className="text-slate-500">Type / Size</span>
-                  <span className="font-mono">
-                    {activeAlert.file?.file_type || activeAlert.file?.type || 'unknown'} •{' '}
+            {/* Section 3: File Hashes & Info */}
+            <section className="py-5 space-y-2.5">
+              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
+                File Hashes & Metadata
+              </h3>
+              <div className="g-surface-inset divide-y divide-[var(--color-rule)]">
+                <div className="flex items-center justify-between gap-2 px-3 py-2">
+                  <span className="font-mono text-[10px] uppercase text-[var(--color-muted)]">
+                    Type / Size
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums text-[var(--color-ink)]">
+                    {activeAlert.file?.file_type || activeAlert.file?.type || 'unknown'} ·{' '}
                     {bytesToSize(activeAlert.file?.size)}
                   </span>
                 </div>
                 {(['sha256', 'sha1', 'md5'] as const).map(
                   (h) =>
                     activeAlert.file?.[h] && (
-                      <div key={h} className="flex items-center justify-between gap-2 px-3 py-1.5">
-                        <span className="text-slate-500 uppercase">{h}</span>
-                        <span className="font-mono text-[11px] truncate flex-1 text-right">
+                      <div key={h} className="flex items-center justify-between gap-2 px-3 py-2">
+                        <span className="font-mono text-[10px] uppercase text-[var(--color-muted)] shrink-0">
+                          {h}
+                        </span>
+                        <span className="font-mono text-[11px] text-[var(--color-ink)] truncate flex-1 text-right">
                           {activeAlert.file[h]}
                         </span>
                         <CopyButton value={activeAlert.file[h]!} />
@@ -705,33 +761,55 @@ export function AlertsPage() {
                     )
                 )}
               </div>
-            </div>
+            </section>
 
-            {/* IOCs */}
+            {/* Section 4: Attribution / YARA / ATT&CK / Heuristics / Behaviors / Network */}
             {activeAlert.al && (
-              <div className="space-y-3">
-                <h3 className="font-semibold text-slate-700 dark:text-slate-300">
+              <section className="py-5 space-y-3">
+                <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
                   Indicators & Detections
                 </h3>
                 {(
                   [
-                    { label: 'Attribution', items: activeAlert.al.attrib, color: 'bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30' },
-                    { label: 'YARA', items: activeAlert.al.yara, color: 'bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30' },
-                    { label: 'AV / Signatures', items: activeAlert.al.av, color: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30' },
+                    {
+                      label: 'Attribution',
+                      items: activeAlert.al.attrib,
+                      chipClass:
+                        'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]',
+                    },
+                    {
+                      label: 'YARA',
+                      items: activeAlert.al.yara,
+                      chipClass:
+                        'border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)]',
+                    },
+                    {
+                      label: 'AV / Signatures',
+                      items: activeAlert.al.av,
+                      chipClass:
+                        'border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)]',
+                    },
                     {
                       label: 'MITRE ATT&CK',
                       items: [
                         ...(activeAlert.attack_patterns ?? []),
                         ...(activeAlert.al.attack ?? []),
                       ],
-                      color: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+                      chipClass:
+                        'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
                     },
                     {
                       label: 'Heuristics',
                       items: activeAlert.heuristics,
-                      color: 'bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/30',
+                      chipClass:
+                        'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
                     },
-                    { label: 'Behaviors', items: activeAlert.al.behavior, color: 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700' },
+                    {
+                      label: 'Behaviors',
+                      items: activeAlert.al.behavior,
+                      chipClass:
+                        'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)]',
+                    },
                     {
                       label: 'Domains',
                       items: [
@@ -739,7 +817,8 @@ export function AlertsPage() {
                         ...(activeAlert.al.domain_static ?? []),
                         ...(activeAlert.al.domain_dynamic ?? []),
                       ],
-                      color: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+                      chipClass:
+                        'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink)]',
                     },
                     {
                       label: 'IP Addresses',
@@ -748,7 +827,8 @@ export function AlertsPage() {
                         ...(activeAlert.al.ip_static ?? []),
                         ...(activeAlert.al.ip_dynamic ?? []),
                       ],
-                      color: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
+                      chipClass:
+                        'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink)]',
                     },
                     {
                       label: 'URLs / URIs',
@@ -757,19 +837,22 @@ export function AlertsPage() {
                         ...(activeAlert.al.uri_static ?? []),
                         ...(activeAlert.al.uri_dynamic ?? []),
                       ],
-                      color: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30',
+                      chipClass:
+                        'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink)]',
                     },
-                  ] as Array<{ label: string; items?: string[]; color: string }>
+                  ] as Array<{ label: string; items?: string[]; chipClass: string }>
                 )
                   .filter((g) => g.items && g.items.length > 0)
                   .map((group) => (
-                    <div key={group.label} className="space-y-1">
-                      <div className="text-[11px] font-medium text-slate-500">{group.label}</div>
+                    <div key={group.label} className="space-y-1.5">
+                      <div className="text-[11px] font-medium text-[var(--color-ink-2)]">
+                        {group.label}
+                      </div>
                       <div className="flex flex-wrap gap-1.5">
                         {Array.from(new Set(group.items)).map((val) => (
                           <span
                             key={val}
-                            className={`px-2 py-0.5 rounded border font-mono text-[11px] break-all ${group.color}`}
+                            className={`px-2 py-0.5 rounded-[var(--radius-xs)] border font-mono text-[11px] break-all ${group.chipClass}`}
                           >
                             {val}
                           </span>
@@ -777,26 +860,28 @@ export function AlertsPage() {
                       </div>
                     </div>
                   ))}
-              </div>
+              </section>
             )}
 
-            {/* Event Audit Log */}
-            <div className="space-y-2">
-              <h3 className="font-semibold text-slate-700 dark:text-slate-300">Event Audit Log</h3>
+            {/* Section 5: Event Audit Log */}
+            <section className="pt-5 space-y-2.5">
+              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
+                Event Audit Log
+              </h3>
               {activeAlert.events && activeAlert.events.length > 0 ? (
-                <ol className="space-y-2 border-l border-slate-200 dark:border-slate-800 pl-3 ml-1">
+                <ol className="space-y-2.5 border-l border-[var(--color-rule-strong)] pl-3.5 ml-1">
                   {activeAlert.events.map((ev, idx) => (
                     <li key={idx} className="space-y-0.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                        <span className="font-medium text-[var(--color-ink)]">
                           {ev.entity_name || ev.entity_id || 'system'}
                           {ev.action ? ` — ${ev.action}` : ''}
                         </span>
-                        <span className="font-mono text-[10px] text-slate-400">
+                        <span className="font-mono text-[10px] tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                           {formatTimestamp(ev.ts)}
                         </span>
                       </div>
-                      <div className="text-[11px] text-slate-500">
+                      <div className="text-[11px] text-[var(--color-ink-2)]">
                         {ev.status && `Status: ${ev.status} `}
                         {ev.priority && `Priority: ${ev.priority} `}
                         {ev.labels && ev.labels.length > 0 && `+Labels: ${ev.labels.join(', ')} `}
@@ -806,9 +891,9 @@ export function AlertsPage() {
                   ))}
                 </ol>
               ) : (
-                <p className="text-slate-500">No audit events recorded yet.</p>
+                <p className="text-[var(--color-muted)]">No audit events recorded yet.</p>
               )}
-            </div>
+            </section>
           </div>
         )}
       </SlideOver>
