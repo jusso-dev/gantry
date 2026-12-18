@@ -3,14 +3,10 @@ import { useParams } from 'react-router-dom';
 import {
   AlertCircle,
   CheckCircle2,
-  Clock,
   Download,
   FileCheck2,
   Loader2,
-  Lock,
   Moon,
-  ShieldAlert,
-  ShieldCheck,
   Sun,
   Upload,
 } from 'lucide-react';
@@ -190,85 +186,74 @@ export function PublicSharePage() {
   const canDownload = meta?.mode === 'read_only' || meta?.mode === 'read_write';
 
   return (
-    <div className="min-h-screen relative flex items-center justify-center bg-[var(--color-paper)] text-[var(--color-ink)] p-6">
+    <div className="min-h-screen relative flex flex-col items-center justify-center bg-[var(--color-paper)] text-[var(--color-ink)] px-4 py-10">
       <button
         type="button"
         onClick={toggleTheme}
-        title={`Switch to ${theme === 'dark' ? 'Light Executive' : 'Midnight Marine Dark'} theme`}
-        className="fixed top-4 right-4 inline-flex items-center justify-center w-8 h-8 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-ink-2)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors cursor-pointer"
+        title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+        className="fixed top-4 right-4 inline-flex items-center justify-center w-8 h-8 rounded-[var(--radius-sm)] text-[var(--color-ink-2)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors cursor-pointer"
         aria-label="Toggle theme"
       >
         {theme === 'dark' ? (
-          <Sun className="w-4 h-4" strokeWidth={1.5} />
+          <Sun className="w-4 h-4" strokeWidth={1.6} />
         ) : (
-          <Moon className="w-4 h-4" strokeWidth={1.5} />
+          <Moon className="w-4 h-4" strokeWidth={1.6} />
         )}
       </button>
 
-      <div className="w-full max-w-lg g-surface overflow-hidden">
-        <div className="h-[2px] w-full bg-[var(--color-rail-accent)]" />
-        <div className="px-6 py-5 border-b border-[var(--color-rail-rule)] bg-[var(--color-rail-bg)] flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <img
-              src="/logo.png"
-              alt="Gantry"
-              className="w-10 h-10 rounded-[var(--radius-sm)] border border-[var(--color-rail-rule)] shrink-0"
-            />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="text-lg font-semibold tracking-[0.06em] text-[var(--color-rail-ink)] leading-none">
-                  GANTRY
-                </h1>
-                <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rail-rule)] bg-[var(--color-rail-surface)] text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-rail-accent)]">
-                  EXTERNAL DROPBOX
-                </span>
-              </div>
-              <p className="text-[10px] font-medium uppercase tracking-[0.08em] text-[var(--color-rail-muted)] mt-1.5">
-                Controlled Secure File Exchange
-              </p>
-            </div>
-          </div>
-          <ShieldCheck className="w-5 h-5 text-[var(--color-rail-accent)] shrink-0" strokeWidth={1.5} />
+      <div className="w-full max-w-[480px] space-y-6">
+        <div className="flex items-center gap-2.5">
+          <img
+            src="/logo.png"
+            alt="Gantry"
+            className="w-7 h-7 rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)]"
+          />
+          <span
+            className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--color-ink)]"
+            style={{ fontFamily: 'var(--font-display)' }}
+          >
+            Gantry
+          </span>
+          <span className="text-xs text-[var(--color-muted)]">/ File exchange</span>
         </div>
 
-        <div className="p-6 space-y-4">
+        <div className="g-surface p-6 space-y-5">
           {loading ? (
-            <div className="py-8 flex flex-col items-center justify-center gap-2 text-xs text-[var(--color-muted)]">
-              <Loader2 className="w-5 h-5 animate-spin text-[var(--color-accent)]" />
-              <span>Verifying external share link…</span>
+            <div className="py-10 flex flex-col items-center justify-center gap-2 text-xs text-[var(--color-muted)]">
+              <Loader2 className="w-4 h-4 animate-spin text-[var(--color-ink-2)]" />
+              <span>Checking share link…</span>
             </div>
           ) : loadError || !meta ? (
             <div className="flex items-start gap-2.5 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] px-3.5 py-3 text-xs text-[var(--verdict-critical)]">
-              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
               <div>
-                <div className="font-semibold">Share Link Unavailable</div>
+                <div className="font-medium">Share link unavailable</div>
                 <p className="mt-0.5 opacity-90">{loadError || 'This link is invalid, expired, or revoked.'}</p>
               </div>
             </div>
           ) : (
             <>
-              <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-3.5 space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[var(--color-ink)]">{meta.entity_name}</span>
-                  <span className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[10px] font-semibold uppercase tracking-wider text-[var(--color-ink-2)]">
+              <div className="pb-4 border-b border-[var(--color-rule)] space-y-1.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h1 className="text-[17px] font-semibold tracking-[-0.015em] text-[var(--color-ink)]">
+                    {meta.entity_name}
+                  </h1>
+                  <span className="text-xs text-[var(--color-muted)] font-mono">
                     {meta.mode.replace('_', ' ')}
                   </span>
                 </div>
                 {meta.folder_label && (
-                  <div className="text-[var(--color-ink-2)]">
+                  <p className="text-xs text-[var(--color-ink-2)]">
                     Folder: <span className="font-mono">{meta.folder_label}</span>
-                  </div>
+                  </p>
                 )}
-                <div className="flex flex-wrap items-center gap-4 text-[11px] text-[var(--color-muted)]">
-                  <span className="inline-flex items-center gap-1">
-                    <Clock className="w-3.5 h-3.5" />
-                    Expires {formatTimestamp(meta.expires_at)}
-                  </span>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--color-muted)] tabular-nums pt-0.5">
+                  <span>Expires {formatTimestamp(meta.expires_at)}</span>
                   <span>
-                    Remaining uses:{' '}
-                    <strong className="text-[var(--color-ink-2)]">
+                    Uses remaining:{' '}
+                    <span className="text-[var(--color-ink-2)] font-medium">
                       {meta.remaining_uses === null ? 'Unlimited' : meta.remaining_uses}
-                    </strong>
+                    </span>
                   </span>
                 </div>
               </div>
@@ -277,24 +262,18 @@ export function PublicSharePage() {
                 <div>
                   <label
                     htmlFor="share-passphrase"
-                    className="block text-xs font-medium text-[var(--color-ink-2)] mb-1"
+                    className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5"
                   >
-                    Share Passphrase
+                    Passphrase
                   </label>
-                  <div className="relative">
-                    <Lock
-                      className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
-                      strokeWidth={1.75}
-                    />
-                    <input
-                      id="share-passphrase"
-                      type="password"
-                      value={passphrase}
-                      onChange={(e) => setPassphrase(e.target.value)}
-                      className="g-input pl-9!"
-                      placeholder="Enter passphrase provided by sender"
-                    />
-                  </div>
+                  <input
+                    id="share-passphrase"
+                    type="password"
+                    value={passphrase}
+                    onChange={(e) => setPassphrase(e.target.value)}
+                    className="g-input"
+                    placeholder="Enter passphrase provided by sender"
+                  />
                 </div>
               )}
 
@@ -306,12 +285,12 @@ export function PublicSharePage() {
               )}
 
               {canDownload && (
-                <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] p-3.5 flex items-center justify-between gap-3">
+                <div className="flex items-center justify-between gap-3 py-3 border-y border-[var(--color-rule)]">
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold text-[var(--color-ink)]">
-                      Shared Artifact Ready
+                    <div className="text-xs font-medium text-[var(--color-ink)]">
+                      Available file
                     </div>
-                    <div className="text-[11px] font-mono text-[var(--color-muted)] truncate">
+                    <div className="text-xs font-mono text-[var(--color-muted)] truncate mt-0.5">
                       {meta.filename || 'shared-file.bin'}
                     </div>
                   </div>
@@ -326,30 +305,30 @@ export function PublicSharePage() {
                     ) : (
                       <Download className="w-3.5 h-3.5" />
                     )}
-                    <span>{downloading ? 'Downloading…' : 'Download File'}</span>
+                    <span>{downloading ? 'Downloading…' : 'Download'}</span>
                   </button>
                 </div>
               )}
 
               {canUpload && (
-                <form onSubmit={handleUpload} className="space-y-3">
+                <form onSubmit={handleUpload} className="space-y-3.5">
                   <div>
                     <label
                       htmlFor="share-file-input"
-                      className="block text-xs font-medium text-[var(--color-ink-2)] mb-1"
+                      className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5"
                     >
-                      Upload File to Entity Dropbox
+                      Select file
                     </label>
                     <input
                       id="share-file-input"
                       type="file"
                       onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
-                      className="block w-full text-xs text-[var(--color-ink-2)] file:mr-3 file:py-1.5 file:px-3 file:rounded-[var(--radius-sm)] file:border file:border-[var(--color-rule)] file:bg-[var(--color-paper-2)] file:text-xs file:font-medium file:text-[var(--color-ink)] hover:file:bg-[var(--color-paper-3)] cursor-pointer"
+                      className="block w-full text-xs text-[var(--color-ink-2)] file:mr-3 file:py-1.5 file:px-3 file:rounded-[var(--radius-sm)] file:border file:border-[var(--color-rule-strong)] file:bg-[var(--color-paper-2)] file:text-xs file:font-medium file:text-[var(--color-ink)] hover:file:bg-[var(--color-paper-3)] cursor-pointer"
                     />
                     {selectedFile && (
-                      <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                        Selected: <span className="font-mono">{selectedFile.name}</span> (
-                        {bytesToSize(selectedFile.size)})
+                      <p className="mt-1.5 text-xs text-[var(--color-muted)] tabular-nums">
+                        <span className="font-mono text-[var(--color-ink-2)]">{selectedFile.name}</span>{' '}
+                        ({bytesToSize(selectedFile.size)})
                       </p>
                     )}
                   </div>
@@ -364,14 +343,14 @@ export function PublicSharePage() {
                     ) : (
                       <Upload className="w-3.5 h-3.5" />
                     )}
-                    <span>{uploading ? 'Scanning & Uploading…' : 'Upload & Screen File'}</span>
+                    <span>{uploading ? 'Uploading…' : 'Upload file'}</span>
                   </button>
                 </form>
               )}
 
               {receipt && (
-                <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-3.5 space-y-2 text-xs">
-                  <div className="flex items-center gap-2 font-semibold text-[var(--color-ink)]">
+                <div className="pt-4 border-t border-[var(--color-rule)] space-y-2 text-xs">
+                  <div className="flex items-center gap-2 font-medium text-[var(--color-ink)]">
                     {receipt.quarantine_id ? (
                       <FileCheck2 className="w-4 h-4 text-[var(--verdict-suspicious)]" />
                     ) : (
@@ -379,26 +358,30 @@ export function PublicSharePage() {
                     )}
                     <span>
                       {receipt.quarantine_id
-                        ? 'Received & Held for Security Review'
-                        : 'Received & Cleared by Gatekeeper'}
+                        ? 'Received — held for review'
+                        : 'Received and cleared'}
                     </span>
                   </div>
-                  <div className="grid grid-cols-2 gap-1.5 text-[11px] text-[var(--color-ink-2)]">
+                  <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-[var(--color-ink-2)] tabular-nums">
                     <div>
-                      File: <span className="font-mono">{receipt.filename}</span>
+                      <dt className="text-[var(--color-muted)] inline">File: </dt>
+                      <dd className="inline font-mono">{receipt.filename}</dd>
                     </div>
                     <div>
-                      Size: <span className="font-mono">{bytesToSize(receipt.size)}</span>
+                      <dt className="text-[var(--color-muted)] inline">Size: </dt>
+                      <dd className="inline font-mono">{bytesToSize(receipt.size)}</dd>
                     </div>
                     <div>
-                      SHA-256: <span className="font-mono">{truncateHash(receipt.sha256, 16)}</span>
+                      <dt className="text-[var(--color-muted)] inline">SHA-256: </dt>
+                      <dd className="inline font-mono">{truncateHash(receipt.sha256, 16)}</dd>
                     </div>
                     {receipt.quarantine_id && (
                       <div>
-                        Receipt ID: <span className="font-mono">{receipt.quarantine_id}</span>
+                        <dt className="text-[var(--color-muted)] inline">Receipt: </dt>
+                        <dd className="inline font-mono">{receipt.quarantine_id}</dd>
                       </div>
                     )}
-                  </div>
+                  </dl>
                 </div>
               )}
             </>

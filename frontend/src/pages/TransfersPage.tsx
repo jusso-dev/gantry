@@ -1,24 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowDownRight,
-  ArrowLeftRight,
-  ArrowRight,
-  ArrowUpRight,
   Ban,
   Check,
   CheckCircle2,
-  Clock,
   Copy,
   Download,
   Edit3,
   Eye,
   EyeOff,
-  FileCheck2,
-  FileText,
-  FolderOpen,
-  FolderSync,
-  Globe,
   Info,
   KeyRound,
   Link2,
@@ -29,15 +19,10 @@ import {
   RefreshCw,
   Save,
   Send,
-  Server,
-  Shield,
-  ShieldAlert,
   ShieldCheck,
   ShieldOff,
   Trash2,
   Upload,
-  UserCheck,
-  Users,
   X,
 } from 'lucide-react';
 import { apiRequest } from '../api/client';
@@ -788,118 +773,111 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-function getDirectionBadgeMeta(direction: TransferDirection): {
+function getDirectionMeta(direction: TransferDirection): {
   label: string;
-  className: string;
-  Icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+  textClass: string;
 } {
   switch (direction) {
     case 'high_to_low':
       return {
-        label: 'HIGH → LOW',
-        className:
-          'border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)]',
-        Icon: ArrowDownRight,
+        label: 'High → Low',
+        textClass: 'text-[var(--verdict-malicious)]',
       };
     case 'lateral':
       return {
-        label: 'LATERAL',
-        className:
-          'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]',
-        Icon: ArrowLeftRight,
+        label: 'Lateral',
+        textClass: 'text-[var(--verdict-info)]',
       };
     case 'bi_directional':
       return {
-        label: 'BI-DIRECTIONAL',
-        className:
-          'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
-        Icon: ArrowLeftRight,
+        label: 'Bi-directional',
+        textClass: 'text-[var(--verdict-suspicious)]',
       };
     case 'external_ingress':
       return {
-        label: 'EXT → INTERNAL',
-        className:
-          'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
-        Icon: Globe,
+        label: 'Ext → Internal',
+        textClass: 'text-[var(--verdict-suspicious)]',
       };
     case 'external_egress':
       return {
-        label: 'INTERNAL → EXT',
-        className:
-          'border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)]',
-        Icon: Globe,
+        label: 'Internal → Ext',
+        textClass: 'text-[var(--verdict-malicious)]',
       };
     case 'one_way_low_to_high':
     case 'low_to_high':
     default:
       return {
-        label: 'LOW → HIGH',
-        className:
-          'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]',
-        Icon: ArrowUpRight,
+        label: 'Low → High',
+        textClass: 'text-[var(--color-teal)]',
       };
   }
 }
 
 function getQuarantineStatusMeta(status: QuarantineStatus): {
   label: string;
-  className: string;
+  dotClass: string;
+  textClass: string;
 } {
   switch (status) {
     case 'pending_review':
       return {
-        label: 'Pending Review',
-        className:
-          'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
+        label: 'Pending review',
+        dotClass: 'bg-[var(--verdict-suspicious)]',
+        textClass: 'text-[var(--verdict-suspicious)]',
       };
     case 'approved_released':
       return {
-        label: 'Approved & Released',
-        className:
-          'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]',
+        label: 'Approved & released',
+        dotClass: 'bg-[var(--verdict-safe)]',
+        textClass: 'text-[var(--verdict-safe)]',
       };
     case 'remediated':
       return {
         label: 'Remediated',
-        className:
-          'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]',
+        dotClass: 'bg-[var(--verdict-info)]',
+        textClass: 'text-[var(--verdict-info)]',
       };
     case 'expired':
       return {
         label: 'Expired',
-        className:
-          'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]',
+        dotClass: 'bg-[var(--color-muted)]',
+        textClass: 'text-[var(--color-muted)]',
       };
     case 'rejected':
       return {
         label: 'Rejected',
-        className:
-          'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]',
+        dotClass: 'bg-[var(--verdict-critical)]',
+        textClass: 'text-[var(--verdict-critical)]',
       };
   }
 }
 
-function getShareModeMeta(mode: ShareMode): { label: string; className: string } {
+function getShareModeLabel(mode: ShareMode): string {
   switch (mode) {
     case 'write_only':
-      return {
-        label: 'Entity Upload Dropbox (Write-Only)',
-        className:
-          'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]',
-      };
+      return 'Upload dropbox';
     case 'read_only':
-      return {
-        label: 'Download Share (Read-Only)',
-        className:
-          'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]',
-      };
+      return 'Download share';
     case 'read_write':
-      return {
-        label: 'Bi-Directional (Read/Write)',
-        className:
-          'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
-      };
+      return 'Read / write';
   }
+}
+
+function StatusDot({
+  label,
+  dotClass,
+  textClass,
+}: {
+  label: string;
+  dotClass: string;
+  textClass: string;
+}) {
+  return (
+    <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium shrink-0 ${textClass}`}>
+      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotClass}`} aria-hidden="true" />
+      {label}
+    </span>
+  );
 }
 
 function isTimestampExpired(iso: string | null): boolean {
@@ -939,14 +917,14 @@ function MappingRowsEditor({
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold text-[var(--color-ink-2)]">{title}</span>
+        <span className="text-[11px] font-medium text-[var(--color-ink-2)]">{title}</span>
         <button type="button" onClick={addRow} className="g-btn-ghost h-6 px-2 text-[11px]">
           <Plus className="w-3 h-3" strokeWidth={1.75} />
-          Add Mapping
+          Add mapping
         </button>
       </div>
       {rows.length === 0 ? (
-        <div className="text-[11px] text-[var(--color-muted)] g-surface-inset px-2.5 py-2">
+        <div className="text-[11px] text-[var(--color-muted)] py-1">
           No group mappings configured.
         </div>
       ) : (
@@ -1162,8 +1140,8 @@ function QuarantineQueueTab({
 
   const filterButtons: Array<{ id: QuarantineFilter; label: string }> = [
     { id: 'all', label: 'All' },
-    { id: 'pending_review', label: 'Pending Review' },
-    { id: 'approved_released', label: 'Approved & Released' },
+    { id: 'pending_review', label: 'Pending review' },
+    { id: 'approved_released', label: 'Approved & released' },
     { id: 'rejected', label: 'Rejected' },
     { id: 'remediated', label: 'Remediated' },
     { id: 'expired', label: 'Expired' },
@@ -1172,8 +1150,8 @@ function QuarantineQueueTab({
   return (
     <div className="space-y-4">
       {/* Filter & Search Bar */}
-      <div className="g-surface p-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1">
           {filterButtons.map((btn) => {
             const active = statusFilter === btn.id;
             return (
@@ -1181,14 +1159,14 @@ function QuarantineQueueTab({
                 key={btn.id}
                 type="button"
                 onClick={() => setStatusFilter(btn.id)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[var(--radius-sm)] border text-xs font-medium transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--radius-sm)] text-xs transition-colors cursor-pointer ${
                   active
-                    ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)] font-semibold'
-                    : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-ink-2)] hover:text-[var(--color-ink)]'
+                    ? 'bg-[var(--color-paper-3)] text-[var(--color-ink)] font-medium'
+                    : 'text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)]/50'
                 }`}
               >
                 <span>{btn.label}</span>
-                <span className="px-1.5 py-0.25 rounded-[var(--radius-xs)] bg-[var(--color-paper-2)] border border-[var(--color-rule)] text-[10px] tabular-nums text-[var(--color-muted)]">
+                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                   {counts[btn.id]}
                 </span>
               </button>
@@ -1220,18 +1198,10 @@ function QuarantineQueueTab({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
         {/* Queue List */}
         <section className="xl:col-span-7 g-surface overflow-hidden">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-2">
-              <ShieldAlert className="w-4 h-4 text-[var(--verdict-suspicious)]" strokeWidth={1.75} />
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                  Held Cross-Domain Transfers
-                </h2>
-                <p className="text-[11px] text-[var(--color-muted)]">
-                  Transfers awaiting two-person Separation of Duties approval, remediation, or release.
-                </p>
-              </div>
-            </div>
+          <div className="g-panel-header">
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Quarantine queue
+            </h2>
             <span className="text-[11px] font-mono text-[var(--color-muted)] tabular-nums">
               {filteredItems.length} / {items.length}
             </span>
@@ -1243,21 +1213,19 @@ function QuarantineQueueTab({
               Loading quarantine queue…
             </div>
           ) : filteredItems.length === 0 ? (
-            <div className="p-8 text-center space-y-1.5">
-              <ShieldCheck className="w-7 h-7 mx-auto text-[var(--verdict-safe)]" strokeWidth={1.5} />
+            <div className="p-8 text-center space-y-1">
               <p className="text-xs font-medium text-[var(--color-ink)]">
                 No quarantined transfers match this filter.
               </p>
               <p className="text-[11px] text-[var(--color-muted)]">
-                Held high-to-low releases, encrypted archives, or DLP violations will appear here for human review.
+                Held high-to-low releases, encrypted archives, and DLP holds appear here.
               </p>
             </div>
           ) : (
             <div className="divide-y divide-[var(--color-rule)]">
               {filteredItems.map((item) => {
                 const isSelected = selectedItem?.id === item.id;
-                const dirMeta = getDirectionBadgeMeta(item.direction);
-                const DirIcon = dirMeta.Icon;
+                const dirMeta = getDirectionMeta(item.direction);
                 const statusMeta = getQuarantineStatusMeta(item.status);
                 const selfOwned =
                   Boolean(currentUsername) &&
@@ -1275,89 +1243,80 @@ function QuarantineQueueTab({
                         onSelectId(item.id);
                       }
                     }}
-                    className={`p-3.5 transition-colors cursor-pointer ${
+                    className={`px-4 py-3 transition-colors cursor-pointer ${
                       isSelected
                         ? 'bg-[var(--color-accent-soft)] border-l-2 border-l-[var(--color-accent)]'
-                        : 'hover:bg-[var(--color-paper-3)] border-l-2 border-l-transparent'
+                        : 'hover:bg-[var(--color-paper-inset)] border-l-2 border-l-transparent'
                     }`}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <FileText className="w-3.5 h-3.5 text-[var(--color-ink-2)] shrink-0" strokeWidth={1.75} />
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                           <span className="text-xs font-semibold text-[var(--color-ink)] break-all">
                             {item.filename}
                           </span>
+                          <StatusDot {...statusMeta} />
                           {item.urgent && (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[10px] font-bold uppercase tracking-[0.05em] text-[var(--verdict-critical)]">
-                              <AlertTriangle className="w-2.5 h-2.5" strokeWidth={2} />
-                              Urgent
+                            <span className="text-[11px] font-medium text-[var(--verdict-critical)]">
+                              · Urgent
                             </span>
                           )}
-                          <span
-                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${dirMeta.className}`}
-                          >
-                            <DirIcon className="w-2.5 h-2.5" strokeWidth={2} />
+                        </div>
+
+                        {/* Direction, Domain & Classification Flow */}
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--color-ink-2)]">
+                          <span className={`font-medium ${dirMeta.textClass}`}>
                             {dirMeta.label}
                           </span>
-                          <span
-                            className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${statusMeta.className}`}
-                          >
-                            {statusMeta.label}
-                          </span>
-                        </div>
-
-                        {/* Domain & Classification Flow */}
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--color-ink-2)]">
-                          <span className="inline-flex items-center gap-1 font-mono">
-                            <span>{item.source_domain}</span>
-                            <ArrowRight className="w-3 h-3 text-[var(--color-muted)]" strokeWidth={1.75} />
-                            <span>{item.target_domain}</span>
+                          <span className="text-[var(--color-rule-strong)]">·</span>
+                          <span className="font-mono">
+                            {item.source_domain} → {item.target_domain}
                           </span>
                           <span className="text-[var(--color-rule-strong)]">·</span>
-                          <span className="inline-flex items-center gap-1 font-mono font-medium">
-                            <span>{item.classification}</span>
-                            <ArrowRight className="w-3 h-3 text-[var(--color-muted)]" strokeWidth={1.75} />
-                            <span>{item.target_classification}</span>
+                          <span className="font-mono">
+                            {item.classification} → {item.target_classification}
                           </span>
                         </div>
 
-                        {/* Submitter, Retention & Expiry */}
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--color-muted)]">
+                        {/* Submitter, Size, Retention & Expiry */}
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--color-muted)]">
                           <span>
-                            Submitter:{' '}
+                            Submitter{' '}
                             <span className="font-mono text-[var(--color-ink-2)]">
                               {item.submitter}
                             </span>
                             {selfOwned && (
-                              <span className="ml-1 text-[10px] text-[var(--verdict-suspicious)] font-semibold">
+                              <span className="ml-1 text-[var(--verdict-suspicious)] font-medium">
                                 (you)
                               </span>
                             )}
                           </span>
-                          {item.size_bytes > 0 && <span>{bytesToSize(item.size_bytes)}</span>}
+                          {item.size_bytes > 0 && (
+                            <>
+                              <span className="text-[var(--color-rule-strong)]">·</span>
+                              <span className="tabular-nums">{bytesToSize(item.size_bytes)}</span>
+                            </>
+                          )}
                           {item.retention_purpose && (
-                            <span>Retention: {item.retention_purpose}</span>
+                            <>
+                              <span className="text-[var(--color-rule-strong)]">·</span>
+                              <span>{item.retention_purpose}</span>
+                            </>
                           )}
                           {item.expires_at && (
-                            <span className="inline-flex items-center gap-1">
-                              <Clock className="w-3 h-3" strokeWidth={1.75} />
-                              Expires {formatRelativeTime(item.expires_at)}
-                            </span>
+                            <>
+                              <span className="text-[var(--color-rule-strong)]">·</span>
+                              <span className="tabular-nums">
+                                Expires {formatRelativeTime(item.expires_at)}
+                              </span>
+                            </>
                           )}
                         </div>
 
-                        {/* Reason Chips */}
+                        {/* Reasons */}
                         {item.reasons.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-1 pt-1">
-                            {item.reasons.map((reason) => (
-                              <span
-                                key={reason}
-                                className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] font-mono text-[10px] text-[var(--color-ink-2)]"
-                              >
-                                {reason}
-                              </span>
-                            ))}
+                          <div className="text-[11px] font-mono text-[var(--color-muted)] pt-0.5">
+                            {item.reasons.join(' · ')}
                           </div>
                         )}
                       </div>
@@ -1390,47 +1349,33 @@ function QuarantineQueueTab({
 
         {/* Separation of Duties Review Panel */}
         <aside className="xl:col-span-5 g-surface overflow-hidden xl:sticky xl:top-4">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-2">
-              <UserCheck className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                  Separation of Duties Review Panel
-                </h2>
-                <p className="text-[11px] text-[var(--color-muted)]">
-                  Two-person cryptographic audit gate for quarantined transfers.
-                </p>
-              </div>
-            </div>
+          <div className="g-panel-header">
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Review decision
+            </h2>
+            {selectedItem && (
+              <StatusDot {...getQuarantineStatusMeta(selectedItem.status)} />
+            )}
           </div>
 
           {!selectedItem ? (
             <div className="p-6 text-center text-xs text-[var(--color-muted)]">
-              Select a quarantined transfer on the left to inspect provenance and record a review decision.
+              Select a transfer to inspect metadata and record a decision.
             </div>
           ) : (
             <div className="p-4 space-y-4">
               {/* Metadata Summary */}
-              <div className="g-surface-inset p-3 space-y-2 text-xs">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="font-semibold text-[var(--color-ink)] break-all">
-                      {selectedItem.filename}
-                    </div>
-                    <div className="text-[11px] font-mono text-[var(--color-muted)] mt-0.5">
-                      ID: {selectedItem.id}
-                    </div>
+              <div className="space-y-3 text-xs">
+                <div>
+                  <div className="font-semibold text-[var(--color-ink)] break-all">
+                    {selectedItem.filename}
                   </div>
-                  <span
-                    className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold shrink-0 ${
-                      getQuarantineStatusMeta(selectedItem.status).className
-                    }`}
-                  >
-                    {getQuarantineStatusMeta(selectedItem.status).label}
-                  </span>
+                  <div className="text-[11px] font-mono text-[var(--color-muted)] mt-0.5">
+                    {selectedItem.id}
+                  </div>
                 </div>
 
-                <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-2 border-t border-[var(--color-rule)] text-[11px]">
+                <dl className="grid grid-cols-2 gap-x-4 gap-y-2 pt-3 border-t border-[var(--color-rule)] text-[11px]">
                   <div>
                     <dt className="text-[var(--color-muted)]">Submitter</dt>
                     <dd className="font-mono text-[var(--color-ink)]">{selectedItem.submitter}</dd>
@@ -1452,7 +1397,7 @@ function QuarantineQueueTab({
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[var(--color-muted)]">Policy / Profile</dt>
+                    <dt className="text-[var(--color-muted)]">Policy / profile</dt>
                     <dd className="font-mono text-[var(--color-ink)]">
                       {selectedItem.policy_name} / {selectedItem.profile_name}
                     </dd>
@@ -1464,32 +1409,25 @@ function QuarantineQueueTab({
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[var(--color-muted)]">Retention Purpose</dt>
+                    <dt className="text-[var(--color-muted)]">Retention purpose</dt>
                     <dd className="text-[var(--color-ink)]">{selectedItem.retention_purpose || '—'}</dd>
                   </div>
                   <div>
-                    <dt className="text-[var(--color-muted)]">Retention Expiry</dt>
-                    <dd className="text-[var(--color-ink)]">
+                    <dt className="text-[var(--color-muted)]">Retention expiry</dt>
+                    <dd className="text-[var(--color-ink)] tabular-nums">
                       {selectedItem.expires_at ? formatTimestamp(selectedItem.expires_at) : '—'}
                     </dd>
                   </div>
                 </dl>
 
                 {(selectedItem.reasons.length > 0 || selectedItem.reason_details.length > 0) && (
-                  <div className="pt-2 border-t border-[var(--color-rule)] space-y-1.5">
-                    <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                      Hold Reasons
+                  <div className="pt-3 border-t border-[var(--color-rule)] space-y-1.5">
+                    <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                      Hold reasons
                     </div>
                     {selectedItem.reasons.length > 0 && (
-                      <div className="flex flex-wrap gap-1">
-                        {selectedItem.reasons.map((r) => (
-                          <span
-                            key={r}
-                            className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] font-mono text-[10px] text-[var(--verdict-suspicious)]"
-                          >
-                            {r}
-                          </span>
-                        ))}
+                      <div className="font-mono text-[11px] text-[var(--verdict-suspicious)]">
+                        {selectedItem.reasons.join(' · ')}
                       </div>
                     )}
                     {selectedItem.reason_details.length > 0 && (
@@ -1505,7 +1443,7 @@ function QuarantineQueueTab({
 
               {/* Action Section by Status */}
               {selectedItem.status === 'pending_review' ? (
-                <div className="space-y-3">
+                <div className="pt-3.5 border-t border-[var(--color-rule)] space-y-3">
                   {/* Separation of Duties Enforcement Notice */}
                   {isSelfSubmitter && (
                     <div
@@ -1515,7 +1453,7 @@ function QuarantineQueueTab({
                       <Lock className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={2} />
                       <div className="space-y-0.5">
                         <div className="font-semibold">
-                          Separation of Duties: Submitter cannot self-approve
+                          Separation of duties: submitter cannot self-approve
                         </div>
                         <p className="text-[11px] opacity-90">
                           Signed in as <span className="font-mono font-semibold">{currentUsername}</span>, who submitted this transfer. Another authorized reviewer (<span className="font-mono">approver</span> or <span className="font-mono">admin</span>) must review and release it.
@@ -1528,7 +1466,7 @@ function QuarantineQueueTab({
                     <div className="flex items-start gap-2.5 p-3 rounded-[var(--radius-sm)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-xs text-[var(--verdict-suspicious)]">
                       <ShieldOff className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
                       <div>
-                        <div className="font-semibold">Reviewer Authorization Required</div>
+                        <div className="font-semibold">Reviewer authorization required</div>
                         <p className="text-[11px] opacity-90">
                           Only accounts with <span className="font-mono">approver</span> or{' '}
                           <span className="font-mono">admin</span> privileges may approve, remediate, or reject quarantined transfers.
@@ -1543,7 +1481,7 @@ function QuarantineQueueTab({
                       htmlFor="quarantine-justification"
                       className="block text-xs font-medium text-[var(--color-ink-2)]"
                     >
-                      Audit Justification <span className="text-[var(--verdict-critical)]">*</span>
+                      Audit justification <span className="text-[var(--verdict-critical)]">*</span>
                     </label>
                     <textarea
                       id="quarantine-justification"
@@ -1567,10 +1505,10 @@ function QuarantineQueueTab({
                     />
                     <span>
                       <span className="font-medium text-[var(--color-ink)]">
-                        Urgent / Out-of-Hours Override
+                        Urgent / out-of-hours override
                       </span>
                       <span className="block text-[11px] text-[var(--color-muted)]">
-                        Flags audit trail for expedited post-release security officer attestation.
+                        Flags the audit log for post-release security officer review.
                       </span>
                     </span>
                   </label>
@@ -1588,7 +1526,7 @@ function QuarantineQueueTab({
                       ) : (
                         <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                       )}
-                      Approve &amp; Release
+                      Approve &amp; release
                     </button>
 
                     <button
@@ -1602,7 +1540,7 @@ function QuarantineQueueTab({
                       ) : (
                         <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
                       )}
-                      Mark Remediated
+                      Mark remediated
                     </button>
 
                     <button
@@ -1621,26 +1559,26 @@ function QuarantineQueueTab({
                   </div>
                 </div>
               ) : (
-                <div className="space-y-3">
+                <div className="pt-3.5 border-t border-[var(--color-rule)] space-y-3">
                   {/* Completed Review Audit Record */}
-                  <div className="g-surface-inset p-3 space-y-1.5 text-xs">
-                    <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                      Recorded Review Decision
+                  <div className="space-y-1.5 text-xs">
+                    <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                      Recorded decision
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                       <span>
                         Reviewer:{' '}
-                        <span className="font-mono font-semibold text-[var(--color-ink)]">
+                        <span className="font-mono font-medium text-[var(--color-ink)]">
                           {selectedItem.reviewed_by ?? '—'}
                         </span>
                       </span>
-                      <span className="text-[var(--color-muted)]">
+                      <span className="text-[var(--color-muted)] tabular-nums">
                         {selectedItem.reviewed_at ? formatTimestamp(selectedItem.reviewed_at) : '—'}
                       </span>
                     </div>
                     {selectedItem.urgent_override && (
-                      <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[10px] font-semibold text-[var(--verdict-suspicious)]">
-                        Urgent / Out-of-Hours Override Logged
+                      <div className="text-[11px] font-medium text-[var(--verdict-suspicious)]">
+                        Urgent / out-of-hours override logged
                       </div>
                     )}
                     <p className="text-[11px] text-[var(--color-ink-2)] whitespace-pre-wrap pt-1">
@@ -1660,7 +1598,7 @@ function QuarantineQueueTab({
                       ) : (
                         <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
                       )}
-                      Download Released File
+                      Download released file
                     </button>
                   )}
                 </div>
@@ -1840,18 +1778,10 @@ function DirectionalTransferTab({
     <div className="space-y-5">
       {/* Directional Policies Grid */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <ArrowLeftRight className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Directional Transfer Policies
-              </h2>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Enforce one-way diode semantics, bi-directional human approval gates, Deep CDR, and Proactive DLP.
-              </p>
-            </div>
-          </div>
+        <div className="g-panel-header">
+          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+            Directional policies
+          </h2>
           <button
             type="button"
             onClick={() => void onRefreshPolicies()}
@@ -1876,93 +1806,69 @@ function DirectionalTransferTab({
             No directional policies returned from <span className="font-mono">/api/v4/transfer/policy</span>.
           </div>
         ) : (
-          <div className="p-4 grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)]">
             {policies.map((policy) => {
               const isSelected = policyName === policy.name;
               const isOneWay = policy.allow_low_to_high && !policy.allow_high_to_low;
               const srcLabel = policy.source_domain || 'SOURCE';
               const dstLabel = policy.target_domain || 'TARGET';
-              const arrowLabel = isOneWay
-                ? `${srcLabel} → ${dstLabel} (One-Way)`
+              const flowLabel = isOneWay
+                ? `${srcLabel} → ${dstLabel} · One-way`
                 : policy.allow_low_to_high && policy.allow_high_to_low
-                  ? `${srcLabel} ⇄ ${dstLabel} (Bi-Directional)`
+                  ? `${srcLabel} ⇄ ${dstLabel} · Bi-directional`
                   : policy.allow_lateral
-                    ? `${srcLabel} ↔ ${dstLabel} (Lateral Only)`
-                    : `${srcLabel} × ${dstLabel} (Restricted)`;
+                    ? `${srcLabel} ↔ ${dstLabel} · Lateral`
+                    : `${srcLabel} × ${dstLabel} · Restricted`;
+
+              const controls: string[] = [];
+              if (policy.require_human_approval_high_to_low) controls.push('High→Low approval');
+              if (policy.require_human_approval_low_to_high) controls.push('Low→High approval');
+              if (policy.require_cdr_before_release) controls.push('Deep CDR');
+              if (policy.require_dlp_clean) controls.push('Proactive DLP');
+              if (!policy.allow_high_to_low) controls.push('Blocks High→Low');
 
               return (
                 <div
                   key={policy.name}
-                  className={`p-3.5 rounded-[var(--radius-md)] border flex flex-col justify-between gap-3 transition-colors ${
-                    isSelected
-                      ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)]'
-                      : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)]'
+                  className={`p-4 flex flex-col justify-between gap-3 transition-colors ${
+                    isSelected ? 'bg-[var(--color-accent-soft)]' : ''
                   }`}
                 >
-                  <div className="space-y-2">
-                    <div className="flex items-start justify-between gap-2">
+                  <div className="space-y-1.5">
+                    <div className="flex items-baseline justify-between gap-2">
                       <div className="font-mono text-xs font-semibold text-[var(--color-ink)]">
                         {policy.name}
                       </div>
                       {policy.is_builtin && (
-                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[10px] font-medium text-[var(--color-muted)]">
+                        <span className="text-[11px] text-[var(--color-muted)] shrink-0">
                           Built-in
                         </span>
                       )}
                     </div>
 
-                    {/* Visual Directional Arrow Banner */}
                     <div
-                      className={`px-2.5 py-1.5 rounded-[var(--radius-sm)] border font-mono text-[11px] font-semibold flex items-center gap-1.5 ${
-                        isOneWay
-                          ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
-                          : 'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]'
+                      className={`font-mono text-[11px] font-medium ${
+                        isOneWay ? 'text-[var(--color-teal)]' : 'text-[var(--verdict-suspicious)]'
                       }`}
                     >
-                      {isOneWay ? (
-                        <ArrowUpRight className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
-                      ) : (
-                        <ArrowLeftRight className="w-3.5 h-3.5 shrink-0" strokeWidth={2} />
-                      )}
-                      <span className="truncate">{arrowLabel}</span>
+                      {flowLabel}
                     </div>
 
-                    <p className="text-[11px] text-[var(--color-ink-2)] leading-relaxed">
-                      {policy.description}
-                    </p>
+                    {policy.description && (
+                      <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">
+                        {policy.description}
+                      </p>
+                    )}
 
-                    {/* Real Server-Enforced Control Badges */}
-                    <div className="flex flex-wrap gap-1 pt-0.5">
-                      {policy.require_human_approval_high_to_low && (
-                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[10px] font-semibold text-[var(--verdict-suspicious)]">
-                          High→Low Approval
-                        </span>
-                      )}
-                      {policy.require_human_approval_low_to_high && (
-                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[10px] font-semibold text-[var(--verdict-suspicious)]">
-                          Low→High Approval
-                        </span>
-                      )}
-                      {policy.require_cdr_before_release && (
-                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[10px] font-semibold text-[var(--color-teal)]">
-                          Deep CDR
-                        </span>
-                      )}
-                      {policy.require_dlp_clean && (
-                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[10px] font-semibold text-[var(--verdict-info)]">
-                          Proactive DLP
-                        </span>
-                      )}
-                      {!policy.allow_high_to_low && (
-                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[10px] font-semibold text-[var(--verdict-critical)]">
-                          Blocks High→Low
-                        </span>
-                      )}
-                    </div>
+                    {controls.length > 0 && (
+                      <div className="text-[11px] text-[var(--color-muted)] pt-0.5">
+                        {controls.join(' · ')}
+                      </div>
+                    )}
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--color-rule)]">
-                    <span className="text-[10px] font-mono text-[var(--color-muted)]">
+                  <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-[var(--color-rule)]">
+                    <span className="text-[11px] font-mono text-[var(--color-muted)]">
                       Max target: {policy.max_target_classification || 'Unbounded'}
                     </span>
                     <button
@@ -1970,7 +1876,7 @@ function DirectionalTransferTab({
                       onClick={() => applyPolicyPreset(policy)}
                       className="g-btn-secondary h-7 px-2.5 text-[11px]"
                     >
-                      {isSelected ? 'Selected' : 'Use Policy'}
+                      {isSelected ? 'Selected' : 'Use policy'}
                     </button>
                   </div>
                 </div>
@@ -1983,17 +1889,14 @@ function DirectionalTransferTab({
       {/* Controlled Transfer Submit Form & Outcome Inspector */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
         <form onSubmit={(e) => void handleSubmitTransfer(e)} className="xl:col-span-7 g-surface overflow-hidden">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-2">
-              <Send className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                  Submit Controlled Transfer
-                </h2>
-                <p className="text-[11px] text-[var(--color-muted)]">
-                  Evaluates directional policy rules and the 5-stage Gatekeeper pipeline atomically with idempotency protection.
-                </p>
-              </div>
+          <div className="g-panel-header">
+            <div>
+              <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Submit transfer
+              </h2>
+              <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
+                Evaluates directional policy and Gatekeeper rules with optional idempotency key.
+              </p>
             </div>
           </div>
 
@@ -2001,37 +1904,37 @@ function DirectionalTransferTab({
             {/* Payload Source Mode */}
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs font-medium text-[var(--color-ink-2)]">Transfer Payload</span>
+                <span className="text-xs font-medium text-[var(--color-ink-2)]">Transfer payload</span>
                 <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--color-rule)] overflow-hidden">
                   <button
                     type="button"
                     onClick={() => setInputMode('upload')}
-                    className={`px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
+                    className={`px-2.5 py-1 text-[11px] font-medium cursor-pointer transition-colors ${
                       inputMode === 'upload'
                         ? 'bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
-                        : 'bg-[var(--color-paper-inset)] text-[var(--color-ink-2)]'
+                        : 'bg-[var(--color-paper-2)] text-[var(--color-ink-2)] hover:text-[var(--color-ink)]'
                     }`}
                   >
-                    Upload File
+                    Upload file
                   </button>
                   <button
                     type="button"
                     onClick={() => setInputMode('paste')}
-                    className={`px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
+                    className={`px-2.5 py-1 text-[11px] font-medium cursor-pointer transition-colors ${
                       inputMode === 'paste'
                         ? 'bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
-                        : 'bg-[var(--color-paper-inset)] text-[var(--color-ink-2)]'
+                        : 'bg-[var(--color-paper-2)] text-[var(--color-ink-2)] hover:text-[var(--color-ink)]'
                     }`}
                   >
-                    Paste Text
+                    Paste text
                   </button>
                 </div>
               </div>
 
               {inputMode === 'upload' ? (
-                <div className="g-surface-inset p-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] px-3 py-2.5 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2 min-w-0">
-                    <Upload className="w-4 h-4 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
+                    <Upload className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
                     <span className="text-xs text-[var(--color-ink)] truncate">
                       {selectedFile
                         ? `${selectedFile.name} (${bytesToSize(selectedFile.size)})`
@@ -2050,14 +1953,14 @@ function DirectionalTransferTab({
                       onClick={() => fileInputRef.current?.click()}
                       className="g-btn-secondary h-8 text-xs"
                     >
-                      Choose File
+                      Choose file
                     </button>
                   </div>
                 </div>
               ) : (
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] text-[var(--color-muted)]">Quick samples:</span>
+                    <span className="text-[11px] text-[var(--color-muted)]">Samples:</span>
                     {SYNTHETIC_TRANSFER_SAMPLES.map((sample) => (
                       <button
                         key={sample.label}
@@ -2094,7 +1997,7 @@ function DirectionalTransferTab({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Directional Policy
+                  Directional policy
                 </label>
                 <select
                   value={policyName}
@@ -2119,7 +2022,7 @@ function DirectionalTransferTab({
 
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Gatekeeper Profile
+                  Gatekeeper profile
                 </label>
                 <select
                   value={gatekeeperProfile}
@@ -2139,7 +2042,7 @@ function DirectionalTransferTab({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Source Domain
+                  Source domain
                 </label>
                 <input
                   type="text"
@@ -2151,7 +2054,7 @@ function DirectionalTransferTab({
               </div>
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Target Domain
+                  Target domain
                 </label>
                 <input
                   type="text"
@@ -2167,7 +2070,7 @@ function DirectionalTransferTab({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Source Classification
+                  Source classification
                 </label>
                 <select
                   value={classification}
@@ -2183,7 +2086,7 @@ function DirectionalTransferTab({
               </div>
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Target Classification
+                  Target classification
                 </label>
                 <select
                   value={targetClassification}
@@ -2203,7 +2106,7 @@ function DirectionalTransferTab({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Idempotency-Key Header (Optional)
+                  Idempotency-Key header (optional)
                 </label>
                 <div className="flex items-center gap-1.5">
                   <input
@@ -2226,7 +2129,7 @@ function DirectionalTransferTab({
 
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Callback URL (Optional)
+                  Callback URL (optional)
                 </label>
                 <input
                   type="text"
@@ -2242,7 +2145,7 @@ function DirectionalTransferTab({
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
               <div className="sm:col-span-8 space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Retention Purpose
+                  Retention purpose
                 </label>
                 <input
                   type="text"
@@ -2260,7 +2163,7 @@ function DirectionalTransferTab({
                     onChange={(e) => setUrgent(e.target.checked)}
                     className="rounded border-[var(--color-rule-strong)] accent-[var(--color-accent)]"
                   />
-                  <span className="font-medium">Mark Urgent Priority</span>
+                  <span className="font-medium">Mark urgent</span>
                 </label>
               </div>
             </div>
@@ -2278,7 +2181,7 @@ function DirectionalTransferTab({
                 ) : (
                   <Send className="w-3.5 h-3.5" strokeWidth={1.75} />
                 )}
-                Submit Controlled Transfer
+                Submit transfer
               </button>
             </div>
           </div>
@@ -2286,24 +2189,15 @@ function DirectionalTransferTab({
 
         {/* Immediate Outcome Breakdown */}
         <section className="xl:col-span-5 g-surface overflow-hidden">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-2">
-              <FileCheck2 className="w-4 h-4 text-[var(--color-teal)]" strokeWidth={1.75} />
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                  Transfer Gate Outcome
-                </h2>
-                <p className="text-[11px] text-[var(--color-muted)]">
-                  Directional check and Gatekeeper stage breakdown.
-                </p>
-              </div>
-            </div>
+          <div className="g-panel-header">
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Transfer outcome
+            </h2>
           </div>
 
           {!outcome ? (
-            <div className="p-6 text-center text-xs text-[var(--color-muted)] space-y-1.5">
-              <Shield className="w-7 h-7 mx-auto text-[var(--color-muted)]" strokeWidth={1.5} />
-              <p>Submit a controlled transfer to inspect immediate release vs. quarantine verdict.</p>
+            <div className="p-6 text-center text-xs text-[var(--color-muted)]">
+              Submit a transfer to inspect its release or quarantine verdict.
             </div>
           ) : (
             <div className="p-4 space-y-4">
@@ -2318,15 +2212,15 @@ function DirectionalTransferTab({
                 }`}
               >
                 <div className="space-y-0.5">
-                  <div className="text-xs font-bold uppercase tracking-[0.05em]">
+                  <div className="text-xs font-semibold capitalize">
                     Outcome: {outcome.outcome}
                   </div>
                   <div className="text-[11px] font-mono">
                     {outcome.filename} · {outcome.direction}
                   </div>
                   {outcome.idempotent_replay && (
-                    <div className="text-[10px] font-semibold">
-                      Idempotent Replay (returned cached decision)
+                    <div className="text-[11px] font-medium">
+                      Idempotent replay (cached decision)
                     </div>
                   )}
                 </div>
@@ -2336,17 +2230,17 @@ function DirectionalTransferTab({
                     onClick={() => onOpenQuarantineItem(outcome.quarantine_id ?? '')}
                     className="g-btn-secondary h-7 px-2 text-[11px] shrink-0"
                   >
-                    Inspect Queue →
+                    Inspect queue →
                   </button>
                 )}
               </div>
 
               {/* Quarantine ID & Summary */}
-              <dl className="g-surface-inset p-3 grid grid-cols-2 gap-2 text-[11px]">
+              <dl className="pt-3 border-t border-[var(--color-rule)] grid grid-cols-2 gap-x-4 gap-y-2 text-[11px]">
                 <div>
                   <dt className="text-[var(--color-muted)]">Quarantine ID</dt>
                   <dd className="font-mono text-[var(--color-ink)]">
-                    {outcome.quarantine_id ?? 'None (Released)'}
+                    {outcome.quarantine_id ?? 'None (released)'}
                   </dd>
                 </div>
                 <div>
@@ -2374,53 +2268,46 @@ function DirectionalTransferTab({
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-[var(--color-muted)]">Sanitized / Redacted</dt>
+                  <dt className="text-[var(--color-muted)]">Sanitized / redacted</dt>
                   <dd className="font-mono text-[var(--color-ink)]">
-                    {outcome.sanitized ? 'CDR Yes' : 'CDR No'} ·{' '}
-                    {outcome.redacted ? 'DLP Redacted' : 'No Redaction'}
+                    {outcome.sanitized ? 'CDR yes' : 'CDR no'} ·{' '}
+                    {outcome.redacted ? 'DLP redacted' : 'No redaction'}
                   </dd>
                 </div>
               </dl>
 
               {outcome.reasons.length > 0 && (
-                <div className="space-y-1">
-                  <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    Policy &amp; Gatekeeper Reasons
+                <div className="pt-3 border-t border-[var(--color-rule)] space-y-1">
+                  <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                    Reasons
                   </div>
-                  <div className="flex flex-wrap gap-1">
-                    {outcome.reasons.map((r) => (
-                      <span
-                        key={r}
-                        className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] font-mono text-[10px] text-[var(--color-ink-2)]"
-                      >
-                        {r}
-                      </span>
-                    ))}
+                  <div className="font-mono text-[11px] text-[var(--color-ink-2)]">
+                    {outcome.reasons.join(' · ')}
                   </div>
                 </div>
               )}
 
               {/* Stage Breakdown */}
               {outcome.stages.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    Stage Breakdown
+                <div className="pt-3 border-t border-[var(--color-rule)] space-y-1.5">
+                  <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                    Stage breakdown
                   </div>
-                  <div className="space-y-1">
+                  <div className="divide-y divide-[var(--color-rule)]">
                     {outcome.stages.map((st, idx) => (
                       <div
                         key={`${st.stage}-${idx}`}
-                        className="g-surface-inset px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+                        className="py-1.5 flex items-center justify-between gap-2 text-[11px]"
                       >
                         <div className="min-w-0">
-                          <span className="font-mono font-semibold text-[var(--color-ink)]">
+                          <span className="font-mono font-medium text-[var(--color-ink)]">
                             {st.stage}
                           </span>
                           {st.detail && (
                             <span className="ml-2 text-[var(--color-muted)]">{st.detail}</span>
                           )}
                         </div>
-                        <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] font-mono text-[10px] uppercase text-[var(--color-ink-2)] shrink-0">
+                        <span className="font-mono text-[11px] text-[var(--color-ink-2)] shrink-0">
                           {st.status}
                         </span>
                       </div>
@@ -2436,7 +2323,7 @@ function DirectionalTransferTab({
                   className="g-btn-secondary w-full"
                 >
                   <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  Download Sanitized / Released Output
+                  Download sanitized output
                 </button>
               )}
             </div>
@@ -2610,33 +2497,29 @@ function ExternalSharesTab({
           className="p-4 rounded-[var(--radius-md)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] space-y-3"
         >
           <div className="flex items-start justify-between gap-3">
-            <div className="flex items-start gap-2.5">
-              <KeyRound className="w-4 h-4 text-[var(--color-teal)] shrink-0 mt-0.5" strokeWidth={2} />
-              <div>
-                <h3 className="text-xs font-bold uppercase tracking-[0.05em] text-[var(--color-ink)]">
-                  One-Time External Share Token Generated — {createdBanner.entity_name}
-                </h3>
-                <p className="text-[11px] text-[var(--color-ink-2)] mt-0.5">
-                  This token is stored as a one-way cryptographic hash in SQLite and{' '}
-                  <strong>will never be shown again</strong>. Copy and transmit it via an approved out-of-band channel now.
-                </p>
-              </div>
+            <div className="space-y-0.5">
+              <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Share token created — {createdBanner.entity_name}
+              </h3>
+              <p className="text-xs text-[var(--color-ink-2)]">
+                Stored as a one-way hash and <strong>shown only once</strong>. Copy and send via an approved out-of-band channel.
+              </p>
             </div>
             <button
               type="button"
               onClick={() => setCreatedBanner(null)}
-              className="g-btn-ghost h-7 w-7 p-0"
+              className="g-btn-ghost h-7 w-7 p-0 shrink-0"
               aria-label="Dismiss token banner"
             >
               <X className="w-3.5 h-3.5" strokeWidth={1.75} />
             </button>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-            <div className="g-surface p-2.5 flex items-center justify-between gap-2">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2.5 border-t border-[var(--color-teal-rule)]">
+            <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                  Share Token
+                <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                  Share token
                 </div>
                 <div className="font-mono text-xs text-[var(--color-ink)] break-all">
                   {createdBanner.token}
@@ -2652,14 +2535,14 @@ function ExternalSharesTab({
                 ) : (
                   <Copy className="w-3.5 h-3.5" strokeWidth={1.75} />
                 )}
-                Copy Token
+                Copy token
               </button>
             </div>
 
-            <div className="g-surface p-2.5 flex items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2 lg:border-l lg:border-[var(--color-teal-rule)] lg:pl-3">
               <div className="min-w-0">
-                <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                  Public Endpoint URL
+                <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                  Public URL
                 </div>
                 <div className="font-mono text-xs text-[var(--color-ink)] break-all">
                   {createdBanner.public_url}
@@ -2685,24 +2568,21 @@ function ExternalSharesTab({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
         {/* Create External Share / Dropbox Form */}
         <form onSubmit={(e) => void handleCreateShare(e)} className="xl:col-span-5 g-surface overflow-hidden">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-2">
-              <Globe className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                  Create External Share / Dropbox
-                </h2>
-                <p className="text-[11px] text-[var(--color-muted)]">
-                  Issue time-bounded, use-limited upload dropboxes or read-only release links.
-                </p>
-              </div>
+          <div className="g-panel-header">
+            <div>
+              <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Create share
+              </h2>
+              <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
+                Time-bounded upload dropboxes or read-only download links.
+              </p>
             </div>
           </div>
 
           <div className="p-4 space-y-3">
             <div className="space-y-1">
               <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                Entity Name <span className="text-[var(--verdict-critical)]">*</span>
+                Entity name <span className="text-[var(--verdict-critical)]">*</span>
               </label>
               <input
                 type="text"
@@ -2716,7 +2596,7 @@ function ExternalSharesTab({
 
             <div className="space-y-1">
               <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                Folder / Exchange Label
+                Folder label
               </label>
               <input
                 type="text"
@@ -2730,22 +2610,22 @@ function ExternalSharesTab({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Access Mode
+                  Access mode
                 </label>
                 <select
                   value={mode}
                   onChange={(e) => setMode(e.target.value as ShareMode)}
                   className="g-input text-xs"
                 >
-                  <option value="write_only">Entity Upload Dropbox (write_only)</option>
-                  <option value="read_only">Download Share (read_only)</option>
-                  <option value="read_write">Bi-Directional Share (read_write)</option>
+                  <option value="write_only">Upload dropbox (write_only)</option>
+                  <option value="read_only">Download share (read_only)</option>
+                  <option value="read_write">Read / write (read_write)</option>
                 </select>
               </div>
 
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Gatekeeper Profile
+                  Gatekeeper profile
                 </label>
                 <select
                   value={gatekeeperProfile}
@@ -2779,7 +2659,7 @@ function ExternalSharesTab({
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Expires In (Hours)
+                  Expires in (hours)
                 </label>
                 <input
                   type="number"
@@ -2793,7 +2673,7 @@ function ExternalSharesTab({
 
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Max Uses (1 = One-Time)
+                  Max uses (1 = one-time)
                 </label>
                 <input
                   type="number"
@@ -2808,7 +2688,7 @@ function ExternalSharesTab({
 
             <div className="space-y-1">
               <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                Optional Passphrase
+                Passphrase (optional)
               </label>
               <div className="relative">
                 <input
@@ -2836,7 +2716,7 @@ function ExternalSharesTab({
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Retention (Days)
+                  Retention (days)
                 </label>
                 <input
                   type="number"
@@ -2849,7 +2729,7 @@ function ExternalSharesTab({
               </div>
               <div className="col-span-2 space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Retention Purpose
+                  Retention purpose
                 </label>
                 <input
                   type="text"
@@ -2867,36 +2747,28 @@ function ExternalSharesTab({
               ) : (
                 <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
               )}
-              Create External Share &amp; Generate Token
+              Create share &amp; generate token
             </button>
           </div>
         </form>
 
         {/* Active & Revoked Shares List */}
         <section className="xl:col-span-7 g-surface overflow-hidden">
-          <div className="g-panel-header bg-[var(--color-paper-inset)] flex-wrap">
-            <div className="flex items-center gap-2">
-              <FolderOpen className="w-4 h-4 text-[var(--color-teal)]" strokeWidth={1.75} />
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                  Issued External Shares &amp; Dropboxes
-                </h2>
-                <p className="text-[11px] text-[var(--color-muted)]">
-                  Monitor usage counters, expiry windows, passphrase locks, and entity uploads.
-                </p>
-              </div>
-            </div>
+          <div className="g-panel-header flex-wrap">
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              External shares
+            </h2>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               {(['all', 'active', 'revoked'] as const).map((f) => (
                 <button
                   key={f}
                   type="button"
                   onClick={() => setStatusFilter(f)}
-                  className={`px-2 py-1 rounded-[var(--radius-xs)] text-[11px] font-medium capitalize cursor-pointer border ${
+                  className={`px-2 py-1 rounded-[var(--radius-xs)] text-[11px] capitalize cursor-pointer transition-colors ${
                     statusFilter === f
-                      ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)]'
-                      : 'border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-ink-2)]'
+                      ? 'bg-[var(--color-paper-3)] text-[var(--color-ink)] font-medium'
+                      : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
                   }`}
                 >
                   {f}
@@ -2906,7 +2778,8 @@ function ExternalSharesTab({
                 type="button"
                 onClick={() => void onRefreshShares()}
                 disabled={loadingShares}
-                className="g-btn-secondary h-7 px-2 text-[11px]"
+                className="g-btn-secondary h-7 px-2 text-[11px] ml-1"
+                aria-label="Refresh external shares"
               >
                 <RefreshCw
                   className={`w-3 h-3 ${loadingShares ? 'animate-spin' : ''}`}
@@ -2928,7 +2801,7 @@ function ExternalSharesTab({
           ) : (
             <div className="divide-y divide-[var(--color-rule)]">
               {filteredShares.map((share) => {
-                const modeMeta = getShareModeMeta(share.mode);
+                const modeLabel = getShareModeLabel(share.mode);
                 const expired = isTimestampExpired(share.expires_at);
                 const exhausted =
                   share.max_uses !== null && share.max_uses > 0 && share.use_count >= share.max_uses;
@@ -2938,59 +2811,64 @@ function ExternalSharesTab({
                     ? Math.min(100, (share.use_count / share.max_uses) * 100)
                     : 0;
 
+                const statusProps = share.revoked
+                  ? {
+                      label: 'Revoked',
+                      dotClass: 'bg-[var(--verdict-critical)]',
+                      textClass: 'text-[var(--verdict-critical)]',
+                    }
+                  : expired
+                    ? {
+                        label: 'Expired',
+                        dotClass: 'bg-[var(--verdict-suspicious)]',
+                        textClass: 'text-[var(--verdict-suspicious)]',
+                      }
+                    : exhausted
+                      ? {
+                          label: 'Exhausted',
+                          dotClass: 'bg-[var(--color-muted)]',
+                          textClass: 'text-[var(--color-muted)]',
+                        }
+                      : {
+                          label: 'Active',
+                          dotClass: 'bg-[var(--verdict-safe)]',
+                          textClass: 'text-[var(--verdict-safe)]',
+                        };
+
                 return (
                   <div key={share.id} className="p-4 space-y-2.5">
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           <span className="text-xs font-semibold text-[var(--color-ink)]">
                             {share.entity_name}
                           </span>
-                          <span className="text-[11px] text-[var(--color-muted)]">·</span>
+                          <span className="text-[var(--color-rule-strong)]">·</span>
                           <span className="text-xs text-[var(--color-ink-2)]">
                             {share.folder_label}
                           </span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${modeMeta.className}`}
-                          >
-                            {modeMeta.label}
-                          </span>
-                          {share.has_passphrase && (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[10px] font-medium text-[var(--color-ink-2)]">
-                              <Lock className="w-2.5 h-2.5" strokeWidth={2} />
-                              Passphrase
-                            </span>
-                          )}
-                          {share.revoked ? (
-                            <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[10px] font-semibold text-[var(--verdict-critical)]">
-                              Revoked
-                            </span>
-                          ) : expired ? (
-                            <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[10px] font-semibold text-[var(--verdict-suspicious)]">
-                              Expired
-                            </span>
-                          ) : exhausted ? (
-                            <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[10px] font-semibold text-[var(--color-muted)]">
-                              Exhausted
-                            </span>
-                          ) : (
-                            <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[10px] font-semibold text-[var(--verdict-safe)]">
-                              Active
-                            </span>
-                          )}
+                          <StatusDot {...statusProps} />
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--color-muted)]">
-                          <span className="font-mono">ID: {share.id}</span>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--color-muted)]">
+                          <span className="text-[var(--color-ink-2)]">{modeLabel}</span>
+                          {share.has_passphrase && (
+                            <>
+                              <span className="text-[var(--color-rule-strong)]">·</span>
+                              <span>Passphrase</span>
+                            </>
+                          )}
+                          <span className="text-[var(--color-rule-strong)]">·</span>
                           <span className="font-mono">Profile: {share.profile_name}</span>
-                          <span>
-                            Expires:{' '}
-                            <span className="text-[var(--color-ink-2)]">
-                              {share.expires_at ? formatTimestamp(share.expires_at) : '—'}
-                            </span>
+                          <span className="text-[var(--color-rule-strong)]">·</span>
+                          <span className="font-mono">ID: {share.id}</span>
+                          <span className="text-[var(--color-rule-strong)]">·</span>
+                          <span className="tabular-nums">
+                            Expires {share.expires_at ? formatTimestamp(share.expires_at) : '—'}
                           </span>
-                          <span>
-                            Retention: {share.retention_days}d ({share.retention_purpose})
+                          <span className="text-[var(--color-rule-strong)]">·</span>
+                          <span className="tabular-nums">
+                            Retention {share.retention_days}d ({share.retention_purpose})
                           </span>
                         </div>
                       </div>
@@ -3017,7 +2895,7 @@ function ExternalSharesTab({
                       <span className="font-mono tabular-nums text-[var(--color-ink-2)] shrink-0">
                         Uses: {share.use_count} / {share.max_uses === null ? '∞' : share.max_uses}
                       </span>
-                      <div className="flex-1 h-1.5 rounded-full bg-[var(--color-paper-inset)] border border-[var(--color-rule)] overflow-hidden">
+                      <div className="flex-1 h-1.5 rounded-full bg-[var(--color-paper-3)] overflow-hidden">
                         <div
                           className={`h-full transition-all ${
                             inactive ? 'bg-[var(--color-muted)]' : 'bg-[var(--color-accent)]'
@@ -3027,7 +2905,7 @@ function ExternalSharesTab({
                       </div>
                       {share.file_sha256 && (
                         <span
-                          className="font-mono text-[10px] text-[var(--color-muted)] shrink-0"
+                          className="font-mono text-[11px] text-[var(--color-muted)] shrink-0"
                           title={share.file_sha256}
                         >
                           File: {truncateHash(share.file_sha256, 12)}
@@ -3037,9 +2915,9 @@ function ExternalSharesTab({
 
                     {/* Uploaded Files List */}
                     {share.uploaded_files.length > 0 && (
-                      <div className="g-surface-inset p-2.5 space-y-1">
-                        <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                          Uploaded Files ({share.uploaded_files.length})
+                      <div className="pt-2.5 border-t border-[var(--color-rule)] space-y-1">
+                        <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                          Uploaded files ({share.uploaded_files.length})
                         </div>
                         <div className="space-y-1">
                           {share.uploaded_files.map((uf, idx) => (
@@ -3048,17 +2926,17 @@ function ExternalSharesTab({
                               className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
                             >
                               <div className="flex items-center gap-1.5 min-w-0">
-                                <FileText className="w-3 h-3 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
                                 <span className="font-mono text-[var(--color-ink)] truncate">
                                   {uf.filename}
                                 </span>
-                                <span className="text-[var(--color-muted)]">
+                                <span className="text-[var(--color-muted)] tabular-nums">
                                   ({bytesToSize(uf.size_bytes)})
                                 </span>
                               </div>
-                              <div className="flex items-center gap-2 font-mono text-[10px] text-[var(--color-muted)]">
+                              <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--color-muted)]">
                                 <span>{truncateHash(uf.sha256, 12)}</span>
-                                <span className="px-1.5 py-0.25 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-ink-2)]">
+                                <span className="text-[var(--color-rule-strong)]">·</span>
+                                <span className="text-[var(--color-ink-2)]">
                                   {uf.gatekeeper_action}
                                 </span>
                               </div>
@@ -3498,20 +3376,17 @@ function IdentityAndConnectorsTab({
         </div>
       )}
       {/* ================================================================== */}
-      {/* Section A: Self-Service TOTP MFA                                   */}
+      {/* Two-factor authentication (TOTP)                                   */}
       {/* ================================================================== */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <KeyRound className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Section A — Self-Service TOTP Multi-Factor Authentication
-              </h2>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Air-gap RFC 6238 TOTP enrollment with offline recovery codes (zero external QR services).
-              </p>
-            </div>
+        <div className="g-panel-header">
+          <div>
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Two-factor authentication (TOTP)
+            </h2>
+            <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
+              Authenticator app enrollment and offline recovery codes.
+            </p>
           </div>
           <button
             type="button"
@@ -3528,43 +3403,45 @@ function IdentityAndConnectorsTab({
         </div>
 
         <div className="p-4 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 g-surface-inset p-3.5">
-            <div className="flex items-center gap-3">
-              {mfaStatus?.enabled ? (
-                <ShieldCheck className="w-6 h-6 text-[var(--verdict-safe)] shrink-0" strokeWidth={1.75} />
-              ) : (
-                <ShieldAlert className="w-6 h-6 text-[var(--verdict-suspicious)] shrink-0" strokeWidth={1.75} />
-              )}
-              <div className="space-y-0.5">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-semibold text-[var(--color-ink)]">
-                    {mfaStatus?.enabled
-                      ? 'TOTP MFA Enabled'
-                      : mfaStatus?.enrolled
-                        ? 'TOTP Enrolled (Verification Pending)'
-                        : 'TOTP MFA Not Enrolled'}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <span className="text-xs font-semibold text-[var(--color-ink)]">
+                  {mfaStatus?.enabled
+                    ? 'TOTP enabled'
+                    : mfaStatus?.enrolled
+                      ? 'Verification pending'
+                      : 'TOTP not enrolled'}
+                </span>
+                <StatusDot
+                  label={mfaStatus?.enabled ? 'Protected' : 'Not enabled'}
+                  dotClass={
+                    mfaStatus?.enabled
+                      ? 'bg-[var(--verdict-safe)]'
+                      : 'bg-[var(--verdict-suspicious)]'
+                  }
+                  textClass={
+                    mfaStatus?.enabled
+                      ? 'text-[var(--verdict-safe)]'
+                      : 'text-[var(--verdict-suspicious)]'
+                  }
+                />
+              </div>
+              <div className="text-[11px] text-[var(--color-muted)] flex flex-wrap gap-x-2 gap-y-0.5">
+                <span>
+                  Remaining recovery codes:{' '}
+                  <span className="font-mono font-medium text-[var(--color-ink)] tabular-nums">
+                    {mfaStatus?.remaining_recovery_codes ?? 0}
                   </span>
-                  <span
-                    className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
-                      mfaStatus?.enabled
-                        ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
-                        : 'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]'
-                    }`}
-                  >
-                    {mfaStatus?.enabled ? 'Protected' : 'Unprotected'}
-                  </span>
-                </div>
-                <div className="text-[11px] text-[var(--color-muted)] flex flex-wrap gap-x-3 gap-y-0.5">
-                  <span>
-                    Remaining recovery codes:{' '}
-                    <span className="font-mono font-semibold text-[var(--color-ink)] tabular-nums">
-                      {mfaStatus?.remaining_recovery_codes ?? 0}
+                </span>
+                {mfaStatus?.enrolled_at && (
+                  <>
+                    <span className="text-[var(--color-rule-strong)]">·</span>
+                    <span className="tabular-nums">
+                      Enrolled {formatTimestamp(mfaStatus.enrolled_at)}
                     </span>
-                  </span>
-                  {mfaStatus?.enrolled_at && (
-                    <span>Enrolled: {formatTimestamp(mfaStatus.enrolled_at)}</span>
-                  )}
-                </div>
+                  </>
+                )}
               </div>
             </div>
 
@@ -3581,7 +3458,7 @@ function IdentityAndConnectorsTab({
                   ) : (
                     <KeyRound className="w-3.5 h-3.5" strokeWidth={1.75} />
                   )}
-                  {mfaStatus?.enrolled ? 'Re-Enroll TOTP Secret' : 'Enroll TOTP MFA'}
+                  {mfaStatus?.enrolled ? 'Re-enroll TOTP secret' : 'Enroll TOTP MFA'}
                 </button>
               )}
 
@@ -3600,21 +3477,16 @@ function IdentityAndConnectorsTab({
 
           {/* Enrollment Material (Base32 Secret, otpauth:// URI, Recovery Codes) */}
           {enrollment && (
-            <div className="p-4 rounded-[var(--radius-md)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-bold text-[var(--color-ink)]">
-                  Step 1 — Save Secret &amp; One-Time Recovery Codes Offline
-                </div>
-                <span className="text-[10px] font-mono text-[var(--color-teal)]">
-                  Air-Gap Manual Provisioning
-                </span>
+            <div className="p-4 rounded-[var(--radius-sm)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] space-y-3">
+              <div className="text-xs font-semibold text-[var(--color-ink)]">
+                1. Save secret and recovery codes
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                <div className="g-surface p-3 space-y-1">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2.5 border-t border-[var(--color-teal-rule)]">
+                <div className="space-y-1">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                      Base32 Secret
+                    <span className="text-[11px] font-medium text-[var(--color-muted)]">
+                      Base32 secret
                     </span>
                     <button
                       type="button"
@@ -3634,10 +3506,10 @@ function IdentityAndConnectorsTab({
                   </div>
                 </div>
 
-                <div className="g-surface p-3 space-y-1">
+                <div className="space-y-1 lg:border-l lg:border-[var(--color-teal-rule)] lg:pl-3">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                      otpauth:// Provisioning URI
+                    <span className="text-[11px] font-medium text-[var(--color-muted)]">
+                      Provisioning URI
                     </span>
                     <button
                       type="button"
@@ -3659,10 +3531,10 @@ function IdentityAndConnectorsTab({
               </div>
 
               {enrollment.recovery_codes.length > 0 && (
-                <div className="g-surface p-3 space-y-2">
+                <div className="pt-2.5 border-t border-[var(--color-teal-rule)] space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                      One-Time Recovery Codes (Shown Once)
+                    <span className="text-[11px] font-medium text-[var(--color-muted)]">
+                      Recovery codes (shown once)
                     </span>
                     <button
                       type="button"
@@ -3674,14 +3546,14 @@ function IdentityAndConnectorsTab({
                       className="g-btn-secondary h-7 px-2 text-[11px]"
                     >
                       <Copy className="w-3 h-3" strokeWidth={1.75} />
-                      Copy All Codes
+                      Copy all codes
                     </button>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                     {enrollment.recovery_codes.map((code) => (
                       <div
                         key={code}
-                        className="px-2 py-1 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] font-mono text-xs text-center text-[var(--color-ink)]"
+                        className="px-2 py-1 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] font-mono text-xs text-center text-[var(--color-ink)]"
                       >
                         {code}
                       </div>
@@ -3696,11 +3568,11 @@ function IdentityAndConnectorsTab({
           {(enrollment || (mfaStatus?.enrolled && !mfaStatus.enabled)) && (
             <form
               onSubmit={(e) => void handleVerifyMfa(e)}
-              className="g-surface-inset p-3.5 flex flex-wrap items-end gap-3"
+              className="pt-4 border-t border-[var(--color-rule)] flex flex-wrap items-end gap-3"
             >
               <div className="flex-1 min-w-[200px] space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
-                  Step 2 — Verify 6-Digit Authenticator Code
+                  2. Verify 6-digit authenticator code
                 </label>
                 <input
                   type="text"
@@ -3718,7 +3590,7 @@ function IdentityAndConnectorsTab({
                 ) : (
                   <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                 )}
-                Verify &amp; Activate MFA
+                Verify &amp; activate
               </button>
             </form>
           )}
@@ -3731,7 +3603,7 @@ function IdentityAndConnectorsTab({
             >
               <div className="flex-1 min-w-[220px] space-y-1">
                 <label className="block text-xs font-semibold text-[var(--verdict-critical)]">
-                  Confirm Disable MFA (Enter current 6-digit code or recovery code)
+                  Confirm disable MFA (enter current 6-digit code or recovery code)
                 </label>
                 <input
                   type="text"
@@ -3748,7 +3620,7 @@ function IdentityAndConnectorsTab({
                   ) : (
                     <ShieldOff className="w-3.5 h-3.5" strokeWidth={1.75} />
                   )}
-                  Confirm Disable
+                  Confirm disable
                 </button>
                 <button
                   type="button"
@@ -3764,20 +3636,17 @@ function IdentityAndConnectorsTab({
       </section>
 
       {/* ================================================================== */}
-      {/* Section B: Watched Folder Connectors (Admin-Only)                  */}
+      {/* Watched folders (Admin-Only)                                       */}
       {/* ================================================================== */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <FolderSync className="w-4 h-4 text-[var(--color-teal)]" strokeWidth={1.75} />
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Section B — Watched Folder Connectors
-              </h2>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Automated confined-root ingestion folders routed through Gatekeeper &amp; directional policies.
-              </p>
-            </div>
+        <div className="g-panel-header">
+          <div>
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Watched folders
+            </h2>
+            <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
+              Confined-root directories routed through Gatekeeper and directional policies.
+            </p>
           </div>
           {isAdmin && (
             <button
@@ -3798,20 +3667,20 @@ function IdentityAndConnectorsTab({
         {!isAdmin ? (
           <div className="p-5 flex items-center gap-2.5 text-xs text-[var(--color-muted)]">
             <Lock className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-            <span>Administrator privileges are required to manage Watched Folder Connectors.</span>
+            <span>Administrator privileges are required to manage watched folders.</span>
           </div>
         ) : (
-          <div className="p-4 grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+          <div className="grid grid-cols-1 xl:grid-cols-12 divide-y xl:divide-y-0 xl:divide-x divide-[var(--color-rule)] items-start">
             {/* Existing Connectors List */}
-            <div className="xl:col-span-7 space-y-3">
+            <div className="xl:col-span-7">
               {lastSweepResult && (
-                <div className="p-3 rounded-[var(--radius-sm)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] space-y-2 text-xs">
+                <div className="p-4 border-b border-[var(--color-rule)] bg-[var(--color-teal-soft)] space-y-1.5 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <span className="font-semibold text-[var(--color-ink)]">
-                        Last Sweep ({lastSweepResult.connector_id}):
+                        Last sweep ({lastSweepResult.connector_id}):
                       </span>{' '}
-                      <span className="font-mono text-[var(--color-ink-2)]">
+                      <span className="font-mono text-[var(--color-ink-2)] tabular-nums">
                         processed={lastSweepResult.processed} · released={lastSweepResult.released} ·
                         quarantined={lastSweepResult.quarantined}
                       </span>
@@ -3844,39 +3713,40 @@ function IdentityAndConnectorsTab({
                   Loading connectors…
                 </div>
               ) : connectors.length === 0 ? (
-                <div className="g-surface-inset p-6 text-center text-xs text-[var(--color-muted)]">
-                  No watched folder connectors configured. Create one using the form on the right.
+                <div className="p-6 text-center text-xs text-[var(--color-muted)]">
+                  No watched folders configured. Create one using the form.
                 </div>
               ) : (
-                <div className="space-y-2.5">
+                <div className="divide-y divide-[var(--color-rule)]">
                   {connectors.map((c) => (
-                    <div key={c.id} className="g-surface-inset p-3.5 space-y-2">
+                    <div key={c.id} className="p-4 space-y-1.5">
                       <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div>
+                        <div className="min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-xs font-semibold text-[var(--color-ink)]">
                               {c.name}
                             </span>
                             <span className="font-mono text-[11px] text-[var(--color-muted)]">
-                              ({c.id})
+                              {c.id}
                             </span>
-                            <span
-                              className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
+                            <StatusDot
+                              label={c.enabled ? 'Enabled' : 'Paused'}
+                              dotClass={
+                                c.enabled ? 'bg-[var(--verdict-safe)]' : 'bg-[var(--color-muted)]'
+                              }
+                              textClass={
                                 c.enabled
-                                  ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
-                                  : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
-                              }`}
-                            >
-                              {c.enabled ? 'Enabled' : 'Paused'}
-                            </span>
+                                  ? 'text-[var(--verdict-safe)]'
+                                  : 'text-[var(--color-muted)]'
+                              }
+                            />
                           </div>
                           <div className="text-[11px] font-mono text-[var(--color-ink-2)] mt-1">
-                            watch: /{c.watch_subdir} → out: /{c.output_subdir} · quarantine: /
-                            {c.quarantine_subdir}
+                            /{c.watch_subdir} → /{c.output_subdir} · quarantine: /{c.quarantine_subdir}
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
                             onClick={() => void handleRunConnector(c)}
@@ -3888,12 +3758,13 @@ function IdentityAndConnectorsTab({
                             ) : (
                               <Play className="w-3 h-3" strokeWidth={1.75} />
                             )}
-                            Sweep Now
+                            Sweep now
                           </button>
                           <button
                             type="button"
                             onClick={() => setConnectorDraft({ ...c })}
                             className="g-btn-secondary h-7 px-2 text-[11px]"
+                            aria-label={`Edit ${c.id}`}
                           >
                             <Edit3 className="w-3 h-3" strokeWidth={1.75} />
                           </button>
@@ -3902,6 +3773,7 @@ function IdentityAndConnectorsTab({
                             onClick={() => void handleDeleteConnector(c)}
                             disabled={deletingConnectorId === c.id}
                             className="g-btn-danger h-7 px-2 text-[11px]"
+                            aria-label={`Delete ${c.id}`}
                           >
                             {deletingConnectorId === c.id ? (
                               <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.75} />
@@ -3912,14 +3784,24 @@ function IdentityAndConnectorsTab({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--color-muted)]">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--color-muted)]">
                         <span className="font-mono">Policy: {c.directional_policy_name}</span>
+                        <span className="text-[var(--color-rule-strong)]">·</span>
                         <span className="font-mono">Profile: {c.profile_name}</span>
+                        <span className="text-[var(--color-rule-strong)]">·</span>
                         <span className="tabular-nums">Poll: {c.poll_interval_secs}s</span>
+                        <span className="text-[var(--color-rule-strong)]">·</span>
                         <span className="tabular-nums">
                           Processed: {c.files_processed} (Quarantined: {c.files_quarantined})
                         </span>
-                        {c.last_run && <span>Last run {formatRelativeTime(c.last_run)}</span>}
+                        {c.last_run && (
+                          <>
+                            <span className="text-[var(--color-rule-strong)]">·</span>
+                            <span className="tabular-nums">
+                              Last run {formatRelativeTime(c.last_run)}
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -3930,13 +3812,13 @@ function IdentityAndConnectorsTab({
             {/* Create / Edit Connector Form */}
             <form
               onSubmit={(e) => void handleSaveConnector(e)}
-              className="xl:col-span-5 g-surface-inset p-3.5 space-y-3"
+              className="xl:col-span-5 p-4 space-y-3"
             >
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-[var(--color-ink)]">
                   {connectorDraft.id && connectors.some((c) => c.id === connectorDraft.id)
-                    ? `Edit Connector: ${connectorDraft.id}`
-                    : 'Configure Watched Folder Connector'}
+                    ? `Edit connector: ${connectorDraft.id}`
+                    : 'Add watched folder'}
                 </h3>
                 <button
                   type="button"
@@ -3963,7 +3845,7 @@ function IdentityAndConnectorsTab({
                 </div>
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Display Name
+                    Display name
                   </label>
                   <input
                     type="text"
@@ -4020,7 +3902,7 @@ function IdentityAndConnectorsTab({
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Directional Policy
+                    Directional policy
                   </label>
                   <select
                     value={connectorDraft.directional_policy_name}
@@ -4050,7 +3932,7 @@ function IdentityAndConnectorsTab({
 
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Gatekeeper Profile
+                    Gatekeeper profile
                   </label>
                   <select
                     value={connectorDraft.profile_name}
@@ -4071,7 +3953,7 @@ function IdentityAndConnectorsTab({
               <div className="grid grid-cols-3 gap-2">
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Poll Interval (s)
+                    Poll interval (s)
                   </label>
                   <input
                     type="number"
@@ -4089,7 +3971,7 @@ function IdentityAndConnectorsTab({
                 </div>
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Source Classification
+                    Source classification
                   </label>
                   <select
                     value={connectorDraft.classification}
@@ -4107,7 +3989,7 @@ function IdentityAndConnectorsTab({
                 </div>
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Target Classification
+                    Target classification
                   </label>
                   <select
                     value={connectorDraft.target_classification}
@@ -4162,7 +4044,7 @@ function IdentityAndConnectorsTab({
                 ) : (
                   <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
                 )}
-                Save Connector
+                Save connector
               </button>
             </form>
           </div>
@@ -4170,20 +4052,17 @@ function IdentityAndConnectorsTab({
       </section>
 
       {/* ================================================================== */}
-      {/* Section C: OIDC/SSO Providers & AD/LDAP Directory (Admin-Only)     */}
+      {/* OIDC & LDAPS (Admin-Only)                                          */}
       {/* ================================================================== */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <Users className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Section C — Enterprise Identity: OIDC/SSO Providers &amp; AD/LDAP Directory
-              </h2>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Federate SSO claims and LDAPS directory groups into Gantry roles and security clearances. Secrets are referenced strictly by environment variable name.
-              </p>
-            </div>
+        <div className="g-panel-header">
+          <div>
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              OIDC &amp; LDAPS
+            </h2>
+            <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
+              Map SSO claims and directory groups to roles and clearances. Secrets reference environment variables only.
+            </p>
           </div>
         </div>
 
@@ -4191,20 +4070,17 @@ function IdentityAndConnectorsTab({
           <div className="p-5 flex items-center gap-2.5 text-xs text-[var(--color-muted)]">
             <Lock className="w-4 h-4 shrink-0" strokeWidth={1.75} />
             <span>
-              Administrator privileges are required to configure OIDC/SSO providers and AD/LDAP directory sync.
+              Administrator privileges are required to configure OIDC and LDAPS identity providers.
             </span>
           </div>
         ) : (
-          <div className="p-4 grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
+          <div className="grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:divide-x divide-[var(--color-rule)] items-start">
             {/* OIDC / SSO Providers Panel */}
-            <div className="space-y-4">
+            <div className="p-4 space-y-4">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Globe className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-                  <h3 className="text-xs font-semibold uppercase tracking-[0.05em] text-[var(--color-ink)]">
-                    OIDC / SSO Providers ({ssoProviders.length})
-                  </h3>
-                </div>
+                <h3 className="text-xs font-semibold text-[var(--color-ink)]">
+                  OIDC / SSO providers ({ssoProviders.length})
+                </h3>
                 <button
                   type="button"
                   onClick={() => void loadSsoProviders()}
@@ -4220,37 +4096,42 @@ function IdentityAndConnectorsTab({
               </div>
 
               {ssoProviders.length > 0 && (
-                <div className="space-y-2">
+                <div className="divide-y divide-[var(--color-rule)] border-y border-[var(--color-rule)]">
                   {ssoProviders.map((prov) => (
-                    <div key={prov.id} className="g-surface-inset p-3 space-y-1.5">
+                    <div key={prov.id} className="py-3 space-y-1">
                       <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <div className="flex items-center gap-1.5 flex-wrap">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-xs font-semibold text-[var(--color-ink)]">
                               {prov.name}
                             </span>
                             <span className="font-mono text-[11px] text-[var(--color-muted)]">
-                              ({prov.id})
+                              {prov.id}
                             </span>
-                            <span
-                              className={`px-1.5 py-0.25 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
+                            <StatusDot
+                              label={prov.enabled ? 'Enabled' : 'Disabled'}
+                              dotClass={
                                 prov.enabled
-                                  ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
-                                  : 'border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
-                              }`}
-                            >
-                              {prov.enabled ? 'Enabled' : 'Disabled'}
-                            </span>
+                                  ? 'bg-[var(--verdict-safe)]'
+                                  : 'bg-[var(--color-muted)]'
+                              }
+                              textClass={
+                                prov.enabled
+                                  ? 'text-[var(--verdict-safe)]'
+                                  : 'text-[var(--color-muted)]'
+                              }
+                            />
                           </div>
                           <div className="font-mono text-[11px] text-[var(--color-ink-2)] break-all mt-0.5">
                             {prov.issuer_url}
                           </div>
                         </div>
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
                             onClick={() => populateSsoDraft(prov)}
                             className="g-btn-secondary h-7 px-2 text-[11px]"
+                            aria-label={`Edit ${prov.id}`}
                           >
                             <Edit3 className="w-3 h-3" strokeWidth={1.75} />
                           </button>
@@ -4259,6 +4140,7 @@ function IdentityAndConnectorsTab({
                             onClick={() => void handleDeleteSsoProvider(prov)}
                             disabled={deletingSsoId === prov.id}
                             className="g-btn-danger h-7 px-2 text-[11px]"
+                            aria-label={`Delete ${prov.id}`}
                           >
                             {deletingSsoId === prov.id ? (
                               <Loader2 className="w-3 h-3 animate-spin" strokeWidth={1.75} />
@@ -4268,9 +4150,11 @@ function IdentityAndConnectorsTab({
                           </button>
                         </div>
                       </div>
-                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] font-mono text-[var(--color-muted)]">
+                      <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] font-mono text-[var(--color-muted)]">
                         <span>Client: {prov.client_id}</span>
-                        <span>Secret Env: ${prov.client_secret_env}</span>
+                        <span className="text-[var(--color-rule-strong)]">·</span>
+                        <span>Secret env: ${prov.client_secret_env}</span>
+                        <span className="text-[var(--color-rule-strong)]">·</span>
                         <span>Claim: {prov.group_claim}</span>
                       </div>
                     </div>
@@ -4281,11 +4165,11 @@ function IdentityAndConnectorsTab({
               {/* OIDC Provider Form */}
               <form
                 onSubmit={(e) => void handleSaveSsoProvider(e)}
-                className="g-surface-inset p-3.5 space-y-3"
+                className="space-y-3"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-[var(--color-ink)]">
-                    Configure OIDC Provider
+                  <span className="text-xs font-medium text-[var(--color-ink-2)]">
+                    Configure OIDC provider
                   </span>
                   <button
                     type="button"
@@ -4312,7 +4196,7 @@ function IdentityAndConnectorsTab({
                   </div>
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Display Name
+                      Display name
                     </label>
                     <input
                       type="text"
@@ -4354,7 +4238,7 @@ function IdentityAndConnectorsTab({
                   </div>
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Client Secret Env Var
+                      Client secret env var
                     </label>
                     <input
                       type="text"
@@ -4371,7 +4255,7 @@ function IdentityAndConnectorsTab({
                 <div className="grid grid-cols-2 gap-2.5">
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Group Claim
+                      Group claim
                     </label>
                     <input
                       type="text"
@@ -4398,7 +4282,7 @@ function IdentityAndConnectorsTab({
                 <div className="grid grid-cols-2 gap-2.5">
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Provider Protocol
+                      Provider protocol
                     </label>
                     <select
                       value={ssoDraft.kind}
@@ -4417,7 +4301,7 @@ function IdentityAndConnectorsTab({
                   </div>
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Redirect URI (Absolute)
+                      Redirect URI (absolute)
                     </label>
                     <input
                       type="text"
@@ -4430,14 +4314,14 @@ function IdentityAndConnectorsTab({
                 </div>
 
                 <MappingRowsEditor
-                  title="Group → Role Mappings"
+                  title="Group → role mappings"
                   valuePlaceholder="approver, admin"
                   rows={ssoRoleRows}
                   onChange={setSsoRoleRows}
                 />
 
                 <MappingRowsEditor
-                  title="Group → Clearance Mappings"
+                  title="Group → clearance mappings"
                   valuePlaceholder="SECRET"
                   rows={ssoClearanceRows}
                   onChange={setSsoClearanceRows}
@@ -4459,20 +4343,17 @@ function IdentityAndConnectorsTab({
                   ) : (
                     <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
                   )}
-                  Save OIDC Provider
+                  Save OIDC provider
                 </button>
               </form>
             </div>
 
             {/* AD / LDAPS Directory Sync Panel */}
-            <form onSubmit={(e) => void handleSaveDirectory(e)} className="space-y-4">
+            <form onSubmit={(e) => void handleSaveDirectory(e)} className="p-4 space-y-4">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Server className="w-3.5 h-3.5 text-[var(--color-teal)]" strokeWidth={1.75} />
-                  <h3 className="text-xs font-semibold uppercase tracking-[0.05em] text-[var(--color-ink)]">
-                    Active Directory / LDAPS Directory Sync
-                  </h3>
-                </div>
+                <h3 className="text-xs font-semibold text-[var(--color-ink)]">
+                  Active Directory / LDAPS
+                </h3>
                 <button
                   type="button"
                   onClick={() => void loadDirectoryConfig()}
@@ -4487,9 +4368,9 @@ function IdentityAndConnectorsTab({
                 </button>
               </div>
 
-              <div className="g-surface-inset p-3.5 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--color-rule)]">
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-[var(--color-ink)] cursor-pointer">
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--color-rule)]">
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--color-ink)] cursor-pointer">
                     <input
                       type="checkbox"
                       checked={directoryConfig.enabled}
@@ -4498,17 +4379,21 @@ function IdentityAndConnectorsTab({
                       }
                       className="accent-[var(--color-accent)]"
                     />
-                    <span>Enable LDAPS / AD Directory Integration</span>
+                    <span>Enable LDAPS / AD directory integration</span>
                   </label>
-                  <span
-                    className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
+                  <StatusDot
+                    label={directoryConfig.enabled ? 'Active' : 'Disabled'}
+                    dotClass={
                       directoryConfig.enabled
-                        ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
-                        : 'border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
-                    }`}
-                  >
-                    {directoryConfig.enabled ? 'Active' : 'Disabled'}
-                  </span>
+                        ? 'bg-[var(--verdict-safe)]'
+                        : 'bg-[var(--color-muted)]'
+                    }
+                    textClass={
+                      directoryConfig.enabled
+                        ? 'text-[var(--verdict-safe)]'
+                        : 'text-[var(--color-muted)]'
+                    }
+                  />
                 </div>
 
                 <div className="grid grid-cols-3 gap-2.5">
@@ -4534,7 +4419,7 @@ function IdentityAndConnectorsTab({
                   <div className="col-span-2 grid grid-cols-3 gap-2">
                     <div className="col-span-2 space-y-1">
                       <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                        Directory Host
+                        Directory host
                       </label>
                       <input
                         type="text"
@@ -4597,7 +4482,7 @@ function IdentityAndConnectorsTab({
                   </div>
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Bind Password Env Var
+                      Bind password env var
                     </label>
                     <input
                       type="text"
@@ -4616,7 +4501,7 @@ function IdentityAndConnectorsTab({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      User Search Filter
+                      User search filter
                     </label>
                     <input
                       type="text"
@@ -4629,7 +4514,7 @@ function IdentityAndConnectorsTab({
                   </div>
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Group Search Filter
+                      Group search filter
                     </label>
                     <input
                       type="text"
@@ -4645,7 +4530,7 @@ function IdentityAndConnectorsTab({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Sync Interval (min)
+                      Sync interval (min)
                     </label>
                     <input
                       type="number"
@@ -4663,19 +4548,19 @@ function IdentityAndConnectorsTab({
                   </div>
                   <div className="text-[11px] text-[var(--color-muted)] pt-4">
                     TLS required (<span className="font-mono">ldaps</span> or{' '}
-                    <span className="font-mono">ldap_starttls</span>); plaintext LDAP is rejected by the server.
+                    <span className="font-mono">ldap_starttls</span>); plaintext LDAP is rejected.
                   </div>
                 </div>
 
                 <MappingRowsEditor
-                  title="AD Group DN → Role Mappings"
+                  title="AD group DN → role mappings"
                   valuePlaceholder="approver, user"
                   rows={dirRoleRows}
                   onChange={setDirRoleRows}
                 />
 
                 <MappingRowsEditor
-                  title="AD Group DN → Clearance Mappings"
+                  title="AD group DN → clearance mappings"
                   valuePlaceholder="PROTECTED"
                   rows={dirClearanceRows}
                   onChange={setDirClearanceRows}
@@ -4684,7 +4569,7 @@ function IdentityAndConnectorsTab({
                 <div className="flex items-start gap-1.5 text-[11px] text-[var(--color-muted)]">
                   <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.75} />
                   <span>
-                    Bind passwords are read strictly from the configured host environment variable at runtime and never persisted to SQLite.
+                    Bind passwords are read from the host environment variable at runtime and never stored in SQLite.
                   </span>
                 </div>
 
@@ -4698,7 +4583,7 @@ function IdentityAndConnectorsTab({
                   ) : (
                     <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
                   )}
-                  Save AD/LDAP Directory Configuration
+                  Save directory configuration
                 </button>
               </div>
             </form>
@@ -4846,66 +4731,48 @@ export function TransfersPage() {
   const tabs: Array<{
     id: TransfersWorkbenchTab;
     label: string;
-    icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
     count?: number;
   }> = [
     {
       id: 'quarantine',
-      label: 'Quarantine & Approval Queue',
-      icon: ShieldAlert,
+      label: 'Quarantine',
       count: pendingReviewCount > 0 ? pendingReviewCount : undefined,
     },
     {
       id: 'directional',
-      label: 'Directional Policies & Submit',
-      icon: ArrowLeftRight,
+      label: 'Policies & submit',
       count: policies.length > 0 ? policies.length : undefined,
     },
     {
       id: 'shares',
-      label: 'External Shares & Dropboxes',
-      icon: Globe,
+      label: 'External shares',
       count: activeSharesCount > 0 ? activeSharesCount : undefined,
     },
     {
       id: 'identity',
-      label: 'Watched Folders, MFA & Identity',
-      icon: KeyRound,
+      label: 'Folders & identity',
     },
   ];
 
   return (
     <div className="space-y-5">
       {/* Page Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-              Cross-Domain Transfers, Quarantine &amp; Access
-            </h1>
-            <span className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-teal)]">
-              Cross-Domain Guard
-            </span>
-          </div>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Enforce Separation of Duties approvals, directional transfer policies, regulated entity dropboxes, watched folders, TOTP MFA, and enterprise OIDC/LDAPS identity.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 text-[11px] text-[var(--color-muted)]">
-          <ShieldCheck className="w-3.5 h-3.5 text-[var(--color-teal)]" strokeWidth={1.75} />
-          <span>Air-Gap Safe · Two-Person Audit</span>
-        </div>
+      <div>
+        <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+          Transfers
+        </h1>
+        <p className="text-xs text-[var(--color-muted)] mt-0.5">
+          Quarantine approvals, directional policies, external shares, and identity.
+        </p>
       </div>
 
       {/* 4-Tab Switcher */}
       <div
         role="tablist"
-        aria-label="Cross-Domain Transfers, Quarantine and Access workbench tabs"
-        className="flex flex-wrap items-center gap-1.5 border-b border-[var(--color-rule)] pb-2"
+        aria-label="Transfers workbench tabs"
+        className="g-tabs"
       >
         {tabs.map((tab) => {
-          const Icon = tab.icon;
           const isActive = activeTab === tab.id;
           return (
             <button
@@ -4914,24 +4781,11 @@ export function TransfersPage() {
               role="tab"
               aria-selected={isActive}
               onClick={() => setActiveTab(tab.id)}
-              className={`inline-flex items-center gap-2 px-3 py-2 rounded-[var(--radius-sm)] border text-xs font-semibold transition-colors duration-[var(--dur-short)] cursor-pointer ${
-                isActive
-                  ? 'border-[var(--color-accent)] bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
-                  : 'border-transparent bg-transparent text-[var(--color-ink-2)] hover:bg-[var(--color-paper-3)] hover:text-[var(--color-ink)]'
-              }`}
+              className="g-tab"
             >
-              <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
               <span>{tab.label}</span>
               {tab.count !== undefined && (
-                <span
-                  className={`px-1.5 py-0.25 rounded-[var(--radius-xs)] text-[10px] tabular-nums ${
-                    isActive
-                      ? 'bg-[var(--color-paper-2)]/20 text-[var(--color-accent-ink)]'
-                      : 'bg-[var(--color-paper-inset)] border border-[var(--color-rule)] text-[var(--color-muted)]'
-                  }`}
-                >
-                  {tab.count}
-                </span>
+                <span className="g-tab-count">{tab.count}</span>
               )}
             </button>
           );

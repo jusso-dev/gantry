@@ -7,7 +7,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Tag as TagIcon,
   UserCheck,
   X,
 } from 'lucide-react';
@@ -255,11 +254,11 @@ export function AlertsPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-            Alerts & Triage
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+            Alerts & triage
           </h1>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Investigate escalated detections, vote verdicts, assign priority, and batch-triage alerts.
+            Review escalated detections, verdicts, and alert queues.
           </p>
         </div>
         <button
@@ -275,7 +274,7 @@ export function AlertsPage() {
       {/* Compact Hairline-Divided Alert Telemetry Strip */}
       <div className="g-surface grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)]">
         <div className="md:col-span-2 px-4 py-3">
-          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
+          <div className="text-[11px] font-medium text-[var(--color-muted)]">
             Total
           </div>
           <div className="text-2xl font-bold tabular-nums text-[var(--color-ink)] mt-0.5">
@@ -284,8 +283,8 @@ export function AlertsPage() {
         </div>
 
         <div className="md:col-span-4 px-4 py-3">
-          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
-            By Status
+          <div className="text-[11px] font-medium text-[var(--color-muted)]">
+            By status
           </div>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
             {statusEntries.map(([k, v]) => (
@@ -304,8 +303,8 @@ export function AlertsPage() {
         </div>
 
         <div className="md:col-span-3 px-4 py-3">
-          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
-            By Priority
+          <div className="text-[11px] font-medium text-[var(--color-muted)]">
+            By priority
           </div>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
             {priorityEntries.map(([k, v]) => (
@@ -324,8 +323,8 @@ export function AlertsPage() {
         </div>
 
         <div className="md:col-span-3 px-4 py-3">
-          <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
-            By Verdict
+          <div className="text-[11px] font-medium text-[var(--color-muted)]">
+            By verdict
           </div>
           <div className="flex flex-wrap gap-1.5 mt-1.5">
             {verdictEntries.map(([k, v]) => (
@@ -485,7 +484,7 @@ export function AlertsPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-3 py-2.5 w-9">
                   <input
                     type="checkbox"
@@ -496,7 +495,7 @@ export function AlertsPage() {
                   />
                 </th>
                 <th className="px-3 py-2.5 font-medium">Verdict</th>
-                <th className="px-3 py-2.5 font-medium">Sample & Labels</th>
+                <th className="px-3 py-2.5 font-medium">Sample & labels</th>
                 <th className="px-3 py-2.5 font-medium">Priority</th>
                 <th className="px-3 py-2.5 font-medium">Status</th>
                 <th className="px-3 py-2.5 font-medium">Owner</th>
@@ -624,7 +623,7 @@ export function AlertsPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
+                  <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
                     Status
                   </label>
                   <select
@@ -642,7 +641,7 @@ export function AlertsPage() {
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
+                  <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
                     Priority
                   </label>
                   <select
@@ -662,8 +661,8 @@ export function AlertsPage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
-                <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mr-auto">
-                  Analyst Verdict Vote
+                <span className="text-[11px] font-medium text-[var(--color-muted)] mr-auto">
+                  Analyst verdict vote
                 </span>
                 <button
                   type="button"
@@ -686,8 +685,7 @@ export function AlertsPage() {
 
             {/* Section 2: Labels */}
             <section className="py-5 space-y-2.5">
-              <h3 className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)] flex items-center gap-1.5">
-                <TagIcon className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+              <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
                 Labels
               </h3>
               {(activeAlert.labels ?? []).length > 0 && (
@@ -733,13 +731,13 @@ export function AlertsPage() {
 
             {/* Section 3: File Hashes & Info */}
             <section className="py-5 space-y-2.5">
-              <h3 className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
-                File Hashes & Metadata
+              <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                File hashes & metadata
               </h3>
               <div className="g-surface-inset divide-y divide-[var(--color-rule)]">
                 <div className="flex items-center justify-between gap-2 px-3 py-2">
-                  <span className="text-[10px] font-semibold uppercase text-[var(--color-muted)]">
-                    Type / Size
+                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
+                    Type / size
                   </span>
                   <span className="text-[11px] font-medium tabular-nums text-[var(--color-ink)]">
                     {activeAlert.file?.file_type || activeAlert.file?.type || 'unknown'} ·{' '}
@@ -766,8 +764,8 @@ export function AlertsPage() {
             {/* Section 4: Attribution / YARA / ATT&CK / Heuristics / Behaviors / Network */}
             {activeAlert.al && (
               <section className="py-5 space-y-3">
-                <h3 className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
-                  Indicators & Detections
+                <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                  Indicators & detections
                 </h3>
                 {(
                   [
@@ -865,8 +863,8 @@ export function AlertsPage() {
 
             {/* Section 5: Event Audit Log */}
             <section className="pt-5 space-y-2.5">
-              <h3 className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
-                Event Audit Log
+              <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Event audit log
               </h3>
               {activeAlert.events && activeAlert.events.length > 0 ? (
                 <ol className="space-y-2.5 border-l border-[var(--color-rule-strong)] pl-3.5 ml-1">

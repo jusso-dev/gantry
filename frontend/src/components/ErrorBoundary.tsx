@@ -44,29 +44,25 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     return (
       <div className="min-h-screen flex items-center justify-center bg-[var(--color-paper)] text-[var(--color-ink)] p-4">
         <div className="max-w-lg w-full g-surface overflow-hidden">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
+          <div className="g-panel-header">
             <div className="flex items-center gap-2">
               <AlertTriangle
                 className="w-4 h-4 text-[var(--verdict-critical)] shrink-0"
                 strokeWidth={1.75}
               />
-              <span className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Workbench Runtime Error
+              <span className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Runtime error
               </span>
             </div>
-            <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[10px] font-semibold uppercase text-[var(--verdict-critical)]">
-              Recovered
-            </span>
           </div>
 
           <div className="p-5 space-y-4">
             <div className="space-y-1.5">
-              <h1 className="text-base font-bold text-[var(--color-ink)]">
-                This console view encountered an error
+              <h1 className="text-[15px] font-semibold text-[var(--color-ink)]">
+                This view encountered an error
               </h1>
               <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">
-                Gantry isolated the rendering fault to prevent data loss. Reload the page or return
-                to the dashboard to continue operating.
+                Reload the page or return to the overview to continue.
               </p>
             </div>
 

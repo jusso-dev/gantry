@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, RefreshCw, Search, ShieldBan, ShieldCheck, Trash2 } from 'lucide-react';
+import { Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { listApi } from '../api/client';
 import type { ListEntry } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
@@ -131,22 +131,15 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          {isBadlist ? (
-            <ShieldBan className="w-5 h-5 text-[var(--verdict-critical)] shrink-0" strokeWidth={1.75} />
-          ) : (
-            <ShieldCheck className="w-5 h-5 text-[var(--verdict-safe)] shrink-0" strokeWidth={1.75} />
-          )}
-          <div>
-            <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-              {title}
-            </h1>
-            <p className="text-xs text-[var(--color-muted)] mt-0.5">
-              {isBadlist
-                ? 'Known-malicious hashes and IOC tags that trigger immediate malicious verdicts.'
-                : 'Known-benign hashes and IOC tags that suppress false positives and short-circuit scans.'}
-            </p>
-          </div>
+        <div>
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+            {title}
+          </h1>
+          <p className="text-xs text-[var(--color-muted)] mt-0.5">
+            {isBadlist
+              ? 'Known-malicious hashes and IOCs triggering immediate malicious verdicts.'
+              : 'Known-benign hashes and IOCs suppressing false positives.'}
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -188,11 +181,11 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">Enabled</th>
                 <th className="px-4 py-2.5 font-medium">Type</th>
-                <th className="px-4 py-2.5 font-medium">Indicator (Hash / Tag)</th>
-                <th className="px-4 py-2.5 font-medium">Sources & Reason</th>
+                <th className="px-4 py-2.5 font-medium">Indicator (hash / tag)</th>
+                <th className="px-4 py-2.5 font-medium">Sources & reason</th>
                 <th className="px-4 py-2.5 font-medium text-right">Added</th>
                 <th className="px-4 py-2.5 font-medium text-right">Actions</th>
               </tr>
@@ -302,28 +295,24 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
         }
       >
         <div className="space-y-3.5 text-xs">
-          <div className="grid grid-cols-2 border-b border-[var(--color-rule)]">
+          <div role="tablist" aria-label="Entry type" className="g-tabs">
             <button
               type="button"
+              role="tab"
+              aria-selected={entryType === 'file'}
               onClick={() => setEntryType('file')}
-              className={`py-2 text-xs font-medium border-b-2 -mb-px cursor-pointer transition-colors duration-[140ms] ${
-                entryType === 'file'
-                  ? 'border-[var(--color-accent)] text-[var(--color-ink)] font-semibold'
-                  : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
-              }`}
+              className="g-tab flex-1 justify-center"
             >
-              File Hash
+              File hash
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={entryType === 'tag'}
               onClick={() => setEntryType('tag')}
-              className={`py-2 text-xs font-medium border-b-2 -mb-px cursor-pointer transition-colors duration-[140ms] ${
-                entryType === 'tag'
-                  ? 'border-[var(--color-accent)] text-[var(--color-ink)] font-semibold'
-                  : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
-              }`}
+              className="g-tab flex-1 justify-center"
             >
-              IOC Tag
+              IOC tag
             </button>
           </div>
 

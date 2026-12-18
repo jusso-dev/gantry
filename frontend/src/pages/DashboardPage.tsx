@@ -117,7 +117,7 @@ export function DashboardPage() {
       to: '/submissions',
     },
     {
-      label: 'Active Alerts',
+      label: 'Active alerts',
       value: status?.counts?.alerts ?? status?.counts?.alert ?? alerts.length,
       tone:
         (status?.counts?.alerts ?? status?.counts?.alert ?? alerts.length) > 0
@@ -138,7 +138,7 @@ export function DashboardPage() {
       to: '/manage/services',
     },
     {
-      label: 'Stored Files',
+      label: 'Stored files',
       value: status?.counts?.files ?? status?.counts?.file ?? 0,
       suffix: status ? bytesToSize(status.storage_bytes) : undefined,
       to: '/status',
@@ -155,11 +155,11 @@ export function DashboardPage() {
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight text-[var(--color-ink)] leading-tight">
-            Operations
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
+            Overview
           </h1>
-          <p className="text-xs text-[var(--color-muted)] mt-1">
-            Real-time file triage telemetry, threat queues, and quick intake.
+          <p className="text-xs text-[var(--color-muted)] mt-0.5">
+            Recent triage activity, active alerts, and quick intake.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -195,7 +195,7 @@ export function DashboardPage() {
               </div>
               <div className="mt-1.5 flex items-baseline gap-1.5 min-w-0">
                 <span
-                  className="text-2xl font-bold tabular-nums leading-none tracking-tight"
+                  className="text-2xl font-semibold tabular-nums leading-none tracking-[-0.02em]"
                   style={{
                     fontFamily: 'var(--font-display)',
                     color: cell.tone ?? 'var(--color-ink)',
@@ -221,11 +221,11 @@ export function DashboardPage() {
           <section className="g-surface overflow-hidden">
             <div className="g-panel-header">
               <div className="flex items-center gap-2 min-w-0">
-                <h2 className="text-sm font-semibold text-[var(--color-ink)] truncate">
-                  Recent Submissions
+                <h2 className="text-[13px] font-semibold text-[var(--color-ink)] truncate">
+                  Recent submissions
                 </h2>
-                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
-                  ({totalAnalyzed})
+                <span className="text-xs tabular-nums text-[var(--color-muted)]">
+                  {totalAnalyzed}
                 </span>
               </div>
               <Link
@@ -238,7 +238,7 @@ export function DashboardPage() {
             </div>
 
             {/* Integrated Compact Verdict Distribution Strip */}
-            <div className="px-4 py-2.5 border-b border-[var(--color-rule)] bg-[var(--color-paper-inset)] space-y-2">
+            <div className="px-4 py-2.5 border-b border-[var(--color-rule)] space-y-2">
               <div
                 className="flex h-1.5 w-full overflow-hidden rounded-[2px] bg-[var(--color-paper-3)]"
                 role="img"
@@ -277,7 +277,7 @@ export function DashboardPage() {
                     );
                   })}
                 </div>
-                <span className="text-[10px] uppercase tracking-wider">
+                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                   Last {totalAnalyzed}
                 </span>
               </div>
@@ -286,7 +286,7 @@ export function DashboardPage() {
             {/* Submissions Ledger Table */}
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-left border-collapse">
-                <thead className="border-b border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] uppercase tracking-wider text-[var(--color-muted)]">
+                <thead className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                   <tr>
                     <th className="px-4 py-2 font-medium">Verdict</th>
                     <th className="px-4 py-2 font-medium">Description</th>
@@ -330,7 +330,7 @@ export function DashboardPage() {
                         colSpan={5}
                         className="px-4 py-10 text-center text-xs text-[var(--color-muted)]"
                       >
-                        No submissions yet. Drop a file on the intake strip to begin analysis.
+                        No submissions yet. Drop a file in Quick scan to begin.
                       </td>
                     </tr>
                   )}
@@ -343,10 +343,10 @@ export function DashboardPage() {
           <section className="g-surface overflow-hidden">
             <div className="g-panel-header">
               <div className="flex items-center gap-2">
-                <h2 className="text-sm font-semibold text-[var(--color-ink)]">
-                  Pipeline Services
+                <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                  Pipeline services
                 </h2>
-                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
+                <span className="text-xs tabular-nums text-[var(--color-muted)]">
                   {enabledServices}/{services.length} active
                 </span>
               </div>
@@ -357,12 +357,12 @@ export function DashboardPage() {
                 Manage services
               </Link>
             </div>
-            <div className="p-3 flex flex-wrap gap-1.5">
+            <div className="p-3.5 flex flex-wrap gap-2">
               {services.map((svc) => (
                 <Link
                   key={svc.name}
                   to="/manage/services"
-                  className="inline-flex items-center gap-2 px-2.5 py-1 rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] hover:border-[var(--color-rule-strong)] text-xs transition-colors"
+                  className="inline-flex items-center gap-2 px-2.5 py-1 rounded-[var(--radius-sm)] border border-[var(--color-rule)] hover:border-[var(--color-rule-strong)] text-xs transition-colors"
                 >
                   <span
                     className="w-1.5 h-1.5 rounded-full shrink-0"
@@ -381,7 +381,7 @@ export function DashboardPage() {
                   >
                     {svc.name}
                   </span>
-                  <span className="text-[10px] font-medium uppercase text-[var(--color-muted)]">
+                  <span className="text-[11px] text-[var(--color-muted)]">
                     {svc.stage}
                   </span>
                 </Link>
@@ -401,11 +401,11 @@ export function DashboardPage() {
           <section className="g-surface overflow-hidden">
             <div className="g-panel-header">
               <div className="flex items-center gap-2">
-                <h2 className="text-sm font-semibold text-[var(--color-ink)]">
-                  Active Alerts
+                <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                  Active alerts
                 </h2>
-                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
-                  ({alerts.length})
+                <span className="text-xs tabular-nums text-[var(--color-muted)]">
+                  {alerts.length}
                 </span>
               </div>
               <Link
@@ -432,10 +432,10 @@ export function DashboardPage() {
                       <VerdictBadge score={score} compact className="shrink-0" />
                     </div>
                     <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--color-muted)]">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
                         <ClassificationBadge classification={al.classification} size="xs" />
                         {al.priority && (
-                          <span className="px-1.5 py-0.5 rounded-[2px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] font-medium uppercase text-[var(--color-ink-2)]">
+                          <span className="text-[11px] text-[var(--color-muted)]">
                             {al.priority}
                           </span>
                         )}
@@ -455,56 +455,12 @@ export function DashboardPage() {
             </div>
           </section>
 
-          {/* Dangerzone-Inspired Compact Drop-to-Scan Intake Strip */}
-          <section
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragOver(true);
-            }}
-            onDragLeave={() => setDragOver(false)}
-            onDrop={handleDrop}
-            aria-label="Quick file scan intake"
-            className="rounded-[6px] border p-4 transition-[background-color,border-color] duration-150"
-            style={{
-              backgroundColor: dragOver ? 'var(--color-accent-soft)' : 'var(--color-paper-2)',
-              borderColor: dragOver ? 'var(--color-accent)' : 'var(--color-rule)',
-            }}
-          >
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => void quickUpload(e.target.files)}
-            />
-            <div className="flex items-center gap-2">
-              {uploading ? (
-                <Loader2
-                  className="w-4 h-4 animate-spin shrink-0"
-                  style={{ color: 'var(--color-accent)' }}
-                />
-              ) : (
-                <Upload
-                  className="w-4 h-4 shrink-0"
-                  style={{ color: 'var(--color-accent)' }}
-                />
-              )}
-              <h2 className="text-sm font-semibold text-[var(--color-ink)]">
-                {uploading ? 'Submitting sample…' : 'Drop to scan'}
+          {/* Compact Drop-to-Scan Intake */}
+          <section className="g-surface overflow-hidden" aria-label="Quick file scan intake">
+            <div className="g-panel-header">
+              <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Quick scan
               </h2>
-            </div>
-            <p className="text-xs text-[var(--color-ink-2)] mt-1.5">
-              Drop files onto this panel for immediate automated inspection and CDR preview.
-            </p>
-            <div className="mt-3 pt-3 border-t border-[var(--color-rule)] flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                disabled={uploading}
-                onClick={() => fileInputRef.current?.click()}
-                className="g-btn-secondary h-8"
-              >
-                Choose file
-              </button>
               <Link
                 to="/submit"
                 className="inline-flex items-center gap-1 text-xs font-medium text-[var(--color-ink-2)] hover:text-[var(--color-ink)] transition-colors whitespace-nowrap"
@@ -512,6 +468,50 @@ export function DashboardPage() {
                 Advanced options
                 <ArrowRight className="w-3.5 h-3.5" />
               </Link>
+            </div>
+            <div className="p-4">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => void quickUpload(e.target.files)}
+              />
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={handleDrop}
+                className={`rounded-[var(--radius-sm)] border border-dashed px-4 py-5 text-center transition-[background-color,border-color] duration-[var(--dur-short)] ${
+                  dragOver
+                    ? 'border-[var(--color-focus)] bg-[var(--color-accent-soft)]'
+                    : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] hover:border-[var(--color-muted)]'
+                }`}
+              >
+                {uploading ? (
+                  <Loader2 className="w-4 h-4 mx-auto animate-spin text-[var(--color-muted)]" />
+                ) : (
+                  <Upload className="w-4 h-4 mx-auto text-[var(--color-muted)]" />
+                )}
+                <p className="text-xs font-medium text-[var(--color-ink)] mt-2">
+                  {uploading ? 'Submitting sample…' : 'Drop files here to scan immediately'}
+                </p>
+                <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
+                  Runs automated inspection and CDR preview.
+                </p>
+                <div className="mt-3">
+                  <button
+                    type="button"
+                    disabled={uploading}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="g-btn-secondary h-8"
+                  >
+                    Choose file
+                  </button>
+                </div>
+              </div>
             </div>
           </section>
         </div>

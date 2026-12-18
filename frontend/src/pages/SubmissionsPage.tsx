@@ -116,11 +116,11 @@ export function SubmissionsPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-2xl font-bold tracking-tight text-[var(--color-ink)] leading-tight">
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
             Submissions
           </h1>
           <p className="text-xs tabular-nums text-[var(--color-muted)] mt-1">
-            {total.toLocaleString()} total submissions recorded
+            {total.toLocaleString()} submissions
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -187,11 +187,11 @@ export function SubmissionsPage() {
 
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
-            <thead className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-wider text-[var(--color-muted)]">
+            <thead className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
               <tr>
                 <th className="px-4 py-2.5 font-medium">Verdict</th>
                 <th className="px-4 py-2.5 font-medium">Score</th>
-                <th className="px-4 py-2.5 font-medium">Description / Sample</th>
+                <th className="px-4 py-2.5 font-medium">Description / sample</th>
                 <th className="px-4 py-2.5 font-medium text-right">Files</th>
                 <th className="px-4 py-2.5 font-medium">Classification</th>
                 <th className="px-4 py-2.5 font-medium">State</th>
@@ -275,7 +275,7 @@ export function SubmissionsPage() {
         </div>
 
         {/* Pagination Footer */}
-        <div className="flex items-center justify-between px-4 py-2.5 border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-xs">
+        <div className="flex items-center justify-between px-4 py-2.5 border-t border-[var(--color-rule)] text-xs">
           <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
             Page <span className="text-[var(--color-ink)] font-semibold">{currentPage}</span> of{' '}
             <span className="text-[var(--color-ink)] font-semibold">{totalPages}</span> ({total.toLocaleString()} total)

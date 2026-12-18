@@ -136,11 +136,11 @@ export function WorkflowsPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-            Alert Triage Workflows
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+            Alert triage workflows
           </h1>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Automated alert labeling, prioritization, and status rules — with one-click retroactive execution.
+            Automated alert labeling, priority, status, and retroactive runs.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -167,12 +167,12 @@ export function WorkflowsPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                <th className="px-4 py-2.5 font-medium">Name & Query</th>
-                <th className="px-4 py-2.5 font-medium">Actions Applied</th>
+              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                <th className="px-4 py-2.5 font-medium">Name & query</th>
+                <th className="px-4 py-2.5 font-medium">Actions applied</th>
                 <th className="px-4 py-2.5 font-medium">State</th>
                 <th className="px-4 py-2.5 font-medium text-right">Hits</th>
-                <th className="px-4 py-2.5 font-medium text-right">Last Seen</th>
+                <th className="px-4 py-2.5 font-medium text-right">Last seen</th>
                 <th className="px-4 py-2.5 font-medium text-right">Controls</th>
               </tr>
             </thead>

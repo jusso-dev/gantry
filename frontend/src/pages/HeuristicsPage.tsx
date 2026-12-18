@@ -43,11 +43,11 @@ export function HeuristicsPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-            Detection Heuristics
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+            Detection heuristics
           </h1>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Scoring rules, caps, MITRE ATT&CK mappings, and hit statistics across all registered services.
+            Scoring rules, caps, ATT&CK mappings, and hit counts.
           </p>
         </div>
         <button
@@ -80,10 +80,10 @@ export function HeuristicsPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">ID</th>
                 <th className="px-4 py-2.5 font-medium">Service</th>
-                <th className="px-4 py-2.5 font-medium">Name & Description</th>
+                <th className="px-4 py-2.5 font-medium">Name & description</th>
                 <th className="px-4 py-2.5 font-medium">Score</th>
                 <th className="px-4 py-2.5 font-medium text-right">Max</th>
                 <th className="px-4 py-2.5 font-medium">ATT&CK</th>

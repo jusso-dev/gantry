@@ -102,11 +102,11 @@ export function ServicesPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-            Analysis Services
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+            Analysis services
           </h1>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Staged DAG execution ledger: FILTER → EXTRACT → CORE → SECONDARY → POST.
+            Staged execution order: FILTER → EXTRACT → CORE → SECONDARY → POST.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -141,13 +141,13 @@ export function ServicesPage() {
         const stageEnabled = group.items.filter((s) => s.enabled).length;
         return (
           <section key={group.stage} className="g-surface overflow-hidden">
-            <div className="g-panel-header bg-[var(--color-paper-inset)]">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="text-[11px] font-semibold uppercase tracking-[0.08em] tabular-nums text-[var(--color-accent)]">
-                  STAGE {group.stageNumber}
+            <div className="g-panel-header">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
+                  Stage {group.stageNumber}
                 </span>
                 <span className="text-[var(--color-rule-strong)]">·</span>
-                <h2 className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--color-ink)]">
+                <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
                   {group.stage}
                 </h2>
               </div>
@@ -167,10 +167,10 @@ export function ServicesPage() {
                   <col className="w-[176px]" />
                 </colgroup>
                 <thead>
-                  <tr className="border-b border-[var(--color-rule)] text-[11px] uppercase tracking-[0.04em] text-[var(--color-muted)]">
+                  <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                     <th className="px-4 py-2.5 font-medium">Service</th>
                     <th className="px-4 py-2.5 font-medium">Description</th>
-                    <th className="px-4 py-2.5 font-medium">Accepts / Timeout</th>
+                    <th className="px-4 py-2.5 font-medium">Accepts / timeout</th>
                     <th className="px-4 py-2.5 font-medium text-right">Runs</th>
                     <th className="px-4 py-2.5 font-medium text-right">Errors</th>
                     <th className="px-4 py-2.5 font-medium text-right">Controls</th>

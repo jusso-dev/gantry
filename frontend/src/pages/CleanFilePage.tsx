@@ -1,24 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  AlertTriangle,
-  Archive,
-  ArrowRight,
   Ban,
   CheckCircle2,
   Code2,
   Download,
-  FileCheck2,
   FileCode,
-  FileText,
-  FolderCheck,
-  Info,
-  Layers,
   Loader2,
   ShieldCheck,
   SlidersHorizontal,
   Upload,
-  Wrench,
   X,
 } from 'lucide-react';
 import { cdrApi } from '../api/client';
@@ -41,16 +32,6 @@ const FALLBACK_POLICIES = ['default', 'strict', 'permissive'];
 
 const ACCEPTED_EXTENSIONS =
   '.docx,.docm,.xlsx,.xlsm,.pptx,.pptm,.dotm,.xltm,.ppsm,.pdf,.html,.htm,.svg,.jpg,.jpeg,.png,.gif,.bmp,.webp,.zip';
-
-const SUPPORTED_FORMAT_TAGS = [
-  'PDF',
-  'DOCX / DOCM',
-  'XLSX / XLSM',
-  'PPTX / PPTM',
-  'HTML / SVG',
-  'JPEG / PNG / GIF / BMP / WebP',
-  'ZIP (Recursive)',
-];
 
 function normalizePolicyList(raw: unknown): CdrPolicy[] {
   if (Array.isArray(raw)) return raw as CdrPolicy[];
@@ -108,87 +89,69 @@ function getOutcomeMeta(outcome: CdrOutcome) {
     case 'sanitised':
       return {
         label: 'Sanitised',
-        headline: 'Active threats stripped & file rebuilt cleanly',
-        badgeClass: 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]',
-        bannerBorder: 'border-[var(--color-teal-rule)]',
-        bannerBg: 'bg-[var(--color-teal-soft)]',
-        iconColor: 'text-[var(--color-teal)]',
-        Icon: ShieldCheck,
+        headline: 'Active content removed and file rebuilt',
+        dotColor: 'var(--color-teal)',
+        textColor: 'text-[var(--color-teal)]',
       };
     case 'clean':
       return {
         label: 'Clean',
-        headline: 'File verified structurally clean — no active threats found',
-        badgeClass: 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]',
-        bannerBorder: 'border-[var(--verdict-safe-rule)]',
-        bannerBg: 'bg-[var(--verdict-safe-bg)]',
-        iconColor: 'text-[var(--verdict-safe)]',
-        Icon: CheckCircle2,
+        headline: 'File verified structurally clean',
+        dotColor: 'var(--verdict-safe)',
+        textColor: 'text-[var(--verdict-safe)]',
       };
     case 'disallowed':
       return {
         label: 'Disallowed',
-        headline: 'File blocked by active CDR policy rules',
-        badgeClass: 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]',
-        bannerBorder: 'border-[var(--verdict-critical-rule)]',
-        bannerBg: 'bg-[var(--verdict-critical-bg)]',
-        iconColor: 'text-[var(--verdict-critical)]',
-        Icon: Ban,
+        headline: 'File blocked by active CDR policy',
+        dotColor: 'var(--verdict-critical)',
+        textColor: 'text-[var(--verdict-critical)]',
       };
     default:
       return {
         label: 'Unsupported',
         headline: 'Format not supported for structural reconstruction',
-        badgeClass:
-          'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]',
-        bannerBorder: 'border-[var(--verdict-suspicious-rule)]',
-        bannerBg: 'bg-[var(--verdict-suspicious-bg)]',
-        iconColor: 'text-[var(--verdict-suspicious)]',
-        Icon: AlertTriangle,
+        dotColor: 'var(--verdict-suspicious)',
+        textColor: 'text-[var(--verdict-suspicious)]',
       };
   }
 }
 
-function getSeverityBadgeClass(severity?: string): string {
+function getSeverityMeta(severity?: string): { dotColor: string; textColor: string } {
   const s = (severity || '').toLowerCase();
   if (s === 'high' || s === 'critical') {
-    return 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]';
+    return { dotColor: 'var(--verdict-critical)', textColor: 'text-[var(--verdict-critical)]' };
   }
   if (s === 'medium' || s === 'warn' || s === 'warning') {
-    return 'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]';
+    return { dotColor: 'var(--verdict-suspicious)', textColor: 'text-[var(--verdict-suspicious)]' };
   }
   if (s === 'low') {
-    return 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]';
+    return { dotColor: 'var(--verdict-info)', textColor: 'text-[var(--verdict-info)]' };
   }
-  return 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]';
+  return { dotColor: 'var(--color-muted)', textColor: 'text-[var(--color-muted)]' };
 }
 
 function ReportItemsTable({
   title,
   subtitle,
-  icon: Icon,
   items,
   emptyText,
 }: {
   title: string;
   subtitle: string;
-  icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
   items: CdrReportItem[];
   emptyText: string;
 }) {
   return (
     <section className="g-surface overflow-hidden">
-      <div className="g-panel-header bg-[var(--color-paper-inset)]">
-        <div className="flex items-center gap-2 min-w-0">
-          <Icon className="w-3.5 h-3.5 text-[var(--color-accent)] shrink-0" strokeWidth={1.75} />
-          <div className="min-w-0">
-            <h3 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-              {title}
-            </h3>
-            <p className="text-[11px] text-[var(--color-muted)]">{subtitle}</p>
-          </div>
+      <div className="g-panel-header">
+        <div className="min-w-0">
+          <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+            {title}
+          </h3>
+          <p className="text-xs text-[var(--color-muted)]">{subtitle}</p>
         </div>
-        <span className="text-[11px] font-semibold tabular-nums px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-ink-2)] shrink-0">
+        <span className="text-xs tabular-nums text-[var(--color-muted)] shrink-0">
           {items.length}
         </span>
       </div>
@@ -197,7 +160,7 @@ function ReportItemsTable({
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2 font-medium whitespace-nowrap">ID</th>
                 <th className="px-4 py-2 font-medium whitespace-nowrap">Code</th>
                 <th className="px-4 py-2 font-medium whitespace-nowrap">Severity</th>
@@ -210,22 +173,23 @@ function ReportItemsTable({
             <tbody className="divide-y divide-[var(--color-rule)]">
               {items.map((item, idx) => {
                 const severity = item.severity || item.risk_level || 'info';
+                const sevMeta = getSeverityMeta(severity);
                 const action = item.action || item.action_taken;
                 const count = item.instance_count ?? item.count;
                 return (
                   <tr key={`${item.item_id ?? ''}-${item.code}-${item.location}-${idx}`} className="g-row-hover">
-                    <td className="px-4 py-2.5 text-[11px] font-semibold tabular-nums text-[var(--color-accent)] whitespace-nowrap">
+                    <td className="px-4 py-2.5 font-mono text-[11px] tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                       {item.item_id !== undefined && item.item_id > 0 ? `#${item.item_id}` : '—'}
                     </td>
-                    <td className="px-4 py-2.5 text-[11px] font-semibold text-[var(--color-ink)] whitespace-nowrap">
+                    <td className="px-4 py-2.5 text-[11px] font-medium text-[var(--color-ink)] whitespace-nowrap">
                       {item.code || '—'}
                     </td>
                     <td className="px-4 py-2.5 whitespace-nowrap">
-                      <span
-                        className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getSeverityBadgeClass(
-                          severity
-                        )}`}
-                      >
+                      <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium capitalize ${sevMeta.textColor}`}>
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: sevMeta.dotColor }}
+                        />
                         {severity}
                       </span>
                     </td>
@@ -238,11 +202,11 @@ function ReportItemsTable({
                     <td className="px-4 py-2.5 text-[var(--color-ink-2)] leading-relaxed">
                       {item.description}
                     </td>
-                    <td className="px-4 py-2.5 text-right text-[11px] font-medium tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
+                    <td className="px-4 py-2.5 text-right text-[11px] tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
                       {count !== undefined ? `×${count}` : '×1'}
                     </td>
-                    <td className="px-4 py-2.5 text-right text-[11px] font-medium text-[var(--color-muted)] whitespace-nowrap">
-                      {action ? <span className="uppercase">{action}</span> : '—'}
+                    <td className="px-4 py-2.5 text-right text-[11px] text-[var(--color-muted)] whitespace-nowrap">
+                      {action ? formatSnakeLabel(action) : '—'}
                     </td>
                   </tr>
                 );
@@ -264,29 +228,18 @@ function ArchiveManifestCard({ manifest }: { manifest: ArchiveManifest }) {
 
   return (
     <section className="g-surface overflow-hidden">
-      <div className="g-panel-header bg-[var(--color-paper-inset)]">
-        <div className="flex items-center gap-2 min-w-0">
-          <FolderCheck className="w-3.5 h-3.5 text-[var(--color-accent)] shrink-0" strokeWidth={1.75} />
-          <div className="min-w-0">
-            <h3 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-              Archive Manifest
-            </h3>
-            <p className="text-[11px] text-[var(--color-muted)]">
-              Reconstructed archive delivery manifest recording rebuilt entries, path normalisations, and blocked members.
-            </p>
-          </div>
+      <div className="g-panel-header">
+        <div className="min-w-0">
+          <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+            Archive manifest
+          </h3>
+          <p className="text-xs text-[var(--color-muted)]">
+            Rebuilt entries, path normalisations, and blocked members.
+          </p>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <span className="text-[11px] font-semibold tabular-nums px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]">
-            {rebuilt.length} rebuilt
-          </span>
-          <span
-            className={`text-[11px] font-semibold tabular-nums px-2 py-0.5 rounded-[var(--radius-xs)] border ${
-              failed.length > 0
-                ? 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]'
-                : 'border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
-            }`}
-          >
+        <div className="flex items-center gap-3 text-xs tabular-nums shrink-0">
+          <span className="text-[var(--color-muted)]">{rebuilt.length} rebuilt</span>
+          <span className={failed.length > 0 ? 'text-[var(--verdict-critical)] font-medium' : 'text-[var(--color-muted)]'}>
             {failed.length} failed
           </span>
         </div>
@@ -300,8 +253,8 @@ function ArchiveManifestCard({ manifest }: { manifest: ArchiveManifest }) {
         <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-[var(--color-rule)]">
           {/* Rebuilt Entries */}
           <div className="min-w-0">
-            <div className="px-4 py-2 border-b border-[var(--color-rule)] bg-[var(--color-paper-2)] flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-              <span>Rebuilt Entries</span>
+            <div className="px-4 py-2 border-b border-[var(--color-rule)] flex items-center justify-between text-[11px] font-medium text-[var(--color-muted)]">
+              <span>Rebuilt entries</span>
               <span className="tabular-nums">{rebuilt.length}</span>
             </div>
             {rebuilt.length > 0 ? (
@@ -316,18 +269,14 @@ function ArchiveManifestCard({ manifest }: { manifest: ArchiveManifest }) {
                         <span className="font-medium text-[var(--color-ink)] truncate" title={name}>
                           {name}
                         </span>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {entry.file_type && (
-                            <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[10px] text-[var(--color-muted)]">
-                              {entry.file_type}
-                            </span>
-                          )}
+                        <div className="flex items-center gap-2 shrink-0 text-[11px] text-[var(--color-muted)]">
+                          {entry.file_type && <span>{entry.file_type}</span>}
                           {typeof entry.sanitized_size === 'number' ? (
-                            <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
+                            <span className="tabular-nums">
                               {bytesToSize(entry.sanitized_size)}
                             </span>
                           ) : typeof entry.size === 'number' ? (
-                            <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
+                            <span className="tabular-nums">
                               {bytesToSize(entry.size)}
                             </span>
                           ) : null}
@@ -335,11 +284,9 @@ function ArchiveManifestCard({ manifest }: { manifest: ArchiveManifest }) {
                       </div>
                       {renamed && orig && (
                         <div className="flex items-center gap-1.5 text-[11px] text-[var(--verdict-suspicious)]">
-                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[10px] font-semibold uppercase shrink-0">
-                            Path Normalised
-                          </span>
-                          <span className="truncate" title={orig}>
-                            Original: {orig}
+                          <span className="font-medium shrink-0">Path normalised:</span>
+                          <span className="truncate text-[var(--color-muted)]" title={orig}>
+                            {orig}
                           </span>
                         </div>
                       )}
@@ -356,8 +303,8 @@ function ArchiveManifestCard({ manifest }: { manifest: ArchiveManifest }) {
 
           {/* Failed / Blocked Entries */}
           <div className="min-w-0">
-            <div className="px-4 py-2 border-b border-[var(--color-rule)] bg-[var(--color-paper-2)] flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-              <span>Failed / Disallowed Entries</span>
+            <div className="px-4 py-2 border-b border-[var(--color-rule)] flex items-center justify-between text-[11px] font-medium text-[var(--color-muted)]">
+              <span>Failed or disallowed entries</span>
               <span className="tabular-nums">{failed.length}</span>
             </div>
             {failed.length > 0 ? (
@@ -373,7 +320,11 @@ function ArchiveManifestCard({ manifest }: { manifest: ArchiveManifest }) {
                           {name}
                         </span>
                         {entry.outcome && (
-                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] text-[10px] font-semibold uppercase shrink-0">
+                          <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--verdict-critical)] shrink-0 capitalize">
+                            <span
+                              className="w-1.5 h-1.5 rounded-full shrink-0"
+                              style={{ backgroundColor: 'var(--verdict-critical)' }}
+                            />
                             {entry.outcome}
                           </span>
                         )}
@@ -412,19 +363,16 @@ function ArchiveManifestCard({ manifest }: { manifest: ArchiveManifest }) {
 function ArchiveMembersTable({ members }: { members: ArchiveMemberReport[] }) {
   return (
     <section className="g-surface overflow-hidden">
-      <div className="g-panel-header bg-[var(--color-paper-inset)]">
-        <div className="flex items-center gap-2">
-          <Archive className="w-3.5 h-3.5 text-[var(--color-teal)]" strokeWidth={1.75} />
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-              Archive Members Breakdown
-            </h3>
-            <p className="text-[11px] text-[var(--color-muted)]">
-              Recursive Content Disarm &amp; Reconstruction results for each member inside the archive.
-            </p>
-          </div>
+      <div className="g-panel-header">
+        <div className="min-w-0">
+          <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+            Archive members
+          </h3>
+          <p className="text-xs text-[var(--color-muted)]">
+            Recursive reconstruction results per archive entry.
+          </p>
         </div>
-        <span className="text-[11px] font-semibold tabular-nums px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-ink-2)]">
+        <span className="text-xs tabular-nums text-[var(--color-muted)] shrink-0">
           {members.length} files
         </span>
       </div>
@@ -432,12 +380,12 @@ function ArchiveMembersTable({ members }: { members: ArchiveMemberReport[] }) {
       <div className="overflow-x-auto">
         <table className="w-full text-xs text-left border-collapse">
           <thead>
-            <tr className="border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
-              <th className="px-4 py-2 font-medium">Member Path</th>
-              <th className="px-4 py-2 font-medium">Engine / Type</th>
+            <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+              <th className="px-4 py-2 font-medium">Member path</th>
+              <th className="px-4 py-2 font-medium">Engine / type</th>
               <th className="px-4 py-2 font-medium">Outcome</th>
-              <th className="px-4 py-2 font-medium text-right">Size (Orig → Clean)</th>
-              <th className="px-4 py-2 font-medium text-right">Sanitised / Issues</th>
+              <th className="px-4 py-2 font-medium text-right">Size (orig → clean)</th>
+              <th className="px-4 py-2 font-medium text-right">Sanitised / issues</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--color-rule)]">
@@ -458,13 +406,15 @@ function ArchiveMembersTable({ members }: { members: ArchiveMemberReport[] }) {
                     {m.engine || m.file_type || m.mime || '—'}
                   </td>
                   <td className="px-4 py-2.5 whitespace-nowrap">
-                    <span
-                      className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${meta.badgeClass}`}
-                    >
+                    <span className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${meta.textColor}`}>
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: meta.dotColor }}
+                      />
                       {meta.label}
                     </span>
                     {m.action_taken && (
-                      <span className="ml-2 text-[10px] text-[var(--color-muted)]">
+                      <span className="ml-2 text-[11px] text-[var(--color-muted)]">
                         {m.action_taken}
                       </span>
                     )}
@@ -473,11 +423,11 @@ function ArchiveMembersTable({ members }: { members: ArchiveMemberReport[] }) {
                     {bytesToSize(m.original_size)} → {bytesToSize(m.sanitized_size)}
                   </td>
                   <td className="px-4 py-2.5 text-right text-[11px] tabular-nums whitespace-nowrap">
-                    <span className={sanCount > 0 ? 'text-[var(--color-teal)] font-semibold' : 'text-[var(--color-muted)]'}>
+                    <span className={sanCount > 0 ? 'text-[var(--color-teal)] font-medium' : 'text-[var(--color-muted)]'}>
                       {sanCount}
                     </span>
                     <span className="text-[var(--color-rule-strong)] mx-1">/</span>
-                    <span className={issCount > 0 ? 'text-[var(--verdict-critical)] font-semibold' : 'text-[var(--color-muted)]'}>
+                    <span className={issCount > 0 ? 'text-[var(--verdict-critical)] font-medium' : 'text-[var(--color-muted)]'}>
                       {issCount}
                     </span>
                   </td>
@@ -609,10 +559,10 @@ export function CleanFilePage() {
   const reportFilename = report?.filename || report?.original_filename || 'cdr';
 
   const pipelineStages = [
-    { key: 'inspect', label: 'Inspect', detail: 'Parse binary structure & format' },
-    { key: 'sanitise', label: 'Sanitise', detail: 'Apply policy & strip active threats' },
-    { key: 'rebuild', label: 'Rebuild', detail: 'Reconstruct clean specification tree' },
-    { key: 'deliver', label: 'Deliver', detail: 'Emit verified file & XML/JSON ledger' },
+    { key: 'inspect', label: 'Inspect', detail: 'Parse structure & format' },
+    { key: 'sanitise', label: 'Sanitise', detail: 'Apply policy rules' },
+    { key: 'rebuild', label: 'Rebuild', detail: 'Reconstruct clean output' },
+    { key: 'deliver', label: 'Deliver', detail: 'Emit file & audit ledger' },
   ];
 
   const getStageState = (idx: number): 'idle' | 'active' | 'done' | 'blocked' => {
@@ -651,43 +601,35 @@ export function CleanFilePage() {
   return (
     <div className="space-y-5">
       {/* Page Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-              Clean File
-            </h1>
-            <span className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-teal)]">
-              Zero-Trust CDR
-            </span>
-          </div>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
+            Clean file
+          </h1>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Deconstruct untrusted files to their clean structural specification, strip active threats per policy, and rebuild safe copies in milliseconds.
+            Strip active content and rebuild files by policy.
           </p>
         </div>
 
-        <Link to="/manage/policies" className="g-btn-secondary">
+        <Link to="/manage/policies" className="g-btn-secondary shrink-0">
           <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} />
-          Manage CDR Policies
+          Manage policies
         </Link>
       </div>
 
-      {/* Zero-Trust File Drop Workbench */}
+      {/* File Sanitization Workbench */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <FileCheck2 className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-              Zero-Trust File Drop
-            </h2>
-          </div>
+        <div className="g-panel-header flex-wrap">
+          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+            File sanitization
+          </h2>
 
           <div className="flex flex-wrap items-center gap-2">
             <label
               htmlFor="cdr-policy-select"
-              className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]"
+              className="text-xs font-medium text-[var(--color-muted)]"
             >
-              Active Policy
+              Policy
             </label>
             <select
               id="cdr-policy-select"
@@ -706,18 +648,15 @@ export function CleanFilePage() {
 
         <div className="p-4 lg:p-5 space-y-4">
           {selectedPolicyObj?.description && (
-            <div className="flex items-center justify-between gap-3 px-3 py-2 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-xs">
-              <div className="flex items-center gap-2 min-w-0">
-                <Info className="w-3.5 h-3.5 text-[var(--color-accent)] shrink-0" strokeWidth={1.75} />
-                <span className="text-[var(--color-ink-2)] truncate">
-                  <span className="font-semibold text-[var(--color-ink)]">{selectedPolicyObj.name}</span>
-                  {' — '}
-                  {selectedPolicyObj.description}
-                </span>
-              </div>
+            <div className="flex items-center justify-between gap-3 pb-3 border-b border-[var(--color-rule)] text-xs">
+              <span className="text-[var(--color-ink-2)] truncate">
+                <span className="font-medium text-[var(--color-ink)]">{selectedPolicyObj.name}</span>
+                {' — '}
+                {selectedPolicyObj.description}
+              </span>
               <Link
                 to={`/manage/policies?policy=${encodeURIComponent(selectedPolicyObj.name)}`}
-                className="text-[11px] font-medium text-[var(--color-accent)] hover:underline whitespace-nowrap shrink-0"
+                className="text-xs font-medium text-[var(--color-link)] hover:underline whitespace-nowrap shrink-0"
               >
                 Inspect rules
               </Link>
@@ -741,10 +680,10 @@ export function CleanFilePage() {
                 fileInputRef.current?.click();
               }
             }}
-            className={`rounded-[var(--radius-md)] border border-dashed px-6 py-8 text-center cursor-pointer transition-[background-color,border-color] duration-[var(--dur-short)] ${
+            className={`rounded-[var(--radius-sm)] border border-dashed px-6 py-7 text-center cursor-pointer transition-[background-color,border-color] duration-[var(--dur-short)] ${
               dragActive
-                ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)]'
-                : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] hover:border-[var(--color-accent)] hover:bg-[var(--color-paper-3)]'
+                ? 'border-[var(--color-focus)] bg-[var(--color-accent-soft)]'
+                : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] hover:border-[var(--color-muted)]'
             }`}
           >
             <input
@@ -755,13 +694,11 @@ export function CleanFilePage() {
               onChange={(e) => handleFilePick(e.target.files?.[0] ?? null)}
             />
 
-            <div className="mx-auto w-10 h-10 rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] flex items-center justify-center mb-3">
-              <Upload className="w-5 h-5 text-[var(--color-accent)]" strokeWidth={1.6} />
-            </div>
+            <Upload className="w-5 h-5 mx-auto text-[var(--color-muted)] mb-2.5" strokeWidth={1.6} />
 
             {selectedFile ? (
               <div className="space-y-1">
-                <div className="text-sm font-semibold text-[var(--color-ink)] break-all">
+                <div className="text-sm font-medium text-[var(--color-ink)] break-all">
                   {selectedFile.name}
                 </div>
                 <div className="text-xs tabular-nums text-[var(--color-muted)]">
@@ -770,25 +707,14 @@ export function CleanFilePage() {
               </div>
             ) : (
               <div className="space-y-1">
-                <p className="text-sm font-semibold text-[var(--color-ink)]">
-                  Drop an untrusted file here, or click to browse
+                <p className="text-sm font-medium text-[var(--color-ink)]">
+                  Drop a file here, or click to browse
                 </p>
                 <p className="text-xs text-[var(--color-muted)]">
-                  Files are structurally rebuilt in memory using the active Zero-Trust CDR policy — never executed.
+                  PDF, Office documents, HTML, SVG, images, and ZIP archives.
                 </p>
               </div>
             )}
-
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">
-              {SUPPORTED_FORMAT_TAGS.map((tag) => (
-                <span
-                  key={tag}
-                  className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[10px] font-medium text-[var(--color-ink-2)]"
-                >
-                  {tag}
-                </span>
-              ))}
-            </div>
           </div>
 
           {/* Action Row */}
@@ -796,11 +722,11 @@ export function CleanFilePage() {
             <div className="text-xs text-[var(--color-muted)]">
               {selectedFile ? (
                 <span>
-                  Ready to run <span className="font-semibold text-[var(--color-ink)]">{selectedPolicy}</span> policy on{' '}
+                  Ready to apply <span className="font-medium text-[var(--color-ink)]">{selectedPolicy}</span> policy to{' '}
                   <span className="font-medium text-[var(--color-ink)]">{selectedFile.name}</span>.
                 </span>
               ) : (
-                <span>Select any Office document, PDF, HTML, SVG, JPEG, PNG, GIF, BMP, WebP, or ZIP archive.</span>
+                <span>Select a file to rebuild with the active policy.</span>
               )}
             </div>
 
@@ -829,18 +755,18 @@ export function CleanFilePage() {
                 className="g-btn-primary"
               >
                 {processing ? (
-                  <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} />
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
                 ) : (
-                  <ShieldCheck className="w-4 h-4" strokeWidth={1.75} />
+                  <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
                 )}
-                {processing ? 'Rebuilding…' : 'Clean & Rebuild'}
+                {processing ? 'Rebuilding…' : 'Clean & rebuild'}
               </button>
             </div>
           </div>
         </div>
 
         {/* 4-Stage CDR Pipeline Indicator */}
-        <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-2)]">
+        <div className="border-t border-[var(--color-rule)]">
           <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[var(--color-rule)]">
             {pipelineStages.map((stage, idx) => {
               const state = getStageState(idx);
@@ -848,34 +774,29 @@ export function CleanFilePage() {
                 <div key={stage.key} className="px-4 py-3 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span
-                      className={`w-6 h-6 rounded-[var(--radius-xs)] border text-[11px] font-semibold flex items-center justify-center shrink-0 tabular-nums ${
+                      className={`w-5 h-5 rounded-full border text-[11px] font-medium flex items-center justify-center shrink-0 tabular-nums ${
                         state === 'done'
                           ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
                           : state === 'active'
-                            ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-accent)]'
+                            ? 'border-[var(--color-focus)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
                             : state === 'blocked'
                               ? 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]'
-                              : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]'
+                              : 'border-[var(--color-rule)] text-[var(--color-muted)]'
                       }`}
                     >
                       {state === 'done' ? (
-                        <CheckCircle2 className="w-3.5 h-3.5" strokeWidth={2} />
+                        <CheckCircle2 className="w-3 h-3" strokeWidth={2} />
                       ) : state === 'active' ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={2} />
+                        <Loader2 className="w-3 h-3 animate-spin" strokeWidth={2} />
                       ) : state === 'blocked' ? (
-                        <Ban className="w-3.5 h-3.5" strokeWidth={2} />
+                        <Ban className="w-3 h-3" strokeWidth={2} />
                       ) : (
                         idx + 1
                       )}
                     </span>
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-semibold text-[var(--color-ink)]">
-                          {stage.label}
-                        </span>
-                        {idx < pipelineStages.length - 1 && (
-                          <ArrowRight className="w-3 h-3 text-[var(--color-rule-strong)] hidden xl:inline" />
-                        )}
+                      <div className="text-xs font-medium text-[var(--color-ink)]">
+                        {stage.label}
                       </div>
                       <div className="text-[11px] text-[var(--color-muted)] truncate">
                         {stage.detail}
@@ -884,7 +805,7 @@ export function CleanFilePage() {
                   </div>
 
                   {idx === pipelineStages.length - 1 && elapsedMs !== null && (
-                    <span className="text-[11px] font-semibold tabular-nums text-[var(--color-teal)] shrink-0">
+                    <span className="text-xs font-medium tabular-nums text-[var(--color-teal)] shrink-0">
                       {elapsedMs} ms
                     </span>
                   )}
@@ -898,30 +819,30 @@ export function CleanFilePage() {
       {/* Reconstruction Outcome Report */}
       {report && outcomeMeta && (
         <div className="space-y-5">
-          {/* Crisp Outcome Banner */}
-          <section className={`g-surface overflow-hidden border ${outcomeMeta.bannerBorder}`}>
-            <div className={`px-4 lg:px-5 py-4 ${outcomeMeta.bannerBg} flex flex-wrap items-center justify-between gap-4`}>
-              <div className="flex items-start gap-3 min-w-0">
-                <outcomeMeta.Icon className={`w-5 h-5 shrink-0 mt-0.5 ${outcomeMeta.iconColor}`} strokeWidth={1.75} />
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
+          {/* Outcome Summary Surface */}
+          <section className="g-surface overflow-hidden">
+            <div className="px-4 lg:px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${outcomeMeta.textColor}`}>
                     <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase tracking-[0.06em] ${outcomeMeta.badgeClass}`}
-                    >
-                      {outcomeMeta.label}
-                    </span>
-                    <h2 className="text-sm font-bold text-[var(--color-ink)]">
-                      {outcomeMeta.headline}
-                    </h2>
-                  </div>
-                  <p className="text-xs text-[var(--color-ink-2)] mt-1">
-                    Policy <span className="font-semibold text-[var(--color-ink)]">{report.policy_name}</span> · Engine{' '}
-                    <span className="font-medium text-[var(--color-ink)]">{report.engine}</span> ·{' '}
-                    <span className="tabular-nums">
-                      {sanitisationItems.length} sanitised, {allowedItems.length} allowed, {remedyItems.length} remedies, {issueItems.length} issues
-                    </span>
-                  </p>
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: outcomeMeta.dotColor }}
+                    />
+                    {outcomeMeta.label}
+                  </span>
+                  <span className="text-[var(--color-rule-strong)]">·</span>
+                  <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                    {outcomeMeta.headline}
+                  </h2>
                 </div>
+                <p className="text-xs text-[var(--color-muted)] mt-1">
+                  Policy <span className="font-medium text-[var(--color-ink-2)]">{report.policy_name}</span> · Engine{' '}
+                  <span className="font-medium text-[var(--color-ink-2)]">{report.engine}</span> ·{' '}
+                  <span className="tabular-nums">
+                    {sanitisationItems.length} sanitised, {allowedItems.length} allowed, {remedyItems.length} remedies, {issueItems.length} issues
+                  </span>
+                </p>
               </div>
 
               {/* Download Actions */}
@@ -939,7 +860,7 @@ export function CleanFilePage() {
                     className="g-btn-primary"
                   >
                     <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    Download Clean File
+                    Download clean file
                   </button>
                 )}
                 {response?.xml_report && (
@@ -955,7 +876,7 @@ export function CleanFilePage() {
                     className="g-btn-secondary"
                   >
                     <FileCode className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    XML Report
+                    XML report
                   </button>
                 )}
                 <button
@@ -966,16 +887,16 @@ export function CleanFilePage() {
                   className="g-btn-secondary"
                 >
                   <Code2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  JSON Report
+                  JSON report
                 </button>
               </div>
             </div>
 
             {/* Row 1: Original → Reconstructed Telemetry Diff Strip */}
-            <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-2)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
+            <div className="border-t border-[var(--color-rule)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
               <div className="px-4 py-3">
-                <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                  Size (Original → Reconstructed)
+                <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                  Size (original → rebuilt)
                 </div>
                 <div className="mt-1 text-sm font-semibold tabular-nums text-[var(--color-ink)]">
                   {bytesToSize(report.original_size)} → {bytesToSize(report.sanitized_size)}
@@ -986,10 +907,10 @@ export function CleanFilePage() {
               </div>
 
               <div className="px-4 py-3">
-                <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                  Rebuilt Output &amp; MIME
+                <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                  Rebuilt output &amp; MIME
                 </div>
-                <div className="mt-1 text-xs font-semibold text-[var(--color-ink)] truncate" title={report.sanitized_filename}>
+                <div className="mt-1 text-xs font-medium text-[var(--color-ink)] truncate" title={report.sanitized_filename}>
                   {report.sanitized_filename || '—'}
                 </div>
                 <div className="text-[11px] text-[var(--color-muted)] truncate mt-0.5" title={report.mime}>
@@ -999,7 +920,7 @@ export function CleanFilePage() {
 
               <div className="px-4 py-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
                     Original SHA-256
                   </span>
                   {report.original_sha256 && <CopyButton value={report.original_sha256} />}
@@ -1007,22 +928,22 @@ export function CleanFilePage() {
                 <div className="mt-1 font-mono text-xs tabular-nums text-[var(--color-ink-2)] truncate" title={report.original_sha256}>
                   {truncateHash(report.original_sha256, 22)}
                 </div>
-                <div className="text-[10px] tabular-nums text-[var(--color-muted)] mt-0.5">
+                <div className="text-[11px] tabular-nums text-[var(--color-muted)] mt-0.5">
                   Elapsed: {elapsedMs ?? 0} ms
                 </div>
               </div>
 
               <div className="px-4 py-3">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    Reconstructed SHA-256
+                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
+                    Rebuilt SHA-256
                   </span>
                   {report.sanitized_sha256 && <CopyButton value={report.sanitized_sha256} />}
                 </div>
                 <div className="mt-1 font-mono text-xs tabular-nums text-[var(--color-teal)] truncate" title={report.sanitized_sha256 || ''}>
                   {report.sanitized_sha256 ? truncateHash(report.sanitized_sha256, 22) : 'None (blocked)'}
                 </div>
-                <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
+                <div className="text-[11px] text-[var(--color-muted)] mt-0.5">
                   {report.sanitized_sha256 && report.sanitized_sha256 !== report.original_sha256
                     ? 'Digest changed (reconstructed)'
                     : report.sanitized_sha256
@@ -1032,45 +953,45 @@ export function CleanFilePage() {
               </div>
             </div>
 
-            {/* Row 2: P0 Reconstruction Metadata Strip */}
-            <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)] grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
+            {/* Row 2: Reconstruction Metadata Strip */}
+            <div className="border-t border-[var(--color-rule)] grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
               <div className="px-4 py-2.5">
-                <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                  Result Code
+                <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                  Result code
                 </div>
-                <div className="mt-0.5 text-xs font-semibold tabular-nums text-[var(--color-ink)]">
+                <div className="mt-0.5 text-xs font-medium tabular-nums text-[var(--color-ink)]">
                   {resultCodeDisplay}
                 </div>
               </div>
 
               <div className="px-4 py-2.5">
-                <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                <div className="text-[11px] font-medium text-[var(--color-muted)]">
                   Complexity
                 </div>
-                <div className="mt-0.5 text-xs font-semibold tabular-nums text-[var(--color-ink)]">
+                <div className="mt-0.5 text-xs font-medium tabular-nums text-[var(--color-ink)]">
                   {complexityDisplay}
                 </div>
               </div>
 
               <div className="px-4 py-2.5">
-                <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                  Applied Policy
+                <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                  Applied policy
                 </div>
-                <div className="mt-0.5 flex items-center gap-1.5 text-xs font-semibold text-[var(--color-ink)] truncate">
-                  <span className="truncate">{report.policy_name}</span>
+                <div className="mt-0.5 text-xs font-medium text-[var(--color-ink)] truncate">
+                  {report.policy_name}
                   {report.applied_policy_source && (
-                    <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[10px] font-medium text-[var(--color-muted)] shrink-0">
-                      {formatSnakeLabel(report.applied_policy_source)}
+                    <span className="ml-1.5 font-normal text-[var(--color-muted)]">
+                      ({formatSnakeLabel(report.applied_policy_source)})
                     </span>
                   )}
                 </div>
               </div>
 
               <div className="px-4 py-2.5">
-                <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                  Detection Method
+                <div className="text-[11px] font-medium text-[var(--color-muted)]">
+                  Detection method
                 </div>
-                <div className="mt-0.5 text-xs font-semibold text-[var(--color-ink)] truncate">
+                <div className="mt-0.5 text-xs font-medium text-[var(--color-ink)] truncate">
                   {formatSnakeLabel(report.file_type_detection_method)}
                   {report.file_type && (
                     <span className="ml-1.5 font-normal text-[var(--color-muted)]">
@@ -1083,12 +1004,12 @@ export function CleanFilePage() {
           </section>
 
           {/* Underline Report Tabs */}
-          <div className="border-b border-[var(--color-rule)] flex items-center gap-6 overflow-x-auto">
+          <div className="g-tabs" role="tablist" aria-label="Report views">
             {(
               [
                 {
                   id: 'summary',
-                  label: 'Summary & Actions',
+                  label: 'Summary',
                   count:
                     sanitisationItems.length +
                     allowedItems.length +
@@ -1097,8 +1018,8 @@ export function CleanFilePage() {
                     contentItems.length +
                     archiveMembers.length,
                 },
-                { id: 'xml', label: 'XML Report' },
-                { id: 'json', label: 'JSON Report' },
+                { id: 'xml', label: 'XML report' },
+                { id: 'json', label: 'JSON report' },
               ] as Array<{ id: ReportTab; label: string; count?: number }>
             ).map((tab) => {
               const active = activeTab === tab.id;
@@ -1106,25 +1027,21 @@ export function CleanFilePage() {
                 <button
                   key={tab.id}
                   type="button"
+                  role="tab"
+                  aria-selected={active}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`relative pb-2.5 text-xs font-semibold whitespace-nowrap transition-colors duration-[var(--dur-short)] cursor-pointer flex items-center gap-2 ${
-                    active
-                      ? "text-[var(--color-ink)] after:content-[''] after:absolute after:left-0 after:right-0 after:bottom-0 after:h-[2px] after:bg-[var(--color-accent)]"
-                      : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
-                  }`}
+                  className="g-tab"
                 >
                   <span>{tab.label}</span>
                   {tab.count !== undefined && (
-                    <span className="text-[10px] font-semibold tabular-nums px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-ink-2)]">
-                      {tab.count}
-                    </span>
+                    <span className="g-tab-count">{tab.count}</span>
                   )}
                 </button>
               );
             })}
           </div>
 
-          {/* Tab Panel: Summary & Actions */}
+          {/* Tab Panel: Summary */}
           {activeTab === 'summary' && (
             <div className="space-y-4">
               {archiveManifest && <ArchiveManifestCard manifest={archiveManifest} />}
@@ -1132,41 +1049,36 @@ export function CleanFilePage() {
               {archiveMembers.length > 0 && <ArchiveMembersTable members={archiveMembers} />}
 
               <ReportItemsTable
-                title="Sanitisation Items"
-                subtitle="Active threats, macros, scripts, or external references disarmed during reconstruction."
-                icon={ShieldCheck}
+                title="Sanitisation items"
+                subtitle="Active threats, macros, scripts, or external references removed."
                 items={sanitisationItems}
                 emptyText="No active threat elements required sanitisation."
               />
 
               <ReportItemsTable
-                title="Allowed Items"
-                subtitle="Active or policy-governed constructs explicitly permitted to pass through by active policy rules."
-                icon={CheckCircle2}
+                title="Allowed items"
+                subtitle="Constructs explicitly permitted by the active policy."
                 items={allowedItems}
                 emptyText="No policy-allowed constructs recorded."
               />
 
               <ReportItemsTable
-                title="Remedy Items"
-                subtitle="Structural repairs, metadata stripping, or format normalizations applied."
-                icon={Wrench}
+                title="Remedy items"
+                subtitle="Structural repairs, metadata stripping, or format normalizations."
                 items={remedyItems}
                 emptyText="No structural remedies were required."
               />
 
               <ReportItemsTable
-                title="Issue Items"
-                subtitle="Policy violations, malformed structures, or blocked elements preventing clean delivery."
-                icon={AlertTriangle}
+                title="Issue items"
+                subtitle="Policy violations, malformed structures, or blocked elements."
                 items={issueItems}
                 emptyText="No policy violations or structural issues recorded."
               />
 
               <ReportItemsTable
-                title="Content Items"
-                subtitle="Inventory of structural content elements inspected inside the file."
-                icon={Layers}
+                title="Content items"
+                subtitle="Structural content elements inspected inside the file."
                 items={contentItems}
                 emptyText="No additional structural content items reported."
               />
@@ -1176,13 +1088,10 @@ export function CleanFilePage() {
           {/* Tab Panel: XML Report */}
           {activeTab === 'xml' && (
             <section className="g-surface overflow-hidden">
-              <div className="g-panel-header bg-[var(--color-paper-inset)]">
-                <div className="flex items-center gap-2">
-                  <FileCode className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-                  <span className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                    XML Analysis Report
-                  </span>
-                </div>
+              <div className="g-panel-header">
+                <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                  XML analysis report
+                </h3>
                 <div className="flex items-center gap-2">
                   <CopyButton value={response?.xml_report || ''} label="Copy XML" />
                 </div>
@@ -1196,13 +1105,10 @@ export function CleanFilePage() {
           {/* Tab Panel: JSON Report */}
           {activeTab === 'json' && (
             <section className="g-surface overflow-hidden">
-              <div className="g-panel-header bg-[var(--color-paper-inset)]">
-                <div className="flex items-center gap-2">
-                  <FileText className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-                  <span className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                    Structured JSON Analysis Report
-                  </span>
-                </div>
+              <div className="g-panel-header">
+                <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                  JSON analysis report
+                </h3>
                 <div className="flex items-center gap-2">
                   <CopyButton value={JSON.stringify(report, null, 2)} label="Copy JSON" />
                 </div>

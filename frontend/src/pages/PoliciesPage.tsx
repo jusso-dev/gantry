@@ -1,21 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
-  Archive,
   BookOpen,
-  Code,
-  Cpu,
   FileCheck2,
-  FileSpreadsheet,
-  FileText,
-  Image as ImageIcon,
   Loader2,
   Lock,
   Plus,
   RotateCcw,
   Save,
   Search,
-  Shield,
   Trash2,
 } from 'lucide-react';
 import { cdrApi } from '../api/client';
@@ -644,7 +637,6 @@ function BooleanToggleButton({
 function PolicyMatrixSection<T extends object>({
   title,
   subtitle,
-  icon: Icon,
   rules,
   values,
   onRuleChange,
@@ -652,7 +644,6 @@ function PolicyMatrixSection<T extends object>({
 }: {
   title: string;
   subtitle: string;
-  icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
   rules: Array<RuleDefinition<Extract<keyof T, string>>>;
   values: T;
   onRuleChange: (key: Extract<keyof T, string>, action: PolicyAction) => void;
@@ -660,15 +651,12 @@ function PolicyMatrixSection<T extends object>({
 }) {
   return (
     <section className="g-surface overflow-hidden">
-      <div className="g-panel-header bg-[var(--color-paper-inset)]">
-        <div className="flex items-center gap-2 min-w-0">
-          <Icon className="w-4 h-4 text-[var(--color-accent)] shrink-0" strokeWidth={1.75} />
-          <div className="min-w-0">
-            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-              {title}
-            </h2>
-            <p className="text-[11px] text-[var(--color-muted)]">{subtitle}</p>
-          </div>
+      <div className="g-panel-header">
+        <div className="min-w-0">
+          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+            {title}
+          </h2>
+          <p className="text-[11px] text-[var(--color-muted)]">{subtitle}</p>
         </div>
         <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)] whitespace-nowrap">
           {rules.length} controls
@@ -987,16 +975,11 @@ export function PoliciesPage() {
       {/* Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-              CDR Policy Management
-            </h1>
-            <span className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-teal)]">
-              Content Management
-            </span>
-          </div>
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+            CDR policies
+          </h1>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Define per-format Content Disarm &amp; Reconstruction rules and resource limits enforced across REST API, ICAP gateway, and Clean File workbench.
+            Per-format sanitization rules and engine resource limits.
           </p>
         </div>
 
@@ -1043,13 +1026,10 @@ export function PoliciesPage() {
       <div className="grid grid-cols-1 xl:grid-cols-[260px_1fr] gap-5 items-start">
         {/* Left Policy Rail */}
         <aside className="g-surface overflow-hidden">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-2">
-              <Shield className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Saved Policies
-              </h2>
-            </div>
+          <div className="g-panel-header">
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Saved policies
+            </h2>
             <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
               {policies.length}
             </span>
@@ -1188,26 +1168,26 @@ export function PoliciesPage() {
               </div>
 
               {/* Policy Action Distribution Strip */}
-              <div className="border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)] grid grid-cols-3 divide-x divide-[var(--color-rule)]">
+              <div className="border-t border-[var(--color-rule)] grid grid-cols-3 divide-x divide-[var(--color-rule)]">
                 <div className="px-4 py-2.5 flex items-center justify-between">
-                  <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    Sanitise Rules
+                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
+                    Sanitise rules
                   </span>
                   <span className="text-sm font-bold tabular-nums text-[var(--color-accent)]">
                     {policyStats.sanitise}
                   </span>
                 </div>
                 <div className="px-4 py-2.5 flex items-center justify-between">
-                  <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    Disallow Rules
+                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
+                    Disallow rules
                   </span>
                   <span className="text-sm font-bold tabular-nums text-[var(--verdict-critical)]">
                     {policyStats.disallow}
                   </span>
                 </div>
                 <div className="px-4 py-2.5 flex items-center justify-between">
-                  <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    Allow Rules
+                  <span className="text-[11px] font-medium text-[var(--color-muted)]">
+                    Allow rules
                   </span>
                   <span className="text-sm font-bold tabular-nums text-[var(--verdict-safe)]">
                     {policyStats.allow}
@@ -1218,9 +1198,8 @@ export function PoliciesPage() {
 
             {/* Category 1: PDF Documents */}
             <PolicyMatrixSection
-              title="PDF Documents"
+              title="PDF documents"
               subtitle="Structural controls for Adobe PDF streams, scripting, forms, links, signatures, and attachments."
-              icon={FileText}
               rules={PDF_RULES}
               values={draft.pdf}
               disabled={!isAdmin}
@@ -1233,7 +1212,6 @@ export function PoliciesPage() {
             <PolicyMatrixSection
               title="Microsoft Office (OOXML)"
               subtitle="Reconstruction controls for Word (.docx/.docm), Excel (.xlsx/.xlsm), and PowerPoint (.pptx/.pptm)."
-              icon={FileSpreadsheet}
               rules={OOXML_RULES}
               values={draft.ooxml}
               disabled={!isAdmin}
@@ -1246,7 +1224,6 @@ export function PoliciesPage() {
             <PolicyMatrixSection
               title="HTML & SVG"
               subtitle="DOM & vector markup sanitisation for web documents, email bodies, and scalable vector graphics."
-              icon={Code}
               rules={HTML_SVG_RULES}
               values={draft.html_svg}
               disabled={!isAdmin}
@@ -1259,7 +1236,6 @@ export function PoliciesPage() {
             <PolicyMatrixSection
               title="Images (JPEG / PNG / GIF / BMP / WebP)"
               subtitle="Binary segment reconstruction stripping metadata chunks and appended polyglot payloads."
-              icon={ImageIcon}
               rules={IMAGE_RULES}
               values={draft.images}
               disabled={!isAdmin}
@@ -1270,17 +1246,14 @@ export function PoliciesPage() {
 
             {/* Category 5: Archives (ZIP) */}
             <section className="g-surface overflow-hidden">
-              <div className="g-panel-header bg-[var(--color-paper-inset)]">
-                <div className="flex items-center gap-2">
-                  <Archive className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-                  <div>
-                    <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                      Archives (ZIP)
-                    </h2>
-                    <p className="text-[11px] text-[var(--color-muted)]">
-                      Recursive unpacking limits, Zip Slip containment, manifest generation, and nested member rules.
-                    </p>
-                  </div>
+              <div className="g-panel-header">
+                <div>
+                  <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                    Archives (ZIP)
+                  </h2>
+                  <p className="text-[11px] text-[var(--color-muted)]">
+                    Recursive unpacking limits, Zip Slip containment, manifest generation, and nested member rules.
+                  </p>
                 </div>
                 <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
                   10 controls
@@ -1588,17 +1561,14 @@ export function PoliciesPage() {
 
             {/* Category 6: Engine Resource Limits (sys) */}
             <section className="g-surface overflow-hidden">
-              <div className="g-panel-header bg-[var(--color-paper-inset)]">
-                <div className="flex items-center gap-2">
-                  <Cpu className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-                  <div>
-                    <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                      Engine Resource Limits
-                    </h2>
-                    <p className="text-[11px] text-[var(--color-muted)]">
-                      Parser guardrails protecting worker threads against zip bombs, stream inflation, object floods, and stalls.
-                    </p>
-                  </div>
+              <div className="g-panel-header">
+                <div>
+                  <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                    Engine resource limits
+                  </h2>
+                  <p className="text-[11px] text-[var(--color-muted)]">
+                    Parser guardrails protecting worker threads against zip bombs, stream inflation, object floods, and stalls.
+                  </p>
                 </div>
                 <span className="text-[11px] font-medium tabular-nums text-[var(--color-muted)]">
                   5 limits
@@ -1864,7 +1834,7 @@ export function PoliciesPage() {
             <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] overflow-hidden">
               <div className="overflow-x-auto max-h-[52vh]">
                 <table className="w-full text-xs text-left border-collapse">
-                  <thead className="sticky top-0 bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+                  <thead className="sticky top-0 bg-[var(--color-paper-2)] border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                     <tr>
                       <th className="px-3.5 py-2 font-medium whitespace-nowrap">ID</th>
                       <th className="px-3.5 py-2 font-medium whitespace-nowrap">Code</th>

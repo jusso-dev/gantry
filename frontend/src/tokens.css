@@ -1,72 +1,72 @@
-/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5
- * Hallmark · genre: modern-minimal · macrostructure: Workbench · theme: glasswall-enterprise-marine
- * design-system: design.md · designed-as-app · nav: N3 · contrast: pass (40–41) · slop: pass (1–58)
+/* Hallmark · genre: modern-minimal · macrostructure: Workbench · theme: warm-stone-neutral
+ * design-system: design.md · designed-as-app
  */
 
 :root {
-  /* Light Executive Mode (Default — inspired by Glasswall Halo & docs.glasswall.com) */
-  --color-paper: oklch(97.6% 0.004 240);
-  --color-paper-2: oklch(99.6% 0.002 240);
-  --color-paper-3: oklch(94.8% 0.008 238);
-  --color-paper-inset: oklch(95.8% 0.006 238);
-  --color-rule: oklch(89.5% 0.010 236);
-  --color-rule-strong: oklch(80% 0.014 236);
+  /* Light Mode (Default — warm stone paper, unified neutral rail) */
+  --color-paper: oklch(97.4% 0.004 80);
+  --color-paper-2: oklch(99.6% 0.002 80);
+  --color-paper-3: oklch(94.6% 0.006 80);
+  --color-paper-inset: oklch(95.9% 0.005 80);
+  --color-rule: oklch(89.5% 0.007 80);
+  --color-rule-strong: oklch(81.5% 0.009 80);
 
-  --color-ink: oklch(17% 0.025 238);
-  --color-ink-2: oklch(38% 0.020 238);
-  --color-muted: oklch(52% 0.016 236);
+  --color-ink: oklch(18.5% 0.008 75);
+  --color-ink-2: oklch(38.0% 0.008 75);
+  --color-muted: oklch(52.5% 0.007 75);
 
-  /* Glasswall Enterprise Marine Blue primary accent */
-  --color-accent: oklch(43% 0.115 240);
-  --color-accent-hover: oklch(37% 0.118 240);
-  --color-accent-soft: oklch(43% 0.115 240 / 0.08);
-  --color-accent-ink: oklch(99% 0.002 240);
-  --color-focus: oklch(46% 0.120 240);
+  /* Crisp near-black ink primary button + restrained steel cobalt link/focus accent */
+  --color-accent: oklch(22.0% 0.010 75);
+  --color-accent-hover: oklch(30.0% 0.010 75);
+  --color-accent-soft: oklch(22.0% 0.010 75 / 0.06);
+  --color-accent-ink: oklch(99.0% 0.002 80);
+  --color-focus: oklch(48.0% 0.130 252);
+  --color-link: oklch(45.0% 0.130 252);
 
-  /* Secondary precision teal highlight for CDR Reconstructed / Safe accents */
-  --color-teal: oklch(62% 0.115 205);
-  --color-teal-soft: oklch(62% 0.115 205 / 0.10);
-  --color-teal-rule: oklch(62% 0.115 205 / 0.34);
+  /* Restrained pine-teal for CDR reconstructed / sanitised status */
+  --color-teal: oklch(43.0% 0.095 168);
+  --color-teal-soft: oklch(43.0% 0.095 168 / 0.08);
+  --color-teal-rule: oklch(43.0% 0.095 168 / 0.24);
 
-  /* Deep Marine Executive Sidebar Rail (Glasswall Halo signature navy rail) */
-  --color-rail-bg: oklch(18% 0.042 238);
-  --color-rail-surface: oklch(24% 0.044 238);
-  --color-rail-rule: oklch(28% 0.040 238);
-  --color-rail-ink: oklch(96% 0.006 230);
-  --color-rail-muted: oklch(71% 0.018 232);
-  --color-rail-accent: oklch(76% 0.115 205);
+  /* Unified Neutral Sidebar Rail (same warm tonal plane — no dark navy clash) */
+  --color-rail-bg: oklch(96.2% 0.005 80);
+  --color-rail-surface: oklch(92.2% 0.007 80);
+  --color-rail-rule: oklch(89.5% 0.007 80);
+  --color-rail-ink: oklch(18.5% 0.008 75);
+  --color-rail-muted: oklch(47.0% 0.008 75);
+  --color-rail-accent: oklch(18.5% 0.008 75);
 
-  /* Semantic verdict tokens — instrument-grade, high contrast */
-  --verdict-safe: oklch(42% 0.130 152);
-  --verdict-safe-bg: oklch(42% 0.130 152 / 0.10);
-  --verdict-safe-rule: oklch(42% 0.130 152 / 0.30);
+  /* Semantic verdict tokens — calm, high-contrast instrument palette */
+  --verdict-safe: oklch(41.0% 0.115 154);
+  --verdict-safe-bg: oklch(41.0% 0.115 154 / 0.08);
+  --verdict-safe-rule: oklch(41.0% 0.115 154 / 0.22);
 
-  --verdict-info: oklch(44% 0.095 235);
-  --verdict-info-bg: oklch(44% 0.095 235 / 0.10);
-  --verdict-info-rule: oklch(44% 0.095 235 / 0.28);
+  --verdict-info: oklch(45.0% 0.110 250);
+  --verdict-info-bg: oklch(45.0% 0.110 250 / 0.08);
+  --verdict-info-rule: oklch(45.0% 0.110 250 / 0.22);
 
-  --verdict-suspicious: oklch(49% 0.145 70);
-  --verdict-suspicious-bg: oklch(54% 0.145 75 / 0.12);
-  --verdict-suspicious-rule: oklch(50% 0.145 72 / 0.34);
+  --verdict-suspicious: oklch(49.0% 0.135 68);
+  --verdict-suspicious-bg: oklch(53.0% 0.135 72 / 0.10);
+  --verdict-suspicious-rule: oklch(49.0% 0.135 68 / 0.26);
 
-  --verdict-malicious: oklch(47% 0.180 26);
-  --verdict-malicious-bg: oklch(47% 0.180 26 / 0.11);
-  --verdict-malicious-rule: oklch(47% 0.180 26 / 0.34);
+  --verdict-malicious: oklch(47.0% 0.165 28);
+  --verdict-malicious-bg: oklch(47.0% 0.165 28 / 0.09);
+  --verdict-malicious-rule: oklch(47.0% 0.165 28 / 0.26);
 
-  --verdict-critical: oklch(43% 0.200 20);
-  --verdict-critical-bg: oklch(43% 0.200 20 / 0.12);
-  --verdict-critical-rule: oklch(43% 0.200 20 / 0.38);
+  --verdict-critical: oklch(44.0% 0.185 22);
+  --verdict-critical-bg: oklch(44.0% 0.185 22 / 0.10);
+  --verdict-critical-rule: oklch(44.0% 0.185 22 / 0.28);
 
   /* TLP Classification tokens */
-  --tlp-clear: oklch(45% 0.014 236);
-  --tlp-green: oklch(42% 0.135 152);
-  --tlp-amber: oklch(50% 0.150 70);
-  --tlp-red: oklch(44% 0.195 22);
+  --tlp-clear: oklch(46.0% 0.008 75);
+  --tlp-green: oklch(41.0% 0.120 154);
+  --tlp-amber: oklch(50.0% 0.140 68);
+  --tlp-red: oklch(45.0% 0.185 22);
 
-  /* Typography — Geist + Geist Mono (modern-minimal Swiss clarity) */
-  --font-display: "Geist", ui-sans-serif, sans-serif;
-  --font-body: "Geist", ui-sans-serif, sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, monospace;
+  /* Typography — IBM Plex Sans + IBM Plex Mono (self-hosted, air-gap safe) */
+  --font-display: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-body: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
   /* 4-pt spacing scale */
   --space-3xs: 0.25rem;
@@ -77,14 +77,14 @@
   --space-lg: 2rem;
   --space-xl: 3rem;
 
-  /* Tight architectural geometry */
-  --radius-xs: 2px;
-  --radius-sm: 4px;
-  --radius-md: 6px;
+  /* Clean workbench geometry */
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius-md: 7px;
 
   /* Motion */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --dur-short: 140ms;
+  --dur-short: 120ms;
 
   /* Named z-index scale */
   --z-base: 1;
@@ -96,59 +96,60 @@
 }
 
 .dark {
-  /* Midnight Marine Dark Mode (matching docs.glasswall.com dark theme) */
-  --color-paper: oklch(13% 0.022 238);
-  --color-paper-2: oklch(17.5% 0.024 238);
-  --color-paper-3: oklch(22% 0.024 238);
-  --color-paper-inset: oklch(11.5% 0.020 238);
-  --color-rule: oklch(26.5% 0.022 238);
-  --color-rule-strong: oklch(35% 0.024 238);
+  /* Dark Mode — warm matte graphite (zero navy/cyan tint) */
+  --color-paper: oklch(14.5% 0.004 75);
+  --color-paper-2: oklch(18.2% 0.005 75);
+  --color-paper-3: oklch(22.5% 0.005 75);
+  --color-paper-inset: oklch(12.8% 0.004 75);
+  --color-rule: oklch(26.5% 0.005 75);
+  --color-rule-strong: oklch(34.5% 0.006 75);
 
-  --color-ink: oklch(95% 0.006 230);
-  --color-ink-2: oklch(74% 0.014 236);
-  --color-muted: oklch(60% 0.015 236);
+  --color-ink: oklch(94.5% 0.004 80);
+  --color-ink-2: oklch(75.5% 0.006 80);
+  --color-muted: oklch(60.5% 0.006 80);
 
-  /* Glasswall Precision Teal primary accent */
-  --color-accent: oklch(75% 0.118 205);
-  --color-accent-hover: oklch(80% 0.112 205);
-  --color-accent-soft: oklch(75% 0.118 205 / 0.12);
-  --color-accent-ink: oklch(14% 0.028 238);
-  --color-focus: oklch(75% 0.118 205);
+  /* Crisp light-ink primary CTA on matte graphite */
+  --color-accent: oklch(93.5% 0.004 80);
+  --color-accent-hover: oklch(86.5% 0.005 80);
+  --color-accent-soft: oklch(93.5% 0.004 80 / 0.08);
+  --color-accent-ink: oklch(14.5% 0.004 75);
+  --color-focus: oklch(69.0% 0.120 250);
+  --color-link: oklch(72.0% 0.115 250);
 
-  --color-teal: oklch(75% 0.118 205);
-  --color-teal-soft: oklch(75% 0.118 205 / 0.14);
-  --color-teal-rule: oklch(75% 0.118 205 / 0.36);
+  --color-teal: oklch(72.0% 0.095 168);
+  --color-teal-soft: oklch(72.0% 0.095 168 / 0.12);
+  --color-teal-rule: oklch(72.0% 0.095 168 / 0.28);
 
-  /* Seamless Midnight Marine Rail */
-  --color-rail-bg: oklch(15% 0.026 238);
-  --color-rail-surface: oklch(21.5% 0.026 238);
-  --color-rail-rule: oklch(26.5% 0.022 238);
-  --color-rail-ink: oklch(95% 0.006 230);
-  --color-rail-muted: oklch(64% 0.016 236);
-  --color-rail-accent: oklch(75% 0.118 205);
+  /* Unified Dark Rail */
+  --color-rail-bg: oklch(13.2% 0.004 75);
+  --color-rail-surface: oklch(21.5% 0.005 75);
+  --color-rail-rule: oklch(24.5% 0.005 75);
+  --color-rail-ink: oklch(94.5% 0.004 80);
+  --color-rail-muted: oklch(62.0% 0.006 80);
+  --color-rail-accent: oklch(94.5% 0.004 80);
 
-  --verdict-safe: oklch(72% 0.130 152);
-  --verdict-safe-bg: oklch(72% 0.130 152 / 0.13);
-  --verdict-safe-rule: oklch(72% 0.130 152 / 0.34);
+  --verdict-safe: oklch(72.0% 0.115 154);
+  --verdict-safe-bg: oklch(72.0% 0.115 154 / 0.12);
+  --verdict-safe-rule: oklch(72.0% 0.115 154 / 0.28);
 
-  --verdict-info: oklch(72% 0.085 225);
-  --verdict-info-bg: oklch(72% 0.085 225 / 0.13);
-  --verdict-info-rule: oklch(72% 0.085 225 / 0.30);
+  --verdict-info: oklch(72.0% 0.105 250);
+  --verdict-info-bg: oklch(72.0% 0.105 250 / 0.12);
+  --verdict-info-rule: oklch(72.0% 0.105 250 / 0.26);
 
-  --verdict-suspicious: oklch(78% 0.145 75);
-  --verdict-suspicious-bg: oklch(78% 0.145 75 / 0.13);
-  --verdict-suspicious-rule: oklch(78% 0.145 75 / 0.35);
+  --verdict-suspicious: oklch(78.0% 0.130 74);
+  --verdict-suspicious-bg: oklch(78.0% 0.130 74 / 0.12);
+  --verdict-suspicious-rule: oklch(78.0% 0.130 74 / 0.28);
 
-  --verdict-malicious: oklch(68% 0.180 26);
-  --verdict-malicious-bg: oklch(68% 0.180 26 / 0.14);
-  --verdict-malicious-rule: oklch(68% 0.180 26 / 0.38);
+  --verdict-malicious: oklch(69.0% 0.165 28);
+  --verdict-malicious-bg: oklch(69.0% 0.165 28 / 0.13);
+  --verdict-malicious-rule: oklch(69.0% 0.165 28 / 0.30);
 
-  --verdict-critical: oklch(64% 0.205 20);
-  --verdict-critical-bg: oklch(64% 0.205 20 / 0.16);
-  --verdict-critical-rule: oklch(64% 0.205 20 / 0.44);
+  --verdict-critical: oklch(66.0% 0.185 22);
+  --verdict-critical-bg: oklch(66.0% 0.185 22 / 0.14);
+  --verdict-critical-rule: oklch(66.0% 0.185 22 / 0.34);
 
-  --tlp-clear: oklch(70% 0.010 236);
-  --tlp-green: oklch(72% 0.135 152);
-  --tlp-amber: oklch(78% 0.145 75);
-  --tlp-red: oklch(65% 0.200 22);
+  --tlp-clear: oklch(70.0% 0.006 80);
+  --tlp-green: oklch(72.0% 0.115 154);
+  --tlp-amber: oklch(78.0% 0.130 74);
+  --tlp-red: oklch(67.0% 0.185 22);
 }

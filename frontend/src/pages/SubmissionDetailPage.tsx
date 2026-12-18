@@ -8,7 +8,6 @@ import {
   File as FileIcon,
   FileCode,
   FileJson,
-  FolderTree,
   Loader2,
   RotateCcw,
   Trash2,
@@ -300,11 +299,11 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
     <section className="g-surface overflow-hidden">
       <div className="g-panel-header">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--color-ink)]">
-            Detection Summary
+          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+            Detection summary
           </h2>
           <span className="text-[11px] text-[var(--color-muted)]">
-            Select any indicator to highlight matching files and sections
+            Select an indicator to highlight matching files
           </span>
         </div>
         {hasHighlights && (
@@ -322,7 +321,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
       <div className="divide-y divide-[var(--color-rule)]">
         {summary.attacks.length > 0 && (
           <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
-            <div className="sm:w-32 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
+            <div className="sm:w-32 shrink-0 text-[11px] font-medium text-[var(--color-muted)] sm:pt-1">
               MITRE ATT&CK
             </div>
             <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
@@ -359,7 +358,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
 
         {summary.heuristics.length > 0 && (
           <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
-            <div className="sm:w-32 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
+            <div className="sm:w-32 shrink-0 text-[11px] font-medium text-[var(--color-muted)] sm:pt-1">
               Heuristics
             </div>
             <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
@@ -403,7 +402,7 @@ function SummaryStrip({ summary }: { summary: ExtractedSummary }) {
 
         {summary.tags.length > 0 && (
           <div className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-start gap-2 sm:gap-4">
-            <div className="sm:w-32 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)] sm:pt-1">
+            <div className="sm:w-32 shrink-0 text-[11px] font-medium text-[var(--color-muted)] sm:pt-1">
               Extracted IOCs
             </div>
             <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
@@ -646,7 +645,7 @@ export function SubmissionDetailPage() {
 
               <div className="min-w-0 flex-1 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h1 className="text-base lg:text-lg font-bold text-[var(--color-ink)] leading-snug">
+                  <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-snug">
                     {sub.params?.description || sub.files?.[0]?.name || sub.sid}
                   </h1>
                   <ClassificationBadge classification={sub.classification} />
@@ -750,10 +749,9 @@ export function SubmissionDetailPage() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           <aside className="lg:col-span-4 min-w-0 g-surface overflow-hidden lg:sticky lg:top-16">
             <div className="g-panel-header">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--color-ink)]">
-                <FolderTree className="w-3.5 h-3.5 text-[var(--color-muted)]" />
-                File Tree
-              </div>
+              <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                File tree
+              </h2>
               <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                 {fileCount} {fileCount === 1 ? 'file' : 'files'}
               </span>

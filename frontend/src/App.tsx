@@ -33,33 +33,32 @@ function AdminRoute({ children }: { children: React.ReactNode }) {
     return (
       <div className="py-16 flex items-center justify-center">
         <div className="max-w-md w-full g-surface overflow-hidden">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
+          <div className="g-panel-header">
             <div className="flex items-center gap-2">
               <ShieldAlert
                 className="w-4 h-4 text-[var(--verdict-critical)] shrink-0"
                 strokeWidth={1.75}
               />
-              <span className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Access Restricted
+              <span className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Access restricted
               </span>
             </div>
-            <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[10px] font-semibold tabular-nums text-[var(--verdict-critical)]">
+            <span className="text-xs font-mono tabular-nums text-[var(--color-muted)]">
               403
             </span>
           </div>
           <div className="p-5 space-y-4">
             <div className="space-y-1.5">
-              <h1 className="text-base font-bold text-[var(--color-ink)]">
-                403 Administrator Access Required
+              <h1 className="text-[15px] font-semibold text-[var(--color-ink)]">
+                Administrator access required
               </h1>
               <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">
-                This management view is restricted to accounts with administrator privileges.
-                Contact a Gantry administrator if your role requires access.
+                This page is restricted to administrator accounts.
               </p>
             </div>
             <Link to="/" className="g-btn-primary inline-flex">
               <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
-              Return to Dashboard
+              Back to overview
             </Link>
           </div>
         </div>

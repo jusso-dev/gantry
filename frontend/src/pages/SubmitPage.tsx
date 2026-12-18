@@ -3,7 +3,6 @@ import { useNavigate } from 'react-router-dom';
 import {
   CheckSquare,
   File as FileIcon,
-  Globe,
   Loader2,
   Send,
   Square,
@@ -181,11 +180,11 @@ export function SubmitPage() {
   return (
     <form onSubmit={handleSubmit} className="space-y-5">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-[var(--color-ink)] leading-tight">
-          Submit for Analysis
+        <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)] leading-tight">
+          Submit
         </h1>
-        <p className="text-xs text-[var(--color-muted)] mt-1">
-          Submit binaries, archives, documents, URLs, SHA256 hashes, or raw script snippets to the triage pipeline.
+        <p className="text-xs text-[var(--color-muted)] mt-0.5">
+          Upload files or submit a URL, SHA-256 hash, or snippet.
         </p>
       </div>
 
@@ -194,30 +193,24 @@ export function SubmitPage() {
         <div className="xl:col-span-8 min-w-0 space-y-5">
           {/* Tabbed Intake Surface */}
           <section className="g-surface overflow-hidden">
-            <div className="flex items-center border-b border-[var(--color-rule)] bg-[var(--color-paper-2)] px-2">
+            <div className="g-tabs px-4 pt-1" role="tablist" aria-label="Submission input type">
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === 'file'}
                 onClick={() => setMode('file')}
-                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium border-b-2 transition-[color,border-color] whitespace-nowrap ${
-                  mode === 'file'
-                    ? 'border-[var(--color-accent)] text-[var(--color-ink)]'
-                    : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
-                }`}
+                className="g-tab"
               >
-                <Upload className="w-3.5 h-3.5" />
-                File Upload
+                File upload
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={mode === 'payload'}
                 onClick={() => setMode('payload')}
-                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-medium border-b-2 transition-[color,border-color] whitespace-nowrap ${
-                  mode === 'payload'
-                    ? 'border-[var(--color-accent)] text-[var(--color-ink)]'
-                    : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)]'
-                }`}
+                className="g-tab"
               >
-                <Globe className="w-3.5 h-3.5" />
-                URL / Text / Hash
+                URL, hash, or text
               </button>
             </div>
 
@@ -235,13 +228,11 @@ export function SubmitPage() {
                       setDragOver(false);
                       addFiles(e.dataTransfer.files);
                     }}
-                    className="rounded-[4px] border p-6 transition-[background-color,border-color] duration-150"
-                    style={{
-                      backgroundColor: dragOver
-                        ? 'var(--color-accent-soft)'
-                        : 'var(--color-paper-inset)',
-                      borderColor: dragOver ? 'var(--color-accent)' : 'var(--color-rule-strong)',
-                    }}
+                    className={`rounded-[var(--radius-sm)] border border-dashed px-5 py-6 transition-[background-color,border-color] duration-[var(--dur-short)] ${
+                      dragOver
+                        ? 'border-[var(--color-focus)] bg-[var(--color-accent-soft)]'
+                        : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] hover:border-[var(--color-muted)]'
+                    }`}
                   >
                     <input
                       ref={fileInputRef}
@@ -252,16 +243,13 @@ export function SubmitPage() {
                     />
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div className="flex items-start gap-3 min-w-0">
-                        <Upload
-                          className="w-4 h-4 mt-0.5 shrink-0"
-                          style={{ color: 'var(--color-accent)' }}
-                        />
+                        <Upload className="w-4 h-4 mt-0.5 shrink-0 text-[var(--color-muted)]" />
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-[var(--color-ink)]">
-                            Drop samples here for analysis
+                          <p className="text-sm font-medium text-[var(--color-ink)]">
+                            Drop files here for analysis
                           </p>
                           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-                            PE, ELF, Mach-O, PDF, OOXML documents, archives, scripts, and multi-file batches.
+                            Binaries, documents, archives, scripts, or multi-file batches.
                           </p>
                         </div>
                       </div>
@@ -276,15 +264,20 @@ export function SubmitPage() {
                   </div>
 
                   {files.length > 0 && (
-                    <div className="space-y-1.5">
-                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
-                        Queued Files ({files.length})
+                    <div className="pt-3 border-t border-[var(--color-rule)] space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-medium text-[var(--color-ink)]">
+                          Queued files
+                        </span>
+                        <span className="text-xs tabular-nums text-[var(--color-muted)]">
+                          {files.length}
+                        </span>
                       </div>
-                      <ul className="divide-y divide-[var(--color-rule)] rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] overflow-hidden">
+                      <ul className="divide-y divide-[var(--color-rule)] border-t border-[var(--color-rule)]">
                         {files.map((f, idx) => (
                           <li
                             key={`${f.name}-${idx}`}
-                            className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
+                            className="flex items-center justify-between gap-3 py-2 text-xs"
                           >
                             <div className="flex items-center gap-2 min-w-0">
                               <FileIcon className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" />
@@ -314,8 +307,8 @@ export function SubmitPage() {
               ) : (
                 <div className="space-y-3.5">
                   <div>
-                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
-                      URL, SHA256 Hash, or Raw Snippet
+                    <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
+                      URL, SHA-256 hash, or raw snippet
                     </label>
                     <textarea
                       rows={5}
@@ -326,8 +319,8 @@ export function SubmitPage() {
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
-                      Optional Artifact Filename
+                    <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
+                      Artifact filename (optional)
                     </label>
                     <input
                       type="text"
@@ -345,15 +338,15 @@ export function SubmitPage() {
           {/* Submission Parameters */}
           <section className="g-surface overflow-hidden">
             <div className="g-panel-header">
-              <h2 className="text-sm font-semibold text-[var(--color-ink)]">
-                Submission Parameters
+              <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Submission parameters
               </h2>
             </div>
 
             <div className="p-4 space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="md:col-span-2">
-                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
                     Description
                   </label>
                   <input
@@ -366,7 +359,7 @@ export function SubmitPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
                     Classification (TLP)
                   </label>
                   <select
@@ -383,7 +376,7 @@ export function SubmitPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
                     Priority
                   </label>
                   <select
@@ -400,8 +393,8 @@ export function SubmitPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
-                    TTL (Days)
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
+                    TTL (days)
                   </label>
                   <input
                     type="number"
@@ -414,8 +407,8 @@ export function SubmitPage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--color-muted)] mb-1.5">
-                    Max Extraction Depth
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
+                    Max extraction depth
                   </label>
                   <input
                     type="number"
@@ -436,7 +429,7 @@ export function SubmitPage() {
                     onChange={(e) => setDeepScan(e.target.checked)}
                     className="accent-[var(--color-accent)]"
                   />
-                  Deep Scan
+                  Deep scan
                 </label>
                 <label className="inline-flex items-center gap-2 text-xs text-[var(--color-ink-2)] cursor-pointer select-none">
                   <input
@@ -445,7 +438,7 @@ export function SubmitPage() {
                     onChange={(e) => setIgnoreCache(e.target.checked)}
                     className="accent-[var(--color-accent)]"
                   />
-                  Ignore Cache
+                  Ignore cache
                 </label>
                 <label className="inline-flex items-center gap-2 text-xs text-[var(--color-ink-2)] cursor-pointer select-none">
                   <input
@@ -454,7 +447,7 @@ export function SubmitPage() {
                     onChange={(e) => setGenerateAlert(e.target.checked)}
                     className="accent-[var(--color-accent)]"
                   />
-                  Generate Alert
+                  Generate alert
                 </label>
               </div>
             </div>
@@ -466,10 +459,10 @@ export function SubmitPage() {
           <section className="g-surface overflow-hidden">
             <div className="g-panel-header">
               <div className="flex items-center gap-2">
-                <h2 className="text-sm font-semibold text-[var(--color-ink)]">
-                  Service Selection
+                <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                  Service selection
                 </h2>
-                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
+                <span className="text-xs tabular-nums text-[var(--color-muted)]">
                   {selectedServices.size}/{services.length}
                 </span>
               </div>
@@ -502,7 +495,7 @@ export function SubmitPage() {
                     <button
                       type="button"
                       onClick={() => toggleCategory(catServices)}
-                      className="w-full flex items-center justify-between gap-2 text-xs font-semibold text-[var(--color-ink)] hover:text-[var(--color-accent)] transition-colors"
+                      className="w-full flex items-center justify-between gap-2 text-xs font-semibold text-[var(--color-ink)] hover:text-[var(--color-ink-2)] transition-colors cursor-pointer"
                     >
                       <span className="inline-flex items-center gap-2">
                         {allSelected ? (
@@ -515,7 +508,7 @@ export function SubmitPage() {
                         )}
                         <span>{category}</span>
                       </span>
-                      <span className="text-[10px] tabular-nums text-[var(--color-muted)]">
+                      <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
                         {selectedInCat}/{catServices.length}
                       </span>
                     </button>
@@ -537,7 +530,7 @@ export function SubmitPage() {
                               />
                               <span className="truncate">{svc.name}</span>
                             </span>
-                            <span className="text-[10px] font-medium uppercase text-[var(--color-muted)] shrink-0">
+                            <span className="text-[11px] text-[var(--color-muted)] shrink-0">
                               {svc.stage}
                             </span>
                           </label>

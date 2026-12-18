@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { ExternalLink, Filter, HelpCircle, Loader2, Search } from 'lucide-react';
+import { ExternalLink, HelpCircle, Loader2, Search } from 'lucide-react';
 import { searchApi } from '../api/client';
 import { formatRelativeTime } from '../lib/format';
 import { useToast } from '../context/ToastContext';
@@ -136,11 +136,11 @@ export function SearchPage() {
   return (
     <div className="space-y-4">
       <div>
-        <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-          Global Search
+        <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+          Search
         </h1>
         <p className="text-xs text-[var(--color-muted)] mt-0.5">
-          Full-text & Lucene structured search across submissions, files, results, alerts, YARA, and lists.
+          Query submissions, files, alerts, signatures, and lists.
         </p>
       </div>
 
@@ -180,9 +180,12 @@ export function SearchPage() {
 
         {showHelp && (
           <div className="g-surface overflow-hidden">
-            <div className="g-panel-header bg-[var(--color-paper-inset)]">
-              <span className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-muted)]">
-                Lucene Query Cheat-Sheet (click to execute)
+            <div className="g-panel-header">
+              <span className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Lucene query cheat-sheet
+              </span>
+              <span className="text-[11px] text-[var(--color-muted)]">
+                Click an example to execute
               </span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-px bg-[var(--color-rule)]">
@@ -209,22 +212,20 @@ export function SearchPage() {
       </div>
 
       {/* Underline Index Tabs */}
-      <div className="flex flex-wrap gap-1 border-b border-[var(--color-rule)]">
+      <div role="tablist" aria-label="Search indexes" className="g-tabs">
         {INDEX_TABS.map((t) => {
           const isActive = activeIndex === t.id;
           return (
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={isActive}
               onClick={() => {
                 setActiveIndex(t.id);
                 setSearchParams({ q: activeQuery, index: t.id });
               }}
-              className={`px-3 py-2 text-xs font-medium border-b-2 -mb-px cursor-pointer whitespace-nowrap transition-colors duration-[140ms] ${
-                isActive
-                  ? 'border-[var(--color-accent)] text-[var(--color-ink)] font-semibold'
-                  : 'border-transparent text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:border-[var(--color-rule-strong)]'
-              }`}
+              className="g-tab"
             >
               {t.label}
             </button>
@@ -235,11 +236,10 @@ export function SearchPage() {
       {/* Results + Facet Sidebar */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <aside className="lg:col-span-3 g-surface overflow-hidden">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--color-ink)]">
-              <Filter className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+          <div className="g-panel-header">
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
               Facets
-            </div>
+            </h2>
           </div>
           <div className="p-3.5 space-y-4">
             {Object.keys(facets).length === 0 ? (
@@ -249,7 +249,7 @@ export function SearchPage() {
             ) : (
               Object.entries(facets).map(([facetName, entries]) => (
                 <div key={facetName} className="space-y-1">
-                  <div className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] px-1.5">
+                  <div className="text-[11px] font-medium text-[var(--color-muted)] px-1.5">
                     {facetName}
                   </div>
                   <div className="space-y-0.5">
@@ -274,7 +274,7 @@ export function SearchPage() {
         </aside>
 
         <div className="lg:col-span-9 g-surface overflow-hidden">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
+          <div className="g-panel-header">
             <span className="text-xs text-[var(--color-muted)] tabular-nums">
               {loading ? 'Searching…' : `${total.toLocaleString()} result(s) in `}
               {!loading && (

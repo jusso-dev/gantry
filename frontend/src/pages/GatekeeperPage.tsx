@@ -1,38 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   AlertTriangle,
-  ArrowRight,
   Ban,
   CheckCircle2,
-  Cloud,
-  CloudOff,
-  Database,
   Download,
   Edit3,
   Eye,
   EyeOff,
-  FileCheck2,
-  FileCode2,
-  FileText,
-  FileWarning,
-  Globe,
-  Info,
-  KeyRound,
-  Layers,
   Loader2,
   Lock,
-  Package,
-  Play,
   Plus,
-  Radar,
   RefreshCw,
   Save,
   Search,
-  Shield,
-  ShieldAlert,
   ShieldCheck,
-  Stamp,
   Trash2,
   Upload,
   X,
@@ -247,11 +228,11 @@ interface IocReputationResult {
 const STAGE_ORDER = ['true_type', 'malware_scan', 'proactive_dlp', 'deep_cdr', 'vuln_sbom'] as const;
 
 const STAGE_LABELS: Record<string, { title: string; subtitle: string }> = {
-  true_type: { title: 'True File Type', subtitle: 'Magic header vs extension' },
-  malware_scan: { title: 'Threat Score', subtitle: 'Multi-engine & archive gate' },
-  proactive_dlp: { title: 'Proactive DLP', subtitle: 'Secrets, financial & PII' },
-  deep_cdr: { title: 'Deep CDR', subtitle: 'Structural disarm & rebuild' },
-  vuln_sbom: { title: 'SBOM & CVEs', subtitle: 'Offline OSV package gate' },
+  true_type: { title: 'True file type', subtitle: 'Magic header vs extension' },
+  malware_scan: { title: 'Threat score', subtitle: 'Local engines and archive check' },
+  proactive_dlp: { title: 'DLP', subtitle: 'Secrets, financial, and PII' },
+  deep_cdr: { title: 'CDR', subtitle: 'Structural disarm and rebuild' },
+  vuln_sbom: { title: 'SBOM & CVEs', subtitle: 'Offline OSV package check' },
 };
 
 const FEED_KIND_META: Record<
@@ -509,46 +490,65 @@ function formatSnakeLabel(raw?: string | null): string {
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
-function getActionBadgeClass(action: string): string {
+function getActionTone(action: string): { dot: string; text: string } {
   const a = action.toLowerCase();
   if (a === 'allow' || a === 'pass' || a === 'clean') {
-    return 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]';
+    return { dot: 'var(--verdict-safe)', text: 'text-[var(--verdict-safe)]' };
   }
   if (a === 'sanitize' || a === 'sanitized' || a === 'redact' || a === 'redacted') {
-    return 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]';
+    return { dot: 'var(--color-teal)', text: 'text-[var(--color-teal)]' };
   }
   if (a === 'detect' || a === 'warn' || a === 'quarantine' || a === 'quarantined' || a === 'suspicious') {
-    return 'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]';
+    return { dot: 'var(--verdict-suspicious)', text: 'text-[var(--verdict-suspicious)]' };
   }
   if (a === 'block' || a === 'blocked' || a === 'malicious' || a === 'blocked_tlp') {
-    return 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]';
+    return { dot: 'var(--verdict-critical)', text: 'text-[var(--verdict-critical)]' };
   }
-  return 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]';
+  return { dot: 'var(--color-muted)', text: 'text-[var(--color-muted)]' };
 }
 
-function getSeverityBadgeClass(severity?: string | null): string {
+function getSeverityTone(severity?: string | null): { dot: string; text: string } {
   const s = (severity || '').toLowerCase();
   if (s === 'critical') {
-    return 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]';
+    return { dot: 'var(--verdict-critical)', text: 'text-[var(--verdict-critical)]' };
   }
   if (s === 'high') {
-    return 'border-[var(--verdict-malicious-rule)] bg-[var(--verdict-malicious-bg)] text-[var(--verdict-malicious)]';
+    return { dot: 'var(--verdict-malicious)', text: 'text-[var(--verdict-malicious)]' };
   }
   if (s === 'medium' || s === 'moderate') {
-    return 'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]';
+    return { dot: 'var(--verdict-suspicious)', text: 'text-[var(--verdict-suspicious)]' };
   }
   if (s === 'low') {
-    return 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]';
+    return { dot: 'var(--verdict-info)', text: 'text-[var(--verdict-info)]' };
   }
-  return 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]';
+  return { dot: 'var(--color-muted)', text: 'text-[var(--color-muted)]' };
+}
+
+function StatusIndicator({
+  label,
+  tone,
+}: {
+  label: string;
+  tone: { dot: string; text: string };
+}) {
+  return (
+    <span className={`inline-flex items-center gap-1.5 font-medium ${tone.text}`}>
+      <span
+        className="w-1.5 h-1.5 rounded-full shrink-0"
+        style={{ backgroundColor: tone.dot }}
+        aria-hidden="true"
+      />
+      <span>{label}</span>
+    </span>
+  );
 }
 
 function getGatekeeperVerdictMeta(action: GatekeeperAction) {
   switch (action) {
     case 'allow':
       return {
-        label: 'ALLOW',
-        headline: 'Artifact cleared all Gatekeeper zero-trust stages for delivery',
+        label: 'Allow',
+        headline: 'File passed all Gatekeeper checks.',
         border: 'border-[var(--verdict-safe-rule)]',
         bg: 'bg-[var(--verdict-safe-bg)]',
         text: 'text-[var(--verdict-safe)]',
@@ -556,8 +556,8 @@ function getGatekeeperVerdictMeta(action: GatekeeperAction) {
       };
     case 'sanitize':
       return {
-        label: 'SANITIZE',
-        headline: 'Artifact disarmed or redacted by active pipeline controls and cleared for delivery',
+        label: 'Sanitize',
+        headline: 'File was disarmed or redacted and is ready for delivery.',
         border: 'border-[var(--color-teal-rule)]',
         bg: 'bg-[var(--color-teal-soft)]',
         text: 'text-[var(--color-teal)]',
@@ -565,8 +565,8 @@ function getGatekeeperVerdictMeta(action: GatekeeperAction) {
       };
     case 'quarantine':
       return {
-        label: 'QUARANTINE',
-        headline: 'Artifact isolated for analyst review — direct delivery withheld',
+        label: 'Quarantine',
+        headline: 'File isolated for analyst review; direct delivery withheld.',
         border: 'border-[var(--verdict-suspicious-rule)]',
         bg: 'bg-[var(--verdict-suspicious-bg)]',
         text: 'text-[var(--verdict-suspicious)]',
@@ -574,8 +574,8 @@ function getGatekeeperVerdictMeta(action: GatekeeperAction) {
       };
     default:
       return {
-        label: 'BLOCK',
-        headline: 'Artifact blocked by Gatekeeper policy enforcement',
+        label: 'Block',
+        headline: 'File blocked by profile policy.',
         border: 'border-[var(--verdict-critical-rule)]',
         bg: 'bg-[var(--verdict-critical-bg)]',
         text: 'text-[var(--verdict-critical)]',
@@ -776,17 +776,14 @@ function GatekeeperProfilesTab({
     <div className="space-y-5">
       {/* Profiles Section */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <Shield className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Gatekeeper Workflow Profiles
-              </h2>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Channel-specific zero-trust enforcement policies combining True-Type, threat score, Proactive DLP, Deep CDR, and CVE gates.
-              </p>
-            </div>
+        <div className="g-panel-header flex-wrap">
+          <div>
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Channel profiles
+            </h2>
+            <p className="text-xs text-[var(--color-muted)] mt-0.5">
+              Policies combining file type, threat score, DLP, CDR, and CVE checks.
+            </p>
           </div>
 
           <div className="flex items-center gap-2">
@@ -809,7 +806,7 @@ function GatekeeperProfilesTab({
                 className="g-btn-primary !h-8"
               >
                 <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-                New Profile
+                New profile
               </button>
             )}
           </div>
@@ -819,53 +816,41 @@ function GatekeeperProfilesTab({
           {loadingProfiles && profiles.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-8 text-xs text-[var(--color-muted)]">
               <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} />
-              Loading Gatekeeper profiles...
+              Loading profiles...
             </div>
           ) : profiles.length === 0 ? (
             <div className="py-8 text-center text-xs text-[var(--color-muted)]">
-              No Gatekeeper profiles returned by the server.
+              No profiles returned by the server.
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
               {profiles.map((profile) => {
                 const isSelected = evalProfileName === profile.name;
+                const metaParts = [formatSnakeLabel(profile.channel)];
+                if (profile.is_builtin) metaParts.push('Built-in');
+                if (profile.cdr_watermark) metaParts.push('Watermark');
                 return (
                   <div
                     key={profile.name}
-                    className={`rounded-[var(--radius-md)] border p-3.5 flex flex-col justify-between gap-3 transition-colors duration-[var(--dur-short)] ${
+                    className={`rounded-[var(--radius-sm)] border p-3.5 flex flex-col justify-between gap-3 transition-colors duration-[var(--dur-short)] ${
                       isSelected
-                        ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)]'
-                        : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] hover:border-[var(--color-rule-strong)]'
+                        ? 'border-[var(--color-ink)] bg-[var(--color-accent-soft)]'
+                        : 'border-[var(--color-rule)] bg-[var(--color-paper-2)] hover:border-[var(--color-rule-strong)]'
                     }`}
                   >
-                    <div className="space-y-2">
+                    <div className="space-y-2.5">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-sm font-semibold text-[var(--color-ink)] font-mono truncate">
-                              {profile.name}
-                            </span>
-                            {profile.is_builtin && (
-                              <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[9px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                                Built-in
-                              </span>
-                            )}
+                          <div className="text-[13px] font-semibold text-[var(--color-ink)] font-mono truncate">
+                            {profile.name}
                           </div>
-                          <div className="mt-1 flex items-center gap-1.5 flex-wrap">
-                            <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[10px] font-semibold uppercase text-[var(--verdict-info)]">
-                              {formatSnakeLabel(profile.channel)}
-                            </span>
-                            {profile.cdr_watermark && (
-                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[10px] font-semibold text-[var(--color-teal)]">
-                                <Stamp className="w-2.5 h-2.5" strokeWidth={1.75} />
-                                Watermark
-                              </span>
-                            )}
-                          </div>
+                          <p className="text-[11px] text-[var(--color-muted)] mt-0.5 truncate">
+                            {metaParts.join(' · ')}
+                          </p>
                         </div>
 
                         {isAdmin && (
-                          <div className="flex items-center gap-1 shrink-0">
+                          <div className="flex items-center gap-0.5 shrink-0">
                             <button
                               type="button"
                               onClick={() => openEditEditor(profile)}
@@ -896,74 +881,57 @@ function GatekeeperProfilesTab({
                       </div>
 
                       {profile.description && (
-                        <p className="text-[11px] text-[var(--color-ink-2)] leading-relaxed line-clamp-2">
+                        <p className="text-xs text-[var(--color-ink-2)] leading-relaxed line-clamp-2">
                           {profile.description}
                         </p>
                       )}
 
-                      <dl className="grid grid-cols-2 gap-x-2 gap-y-1.5 pt-2 border-t border-[var(--color-rule)] text-[11px]">
+                      <dl className="grid grid-cols-2 gap-x-3 gap-y-2 pt-2.5 border-t border-[var(--color-rule)] text-xs">
                         <div>
-                          <dt className="text-[10px] uppercase tracking-[0.05em] text-[var(--color-muted)]">
-                            True-Type
-                          </dt>
+                          <dt className="text-[11px] text-[var(--color-muted)]">File type</dt>
                           <dd className="font-medium text-[var(--color-ink)]">
                             {!profile.verify_true_type
                               ? 'Off'
                               : profile.block_on_type_mismatch
-                                ? 'Enforce Block'
-                                : 'Warn Only'}
+                                ? 'Block mismatch'
+                                : 'Warn'}
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-[10px] uppercase tracking-[0.05em] text-[var(--color-muted)]">
-                            Score Cap
-                          </dt>
-                          <dd className="font-semibold tabular-nums text-[var(--color-ink)]">
+                          <dt className="text-[11px] text-[var(--color-muted)]">Score cap</dt>
+                          <dd className="font-medium tabular-nums text-[var(--color-ink)]">
                             &lt; {profile.max_threat_score}
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-[10px] uppercase tracking-[0.05em] text-[var(--color-muted)]">
-                            DLP Mode
-                          </dt>
-                          <dd className="mt-0.5">
-                            <span
-                              className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getActionBadgeClass(
-                                profile.dlp_mode
-                              )}`}
-                            >
-                              {profile.dlp_mode}
-                            </span>
+                          <dt className="text-[11px] text-[var(--color-muted)]">DLP</dt>
+                          <dd>
+                            <StatusIndicator
+                              label={formatSnakeLabel(profile.dlp_mode)}
+                              tone={getActionTone(profile.dlp_mode)}
+                            />
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-[10px] uppercase tracking-[0.05em] text-[var(--color-muted)]">
-                            Deep CDR
-                          </dt>
+                          <dt className="text-[11px] text-[var(--color-muted)]">CDR</dt>
                           <dd className="font-medium text-[var(--color-ink)] truncate">
-                            {profile.cdr_enabled ? profile.cdr_policy_name : 'Disabled'}
+                            {profile.cdr_enabled ? profile.cdr_policy_name : 'Off'}
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-[10px] uppercase tracking-[0.05em] text-[var(--color-muted)]">
-                            CVE Gate
-                          </dt>
-                          <dd className="mt-0.5">
-                            <span
-                              className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getSeverityBadgeClass(
-                                profile.cve_gate === 'none' ? '' : profile.cve_gate
-                              )}`}
-                            >
-                              {profile.cve_gate}
-                            </span>
+                          <dt className="text-[11px] text-[var(--color-muted)]">CVE gate</dt>
+                          <dd>
+                            <StatusIndicator
+                              label={formatSnakeLabel(profile.cve_gate)}
+                              tone={getSeverityTone(profile.cve_gate === 'none' ? '' : profile.cve_gate)}
+                            />
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-[10px] uppercase tracking-[0.05em] text-[var(--color-muted)]">
-                            Encrypted / Threat
-                          </dt>
-                          <dd className="font-medium text-[var(--color-ink-2)] uppercase text-[10px] mt-0.5">
-                            {profile.encrypted_archive_action} / {profile.on_threat_action}
+                          <dt className="text-[11px] text-[var(--color-muted)]">Encrypted / Threat</dt>
+                          <dd className="font-medium text-[var(--color-ink-2)]">
+                            {formatSnakeLabel(profile.encrypted_archive_action)} /{' '}
+                            {formatSnakeLabel(profile.on_threat_action)}
                           </dd>
                         </div>
                       </dl>
@@ -972,333 +940,325 @@ function GatekeeperProfilesTab({
                     <button
                       type="button"
                       onClick={() => setEvalProfileName(profile.name)}
-                      className={`w-full py-1.5 px-2.5 rounded-[var(--radius-sm)] border text-[11px] font-semibold transition-colors duration-[var(--dur-short)] cursor-pointer ${
+                      className={`w-full py-1.5 px-2.5 rounded-[var(--radius-sm)] border text-xs font-medium transition-colors duration-[var(--dur-short)] cursor-pointer ${
                         isSelected
                           ? 'border-[var(--color-accent)] bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
                           : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-ink)] hover:bg-[var(--color-paper-3)]'
                       }`}
                     >
-                      {isSelected ? 'Selected in Test Bench' : 'Use in Test Bench'}
+                      {isSelected ? 'Selected in test bench' : 'Use in test bench'}
                     </button>
                   </div>
                 );
               })}
             </div>
           )}
-
-          {/* Admin Inline Editor */}
-          {isAdmin && editingProfile && (
-            <form
-              onSubmit={(e) => void handleSaveProfile(e)}
-              className="mt-4 rounded-[var(--radius-md)] border border-[var(--color-accent)] bg-[var(--color-paper-2)] overflow-hidden"
-            >
-              <div className="g-panel-header bg-[var(--color-paper-inset)]">
-                <div className="flex items-center gap-2">
-                  <Edit3 className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-                  <h3 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                    {isCreatingNew
-                      ? 'Create Custom Gatekeeper Profile'
-                      : `Edit Profile: ${editingProfile.name}`}
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingProfile(null);
-                    setIsCreatingNew(false);
-                  }}
-                  className="g-btn-ghost !h-7 !px-1.5"
-                  aria-label="Close editor"
-                >
-                  <X className="w-3.5 h-3.5" strokeWidth={1.75} />
-                </button>
-              </div>
-
-              <div className="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5 text-xs">
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    Profile Name
-                  </label>
-                  <input
-                    type="text"
-                    value={editingProfile.name}
-                    disabled={!isCreatingNew}
-                    onChange={(e) =>
-                      setEditingProfile({ ...editingProfile, name: e.target.value })
-                    }
-                    placeholder="e.g. partner-sftp"
-                    className="g-input font-mono"
-                    required
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    Ingestion Channel
-                  </label>
-                  <input
-                    type="text"
-                    value={editingProfile.channel}
-                    onChange={(e) =>
-                      setEditingProfile({ ...editingProfile, channel: e.target.value })
-                    }
-                    placeholder="general, web_upload, email, kiosk"
-                    className="g-input"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    Max Threat Score
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={5000}
-                    step={50}
-                    value={editingProfile.max_threat_score}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        max_threat_score: Number(e.target.value) || 0,
-                      })
-                    }
-                    className="g-input tabular-nums"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    On Threat Action
-                  </label>
-                  <select
-                    value={editingProfile.on_threat_action}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        on_threat_action: e.target.value as GatekeeperAction,
-                      })
-                    }
-                    className="g-input"
-                  >
-                    <option value="block">Block</option>
-                    <option value="quarantine">Quarantine</option>
-                    <option value="sanitize">Sanitize</option>
-                    <option value="allow">Allow</option>
-                  </select>
-                </div>
-
-                <div className="md:col-span-2 lg:col-span-4">
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    Description
-                  </label>
-                  <input
-                    type="text"
-                    value={editingProfile.description}
-                    onChange={(e) =>
-                      setEditingProfile({ ...editingProfile, description: e.target.value })
-                    }
-                    placeholder="Describe the channel risk posture and controls"
-                    className="g-input"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    Proactive DLP Mode
-                  </label>
-                  <select
-                    value={editingProfile.dlp_mode}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        dlp_mode: e.target.value as DlpGateMode,
-                      })
-                    }
-                    className="g-input"
-                  >
-                    <option value="off">Off</option>
-                    <option value="detect">Detect</option>
-                    <option value="redact">Redact Inline</option>
-                    <option value="block">Block</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    DLP Policy Name
-                  </label>
-                  <input
-                    type="text"
-                    value={editingProfile.dlp_policy_name}
-                    onChange={(e) =>
-                      setEditingProfile({ ...editingProfile, dlp_policy_name: e.target.value })
-                    }
-                    className="g-input font-mono"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    CDR Policy Name
-                  </label>
-                  <input
-                    type="text"
-                    value={editingProfile.cdr_policy_name}
-                    onChange={(e) =>
-                      setEditingProfile({ ...editingProfile, cdr_policy_name: e.target.value })
-                    }
-                    className="g-input font-mono"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    CVE Severity Gate
-                  </label>
-                  <select
-                    value={editingProfile.cve_gate}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        cve_gate: e.target.value as CveSeverityGate,
-                      })
-                    }
-                    className="g-input"
-                  >
-                    <option value="none">None (Report Only)</option>
-                    <option value="critical">Block Critical</option>
-                    <option value="high">Block High &amp; Critical</option>
-                    <option value="medium">Block Medium+</option>
-                    <option value="low">Block Low+</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    Encrypted Archives
-                  </label>
-                  <select
-                    value={editingProfile.encrypted_archive_action}
-                    onChange={(e) =>
-                      setEditingProfile({
-                        ...editingProfile,
-                        encrypted_archive_action: e.target.value as EncryptedArchiveAction,
-                      })
-                    }
-                    className="g-input"
-                  >
-                    <option value="quarantine">Quarantine</option>
-                    <option value="block">Block</option>
-                    <option value="allow">Allow</option>
-                  </select>
-                </div>
-
-                <div className="md:col-span-2 lg:col-span-3 flex flex-wrap items-center gap-4 pt-2">
-                  <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--color-ink)]">
-                    <input
-                      type="checkbox"
-                      checked={editingProfile.verify_true_type}
-                      onChange={(e) =>
-                        setEditingProfile({
-                          ...editingProfile,
-                          verify_true_type: e.target.checked,
-                        })
-                      }
-                      className="rounded border-[var(--color-rule-strong)]"
-                    />
-                    Verify True File Type
-                  </label>
-
-                  <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--color-ink)]">
-                    <input
-                      type="checkbox"
-                      checked={editingProfile.block_on_type_mismatch}
-                      onChange={(e) =>
-                        setEditingProfile({
-                          ...editingProfile,
-                          block_on_type_mismatch: e.target.checked,
-                        })
-                      }
-                      className="rounded border-[var(--color-rule-strong)]"
-                    />
-                    Block Type Mismatch
-                  </label>
-
-                  <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--color-ink)]">
-                    <input
-                      type="checkbox"
-                      checked={editingProfile.cdr_enabled}
-                      onChange={(e) =>
-                        setEditingProfile({ ...editingProfile, cdr_enabled: e.target.checked })
-                      }
-                      className="rounded border-[var(--color-rule-strong)]"
-                    />
-                    Enable Deep CDR
-                  </label>
-
-                  <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--color-ink)]">
-                    <input
-                      type="checkbox"
-                      checked={editingProfile.cdr_watermark}
-                      onChange={(e) =>
-                        setEditingProfile({ ...editingProfile, cdr_watermark: e.target.checked })
-                      }
-                      className="rounded border-[var(--color-rule-strong)]"
-                    />
-                    Apply Provenance Watermark
-                  </label>
-                </div>
-              </div>
-
-              <div className="px-4 py-3 border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)] flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingProfile(null);
-                    setIsCreatingNew(false);
-                  }}
-                  className="g-btn-secondary !h-8"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingProfile}
-                  className="g-btn-primary !h-8"
-                >
-                  {savingProfile ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                  ) : (
-                    <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  )}
-                  Save Profile
-                </button>
-              </div>
-            </form>
-          )}
         </div>
+
+        {/* Admin Inline Editor */}
+        {isAdmin && editingProfile && (
+          <form
+            onSubmit={(e) => void handleSaveProfile(e)}
+            className="border-t border-[var(--color-rule)]"
+          >
+            <div className="g-panel-header">
+              <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                {isCreatingNew ? 'New profile' : `Edit profile: ${editingProfile.name}`}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingProfile(null);
+                  setIsCreatingNew(false);
+                }}
+                className="g-btn-ghost !h-7 !px-1.5"
+                aria-label="Close editor"
+              >
+                <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </button>
+            </div>
+
+            <div className="p-4 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5 text-xs">
+              <div>
+                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  Profile name
+                </label>
+                <input
+                  type="text"
+                  value={editingProfile.name}
+                  disabled={!isCreatingNew}
+                  onChange={(e) =>
+                    setEditingProfile({ ...editingProfile, name: e.target.value })
+                  }
+                  placeholder="e.g. partner-sftp"
+                  className="g-input font-mono"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  Channel
+                </label>
+                <input
+                  type="text"
+                  value={editingProfile.channel}
+                  onChange={(e) =>
+                    setEditingProfile({ ...editingProfile, channel: e.target.value })
+                  }
+                  placeholder="general, web_upload, email, kiosk"
+                  className="g-input"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  Max threat score
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={5000}
+                  step={50}
+                  value={editingProfile.max_threat_score}
+                  onChange={(e) =>
+                    setEditingProfile({
+                      ...editingProfile,
+                      max_threat_score: Number(e.target.value) || 0,
+                    })
+                  }
+                  className="g-input tabular-nums"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  On threat action
+                </label>
+                <select
+                  value={editingProfile.on_threat_action}
+                  onChange={(e) =>
+                    setEditingProfile({
+                      ...editingProfile,
+                      on_threat_action: e.target.value as GatekeeperAction,
+                    })
+                  }
+                  className="g-input"
+                >
+                  <option value="block">Block</option>
+                  <option value="quarantine">Quarantine</option>
+                  <option value="sanitize">Sanitize</option>
+                  <option value="allow">Allow</option>
+                </select>
+              </div>
+
+              <div className="md:col-span-2 lg:col-span-4">
+                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  Description
+                </label>
+                <input
+                  type="text"
+                  value={editingProfile.description}
+                  onChange={(e) =>
+                    setEditingProfile({ ...editingProfile, description: e.target.value })
+                  }
+                  placeholder="Describe the channel risk posture and controls"
+                  className="g-input"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  DLP mode
+                </label>
+                <select
+                  value={editingProfile.dlp_mode}
+                  onChange={(e) =>
+                    setEditingProfile({
+                      ...editingProfile,
+                      dlp_mode: e.target.value as DlpGateMode,
+                    })
+                  }
+                  className="g-input"
+                >
+                  <option value="off">Off</option>
+                  <option value="detect">Detect</option>
+                  <option value="redact">Redact inline</option>
+                  <option value="block">Block</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  DLP policy name
+                </label>
+                <input
+                  type="text"
+                  value={editingProfile.dlp_policy_name}
+                  onChange={(e) =>
+                    setEditingProfile({ ...editingProfile, dlp_policy_name: e.target.value })
+                  }
+                  className="g-input font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  CDR policy name
+                </label>
+                <input
+                  type="text"
+                  value={editingProfile.cdr_policy_name}
+                  onChange={(e) =>
+                    setEditingProfile({ ...editingProfile, cdr_policy_name: e.target.value })
+                  }
+                  className="g-input font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  CVE severity gate
+                </label>
+                <select
+                  value={editingProfile.cve_gate}
+                  onChange={(e) =>
+                    setEditingProfile({
+                      ...editingProfile,
+                      cve_gate: e.target.value as CveSeverityGate,
+                    })
+                  }
+                  className="g-input"
+                >
+                  <option value="none">None (report only)</option>
+                  <option value="critical">Block critical</option>
+                  <option value="high">Block high &amp; critical</option>
+                  <option value="medium">Block medium+</option>
+                  <option value="low">Block low+</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                  Encrypted archives
+                </label>
+                <select
+                  value={editingProfile.encrypted_archive_action}
+                  onChange={(e) =>
+                    setEditingProfile({
+                      ...editingProfile,
+                      encrypted_archive_action: e.target.value as EncryptedArchiveAction,
+                    })
+                  }
+                  className="g-input"
+                >
+                  <option value="quarantine">Quarantine</option>
+                  <option value="block">Block</option>
+                  <option value="allow">Allow</option>
+                </select>
+              </div>
+
+              <div className="md:col-span-2 lg:col-span-3 flex flex-wrap items-center gap-4 pt-2">
+                <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--color-ink)]">
+                  <input
+                    type="checkbox"
+                    checked={editingProfile.verify_true_type}
+                    onChange={(e) =>
+                      setEditingProfile({
+                        ...editingProfile,
+                        verify_true_type: e.target.checked,
+                      })
+                    }
+                    className="rounded border-[var(--color-rule-strong)]"
+                  />
+                  Verify true file type
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--color-ink)]">
+                  <input
+                    type="checkbox"
+                    checked={editingProfile.block_on_type_mismatch}
+                    onChange={(e) =>
+                      setEditingProfile({
+                        ...editingProfile,
+                        block_on_type_mismatch: e.target.checked,
+                      })
+                    }
+                    className="rounded border-[var(--color-rule-strong)]"
+                  />
+                  Block type mismatch
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--color-ink)]">
+                  <input
+                    type="checkbox"
+                    checked={editingProfile.cdr_enabled}
+                    onChange={(e) =>
+                      setEditingProfile({ ...editingProfile, cdr_enabled: e.target.checked })
+                    }
+                    className="rounded border-[var(--color-rule-strong)]"
+                  />
+                  Enable CDR
+                </label>
+
+                <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--color-ink)]">
+                  <input
+                    type="checkbox"
+                    checked={editingProfile.cdr_watermark}
+                    onChange={(e) =>
+                      setEditingProfile({ ...editingProfile, cdr_watermark: e.target.checked })
+                    }
+                    className="rounded border-[var(--color-rule-strong)]"
+                  />
+                  Apply watermark
+                </label>
+              </div>
+            </div>
+
+            <div className="px-4 py-3 border-t border-[var(--color-rule)] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingProfile(null);
+                  setIsCreatingNew(false);
+                }}
+                className="g-btn-secondary !h-8"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingProfile}
+                className="g-btn-primary !h-8"
+              >
+                {savingProfile ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
+                ) : (
+                  <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
+                )}
+                Save profile
+              </button>
+            </div>
+          </form>
+        )}
       </section>
 
-      {/* Live 5-Stage Gatekeeper Test Bench */}
+      {/* Evaluation Test Bench */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <Play className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Live 5-Stage Gatekeeper Test Bench
-              </h2>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Evaluate any uploaded artifact or sample payload through True-Type → Threat Score → Proactive DLP → Deep CDR → SBOM/CVE.
-              </p>
-            </div>
+        <div className="g-panel-header flex-wrap">
+          <div>
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Evaluation test bench
+            </h2>
+            <p className="text-xs text-[var(--color-muted)] mt-0.5">
+              Test a file or pasted payload against file type, threat score, DLP, CDR, and CVE checks.
+            </p>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
             <label
               htmlFor="gk-eval-profile"
-              className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]"
+              className="text-xs font-medium text-[var(--color-muted)]"
             >
               Profile
             </label>
@@ -1322,36 +1282,34 @@ function GatekeeperProfilesTab({
 
         <div className="p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] p-0.5">
+            <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-0.5">
               <button
                 type="button"
                 onClick={() => setInputMode('paste')}
                 className={`px-3 py-1 rounded-[var(--radius-xs)] text-xs font-medium transition-colors cursor-pointer ${
                   inputMode === 'paste'
-                    ? 'bg-[var(--color-paper-2)] text-[var(--color-ink)] shadow-xs'
+                    ? 'bg-[var(--color-paper-2)] text-[var(--color-ink)]'
                     : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
                 }`}
               >
-                Paste Sample Text
+                Paste sample
               </button>
               <button
                 type="button"
                 onClick={() => setInputMode('upload')}
                 className={`px-3 py-1 rounded-[var(--radius-xs)] text-xs font-medium transition-colors cursor-pointer ${
                   inputMode === 'upload'
-                    ? 'bg-[var(--color-paper-2)] text-[var(--color-ink)] shadow-xs'
+                    ? 'bg-[var(--color-paper-2)] text-[var(--color-ink)]'
                     : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
                 }`}
               >
-                Upload File
+                Upload file
               </button>
             </div>
 
             {inputMode === 'paste' && (
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[10px] font-semibold uppercase tracking-[0.05em] text-[var(--color-muted)]">
-                  Presets:
-                </span>
+                <span className="text-[11px] text-[var(--color-muted)]">Presets:</span>
                 {SYNTHETIC_GATEKEEPER_SAMPLES.map((sample) => (
                   <button
                     key={sample.label}
@@ -1374,9 +1332,9 @@ function GatekeeperProfilesTab({
               <div className="flex flex-wrap items-center gap-2">
                 <label
                   htmlFor="gk-sample-filename"
-                  className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]"
+                  className="text-[11px] font-medium text-[var(--color-muted)]"
                 >
-                  Simulated Filename
+                  Filename
                 </label>
                 <input
                   id="gk-sample-filename"
@@ -1396,17 +1354,17 @@ function GatekeeperProfilesTab({
               />
             </div>
           ) : (
-            <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] p-5 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="rounded-[var(--radius-sm)] border border-dashed border-[var(--color-rule-strong)] p-5 flex flex-col sm:flex-row items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <Upload className="w-5 h-5 text-[var(--color-accent)] shrink-0" strokeWidth={1.75} />
+                <Upload className="w-4 h-4 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
                 <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[var(--color-ink)] truncate">
-                    {evalFile ? evalFile.name : 'Choose a file to evaluate through Gatekeeper'}
+                  <p className="text-xs font-medium text-[var(--color-ink)] truncate">
+                    {evalFile ? evalFile.name : 'Choose a file to evaluate'}
                   </p>
-                  <p className="text-[11px] text-[var(--color-muted)]">
+                  <p className="text-[11px] text-[var(--color-muted)] tabular-nums">
                     {evalFile
-                      ? `${bytesToSize(evalFile.size)} · Ready for 5-stage inspection`
-                      : 'PDF, Office, CSV, RTF, EML, HTML, SVG, Images, ZIP, Lockfiles, or Binaries'}
+                      ? `${bytesToSize(evalFile.size)} · Ready for evaluation`
+                      : 'PDF, Office, CSV, RTF, EML, HTML, SVG, images, ZIP, lockfiles, or binaries'}
                   </p>
                 </div>
               </div>
@@ -1422,7 +1380,7 @@ function GatekeeperProfilesTab({
                   onClick={() => evalFileInputRef.current?.click()}
                   className="g-btn-secondary !h-8"
                 >
-                  Select File
+                  Select file
                 </button>
                 {evalFile && (
                   <button
@@ -1439,7 +1397,7 @@ function GatekeeperProfilesTab({
 
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <p className="text-[11px] text-[var(--color-muted)]">
-              Evaluates synchronously via <code className="font-mono">POST /api/v4/gatekeeper/evaluate</code> with zero external network calls.
+              Evaluates locally via <code className="font-mono">POST /api/v4/gatekeeper/evaluate</code>.
             </p>
             <button
               type="button"
@@ -1452,7 +1410,7 @@ function GatekeeperProfilesTab({
               ) : (
                 <ShieldCheck className="w-4 h-4" strokeWidth={1.75} />
               )}
-              {evaluating ? 'Evaluating Pipeline...' : 'Run Gatekeeper Evaluation'}
+              {evaluating ? 'Evaluating...' : 'Run evaluation'}
             </button>
           </div>
 
@@ -1465,55 +1423,69 @@ function GatekeeperProfilesTab({
 
           {/* Evaluation Output */}
           {evalResult && verdictMeta && (
-            <div className="space-y-4 pt-2 border-t border-[var(--color-rule)]">
+            <div className="space-y-4 pt-4 border-t border-[var(--color-rule)]">
               {/* Verdict Banner */}
               <div
-                className={`rounded-[var(--radius-md)] border ${verdictMeta.border} ${verdictMeta.bg} p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3`}
+                className={`rounded-[var(--radius-sm)] border ${verdictMeta.border} ${verdictMeta.bg} p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3`}
               >
-                <div className="flex items-start gap-3 min-w-0">
+                <div className="flex items-start gap-2.5 min-w-0">
                   <verdictMeta.Icon
-                    className={`w-5 h-5 mt-0.5 shrink-0 ${verdictMeta.text}`}
+                    className={`w-4 h-4 mt-0.5 shrink-0 ${verdictMeta.text}`}
                     strokeWidth={1.75}
                   />
                   <div className="min-w-0 space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span
-                        className={`px-2 py-0.5 rounded-[var(--radius-xs)] border ${verdictMeta.border} bg-[var(--color-paper-2)] text-xs font-bold tracking-[0.06em] ${verdictMeta.text}`}
-                      >
+                      <span className={`text-xs font-semibold ${verdictMeta.text}`}>
                         {verdictMeta.label}
                       </span>
-                      <span className="text-xs font-semibold text-[var(--color-ink)]">
+                      <span className="text-xs text-[var(--color-ink)]">
                         {verdictMeta.headline}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--color-ink-2)] tabular-nums">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--color-ink-2)] tabular-nums">
                       <span>
-                        Profile: <strong className="font-mono">{evalResult.decision.profile_name}</strong>
+                        Profile{' '}
+                        <strong className="font-mono font-medium text-[var(--color-ink)]">
+                          {evalResult.decision.profile_name}
+                        </strong>
                       </span>
+                      <span className="text-[var(--color-rule-strong)]">·</span>
                       <span>
-                        True Type:{' '}
-                        <strong className="font-mono">
+                        Type{' '}
+                        <strong className="font-mono font-medium text-[var(--color-ink)]">
                           {evalResult.decision.true_type.detected_type}
                         </strong>
                         {evalResult.decision.true_type.mismatch && (
-                          <span className="ml-1 text-[var(--verdict-critical)] font-semibold">
-                            (Mismatch)
+                          <span className="ml-1 text-[var(--verdict-critical)] font-medium">
+                            (mismatch)
                           </span>
                         )}
                       </span>
+                      <span className="text-[var(--color-rule-strong)]">·</span>
                       <span>
-                        Threat Score: <strong>{evalResult.decision.threat_score}</strong>
+                        Threat score{' '}
+                        <strong className="font-medium text-[var(--color-ink)]">
+                          {evalResult.decision.threat_score}
+                        </strong>
                       </span>
+                      <span className="text-[var(--color-rule-strong)]">·</span>
                       <span>
-                        DLP Matches: <strong>{evalResult.decision.dlp_matches}</strong>
+                        DLP matches{' '}
+                        <strong className="font-medium text-[var(--color-ink)]">
+                          {evalResult.decision.dlp_matches}
+                        </strong>
                       </span>
+                      <span className="text-[var(--color-rule-strong)]">·</span>
                       <span>
-                        CVEs: <strong>{evalResult.decision.cve_count}</strong>
+                        CVEs{' '}
+                        <strong className="font-medium text-[var(--color-ink)]">
+                          {evalResult.decision.cve_count}
+                        </strong>
                       </span>
                     </div>
 
                     {evalResult.decision.blocked_reasons.length > 0 && (
-                      <ul className="mt-2 space-y-1 text-xs text-[var(--verdict-critical)] list-disc pl-4">
+                      <ul className="mt-1.5 space-y-0.5 text-xs text-[var(--verdict-critical)] list-disc pl-4">
                         {evalResult.decision.blocked_reasons.map((reason, idx) => (
                           <li key={`${reason}-${idx}`}>{reason}</li>
                         ))}
@@ -1534,54 +1506,41 @@ function GatekeeperProfilesTab({
                     className="g-btn-primary shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    Download {evalResult.decision.redacted ? 'Redacted' : 'Clean'} Output
+                    Download {evalResult.decision.redacted ? 'redacted' : 'clean'} output
                   </button>
                 )}
               </div>
 
-              {/* 5-Stage Pipeline Waterfall */}
+              {/* Stage Results Strip */}
               <div>
-                <h3 className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-2">
-                  5-Stage Pipeline Waterfall
+                <h3 className="text-xs font-semibold text-[var(--color-ink)] mb-2">
+                  Stage results
                 </h3>
-                <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5">
+                <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] grid grid-cols-1 md:grid-cols-5 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
                   {STAGE_ORDER.map((stageKey, index) => {
                     const outcome = stageOutcomesByKey.get(stageKey);
                     const meta = STAGE_LABELS[stageKey];
                     const status = outcome?.status ?? 'skipped';
                     return (
-                      <div key={stageKey} className="relative flex items-stretch">
-                        <div className="flex-1 rounded-[var(--radius-md)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-3 flex flex-col justify-between gap-2">
-                          <div className="space-y-1">
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="text-[10px] font-bold tabular-nums text-[var(--color-muted)]">
-                                0{index + 1}
-                              </span>
-                              <span
-                                className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getActionBadgeClass(
-                                  status
-                                )}`}
-                              >
-                                {status}
-                              </span>
-                            </div>
-                            <p className="text-xs font-semibold text-[var(--color-ink)]">
-                              {meta.title}
-                            </p>
-                            <p className="text-[10px] text-[var(--color-muted)]">{meta.subtitle}</p>
+                      <div key={stageKey} className="p-3 flex flex-col justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="font-mono tabular-nums text-[var(--color-muted)]">
+                              0{index + 1}
+                            </span>
+                            <StatusIndicator
+                              label={formatSnakeLabel(status)}
+                              tone={getActionTone(status)}
+                            />
                           </div>
-                          <p className="text-[11px] text-[var(--color-ink-2)] leading-snug pt-2 border-t border-[var(--color-rule)]">
-                            {outcome?.detail || 'Stage did not emit detail.'}
+                          <p className="text-xs font-semibold text-[var(--color-ink)]">
+                            {meta.title}
                           </p>
+                          <p className="text-[11px] text-[var(--color-muted)]">{meta.subtitle}</p>
                         </div>
-                        {index < STAGE_ORDER.length - 1 && (
-                          <div
-                            className="hidden md:flex items-center justify-center pl-1 text-[var(--color-muted)]"
-                            aria-hidden="true"
-                          >
-                            <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.75} />
-                          </div>
-                        )}
+                        <p className="text-[11px] text-[var(--color-ink-2)] leading-snug pt-2 border-t border-[var(--color-rule)]">
+                          {outcome?.detail || 'No detail emitted.'}
+                        </p>
                       </div>
                     );
                   })}
@@ -1704,17 +1663,14 @@ function ProactiveDlpTab({
     <div className="space-y-5">
       {/* Active DLP Policies */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <KeyRound className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Proactive DLP Policies &amp; Rule Categories
-              </h2>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Zero-leak masking invariant: raw credentials, financial PANs, AU TFN / Medicare, and US SSN values are never stored or echoed.
-              </p>
-            </div>
+        <div className="g-panel-header flex-wrap">
+          <div>
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              DLP policies
+            </h2>
+            <p className="text-xs text-[var(--color-muted)] mt-0.5">
+              Raw secrets, card numbers, AU TFN/Medicare, and US SSN values are masked before storage or display.
+            </p>
           </div>
 
           <button
@@ -1746,76 +1702,72 @@ function ProactiveDlpTab({
                     key={policy.name}
                     type="button"
                     onClick={() => setSelectedPolicy(policy.name)}
-                    className={`text-left rounded-[var(--radius-md)] border p-3.5 space-y-2.5 transition-colors duration-[var(--dur-short)] cursor-pointer ${
+                    className={`text-left rounded-[var(--radius-sm)] border p-3.5 space-y-2.5 transition-colors duration-[var(--dur-short)] cursor-pointer ${
                       active
-                        ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)]'
-                        : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] hover:border-[var(--color-rule-strong)]'
+                        ? 'border-[var(--color-ink)] bg-[var(--color-accent-soft)]'
+                        : 'border-[var(--color-rule)] bg-[var(--color-paper-2)] hover:border-[var(--color-rule-strong)]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold font-mono text-[var(--color-ink)]">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-[13px] font-semibold font-mono text-[var(--color-ink)]">
                         {policy.name}
                       </span>
-                      <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] font-mono text-[10px] text-[var(--color-muted)]">
+                      <span className="font-mono text-[11px] text-[var(--color-muted)] truncate">
                         {policy.redaction_marker || '[REDACTED]'}
                       </span>
                     </div>
 
                     {policy.description && (
-                      <p className="text-[11px] text-[var(--color-ink-2)] leading-relaxed">
+                      <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">
                         {policy.description}
                       </p>
                     )}
 
-                    <div className="grid grid-cols-2 gap-2 pt-2 border-t border-[var(--color-rule)] text-[11px]">
+                    <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-2.5 border-t border-[var(--color-rule)] text-xs">
                       <div className="flex items-center justify-between gap-1">
-                        <span className="text-[var(--color-muted)]">Secrets</span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getActionBadgeClass(
-                            policy.secrets_action
-                          )}`}
-                        >
-                          {policy.secrets_action}
-                        </span>
+                        <dt className="text-[var(--color-muted)]">Secrets</dt>
+                        <dd>
+                          <StatusIndicator
+                            label={formatSnakeLabel(policy.secrets_action)}
+                            tone={getActionTone(policy.secrets_action)}
+                          />
+                        </dd>
                       </div>
                       <div className="flex items-center justify-between gap-1">
-                        <span className="text-[var(--color-muted)]">Financial</span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getActionBadgeClass(
-                            policy.financial_action
-                          )}`}
-                        >
-                          {policy.financial_action}
-                        </span>
+                        <dt className="text-[var(--color-muted)]">Financial</dt>
+                        <dd>
+                          <StatusIndicator
+                            label={formatSnakeLabel(policy.financial_action)}
+                            tone={getActionTone(policy.financial_action)}
+                          />
+                        </dd>
                       </div>
                       <div className="flex items-center justify-between gap-1">
-                        <span className="text-[var(--color-muted)]" title="AU TFN / Medicare / US SSN">
+                        <dt className="text-[var(--color-muted)]" title="AU TFN / Medicare / US SSN">
                           Gov IDs
-                        </span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getActionBadgeClass(
-                            policy.gov_id_action
-                          )}`}
-                        >
-                          {policy.gov_id_action}
-                        </span>
+                        </dt>
+                        <dd>
+                          <StatusIndicator
+                            label={formatSnakeLabel(policy.gov_id_action)}
+                            tone={getActionTone(policy.gov_id_action)}
+                          />
+                        </dd>
                       </div>
                       <div className="flex items-center justify-between gap-1">
-                        <span className="text-[var(--color-muted)]">PII</span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getActionBadgeClass(
-                            policy.pii_action
-                          )}`}
-                        >
-                          {policy.pii_action}
-                        </span>
+                        <dt className="text-[var(--color-muted)]">PII</dt>
+                        <dd>
+                          <StatusIndicator
+                            label={formatSnakeLabel(policy.pii_action)}
+                            tone={getActionTone(policy.pii_action)}
+                          />
+                        </dd>
                       </div>
-                    </div>
+                    </dl>
 
-                    <div className="flex items-center justify-between text-[10px] text-[var(--color-muted)] pt-1">
-                      <span>Custom regexes: {policy.custom_rules?.length ?? 0}</span>
-                      <span className={active ? 'text-[var(--color-accent)] font-semibold' : ''}>
-                        {active ? 'Active in Workbench' : 'Click to select'}
+                    <div className="flex items-center justify-between text-[11px] text-[var(--color-muted)] pt-1 tabular-nums">
+                      <span>Custom rules: {policy.custom_rules?.length ?? 0}</span>
+                      <span className={active ? 'text-[var(--color-ink)] font-medium' : ''}>
+                        {active ? 'Selected' : 'Select'}
                       </span>
                     </div>
                   </button>
@@ -1828,24 +1780,21 @@ function ProactiveDlpTab({
 
       {/* DLP Scan & Redact Workbench */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <EyeOff className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                DLP Scan &amp; Inline Redact Workbench
-              </h2>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Inspect plain text, CSV, HTML, DOCX, XLSX, or PDF content and optionally download inline-redacted copies.
-              </p>
-            </div>
+        <div className="g-panel-header flex-wrap">
+          <div>
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Scan and redact
+            </h2>
+            <p className="text-xs text-[var(--color-muted)] mt-0.5">
+              Inspect plain text, CSV, HTML, DOCX, XLSX, or PDF files and optionally download redacted output.
+            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center gap-2">
               <label
                 htmlFor="dlp-policy-select"
-                className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]"
+                className="text-xs font-medium text-[var(--color-muted)]"
               >
                 Policy
               </label>
@@ -1863,21 +1812,21 @@ function ProactiveDlpTab({
               </select>
             </div>
 
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--color-ink)] cursor-pointer select-none px-2.5 py-1 rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)]">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--color-ink)] cursor-pointer select-none px-2.5 h-8 rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)]">
               <input
                 type="checkbox"
                 checked={inlineRedact}
                 onChange={(e) => setInlineRedact(e.target.checked)}
                 className="rounded border-[var(--color-rule-strong)]"
               />
-              Inline Redact
+              Inline redact
             </label>
           </div>
         </div>
 
         <div className="p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] p-0.5">
+            <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-0.5">
               <button
                 type="button"
                 onClick={() => setInputMode('paste')}
@@ -1887,7 +1836,7 @@ function ProactiveDlpTab({
                     : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
                 }`}
               >
-                Paste Text
+                Paste text
               </button>
               <button
                 type="button"
@@ -1898,7 +1847,7 @@ function ProactiveDlpTab({
                     : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
                 }`}
               >
-                Upload File
+                Upload file
               </button>
             </div>
 
@@ -1911,7 +1860,7 @@ function ProactiveDlpTab({
                 }}
                 className="g-btn-secondary !h-7 !px-2.5 text-[11px]"
               >
-                Load Synthetic Sample
+                Load sample
               </button>
             )}
           </div>
@@ -1921,7 +1870,7 @@ function ProactiveDlpTab({
               <div className="flex items-center gap-2">
                 <label
                   htmlFor="dlp-filename"
-                  className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]"
+                  className="text-[11px] font-medium text-[var(--color-muted)]"
                 >
                   Filename
                 </label>
@@ -1943,14 +1892,14 @@ function ProactiveDlpTab({
               />
             </div>
           ) : (
-            <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] p-5 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="rounded-[var(--radius-sm)] border border-dashed border-[var(--color-rule-strong)] p-5 flex flex-col sm:flex-row items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <FileText className="w-5 h-5 text-[var(--color-accent)] shrink-0" strokeWidth={1.75} />
+                <Upload className="w-4 h-4 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
                 <div className="min-w-0">
-                  <p className="text-xs font-semibold text-[var(--color-ink)] truncate">
-                    {uploadFile ? uploadFile.name : 'Select a document for Proactive DLP scanning'}
+                  <p className="text-xs font-medium text-[var(--color-ink)] truncate">
+                    {uploadFile ? uploadFile.name : 'Select a document to scan'}
                   </p>
-                  <p className="text-[11px] text-[var(--color-muted)]">
+                  <p className="text-[11px] text-[var(--color-muted)] tabular-nums">
                     {uploadFile
                       ? bytesToSize(uploadFile.size)
                       : 'Supports .txt, .csv, .html, .docx, .xlsx, .pdf'}
@@ -1970,7 +1919,7 @@ function ProactiveDlpTab({
                   onClick={() => fileInputRef.current?.click()}
                   className="g-btn-secondary !h-8"
                 >
-                  Choose File
+                  Choose file
                 </button>
                 {uploadFile && (
                   <button
@@ -1997,7 +1946,7 @@ function ProactiveDlpTab({
               ) : (
                 <Search className="w-4 h-4" strokeWidth={1.75} />
               )}
-              {scanning ? 'Scanning Content...' : inlineRedact ? 'Scan & Redact' : 'Scan Content'}
+              {scanning ? 'Scanning...' : inlineRedact ? 'Scan & redact' : 'Scan content'}
             </button>
           </div>
 
@@ -2009,63 +1958,47 @@ function ProactiveDlpTab({
           )}
 
           {scanResult && (
-            <div className="space-y-4 pt-3 border-t border-[var(--color-rule)]">
-              {/* Summary KPIs */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                <div className="g-surface-inset p-3">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    Total Matches
-                  </p>
-                  <p className="mt-1 text-xl font-bold tabular-nums text-[var(--color-ink)]">
+            <div className="space-y-4 pt-4 border-t border-[var(--color-rule)]">
+              {/* Flat Hairline Summary Strip */}
+              <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
+                <div className="p-3">
+                  <p className="text-[11px] text-[var(--color-muted)]">Total matches</p>
+                  <p className="mt-1 text-lg font-semibold tabular-nums text-[var(--color-ink)]">
                     {scanResult.report.total_matches}
                   </p>
                 </div>
 
-                <div className="g-surface-inset p-3">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    Highest Severity
-                  </p>
-                  <div className="mt-1.5">
-                    <span
-                      className={`inline-flex px-2 py-0.5 rounded-[var(--radius-xs)] border text-xs font-semibold uppercase ${getSeverityBadgeClass(
-                        scanResult.report.highest_severity
-                      )}`}
-                    >
-                      {scanResult.report.highest_severity || 'none'}
-                    </span>
+                <div className="p-3">
+                  <p className="text-[11px] text-[var(--color-muted)]">Highest severity</p>
+                  <div className="mt-1.5 text-xs">
+                    <StatusIndicator
+                      label={formatSnakeLabel(scanResult.report.highest_severity || 'none')}
+                      tone={getSeverityTone(scanResult.report.highest_severity)}
+                    />
                   </div>
                 </div>
 
-                <div className="g-surface-inset p-3">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    Enforcement Status
-                  </p>
-                  <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
-                    <span
-                      className={`inline-flex px-2 py-0.5 rounded-[var(--radius-xs)] border text-xs font-semibold uppercase ${
-                        scanResult.report.blocked
-                          ? getActionBadgeClass('block')
-                          : getActionBadgeClass('allow')
-                      }`}
-                    >
-                      {scanResult.report.blocked ? 'Blocked' : 'Permitted'}
-                    </span>
+                <div className="p-3">
+                  <p className="text-[11px] text-[var(--color-muted)]">Enforcement</p>
+                  <div className="mt-1.5 flex items-center gap-2 flex-wrap text-xs">
+                    <StatusIndicator
+                      label={scanResult.report.blocked ? 'Blocked' : 'Permitted'}
+                      tone={getActionTone(scanResult.report.blocked ? 'block' : 'allow')}
+                    />
                     {scanResult.report.redacted && (
-                      <span
-                        className={`inline-flex px-2 py-0.5 rounded-[var(--radius-xs)] border text-xs font-semibold uppercase ${getActionBadgeClass(
-                          'redacted'
-                        )}`}
-                      >
-                        Redacted
-                      </span>
+                      <>
+                        <span className="text-[var(--color-rule-strong)]">·</span>
+                        <StatusIndicator
+                          label="Redacted"
+                          tone={getActionTone('redacted')}
+                        />
+                      </>
                     )}
                   </div>
                 </div>
 
-                <div className="g-surface-inset p-3 flex flex-col justify-between gap-2">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                    Redacted Artifact
-                  </p>
+                <div className="p-3 flex flex-col justify-between gap-1.5">
+                  <p className="text-[11px] text-[var(--color-muted)]">Redacted output</p>
                   {scanResult.redacted_base64 ? (
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <button
@@ -2097,49 +2030,52 @@ function ProactiveDlpTab({
                       )}
                     </div>
                   ) : (
-                    <span className="text-xs text-[var(--color-muted)]">No redacted output</span>
+                    <span className="text-xs text-[var(--color-muted)]">None</span>
                   )}
                 </div>
               </div>
 
               {showRedactedPreview && redactedPreviewText !== null && (
-                <div className="rounded-[var(--radius-sm)] border border-[var(--color-teal-rule)] bg-[var(--color-paper-inset)] p-3">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-teal)] mb-1.5">
-                    Redacted UTF-8 Output Preview
+                <div className="space-y-1.5">
+                  <p className="text-xs font-medium text-[var(--color-ink)]">
+                    Redacted UTF-8 preview
                   </p>
-                  <pre className="text-xs font-mono text-[var(--color-ink)] whitespace-pre-wrap break-all max-h-48 overflow-y-auto">
+                  <pre className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-3 text-xs font-mono text-[var(--color-ink)] whitespace-pre-wrap break-all max-h-48 overflow-y-auto">
                     {redactedPreviewText}
                   </pre>
                 </div>
               )}
 
               {/* Masked Findings Table */}
-              <div className="rounded-[var(--radius-md)] border border-[var(--color-rule)] overflow-hidden">
-                <div className="g-panel-header bg-[var(--color-paper-inset)]">
-                  <span className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                    Masked Findings ({scanResult.report.findings.length})
-                  </span>
-                  <span className="text-[11px] text-[var(--color-muted)]">
-                    Policy: <code className="font-mono">{scanResult.report.policy_name}</code>
+              <div className="pt-2 border-t border-[var(--color-rule)]">
+                <div className="flex items-center justify-between gap-2 pb-2.5">
+                  <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                    Masked findings{' '}
+                    <span className="font-normal text-[var(--color-muted)] tabular-nums">
+                      ({scanResult.report.findings.length})
+                    </span>
+                  </h3>
+                  <span className="text-xs text-[var(--color-muted)]">
+                    Policy: <code className="font-mono text-[var(--color-ink-2)]">{scanResult.report.policy_name}</code>
                   </span>
                 </div>
 
                 {scanResult.report.findings.length === 0 ? (
-                  <div className="px-4 py-6 text-center text-xs text-[var(--color-muted)]">
+                  <div className="py-6 text-center text-xs text-[var(--color-muted)]">
                     No sensitive patterns matched under this policy.
                   </div>
                 ) : (
-                  <div className="overflow-x-auto">
+                  <div className="overflow-x-auto border-t border-[var(--color-rule)]">
                     <table className="w-full text-xs text-left border-collapse">
                       <thead>
-                        <tr className="border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)] bg-[var(--color-paper-2)]">
-                          <th className="px-3.5 py-2 font-medium whitespace-nowrap">Rule ID</th>
-                          <th className="px-3.5 py-2 font-medium whitespace-nowrap">Category</th>
-                          <th className="px-3.5 py-2 font-medium whitespace-nowrap">Severity</th>
-                          <th className="px-3.5 py-2 font-medium whitespace-nowrap">Action</th>
-                          <th className="px-3.5 py-2 font-medium">Location</th>
-                          <th className="px-3.5 py-2 font-medium">Masked Preview</th>
-                          <th className="px-3.5 py-2 font-medium text-right whitespace-nowrap">Count</th>
+                        <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                          <th className="px-3 py-2 font-medium whitespace-nowrap">Rule ID</th>
+                          <th className="px-3 py-2 font-medium whitespace-nowrap">Category</th>
+                          <th className="px-3 py-2 font-medium whitespace-nowrap">Severity</th>
+                          <th className="px-3 py-2 font-medium whitespace-nowrap">Action</th>
+                          <th className="px-3 py-2 font-medium">Location</th>
+                          <th className="px-3 py-2 font-medium">Masked preview</th>
+                          <th className="px-3 py-2 font-medium text-right whitespace-nowrap">Count</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--color-rule)]">
@@ -2148,44 +2084,38 @@ function ProactiveDlpTab({
                             key={`${finding.rule_id}-${finding.location}-${idx}`}
                             className="g-row-hover"
                           >
-                            <td className="px-3.5 py-2.5 whitespace-nowrap">
-                              <div className="font-mono font-semibold text-[var(--color-ink)]">
+                            <td className="px-3 py-2.5 whitespace-nowrap">
+                              <div className="font-mono font-medium text-[var(--color-ink)]">
                                 {finding.rule_id}
                               </div>
                               {finding.rule_name && (
-                                <div className="text-[10px] text-[var(--color-muted)]">
+                                <div className="text-[11px] text-[var(--color-muted)]">
                                   {finding.rule_name}
                                 </div>
                               )}
                             </td>
-                            <td className="px-3.5 py-2.5 whitespace-nowrap text-[var(--color-ink-2)]">
+                            <td className="px-3 py-2.5 whitespace-nowrap text-[var(--color-ink-2)]">
                               {formatSnakeLabel(finding.category)}
                             </td>
-                            <td className="px-3.5 py-2.5 whitespace-nowrap">
-                              <span
-                                className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getSeverityBadgeClass(
-                                  finding.severity
-                                )}`}
-                              >
-                                {finding.severity}
-                              </span>
+                            <td className="px-3 py-2.5 whitespace-nowrap">
+                              <StatusIndicator
+                                label={formatSnakeLabel(finding.severity)}
+                                tone={getSeverityTone(finding.severity)}
+                              />
                             </td>
-                            <td className="px-3.5 py-2.5 whitespace-nowrap">
-                              <span
-                                className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getActionBadgeClass(
-                                  finding.action_taken
-                                )}`}
-                              >
-                                {finding.action_taken}
-                              </span>
+                            <td className="px-3 py-2.5 whitespace-nowrap">
+                              <StatusIndicator
+                                label={formatSnakeLabel(finding.action_taken)}
+                                tone={getActionTone(finding.action_taken)}
+                              />
                             </td>
-                            <td className="px-3.5 py-2.5 font-mono text-[11px] text-[var(--color-ink-2)]">
+                            <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--color-ink-2)]">
                               {finding.location || 'body'}
                             </td>
-                            <td className="px-3.5 py-2.5 font-mono text-[11px] text-[var(--color-ink)]">
+                            <td className="px-3 py-2.5 font-mono text-[11px] text-[var(--color-ink)]">
                               {finding.masked_match}
                             </td>
-                            <td className="px-3.5 py-2.5 text-right tabular-nums font-semibold text-[var(--color-ink)] whitespace-nowrap">
+                            <td className="px-3 py-2.5 text-right tabular-nums font-medium text-[var(--color-ink)] whitespace-nowrap">
                               ×{finding.count}
                             </td>
                           </tr>
@@ -2294,41 +2224,38 @@ function SbomVulnTab() {
   return (
     <div className="space-y-5">
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <Package className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                File-Based SBOM &amp; Vulnerability Scanner
-              </h2>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Pure-Rust offline component extraction &amp; CycloneDX 1.5 generation across lockfiles, archives (.zip/.jar/.tar.gz), and PE binaries (.exe/.dll).
-              </p>
-            </div>
+        <div className="g-panel-header flex-wrap">
+          <div>
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              SBOM and vulnerability scanner
+            </h2>
+            <p className="text-xs text-[var(--color-muted)] mt-0.5">
+              Extract components and generate CycloneDX 1.5 manifests from lockfiles, archives (.zip/.jar/.tar.gz), and PE binaries (.exe/.dll).
+            </p>
           </div>
 
-          <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] p-0.5">
+          <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-0.5">
             <button
               type="button"
               onClick={() => setInputMode('upload')}
               className={`px-3 py-1 rounded-[var(--radius-xs)] text-xs font-medium transition-colors cursor-pointer ${
                 inputMode === 'upload'
-                  ? 'bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
+                  ? 'bg-[var(--color-paper-2)] text-[var(--color-ink)]'
                   : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
               }`}
             >
-              Upload Artifact
+              Upload file
             </button>
             <button
               type="button"
               onClick={() => setInputMode('paste')}
               className={`px-3 py-1 rounded-[var(--radius-xs)] text-xs font-medium transition-colors cursor-pointer ${
                 inputMode === 'paste'
-                  ? 'bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
+                  ? 'bg-[var(--color-paper-2)] text-[var(--color-ink)]'
                   : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
               }`}
             >
-              Paste Manifest
+              Paste manifest
             </button>
           </div>
         </div>
@@ -2347,10 +2274,10 @@ function SbomVulnTab() {
                 const f = e.dataTransfer.files?.[0] ?? null;
                 if (f) setSelectedFile(f);
               }}
-              className={`rounded-[var(--radius-md)] border-2 border-dashed p-6 text-center transition-colors ${
+              className={`rounded-[var(--radius-sm)] border border-dashed p-6 text-center transition-colors ${
                 dragActive
-                  ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)]'
-                  : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)]'
+                  ? 'border-[var(--color-ink)] bg-[var(--color-accent-soft)]'
+                  : 'border-[var(--color-rule-strong)]'
               }`}
             >
               <input
@@ -2360,14 +2287,10 @@ function SbomVulnTab() {
                 className="hidden"
                 onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
               />
-              <FileCode2
-                className="w-7 h-7 mx-auto text-[var(--color-accent)] mb-2"
-                strokeWidth={1.6}
-              />
-              <p className="text-xs font-semibold text-[var(--color-ink)]">
+              <p className="text-xs font-medium text-[var(--color-ink)] tabular-nums">
                 {selectedFile
                   ? `${selectedFile.name} (${bytesToSize(selectedFile.size)})`
-                  : 'Drop any lockfile, archive, or Windows PE binary here'}
+                  : 'Drop a lockfile, archive, or Windows PE binary here'}
               </p>
               <p className="text-[11px] text-[var(--color-muted)] mt-1">
                 Cargo.lock · package-lock.json · requirements.txt · pom.xml · go.mod · composer.lock · .zip / .jar / .tar.gz · .exe / .dll
@@ -2379,7 +2302,7 @@ function SbomVulnTab() {
                   className="g-btn-secondary !h-8"
                 >
                   <Upload className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  Select File
+                  Select file
                 </button>
                 {selectedFile && (
                   <button
@@ -2398,9 +2321,9 @@ function SbomVulnTab() {
                 <div className="flex items-center gap-2">
                   <label
                     htmlFor="sbom-manifest-name"
-                    className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]"
+                    className="text-[11px] font-medium text-[var(--color-muted)]"
                   >
-                    Manifest Filename
+                    Manifest filename
                   </label>
                   <input
                     id="sbom-manifest-name"
@@ -2411,9 +2334,7 @@ function SbomVulnTab() {
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[10px] font-semibold uppercase tracking-[0.05em] text-[var(--color-muted)]">
-                    Samples:
-                  </span>
+                  <span className="text-[11px] text-[var(--color-muted)]">Samples:</span>
                   {SYNTHETIC_SBOM_SAMPLES.map((s) => (
                     <button
                       key={s.label}
@@ -2441,7 +2362,7 @@ function SbomVulnTab() {
 
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <p className="text-[11px] text-[var(--color-muted)]">
-              Matches against Gantry&apos;s embedded offline OSV advisory database (air-gap safe by default).
+              Matches packages against the local offline OSV advisory database.
             </p>
             <button
               type="button"
@@ -2452,9 +2373,9 @@ function SbomVulnTab() {
               {assessing ? (
                 <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} />
               ) : (
-                <ShieldAlert className="w-4 h-4" strokeWidth={1.75} />
+                <Search className="w-4 h-4" strokeWidth={1.75} />
               )}
-              {assessing ? 'Assessing Components...' : 'Assess SBOM & CVEs'}
+              {assessing ? 'Assessing...' : 'Assess SBOM & CVEs'}
             </button>
           </div>
 
@@ -2469,22 +2390,18 @@ function SbomVulnTab() {
 
       {report && (
         <div className="space-y-5">
-          {/* Summary Strip + CycloneDX Export */}
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
-            <div className="g-surface p-3.5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                SBOM Components
-              </p>
-              <p className="mt-1 text-xl font-bold tabular-nums text-[var(--color-ink)]">
+          {/* Flat Hairline Summary Strip + CycloneDX Export */}
+          <div className="g-surface overflow-hidden grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-[var(--color-rule)]">
+            <div className="p-3.5">
+              <p className="text-[11px] text-[var(--color-muted)]">Components</p>
+              <p className="mt-1 text-lg font-semibold tabular-nums text-[var(--color-ink)]">
                 {report.components.length}
               </p>
             </div>
-            <div className="g-surface p-3.5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                Matched CVEs
-              </p>
+            <div className="p-3.5">
+              <p className="text-[11px] text-[var(--color-muted)]">Matched CVEs</p>
               <p
-                className={`mt-1 text-xl font-bold tabular-nums ${
+                className={`mt-1 text-lg font-semibold tabular-nums ${
                   report.vulnerabilities.length > 0
                     ? 'text-[var(--verdict-critical)]'
                     : 'text-[var(--verdict-safe)]'
@@ -2493,52 +2410,42 @@ function SbomVulnTab() {
                 {report.vulnerabilities.length}
               </p>
             </div>
-            <div className="g-surface p-3.5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                Highest Severity
-              </p>
-              <div className="mt-1.5">
-                <span
-                  className={`inline-flex px-2 py-0.5 rounded-[var(--radius-xs)] border text-xs font-semibold uppercase ${getSeverityBadgeClass(
-                    report.highest_severity
-                  )}`}
-                >
-                  {report.highest_severity || 'none'}
-                </span>
+            <div className="p-3.5">
+              <p className="text-[11px] text-[var(--color-muted)]">Highest severity</p>
+              <div className="mt-1.5 text-xs">
+                <StatusIndicator
+                  label={formatSnakeLabel(report.highest_severity || 'none')}
+                  tone={getSeverityTone(report.highest_severity)}
+                />
               </div>
             </div>
-            <div className="g-surface p-3.5">
-              <p className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                Ecosystems
-              </p>
-              <p className="mt-1 text-xl font-bold tabular-nums text-[var(--color-ink)]">
+            <div className="p-3.5">
+              <p className="text-[11px] text-[var(--color-muted)]">Ecosystems</p>
+              <p className="mt-1 text-lg font-semibold tabular-nums text-[var(--color-ink)]">
                 {ecosystemCount}
               </p>
             </div>
-            <div className="col-span-2 lg:col-span-1 g-surface p-3.5 flex items-center justify-center">
+            <div className="col-span-2 lg:col-span-1 p-3.5 flex items-center justify-center">
               <button
                 type="button"
                 onClick={() => downloadJsonFile('sbom.cdx.json', report.cyclonedx_json)}
                 className="g-btn-primary w-full"
               >
                 <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
-                Download CycloneDX 1.5 JSON
+                CycloneDX 1.5 JSON
               </button>
             </div>
           </div>
 
           {/* Vulnerabilities Table */}
           <section className="g-surface overflow-hidden">
-            <div className="g-panel-header bg-[var(--color-paper-inset)]">
-              <div className="flex items-center gap-2">
-                <FileWarning className="w-4 h-4 text-[var(--verdict-critical)]" strokeWidth={1.75} />
-                <h3 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                  Vulnerability Findings
-                </h3>
-              </div>
-              <span className="text-[11px] font-semibold tabular-nums px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-ink-2)]">
-                {report.vulnerabilities.length}
-              </span>
+            <div className="g-panel-header">
+              <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Vulnerabilities{' '}
+                <span className="font-normal text-[var(--color-muted)] tabular-nums">
+                  ({report.vulnerabilities.length})
+                </span>
+              </h3>
             </div>
 
             {report.vulnerabilities.length === 0 ? (
@@ -2550,13 +2457,13 @@ function SbomVulnTab() {
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-left border-collapse">
                   <thead>
-                    <tr className="border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)] bg-[var(--color-paper-2)]">
-                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">CVE ID</th>
-                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Severity</th>
-                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Package</th>
-                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Installed</th>
-                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Fixed</th>
-                      <th className="px-3.5 py-2 font-medium">Summary</th>
+                    <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                      <th className="px-4 py-2 font-medium whitespace-nowrap">Advisory ID</th>
+                      <th className="px-4 py-2 font-medium whitespace-nowrap">Severity</th>
+                      <th className="px-4 py-2 font-medium whitespace-nowrap">Package</th>
+                      <th className="px-4 py-2 font-medium whitespace-nowrap">Installed</th>
+                      <th className="px-4 py-2 font-medium whitespace-nowrap">Fixed</th>
+                      <th className="px-4 py-2 font-medium">Summary</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--color-rule)]">
@@ -2565,33 +2472,30 @@ function SbomVulnTab() {
                         key={`${vuln.advisory_id}-${vuln.package}-${vuln.installed_version}-${idx}`}
                         className="g-row-hover"
                       >
-                        <td className="px-3.5 py-2.5 font-mono font-semibold text-[var(--color-ink)] whitespace-nowrap">
+                        <td className="px-4 py-2.5 font-mono font-medium text-[var(--color-ink)] whitespace-nowrap">
                           {vuln.advisory_id}
                         </td>
-                        <td className="px-3.5 py-2.5 whitespace-nowrap">
-                          <span
-                            className={`inline-flex px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${getSeverityBadgeClass(
-                              vuln.severity
-                            )}`}
-                          >
-                            {vuln.severity}
-                          </span>
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <StatusIndicator
+                            label={formatSnakeLabel(vuln.severity)}
+                            tone={getSeverityTone(vuln.severity)}
+                          />
                         </td>
-                        <td className="px-3.5 py-2.5 whitespace-nowrap">
+                        <td className="px-4 py-2.5 whitespace-nowrap">
                           <span className="font-mono font-medium text-[var(--color-ink)]">
                             {vuln.package}
                           </span>
-                          <span className="ml-1.5 text-[10px] text-[var(--color-muted)]">
-                            ({vuln.ecosystem})
+                          <span className="ml-1.5 text-[11px] text-[var(--color-muted)]">
+                            {vuln.ecosystem}
                           </span>
                         </td>
-                        <td className="px-3.5 py-2.5 font-mono text-[var(--verdict-critical)] whitespace-nowrap">
+                        <td className="px-4 py-2.5 font-mono tabular-nums text-[var(--verdict-critical)] whitespace-nowrap">
                           {vuln.installed_version}
                         </td>
-                        <td className="px-3.5 py-2.5 font-mono text-[var(--verdict-safe)] whitespace-nowrap">
+                        <td className="px-4 py-2.5 font-mono tabular-nums text-[var(--verdict-safe)] whitespace-nowrap">
                           {vuln.fixed_version || '—'}
                         </td>
-                        <td className="px-3.5 py-2.5 text-[var(--color-ink-2)] leading-relaxed">
+                        <td className="px-4 py-2.5 text-[var(--color-ink-2)] leading-relaxed">
                           {vuln.summary}
                         </td>
                       </tr>
@@ -2604,13 +2508,13 @@ function SbomVulnTab() {
 
           {/* Extracted SBOM Components Table */}
           <section className="g-surface overflow-hidden">
-            <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
-              <div className="flex items-center gap-2">
-                <Layers className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-                <h3 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                  Extracted SBOM Components ({filteredComponents.length} / {report.components.length})
-                </h3>
-              </div>
+            <div className="g-panel-header flex-wrap">
+              <h3 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Components{' '}
+                <span className="font-normal text-[var(--color-muted)] tabular-nums">
+                  ({filteredComponents.length} of {report.components.length})
+                </span>
+              </h3>
               <input
                 type="search"
                 value={componentSearch}
@@ -2628,32 +2532,30 @@ function SbomVulnTab() {
               <div className="overflow-x-auto max-h-96 overflow-y-auto">
                 <table className="w-full text-xs text-left border-collapse">
                   <thead className="sticky top-0 z-10 bg-[var(--color-paper-2)]">
-                    <tr className="border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Name</th>
-                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Version</th>
-                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Ecosystem</th>
-                      <th className="px-3.5 py-2 font-medium">PURL</th>
-                      <th className="px-3.5 py-2 font-medium whitespace-nowrap">Source Path</th>
+                    <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                      <th className="px-4 py-2 font-medium whitespace-nowrap">Name</th>
+                      <th className="px-4 py-2 font-medium whitespace-nowrap">Version</th>
+                      <th className="px-4 py-2 font-medium whitespace-nowrap">Ecosystem</th>
+                      <th className="px-4 py-2 font-medium">PURL</th>
+                      <th className="px-4 py-2 font-medium whitespace-nowrap">Source path</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--color-rule)]">
                     {filteredComponents.map((comp, idx) => (
                       <tr key={`${comp.purl}-${idx}`} className="g-row-hover">
-                        <td className="px-3.5 py-2 font-mono font-semibold text-[var(--color-ink)] whitespace-nowrap">
+                        <td className="px-4 py-2 font-mono font-medium text-[var(--color-ink)] whitespace-nowrap">
                           {comp.name}
                         </td>
-                        <td className="px-3.5 py-2 font-mono text-[var(--color-ink-2)] whitespace-nowrap">
+                        <td className="px-4 py-2 font-mono tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
                           {comp.version}
                         </td>
-                        <td className="px-3.5 py-2 whitespace-nowrap">
-                          <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[10px] font-medium text-[var(--color-ink-2)]">
-                            {comp.ecosystem}
-                          </span>
+                        <td className="px-4 py-2 text-[var(--color-ink-2)] whitespace-nowrap">
+                          {comp.ecosystem}
                         </td>
-                        <td className="px-3.5 py-2 font-mono text-[11px] text-[var(--color-muted)] break-all">
+                        <td className="px-4 py-2 font-mono text-[11px] text-[var(--color-muted)] break-all">
                           {comp.purl}
                         </td>
-                        <td className="px-3.5 py-2 font-mono text-[11px] text-[var(--color-ink-2)] whitespace-nowrap">
+                        <td className="px-4 py-2 font-mono text-[11px] text-[var(--color-ink-2)] whitespace-nowrap">
                           {comp.source_path}
                         </td>
                       </tr>
@@ -2690,10 +2592,10 @@ function QuotaBar({
         : 'bg-[var(--color-accent)]';
 
   return (
-    <div className="g-surface-inset p-2.5 space-y-1.5">
-      <div className="flex items-center justify-between gap-2 text-[11px]">
-        <span className="font-semibold text-[var(--color-ink)] truncate">{label}</span>
-        <span className="font-mono tabular-nums text-[10px] text-[var(--color-muted)] shrink-0">
+    <div className="p-3 space-y-1.5">
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <span className="font-medium text-[var(--color-ink)] truncate">{label}</span>
+        <span className="font-mono tabular-nums text-[11px] text-[var(--color-muted)] shrink-0">
           {bucket.remaining.toLocaleString()} left
         </span>
       </div>
@@ -2703,7 +2605,7 @@ function QuotaBar({
           style={{ width: `${pct}%` }}
         />
       </div>
-      <div className="flex items-center justify-between text-[10px] tabular-nums text-[var(--color-muted)]">
+      <div className="flex items-center justify-between text-[11px] tabular-nums text-[var(--color-muted)]">
         <span>Used: {bucket.used.toLocaleString()}</span>
         <span>Limit: {bucket.limit.toLocaleString()}</span>
       </div>
@@ -2858,55 +2760,55 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
 
   return (
     <div className="space-y-5">
-      {/* MetaDefender Cloud Live Quota Strip */}
+      {/* MetaDefender Cloud Quota */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header flex-wrap bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            {mdStatus?.configured && mdStatus.reachable ? (
-              <Cloud className="w-4 h-4 text-[var(--color-teal)]" strokeWidth={1.75} />
-            ) : (
-              <CloudOff className="w-4 h-4 text-[var(--color-muted)]" strokeWidth={1.75} />
-            )}
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                MetaDefender Cloud Live Quota Telemetry
-              </h2>
-              <p className="text-[11px] text-[var(--color-muted)]">
-                Optional cloud intelligence enrichment status — Gantry runs 100% independently offline when unconfigured.
-              </p>
-            </div>
+        <div className="g-panel-header flex-wrap">
+          <div>
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              MetaDefender Cloud quota
+            </h2>
+            <p className="text-xs text-[var(--color-muted)] mt-0.5">
+              Optional cloud enrichment status. Local scanning operates independently when unconfigured.
+            </p>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-3 flex-wrap">
             {mdStatus && (
-              <>
-                <span
-                  className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${
-                    mdStatus.configured
-                      ? mdStatus.reachable
-                        ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
-                        : 'border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)]'
-                      : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
-                  }`}
-                >
-                  {!mdStatus.configured
-                    ? 'Standalone / Unconfigured'
-                    : mdStatus.reachable
-                      ? 'Connected'
-                      : 'Unreachable'}
-                </span>
+              <div className="flex items-center gap-2 text-xs text-[var(--color-muted)] flex-wrap">
+                <StatusIndicator
+                  label={
+                    !mdStatus.configured
+                      ? 'Not configured'
+                      : mdStatus.reachable
+                        ? 'Connected'
+                        : 'Unreachable'
+                  }
+                  tone={
+                    !mdStatus.configured
+                      ? { dot: 'var(--color-muted)', text: 'text-[var(--color-muted)]' }
+                      : mdStatus.reachable
+                        ? { dot: 'var(--verdict-safe)', text: 'text-[var(--verdict-safe)]' }
+                        : { dot: 'var(--verdict-suspicious)', text: 'text-[var(--verdict-suspicious)]' }
+                  }
+                />
                 {mdStatus.configured && (
-                  <span className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[10px] font-semibold uppercase text-[var(--verdict-info)]">
-                    Tier: {mdStatus.license_type || (mdStatus.paid_user ? 'commercial' : 'community')}
-                  </span>
+                  <>
+                    <span className="text-[var(--color-rule-strong)]">·</span>
+                    <span>
+                      Tier: {mdStatus.license_type || (mdStatus.paid_user ? 'commercial' : 'community')}
+                    </span>
+                  </>
                 )}
                 {mdStatus.configured && mdStatus.enforce_private_scan && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[10px] font-semibold text-[var(--color-teal)]">
-                    <Lock className="w-2.5 h-2.5" strokeWidth={1.75} />
-                    Private Scan
-                  </span>
+                  <>
+                    <span className="text-[var(--color-rule-strong)]">·</span>
+                    <span className="inline-flex items-center gap-1 text-[var(--color-teal)]">
+                      <Lock className="w-3 h-3" strokeWidth={1.75} />
+                      Private scan
+                    </span>
+                  </>
                 )}
-              </>
+              </div>
             )}
             <button
               type="button"
@@ -2925,30 +2827,18 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
 
         <div className="p-4">
           {loadingMd && !mdStatus ? (
-            <div className="flex items-center gap-2 text-xs text-[var(--color-muted)] py-2">
+            <div className="flex items-center gap-2 text-xs text-[var(--color-muted)] py-1">
               <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-              Fetching MetaDefender Cloud quota snapshot...
+              Checking MetaDefender Cloud quota...
             </div>
           ) : mdError ? (
-            <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] px-3.5 py-2.5 text-xs text-[var(--color-ink-2)] flex items-center gap-2">
-              <Info className="w-4 h-4 text-[var(--color-accent)] shrink-0" strokeWidth={1.75} />
-              <span>
-                MetaDefender telemetry unavailable ({mdError}). Gantry continues operating 100% independently using its local engines, Badlist, YARA, and offline OSV database.
-              </span>
-            </div>
+            <p className="text-xs text-[var(--color-ink-2)]">
+              MetaDefender status unavailable ({mdError}). Local engines, badlist, YARA, and offline OSV checks remain active.
+            </p>
           ) : mdStatus && !mdStatus.configured ? (
-            <div className="rounded-[var(--radius-sm)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] px-3.5 py-3 text-xs text-[var(--color-ink)] flex items-start gap-2.5">
-              <ShieldCheck
-                className="w-4 h-4 text-[var(--color-teal)] shrink-0 mt-0.5"
-                strokeWidth={1.75}
-              />
-              <div className="space-y-0.5">
-                <p className="font-semibold">Air-Gap Ready — Operating 100% Independently</p>
-                <p className="text-[11px] text-[var(--color-ink-2)]">
-                  No MetaDefender Cloud API key is configured. All Gatekeeper evaluations, Proactive DLP, Deep CDR, SBOM/CVE scanning, local Badlist IOC lookups, and open-source threat feed imports run strictly on-premise with zero cloud dependencies.
-                </p>
-              </div>
-            </div>
+            <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">
+              No MetaDefender Cloud API key is configured. Gatekeeper profiles, DLP, CDR, SBOM/CVE checks, local badlist lookups, and threat feed imports run locally without external requests.
+            </p>
           ) : mdStatus ? (
             <div className="space-y-3">
               {mdStatus.error && (
@@ -2956,21 +2846,24 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                   {mdStatus.error}
                 </div>
               )}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+              <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
                 <QuotaBar label="Reputation" bucket={mdStatus.reputation} />
                 <QuotaBar label="Prevention" bucket={mdStatus.prevention} />
                 <QuotaBar label="Sandbox" bucket={mdStatus.sandbox} />
                 <QuotaBar label="Feed" bucket={mdStatus.feed} />
-                <QuotaBar label="Threat Intel Search" bucket={mdStatus.threat_intel_search} />
+                <QuotaBar label="Threat intel search" bucket={mdStatus.threat_intel_search} />
               </div>
-              <div className="flex items-center justify-between text-[11px] text-[var(--color-muted)] flex-wrap gap-2">
+              <div className="flex items-center justify-between text-xs text-[var(--color-muted)] flex-wrap gap-2 tabular-nums">
                 <span>
-                  Interval: <strong className="text-[var(--color-ink-2)]">{mdStatus.time_interval || 'daily'}</strong>
+                  Interval:{' '}
+                  <strong className="font-medium text-[var(--color-ink-2)]">
+                    {mdStatus.time_interval || 'daily'}
+                  </strong>
                   {mdStatus.max_upload_file_size_mb > 0 && (
                     <>
                       {' '}
-                      · Max Cloud Upload:{' '}
-                      <strong className="text-[var(--color-ink-2)]">
+                      · Max cloud upload:{' '}
+                      <strong className="font-medium text-[var(--color-ink-2)]">
                         {mdStatus.max_upload_file_size_mb} MB
                       </strong>
                     </>
@@ -2985,33 +2878,28 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
 
       {/* Lower Two-Column Grid: Feed Importer + IOC Lookup */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-        {/* Open-Source Threat Feed Importer */}
+        {/* Threat Feed Importer */}
         <section className="g-surface overflow-hidden flex flex-col">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-2">
-              <Database className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                  Open-Source Threat Feed Importer
-                </h2>
-                <p className="text-[11px] text-[var(--color-muted)]">
-                  Ingest MalwareBazaar, ThreatFox, YARA bundles, or OSV advisories directly into Gantry&apos;s local datastore.
-                </p>
-              </div>
+          <div className="g-panel-header">
+            <div>
+              <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                Threat feed importer
+              </h2>
+              <p className="text-xs text-[var(--color-muted)] mt-0.5">
+                Import MalwareBazaar, ThreatFox, YARA rulesets, or OSV advisories into the local datastore.
+              </p>
             </div>
-            <span className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[10px] font-semibold uppercase text-[var(--color-muted)]">
-              Admin Only
-            </span>
+            <span className="text-[11px] text-[var(--color-muted)] shrink-0">Admin only</span>
           </div>
 
           <div className="p-4 flex-1 flex flex-col gap-4">
             {!isAdmin ? (
-              <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-4 text-xs text-[var(--color-ink-2)] flex items-start gap-2.5">
+              <div className="flex items-start gap-2.5 text-xs text-[var(--color-ink-2)]">
                 <Lock className="w-4 h-4 text-[var(--color-muted)] shrink-0 mt-0.5" strokeWidth={1.75} />
                 <div>
-                  <p className="font-semibold text-[var(--color-ink)]">Administrator Privileges Required</p>
-                  <p className="mt-0.5 text-[11px] text-[var(--color-muted)]">
-                    Importing Badlist hashes, ThreatFox IOCs, YARA rulesets, and OSV advisory bundles modifies system-wide detection tables and requires an administrator account.
+                  <p className="font-medium text-[var(--color-ink)]">Administrator access required</p>
+                  <p className="mt-0.5 text-[var(--color-muted)]">
+                    Importing badlist hashes, ThreatFox IOCs, YARA rulesets, and OSV advisory bundles modifies system-wide detection tables.
                   </p>
                 </div>
               </div>
@@ -3021,9 +2909,9 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                   <div>
                     <label
                       htmlFor="feed-kind"
-                      className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1"
+                      className="block text-[11px] font-medium text-[var(--color-muted)] mb-1"
                     >
-                      Feed Format
+                      Feed format
                     </label>
                     <select
                       id="feed-kind"
@@ -3042,9 +2930,9 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                   <div>
                     <label
                       htmlFor="feed-source"
-                      className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1"
+                      className="block text-[11px] font-medium text-[var(--color-muted)] mb-1"
                     >
-                      Source Label
+                      Source label
                     </label>
                     <input
                       id="feed-source"
@@ -3061,9 +2949,9 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                   <div className="flex items-center justify-between mb-1">
                     <label
                       htmlFor="feed-content"
-                      className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]"
+                      className="text-[11px] font-medium text-[var(--color-muted)]"
                     >
-                      Feed Payload
+                      Feed payload
                     </label>
                     <div>
                       <input
@@ -3079,7 +2967,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                         className="g-btn-ghost !h-6 !px-2 text-[11px]"
                       >
                         <Upload className="w-3 h-3" strokeWidth={1.75} />
-                        Load from File
+                        Load from file
                       </button>
                     </div>
                   </div>
@@ -3102,9 +2990,9 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                     {importingFeed ? (
                       <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.75} />
                     ) : (
-                      <Database className="w-4 h-4" strokeWidth={1.75} />
+                      <Upload className="w-4 h-4" strokeWidth={1.75} />
                     )}
-                    {importingFeed ? 'Importing Feed...' : 'Import to Gantry'}
+                    {importingFeed ? 'Importing...' : 'Import feed'}
                   </button>
                 </div>
               </form>
@@ -3117,38 +3005,32 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
             )}
 
             {syncSummary && (
-              <div className="rounded-[var(--radius-md)] border border-[var(--verdict-safe-rule)] bg-[var(--color-paper-inset)] p-3.5 space-y-2.5">
+              <div className="pt-4 border-t border-[var(--color-rule)] space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-xs font-semibold text-[var(--color-ink)]">
-                    Sync Summary — <span className="font-mono">{syncSummary.source}</span>
+                    Import summary · <span className="font-mono font-medium">{syncSummary.source}</span>
                   </span>
-                  <span className="text-[10px] text-[var(--color-muted)]">
+                  <span className="text-[11px] text-[var(--color-muted)] tabular-nums">
                     {formatRelativeTime(syncSummary.synced_at)}
                   </span>
                 </div>
-                <div className="grid grid-cols-3 gap-2 text-center">
-                  <div className="rounded-[var(--radius-xs)] border border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] p-2">
-                    <div className="text-[10px] uppercase text-[var(--verdict-safe)] font-semibold">
-                      Imported
-                    </div>
-                    <div className="text-base font-bold tabular-nums text-[var(--verdict-safe)]">
+                <div className="rounded-[var(--radius-sm)] border border-[var(--color-rule)] grid grid-cols-3 divide-x divide-[var(--color-rule)]">
+                  <div className="p-2.5">
+                    <div className="text-[11px] text-[var(--color-muted)]">Imported</div>
+                    <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--verdict-safe)]">
                       {syncSummary.imported}
                     </div>
                   </div>
-                  <div className="rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] p-2">
-                    <div className="text-[10px] uppercase text-[var(--color-muted)] font-semibold">
-                      Skipped
-                    </div>
-                    <div className="text-base font-bold tabular-nums text-[var(--color-ink)]">
+                  <div className="p-2.5">
+                    <div className="text-[11px] text-[var(--color-muted)]">Skipped</div>
+                    <div className="mt-0.5 text-base font-semibold tabular-nums text-[var(--color-ink)]">
                       {syncSummary.skipped}
                     </div>
                   </div>
-                  <div className="rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-2)] p-2">
-                    <div className="text-[10px] uppercase text-[var(--color-muted)] font-semibold">
-                      Errors
-                    </div>
+                  <div className="p-2.5">
+                    <div className="text-[11px] text-[var(--color-muted)]">Errors</div>
                     <div
-                      className={`text-base font-bold tabular-nums ${
+                      className={`mt-0.5 text-base font-semibold tabular-nums ${
                         syncSummary.errors.length > 0
                           ? 'text-[var(--verdict-critical)]'
                           : 'text-[var(--color-ink)]'
@@ -3172,37 +3054,33 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
 
         {/* IOC Reputation Lookup */}
         <section className="g-surface overflow-hidden flex flex-col">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-2">
-              <Radar className="w-4 h-4 text-[var(--color-accent)]" strokeWidth={1.75} />
-              <div>
-                <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                  IOC Reputation Lookup
-                </h2>
-                <p className="text-[11px] text-[var(--color-muted)]">
-                  Checks local Badlist/cache first, falls back to cloud enrichment when configured, and enforces TLP:RED fail-closed guardrails.
-                </p>
-              </div>
+          <div className="g-panel-header">
+            <div>
+              <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+                IOC reputation lookup
+              </h2>
+              <p className="text-xs text-[var(--color-muted)] mt-0.5">
+                Queries local badlist and cache first, then cloud enrichment if configured. TLP:RED stays local.
+              </p>
             </div>
-            <Globe className="w-4 h-4 text-[var(--color-muted)]" strokeWidth={1.75} />
           </div>
 
           <div className="p-4 flex-1 flex flex-col gap-4">
             <form onSubmit={(e) => void handleCheckIoc(e)} className="space-y-3.5">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1">
-                    Indicator Type
+                  <label className="block text-[11px] font-medium text-[var(--color-muted)] mb-1">
+                    Indicator type
                   </label>
-                  <div className="grid grid-cols-4 gap-1 rounded-[var(--radius-sm)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] p-0.5">
+                  <div className="grid grid-cols-4 gap-0.5 rounded-[var(--radius-sm)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-0.5">
                     {(['ip', 'domain', 'url', 'hash'] as IocType[]).map((t) => (
                       <button
                         key={t}
                         type="button"
                         onClick={() => setIocType(t)}
-                        className={`py-1.5 rounded-[var(--radius-xs)] text-[11px] font-semibold uppercase transition-colors cursor-pointer ${
+                        className={`py-1.5 rounded-[var(--radius-xs)] text-[11px] font-medium uppercase transition-colors cursor-pointer ${
                           iocType === t
-                            ? 'bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
+                            ? 'bg-[var(--color-paper-2)] text-[var(--color-ink)]'
                             : 'text-[var(--color-muted)] hover:text-[var(--color-ink)]'
                         }`}
                       >
@@ -3215,9 +3093,9 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                 <div>
                   <label
                     htmlFor="ioc-tlp"
-                    className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1"
+                    className="block text-[11px] font-medium text-[var(--color-muted)] mb-1"
                   >
-                    TLP Classification
+                    TLP classification
                   </label>
                   <div className="relative flex items-center">
                     <span
@@ -3241,10 +3119,10 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
               </div>
 
               {iocTlp === 'TLP:RED' && (
-                <div className="rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] px-3 py-2 text-[11px] text-[var(--verdict-critical)] flex items-center gap-2">
+                <div className="rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] px-3 py-2 text-xs text-[var(--verdict-critical)] flex items-center gap-2">
                   <Lock className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
                   <span>
-                    TLP:RED guardrail enforced — zero external cloud queries will be emitted; local Badlist/cache only.
+                    TLP:RED active — external queries are disabled; local badlist and cache only.
                   </span>
                 </div>
               )}
@@ -3252,9 +3130,9 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
               <div>
                 <label
                   htmlFor="ioc-value"
-                  className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1"
+                  className="block text-[11px] font-medium text-[var(--color-muted)] mb-1"
                 >
-                  Indicator Value
+                  Indicator value
                 </label>
                 <div className="flex items-center gap-2">
                   <input
@@ -3275,7 +3153,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                     ) : (
                       <Search className="w-4 h-4" strokeWidth={1.75} />
                     )}
-                    Check Reputation
+                    Check reputation
                   </button>
                 </div>
               </div>
@@ -3288,68 +3166,52 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
             )}
 
             {iocResult && (
-              <div className="rounded-[var(--radius-md)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-4 space-y-3">
-                <div className="flex items-start justify-between gap-2 flex-wrap">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span
-                        className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-xs font-bold uppercase ${getActionBadgeClass(
-                          iocResult.verdict
-                        )}`}
-                      >
-                        {formatSnakeLabel(iocResult.verdict)}
+              <div className="pt-4 border-t border-[var(--color-rule)] space-y-3">
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex items-center gap-2 flex-wrap text-xs">
+                      <StatusIndicator
+                        label={formatSnakeLabel(iocResult.verdict)}
+                        tone={getActionTone(iocResult.verdict)}
+                      />
+                      <span className="text-[var(--color-rule-strong)]">·</span>
+                      <span className="text-[var(--color-ink-2)]">
+                        Provider: <span className="font-mono">{iocResult.provider}</span>
                       </span>
-                      <span className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[10px] font-semibold uppercase text-[var(--color-ink-2)]">
-                        Provider: {iocResult.provider}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${
-                          iocResult.cached
-                            ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
-                            : 'border-[var(--color-rule)] bg-[var(--color-paper-2)] text-[var(--color-muted)]'
-                        }`}
-                      >
-                        {iocResult.cached ? 'Local Cache' : 'Live Check'}
+                      <span className="text-[var(--color-rule-strong)]">·</span>
+                      <span className="text-[var(--color-muted)]">
+                        {iocResult.cached ? 'Local cache' : 'Live check'}
                       </span>
                     </div>
-                    <p className="mt-2 font-mono text-xs font-semibold text-[var(--color-ink)] break-all">
+                    <p className="font-mono text-xs font-medium text-[var(--color-ink)] break-all">
                       [{iocResult.ioc_type.toUpperCase()}] {iocResult.value}
                     </p>
                   </div>
 
                   <div className="text-right shrink-0">
-                    <p className="text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                      Detections
-                    </p>
-                    <p className="text-lg font-bold tabular-nums text-[var(--color-ink)]">
+                    <p className="text-[11px] text-[var(--color-muted)]">Detections</p>
+                    <p className="text-base font-semibold tabular-nums text-[var(--color-ink)]">
                       {iocResult.detected_by} / {iocResult.total_sources}
                     </p>
                   </div>
                 </div>
 
                 {summaryReason && (
-                  <p className="text-xs text-[var(--color-ink-2)] border-t border-[var(--color-rule)] pt-2">
+                  <p className="text-xs text-[var(--color-ink-2)] border-t border-[var(--color-rule)] pt-2.5">
                     {summaryReason}
                   </p>
                 )}
 
-                <div className="pt-2 border-t border-[var(--color-rule)]">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)] mb-1.5">
+                <div className="pt-2.5 border-t border-[var(--color-rule)]">
+                  <p className="text-[11px] font-medium text-[var(--color-muted)] mb-1">
                     Categories
                   </p>
                   {iocResult.categories.length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5">
-                      {iocResult.categories.map((cat) => (
-                        <span
-                          key={cat}
-                          className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] text-[11px] text-[var(--color-ink)]"
-                        >
-                          {cat}
-                        </span>
-                      ))}
-                    </div>
+                    <p className="text-xs text-[var(--color-ink)]">
+                      {iocResult.categories.join(' · ')}
+                    </p>
                   ) : (
-                    <span className="text-[11px] text-[var(--color-muted)]">
+                    <span className="text-xs text-[var(--color-muted)]">
                       No threat categories reported.
                     </span>
                   )}
@@ -3413,65 +3275,47 @@ export function GatekeeperPage() {
   const tabs: Array<{
     id: WorkbenchTab;
     label: string;
-    icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
     count?: number;
   }> = [
     {
       id: 'profiles',
-      label: 'Gatekeeper Profiles',
-      icon: ShieldCheck,
+      label: 'Profiles',
       count: profiles.length > 0 ? profiles.length : undefined,
     },
     {
       id: 'dlp',
-      label: 'Proactive DLP',
-      icon: KeyRound,
+      label: 'DLP',
       count: dlpPolicies.length > 0 ? dlpPolicies.length : undefined,
     },
     {
       id: 'sbom',
-      label: 'SBOM & Vulnerability',
-      icon: Package,
+      label: 'SBOM & CVEs',
     },
     {
       id: 'feeds',
-      label: 'Open Threat Feeds & Intel',
-      icon: Activity,
+      label: 'Threat feeds',
     },
   ];
 
   return (
     <div className="space-y-5">
       {/* Page Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-              Gatekeeper &amp; Zero-Trust Controls
-            </h1>
-            <span className="px-2 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-teal)]">
-              5-Stage Air-Gap Pipeline
-            </span>
-          </div>
-          <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Orchestrate channel Gatekeeper profiles, Proactive DLP redaction, offline CycloneDX SBOM &amp; CVE gating, and open threat intelligence feeds.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 text-[11px] text-[var(--color-muted)]">
-          <FileCheck2 className="w-3.5 h-3.5 text-[var(--color-teal)]" strokeWidth={1.75} />
-          <span>Pure-Rust Local Enforcement</span>
-        </div>
+      <div>
+        <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+          Gatekeeper
+        </h1>
+        <p className="text-xs text-[var(--color-muted)] mt-0.5">
+          Channel profiles, DLP rules, SBOM inspection, and threat feeds.
+        </p>
       </div>
 
       {/* 4-Tab Switcher */}
       <div
         role="tablist"
-        aria-label="Gatekeeper and Zero-Trust workbench tabs"
-        className="flex flex-wrap items-center gap-1.5 border-b border-[var(--color-rule)] pb-2"
+        aria-label="Gatekeeper sections"
+        className="g-tabs"
       >
         {tabs.map((tab) => {
-          const Icon = tab.icon;
           const isActive = activeTab === tab.id;
           return (
             <button
@@ -3480,24 +3324,11 @@ export function GatekeeperPage() {
               role="tab"
               aria-selected={isActive}
               onClick={() => setActiveTab(tab.id)}
-              className={`inline-flex items-center gap-2 px-3 py-2 rounded-[var(--radius-sm)] border text-xs font-semibold transition-colors duration-[var(--dur-short)] cursor-pointer ${
-                isActive
-                  ? 'border-[var(--color-accent)] bg-[var(--color-accent)] text-[var(--color-accent-ink)]'
-                  : 'border-transparent bg-transparent text-[var(--color-ink-2)] hover:bg-[var(--color-paper-3)] hover:text-[var(--color-ink)]'
-              }`}
+              className="g-tab"
             >
-              <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
               <span>{tab.label}</span>
               {tab.count !== undefined && (
-                <span
-                  className={`px-1.5 py-0.25 rounded-[var(--radius-xs)] text-[10px] tabular-nums ${
-                    isActive
-                      ? 'bg-[var(--color-paper-2)]/20 text-[var(--color-accent-ink)]'
-                      : 'bg-[var(--color-paper-inset)] border border-[var(--color-rule)] text-[var(--color-muted)]'
-                  }`}
-                >
-                  {tab.count}
-                </span>
+                <span className="g-tab-count">{tab.count}</span>
               )}
             </button>
           );

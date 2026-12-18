@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { KeyRound, Lock, Moon, Plus, Sun, Trash2, User as UserIcon } from 'lucide-react';
+import { Lock, Moon, Plus, Sun, Trash2 } from 'lucide-react';
 import { authApi, userApi } from '../api/client';
 import type { User } from '../api/types';
 import { useAuth } from '../context/AuthContext';
@@ -122,11 +122,11 @@ export function AccountPage() {
   return (
     <div className="space-y-5 max-w-4xl">
       <div>
-        <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-          Account & API Keys
+        <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+          Account & API keys
         </h1>
         <p className="text-xs text-[var(--color-muted)] mt-0.5">
-          Operator profile, clearance, interface preferences, and programmatic API credentials.
+          Profile, clearance, theme preference, and API credentials.
         </p>
       </div>
 
@@ -134,13 +134,10 @@ export function AccountPage() {
       <div className="g-surface overflow-hidden grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)]">
         {/* Operator Profile */}
         <section>
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <div className="flex items-center gap-2">
-              <UserIcon className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-              <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-                Operator Profile
-              </h2>
-            </div>
+          <div className="g-panel-header">
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Operator profile
+            </h2>
           </div>
           <dl className="divide-y divide-[var(--color-rule)] text-xs">
             <div className="flex items-center justify-between px-4 py-2.5">
@@ -168,14 +165,14 @@ export function AccountPage() {
 
         {/* Console Theme */}
         <section className="flex flex-col">
-          <div className="g-panel-header bg-[var(--color-paper-inset)]">
-            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-              Console Theme
+          <div className="g-panel-header">
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Console theme
             </h2>
           </div>
           <div className="p-4 flex-1 flex flex-col justify-between gap-4">
             <p className="text-xs text-[var(--color-muted)] leading-relaxed">
-              Choose between the Light Executive alabaster portal or the Midnight Marine dark workbench.
+              Switch between the light stone and dark graphite themes.
             </p>
             <div className="grid grid-cols-2 gap-2">
               <button
@@ -209,16 +206,13 @@ export function AccountPage() {
 
       {/* Change Password */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <Lock className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-              Change Password
-            </h2>
-          </div>
+        <div className="g-panel-header">
+          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+            Change password
+          </h2>
           {user?.no_auth && (
-            <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--color-muted)]">
-              Local No-Auth Mode
+            <span className="text-[11px] font-medium text-[var(--color-muted)]">
+              Local no-auth mode
             </span>
           )}
         </div>
@@ -306,13 +300,10 @@ export function AccountPage() {
 
       {/* API Keys Generator & Ledger */}
       <section className="g-surface overflow-hidden">
-        <div className="g-panel-header bg-[var(--color-paper-inset)]">
-          <div className="flex items-center gap-2">
-            <KeyRound className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
-            <h2 className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
-              API Keys
-            </h2>
-          </div>
+        <div className="g-panel-header">
+          <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+            API keys
+          </h2>
           <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
             {apiKeys.length} active
           </span>
@@ -377,8 +368,8 @@ export function AccountPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                <th className="px-4 py-2 font-medium">Key Name</th>
+              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                <th className="px-4 py-2 font-medium">Key name</th>
                 <th className="px-4 py-2 font-medium">ACL</th>
                 <th className="px-4 py-2 font-medium text-right">Revoke</th>
               </tr>

@@ -103,11 +103,11 @@ export function UsersPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-            Users & Administration
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+            Users
           </h1>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Manage analyst accounts, administrative roles, and maximum TLP clearance levels.
+            Manage operator accounts, roles, and TLP clearance levels.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -134,13 +134,13 @@ export function UsersPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
+              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">Username</th>
-                <th className="px-4 py-2.5 font-medium">Name & Email</th>
+                <th className="px-4 py-2.5 font-medium">Name & email</th>
                 <th className="px-4 py-2.5 font-medium">Clearance</th>
                 <th className="px-4 py-2.5 font-medium">Roles</th>
                 <th className="px-4 py-2.5 font-medium">Status</th>
-                <th className="px-4 py-2.5 font-medium text-right">Last Login</th>
+                <th className="px-4 py-2.5 font-medium text-right">Last login</th>
                 <th className="px-4 py-2.5 font-medium text-right">Actions</th>
               </tr>
             </thead>

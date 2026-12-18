@@ -149,11 +149,11 @@ export function SignaturesPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-[var(--color-ink)]">
-            YARA Signatures
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--color-ink)]">
+            YARA signatures
           </h1>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Manage detection rules, toggle deployment state in 1 click, and author custom YARA rules.
+            Manage detection rules, deployment status, and custom YARA.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -196,9 +196,9 @@ export function SignaturesPage() {
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left border-collapse">
             <thead>
-              <tr className="bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] uppercase tracking-[0.06em] text-[var(--color-muted)]">
-                <th className="px-4 py-2.5 font-medium">Status (click to toggle)</th>
-                <th className="px-4 py-2.5 font-medium">Rule Name</th>
+              <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
+                <th className="px-4 py-2.5 font-medium">Status</th>
+                <th className="px-4 py-2.5 font-medium">Rule name</th>
                 <th className="px-4 py-2.5 font-medium">Source</th>
                 <th className="px-4 py-2.5 font-medium">Type</th>
                 <th className="px-4 py-2.5 font-medium text-right">Hits</th>
