@@ -20,6 +20,8 @@ fn merge_paths(dst: &mut Map<String, Value>, src: Value) {
 pub fn build_openapi_spec() -> Value {
     let mut paths = Map::new();
     merge_paths(&mut paths, system_and_cdr_paths());
+    merge_paths(&mut paths, gatekeeper_and_transfer_paths());
+    merge_paths(&mut paths, transfer_share_and_identity_paths());
     merge_paths(&mut paths, submission_and_ingest_paths());
     merge_paths(&mut paths, file_and_artifact_paths());
     merge_paths(&mut paths, alert_workflow_search_paths());
@@ -51,6 +53,7 @@ pub fn build_openapi_spec() -> Value {
         "tags": [
             { "name": "Enterprise CDR", "description": "Policy-driven pure-Rust Content Disarm & Reconstruction (lopdf PDF, ECMA-376 OOXML, ODF .odt/.ods/.odp, RFC 5322 .eml, CSV/DDE, RTF, HTML/SVG, pixel-re-encoded JPEG/PNG/GIF/BMP/WebP, Recursive ZIP with manifest & placeholders, provenance watermarking), permanent item ID catalogue, and policy management" },
             { "name": "Gatekeeper, DLP & SBOM", "description": "Unified 5-stage Ingress Gatekeeper Profiles, pure-Rust Proactive DLP (detection & inline redaction), File-Based Vulnerability Assessment & CycloneDX 1.5 SBOM, Open Threat Feed Import, and cached IOC reputation / MetaDefender telemetry" },
+            { "name": "Cross-Domain Transfers & Shares", "description": "Directional cross-domain transfer policies (one-way low-to-high & bi-directional controlled), quarantine & human approval queues with separation of duties, Idempotency-Key + HMAC-SHA256 status callbacks, watched-folder connectors, external entity dropboxes, TOTP MFA, and OIDC/LDAP enterprise identity" },
             { "name": "Fast-Path Ingress", "description": "Strelka-inspired synchronous scanning with optional inline CDR" },
             { "name": "Submissions", "description": "Asynchronous multi-stage submission pipeline, file trees, and summaries" },
             { "name": "Files & Artifacts", "description": "File inspection, hex viewer, strings extraction, raw/ZIP/disarmed downloads, and hash search" },
@@ -67,6 +70,339 @@ pub fn build_openapi_spec() -> Value {
         "components": {
             "securitySchemes": security_schemes(),
             "schemas": component_schemas(),
+        }
+    })
+}
+
+fn gatekeeper_and_transfer_paths() -> Value {
+    json!({
+        "/api/v4/gatekeeper/profile": {
+            "get": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "List all unified Gatekeeper workflow profiles (built-in presets and custom profiles)",
+                "responses": { "200": { "description": "List of GatekeeperProfile records" } }
+            }
+        },
+        "/api/v4/gatekeeper/profile/{name}": {
+            "get": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Retrieve a named Gatekeeper profile",
+                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "GatekeeperProfile" }, "404": { "description": "Not found" } }
+            },
+            "put": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Create or update a named Gatekeeper profile (Admin only)",
+                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Saved GatekeeperProfile" }, "403": { "description": "Admin required" } }
+            },
+            "delete": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Delete a custom Gatekeeper profile (Admin only)",
+                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Deletion confirmation" }, "403": { "description": "Admin required" } }
+            }
+        },
+        "/api/v4/gatekeeper/evaluate": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Evaluate an artifact through all 5 pure-Rust Gatekeeper stages (True-Type, Malware Scan, Proactive DLP, Deep CDR + Watermark, SBOM/CVE Gate)",
+                "responses": { "200": { "description": "GatekeeperDecision, DLP/CDR/SBOM reports, and optional output_base64" } }
+            }
+        },
+        "/api/v4/dlp/policy": {
+            "get": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "List Proactive DLP policies",
+                "responses": { "200": { "description": "List of DlpPolicy records" } }
+            }
+        },
+        "/api/v4/dlp/scan": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Run pure-Rust Proactive DLP detection or inline redaction",
+                "responses": { "200": { "description": "Masked DlpReport and optional redacted_base64" } }
+            }
+        },
+        "/api/v4/sbom/assess": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Extract CycloneDX 1.5 SBOM and run offline File-Based Vulnerability Assessment",
+                "responses": { "200": { "description": "SbomVulnReport with CycloneDX 1.5 JSON" } }
+            }
+        },
+        "/api/v4/feeds/import": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Import open-source threat feeds (MalwareBazaar, ThreatFox, YARA, OSV) (Admin only)",
+                "responses": { "200": { "description": "ThreatFeedSyncSummary" }, "403": { "description": "Admin required" } }
+            }
+        },
+        "/api/v4/intel/metadefender/status": {
+            "get": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Live MetaDefender Cloud v4 plan & daily quota snapshot (cached 60s)",
+                "responses": { "200": { "description": "MetaDefenderStatusSnapshot" } }
+            }
+        },
+        "/api/v4/intel/ioc": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Cached & TLP-guarded IOC reputation lookup",
+                "responses": { "200": { "description": "IocReputationResult" } }
+            }
+        },
+        "/api/v4/transfer/policy": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "List built-in and custom directional cross-domain transfer policies",
+                "responses": {
+                    "200": { "description": "List of DirectionalPolicy records" },
+                    "429": { "description": "API rate limit exceeded", "headers": { "Retry-After": { "schema": { "type": "integer" } } } }
+                }
+            }
+        },
+        "/api/v4/transfer/policy/{name}": {
+            "put": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Create or update a directional cross-domain transfer policy (Admin only)",
+                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Saved DirectionalPolicy" }, "403": { "description": "Admin required" } }
+            },
+            "delete": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Delete a custom directional policy (Admin only)",
+                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Deletion result" }, "403": { "description": "Admin required" } }
+            }
+        },
+        "/api/v4/transfer/submit": {
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Submit a controlled cross-domain transfer with Idempotency-Key deduplication, Quarantine hold, and optional signed HMAC-SHA256 callback",
+                "parameters": [
+                    { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string", "maxLength": 128 }, "description": "Optional idempotency key (24h TTL)" }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Transfer outcome (`transfer`, `directional`, `gatekeeper`, `released`, `clean_base64`, `idempotent_replay`)",
+                        "headers": {
+                            "X-Idempotency-Replayed": { "schema": { "type": "string", "enum": ["true"] } }
+                        }
+                    },
+                    "409": { "description": "Idempotency-Key reused with different request payload" },
+                    "429": { "description": "API rate limit exceeded", "headers": { "Retry-After": { "schema": { "type": "integer" } } } }
+                }
+            }
+        },
+        "/api/v4/transfer/quarantine": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "List quarantined transfers awaiting human review or released",
+                "parameters": [
+                    { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "enum": ["pending_review", "approved_released", "rejected", "remediated", "expired"] } },
+                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer" } }
+                ],
+                "responses": { "200": { "description": "List of TransferQuarantineItem records" } }
+            }
+        },
+        "/api/v4/transfer/quarantine/{id}": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Get a single quarantined transfer item by ID",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "TransferQuarantineItem" }, "404": { "description": "Not found" } }
+            }
+        },
+        "/api/v4/transfer/quarantine/{id}/review": {
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Approve, reject, or remediate a quarantined transfer (Approver/Admin only; enforces Separation of Duties against submitter and sponsor)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["action", "justification"],
+                                "properties": {
+                                    "action": { "type": "string", "enum": ["approve", "reject", "remediate"] },
+                                    "justification": { "type": "string" },
+                                    "urgent_override": { "type": "boolean" }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": { "200": { "description": "Updated TransferQuarantineItem" }, "403": { "description": "Approver required, directional block override required, or SoD violation" }, "409": { "description": "Item is not pending_review" } }
+            }
+        },
+        "/api/v4/transfer/quarantine/{id}/download": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Download an approved & released transfer artifact",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Hardened binary attachment download" }, "403": { "description": "Not approved" } }
+            }
+        }
+    })
+}
+
+fn transfer_share_and_identity_paths() -> Value {
+    json!({
+        "/api/v4/transfer/connectors": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "List watched-folder / scheduled transfer connectors",
+                "responses": { "200": { "description": "TransferConnector list" } }
+            }
+        },
+        "/api/v4/transfer/connectors/{id}": {
+            "put": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Create or update a confined watched-folder transfer connector (Admin only)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Saved TransferConnector" }, "400": { "description": "Path traversal or invalid config" } }
+            },
+            "delete": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Delete a watched-folder transfer connector (Admin only)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Deletion result" } }
+            }
+        },
+        "/api/v4/transfer/connectors/{id}/run": {
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Execute a confined watched-folder sweep now (Admin only)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Connector sweep summary (`processed`, `released`, `quarantined`, `results`)" } }
+            }
+        },
+        "/api/v4/shares": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "List external share links and entity upload dropboxes visible to the caller",
+                "responses": { "200": { "description": "ExternalShare list" } }
+            },
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Create a time-limited, one-time, or write-only external entity share link (Cache-Control: no-store)",
+                "responses": { "200": { "description": "Created share + one-time plaintext token + browser/API URLs" }, "403": { "description": "Approver required for read shares or classified file not approved for release" } }
+            }
+        },
+        "/api/v4/shares/{id}": {
+            "delete": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Revoke an external share link (owner or Admin only)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Revocation result" }, "403": { "description": "Forbidden" } }
+            }
+        },
+        "/api/v4/public/share/{token}": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Inspect public share/dropbox metadata by secret token",
+                "security": [],
+                "parameters": [{ "name": "token", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Safe share metadata" }, "403": { "description": "Revoked, expired, or usage limit reached" }, "404": { "description": "Not found" } }
+            }
+        },
+        "/api/v4/public/share/{token}/upload": {
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Upload a file into an external entity dropbox with inline Gatekeeper screening & quarantine hold",
+                "security": [],
+                "parameters": [
+                    { "name": "token", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "X-Share-Passphrase", "in": "header", "required": false, "schema": { "type": "string" } }
+                ],
+                "responses": { "200": { "description": "Upload & Gatekeeper decision" }, "401": { "description": "Invalid or missing passphrase" }, "403": { "description": "Revoked, expired, mode disallowed, or lockout" }, "429": { "description": "Rate limit exceeded", "headers": { "Retry-After": { "schema": { "type": "integer" } } } } }
+            }
+        },
+        "/api/v4/public/share/{token}/download": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Download a shared file from a read-capable external share link",
+                "security": [],
+                "parameters": [
+                    { "name": "token", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "X-Share-Passphrase", "in": "header", "required": false, "schema": { "type": "string" } }
+                ],
+                "responses": { "200": { "description": "Hardened attachment download" }, "401": { "description": "Invalid or missing passphrase" }, "403": { "description": "Revoked, expired, mode disallowed, or lockout" } }
+            }
+        },
+        "/api/v4/auth/mfa/status": {
+            "get": {
+                "tags": ["Authentication & Users"],
+                "summary": "Return TOTP MFA enrollment status for the current user",
+                "responses": { "200": { "description": "MfaStatusResponse" } }
+            }
+        },
+        "/api/v4/auth/mfa/enroll": {
+            "post": {
+                "tags": ["Authentication & Users"],
+                "summary": "Start RFC 6238 TOTP MFA enrollment (Cache-Control: no-store; 409 if already enabled)",
+                "responses": { "200": { "description": "secret_b32, otpauth_uri, and 8 single-use recovery codes" }, "409": { "description": "MFA already enabled" } }
+            }
+        },
+        "/api/v4/auth/mfa/verify": {
+            "post": {
+                "tags": ["Authentication & Users"],
+                "summary": "Verify a 6-digit TOTP code to activate MFA and revoke other active sessions",
+                "responses": { "200": { "description": "MfaStatusResponse" }, "401": { "description": "Invalid or replayed code" } }
+            }
+        },
+        "/api/v4/auth/mfa/disable": {
+            "post": {
+                "tags": ["Authentication & Users"],
+                "summary": "Disable TOTP MFA after verifying a fresh TOTP code or single-use recovery code",
+                "responses": { "200": { "description": "MfaStatusResponse" }, "401": { "description": "Invalid code" }, "429": { "description": "Too many attempts" } }
+            }
+        },
+        "/api/v4/auth/sso/providers": {
+            "get": {
+                "tags": ["Authentication & Users"],
+                "summary": "List enabled OIDC/SAML SSO providers (minimal public view; full config for Admin)",
+                "security": [],
+                "responses": { "200": { "description": "Provider list" } }
+            }
+        },
+        "/api/v4/auth/sso/providers/{id}": {
+            "put": {
+                "tags": ["Authentication & Users"],
+                "summary": "Create or update an OIDC/SAML SSO provider (Admin only)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Saved SsoProviderConfig" } }
+            },
+            "delete": {
+                "tags": ["Authentication & Users"],
+                "summary": "Delete an OIDC/SAML SSO provider (Admin only)",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Deletion result" } }
+            }
+        },
+        "/api/v4/auth/oidc/{id}/authorize": {
+            "get": {
+                "tags": ["Authentication & Users"],
+                "summary": "Initiate an OIDC Authorization Code + PKCE (S256) flow (configuration & authorization URL generation)",
+                "security": [],
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "authorize_url, state, provider_id" }, "403": { "description": "Provider disabled" }, "404": { "description": "Provider not found" } }
+            }
+        },
+        "/api/v4/auth/directory": {
+            "get": {
+                "tags": ["Authentication & Users"],
+                "summary": "Get AD/LDAP directory sync configuration (Admin only)",
+                "responses": { "200": { "description": "DirectoryConfig" } }
+            },
+            "put": {
+                "tags": ["Authentication & Users"],
+                "summary": "Save TLS-only AD/LDAP directory sync configuration (Admin only)",
+                "responses": { "200": { "description": "Saved DirectoryConfig" }, "400": { "description": "Plaintext LDAP rejected or missing host" } }
+            }
         }
     })
 }
@@ -122,82 +458,6 @@ fn system_and_cdr_paths() -> Value {
                     "200": { "description": "Paginated audit log items and total count" },
                     "403": { "description": "Administrator privileges required" }
                 }
-            }
-        },
-        "/api/v4/gatekeeper/profile": {
-            "get": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "List all unified Gatekeeper workflow profiles (built-in presets and custom profiles)",
-                "responses": { "200": { "description": "List of GatekeeperProfile records" } }
-            }
-        },
-        "/api/v4/gatekeeper/profile/{name}": {
-            "get": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "Retrieve a named Gatekeeper profile",
-                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
-                "responses": { "200": { "description": "GatekeeperProfile" }, "404": { "description": "Not found" } }
-            },
-            "put": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "Create or update a named Gatekeeper profile (Admin only)",
-                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
-                "responses": { "200": { "description": "Saved GatekeeperProfile" }, "403": { "description": "Admin required" } }
-            },
-            "delete": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "Delete a custom Gatekeeper profile (Admin only)",
-                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
-                "responses": { "200": { "description": "Deletion confirmation" }, "403": { "description": "Admin required" } }
-            }
-        },
-        "/api/v4/gatekeeper/evaluate": {
-            "post": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "Evaluate an artifact through all 5 pure-Rust Gatekeeper stages (True-Type, Malware Scan, Proactive DLP, Deep CDR + Watermark, SBOM/CVE Gate)",
-                "responses": { "200": { "description": "GatekeeperDecision, DLP/CDR/SBOM reports, and optional output_base64" } }
-            }
-        },
-        "/api/v4/dlp/policy": {
-            "get": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "List Proactive DLP policies (built-in presets and custom policies)",
-                "responses": { "200": { "description": "List of DlpPolicy records" } }
-            }
-        },
-        "/api/v4/dlp/scan": {
-            "post": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "Run pure-Rust Proactive DLP detection or inline redaction on uploaded/inline content",
-                "responses": { "200": { "description": "Masked DlpReport and optional redacted_base64" } }
-            }
-        },
-        "/api/v4/sbom/assess": {
-            "post": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "Extract CycloneDX 1.5 SBOM and run offline File-Based Vulnerability Assessment (CVE matching)",
-                "responses": { "200": { "description": "SbomVulnReport with components, vulnerabilities, and CycloneDX 1.5 JSON" } }
-            }
-        },
-        "/api/v4/feeds/import": {
-            "post": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "Import open-source threat intelligence feeds (MalwareBazaar SHA-256, ThreatFox IOC JSON, YARA bundles, OSV advisories) into Gantry (Admin only)",
-                "responses": { "200": { "description": "ThreatFeedSyncSummary" }, "403": { "description": "Admin required" } }
-            }
-        },
-        "/api/v4/intel/metadefender/status": {
-            "get": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "Live MetaDefender Cloud v4 plan & daily quota snapshot (cached 60s; zero network traffic when unconfigured)",
-                "responses": { "200": { "description": "MetaDefenderStatusSnapshot" } }
-            }
-        },
-        "/api/v4/intel/ioc": {
-            "post": {
-                "tags": ["Gatekeeper, DLP & SBOM"],
-                "summary": "Cached & TLP-guarded IOC reputation lookup (local Badlist offline + optional MetaDefender Cloud v4)",
-                "responses": { "200": { "description": "IocReputationResult" } }
             }
         },
         "/api/v4/openapi.json": {
@@ -673,7 +933,7 @@ fn catalog_sink_worker_mcp_paths() -> Value {
         "/api/v4/mcp": {
             "post": {
                 "tags": ["MCP"],
-                "summary": "Model Context Protocol (MCP) JSON-RPC 2.0 endpoint (17 tools including CDR policy, catalogue & protect)",
+                "summary": "Model Context Protocol (MCP) JSON-RPC 2.0 endpoint (23 tools including CDR, Gatekeeper, DLP, SBOM, directional policies & quarantine)",
                 "requestBody": {
                     "required": true,
                     "content": {
@@ -686,9 +946,30 @@ fn catalog_sink_worker_mcp_paths() -> Value {
         "/api/v4/auth/login": {
             "post": {
                 "tags": ["Authentication & Users"],
-                "summary": "Authenticate with username/password and receive an HTTP-only session cookie",
+                "summary": "Authenticate with username/password (and optional TOTP MFA or single-use recovery code) to receive an HTTP-only session cookie",
                 "security": [],
-                "responses": { "200": { "description": "Login response" } }
+                "requestBody": {
+                    "required": true,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["user", "password"],
+                                "properties": {
+                                    "user": { "type": "string" },
+                                    "password": { "type": "string" },
+                                    "totp_code": { "type": "string", "description": "6-digit RFC 6238 TOTP code when MFA is enabled" },
+                                    "recovery_code": { "type": "string", "description": "Single-use MFA recovery code" }
+                                }
+                            }
+                        }
+                    }
+                },
+                "responses": {
+                    "200": { "description": "Login response" },
+                    "401": { "description": "Invalid credentials, or `{ mfa_required: true }` challenge when password succeeded and MFA code is needed" },
+                    "429": { "description": "API rate limit exceeded", "headers": { "Retry-After": { "schema": { "type": "integer" } } } }
+                }
             }
         },
         "/api/v4/user/whoami": {

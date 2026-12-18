@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod alerter;
 pub mod config;
+pub mod directional;
 pub mod dispatcher;
 pub mod error;
 pub mod gatekeeper;
@@ -14,6 +15,10 @@ pub mod workflow;
 pub use adapters::{StoreListLookup, StoreSignatureProvider};
 pub use alerter::Alerter;
 pub use config::EngineConfig;
+pub use directional::{
+    deliver_status_callback, evaluate_directional_transfer, hmac_sha256_hex,
+    is_forbidden_callback_ip, resolve_confined_transfer_dir, validate_callback_url,
+};
 pub use dispatcher::Dispatcher;
 pub use error::{CoreError, CoreResult};
 pub use gatekeeper::{evaluate_gatekeeper, GatekeeperEvalOutput};

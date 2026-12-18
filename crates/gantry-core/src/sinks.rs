@@ -1747,13 +1747,21 @@ fn is_restricted_for_siem_export(classification: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let engine = gantry_markings::ClassificationEngine::default();
-    match engine.level_info(trimmed) {
+    let tlp_engine = gantry_markings::ClassificationEngine::default();
+    if let Ok(def) = tlp_engine.level_info(trimmed) {
         // Block TLP:AMBER+STRICT (125) and TLP:RED (150) by default.
-        Ok(def) => def.lvl >= 125,
-        // Fail closed on unrecognized classifications.
-        Err(_) => true,
+        return def.lvl >= 125;
     }
+    if let Ok(pspf_engine) =
+        gantry_markings::ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
+    {
+        if let Ok(parts) = pspf_engine.parts(trimmed) {
+            // Under AU PSPF/ISM, block PROTECTED (120) and above, or any caveat/group markings.
+            return parts.level >= 120 || !parts.required.is_empty() || !parts.groups.is_empty();
+        }
+    }
+    // Fail closed on unrecognized classifications.
+    true
 }
 
 fn truncate_err_body(body: &str) -> String {

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
   Activity,
+  ArrowLeftRight,
   Bell,
   ChevronLeft,
   ChevronRight,
@@ -50,6 +51,7 @@ const NAV_SECTIONS: NavSection[] = [
     items: [
       { to: '/clean', label: 'Clean File', icon: FileCheck2 },
       { to: '/gatekeeper', label: 'Gatekeeper & DLP', icon: Shield },
+      { to: '/transfers', label: 'Transfers & Shares', icon: ArrowLeftRight },
       { to: '/manage/policies', label: 'CDR Policies', icon: SlidersHorizontal },
     ],
   },

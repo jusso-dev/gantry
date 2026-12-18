@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod cdr_sandbox;
 pub mod config;
+pub mod enterprise_auth;
 pub mod error;
 pub mod icap;
 pub mod response;
@@ -66,6 +67,70 @@ async fn security_headers_and_csrf(
     next: Next,
 ) -> Response {
     let is_mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
+
+    // 0. Per-principal / per-peer API rate limiting (Council H3: never key on unauthenticated X-User!)
+    let path = req.uri().path();
+    let rate_decision = if state.api_rate_limiter.max_rpm() > 0
+        && path.starts_with("/api/")
+        && !path.starts_with("/api/v4/ws/")
+    {
+        use sha2::{Digest, Sha256};
+        let cred_key = req
+            .headers()
+            .get_all(COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(auth::extract_session_cookie)
+            .map(|tok| {
+                format!(
+                    "sess:{}",
+                    hex::encode(&Sha256::digest(tok.as_bytes())[..12])
+                )
+            })
+            .or_else(|| {
+                req.headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| format!("auth:{}", hex::encode(&Sha256::digest(v.as_bytes())[..12])))
+            })
+            .or_else(|| {
+                req.headers()
+                    .get("x-apikey")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| format!("key:{}", hex::encode(&Sha256::digest(v.as_bytes())[..12])))
+            })
+            .or_else(|| {
+                req.extensions()
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .map(|ci| format!("ip:{}", ci.0.ip()))
+            })
+            .unwrap_or_else(|| "peer:unauthenticated".to_string());
+        let dec = state.api_rate_limiter.check(&cred_key);
+        if !dec.allowed {
+            let mut resp = error::ApiError::TooManyRequests(format!(
+                "API rate limit exceeded ({} req/min); retry after {}s",
+                dec.limit, dec.reset_secs
+            ))
+            .into_response();
+            let h = resp.headers_mut();
+            if let Ok(v) = HeaderValue::from_str(&dec.limit.to_string()) {
+                h.insert(HeaderName::from_static("x-ratelimit-limit"), v);
+            }
+            h.insert(
+                HeaderName::from_static("x-ratelimit-remaining"),
+                HeaderValue::from_static("0"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&dec.reset_secs.to_string()) {
+                h.insert(HeaderName::from_static("x-ratelimit-reset"), v.clone());
+                h.insert(HeaderName::from_static("retry-after"), v);
+            }
+            return resp;
+        }
+        Some(dec)
+    } else {
+        None
+    };
+
     if is_mutating {
         let has_session_cookie = req
             .headers()
@@ -93,6 +158,17 @@ async fn security_headers_and_csrf(
 
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
+    if let Some(dec) = rate_decision {
+        if let Ok(v) = HeaderValue::from_str(&dec.limit.to_string()) {
+            headers.insert(HeaderName::from_static("x-ratelimit-limit"), v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&dec.remaining.to_string()) {
+            headers.insert(HeaderName::from_static("x-ratelimit-remaining"), v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&dec.reset_secs.to_string()) {
+            headers.insert(HeaderName::from_static("x-ratelimit-reset"), v);
+        }
+    }
     headers
         .entry(X_CONTENT_TYPE_OPTIONS)
         .or_insert_with(|| HeaderValue::from_static("nosniff"));
@@ -145,6 +221,8 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
                 HeaderName::from_static("x-filename"),
                 HeaderName::from_static("x-file-name"),
                 HeaderName::from_static("x-gantry-policy-json"),
+                HeaderName::from_static("idempotency-key"),
+                HeaderName::from_static("x-share-passphrase"),
             ])
             .allow_credentials(true)
     }

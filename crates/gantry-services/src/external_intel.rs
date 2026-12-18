@@ -19,17 +19,35 @@ use crate::sdk::{
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 /// Classification level threshold (`TLP:AMBER+STRICT` = 125, `TLP:RED` = 130) at or above
-/// which outbound transmission to external services is forbidden.
+/// which outbound transmission to external services is forbidden under FIRST TLP 2.0.
 const OUTBOUND_BLOCK_LEVEL: i32 = 125;
+/// Classification level threshold (`PROTECTED` = 120, `SECRET` = 130, `TOP SECRET` = 140) at or
+/// above which outbound transmission to external services is forbidden under AU PSPF/ISM.
+const PSPF_OUTBOUND_BLOCK_LEVEL: i32 = 120;
 
-/// Returns `true` when the classification is at or above `TLP:AMBER+STRICT` (level >= 125,
-/// covering `TLP:AMBER+STRICT`, `TLP:A+S`, `TLP:RED`, `TLP:R`, `RESTRICTED`), OR when
-/// the classification string fails to parse (fail-closed).
+/// Returns `true` when the classification is restricted for outbound transmission:
+/// - Under TLP 2.0: `TLP:AMBER+STRICT` (`>= 125`) or `TLP:RED`.
+/// - Under AU PSPF/ISM: `PROTECTED` (`>= 120`), `SECRET`, `TOP SECRET`, or any marking with
+///   required caveats (`CABINET`, `LEGAL PRIVILEGE`, `PERSONAL PRIVACY`) or dissemination groups
+///   (`AUSTEO`, `AGAO`, `REL FVEY`).
+/// - Unparseable classifications always fail closed (`true`).
 pub fn is_tlp_red(classification: &str) -> bool {
-    static ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
-    let engine = ENGINE.get_or_init(ClassificationEngine::default);
-    match engine.parts(classification) {
-        Ok(parts) => parts.level >= OUTBOUND_BLOCK_LEVEL,
+    static TLP_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
+    static PSPF_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
+    let tlp = TLP_ENGINE.get_or_init(ClassificationEngine::default);
+    if let Ok(parts) = tlp.parts(classification) {
+        return parts.level >= OUTBOUND_BLOCK_LEVEL;
+    }
+    let pspf = PSPF_ENGINE.get_or_init(|| {
+        ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
+            .expect("built-in AU PSPF/ISM config must be valid")
+    });
+    match pspf.parts(classification) {
+        Ok(parts) => {
+            parts.level >= PSPF_OUTBOUND_BLOCK_LEVEL
+                || !parts.required.is_empty()
+                || !parts.groups.is_empty()
+        }
         Err(_) => true,
     }
 }

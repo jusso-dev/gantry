@@ -139,11 +139,23 @@ export async function apiRequest<T>(url: string, opts: RequestOptions = {}): Pro
 
 export const authApi = {
   whoami: () => apiRequest<WhoAmIResponse>('/api/v4/user/whoami/'),
-  login: (user: string, password: string) =>
-    apiRequest<LoginResponse>('/api/v4/auth/login/', {
+  login: (
+    user: string,
+    password: string,
+    mfa?: { totp_code?: string; recovery_code?: string }
+  ) => {
+    const body: Record<string, string> = { user, password };
+    if (mfa?.totp_code) {
+      body.totp_code = mfa.totp_code;
+    }
+    if (mfa?.recovery_code) {
+      body.recovery_code = mfa.recovery_code;
+    }
+    return apiRequest<LoginResponse>('/api/v4/auth/login/', {
       method: 'POST',
-      body: { user, password },
-    }),
+      body,
+    });
+  },
   logout: () => apiRequest<unknown>('/api/v4/auth/logout/', { method: 'POST' }),
   createApiKey: (name: string, acl: string[]) =>
     apiRequest<{ apikey: string; name: string; acl: string[] }>('/api/v4/auth/apikey/', {

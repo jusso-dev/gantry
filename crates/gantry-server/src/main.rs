@@ -47,7 +47,15 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             .init();
     }
 
-    let markings = ClassificationEngine::default();
+    let markings_def =
+        gantry_markings::config_from_preset(&cfg.classification_preset).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown GANTRY_CLASSIFICATION_PRESET '{}'; expected one of: tlp, au_pspf_ism",
+                cfg.classification_preset
+            )
+        })?;
+    let markings = ClassificationEngine::new(markings_def)
+        .context("failed to initialize classification engine")?;
     let storage = Storage::open(&cfg.data_dir, markings)
         .with_context(|| format!("failed to open Gantry storage at {:?}", cfg.data_dir))?;
 
@@ -164,7 +172,8 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     )
     .with_icap(icap_config.clone(), icap_metrics)
     .with_security(cors_origins, cfg.service_api_key.clone(), cfg.cookie_secure)
-    .with_runtime_flags(cfg.cdr_sandbox, cfg.metrics_public);
+    .with_runtime_flags(cfg.cdr_sandbox, cfg.metrics_public)
+    .with_enterprise_controls(cfg.api_rate_limit_rpm, cfg.callback_secret.clone());
     let app = build_router(state);
 
     let listener = TcpListener::bind(&cfg.bind)
@@ -214,16 +223,19 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         let _ = signal_tx.send(true);
     });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            while !*http_shutdown_rx.borrow() {
-                if http_shutdown_rx.changed().await.is_err() {
-                    break;
-                }
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        while !*http_shutdown_rx.borrow() {
+            if http_shutdown_rx.changed().await.is_err() {
+                break;
             }
-        })
-        .await
-        .context("Gantry HTTP server exited with error")?;
+        }
+    })
+    .await
+    .context("Gantry HTTP server exited with error")?;
 
     let _ = shutdown_tx.send(true);
     if let Some(handle) = icap_handle {

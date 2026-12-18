@@ -74,6 +74,18 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_METRICS_PUBLIC", default_value_t = false)]
     pub metrics_public: bool,
 
+    /// Classification marking preset (`tlp` for TLP 2.0 or `au_pspf_ism` for Australian Government PSPF/ISM).
+    #[arg(long, env = "GANTRY_CLASSIFICATION_PRESET", default_value = "tlp")]
+    pub classification_preset: String,
+
+    /// Per-principal API rate limit in requests per minute (`0` disables API rate limiting).
+    #[arg(long, env = "GANTRY_API_RATE_LIMIT_RPM", default_value_t = 600)]
+    pub api_rate_limit_rpm: u32,
+
+    /// Optional HMAC-SHA256 signing secret for outbound transfer status callback webhooks.
+    #[arg(long, env = "GANTRY_CALLBACK_SECRET")]
+    pub callback_secret: Option<String>,
+
     /// Internal mode: execute a single sandboxed CDR task over stdin/stdout and exit.
     #[arg(long, hide = true, default_value_t = false)]
     pub cdr_worker: bool,

@@ -8,6 +8,7 @@ use gantry_markings::ClassificationEngine;
 use gantry_models::User;
 use gantry_store::{Datastore, EventHub, LocalFileStore, Storage};
 
+use crate::enterprise_auth::ApiRateLimiter;
 use crate::error::ApiError;
 use crate::icap::{IcapMetrics, IcapStatus};
 
@@ -47,6 +48,8 @@ pub struct AppState {
     pub cookie_secure: bool,
     pub cdr_sandbox: bool,
     pub metrics_public: bool,
+    pub api_rate_limiter: ApiRateLimiter,
+    pub callback_signing_secret: Option<String>,
     pub login_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
 }
 
@@ -70,8 +73,20 @@ impl AppState {
             cookie_secure: false,
             cdr_sandbox: false,
             metrics_public: false,
+            api_rate_limiter: ApiRateLimiter::new(0),
+            callback_signing_secret: None,
             login_failures: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_enterprise_controls(
+        mut self,
+        api_rate_limit_rpm: u32,
+        callback_signing_secret: Option<String>,
+    ) -> Self {
+        self.api_rate_limiter = ApiRateLimiter::new(api_rate_limit_rpm);
+        self.callback_signing_secret = callback_signing_secret.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn with_security(
@@ -90,6 +105,27 @@ impl AppState {
         self.cdr_sandbox = cdr_sandbox;
         self.metrics_public = metrics_public;
         self
+    }
+
+    /// Atomically consume a login attempt slot BEFORE Argon2/MFA verification so a burst
+    /// of concurrent requests cannot bypass the 15-attempt / 5-minute window (Council H2).
+    pub fn try_consume_login_attempt(&self, key: &str, max_attempts: u32) -> bool {
+        let mut map = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
+        let entry = map.entry(key.to_string()).or_insert((0, now));
+        if now.duration_since(entry.1) >= Duration::from_secs(300) {
+            *entry = (1, now);
+            return true;
+        }
+        if entry.0 >= max_attempts {
+            return false;
+        }
+        entry.0 = entry.0.saturating_add(1);
+        true
     }
 
     /// Check whether `key` (username) is currently rate-limited for failed login attempts

@@ -13,9 +13,10 @@ use gantry_markings::ClassificationEngine;
 pub use datastore::{
     all_schemas, hash_api_key, hash_password, schema_for_index, search_fields_metadata,
     verify_password, AlertStatistics, AuditLogEntry, Datastore, ExpiryReport, HashSearchResult,
-    LabelCount, Session, SiemSinkRow, SubmissionFileEdge, SystemCounts, ALERTS_SCHEMA,
-    BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA, RESULTS_SCHEMA,
-    SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
+    IdempotencyRecord, LabelCount, OidcStateRecord, Session, SiemSinkRow, SubmissionFileEdge,
+    SystemCounts, UserMfaRecord, ALERTS_SCHEMA, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA,
+    HEURISTICS_SCHEMA, RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA,
+    WORKFLOWS_SCHEMA,
 };
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;

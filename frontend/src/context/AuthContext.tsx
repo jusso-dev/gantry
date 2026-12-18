@@ -9,7 +9,11 @@ interface AuthContextValue {
   user: WhoAmIResponse | null;
   errorMessage: string | null;
   refresh: () => Promise<void>;
-  login: (username: string, password: string) => Promise<void>;
+  login: (
+    username: string,
+    password: string,
+    mfa?: { totp_code?: string; recovery_code?: string }
+  ) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -43,8 +47,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refresh]);
 
   const login = useCallback(
-    async (username: string, password: string) => {
-      await authApi.login(username, password);
+    async (
+      username: string,
+      password: string,
+      mfa?: { totp_code?: string; recovery_code?: string }
+    ) => {
+      await authApi.login(username, password, mfa);
       await refresh();
     },
     [refresh]

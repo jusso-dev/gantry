@@ -29,6 +29,9 @@ pub enum ApiError {
     PayloadTooLarge(String),
 
     #[error("{0}")]
+    TooManyRequests(String),
+
+    #[error("{0}")]
     Internal(String),
 }
 
@@ -41,6 +44,7 @@ impl ApiError {
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            ApiError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

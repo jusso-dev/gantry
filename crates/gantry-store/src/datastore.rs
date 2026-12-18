@@ -10,9 +10,10 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use gantry_markings::ClassificationEngine;
 use gantry_models::{
     Alert, AlertPriority, AlertStatus, AnalysisError, AnalysisResult, ApiKeyRecord, BadlistEntry,
-    CdrPolicy, ErrorType, FileInfo, GatekeeperProfile, Heuristic, ListEntryType, OntologyRecord,
-    SafelistEntry, SearchResult, ServiceSpec, Signature, SignatureStatus, Submission,
-    SubmissionState, User, UserSettings, Workflow,
+    CdrPolicy, DirectionalPolicy, DirectoryConfig, ErrorType, ExternalShare, FileInfo,
+    GatekeeperProfile, Heuristic, ListEntryType, OntologyRecord, SafelistEntry, SearchResult,
+    ServiceSpec, Signature, SignatureStatus, SsoProviderConfig, Submission, SubmissionState,
+    TransferConnector, TransferQuarantineItem, User, UserSettings, Workflow,
 };
 use r2d2::{Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -130,6 +131,37 @@ pub struct SiemSinkRow {
     pub enabled: bool,
     pub config_json: String,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Stored Idempotency-Key response record (`idempotency_keys`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdempotencyRecord {
+    pub key: String,
+    pub request_hash: String,
+    pub status_code: u16,
+    pub response_json: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Stored TOTP MFA enrollment record (`user_mfa`). Never serialized directly to API clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserMfaRecord {
+    pub username: String,
+    pub secret_b32: String,
+    pub enabled: bool,
+    pub enrolled_at: Option<DateTime<Utc>>,
+    pub last_used_step: Option<u64>,
+    pub recovery_hashes: Vec<String>,
+}
+
+/// Single-use OIDC PKCE authorization state (`oidc_states`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcStateRecord {
+    pub state_token: String,
+    pub provider_id: String,
+    pub code_verifier: String,
+    pub expires_at: DateTime<Utc>,
 }
 
 // ============================================================================
@@ -984,6 +1016,7 @@ impl Datastore {
         backfill_api_keys_table(&mut conn)?;
         seed_default_cdr_policies_on_conn(&conn)?;
         seed_default_gatekeeper_profiles_on_conn(&conn)?;
+        seed_default_directional_policies_on_conn(&conn)?;
         Ok(())
     }
 
@@ -2860,6 +2893,30 @@ impl Datastore {
         Ok(deleted as u64)
     }
 
+    /// Revoke every active session belonging to `username` except the caller's current session
+    /// token (if any). Used when enabling MFA so potentially stolen prior sessions are invalidated.
+    pub fn delete_user_sessions_except(
+        &self,
+        username: &str,
+        keep_token: Option<&str>,
+    ) -> StoreResult<u64> {
+        let conn = self.conn()?;
+        let deleted = match keep_token {
+            Some(tok) if !tok.trim().is_empty() => {
+                let token_hash = hash_api_key(tok);
+                conn.execute(
+                    "DELETE FROM sessions WHERE username = ?1 AND token != ?2 AND token != ?3",
+                    params![username, &token_hash, tok],
+                )?
+            }
+            _ => conn.execute(
+                "DELETE FROM sessions WHERE username = ?1",
+                params![username],
+            )?,
+        };
+        Ok(deleted as u64)
+    }
+
     pub fn purge_expired_sessions(&self, now: DateTime<Utc>) -> StoreResult<u64> {
         let conn = self.conn()?;
         let deleted = conn.execute(
@@ -3191,6 +3248,857 @@ impl Datastore {
             params![fmt_dt(Utc::now())],
         )?;
         Ok(deleted as u64)
+    }
+
+    // ------------------------------------------------------------------------
+    // Directional Cross-Domain Policies
+    // ------------------------------------------------------------------------
+
+    pub fn list_directional_policies(&self) -> StoreResult<Vec<DirectionalPolicy>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT data FROM directional_policies ORDER BY is_builtin DESC, name ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_directional_policy(&self, name: &str) -> StoreResult<Option<DirectionalPolicy>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM directional_policies WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn put_directional_policy(&self, policy: &DirectionalPolicy) -> StoreResult<()> {
+        let trimmed = policy.name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidKey(
+                "Directional policy name must not be empty".to_string(),
+            ));
+        }
+        let conn = self.conn()?;
+        let data = serde_json::to_string(policy)?;
+        conn.execute(
+            "INSERT INTO directional_policies (name, is_builtin, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                is_builtin = excluded.is_builtin,
+                updated_at = excluded.updated_at,
+                data = excluded.data",
+            params![
+                trimmed,
+                if policy.is_builtin { 1i64 } else { 0i64 },
+                fmt_dt(policy.updated_at),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_directional_policy(&self, name: &str) -> StoreResult<bool> {
+        let trimmed = name.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "one-way-low-to-high" | "bidirectional-controlled" | "external-exchange"
+        ) {
+            return Err(StoreError::InvalidKey(
+                "cannot delete built-in directional policy".to_string(),
+            ));
+        }
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM directional_policies WHERE name = ?1",
+            params![trimmed],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    // ------------------------------------------------------------------------
+    // Transfer Quarantine & Approval Queue
+    // ------------------------------------------------------------------------
+
+    pub fn put_quarantine_item(&self, item: &TransferQuarantineItem) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(item)?;
+        conn.execute(
+            "INSERT INTO transfer_quarantine (id, status, submitter, classification, expires_at, created_at, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                expires_at = excluded.expires_at,
+                updated_at = excluded.updated_at,
+                data = excluded.data",
+            params![
+                item.id,
+                item.status.as_str(),
+                item.submitter,
+                item.classification,
+                item.expires_at.map(fmt_dt),
+                fmt_dt(item.created_at),
+                fmt_dt(item.updated_at),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_quarantine_item(&self, id: &str) -> StoreResult<Option<TransferQuarantineItem>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM transfer_quarantine WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn list_quarantine_items(
+        &self,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<TransferQuarantineItem>> {
+        let conn = self.conn()?;
+        let cap = limit.clamp(1, 500) as i64;
+        let mut out = Vec::new();
+        if let Some(st) = status_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all")
+        {
+            let mut stmt = conn.prepare(
+                "SELECT data FROM transfer_quarantine WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![st, cap], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(serde_json::from_str(&r?)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT data FROM transfer_quarantine ORDER BY created_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                out.push(serde_json::from_str(&r?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically transition a quarantined transfer from `expected_status` to `updated.status`
+    /// inside an IMMEDIATE SQLite transaction (Council H4: prevents concurrent approve/reject
+    /// races and expiry clobbering). Returns `Ok(true)` if the row transitioned, `Ok(false)` if
+    /// the status no longer matched `expected_status`.
+    pub fn transition_quarantine_item(
+        &self,
+        id: &str,
+        expected_status: gantry_models::QuarantineStatus,
+        updated: &TransferQuarantineItem,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let data = serde_json::to_string(updated)?;
+        let changed = tx.execute(
+            "UPDATE transfer_quarantine
+             SET status = ?1, expires_at = ?2, updated_at = ?3, data = ?4
+             WHERE id = ?5 AND status = ?6",
+            params![
+                updated.status.as_str(),
+                updated.expires_at.map(fmt_dt),
+                fmt_dt(updated.updated_at),
+                data,
+                id,
+                expected_status.as_str(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    pub fn expire_quarantine_items(&self) -> StoreResult<u64> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Utc::now();
+        let now_str = fmt_dt(now);
+        let rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, data FROM transfer_quarantine
+                 WHERE status IN ('pending_review', 'approved_released')
+                   AND expires_at IS NOT NULL AND expires_at <= ?1",
+            )?;
+            let mapped = stmt.query_map(params![&now_str], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            mapped.filter_map(Result::ok).collect()
+        };
+        let mut updated = 0u64;
+        for (id, raw) in rows {
+            if let Ok(mut item) = serde_json::from_str::<TransferQuarantineItem>(&raw) {
+                item.status = gantry_models::QuarantineStatus::Expired;
+                item.updated_at = now;
+                let data = serde_json::to_string(&item)?;
+                let changed = tx.execute(
+                    "UPDATE transfer_quarantine
+                     SET status = 'expired', updated_at = ?1, data = ?2
+                     WHERE id = ?3 AND status IN ('pending_review', 'approved_released')",
+                    params![fmt_dt(now), data, id],
+                )?;
+                updated += changed as u64;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    // ------------------------------------------------------------------------
+    // External Share Links & Entity Dropboxes
+    // ------------------------------------------------------------------------
+
+    pub fn put_external_share(&self, share: &ExternalShare) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(share)?;
+        conn.execute(
+            "INSERT INTO external_shares (id, token_hash, passphrase_hash, created_by, revoked, expires_at, created_at, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                revoked = excluded.revoked,
+                expires_at = excluded.expires_at,
+                data = excluded.data",
+            params![
+                share.id,
+                share.token_hash,
+                share.passphrase_hash,
+                share.created_by,
+                if share.revoked { 1i64 } else { 0i64 },
+                fmt_dt(share.expires_at),
+                fmt_dt(share.created_at),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_external_share_by_id(&self, id: &str) -> StoreResult<Option<ExternalShare>> {
+        let conn = self.conn()?;
+        let row: Option<(String, Option<String>, String)> = conn
+            .query_row(
+                "SELECT token_hash, passphrase_hash, data FROM external_shares WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(th, ph, d)| {
+            let mut s: ExternalShare = serde_json::from_str(&d)?;
+            s.token_hash = th;
+            s.passphrase_hash = ph;
+            Ok(s)
+        })
+        .transpose()
+    }
+
+    pub fn get_external_share_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> StoreResult<Option<ExternalShare>> {
+        let conn = self.conn()?;
+        let row: Option<(String, Option<String>, String)> = conn
+            .query_row(
+                "SELECT token_hash, passphrase_hash, data FROM external_shares WHERE token_hash = ?1",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(th, ph, d)| {
+            let mut s: ExternalShare = serde_json::from_str(&d)?;
+            s.token_hash = th;
+            s.passphrase_hash = ph;
+            Ok(s)
+        })
+        .transpose()
+    }
+
+    pub fn list_external_shares(&self) -> StoreResult<Vec<ExternalShare>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT token_hash, passphrase_hash, data FROM external_shares ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (th, ph, d) = r?;
+            let mut s: ExternalShare = serde_json::from_str(&d)?;
+            s.token_hash = th;
+            s.passphrase_hash = ph;
+            out.push(s);
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_external_share(&self, id: &str) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM external_shares WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(d) = raw else {
+            return Ok(false);
+        };
+        let mut share: ExternalShare = serde_json::from_str(&d)?;
+        share.revoked = true;
+        let updated_json = serde_json::to_string(&share)?;
+        tx.execute(
+            "UPDATE external_shares SET revoked = 1, data = ?1 WHERE id = ?2",
+            params![updated_json, id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Atomically reserve a single use of an external share inside an IMMEDIATE transaction.
+    /// Prevents TOCTOU races on `max_uses` and stale-write un-revocation.
+    pub fn reserve_external_share_use(
+        &self,
+        token_hash: &str,
+        allowed_modes: &[gantry_models::ShareMode],
+    ) -> StoreResult<Option<ExternalShare>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, Option<String>, String)> = tx
+            .query_row(
+                "SELECT token_hash, passphrase_hash, data FROM external_shares WHERE token_hash = ?1 AND revoked = 0",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((th, ph, raw)) = row else {
+            return Ok(None);
+        };
+        let mut share: ExternalShare = serde_json::from_str(&raw)?;
+        share.token_hash = th;
+        share.passphrase_hash = ph;
+        let now = Utc::now();
+        if share.revoked || share.expires_at <= now {
+            return Ok(None);
+        }
+        if !allowed_modes.contains(&share.mode) {
+            return Ok(None);
+        }
+        if let Some(max) = share.max_uses {
+            if share.use_count >= max {
+                return Ok(None);
+            }
+        }
+        share.use_count = share.use_count.saturating_add(1);
+        share.last_accessed_at = Some(now);
+        let updated_json = serde_json::to_string(&share)?;
+        tx.execute(
+            "UPDATE external_shares SET data = ?1 WHERE id = ?2 AND revoked = 0",
+            params![updated_json, share.id],
+        )?;
+        tx.commit()?;
+        Ok(Some(share))
+    }
+
+    /// Atomically append an uploaded file record to an external share without overwriting
+    /// concurrent revocation or `use_count` changes.
+    pub fn append_external_share_upload(
+        &self,
+        share_id: &str,
+        upload: gantry_models::ShareUploadedFile,
+    ) -> StoreResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM external_shares WHERE id = ?1",
+                params![share_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(d) = raw {
+            let mut share: ExternalShare = serde_json::from_str(&d)?;
+            share.uploaded_files.push(upload);
+            let updated_json = serde_json::to_string(&share)?;
+            tx.execute(
+                "UPDATE external_shares SET data = ?1 WHERE id = ?2",
+                params![updated_json, share_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically record a failed passphrase attempt on an external share and auto-revoke
+    /// after `max_attempts` failures.
+    pub fn record_share_passphrase_failure(
+        &self,
+        share_id: &str,
+        max_attempts: u32,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM external_shares WHERE id = ?1",
+                params![share_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut locked = false;
+        if let Some(d) = raw {
+            let mut share: ExternalShare = serde_json::from_str(&d)?;
+            share.failed_passphrase_attempts = share.failed_passphrase_attempts.saturating_add(1);
+            if share.failed_passphrase_attempts >= max_attempts {
+                share.revoked = true;
+                locked = true;
+            }
+            let updated_json = serde_json::to_string(&share)?;
+            tx.execute(
+                "UPDATE external_shares SET revoked = ?1, data = ?2 WHERE id = ?3",
+                params![
+                    if share.revoked { 1i64 } else { 0i64 },
+                    updated_json,
+                    share_id
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(locked)
+    }
+
+    // ------------------------------------------------------------------------
+    // Watched Folder / Scheduled Transfer Connectors
+    // ------------------------------------------------------------------------
+
+    pub fn list_transfer_connectors(&self) -> StoreResult<Vec<TransferConnector>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT data FROM transfer_connectors ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_transfer_connector(&self, id: &str) -> StoreResult<Option<TransferConnector>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM transfer_connectors WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn put_transfer_connector(&self, connector: &TransferConnector) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(connector)?;
+        conn.execute(
+            "INSERT INTO transfer_connectors (id, name, enabled, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at,
+                data = excluded.data",
+            params![
+                connector.id,
+                connector.name,
+                if connector.enabled { 1i64 } else { 0i64 },
+                fmt_dt(connector.updated_at),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_transfer_connector(&self, id: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM transfer_connectors WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    // ------------------------------------------------------------------------
+    // API Idempotency Keys (24h TTL)
+    // ------------------------------------------------------------------------
+
+    pub fn get_idempotency_record(&self, key: &str) -> StoreResult<Option<IdempotencyRecord>> {
+        let conn = self.conn()?;
+        let now_str = fmt_dt(Utc::now());
+        let row: Option<(String, String, i64, String, String, String)> = conn
+            .query_row(
+                "SELECT key, request_hash, status_code, response_json, created_at, expires_at
+                 FROM idempotency_keys WHERE key = ?1 AND expires_at > ?2",
+                params![key, now_str],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(k, req_hash, status, resp, created, expires)| {
+            Ok(IdempotencyRecord {
+                key: k,
+                request_hash: req_hash,
+                status_code: status as u16,
+                response_json: resp,
+                created_at: parse_dt(&created)?,
+                expires_at: parse_dt(&expires)?,
+            })
+        })
+        .transpose()
+    }
+
+    /// Atomically claim an `Idempotency-Key` slot before executing work (Council M1).
+    /// Returns `Ok(true)` if this caller owns the new claim, or `Ok(false)` if an unexpired
+    /// record (completed or in-progress) already exists.
+    pub fn try_claim_idempotency_key(
+        &self,
+        key: &str,
+        request_hash: &str,
+        ttl_secs: i64,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Utc::now();
+        let now_str = fmt_dt(now);
+        // Clean up any expired row for the same key first.
+        tx.execute(
+            "DELETE FROM idempotency_keys WHERE key = ?1 AND expires_at <= ?2",
+            params![key, &now_str],
+        )?;
+        let expires = now + ChronoDuration::seconds(ttl_secs.max(60));
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO idempotency_keys (key, request_hash, status_code, response_json, created_at, expires_at)
+             VALUES (?1, ?2, 102, '', ?3, ?4)",
+            params![key, request_hash, now_str, fmt_dt(expires)],
+        )?;
+        tx.commit()?;
+        Ok(inserted == 1)
+    }
+
+    /// Delete an idempotency key (used to release an in-progress claim if execution fails).
+    pub fn delete_idempotency_record(&self, key: &str) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM idempotency_keys WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn put_idempotency_record(
+        &self,
+        key: &str,
+        request_hash: &str,
+        status_code: u16,
+        response_json: &str,
+        ttl_secs: i64,
+    ) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let now = Utc::now();
+        let expires = now + ChronoDuration::seconds(ttl_secs.max(60));
+        conn.execute(
+            "INSERT INTO idempotency_keys (key, request_hash, status_code, response_json, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(key) DO UPDATE SET
+                request_hash = excluded.request_hash,
+                status_code = excluded.status_code,
+                response_json = excluded.response_json,
+                expires_at = excluded.expires_at",
+            params![
+                key,
+                request_hash,
+                status_code as i64,
+                response_json,
+                fmt_dt(now),
+                fmt_dt(expires),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn purge_expired_idempotency_keys(&self) -> StoreResult<u64> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM idempotency_keys WHERE expires_at <= ?1",
+            params![fmt_dt(Utc::now())],
+        )?;
+        Ok(deleted as u64)
+    }
+
+    // ------------------------------------------------------------------------
+    // Enterprise Identity: User TOTP MFA, OIDC/SSO Providers, PKCE States, AD/LDAP
+    // ------------------------------------------------------------------------
+
+    pub fn get_user_mfa(&self, username: &str) -> StoreResult<Option<UserMfaRecord>> {
+        let conn = self.conn()?;
+        type MfaRow = (String, String, i64, Option<String>, Option<i64>, String);
+        let row: Option<MfaRow> = conn
+            .query_row(
+                "SELECT username, secret_b32, enabled, enrolled_at, last_used_step, recovery_hashes_json
+                 FROM user_mfa WHERE username = ?1",
+                params![username],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        row.map(|(u, secret, enabled, enrolled, last_step, hashes_json)| {
+            let recovery_hashes: Vec<String> =
+                serde_json::from_str(&hashes_json).unwrap_or_default();
+            Ok(UserMfaRecord {
+                username: u,
+                secret_b32: secret,
+                enabled: enabled != 0,
+                enrolled_at: enrolled.map(|s| parse_dt(&s)).transpose()?,
+                last_used_step: last_step.map(|v| v as u64),
+                recovery_hashes,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn put_user_mfa(&self, rec: &UserMfaRecord) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let hashes_json = serde_json::to_string(&rec.recovery_hashes)?;
+        conn.execute(
+            "INSERT INTO user_mfa (username, secret_b32, enabled, enrolled_at, last_used_step, recovery_hashes_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(username) DO UPDATE SET
+                secret_b32 = excluded.secret_b32,
+                enabled = excluded.enabled,
+                enrolled_at = excluded.enrolled_at,
+                last_used_step = excluded.last_used_step,
+                recovery_hashes_json = excluded.recovery_hashes_json",
+            params![
+                rec.username,
+                rec.secret_b32,
+                if rec.enabled { 1i64 } else { 0i64 },
+                rec.enrolled_at.map(fmt_dt),
+                rec.last_used_step.map(|v| v as i64),
+                hashes_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_user_mfa(&self, username: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM user_mfa WHERE username = ?1",
+            params![username],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Atomically advance `last_used_step` for an enabled MFA account to prevent concurrent
+    /// TOTP replay within the same 30-second window.
+    pub fn try_advance_mfa_step(&self, username: &str, step: u64) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE user_mfa SET last_used_step = ?1
+             WHERE username = ?2 AND enabled = 1 AND (last_used_step IS NULL OR last_used_step < ?1)",
+            params![step as i64, username],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Atomically consume a single-use SHA-256 recovery code hash inside an IMMEDIATE transaction.
+    pub fn try_consume_mfa_recovery_hash(
+        &self,
+        username: &str,
+        candidate_hash_hex: &str,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT recovery_hashes_json FROM user_mfa WHERE username = ?1 AND enabled = 1",
+                params![username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(hashes_json) = raw else {
+            return Ok(false);
+        };
+        let mut hashes: Vec<String> = serde_json::from_str(&hashes_json).unwrap_or_default();
+        let mut matched_idx: Option<usize> = None;
+        for (idx, stored) in hashes.iter().enumerate() {
+            if stored.len() == candidate_hash_hex.len() {
+                let mut diff = 0u8;
+                for (&a, &b) in stored.as_bytes().iter().zip(candidate_hash_hex.as_bytes()) {
+                    diff |= a ^ b;
+                }
+                if diff == 0 && matched_idx.is_none() {
+                    matched_idx = Some(idx);
+                }
+            }
+        }
+        let Some(idx) = matched_idx else {
+            return Ok(false);
+        };
+        hashes.remove(idx);
+        let updated = serde_json::to_string(&hashes)?;
+        tx.execute(
+            "UPDATE user_mfa SET recovery_hashes_json = ?1 WHERE username = ?2",
+            params![updated, username],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn purge_expired_oidc_states(&self) -> StoreResult<u64> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM oidc_states WHERE expires_at <= ?1",
+            params![fmt_dt(Utc::now())],
+        )?;
+        Ok(deleted as u64)
+    }
+
+    pub fn list_sso_providers(&self) -> StoreResult<Vec<SsoProviderConfig>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT data FROM sso_providers ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_sso_provider(&self, id: &str) -> StoreResult<Option<SsoProviderConfig>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM sso_providers WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn put_sso_provider(&self, provider: &SsoProviderConfig) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(provider)?;
+        conn.execute(
+            "INSERT INTO sso_providers (id, name, enabled, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at,
+                data = excluded.data",
+            params![
+                provider.id,
+                provider.name,
+                if provider.enabled { 1i64 } else { 0i64 },
+                fmt_dt(provider.updated_at),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_sso_provider(&self, id: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM sso_providers WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn put_oidc_state(&self, rec: &OidcStateRecord) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO oidc_states (state_token, provider_id, code_verifier, expires_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                rec.state_token,
+                rec.provider_id,
+                rec.code_verifier,
+                fmt_dt(rec.expires_at),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn consume_oidc_state(&self, state_token: &str) -> StoreResult<Option<OidcStateRecord>> {
+        let conn = self.conn()?;
+        let now_str = fmt_dt(Utc::now());
+        let row: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT state_token, provider_id, code_verifier, expires_at
+                 FROM oidc_states WHERE state_token = ?1 AND expires_at > ?2",
+                params![state_token, now_str],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let _ = conn.execute(
+            "DELETE FROM oidc_states WHERE state_token = ?1 OR expires_at <= ?2",
+            params![state_token, now_str],
+        );
+        row.map(|(st, pid, cv, exp)| {
+            Ok(OidcStateRecord {
+                state_token: st,
+                provider_id: pid,
+                code_verifier: cv,
+                expires_at: parse_dt(&exp)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn get_directory_config(&self) -> StoreResult<DirectoryConfig> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM directory_config WHERE id = 'default'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match data {
+            Some(d) => Ok(serde_json::from_str(&d)?),
+            None => Ok(DirectoryConfig::default()),
+        }
+    }
+
+    pub fn put_directory_config(&self, cfg: &DirectoryConfig) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let data = serde_json::to_string(cfg)?;
+        conn.execute(
+            "INSERT INTO directory_config (id, updated_at, data)
+             VALUES ('default', ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+                updated_at = excluded.updated_at,
+                data = excluded.data",
+            params![fmt_dt(cfg.updated_at), data],
+        )?;
+        Ok(())
     }
 
     // ------------------------------------------------------------------------
@@ -3917,9 +4825,18 @@ fn default_tlp_engine() -> &'static ClassificationEngine {
     ENGINE.get_or_init(ClassificationEngine::default)
 }
 
+fn default_pspf_engine() -> &'static ClassificationEngine {
+    static ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
+            .expect("built-in AU PSPF/ISM config must be valid")
+    })
+}
+
 fn default_access_lvl(c12n: &str) -> i64 {
     default_tlp_engine()
         .parts(c12n)
+        .or_else(|_| default_pspf_engine().parts(c12n))
         .map(|p| i64::from(p.level))
         .unwrap_or(i64::from(gantry_markings::INVALID_LVL))
 }
@@ -4195,6 +5112,25 @@ fn seed_default_gatekeeper_profiles_on_conn(conn: &rusqlite::Connection) -> Stor
                 profile.name,
                 if profile.is_builtin { 1i64 } else { 0i64 },
                 fmt_dt(profile.updated),
+                data,
+            ],
+        )?;
+        inserted += changed;
+    }
+    Ok(inserted)
+}
+
+fn seed_default_directional_policies_on_conn(conn: &rusqlite::Connection) -> StoreResult<usize> {
+    let mut inserted = 0usize;
+    for policy in DirectionalPolicy::builtins() {
+        let data = serde_json::to_string(&policy)?;
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO directional_policies (name, is_builtin, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                policy.name,
+                if policy.is_builtin { 1i64 } else { 0i64 },
+                fmt_dt(policy.updated_at),
                 data,
             ],
         )?;
@@ -4527,4 +5463,84 @@ CREATE TABLE IF NOT EXISTS intel_cache (
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_intel_cache_expires ON intel_cache(expires_at);
+
+CREATE TABLE IF NOT EXISTS directional_policies (
+    name TEXT PRIMARY KEY,
+    is_builtin INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS transfer_quarantine (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    submitter TEXT NOT NULL,
+    classification TEXT NOT NULL,
+    expires_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_quarantine_status ON transfer_quarantine(status);
+CREATE INDEX IF NOT EXISTS idx_quarantine_created ON transfer_quarantine(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS external_shares (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT UNIQUE NOT NULL,
+    passphrase_hash TEXT,
+    created_by TEXT NOT NULL,
+    revoked INTEGER NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shares_token_hash ON external_shares(token_hash);
+
+CREATE TABLE IF NOT EXISTS transfer_connectors (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key TEXT PRIMARY KEY,
+    request_hash TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON idempotency_keys(expires_at);
+
+CREATE TABLE IF NOT EXISTS user_mfa (
+    username TEXT PRIMARY KEY,
+    secret_b32 TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    enrolled_at TEXT,
+    last_used_step INTEGER,
+    recovery_hashes_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sso_providers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oidc_states (
+    state_token TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    code_verifier TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS directory_config (
+    id TEXT PRIMARY KEY,
+    updated_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
 "#;

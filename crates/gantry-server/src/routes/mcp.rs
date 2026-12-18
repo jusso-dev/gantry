@@ -362,6 +362,25 @@ fn mcp_tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "list_directional_policies",
+            "description": "List all configured cross-domain directional transfer policies (one-way low-to-high, bi-directional controlled, external exchange).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "list_quarantine",
+            "description": "List held cross-domain transfer quarantine items visible to the authenticated user's clearance and role.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["all", "pending_review", "approved_released", "rejected", "remediated", "expired"] },
+                    "limit": { "type": "integer", "description": "Maximum items to return (default 50)" }
+                }
+            }
+        }),
     ]
 }
 
@@ -882,6 +901,33 @@ async fn dispatch_tool(
             .await
             .map_err(|e| format!("{e:?}"))?;
             serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "list_directional_policies" => {
+            let policies = crate::routes::transfers::merged_directional_policies(state)
+                .map_err(|e| format!("Failed listing directional policies: {e:?}"))?;
+            serde_json::to_value(policies).map_err(|e| e.to_string())
+        }
+        "list_quarantine" => {
+            let status = args.get("status").and_then(Value::as_str);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .min(200) as usize;
+            let items = state
+                .db()
+                .list_quarantine_items(status, limit)
+                .map_err(|e| format!("Failed listing quarantine items: {e}"))?;
+            let can_see_all =
+                gantry_models::user_can_approve(user) || gantry_models::user_can_audit(user);
+            let visible: Vec<_> = items
+                .into_iter()
+                .filter(|item| {
+                    state.ensure_accessible(user, &item.classification).is_ok()
+                        && (can_see_all || item.submitter.eq_ignore_ascii_case(&user.username))
+                })
+                .collect();
+            serde_json::to_value(visible).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }

@@ -1,6 +1,6 @@
 use axum::extract::{Path, State};
 use axum::http::header::{COOKIE, SET_COOKIE};
-use axum::http::{HeaderMap, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
@@ -44,6 +44,10 @@ pub struct LoginRequest {
     #[serde(alias = "username")]
     pub user: String,
     pub password: String,
+    #[serde(default)]
+    pub totp_code: Option<String>,
+    #[serde(default)]
+    pub recovery_code: Option<String>,
 }
 
 /// Static dummy Argon2id hash used to equalize login timing when a username does not exist.
@@ -80,7 +84,9 @@ pub async fn login(
     }
 
     let rate_key = username.to_ascii_lowercase();
-    if state.is_login_rate_limited(&rate_key) {
+    // Council H2: atomically consume an attempt slot BEFORE Argon2/MFA verification so
+    // parallel request bursts cannot bypass the brute-force window.
+    if !state.try_consume_login_attempt(&rate_key, 15) {
         let _ = state.db().append_audit_log(
             username,
             "auth.login",
@@ -105,7 +111,6 @@ pub async fn login(
         .unwrap_or(false);
 
     let Some(mut user) = user_opt else {
-        state.record_login_failure(&rate_key);
         let _ = state.db().append_audit_log(
             username,
             "auth.login",
@@ -119,7 +124,6 @@ pub async fn login(
     };
 
     if !pw_ok || !user.is_active {
-        state.record_login_failure(&rate_key);
         let _ = state.db().append_audit_log(
             &user.username,
             "auth.login",
@@ -130,6 +134,89 @@ pub async fn login(
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_string(),
         ));
+    }
+
+    // Enforce TOTP MFA / single-use recovery code when enabled on the account (Council H2 & C1:
+    // prompt cleanly with `{ mfa_required: true }` when no code is sent yet, without burning a
+    // brute-force strike; enforce strict 5-attempt MFA bucket + atomic replay guard when a code
+    // is submitted).
+    if let Some(mfa) = state.db().get_user_mfa(&user.username)? {
+        if mfa.enabled {
+            let supplied_totp = req
+                .totp_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let supplied_recovery = req
+                .recovery_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if supplied_totp.is_none() && supplied_recovery.is_none() {
+                state.clear_login_failures(&rate_key);
+                let _ = state.db().append_audit_log(
+                    &user.username,
+                    "auth.login",
+                    &user.username,
+                    "mfa_challenge",
+                    json!({}),
+                );
+                let envelope = gantry_models::ApiEnvelope::with_status(
+                    StatusCode::UNAUTHORIZED.as_u16(),
+                    json!({ "mfa_required": true }),
+                    "Multi-factor authentication required: enter a 6-digit TOTP code or recovery code",
+                );
+                return Ok((StatusCode::UNAUTHORIZED, Json(envelope)).into_response());
+            }
+
+            let mfa_rate_key = format!("mfa:{rate_key}");
+            if !state.try_consume_login_attempt(&mfa_rate_key, 5) {
+                let _ = state.db().append_audit_log(
+                    &user.username,
+                    "auth.login",
+                    &user.username,
+                    "mfa_rate_limited",
+                    json!({}),
+                );
+                return Err(ApiError::Unauthorized(
+                    "Too many failed MFA attempts; please wait before retrying".to_string(),
+                ));
+            }
+            let now_unix = Utc::now().timestamp().max(0) as u64;
+            let mut mfa_ok = false;
+            if let Some(code) = supplied_totp {
+                if let Some(step) =
+                    crate::enterprise_auth::verify_totp(&mfa.secret_b32, code, now_unix, 1)
+                {
+                    // Atomic conditional UPDATE prevents concurrent TOTP replay
+                    if state.db().try_advance_mfa_step(&user.username, step)? {
+                        mfa_ok = true;
+                    }
+                }
+            } else if let Some(rc) = supplied_recovery {
+                let rc_hash = crate::enterprise_auth::hash_recovery_code(rc);
+                if state
+                    .db()
+                    .try_consume_mfa_recovery_hash(&user.username, &rc_hash)?
+                {
+                    mfa_ok = true;
+                }
+            }
+            if !mfa_ok {
+                let _ = state.db().append_audit_log(
+                    &user.username,
+                    "auth.login",
+                    &user.username,
+                    "mfa_invalid",
+                    json!({}),
+                );
+                return Err(ApiError::Unauthorized(
+                    "Invalid MFA verification or recovery code".to_string(),
+                ));
+            }
+            state.clear_login_failures(&mfa_rate_key);
+        }
     }
 
     state.clear_login_failures(&rate_key);

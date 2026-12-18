@@ -11,6 +11,7 @@ pub mod ontology;
 pub mod result;
 pub mod service;
 pub mod submission;
+pub mod transfer;
 pub mod user;
 
 pub use alert::{
@@ -55,6 +56,13 @@ pub use submission::{
     FileTreeNode, ServiceSelection, Submission, SubmissionFile, SubmissionFull, SubmissionParams,
     SubmissionState, SubmissionSummary, SubmissionTimes, SubmissionVerdictVotes, SummaryAttack,
     SummaryHeuristic, SummaryTag,
+};
+pub use transfer::{
+    check_separation_of_duties, hmac_sha256_hex, user_can_approve, user_can_audit, user_has_role,
+    ApprovalDecision, ConnectorKind, DirectionalEvalResult, DirectionalPolicy, DirectoryConfig,
+    ExternalShare, MfaStatusResponse, QuarantineReason, QuarantineStatus, ShareMode,
+    ShareUploadedFile, SsoProviderConfig, TransferConnector, TransferDirection,
+    TransferQuarantineItem, ROLE_ADMIN, ROLE_APPROVER, ROLE_AUDITOR, ROLE_SUBMITTER, ROLE_USER,
 };
 pub use user::{ApiKeyRecord, User, UserSettings};
 

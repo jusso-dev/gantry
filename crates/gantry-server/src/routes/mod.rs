@@ -14,6 +14,7 @@ pub mod signature;
 pub mod submission;
 pub mod submit;
 pub mod system;
+pub mod transfers;
 pub mod user;
 pub mod worker;
 pub mod workflow;
@@ -68,6 +69,84 @@ pub fn api_router() -> Router<AppState> {
             get(gatekeeper::metadefender_status),
         )
         .route("/api/v4/intel/ioc", post(gatekeeper::lookup_ioc))
+        // Cross-Domain Directional Policies, Quarantine & Human Approval (SoD)
+        .route(
+            "/api/v4/transfer/policy",
+            get(transfers::list_directional_policies),
+        )
+        .route(
+            "/api/v4/transfer/policy/{name}",
+            put(transfers::put_directional_policy).delete(transfers::delete_directional_policy),
+        )
+        .route("/api/v4/transfer/submit", post(transfers::submit_transfer))
+        .route(
+            "/api/v4/transfer/quarantine",
+            get(transfers::list_quarantine),
+        )
+        .route(
+            "/api/v4/transfer/quarantine/{id}",
+            get(transfers::get_quarantine),
+        )
+        .route(
+            "/api/v4/transfer/quarantine/{id}/review",
+            post(transfers::review_quarantine),
+        )
+        .route(
+            "/api/v4/transfer/quarantine/{id}/download",
+            get(transfers::download_quarantine),
+        )
+        // Watched Folder / Scheduled Transfer Connectors
+        .route(
+            "/api/v4/transfer/connectors",
+            get(transfers::list_connectors),
+        )
+        .route(
+            "/api/v4/transfer/connectors/{id}",
+            put(transfers::put_connector).delete(transfers::delete_connector),
+        )
+        .route(
+            "/api/v4/transfer/connectors/{id}/run",
+            post(transfers::run_connector_now),
+        )
+        // External Share Links & Entity Dropboxes (Qld CSU / DAFF)
+        .route(
+            "/api/v4/shares",
+            get(transfers::list_shares).post(transfers::create_share),
+        )
+        .route("/api/v4/shares/{id}", delete(transfers::revoke_share))
+        .route(
+            "/api/v4/public/share/{token}",
+            get(transfers::public_share_info),
+        )
+        .route(
+            "/api/v4/public/share/{token}/upload",
+            post(transfers::public_share_upload),
+        )
+        .route(
+            "/api/v4/public/share/{token}/download",
+            get(transfers::public_share_download),
+        )
+        // Enterprise Identity: TOTP MFA, OIDC/SSO & AD/LDAP Directory
+        .route("/api/v4/auth/mfa/status", get(transfers::mfa_status))
+        .route("/api/v4/auth/mfa/enroll", post(transfers::mfa_enroll))
+        .route("/api/v4/auth/mfa/verify", post(transfers::mfa_verify))
+        .route("/api/v4/auth/mfa/disable", post(transfers::mfa_disable))
+        .route(
+            "/api/v4/auth/sso/providers",
+            get(transfers::list_sso_providers),
+        )
+        .route(
+            "/api/v4/auth/sso/providers/{id}",
+            put(transfers::put_sso_provider).delete(transfers::delete_sso_provider),
+        )
+        .route(
+            "/api/v4/auth/oidc/{id}/authorize",
+            get(transfers::oidc_authorize),
+        )
+        .route(
+            "/api/v4/auth/directory",
+            get(transfers::get_directory_config).put(transfers::put_directory_config),
+        )
         // Auth & Session
         .route("/api/v4/user/whoami", get(auth::whoami))
         .route("/api/v4/auth/login", post(auth::login))

@@ -15,6 +15,7 @@ import { HeuristicsPage } from './pages/HeuristicsPage';
 import { ListsPage } from './pages/ListsPage';
 import { LoginPage } from './pages/LoginPage';
 import { PoliciesPage } from './pages/PoliciesPage';
+import { PublicSharePage } from './pages/PublicSharePage';
 import { SearchPage } from './pages/SearchPage';
 import { ServicesPage } from './pages/ServicesPage';
 import { SignaturesPage } from './pages/SignaturesPage';
@@ -22,6 +23,7 @@ import { StatusPage } from './pages/StatusPage';
 import { SubmissionDetailPage } from './pages/SubmissionDetailPage';
 import { SubmissionsPage } from './pages/SubmissionsPage';
 import { SubmitPage } from './pages/SubmitPage';
+import { TransfersPage } from './pages/TransfersPage';
 import { UsersPage } from './pages/UsersPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
 
@@ -109,6 +111,7 @@ function AuthGate() {
           <Route index element={<DashboardPage />} />
           <Route path="clean" element={<CleanFilePage />} />
           <Route path="gatekeeper" element={<GatekeeperPage />} />
+          <Route path="transfers" element={<TransfersPage />} />
           <Route path="submit" element={<SubmitPage />} />
           <Route path="submissions" element={<SubmissionsPage />} />
           <Route path="submission/:sid" element={<SubmissionDetailPage />} />
@@ -148,7 +151,10 @@ export function App() {
         <AuthProvider>
           <BrowserRouter>
             <ErrorBoundary>
-              <AuthGate />
+              <Routes>
+                <Route path="/share/:token" element={<PublicSharePage />} />
+                <Route path="*" element={<AuthGate />} />
+              </Routes>
             </ErrorBoundary>
           </BrowserRouter>
         </AuthProvider>

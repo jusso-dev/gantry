@@ -118,7 +118,21 @@ pub async fn run_housekeeping_once(storage: &Storage) {
         }
     }
 
-    let _ = storage.db.purge_expired_sessions(now);
+    if let Err(err) = storage.db.purge_expired_sessions(now) {
+        warn!(error = %err, "housekeeping purge_expired_sessions failed");
+    }
+    if let Err(err) = storage.db.expire_quarantine_items() {
+        warn!(error = %err, "housekeeping expire_quarantine_items failed");
+    }
+    if let Err(err) = storage.db.purge_expired_idempotency_keys() {
+        warn!(error = %err, "housekeeping purge_expired_idempotency_keys failed");
+    }
+    if let Err(err) = storage.db.purge_expired_intel_cache() {
+        warn!(error = %err, "housekeeping purge_expired_intel_cache failed");
+    }
+    if let Err(err) = storage.db.purge_expired_oidc_states() {
+        warn!(error = %err, "housekeeping purge_expired_oidc_states failed");
+    }
     let cleaned = storage.events.cleanup_idle_submissions();
     if cleaned > 0 {
         debug!(cleaned, "cleaned idle submission event channels");

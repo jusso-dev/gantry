@@ -1,13 +1,37 @@
 import React, { useState } from 'react';
-import { AlertCircle, ArrowRight, KeyRound, Moon, ShieldCheck, Sun, User as UserIcon } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  KeyRound,
+  Lock,
+  Moon,
+  ShieldCheck,
+  Sun,
+  User as UserIcon,
+} from 'lucide-react';
+import { ApiError } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
+
+function isMfaRequiredError(err: unknown): boolean {
+  if (!(err instanceof ApiError) || err.statusCode !== 401) return false;
+  if (!err.raw || typeof err.raw !== 'object') return false;
+  const rawObj = err.raw as Record<string, unknown>;
+  const resp = rawObj.api_response;
+  if (resp && typeof resp === 'object' && (resp as Record<string, unknown>).mfa_required === true) {
+    return true;
+  }
+  return false;
+}
 
 export function LoginPage() {
   const { login } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
+  const [mfaStep, setMfaStep] = useState(false);
+  const [useRecovery, setUseRecovery] = useState(false);
+  const [mfaCode, setMfaCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -17,12 +41,31 @@ export function LoginPage() {
       setError('Enter both username and password.');
       return;
     }
+    if (mfaStep && !mfaCode.trim()) {
+      setError(
+        useRecovery
+          ? 'Enter one of your single-use recovery codes.'
+          : 'Enter your 6-digit authenticator code.'
+      );
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
-      await login(username.trim(), password);
+      const mfaPayload = mfaStep
+        ? useRecovery
+          ? { recovery_code: mfaCode.trim() }
+          : { totp_code: mfaCode.trim().replace(/\s+/g, '') }
+        : undefined;
+      await login(username.trim(), password, mfaPayload);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed');
+      if (isMfaRequiredError(err)) {
+        setMfaStep(true);
+        setMfaCode('');
+        setError(null);
+      } else {
+        setError(err instanceof Error ? err.message : 'Authentication failed');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -134,12 +177,59 @@ export function LoginPage() {
                   type="password"
                   autoComplete="current-password"
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (mfaStep) {
+                      setMfaStep(false);
+                      setMfaCode('');
+                    }
+                  }}
                   className="g-input pl-9!"
                   placeholder="Enter password"
                 />
               </div>
             </div>
+
+            {mfaStep && (
+              <div className="rounded-[var(--radius-sm)] border border-[var(--color-accent)]/40 bg-[var(--color-paper-inset)] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label
+                    htmlFor="login-mfa-code"
+                    className="text-xs font-semibold text-[var(--color-ink)] flex items-center gap-1.5"
+                  >
+                    <Lock className="w-3.5 h-3.5 text-[var(--color-accent)]" strokeWidth={1.75} />
+                    {useRecovery ? 'Single-Use Recovery Code' : 'Authenticator Code (TOTP)'}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUseRecovery((prev) => !prev);
+                      setMfaCode('');
+                      setError(null);
+                    }}
+                    className="text-[11px] font-medium text-[var(--color-accent)] hover:underline cursor-pointer"
+                  >
+                    {useRecovery ? 'Use 6-digit TOTP' : 'Use recovery code'}
+                  </button>
+                </div>
+                <input
+                  id="login-mfa-code"
+                  type="text"
+                  autoFocus
+                  autoComplete="one-time-code"
+                  inputMode={useRecovery ? 'text' : 'numeric'}
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value)}
+                  className="g-input font-mono tracking-widest"
+                  placeholder={useRecovery ? 'XXXX-XXXX-XXXX' : '123456'}
+                />
+                <p className="text-[11px] text-[var(--color-muted)]">
+                  {useRecovery
+                    ? 'Enter one of the 8 single-use recovery codes saved during MFA enrollment.'
+                    : 'Enter the current 6-digit code from your RFC 6238 authenticator app.'}
+                </p>
+              </div>
+            )}
           </div>
 
           <button
@@ -147,7 +237,13 @@ export function LoginPage() {
             disabled={submitting}
             className="g-btn-primary w-full"
           >
-            <span>{submitting ? 'Authenticating…' : 'Sign in to Portal'}</span>
+            <span>
+              {submitting
+                ? 'Authenticating…'
+                : mfaStep
+                ? 'Verify MFA & Sign In'
+                : 'Sign in to Portal'}
+            </span>
             <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.75} />
           </button>
         </form>
