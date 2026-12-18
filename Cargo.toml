@@ -54,7 +54,7 @@ dashmap = "6"
 parking_lot = "0.13"
 
 # Crypto, Hashing & Parsing
-sha2 = "0.10"
+sha2 = "0.11"
 sha1 = "0.10"
 md-5 = "0.10"
 hex = "0.4"
