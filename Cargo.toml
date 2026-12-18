@@ -64,7 +64,7 @@ rand = "0.8"
 regex = "1"
 aho-corasick = "1"
 libc = "0.2"
-goblin = "0.9"
+goblin = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
