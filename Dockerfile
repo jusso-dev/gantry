@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Build React + TypeScript + Tailwind SPA (frontend/dist)
 # ==============================================================================
-FROM node:22-alpine AS frontend-builder
+FROM node:25-alpine AS frontend-builder
 
 WORKDIR /app/frontend
 
