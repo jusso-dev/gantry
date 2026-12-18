@@ -53,7 +53,7 @@
 ### Alert Triage Queue & Slide-Over Investigation Drawer
 ![Gantry Alerts Triage](docs/assets/screenshots/04-alerts-triage.png)
 
-### 14 Built-in Analysis Services, RFC 3507 ICAP (`:1344`), OpenAPI 3.1 & SIEM Sinks
+### 16 Built-in Analysis Services, RFC 3507 ICAP (`:1344`), MDE, OpenAPI 3.1 & SIEM Sinks
 <table>
   <tr>
     <td><img src="docs/assets/screenshots/05-services.png" alt="Analysis Services" /></td>
@@ -92,7 +92,7 @@ Gantry is an independent Rust + React re-architecture inspired by [Assemblyline 
 ## Key Capabilities
 
 - **5-Stage DAG Analysis Pipeline:** Orchestrates submissions across `FILTER → EXTRACT → CORE → SECONDARY → POST` with concurrent per-stage execution, stage barriers, deterministic result caching, safelist short-circuiting, cycle-safe recursive extraction, and a 5-tier verdict scale (`safe`, `info`, `suspicious`, `malicious`, `highly_malicious`).
-- **14 Built-in Pure-Rust Services:** Local static, extraction, YARA, DLP, SBOM/CVE, and filtering analyzers (`SafelistBadlist`, `Extract`, `Characterize`, `BinaryInspector`, `FrankenStrings`, `YaraScanner`, `ScriptDocAnalyzer`, `ProactiveDlp`, `VulnSbom`), pure-Rust `CdrSanitizer`, pure-Rust TCP `ClamAV` (`zINSTREAM\0`), and TLP:RED-guarded external connectors (`MetaDefender`, `VirusTotal`, `CapeSandbox`) that gracefully no-op when unconfigured.
+- **16 Built-in Pure-Rust Services:** Local static, extraction, YARA, DLP, SBOM/CVE, and filtering analyzers (`SafelistBadlist`, `Extract`, `Characterize`, `BinaryInspector`, `FrankenStrings`, `YaraScanner`, `ScriptDocAnalyzer`, `ProactiveDlp`, `VulnSbom`), pure-Rust `CdrSanitizer`, local on-prem AV engines (`ClamAV` TCP `zINSTREAM\0` and `MicrosoftDefender` via `mdatp`/`MpCmdRun`), and `TLP:RED`/`PROTECTED+`-guarded external connectors (`MicrosoftDefenderCloud`, `MetaDefender`, `VirusTotal`, `CapeSandbox`) that gracefully no-op when unconfigured.
 - **Enterprise Spec-Driven Content Disarm & Reconstruction (CDR):** Pure-Rust policy-driven rebuilders (`Allow` / `Sanitise` / `Disallow` across a versioned 41-switch v1 schema + per-file `sys` resource limits) covering:
   - **PDF (`lopdf`):** Reachable object-graph rewrite with fresh xref table, encrypted PDF rejection (result code `15`), JavaScript/action/AcroForm/XFA/embedded-file/hyperlink/metadata/signature controls, and structural fallback repair.
   - **OOXML (`quick-xml` + `zip`):** ECMA-376 allow-list package rebuild (`.docm`→`.docx`, `.xlsm`→`.xlsx`, `.pptm`→`.pptx`), recursive embedded OOXML CDR (depth up to 9), 14-element `core.xml`/`app.xml`/`custom.xml` metadata scrub, tracked-changes acceptance, hidden sheet/slide/text reveal, field-code flattening, and embedded image CDR.
@@ -193,6 +193,8 @@ All external engines, pixel CDR, and SIEM output sinks are **opt-in** and safely
 | Environment Variable | Component | Description |
 | :--- | :--- | :--- |
 | `GANTRY_CLAMD_ADDR` | `ClamAV` | `clamd` TCP address (e.g. `127.0.0.1:3310` or `tcp://clamd:3310`); alias `CLAMD_ADDR` |
+| `GANTRY_MDE_LOCAL_CMD` | `MicrosoftDefender` | On-prem MDE local AV CLI (`/usr/bin/mdatp` on Linux/macOS or `MpCmdRun.exe` on Windows); optional `GANTRY_MDE_LOCAL_FAIL_CLOSED=true` |
+| `GANTRY_MDE_TENANT_ID` / `GANTRY_MDE_CLIENT_ID` / `GANTRY_MDE_CLIENT_SECRET` | `MicrosoftDefenderCloud` & `MDE Indicators` | Microsoft Entra ID OAuth2 credentials (`File.Read.All` for cloud reputation & fleet prevalence; `Ti.ReadWrite.All` + `GANTRY_MDE_INDICATOR_PUSH=true` for closed-loop SHA-256 blocking; defaults to `GANTRY_MDE_API_URL=https://au.api.security.microsoft.com`) |
 | `GANTRY_METADEFENDER_API_KEY` | `MetaDefender` | OPSWAT MetaDefender Cloud v4 API key (optional `GANTRY_METADEFENDER_URL` override) |
 | `GANTRY_VT_API_KEY` | `VirusTotal` | VirusTotal v3 API key (optional `GANTRY_VT_URL` override) |
 | `GANTRY_CAPE_URL` | `CapeSandbox` | CAPEv2 REST API v2 base URL (optional `GANTRY_CAPE_TOKEN` auth token) |
@@ -237,7 +239,7 @@ Gantry is organized as a **7-crate Cargo workspace** plus a **Vite 8 + React 19 
 
 ## Built-in Analysis Services
 
-All 14 analyzers ship compiled into the `gantry` binary and are automatically registered on startup (external connectors gracefully return empty output when their environment variable / service param is unset):
+All 16 analyzers ship compiled into the `gantry` binary and are automatically registered on startup (external connectors gracefully return empty output when their environment variable / service param is unset):
 
 | Stage | Service | Category | What It Inspects | Heuristics (Default Score) |
 | :--- | :--- | :--- | :--- | :--- |

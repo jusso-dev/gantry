@@ -799,11 +799,38 @@ export interface IcapStatus {
   default_policy: string;
 }
 
+export interface MdeLocalHealth {
+  configured: boolean;
+  command: string | null;
+  healthy: boolean;
+  licensed: boolean | null;
+  real_time_protection_enabled: boolean | null;
+  engine_version: string | null;
+  definitions_version: string | null;
+  definitions_status: string | null;
+  definitions_updated: string | null;
+  error: string | null;
+}
+
+export interface MdeCloudStatus {
+  configured: boolean;
+  api_url: string;
+  tenant_id_hint: string | null;
+}
+
+export interface MdeSystemStatus {
+  local: MdeLocalHealth;
+  cloud: MdeCloudStatus;
+  indicator_sinks_count: number;
+  indicator_sinks_enabled: number;
+}
+
 export type SinkKind =
   | 'cef_syslog'
   | 'sentinel_webhook'
   | 'elastic_ecs'
   | 'generic_webhook'
+  | 'mde_indicators'
   | string;
 
 export interface SinkStatus {
@@ -834,6 +861,14 @@ export interface AddSinkPayload {
   index?: string;
   ndjson_path?: string;
   api_key?: string;
+  tenant_id?: string;
+  client_id?: string;
+  client_secret_env?: string;
+  client_secret?: string;
+  api_url?: string;
+  token_url?: string;
+  action?: 'Audit' | 'Warn' | 'Block' | 'BlockAndRemediate';
+  expiration_days?: number;
 }
 
 export interface AuditLogEntry {

@@ -833,7 +833,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let svc_list = svcs["api_response"].as_array().unwrap();
-    assert_eq!(svc_list.len(), 14);
+    assert_eq!(svc_list.len(), 16);
 
     let (st, _, constants) = h
         .json_req(Method::GET, "/api/v4/service/constants/", None, None)
@@ -1012,7 +1012,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
             .as_array()
             .unwrap()
             .len(),
-        14
+        16
     );
 
     let (st, _, cls) = h
@@ -4740,4 +4740,79 @@ async fn council_security_and_contract_regressions_e2e() {
         .join(format!("{}_clean.csv", &clean_csv_sha[..8]))
         .exists());
     assert!(!watch_root.join("clean.csv").exists());
+}
+
+#[tokio::test]
+async fn e2e_mde_status_and_mde_indicators_sink_crud_and_metrics() {
+    let h = TestHarness::new(false);
+    let admin_cookie = h.login_admin().await;
+
+    // 1. Inspect initial MDE 3-layer status
+    let (st, _, body) = h
+        .json_req(Method::GET, "/api/v4/system/mde", Some(&admin_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "GET /api/v4/system/mde failed: {body}");
+    assert_eq!(body["api_response"]["indicator_sinks_count"], 0);
+
+    // 2. Register an MDE Indicators closed-loop sink
+    let (st, _, created) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/system/sinks",
+            Some(&admin_cookie),
+            Some(json!({
+                "name": "AU Gov MDE Auto-Block",
+                "kind": "mde_indicators",
+                "tenant_id": "00000000-0000-0000-0000-000000000001",
+                "client_id": "gantry-mde-client",
+                "client_secret_env": "GANTRY_MDE_CLIENT_SECRET",
+                "api_url": "https://au.api.security.microsoft.com",
+                "action": "BlockAndRemediate",
+                "expiration_days": 60,
+                "min_score": 500
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "POST mde_indicators sink failed: {created}"
+    );
+    let sink_id = created["api_response"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["api_response"]["kind"], "mde_indicators");
+    assert!(created["api_response"]["target"]
+        .as_str()
+        .unwrap()
+        .contains("au.api.security.microsoft.com"));
+
+    // 3. MDE status and Prometheus /metrics reflect active MDE indicator sink
+    let (st, _, mde_after) = h
+        .json_req(Method::GET, "/api/v4/system/mde", Some(&admin_cookie), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mde_after["api_response"]["indicator_sinks_enabled"], 1);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/metrics")
+        .header(COOKIE, &admin_cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (st, _, metrics_bytes) = h.send(req).await;
+    assert_eq!(st, StatusCode::OK);
+    let metrics_text = String::from_utf8_lossy(&metrics_bytes);
+    assert!(metrics_text.contains("gantry_mde_indicator_sinks_total 1"));
+    assert!(metrics_text.contains("gantry_mde_local_configured"));
+    assert!(metrics_text.contains("gantry_mde_cloud_configured"));
+
+    // 4. Delete sink
+    let (st, _, del) = h
+        .json_req(
+            Method::DELETE,
+            &format!("/api/v4/system/sinks/{sink_id}"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "delete mde sink failed: {del}");
 }

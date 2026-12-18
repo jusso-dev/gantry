@@ -898,6 +898,9 @@ fn catalog_sink_worker_mcp_paths() -> Value {
             "get": { "tags": ["Services, Signatures & Lists"], "summary": "List safelist entries", "responses": { "200": { "description": "Safelist" } } },
             "post": { "tags": ["Services, Signatures & Lists"], "summary": "Add hash, tag, or signature to safelist", "responses": { "200": { "description": "Created entry" } } }
         },
+        "/api/v4/system/mde": {
+            "get": { "tags": ["SIEM Sinks"], "summary": "Inspect Microsoft Defender for Endpoint local, cloud, and indicator sink status", "responses": { "200": { "description": "MDE integration status" } } }
+        },
         "/api/v4/system/sinks": {
             "get": { "tags": ["SIEM Sinks"], "summary": "List configured SIEM/telemetry sinks", "responses": { "200": { "description": "Sink statuses" } } },
             "post": { "tags": ["SIEM Sinks"], "summary": "Add a SIEM/telemetry sink (Admin)", "responses": { "200": { "description": "Created sink status" } } }

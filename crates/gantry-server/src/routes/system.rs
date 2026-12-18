@@ -6,8 +6,11 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use gantry_core::{CoreError, SinkConfig, SinkKind, SinkStatus, SyslogProtocol};
+use gantry_core::{
+    CoreError, MdeIndicatorAction, SinkConfig, SinkKind, SinkStatus, SyslogProtocol,
+};
 use gantry_models::{ServiceStage, API_SERVER_VERSION};
+use gantry_services::{check_mde_local_health, mde_cloud_status};
 use gantry_store::BlobStore;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -74,6 +77,12 @@ pub async fn prometheus_metrics(
     let live_subs = state.events().live_subscriber_count();
     let icap = state.icap_status();
     let sinks = state.engine.sinks().status();
+    let mde_local = check_mde_local_health().await;
+    let mde_cloud = mde_cloud_status();
+    let mde_indicator_sinks = sinks
+        .iter()
+        .filter(|s| s.kind == "mde_indicators" && s.enabled)
+        .count();
 
     let mut out = String::with_capacity(2048);
     out.push_str("# HELP gantry_uptime_seconds Gantry server uptime in seconds.\n");
@@ -170,6 +179,38 @@ pub async fn prometheus_metrics(
             s.dropped_count
         ));
     }
+
+    out.push_str(
+        "# HELP gantry_mde_local_configured Whether local Microsoft Defender (mdatp/MpCmdRun) is configured.\n",
+    );
+    out.push_str("# TYPE gantry_mde_local_configured gauge\n");
+    out.push_str(&format!(
+        "gantry_mde_local_configured {}\n",
+        if mde_local.configured { 1 } else { 0 }
+    ));
+    out.push_str(
+        "# HELP gantry_mde_local_healthy Whether local Microsoft Defender health probe passed.\n",
+    );
+    out.push_str("# TYPE gantry_mde_local_healthy gauge\n");
+    out.push_str(&format!(
+        "gantry_mde_local_healthy {}\n",
+        if mde_local.healthy { 1 } else { 0 }
+    ));
+    out.push_str(
+        "# HELP gantry_mde_cloud_configured Whether MDE Cloud reputation API credentials are configured.\n",
+    );
+    out.push_str("# TYPE gantry_mde_cloud_configured gauge\n");
+    out.push_str(&format!(
+        "gantry_mde_cloud_configured {}\n",
+        if mde_cloud.configured { 1 } else { 0 }
+    ));
+    out.push_str(
+        "# HELP gantry_mde_indicator_sinks_total Enabled MDE Threat Indicator push sinks.\n",
+    );
+    out.push_str("# TYPE gantry_mde_indicator_sinks_total gauge\n");
+    out.push_str(&format!(
+        "gantry_mde_indicator_sinks_total {mde_indicator_sinks}\n"
+    ));
 
     let mut resp = Response::new(axum::body::Body::from(out));
     *resp.status_mut() = StatusCode::OK;
@@ -423,6 +464,47 @@ pub struct AddSinkRequest {
     pub ndjson_path: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    // Microsoft Defender for Endpoint (MDE) Indicators fields
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret_env: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub api_url: Option<String>,
+    #[serde(default)]
+    pub token_url: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub expiration_days: Option<u32>,
+}
+
+/// `GET /api/v4/system/mde` — Live status of all 3 Microsoft Defender for Endpoint layers
+/// (local `mdatp`/`MpCmdRun` engine health, cloud reputation config, and indicator push sinks).
+pub async fn system_mde(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> ApiResult<ApiJson<Value>> {
+    let local = check_mde_local_health().await;
+    let cloud = mde_cloud_status();
+    let indicator_sinks: Vec<SinkStatus> = state
+        .engine
+        .sinks()
+        .status()
+        .into_iter()
+        .filter(|s| s.kind == "mde_indicators")
+        .collect();
+
+    ok(json!({
+        "local": local,
+        "cloud": cloud,
+        "indicator_sinks_count": indicator_sinks.len(),
+        "indicator_sinks_enabled": indicator_sinks.iter().filter(|s| s.enabled).count(),
+    }))
 }
 
 /// Validate and confine an API-supplied `ndjson_path` strictly inside Gantry's `data_dir`
@@ -624,9 +706,48 @@ pub async fn add_sink(
                 min_score: req.min_score,
             }
         }
+        "mde_indicators" => {
+            let tenant_id = non_empty_trimmed(req.tenant_id).ok_or_else(|| {
+                ApiError::BadRequest("mde_indicators sink requires 'tenant_id'".to_string())
+            })?;
+            let client_id = non_empty_trimmed(req.client_id).ok_or_else(|| {
+                ApiError::BadRequest("mde_indicators sink requires 'client_id'".to_string())
+            })?;
+            let api_url = non_empty_trimmed(req.api_url)
+                .or(non_empty_trimmed(req.url))
+                .or(target)
+                .unwrap_or_else(|| "https://au.api.security.microsoft.com".to_string());
+            gantry_core::validate_sink_url(&api_url)?;
+            let token_url = non_empty_trimmed(req.token_url);
+            if let Some(ref tu) = token_url {
+                gantry_core::validate_sink_url(tu)?;
+            }
+            let action = match non_empty_trimmed(req.action) {
+                Some(raw) => raw.parse::<MdeIndicatorAction>().map_err(|_| {
+                    ApiError::BadRequest(format!(
+                        "Invalid MDE indicator action '{raw}'; expected Audit, Warn, Block, or BlockAndRemediate"
+                    ))
+                })?,
+                None => MdeIndicatorAction::Block,
+            };
+            let expiration_days = req.expiration_days.unwrap_or(90).clamp(1, 3650);
+            let client_secret_env = non_empty_trimmed(req.client_secret_env)
+                .or_else(|| Some("GANTRY_MDE_CLIENT_SECRET".to_string()));
+            SinkKind::MdeIndicators {
+                tenant_id,
+                client_id,
+                client_secret_env,
+                client_secret: non_empty_trimmed(req.client_secret),
+                api_url,
+                token_url,
+                action,
+                expiration_days,
+                min_score: req.min_score,
+            }
+        }
         other => {
             return Err(ApiError::BadRequest(format!(
-                "Unsupported sink kind '{other}'; expected cef_syslog, sentinel_webhook, elastic_ecs, or generic_webhook"
+                "Unsupported sink kind '{other}'; expected cef_syslog, sentinel_webhook, elastic_ecs, generic_webhook, or mde_indicators"
             )));
         }
     };

@@ -449,19 +449,26 @@ For automated pipeline callers invoking `POST /api/v4/transfer/submit`:
 
 ## Step 6: Connecting External Scanners, ICAP Gateways, SIEM Sinks & MCP
 
-### 1. Enabling External Scanners & Pixel CDR (`/manage/services`)
+### 1. Enabling External Scanners, Microsoft Defender for Endpoint (MDE) & Pixel CDR (`/manage/services`)
 
-All 12 built-in services register automatically on startup. External connectors safely no-op until their environment variable is configured. Open **Detection → Services** (`/manage/services`) to toggle services, adjust timeouts/stages, or inspect parameters.
+All 16 built-in services register automatically on startup. External connectors safely no-op until their environment variable is configured. Open **Detection → Services** (`/manage/services`) to toggle services, adjust timeouts/stages, or inspect parameters.
 
 ![Built-in and External Analysis Services](assets/screenshots/05-services.png)
 
 | Service | Environment Variable(s) | Egress / `TLP:RED` Safety |
 | :--- | :--- | :--- |
 | **`ClamAV`** | `GANTRY_CLAMD_ADDR=127.0.0.1:3310` (alias `CLAMD_ADDR`) | Local TCP `zINSTREAM\0` (64 KiB chunks) — safe for air-gapped networks |
-| **`MetaDefender`** | `GANTRY_METADEFENDER_API_KEY` (optional `GANTRY_METADEFENDER_URL`) | Hash lookup only; **strictly blocks `TLP:RED`** outbound queries |
-| **`VirusTotal`** | `GANTRY_VT_API_KEY` (optional `GANTRY_VT_URL`) | Hash lookup only; **strictly blocks `TLP:RED`** outbound queries |
-| **`CapeSandbox`** | `GANTRY_CAPE_URL` (optional `GANTRY_CAPE_TOKEN`) | On-prem/private sandbox; **strictly blocks `TLP:RED`** outbound queries |
+| **`MicrosoftDefender`** | `GANTRY_MDE_LOCAL_CMD=/usr/bin/mdatp` (or `MpCmdRun.exe`), optional `GANTRY_MDE_LOCAL_FAIL_CLOSED=true` | On-prem local MDE AV engine alongside ClamAV + YARA — **air-gap safe** |
+| **`MicrosoftDefenderCloud`** | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET`, optional `GANTRY_MDE_API_URL` (default `https://au.api.security.microsoft.com`) | Entra ID OAuth2 (`File.Read.All`) file reputation + fleet prevalence; **strictly blocks `TLP:RED` / `PROTECTED+`** |
+| **`MDE Indicators` Sink** | `GANTRY_MDE_INDICATOR_PUSH=true`, `GANTRY_MDE_INDICATOR_ACTION=Block\|BlockAndRemediate\|Warn\|Audit` (or configure in **Status → Add sink**) | Entra ID OAuth2 (`Ti.ReadWrite.All`) closed-loop SHA-256 push to `POST /api/indicators`; **strictly blocks `TLP:RED` / `PROTECTED+`** |
+| **`MetaDefender`** | `GANTRY_METADEFENDER_API_KEY` (optional `GANTRY_METADEFENDER_URL`) | Hash lookup only; **strictly blocks `TLP:RED` / `PROTECTED+`** outbound queries |
+| **`VirusTotal`** | `GANTRY_VT_API_KEY` (optional `GANTRY_VT_URL`) | Hash lookup only; **strictly blocks `TLP:RED` / `PROTECTED+`** outbound queries |
+| **`CapeSandbox`** | `GANTRY_CAPE_URL` (optional `GANTRY_CAPE_TOKEN`) | On-prem/private sandbox; **strictly blocks `TLP:RED` / `PROTECTED+`** outbound queries |
 | **`CdrSanitizer` (Dangerzone)** | `GANTRY_DANGERZONE_CMD=/usr/local/bin/dangerzone-cli` | Local pixel-rendering PDF fallback for complex PDFs |
+
+**MDE Setup Notes:**
+- **Layer 1 (Local `mdatp`):** Install Microsoft Defender for Endpoint for Linux on the host, add Gantry's working directory to MDE real-time exclusions so scans do not race with quarantine, and set `GANTRY_MDE_LOCAL_CMD=/usr/bin/mdatp` (and `GANTRY_MDE_LOCAL_FAIL_CLOSED=true` for strict gateway enforcement). Health & definition versions appear on **System → Status** (`/status`) and `GET /api/v4/system/mde`.
+- **Layers 2 & 3 (Cloud API & Indicator Push):** Register an Entra ID Application with WindowsDefenderATP application permissions **`File.Read.All`** (Layer 2 reputation & fleet prevalence) and **`Ti.ReadWrite.All`** (Layer 3 closed-loop SHA-256 indicator push). Keep the default Australian endpoint (`https://au.api.security.microsoft.com`) for AU data residency.
 
 ### 2. Enabling the RFC 3507 ICAP Gateway (Proxies & Mail Gateways)
 

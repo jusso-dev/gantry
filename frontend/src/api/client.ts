@@ -19,6 +19,7 @@ import type {
   IcapStatus,
   ListEntry,
   LoginResponse,
+  MdeSystemStatus,
   PaginatedResponse,
   ServiceSpec,
   Signature,
@@ -451,6 +452,7 @@ export const cdrApi = {
 export const systemApi = {
   status: () => apiRequest<SystemStatusResponse>('/api/v4/system/status/'),
   icap: () => apiRequest<IcapStatus>('/api/v4/system/icap/'),
+  mde: () => apiRequest<MdeSystemStatus>('/api/v4/system/mde/'),
   classification: () => apiRequest<Record<string, unknown>>('/api/v4/system/classification/'),
   configuration: () => apiRequest<Record<string, unknown>>('/api/v4/help/configuration/'),
   sinks: () => apiRequest<SinkStatus[]>('/api/v4/system/sinks/'),

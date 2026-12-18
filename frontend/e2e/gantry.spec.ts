@@ -26,13 +26,15 @@ test.describe('Gantry E2E Workbench', () => {
     await toggle.click();
     await expect(page.locator('html')).not.toHaveClass(/dark/);
 
-    // Verify all 14 pure-Rust services render cleanly on desktop & mobile
+    // Verify all 16 pure-Rust services render cleanly on desktop & mobile
     await page.goto('/manage/services');
     await expect(page.getByRole('heading', { name: 'Analysis services' })).toBeVisible();
-    await expect(page.getByText('14 / 14 enabled')).toBeVisible();
+    await expect(page.getByText('16 / 16 enabled')).toBeVisible();
     await expect(page.locator('table').getByText('CdrSanitizer').first()).toBeVisible();
     await expect(page.locator('table').getByText('ProactiveDlp').first()).toBeVisible();
     await expect(page.locator('table').getByText('VulnSbom').first()).toBeVisible();
+    await expect(page.locator('table').getByText('MicrosoftDefender').first()).toBeVisible();
+    await expect(page.locator('table').getByText('MicrosoftDefenderCloud').first()).toBeVisible();
 
     // Mobile responsiveness check on /manage/services (zero horizontal page overflow, stacked cards visible)
     await page.setViewportSize({ width: 390, height: 844 });
@@ -139,9 +141,12 @@ test.describe('Gantry E2E Workbench', () => {
   test('CDR Policies, System Status, Search, and Account pages load cleanly', async ({ page }) => {
     await signIn(page);
 
+    await page.goto('/status');
+    await expect(page.getByRole('heading', { name: 'System status' })).toBeVisible();
+    await expect(page.getByText('Microsoft Defender for Endpoint (MDE)')).toBeVisible();
+
     for (const [route, heading] of [
       ['/manage/policies', 'CDR policies'],
-      ['/status', 'System status'],
       ['/search', 'Search'],
       ['/account', 'Account & API keys'],
       ['/admin/users', 'Users'],

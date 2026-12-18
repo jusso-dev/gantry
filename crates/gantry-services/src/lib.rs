@@ -6,6 +6,7 @@ pub mod dlp;
 pub mod external_intel;
 pub mod extract;
 pub mod frankenstrings;
+pub mod mde;
 pub mod safelist_badlist;
 pub mod sbom_vuln;
 pub mod script_doc;
@@ -34,6 +35,11 @@ pub use dlp::{
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
 pub use extract::ExtractService;
 pub use frankenstrings::FrankenStringsService;
+pub use mde::{
+    check_mde_local_health, mde_cloud_status, parse_mdatp_health_json, parse_mdatp_scan_output,
+    scan_bytes_mde_local, MdeCloudStatus, MdeLocalHealth, MdeLocalScanOutcome,
+    MicrosoftDefenderCloudService, MicrosoftDefenderService,
+};
 pub use safelist_badlist::SafelistBadlistService;
 pub use sbom_vuln::{
     assess_bytes_sbom_vuln, build_cyclonedx_sbom, compare_versions, extract_components,
@@ -56,7 +62,7 @@ pub use yara_scanner::{
     CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule, YaraScannerService,
 };
 
-/// Instantiate all 14 built-in pure-Rust Gantry analysis services in pipeline stage order.
+/// Instantiate all 16 built-in pure-Rust Gantry analysis services in pipeline stage order.
 pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
     vec![
         // Filter
@@ -72,10 +78,12 @@ pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
         Arc::new(ProactiveDlpService::new()),
         Arc::new(VulnSbomService::new()),
         Arc::new(ClamAvService::new()),
+        Arc::new(MicrosoftDefenderService::new()),
         // Secondary
         Arc::new(MetaDefenderService::new()),
         Arc::new(VirusTotalService::new()),
         Arc::new(CapeSandboxService::new()),
+        Arc::new(MicrosoftDefenderCloudService::new()),
         // Post
         Arc::new(CdrSanitizerService::new()),
     ]
@@ -328,7 +336,7 @@ mod tests {
     #[test]
     fn builtin_services_and_signatures_are_well_formed() {
         let services = builtin_services();
-        assert_eq!(services.len(), 14);
+        assert_eq!(services.len(), 16);
 
         let mut names = std::collections::BTreeSet::new();
         for svc in &services {

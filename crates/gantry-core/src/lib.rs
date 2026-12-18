@@ -33,8 +33,8 @@ pub use registry::{
     ExternalTask, ExternalTaskError, ExternalTaskQueue, ExternalTaskResult, ServiceRegistry,
 };
 pub use sinks::{
-    escape_cef_extension, escape_cef_header, format_cef_line, format_ecs_document,
-    format_sentinel_record, validate_sink_url, SinkConfig, SinkEvent, SinkHandle, SinkKind,
-    SinkManager, SinkStatus, SyslogProtocol,
+    build_mde_indicator_payload, escape_cef_extension, escape_cef_header, format_cef_line,
+    format_ecs_document, format_sentinel_record, validate_sink_url, MdeIndicatorAction, SinkConfig,
+    SinkEvent, SinkHandle, SinkKind, SinkManager, SinkStatus, SyslogProtocol,
 };
 pub use workflow::WorkflowEngine;

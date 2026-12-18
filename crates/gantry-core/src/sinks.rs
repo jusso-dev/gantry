@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::net::IpAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +29,11 @@ const DEFAULT_ELASTIC_INDEX: &str = "logs-gantry.triage-default";
 const DEFAULT_SINK_HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_UDP_DATAGRAM_BYTES: usize = 60 * 1024;
 const SINK_QUEUE_CAPACITY: usize = 256;
+const DEFAULT_MDE_API_URL: &str = "https://au.api.security.microsoft.com";
+const DEFAULT_MDE_SCOPE: &str = "https://api.securitycenter.microsoft.com/.default";
+const DEFAULT_MDE_CLIENT_SECRET_ENV: &str = "GANTRY_MDE_CLIENT_SECRET";
+const DEFAULT_MDE_EXPIRATION_DAYS: u32 = 90;
+const DEFAULT_MDE_MIN_SCORE: i32 = 500;
 
 fn default_true() -> bool {
     true
@@ -33,6 +41,18 @@ fn default_true() -> bool {
 
 fn default_elastic_index() -> String {
     DEFAULT_ELASTIC_INDEX.to_string()
+}
+
+fn default_mde_api_url() -> String {
+    DEFAULT_MDE_API_URL.to_string()
+}
+
+fn default_mde_expiration_days() -> u32 {
+    DEFAULT_MDE_EXPIRATION_DAYS
+}
+
+fn default_mde_min_score() -> i32 {
+    DEFAULT_MDE_MIN_SCORE
 }
 
 fn generate_sink_id() -> String {
@@ -82,6 +102,67 @@ impl SyslogProtocol {
     }
 }
 
+/// Enforcement action for Microsoft Defender for Endpoint Threat Indicators (`POST /api/indicators`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum MdeIndicatorAction {
+    Audit,
+    Warn,
+    #[default]
+    Block,
+    BlockAndRemediate,
+}
+
+impl MdeIndicatorAction {
+    /// Return the exact Microsoft Defender for Endpoint API string for this action.
+    pub fn as_mde_str(&self) -> &'static str {
+        match self {
+            MdeIndicatorAction::Audit => "Audit",
+            MdeIndicatorAction::Warn => "Warn",
+            MdeIndicatorAction::Block => "Block",
+            MdeIndicatorAction::BlockAndRemediate => "BlockAndRemediate",
+        }
+    }
+}
+
+impl fmt::Display for MdeIndicatorAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_mde_str())
+    }
+}
+
+impl FromStr for MdeIndicatorAction {
+    type Err = CoreError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let normalized: String = raw
+            .trim()
+            .chars()
+            .filter(|c| *c != '_' && *c != '-' && !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match normalized.as_str() {
+            "audit" => Ok(MdeIndicatorAction::Audit),
+            "warn" => Ok(MdeIndicatorAction::Warn),
+            "block" => Ok(MdeIndicatorAction::Block),
+            "blockandremediate" => Ok(MdeIndicatorAction::BlockAndRemediate),
+            _ => Err(CoreError::InvalidInput(format!(
+                "invalid MDE indicator action '{raw}'; expected Audit, Warn, Block, or BlockAndRemediate"
+            ))),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MdeIndicatorAction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// Output sink backend configuration variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -124,6 +205,30 @@ pub enum SinkKind {
         #[serde(default)]
         min_score: i32,
     },
+    /// Closed-loop Microsoft Defender for Endpoint Threat Indicator push (`POST /api/indicators`).
+    MdeIndicators {
+        tenant_id: String,
+        client_id: String,
+        /// Preferred: env var holding the Entra ID client secret (defaults to `GANTRY_MDE_CLIENT_SECRET`).
+        #[serde(default)]
+        client_secret_env: Option<String>,
+        /// Optional inline secret (always redacted in API responses).
+        #[serde(default)]
+        client_secret: Option<String>,
+        /// Geo-pinned MDE API base URL (default: `https://au.api.security.microsoft.com`).
+        #[serde(default = "default_mde_api_url")]
+        api_url: String,
+        /// Optional OAuth2 token URL override (defaults to `https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token`).
+        #[serde(default)]
+        token_url: Option<String>,
+        #[serde(default)]
+        action: MdeIndicatorAction,
+        /// Indicator TTL in days (default: 90, clamped 1..=3650).
+        #[serde(default = "default_mde_expiration_days")]
+        expiration_days: u32,
+        #[serde(default = "default_mde_min_score")]
+        min_score: i32,
+    },
 }
 
 impl SinkKind {
@@ -133,6 +238,7 @@ impl SinkKind {
             SinkKind::SentinelWebhook { .. } => "sentinel_webhook",
             SinkKind::ElasticEcs { .. } => "elastic_ecs",
             SinkKind::GenericWebhook { .. } => "generic_webhook",
+            SinkKind::MdeIndicators { .. } => "mde_indicators",
         }
     }
 
@@ -141,7 +247,8 @@ impl SinkKind {
             SinkKind::CefSyslog { min_score, .. }
             | SinkKind::SentinelWebhook { min_score, .. }
             | SinkKind::ElasticEcs { min_score, .. }
-            | SinkKind::GenericWebhook { min_score, .. } => *min_score,
+            | SinkKind::GenericWebhook { min_score, .. }
+            | SinkKind::MdeIndicators { min_score, .. } => *min_score,
         }
     }
 
@@ -176,10 +283,17 @@ impl SinkKind {
                 (_, Some(p)) => p.display().to_string(),
                 _ => format!("unconfigured/{index}"),
             },
+            SinkKind::MdeIndicators {
+                api_url, action, ..
+            } => format!(
+                "{} ({})",
+                strip_url_query_for_display(api_url),
+                action.as_mde_str()
+            ),
         }
     }
 
-    /// Clone with any sensitive credentials (`bearer_token`, `api_key`, `secret_header`) redacted.
+    /// Clone with any sensitive credentials (`bearer_token`, `api_key`, `secret_header`, `client_secret`) redacted.
     pub fn redacted(&self) -> Self {
         match self {
             SinkKind::CefSyslog { .. } => self.clone(),
@@ -212,6 +326,27 @@ impl SinkKind {
             } => SinkKind::GenericWebhook {
                 url: url.clone(),
                 secret_header: redact_opt(secret_header.as_ref()),
+                min_score: *min_score,
+            },
+            SinkKind::MdeIndicators {
+                tenant_id,
+                client_id,
+                client_secret_env,
+                client_secret,
+                api_url,
+                token_url,
+                action,
+                expiration_days,
+                min_score,
+            } => SinkKind::MdeIndicators {
+                tenant_id: tenant_id.clone(),
+                client_id: client_id.clone(),
+                client_secret_env: client_secret_env.clone(),
+                client_secret: redact_opt(client_secret.as_ref()),
+                api_url: api_url.clone(),
+                token_url: token_url.clone(),
+                action: *action,
+                expiration_days: *expiration_days,
                 min_score: *min_score,
             },
         }
@@ -853,6 +988,97 @@ pub fn format_ecs_document(event: &SinkEvent) -> serde_json::Value {
     })
 }
 
+/// Check whether a string is a valid 64-character hexadecimal SHA-256 digest.
+fn is_valid_sha256(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Truncate a string cleanly at a UTF-8 character boundary, replacing newlines with spaces.
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    let sanitized: String = input
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    if sanitized.chars().count() <= max_chars {
+        return sanitized;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let prefix: String = sanitized.chars().take(keep).collect();
+    format!("{prefix}...")
+}
+
+/// Format a `SinkEvent` as a Microsoft Defender for Endpoint Threat Indicator payload
+/// for `POST /api/indicators` (`FileSha256`).
+pub fn build_mde_indicator_payload(
+    event: &SinkEvent,
+    action: MdeIndicatorAction,
+    expiration_days: u32,
+) -> serde_json::Value {
+    let severity = if event.score >= 1000 {
+        "High"
+    } else if event.score >= 500 {
+        "Medium"
+    } else {
+        "Low"
+    };
+    let ttl_days = expiration_days.clamp(1, 3650) as i64;
+    let expiration_time =
+        (Utc::now() + chrono::Duration::days(ttl_days)).to_rfc3339_opts(SecondsFormat::Secs, true);
+
+    let title = truncate_chars(
+        &format!("Gantry: {} ({})", event.verdict, event.file_name),
+        200,
+    );
+
+    let mut desc_parts = vec![
+        format!(
+            "Gantry triage verdict: {} (score {})",
+            event.verdict, event.score
+        ),
+        format!("SID: {}", event.submission_id),
+        format!("Classification: {}", event.classification),
+    ];
+    if !event.signatures.is_empty() {
+        let sigs = event
+            .signatures
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        desc_parts.push(format!("YARA/Signatures: {sigs}"));
+    }
+    if !event.heuristics.is_empty() {
+        let heurs = event
+            .heuristics
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        desc_parts.push(format!("Heuristics: {heurs}"));
+    }
+    let description = truncate_chars(&desc_parts.join(" | "), 1000);
+
+    let recommended_actions = format!(
+        "Investigate affected endpoints and review full Gantry triage report for submission {}.",
+        event.submission_id
+    );
+
+    serde_json::json!({
+        "indicatorValue": event.sha256.trim().to_ascii_lowercase(),
+        "indicatorType": "FileSha256",
+        "action": action.as_mde_str(),
+        "title": title,
+        "description": description,
+        "severity": severity,
+        "expirationTime": expiration_time,
+        "generateAlert": true,
+        "recommendedActions": recommended_actions,
+    })
+}
+
 // =============================================================================
 // SinkManager & Background EventHub Listener
 // =============================================================================
@@ -1071,7 +1297,11 @@ impl SinkManager {
     /// - `GANTRY_SENTINEL_WEBHOOK_URL` (+ optional `GANTRY_SENTINEL_TOKEN`)
     /// - `GANTRY_ELASTIC_URL` / `GANTRY_ELASTIC_NDJSON_PATH` (+ `GANTRY_ELASTIC_INDEX`, `GANTRY_ELASTIC_API_KEY`)
     /// - `GANTRY_WEBHOOK_URL` (+ optional `GANTRY_WEBHOOK_SECRET`)
-    /// - Optional `GANTRY_SIEM_MIN_SCORE` (default `0`)
+    /// - `GANTRY_MDE_INDICATOR_PUSH=true` (+ `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`,
+    ///   `GANTRY_MDE_CLIENT_SECRET`, optional `GANTRY_MDE_API_URL`, `GANTRY_MDE_TOKEN_URL`,
+    ///   `GANTRY_MDE_INDICATOR_ACTION`, `GANTRY_MDE_INDICATOR_MIN_SCORE`,
+    ///   `GANTRY_MDE_INDICATOR_EXPIRATION_DAYS`)
+    /// - Optional `GANTRY_SIEM_MIN_SCORE` (default `0`; MDE indicators default to `500`)
     pub fn from_env(db: Option<Arc<Datastore>>) -> Self {
         let mgr = Self::with_datastore(db);
         let default_min_score = std::env::var("GANTRY_SIEM_MIN_SCORE")
@@ -1178,6 +1408,83 @@ impl SinkManager {
                         min_score: default_min_score,
                     },
                 });
+            }
+        }
+
+        // 5. Microsoft Defender for Endpoint Threat Indicators sink (closed-loop hash push)
+        let mde_push_enabled = std::env::var("GANTRY_MDE_INDICATOR_PUSH")
+            .ok()
+            .is_some_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            });
+        if mde_push_enabled && mgr.get_status("env-mde-indicators").is_none() {
+            let tenant_id = std::env::var("GANTRY_MDE_TENANT_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let client_id = std::env::var("GANTRY_MDE_CLIENT_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let (Some(tenant_id), Some(client_id)) = (tenant_id, client_id) {
+                let api_url = std::env::var("GANTRY_MDE_API_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(default_mde_api_url);
+                let token_url = std::env::var("GANTRY_MDE_TOKEN_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let action = std::env::var("GANTRY_MDE_INDICATOR_ACTION")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| match raw.parse::<MdeIndicatorAction>() {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            warn!(
+                                raw = %raw,
+                                error = %err,
+                                "invalid GANTRY_MDE_INDICATOR_ACTION; defaulting to Block"
+                            );
+                            MdeIndicatorAction::Block
+                        }
+                    })
+                    .unwrap_or(MdeIndicatorAction::Block);
+                let expiration_days = std::env::var("GANTRY_MDE_INDICATOR_EXPIRATION_DAYS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .unwrap_or_else(default_mde_expiration_days);
+                let mde_min_score = std::env::var("GANTRY_MDE_INDICATOR_MIN_SCORE")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .or_else(|| {
+                        std::env::var("GANTRY_SIEM_MIN_SCORE")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<i32>().ok())
+                    })
+                    .unwrap_or_else(default_mde_min_score);
+                mgr.register_sink_in_memory(SinkConfig {
+                    id: "env-mde-indicators".to_string(),
+                    name: "Microsoft Defender Indicators (env)".to_string(),
+                    enabled: true,
+                    kind: SinkKind::MdeIndicators {
+                        tenant_id,
+                        client_id,
+                        client_secret_env: Some(DEFAULT_MDE_CLIENT_SECRET_ENV.to_string()),
+                        client_secret: None,
+                        api_url,
+                        token_url,
+                        action,
+                        expiration_days,
+                        min_score: mde_min_score,
+                    },
+                });
+            } else {
+                warn!(
+                    "GANTRY_MDE_INDICATOR_PUSH is enabled but GANTRY_MDE_TENANT_ID or GANTRY_MDE_CLIENT_ID is missing"
+                );
             }
         }
 
@@ -1567,7 +1874,208 @@ async fn deliver_to_sink(
             }
             Ok(())
         }
+        SinkKind::MdeIndicators {
+            tenant_id,
+            client_id,
+            client_secret_env,
+            client_secret,
+            api_url,
+            token_url,
+            action,
+            expiration_days,
+            ..
+        } => {
+            let is_connectivity_test = event.event_type == "sink_test"
+                || event.submission_id == "gantry-sink-test"
+                || event.submission_id == "test-sink-connectivity";
+
+            if !is_connectivity_test && !is_valid_sha256(&event.sha256) {
+                debug!(
+                    sink_id = %config.id,
+                    event_id = %event.event_id,
+                    sha256 = %event.sha256,
+                    "skipping MDE indicator push: missing or invalid 64-hex SHA-256"
+                );
+                return Ok(());
+            }
+
+            let tenant = tenant_id.trim();
+            let client_id_trimmed = client_id.trim();
+            let api_base = api_url.trim().trim_end_matches('/');
+            if tenant.is_empty() || client_id_trimmed.is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "mde_indicators sink requires non-empty tenant_id and client_id".to_string(),
+                ));
+            }
+            if api_base.is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "mde_indicators sink requires non-empty api_url".to_string(),
+                ));
+            }
+            validate_sink_url(api_base)?;
+
+            let effective_token_url = token_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
+                });
+            validate_sink_url(&effective_token_url)?;
+
+            let secret =
+                resolve_mde_client_secret(client_secret.as_deref(), client_secret_env.as_deref())?;
+            let bearer =
+                acquire_mde_token(&effective_token_url, client_id_trimmed, &secret).await?;
+            let api_client = build_sink_http_client(api_base)?;
+
+            if is_connectivity_test {
+                let endpoint = format!("{api_base}/api/indicators?$top=1");
+                let resp = api_client
+                    .get(&endpoint)
+                    .bearer_auth(&bearer)
+                    .send()
+                    .await
+                    .map_err(|e| {
+                        CoreError::Internal(format!(
+                            "MDE indicators connectivity check GET failed: {e}"
+                        ))
+                    })?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(CoreError::Internal(format!(
+                        "MDE indicators connectivity check returned HTTP {status}: {}",
+                        truncate_err_body(&body)
+                    )));
+                }
+                return Ok(());
+            }
+
+            let payload = build_mde_indicator_payload(event, *action, *expiration_days);
+            let endpoint = format!("{api_base}/api/indicators");
+            let resp = api_client
+                .post(&endpoint)
+                .bearer_auth(&bearer)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| CoreError::Internal(format!("MDE indicators POST failed: {e}")))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                return Err(CoreError::Internal(format!(
+                    "MDE indicators API returned HTTP {status}: {}",
+                    truncate_err_body(&body)
+                )));
+            }
+            Ok(())
+        }
     }
+}
+
+fn extract_sink_url_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.trim().to_ascii_lowercase()
+}
+
+/// Build an outbound HTTP client for a validated sink URL with redirect blocking, timeout,
+/// and `no_proxy()` for loopback hosts.
+fn build_sink_http_client(target_url: &str) -> CoreResult<reqwest::Client> {
+    validate_sink_url(target_url)?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(DEFAULT_SINK_HTTP_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("Gantry/{}", env!("CARGO_PKG_VERSION")));
+    let host = extract_sink_url_host(target_url);
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| CoreError::Internal(format!("failed to build sink HTTP client: {e}")))
+}
+
+fn resolve_mde_client_secret(
+    client_secret: Option<&str>,
+    client_secret_env: Option<&str>,
+) -> CoreResult<String> {
+    if let Some(inline) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(inline.to_string());
+    }
+    let env_name = client_secret_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MDE_CLIENT_SECRET_ENV);
+    std::env::var(env_name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::InvalidInput(format!(
+                "mde_indicators sink missing client secret (set inline client_secret or env var '{env_name}')"
+            ))
+        })
+}
+
+async fn acquire_mde_token(
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> CoreResult<String> {
+    let client = build_sink_http_client(token_url)?;
+    let resp = client
+        .post(token_url)
+        .form(&[
+            ("grant_type", "client_credentials"),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("scope", DEFAULT_MDE_SCOPE),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            CoreError::Internal(format!("MDE Entra ID OAuth2 token request failed: {e}"))
+        })?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(CoreError::Internal(format!(
+            "MDE Entra ID token endpoint returned HTTP {status}: {}",
+            truncate_err_body(&body)
+        )));
+    }
+    let body: serde_json::Value = resp.json().await.map_err(|e| {
+        CoreError::Internal(format!("MDE Entra ID token response invalid JSON: {e}"))
+    })?;
+    body.get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            CoreError::Internal(
+                "MDE Entra ID token response missing non-empty access_token".to_string(),
+            )
+        })
 }
 
 async fn send_cef_syslog(
@@ -1776,5 +2284,436 @@ fn truncate_err_body(body: &str) -> String {
             .map(|(idx, _)| idx)
             .unwrap_or(0);
         format!("{}...", &body[..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_event() -> SinkEvent {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("source".to_string(), "mde-unit-test".to_string());
+        SinkEvent {
+            event_id: "evt-mde-001".to_string(),
+            event_type: "alert_created".to_string(),
+            timestamp: Utc::now(),
+            submission_id: "sid-mde-999".to_string(),
+            alert_id: Some("alert-mde-001".to_string()),
+            verdict: "highly_malicious".to_string(),
+            score: 1200,
+            classification: "TLP:AMBER".to_string(),
+            priority: Some("CRITICAL".to_string()),
+            file_name: "dropper_payload.exe".to_string(),
+            file_size: 65536,
+            file_type: "executable/windows/pe32".to_string(),
+            mime_type: Some("application/x-dosexec".to_string()),
+            sha256: "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f".to_string(),
+            sha1: "3395856ce81f2b7382dee72602f798b642f14140".to_string(),
+            md5: "44d88612fea8a8f36de82e1278abb02f".to_string(),
+            signatures: vec![
+                "YARA_CobaltStrike".to_string(),
+                "Trojan.Win32.Dropper".to_string(),
+            ],
+            heuristics: vec!["PE_PACKED_UPX".to_string()],
+            indicators: vec!["198.51.100.77".to_string()],
+            ips: vec!["198.51.100.77".to_string()],
+            domains: vec![],
+            uris: vec![],
+            mitre_attack: vec!["T1059.001".to_string()],
+            attack_categories: vec!["Execution".to_string()],
+            labels: vec!["endpoint".to_string()],
+            source_host: "gantry-test-01".to_string(),
+            metadata,
+        }
+    }
+
+    #[test]
+    fn mde_indicator_action_parsing_and_serialization() {
+        assert_eq!(MdeIndicatorAction::default(), MdeIndicatorAction::Block);
+        assert_eq!(MdeIndicatorAction::Audit.as_mde_str(), "Audit");
+        assert_eq!(MdeIndicatorAction::Warn.as_mde_str(), "Warn");
+        assert_eq!(MdeIndicatorAction::Block.as_mde_str(), "Block");
+        assert_eq!(
+            MdeIndicatorAction::BlockAndRemediate.as_mde_str(),
+            "BlockAndRemediate"
+        );
+
+        let cases = [
+            ("audit", MdeIndicatorAction::Audit),
+            ("Audit", MdeIndicatorAction::Audit),
+            ("warn", MdeIndicatorAction::Warn),
+            ("Warn", MdeIndicatorAction::Warn),
+            ("block", MdeIndicatorAction::Block),
+            ("Block", MdeIndicatorAction::Block),
+            ("block_and_remediate", MdeIndicatorAction::BlockAndRemediate),
+            ("BlockAndRemediate", MdeIndicatorAction::BlockAndRemediate),
+            ("block-and-remediate", MdeIndicatorAction::BlockAndRemediate),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                input.parse::<MdeIndicatorAction>().expect(input),
+                expected,
+                "FromStr failed for {input}"
+            );
+            let json_str = format!("\"{input}\"");
+            let deser: MdeIndicatorAction =
+                serde_json::from_str(&json_str).expect("serde deserialize");
+            assert_eq!(deser, expected, "serde failed for {input}");
+        }
+
+        assert_eq!(
+            serde_json::to_string(&MdeIndicatorAction::BlockAndRemediate).unwrap(),
+            "\"BlockAndRemediate\""
+        );
+        assert!("quarantine".parse::<MdeIndicatorAction>().is_err());
+    }
+
+    #[test]
+    fn mde_indicator_payload_builder_and_redaction() {
+        let mut ev = sample_event();
+        ev.file_name = format!("very_long_{}.exe", "a".repeat(250));
+
+        let high = build_mde_indicator_payload(&ev, MdeIndicatorAction::BlockAndRemediate, 90);
+        assert_eq!(high["indicatorValue"], ev.sha256);
+        assert_eq!(high["indicatorType"], "FileSha256");
+        assert_eq!(high["action"], "BlockAndRemediate");
+        assert_eq!(high["severity"], "High");
+        assert_eq!(high["generateAlert"], true);
+
+        let title = high["title"].as_str().expect("title string");
+        assert!(title.starts_with("Gantry: highly_malicious ("));
+        assert!(title.chars().count() <= 200);
+        assert!(title.ends_with("..."));
+
+        let desc = high["description"].as_str().expect("description string");
+        assert!(desc.contains("1200"));
+        assert!(desc.contains("highly_malicious"));
+        assert!(desc.contains("sid-mde-999"));
+        assert!(desc.contains("YARA_CobaltStrike"));
+        assert!(desc.contains("TLP:AMBER"));
+
+        let rec = high["recommendedActions"]
+            .as_str()
+            .expect("recommendedActions string");
+        assert!(rec.contains("sid-mde-999"));
+
+        let exp_str = high["expirationTime"].as_str().expect("expirationTime");
+        let exp_dt = DateTime::parse_from_rfc3339(exp_str)
+            .expect("valid RFC3339 expirationTime")
+            .with_timezone(&Utc);
+        let delta_days = (exp_dt - Utc::now()).num_days();
+        assert!((89..=90).contains(&delta_days), "delta_days={delta_days}");
+
+        // Medium & Low severity mapping + TTL clamping (0 -> 1, 9999 -> 3650)
+        ev.score = 500;
+        let med = build_mde_indicator_payload(&ev, MdeIndicatorAction::Warn, 0);
+        assert_eq!(med["severity"], "Medium");
+        assert_eq!(med["action"], "Warn");
+        let min_exp = DateTime::parse_from_rfc3339(med["expirationTime"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!((0..=1).contains(&(min_exp - Utc::now()).num_days()));
+
+        ev.score = 200;
+        let low = build_mde_indicator_payload(&ev, MdeIndicatorAction::Audit, 9999);
+        assert_eq!(low["severity"], "Low");
+        let max_exp = DateTime::parse_from_rfc3339(low["expirationTime"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let max_delta = (max_exp - Utc::now()).num_days();
+        assert!((3649..=3650).contains(&max_delta), "max_delta={max_delta}");
+
+        // Redaction & metadata helpers on SinkKind::MdeIndicators
+        let cfg = SinkConfig {
+            id: "mde-redaction-test".to_string(),
+            name: "MDE AU".to_string(),
+            enabled: true,
+            kind: SinkKind::MdeIndicators {
+                tenant_id: "tenant-123".to_string(),
+                client_id: "client-456".to_string(),
+                client_secret_env: Some("GANTRY_MDE_CLIENT_SECRET".to_string()),
+                client_secret: Some("super-secret-entra-value".to_string()),
+                api_url: "https://au.api.security.microsoft.com?foo=bar".to_string(),
+                token_url: None,
+                action: MdeIndicatorAction::BlockAndRemediate,
+                expiration_days: 90,
+                min_score: 500,
+            },
+        };
+        assert_eq!(cfg.kind.kind_str(), "mde_indicators");
+        assert_eq!(cfg.kind.min_score(), 500);
+        assert_eq!(
+            cfg.kind.target_display(),
+            "https://au.api.security.microsoft.com?<redacted> (BlockAndRemediate)"
+        );
+
+        let redacted = cfg.redacted();
+        match &redacted.kind {
+            SinkKind::MdeIndicators {
+                client_secret_env,
+                client_secret,
+                ..
+            } => {
+                assert_eq!(
+                    client_secret_env.as_deref(),
+                    Some("GANTRY_MDE_CLIENT_SECRET")
+                );
+                assert_eq!(client_secret.as_deref(), Some(REDACTED_SECRET));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        assert!(!serialized.contains("super-secret-entra-value"));
+    }
+
+    #[derive(Default)]
+    struct MockMdeState {
+        token_requests: Vec<String>,
+        indicator_posts: Vec<(String, serde_json::Value)>,
+        indicator_gets: Vec<String>,
+    }
+
+    async fn spawn_mock_mde_server() -> (String, Arc<Mutex<MockMdeState>>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock MDE listener");
+        let addr = listener.local_addr().expect("local addr");
+        let base_url = format!("http://{addr}");
+        let state = Arc::new(Mutex::new(MockMdeState::default()));
+        let state_clone = Arc::clone(&state);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&state_clone);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut expected_total: Option<usize> = None;
+
+                    loop {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none() {
+                            if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if buf.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+
+                    let raw = String::from_utf8_lossy(&buf).into_owned();
+                    let (headers_raw, body_raw) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                    let request_line = headers_raw.lines().next().unwrap_or("");
+                    let auth_header = headers_raw
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            if k.eq_ignore_ascii_case("authorization") {
+                                Some(v.trim().to_string())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_default();
+
+                    let (status, resp_body) = if request_line
+                        .starts_with("POST /oauth2/v2.0/token ")
+                    {
+                        state.lock().token_requests.push(body_raw.to_string());
+                        (
+                            "200 OK",
+                            r#"{"token_type":"Bearer","expires_in":3600,"access_token":"mock-mde-access-token"}"#.to_string(),
+                        )
+                    } else if request_line.starts_with("POST /api/indicators ") {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body_raw).unwrap_or(serde_json::Value::Null);
+                        state.lock().indicator_posts.push((auth_header, parsed));
+                        ("200 OK", r#"{"id":"mde-ind-1"}"#.to_string())
+                    } else if request_line.starts_with("GET /api/indicators?$top=1 ") {
+                        state.lock().indicator_gets.push(auth_header);
+                        ("200 OK", r#"{"value":[]}"#.to_string())
+                    } else {
+                        (
+                            "404 Not Found",
+                            r#"{"error":"unexpected path"}"#.to_string(),
+                        )
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        (base_url, state, handle)
+    }
+
+    #[tokio::test]
+    async fn mde_indicators_oauth2_push_test_connectivity_and_classification_guardrail() {
+        let (base_url, state, server_handle) = spawn_mock_mde_server().await;
+
+        let manager = SinkManager::new();
+        manager.add_sink(SinkConfig {
+            id: "mde-1".to_string(),
+            name: "MDE AU Indicators".to_string(),
+            enabled: true,
+            kind: SinkKind::MdeIndicators {
+                tenant_id: "00000000-0000-0000-0000-000000000001".to_string(),
+                client_id: "test-client-id".to_string(),
+                client_secret_env: Some("GANTRY_MDE_CLIENT_SECRET".to_string()),
+                client_secret: Some("test-client-secret".to_string()),
+                api_url: base_url.clone(),
+                token_url: Some(format!("{base_url}/oauth2/v2.0/token")),
+                action: MdeIndicatorAction::BlockAndRemediate,
+                expiration_days: 90,
+                min_score: 500,
+            },
+        });
+
+        // 1. Dispatch a malicious TLP:AMBER event -> OAuth2 exchange + POST /api/indicators
+        let malicious = sample_event();
+        manager.dispatch_event(&malicious).await;
+
+        {
+            let st = state.lock();
+            assert_eq!(st.token_requests.len(), 1, "expected 1 OAuth2 token call");
+            let token_body = &st.token_requests[0];
+            assert!(token_body.contains("grant_type=client_credentials"));
+            assert!(token_body.contains("client_id=test-client-id"));
+            assert!(token_body.contains("client_secret=test-client-secret"));
+            assert!(
+                token_body
+                    .contains("scope=https%3A%2F%2Fapi.securitycenter.microsoft.com%2F.default"),
+                "unexpected scope encoding: {token_body}"
+            );
+
+            assert_eq!(
+                st.indicator_posts.len(),
+                1,
+                "expected 1 POST /api/indicators"
+            );
+            let (auth, payload) = &st.indicator_posts[0];
+            assert_eq!(auth, "Bearer mock-mde-access-token");
+            assert_eq!(payload["indicatorValue"], malicious.sha256);
+            assert_eq!(payload["indicatorType"], "FileSha256");
+            assert_eq!(payload["action"], "BlockAndRemediate");
+            assert_eq!(payload["severity"], "High");
+            assert_eq!(payload["generateAlert"], true);
+            assert!(st.indicator_gets.is_empty());
+        }
+        let status = manager.get_status("mde-1").unwrap();
+        assert_eq!(status.sent_count, 1);
+        assert_eq!(status.error_count, 0);
+
+        // 2. Invalid/empty SHA-256 -> skipped gracefully without HTTP calls or errors
+        let mut bad_hash = sample_event();
+        bad_hash.sha256 = "not-a-valid-sha256".to_string();
+        manager.dispatch_event(&bad_hash).await;
+        assert_eq!(state.lock().indicator_posts.len(), 1);
+        assert_eq!(state.lock().token_requests.len(), 1);
+        assert_eq!(manager.get_status("mde-1").unwrap().error_count, 0);
+
+        // 3. test_sink_by_id -> OAuth2 exchange + GET /api/indicators?$top=1 (no fake POST!)
+        let test_msg = manager
+            .test_sink_by_id("mde-1")
+            .await
+            .expect("connectivity test should succeed");
+        assert!(test_msg.contains("MDE AU Indicators"));
+        {
+            let st = state.lock();
+            assert_eq!(st.token_requests.len(), 2);
+            assert_eq!(
+                st.indicator_posts.len(),
+                1,
+                "test must NOT push a fake indicator"
+            );
+            assert_eq!(
+                st.indicator_gets.len(),
+                1,
+                "test must hit GET /api/indicators?$top=1"
+            );
+            assert_eq!(st.indicator_gets[0], "Bearer mock-mde-access-token");
+        }
+
+        // 4. TLP:RED and AU PSPF PROTECTED events must be blocked from MDE export
+        let mut tlp_red = sample_event();
+        tlp_red.classification = "TLP:RED".to_string();
+        tlp_red.score = 1500;
+        manager.dispatch_event(&tlp_red).await;
+
+        let mut pspf_protected = sample_event();
+        pspf_protected.classification = "PROTECTED".to_string();
+        pspf_protected.score = 1500;
+        manager.dispatch_event(&pspf_protected).await;
+
+        {
+            let st = state.lock();
+            assert_eq!(
+                st.token_requests.len(),
+                2,
+                "TLP:RED / PROTECTED must not trigger OAuth2 calls"
+            );
+            assert_eq!(
+                st.indicator_posts.len(),
+                1,
+                "TLP:RED / PROTECTED must not push indicators to MDE"
+            );
+        }
+
+        // 5. SSRF guardrail blocks cloud metadata URLs
+        let ssrf_cfg = SinkConfig {
+            id: "mde-ssrf".to_string(),
+            name: "SSRF Test".to_string(),
+            enabled: true,
+            kind: SinkKind::MdeIndicators {
+                tenant_id: "tenant".to_string(),
+                client_id: "client".to_string(),
+                client_secret_env: None,
+                client_secret: Some("secret".to_string()),
+                api_url: "http://169.254.169.254".to_string(),
+                token_url: Some(format!("{base_url}/oauth2/v2.0/token")),
+                action: MdeIndicatorAction::Block,
+                expiration_days: 30,
+                min_score: 0,
+            },
+        };
+        let err = manager
+            .test_sink(&ssrf_cfg)
+            .await
+            .expect_err("metadata SSRF URL must be rejected");
+        assert!(err.to_string().contains("blocked"));
+
+        server_handle.abort();
     }
 }

@@ -18,6 +18,7 @@ import type {
   AddSinkPayload,
   AuditLogEntry,
   IcapStatus,
+  MdeSystemStatus,
   SinkStatus,
   SystemStatusResponse,
 } from '../api/types';
@@ -27,7 +28,20 @@ import { useToast } from '../context/ToastContext';
 import { CopyButton } from '../components/CopyButton';
 import { Modal } from '../components/Modal';
 
-type UiSinkKind = 'cef_syslog' | 'sentinel_webhook' | 'elastic_ecs' | 'generic_webhook';
+type UiSinkKind =
+  | 'cef_syslog'
+  | 'sentinel_webhook'
+  | 'elastic_ecs'
+  | 'generic_webhook'
+  | 'mde_indicators';
+
+const MDE_REGIONS = [
+  { label: 'Australia (au.api.security.microsoft.com)', url: 'https://au.api.security.microsoft.com' },
+  { label: 'Global (api.security.microsoft.com)', url: 'https://api.security.microsoft.com' },
+  { label: 'Europe (eu.api.security.microsoft.com)', url: 'https://eu.api.security.microsoft.com' },
+  { label: 'United Kingdom (uk.api.security.microsoft.com)', url: 'https://uk.api.security.microsoft.com' },
+  { label: 'United States (us.api.security.microsoft.com)', url: 'https://us.api.security.microsoft.com' },
+];
 
 const SINK_TYPE_OPTIONS: Array<{
   value: UiSinkKind;
@@ -54,10 +68,21 @@ const SINK_TYPE_OPTIONS: Array<{
     label: 'Generic Webhook',
     subtitle: 'JSON POST for SOAR / Slack / Teams / Logic Apps',
   },
+  {
+    value: 'mde_indicators',
+    label: 'MDE Indicators',
+    subtitle: 'Closed-loop SHA-256 block/audit push to Microsoft Defender',
+  },
 ];
 
 function formatSinkKind(kind: string): { label: string; badgeClass: string } {
   const norm = kind.toLowerCase().replace(/[^a-z]/g, '');
+  if (norm.includes('mde')) {
+    return {
+      label: 'MDE Indicators',
+      badgeClass: 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]',
+    };
+  }
   if (norm.includes('cef') || norm.includes('syslog')) {
     return {
       label: 'CEF Syslog',
@@ -100,6 +125,7 @@ export function StatusPage() {
   const toast = useToast();
   const [status, setStatus] = useState<SystemStatusResponse | null>(null);
   const [icap, setIcap] = useState<IcapStatus | null>(null);
+  const [mdeStatus, setMdeStatus] = useState<MdeSystemStatus | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Security Audit Log state (admin-only)
@@ -127,6 +153,12 @@ export function StatusPage() {
   const [sinkIndex, setSinkIndex] = useState('gantry-events');
   const [sinkSecret, setSinkSecret] = useState('');
   const [sinkMinScore, setSinkMinScore] = useState(500);
+  const [mdeTenantId, setMdeTenantId] = useState('');
+  const [mdeClientId, setMdeClientId] = useState('');
+  const [mdeSecretEnv, setMdeSecretEnv] = useState('GANTRY_MDE_CLIENT_SECRET');
+  const [mdeApiUrl, setMdeApiUrl] = useState('https://au.api.security.microsoft.com');
+  const [mdeAction, setMdeAction] = useState<'Audit' | 'Warn' | 'Block' | 'BlockAndRemediate'>('Block');
+  const [mdeExpirationDays, setMdeExpirationDays] = useState(90);
 
   const loadSinks = useCallback(async () => {
     setSinksLoading(true);
@@ -161,6 +193,15 @@ export function StatusPage() {
     }
   }, []);
 
+  const loadMde = useCallback(async () => {
+    try {
+      const res = await systemApi.mde();
+      setMdeStatus(res);
+    } catch {
+      // MDE status endpoint may be unavailable during early startup
+    }
+  }, []);
+
   const loadAudit = useCallback(
     async (actionOverride?: string) => {
       if (!isAdmin) return;
@@ -184,8 +225,14 @@ export function StatusPage() {
   );
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([load(), loadSinks(), loadIcap(), isAdmin ? loadAudit() : Promise.resolve()]);
-  }, [load, loadSinks, loadIcap, isAdmin, loadAudit]);
+    await Promise.all([
+      load(),
+      loadSinks(),
+      loadIcap(),
+      loadMde(),
+      isAdmin ? loadAudit() : Promise.resolve(),
+    ]);
+  }, [load, loadSinks, loadIcap, loadMde, isAdmin, loadAudit]);
 
   useEffect(() => {
     void refreshAll();
@@ -203,6 +250,12 @@ export function StatusPage() {
     setSinkIndex('gantry-events');
     setSinkSecret('');
     setSinkMinScore(500);
+    setMdeTenantId('');
+    setMdeClientId('');
+    setMdeSecretEnv('GANTRY_MDE_CLIENT_SECRET');
+    setMdeApiUrl('https://au.api.security.microsoft.com');
+    setMdeAction('Block');
+    setMdeExpirationDays(90);
   };
 
   const handleAddSink = async (e: React.FormEvent) => {
@@ -262,6 +315,28 @@ export function StatusPage() {
         index: sinkIndex.trim() || 'gantry-events',
         ...(sinkSecret.trim() ? { api_key: sinkSecret.trim() } : {}),
         min_score: Number(sinkMinScore) || 0,
+        enabled: true,
+      };
+    } else if (sinkKind === 'mde_indicators') {
+      const tenant_id = mdeTenantId.trim();
+      const client_id = mdeClientId.trim();
+      if (!tenant_id || !client_id) {
+        toast.error('Entra ID Tenant ID and Client ID are required');
+        return;
+      }
+      const api_url = mdeApiUrl.trim() || 'https://au.api.security.microsoft.com';
+      payload = {
+        name: trimmedName,
+        kind: 'mde_indicators',
+        target: api_url,
+        tenant_id,
+        client_id,
+        client_secret_env: mdeSecretEnv.trim() || 'GANTRY_MDE_CLIENT_SECRET',
+        ...(sinkSecret.trim() ? { client_secret: sinkSecret.trim() } : {}),
+        api_url,
+        action: mdeAction,
+        expiration_days: Math.max(1, Math.min(3650, Number(mdeExpirationDays) || 90)),
+        min_score: Number(sinkMinScore) || 500,
         enabled: true,
       };
     } else {
@@ -545,6 +620,101 @@ export function StatusPage() {
             </a>
             <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
               REST v4 &amp; CDR Schema
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Microsoft Defender for Endpoint (MDE) 3-Layer Integration Status */}
+      <section className="g-surface overflow-hidden">
+        <div className="g-panel-header flex-wrap">
+          <div>
+            <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
+              Microsoft Defender for Endpoint (MDE)
+            </h2>
+            <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
+              On-prem mdatp/MpCmdRun engine, geo-pinned cloud reputation, and closed-loop indicator blocking.
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)]">
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                mdeStatus?.local.healthy ||
+                mdeStatus?.cloud.configured ||
+                (mdeStatus?.indicator_sinks_enabled ?? 0) > 0
+                  ? 'bg-[var(--verdict-safe)]'
+                  : 'bg-[var(--color-rule-strong)]'
+              }`}
+            />
+            {mdeStatus?.local.healthy ||
+            mdeStatus?.cloud.configured ||
+            (mdeStatus?.indicator_sinks_enabled ?? 0) > 0
+              ? 'Active'
+              : 'Standby (unconfigured)'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[var(--color-rule)]">
+          <div className="px-4 py-3 space-y-1">
+            <div className="text-[11px] font-medium text-[var(--color-muted)]">
+              Layer 1 · Local AV engine
+            </div>
+            <div className="text-xs font-semibold text-[var(--color-ink)] flex items-center gap-1.5">
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  mdeStatus?.local.healthy
+                    ? 'bg-[var(--verdict-safe)]'
+                    : mdeStatus?.local.configured
+                      ? 'bg-[var(--verdict-critical)]'
+                      : 'bg-[var(--color-rule-strong)]'
+                }`}
+              />
+              {mdeStatus?.local.healthy
+                ? 'Healthy'
+                : mdeStatus?.local.configured
+                  ? 'Degraded'
+                  : 'Not configured'}
+            </div>
+            <div className="text-[11px] text-[var(--color-muted)] font-mono truncate">
+              {mdeStatus?.local.definitions_version
+                ? `Defs ${mdeStatus.local.definitions_version} · Engine ${mdeStatus.local.engine_version ?? '—'}`
+                : mdeStatus?.local.error
+                  ? mdeStatus.local.error
+                  : 'Set GANTRY_MDE_LOCAL_CMD=/usr/bin/mdatp'}
+            </div>
+          </div>
+
+          <div className="px-4 py-3 space-y-1">
+            <div className="text-[11px] font-medium text-[var(--color-muted)]">
+              Layer 2 · Cloud reputation &amp; fleet
+            </div>
+            <div className="text-xs font-semibold text-[var(--color-ink)] flex items-center gap-1.5">
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  mdeStatus?.cloud.configured
+                    ? 'bg-[var(--verdict-safe)]'
+                    : 'bg-[var(--color-rule-strong)]'
+                }`}
+              />
+              {mdeStatus?.cloud.configured ? 'Configured' : 'Not configured'}
+            </div>
+            <div className="text-[11px] text-[var(--color-muted)] font-mono truncate">
+              {mdeStatus?.cloud.api_url || 'https://au.api.security.microsoft.com'}
+            </div>
+          </div>
+
+          <div className="px-4 py-3 space-y-1">
+            <div className="text-[11px] font-medium text-[var(--color-muted)]">
+              Layer 3 · Indicator push sinks
+            </div>
+            <div className="text-xs font-semibold text-[var(--color-ink)] tabular-nums">
+              {mdeStatus?.indicator_sinks_enabled ?? 0} active
+              {(mdeStatus?.indicator_sinks_count ?? 0) > (mdeStatus?.indicator_sinks_enabled ?? 0)
+                ? ` / ${mdeStatus?.indicator_sinks_count} total`
+                : ''}
+            </div>
+            <div className="text-[11px] text-[var(--color-muted)]">
+              Auto-blocks detected SHA-256 hashes across tenant endpoints (TLP:RED safe).
             </div>
           </div>
         </div>
@@ -1115,6 +1285,8 @@ export function StatusPage() {
                   ? 'e.g. Azure Monitor Sentinel DCR'
                   : sinkKind === 'elastic_ecs'
                   ? 'e.g. SOC Elastic ECS Cluster'
+                  : sinkKind === 'mde_indicators'
+                  ? 'e.g. AU Government MDE Auto-Block'
                   : 'e.g. SOAR Triage Webhook'
               }
               className="g-input"
@@ -1163,6 +1335,113 @@ export function StatusPage() {
                   onChange={(e) => setSyslogPort(Number(e.target.value) || 514)}
                   className="g-input tabular-nums"
                 />
+              </div>
+            </div>
+          ) : sinkKind === 'mde_indicators' ? (
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                  MDE Geo Endpoint
+                </label>
+                <select
+                  value={mdeApiUrl}
+                  onChange={(e) => setMdeApiUrl(e.target.value)}
+                  className="g-input font-mono text-xs"
+                >
+                  {MDE_REGIONS.map((r) => (
+                    <option key={r.url} value={r.url}>
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                    Entra ID Tenant ID
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={mdeTenantId}
+                    onChange={(e) => setMdeTenantId(e.target.value)}
+                    placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                    className="g-input font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                    App Registration Client ID
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={mdeClientId}
+                    onChange={(e) => setMdeClientId(e.target.value)}
+                    placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                    className="g-input font-mono text-xs"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                    Client Secret Env Var (recommended)
+                  </label>
+                  <input
+                    type="text"
+                    value={mdeSecretEnv}
+                    onChange={(e) => setMdeSecretEnv(e.target.value)}
+                    placeholder="GANTRY_MDE_CLIENT_SECRET"
+                    className="g-input font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                    Inline Client Secret (optional)
+                  </label>
+                  <input
+                    type="password"
+                    value={sinkSecret}
+                    onChange={(e) => setSinkSecret(e.target.value)}
+                    placeholder="Leave blank to read from env var"
+                    className="g-input text-xs"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                    Indicator Action
+                  </label>
+                  <select
+                    value={mdeAction}
+                    onChange={(e) =>
+                      setMdeAction(
+                        e.target.value as 'Audit' | 'Warn' | 'Block' | 'BlockAndRemediate'
+                      )
+                    }
+                    className="g-input text-xs"
+                  >
+                    <option value="Block">Block (prevent execution)</option>
+                    <option value="BlockAndRemediate">BlockAndRemediate (block + quarantine)</option>
+                    <option value="Warn">Warn (user bypass allowed)</option>
+                    <option value="Audit">Audit (log alert only)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                    Expiration (days)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    value={mdeExpirationDays}
+                    onChange={(e) => setMdeExpirationDays(Number(e.target.value) || 90)}
+                    className="g-input tabular-nums text-xs"
+                  />
+                </div>
               </div>
             </div>
           ) : (
