@@ -867,7 +867,7 @@ dependencies = [
  "gantry-models",
  "gantry-services",
  "gantry-store",
- "parking_lot 0.12.5",
+ "parking_lot 0.13.0",
  "regex",
  "reqwest",
  "serde",

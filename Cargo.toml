@@ -51,7 +51,7 @@ rusqlite = { version = "0.43", features = ["bundled", "functions"] }
 r2d2 = "0.8"
 r2d2_sqlite = "0.38"
 dashmap = "6"
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Crypto, Hashing & Parsing
 sha2 = "0.10"
