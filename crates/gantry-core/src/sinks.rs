@@ -154,7 +154,7 @@ impl SinkKind {
                 ..
             } => format!("{}://{}:{}", protocol.as_str(), host, port),
             SinkKind::SentinelWebhook { url, .. } | SinkKind::GenericWebhook { url, .. } => {
-                url.clone()
+                strip_url_query_for_display(url)
             }
             SinkKind::ElasticEcs {
                 url,
@@ -163,9 +163,15 @@ impl SinkKind {
                 ..
             } => match (url.as_deref(), ndjson_path.as_deref()) {
                 (Some(u), Some(p)) if !u.trim().is_empty() => {
-                    format!("{u}/{index} + {}", p.display())
+                    format!(
+                        "{}/{index} + {}",
+                        strip_url_query_for_display(u),
+                        p.display()
+                    )
                 }
-                (Some(u), _) if !u.trim().is_empty() => format!("{u}/{index}"),
+                (Some(u), _) if !u.trim().is_empty() => {
+                    format!("{}/{index}", strip_url_query_for_display(u))
+                }
                 (_, Some(p)) => p.display().to_string(),
                 _ => format!("unconfigured/{index}"),
             },
@@ -432,7 +438,11 @@ impl SinkEvent {
             },
             verdict: ev.scan.verdict.as_str().to_string(),
             score: ev.scan.score,
-            classification: "TLP:CLEAR".to_string(),
+            classification: if ev.classification.trim().is_empty() {
+                "TLP:CLEAR".to_string()
+            } else {
+                ev.classification.clone()
+            },
             priority: None,
             file_name: ev.file.name.clone(),
             file_size: ev.file.size,
@@ -944,6 +954,7 @@ impl SinkManager {
     pub fn with_datastore(db: Option<Arc<Datastore>>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(DEFAULT_SINK_HTTP_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(format!("Gantry/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -1120,7 +1131,18 @@ impl SinkManager {
     }
 
     /// Dispatch a `SinkEvent` concurrently to every enabled sink whose `min_score` threshold is met.
+    ///
+    /// Enforces an outbound TLP guardrail: `TLP:RED` and `TLP:AMBER+STRICT` events are never
+    /// transmitted to external SIEM sinks unless `GANTRY_SIEM_ALLOW_RESTRICTED=true` is explicitly set.
     pub async fn dispatch_event(&self, event: &SinkEvent) {
+        if is_restricted_for_siem_export(&event.classification) {
+            debug!(
+                event_id = %event.event_id,
+                classification = %event.classification,
+                "blocked restricted classification event from outbound SIEM sink export"
+            );
+            return;
+        }
         let snapshot: Vec<Arc<SinkEntry>> = self
             .sinks
             .read()
@@ -1274,6 +1296,7 @@ async fn deliver_to_sink(
                     "sentinel_webhook sink requires non-empty url".to_string(),
                 ));
             }
+            validate_sink_url(url)?;
             let payload = serde_json::Value::Array(vec![format_sentinel_record(event)]);
             let mut req = http.post(url.trim()).json(&payload);
             if let Some(tok) = bearer_token.as_deref().filter(|s| !s.is_empty()) {
@@ -1317,6 +1340,7 @@ async fn deliver_to_sink(
             }
 
             if let Some(base_url) = url.as_deref().filter(|u| !u.trim().is_empty()) {
+                validate_sink_url(base_url)?;
                 let idx = if index.trim().is_empty() {
                     DEFAULT_ELASTIC_INDEX
                 } else {
@@ -1355,6 +1379,7 @@ async fn deliver_to_sink(
                     "generic_webhook sink requires non-empty url".to_string(),
                 ));
             }
+            validate_sink_url(url)?;
             let mut req = http.post(url.trim()).json(event);
             if let Some(secret) = secret_header.as_deref().filter(|s| !s.is_empty()) {
                 if let Some((raw_name, raw_val)) = secret.split_once(':') {
@@ -1418,17 +1443,23 @@ async fn send_cef_syslog(
             Ok(())
         }
         SyslogProtocol::Tcp => {
-            let mut stream = TcpStream::connect(&target).await.map_err(|e| {
-                CoreError::Internal(format!("TCP syslog connect to {target} failed: {e}"))
-            })?;
+            let io_timeout = Duration::from_secs(DEFAULT_SINK_HTTP_TIMEOUT_SECS);
+            let mut stream = tokio::time::timeout(io_timeout, TcpStream::connect(&target))
+                .await
+                .map_err(|_| {
+                    CoreError::Internal(format!("TCP syslog connect to {target} timed out"))
+                })?
+                .map_err(|e| {
+                    CoreError::Internal(format!("TCP syslog connect to {target} failed: {e}"))
+                })?;
             let framed = format!("{line}\n");
-            stream
-                .write_all(framed.as_bytes())
+            tokio::time::timeout(io_timeout, stream.write_all(framed.as_bytes()))
                 .await
+                .map_err(|_| CoreError::Internal("TCP syslog write timed out".to_string()))?
                 .map_err(|e| CoreError::Internal(format!("TCP syslog write failed: {e}")))?;
-            stream
-                .flush()
+            tokio::time::timeout(io_timeout, stream.flush())
                 .await
+                .map_err(|_| CoreError::Internal("TCP syslog flush timed out".to_string()))?
                 .map_err(|e| CoreError::Internal(format!("TCP syslog flush failed: {e}")))?;
             Ok(())
         }
@@ -1495,11 +1526,91 @@ fn parse_syslog_addr(raw: &str) -> Option<(SyslogProtocol, String, u16)> {
     Some((proto, host.to_string(), port))
 }
 
+fn strip_url_query_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.split_once('?') {
+        Some((base, _)) => format!("{base}?<redacted>"),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Validate an outbound SIEM sink URL against SSRF to cloud metadata services and non-HTTP schemes.
+pub fn validate_sink_url(raw: &str) -> CoreResult<()> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err(CoreError::InvalidInput(
+            "SIEM sink URL must use 'https://' or 'http://' scheme".to_string(),
+        ));
+    }
+    let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host_lower = host.trim().to_ascii_lowercase();
+    if host_lower.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "SIEM sink URL is missing a valid host".to_string(),
+        ));
+    }
+    // Always block cloud metadata hosts & link-local addresses (169.254.0.0/16, fe80::/10, fd00:ec2::254).
+    if matches!(
+        host_lower.as_str(),
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "100.100.100.200"
+            | "metadata.google.internal"
+            | "metadata"
+            | "fd00:ec2::254"
+    ) || host_lower.starts_with("169.254.")
+        || host_lower.starts_with("fe80:")
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "SIEM sink host '{host}' is blocked (cloud metadata / link-local address)"
+        )));
+    }
+    Ok(())
+}
+
+fn is_restricted_for_siem_export(classification: &str) -> bool {
+    if std::env::var("GANTRY_SIEM_ALLOW_RESTRICTED")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return false;
+    }
+    let trimmed = classification.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let engine = gantry_markings::ClassificationEngine::default();
+    match engine.level_info(trimmed) {
+        // Block TLP:AMBER+STRICT (125) and TLP:RED (150) by default.
+        Ok(def) => def.lvl >= 125,
+        // Fail closed on unrecognized classifications.
+        Err(_) => true,
+    }
+}
+
 fn truncate_err_body(body: &str) -> String {
     const MAX: usize = 256;
     if body.len() <= MAX {
         body.to_string()
     } else {
-        format!("{}...", &body[..MAX])
+        let end = body
+            .char_indices()
+            .take_while(|(idx, _)| *idx <= MAX)
+            .last()
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        format!("{}...", &body[..end])
     }
 }

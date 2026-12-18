@@ -46,7 +46,7 @@ pub fn api_router() -> Router<AppState> {
         // Auth & Session
         .route("/api/v4/user/whoami", get(auth::whoami))
         .route("/api/v4/auth/login", post(auth::login))
-        .route("/api/v4/auth/logout", get(auth::logout).post(auth::logout))
+        .route("/api/v4/auth/logout", post(auth::logout))
         .route("/api/v4/auth/apikey", post(auth::create_apikey))
         .route("/api/v4/auth/apikey/{name}", delete(auth::delete_apikey))
         // Submit, Fast-Path Ingress & Submissions

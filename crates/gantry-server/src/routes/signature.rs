@@ -185,11 +185,11 @@ pub async fn create_signature(
         .map(str::to_string)
         .unwrap_or_else(|| name.clone());
 
-    let existing_stats = state
-        .db()
-        .get_signature(&id)?
-        .map(|s| s.stats)
-        .unwrap_or_else(Stats::default);
+    let existing = state.db().get_signature(&id)?;
+    if let Some(ref ex) = existing {
+        state.ensure_accessible(&user, &ex.classification)?;
+    }
+    let existing_stats = existing.map(|s| s.stats).unwrap_or_else(Stats::default);
 
     let sig = Signature {
         id: id.clone(),

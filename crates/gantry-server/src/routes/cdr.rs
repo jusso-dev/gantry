@@ -634,7 +634,7 @@ fn parse_dynamic_policy_json(raw: &str) -> ApiResult<CdrPolicyInput> {
 /// 4. Engine built-in fallback (`CdrPolicy::preset_default()`)
 pub async fn protect(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     Query(query): Query<ProtectQuery>,
     req: Request,
 ) -> ApiResult<Response> {
@@ -746,7 +746,33 @@ pub async fn protect(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "dynamic".to_string());
-            let merged = merge_policy_input(base, dyn_input, target_name, false)?;
+            let base_sys = base.sys.clone();
+            let base_archive = base.archive.clone();
+            let mut merged = merge_policy_input(base, dyn_input, target_name, false)?;
+            // Prevent non-admin per-request dynamic policies from loosening resource limits above base ceilings.
+            if !user.is_admin {
+                merged.sys.max_input_bytes =
+                    merged.sys.max_input_bytes.min(base_sys.max_input_bytes);
+                merged.sys.max_stream_bytes =
+                    merged.sys.max_stream_bytes.min(base_sys.max_stream_bytes);
+                merged.sys.max_object_count =
+                    merged.sys.max_object_count.min(base_sys.max_object_count);
+                merged.sys.max_expansion_ratio = merged
+                    .sys
+                    .max_expansion_ratio
+                    .min(base_sys.max_expansion_ratio);
+                merged.sys.timeout_secs = merged.sys.timeout_secs.min(base_sys.timeout_secs);
+                merged.archive.max_depth = merged.archive.max_depth.min(base_archive.max_depth);
+                merged.archive.max_files = merged.archive.max_files.min(base_archive.max_files);
+                merged.archive.max_uncompressed_bytes = merged
+                    .archive
+                    .max_uncompressed_bytes
+                    .min(base_archive.max_uncompressed_bytes);
+                merged.archive.max_nested_archives = merged
+                    .archive
+                    .max_nested_archives
+                    .min(base_archive.max_nested_archives);
+            }
             (merged, "dynamic")
         } else if let Some(requested_name) = policy_name {
             let found = state.db().get_cdr_policy(&requested_name)?.ok_or_else(|| {

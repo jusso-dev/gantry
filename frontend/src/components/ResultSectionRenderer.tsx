@@ -381,26 +381,53 @@ export function SectionBodyRenderer({
       : parsed && typeof parsed === 'object' && 'url' in parsed
         ? [parsed]
         : [{ url: body, name: body }];
+
+    const defangUrl = (raw: string) =>
+      raw
+        .replace(/^https:\/\//i, 'hxxps://')
+        .replace(/^http:\/\//i, 'hxxp://');
+
+    const isSafeHttpUrl = (raw: string): boolean => {
+      try {
+        const u = new URL(raw.trim());
+        return u.protocol === 'http:' || u.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    };
+
     return (
       <ul className="rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] divide-y divide-[var(--color-rule)] overflow-hidden">
-        {items.map((item, i) => (
-          <li
-            key={i}
-            className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs"
-          >
-            <a
-              href={item.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 font-mono hover:underline break-all"
-              style={{ color: 'var(--color-accent)' }}
+        {items.map((item, i) => {
+          const rawUrl = String(item.url ?? '').trim();
+          const safeHttp = isSafeHttpUrl(rawUrl);
+          const displayLabel = defangUrl(String(item.name || rawUrl));
+          return (
+            <li
+              key={i}
+              className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs"
             >
-              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-              {item.name || item.url}
-            </a>
-            <CopyButton value={item.url} />
-          </li>
-        ))}
+              <div className="inline-flex items-center gap-1.5 min-w-0">
+                <ExternalLink
+                  className="w-3.5 h-3.5 shrink-0 text-[var(--color-muted)]"
+                  strokeWidth={1.75}
+                />
+                <span
+                  className="font-mono break-all text-[var(--color-ink)]"
+                  title={safeHttp ? 'Defanged indicator URL — use Copy to inspect safely' : 'Non-HTTP indicator scheme blocked from navigation'}
+                >
+                  {displayLabel}
+                </span>
+                {!safeHttp && (
+                  <span className="shrink-0 px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[10px] font-semibold uppercase tracking-[0.04em] text-[var(--verdict-critical)]">
+                    Blocked Scheme
+                  </span>
+                )}
+              </div>
+              <CopyButton value={rawUrl} />
+            </li>
+          );
+        })}
       </ul>
     );
   }

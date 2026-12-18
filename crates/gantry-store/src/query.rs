@@ -188,19 +188,37 @@ pub fn compile_sort(sort: Option<&str>, schema: &TableSchema) -> String {
     }
 }
 
+const MAX_QUERY_LEN: usize = 4096;
+const MAX_QUERY_TOKENS: usize = 256;
+const MAX_QUERY_DEPTH: usize = 32;
+
 /// Parse a Lucene-style search query string into a `QueryAst`.
 pub fn parse_query(input: &str) -> StoreResult<QueryAst> {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed == "*" || trimmed == "*:*" {
         return Ok(QueryAst::MatchAll);
     }
+    if trimmed.len() > MAX_QUERY_LEN {
+        return Err(StoreError::InvalidQuery(format!(
+            "query exceeds maximum length of {MAX_QUERY_LEN} bytes"
+        )));
+    }
 
     let tokens = tokenize(trimmed)?;
     if tokens.is_empty() {
         return Ok(QueryAst::MatchAll);
     }
+    if tokens.len() > MAX_QUERY_TOKENS {
+        return Err(StoreError::InvalidQuery(format!(
+            "query exceeds maximum token count of {MAX_QUERY_TOKENS}"
+        )));
+    }
 
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let ast = parser.parse_or(None)?;
     if parser.pos < parser.tokens.len() {
         return Err(StoreError::InvalidQuery(format!(
@@ -423,6 +441,23 @@ fn is_valid_field_token(s: &str) -> bool {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
+}
+
+impl Parser {
+    fn enter_depth(&mut self) -> StoreResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_QUERY_DEPTH {
+            return Err(StoreError::InvalidQuery(format!(
+                "query nesting exceeds maximum depth of {MAX_QUERY_DEPTH}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
 }
 
 impl Parser {
@@ -488,9 +523,11 @@ impl Parser {
     fn parse_not(&mut self, default_field: Option<&str>) -> StoreResult<QueryAst> {
         match self.peek() {
             Some(Token::Not | Token::Minus | Token::Bang) => {
+                self.enter_depth()?;
                 self.next();
-                let inner = self.parse_not(default_field)?;
-                Ok(QueryAst::Not(Box::new(inner)))
+                let inner = self.parse_not(default_field);
+                self.leave_depth();
+                Ok(QueryAst::Not(Box::new(inner?)))
             }
             Some(Token::Plus) => {
                 self.next();
@@ -509,7 +546,10 @@ impl Parser {
 
         match tok {
             Token::LParen => {
-                let inner = self.parse_or(default_field)?;
+                self.enter_depth()?;
+                let inner = self.parse_or(default_field);
+                self.leave_depth();
+                let inner = inner?;
                 match self.next() {
                     Some(Token::RParen) => Ok(inner),
                     _ => Err(StoreError::InvalidQuery(
@@ -573,8 +613,11 @@ impl Parser {
 
         match self.peek() {
             Some(Token::LParen) => {
+                self.enter_depth()?;
                 self.next();
-                let inner = self.parse_or(Some(&field))?;
+                let inner = self.parse_or(Some(&field));
+                self.leave_depth();
+                let inner = inner?;
                 match self.next() {
                     Some(Token::RParen) => Ok(inner),
                     _ => Err(StoreError::InvalidQuery(format!(
@@ -711,6 +754,20 @@ fn emit_sql(
     schema: &TableSchema,
     params: &mut Vec<SqlValue>,
 ) -> StoreResult<String> {
+    emit_sql_depth(ast, schema, params, 0)
+}
+
+fn emit_sql_depth(
+    ast: &QueryAst,
+    schema: &TableSchema,
+    params: &mut Vec<SqlValue>,
+    depth: usize,
+) -> StoreResult<String> {
+    if depth > MAX_QUERY_DEPTH {
+        return Err(StoreError::InvalidQuery(format!(
+            "query nesting exceeds maximum depth of {MAX_QUERY_DEPTH}"
+        )));
+    }
     match ast {
         QueryAst::MatchAll => Ok("1 = 1".to_string()),
         QueryAst::And(items) => {
@@ -719,7 +776,10 @@ fn emit_sql(
             }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
-                parts.push(format!("({})", emit_sql(item, schema, params)?));
+                parts.push(format!(
+                    "({})",
+                    emit_sql_depth(item, schema, params, depth + 1)?
+                ));
             }
             Ok(parts.join(" AND "))
         }
@@ -729,12 +789,15 @@ fn emit_sql(
             }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
-                parts.push(format!("({})", emit_sql(item, schema, params)?));
+                parts.push(format!(
+                    "({})",
+                    emit_sql_depth(item, schema, params, depth + 1)?
+                ));
             }
             Ok(parts.join(" OR "))
         }
         QueryAst::Not(inner) => {
-            let inner_sql = emit_sql(inner, schema, params)?;
+            let inner_sql = emit_sql_depth(inner, schema, params, depth + 1)?;
             // Wrap in COALESCE(..., 0) so SQL NULL columns are treated as non-matching
             // and therefore included by `NOT field:value`.
             Ok(format!("NOT COALESCE(({inner_sql}), 0)"))

@@ -16,6 +16,10 @@ use crate::sdk::{
 const SERVICE_NAME: &str = "YaraScanner";
 const SERVICE_VERSION: &str = "0.1.0";
 const MAX_MATCHES_PER_STRING: usize = 50;
+const MAX_HEX_JUMP: usize = 4096;
+const MAX_HEX_STEPS: usize = 50_000;
+const MAX_HEX_TOTAL_STEPS: usize = 500_000;
+const MAX_COND_DEPTH: usize = 64;
 
 /// Parsed YARA metadata value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +111,14 @@ impl YaraScannerService {
     }
 }
 
+fn next_char_len(s: &str, idx: usize) -> usize {
+    s.get(idx..)
+        .and_then(|tail| tail.chars().next())
+        .map_or(1, char::len_utf8)
+}
+
 /// Strip `//` and `/* ... */` comments outside quoted strings and `/regex/` literals.
+/// Safely preserves multi-byte UTF-8 characters without splitting char boundaries.
 fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -118,12 +129,26 @@ fn strip_comments(src: &str) -> String {
 
     while i < len {
         let b = bytes[i];
+        if b >= 0x80 {
+            let clen = next_char_len(src, i);
+            if let Some(chunk) = src.get(i..i + clen) {
+                out.push_str(chunk);
+            }
+            i += clen;
+            continue;
+        }
         if in_str {
             out.push(b as char);
             if b == b'\\' && i + 1 < len {
                 i += 1;
-                out.push(bytes[i] as char);
-            } else if b == b'"' {
+                let clen = next_char_len(src, i);
+                if let Some(chunk) = src.get(i..i + clen) {
+                    out.push_str(chunk);
+                }
+                i += clen;
+                continue;
+            }
+            if b == b'"' {
                 in_str = false;
             }
             i += 1;
@@ -133,8 +158,14 @@ fn strip_comments(src: &str) -> String {
             out.push(b as char);
             if b == b'\\' && i + 1 < len {
                 i += 1;
-                out.push(bytes[i] as char);
-            } else if b == b'/' {
+                let clen = next_char_len(src, i);
+                if let Some(chunk) = src.get(i..i + clen) {
+                    out.push_str(chunk);
+                }
+                i += clen;
+                continue;
+            }
+            if b == b'/' {
                 in_regex = false;
             }
             i += 1;
@@ -149,7 +180,7 @@ fn strip_comments(src: &str) -> String {
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             i += 2;
             while i < len && bytes[i] != b'\n' {
-                i += 1;
+                i += next_char_len(src, i);
             }
             continue;
         }
@@ -158,10 +189,16 @@ fn strip_comments(src: &str) -> String {
             while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 if bytes[i] == b'\n' {
                     out.push('\n');
+                    i += 1;
+                } else {
+                    i += next_char_len(src, i);
                 }
-                i += 1;
             }
-            i = (i + 2).min(len);
+            if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                i += 2;
+            } else {
+                i = len;
+            }
             continue;
         }
         // Heuristic for entering regex literal: `/` immediately after `=` (ignoring whitespace)
@@ -279,9 +316,14 @@ fn find_matching_brace(s: &str, open_pos: usize) -> Option<usize> {
 
     while i < bytes.len() {
         let b = bytes[i];
+        if b >= 0x80 {
+            i += next_char_len(s, i);
+            continue;
+        }
         if in_str {
             if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+                i += 1;
+                i += next_char_len(s, i);
                 continue;
             }
             if b == b'"' {
@@ -292,7 +334,8 @@ fn find_matching_brace(s: &str, open_pos: usize) -> Option<usize> {
         }
         if in_regex {
             if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+                i += 1;
+                i += next_char_len(s, i);
                 continue;
             }
             if b == b'/' {
@@ -305,8 +348,10 @@ fn find_matching_brace(s: &str, open_pos: usize) -> Option<usize> {
             b'"' => in_str = true,
             b'/' => {
                 // Check if preceded by '=' (ignoring whitespace)
-                let prefix = s[..i].trim_end();
-                if prefix.ends_with('=') {
+                if s.get(..i)
+                    .map(|p| p.trim_end().ends_with('='))
+                    .unwrap_or(false)
+                {
                     in_regex = true;
                 }
             }
@@ -374,9 +419,14 @@ fn find_section_headers(body: &str) -> Vec<(&'static str, usize)> {
 
     while i < len {
         let b = bytes[i];
+        if b >= 0x80 {
+            i += next_char_len(body, i);
+            continue;
+        }
         if in_str {
             if b == b'\\' && i + 1 < len {
-                i += 2;
+                i += 1;
+                i += next_char_len(body, i);
                 continue;
             }
             if b == b'"' {
@@ -387,7 +437,8 @@ fn find_section_headers(body: &str) -> Vec<(&'static str, usize)> {
         }
         if in_regex {
             if b == b'\\' && i + 1 < len {
-                i += 2;
+                i += 1;
+                i += next_char_len(body, i);
                 continue;
             }
             if b == b'/' {
@@ -402,7 +453,11 @@ fn find_section_headers(body: &str) -> Vec<(&'static str, usize)> {
                 i += 1;
                 continue;
             }
-            b'/' if body[..i].trim_end().ends_with('=') => {
+            b'/' if body
+                .get(..i)
+                .map(|p| p.trim_end().ends_with('='))
+                .unwrap_or(false) =>
+            {
                 in_regex = true;
                 i += 1;
                 continue;
@@ -422,18 +477,23 @@ fn find_section_headers(body: &str) -> Vec<(&'static str, usize)> {
 
         if brace_depth == 0 {
             let at_boundary =
-                i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
             if at_boundary {
+                let mut matched_kw = false;
                 for &(kw, label) in &[
                     ("meta:", "meta"),
                     ("strings:", "strings"),
                     ("condition:", "condition"),
                 ] {
-                    if body[i..].starts_with(kw) {
+                    if bytes[i..].starts_with(kw.as_bytes()) {
                         found.push((label, i + kw.len()));
                         i += kw.len();
-                        continue;
+                        matched_kw = true;
+                        break;
                     }
+                }
+                if matched_kw {
+                    continue;
                 }
             }
         }
@@ -452,7 +512,7 @@ fn parse_meta_section(src: &str) -> BTreeMap<String, MetaValue> {
             break;
         }
         let Some(key) = read_ident(src, &mut pos) else {
-            pos += 1;
+            pos += next_char_len(src, pos);
             continue;
         };
         skip_ws(bytes, &mut pos);
@@ -474,9 +534,9 @@ fn parse_meta_section(src: &str) -> BTreeMap<String, MetaValue> {
         } else {
             let start = pos;
             while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
-                pos += 1;
+                pos += next_char_len(src, pos);
             }
-            let tok = &src[start..pos];
+            let tok = src.get(start..pos).unwrap_or("");
             if tok == "true" {
                 map.insert(key, MetaValue::Bool(true));
             } else if tok == "false" {
@@ -513,7 +573,10 @@ fn parse_quoted_bytes(src: &str, pos: &mut usize) -> Result<Vec<u8>, String> {
                 b't' => out.push(b'\t'),
                 b'\\' => out.push(b'\\'),
                 b'"' => out.push(b'"'),
-                b'x' if *pos + 2 < bytes.len() => {
+                b'x' if *pos + 2 < bytes.len()
+                    && bytes[*pos + 1].is_ascii_hexdigit()
+                    && bytes[*pos + 2].is_ascii_hexdigit() =>
+                {
                     let hex_str = &src[*pos + 1..*pos + 3];
                     if let Ok(v) = u8::from_str_radix(hex_str, 16) {
                         out.push(v);
@@ -552,17 +615,21 @@ fn parse_hex_pattern(inner: &str) -> Result<Vec<HexToken>, String> {
                 .ok_or_else(|| "unclosed '[' in hex pattern".to_string())?;
             let spec = inner[start..end].trim();
             if let Some((a, b)) = spec.split_once('-') {
-                let min = a.trim().parse::<usize>().unwrap_or(0);
-                let max = b.trim().parse::<usize>().unwrap_or(min.max(64));
+                let min = a.trim().parse::<usize>().unwrap_or(0).min(MAX_HEX_JUMP);
+                let max = b
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(min.max(64))
+                    .clamp(min, MAX_HEX_JUMP);
                 tokens.push(HexToken::Jump(min, max));
             } else {
-                let n = spec.parse::<usize>().unwrap_or(0);
+                let n = spec.parse::<usize>().unwrap_or(0).min(MAX_HEX_JUMP);
                 tokens.push(HexToken::Jump(n, n));
             }
             i = end + 1;
             continue;
         }
-        if i + 1 < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] < 0x80 && bytes[i + 1] < 0x80 {
             let hi = bytes[i] as char;
             let lo = bytes[i + 1] as char;
             if hi == '?' && lo == '?' {
@@ -590,10 +657,8 @@ fn parse_hex_pattern(inner: &str) -> Result<Vec<HexToken>, String> {
                 continue;
             }
         }
-        return Err(format!(
-            "invalid hex token near '{}'",
-            &inner[i..inner.len().min(i + 8)]
-        ));
+        let preview: String = inner.get(i..).unwrap_or("").chars().take(8).collect();
+        return Err(format!("invalid hex token near '{preview}'"));
     }
     Ok(tokens)
 }
@@ -609,7 +674,7 @@ fn parse_strings_section(src: &str) -> Result<Vec<YaraStringDef>, String> {
             break;
         }
         if bytes[pos] != b'$' {
-            pos += 1;
+            pos += next_char_len(src, pos);
             continue;
         }
         let id_start = pos;
@@ -685,8 +750,13 @@ fn parse_strings_section(src: &str) -> Result<Vec<YaraStringDef>, String> {
                 pos += 1;
                 let start = pos;
                 while pos < bytes.len() {
+                    if bytes[pos] >= 0x80 {
+                        pos += next_char_len(src, pos);
+                        continue;
+                    }
                     if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
-                        pos += 2;
+                        pos += 1;
+                        pos += next_char_len(src, pos);
                         continue;
                     }
                     if bytes[pos] == b'/' {
@@ -833,36 +903,53 @@ fn find_literal_matches(
     }
 }
 
-fn match_hex_from(data: &[u8], pos: usize, tokens: &[HexToken]) -> Option<usize> {
+fn match_hex_from(
+    data: &[u8],
+    pos: usize,
+    tokens: &[HexToken],
+    steps: &mut usize,
+) -> Option<usize> {
+    *steps += 1;
+    if *steps > MAX_HEX_STEPS {
+        return None;
+    }
     if tokens.is_empty() {
         return Some(pos);
     }
     match tokens[0] {
         HexToken::Byte(b) => {
             if pos < data.len() && data[pos] == b {
-                match_hex_from(data, pos + 1, &tokens[1..])
+                match_hex_from(data, pos + 1, &tokens[1..], steps)
             } else {
                 None
             }
         }
         HexToken::Masked(val, mask) => {
             if pos < data.len() && (data[pos] & mask) == val {
-                match_hex_from(data, pos + 1, &tokens[1..])
+                match_hex_from(data, pos + 1, &tokens[1..], steps)
             } else {
                 None
             }
         }
         HexToken::Any => {
             if pos < data.len() {
-                match_hex_from(data, pos + 1, &tokens[1..])
+                match_hex_from(data, pos + 1, &tokens[1..], steps)
             } else {
                 None
             }
         }
         HexToken::Jump(min, max) => {
-            let cap = max.min(data.len().saturating_sub(pos));
-            for step in min..=cap {
-                if let Some(end) = match_hex_from(data, pos + step, &tokens[1..]) {
+            let capped_min = min.min(MAX_HEX_JUMP);
+            let capped_max = max.min(MAX_HEX_JUMP);
+            if capped_min > capped_max {
+                return None;
+            }
+            let cap = capped_max.min(data.len().saturating_sub(pos));
+            for step in capped_min..=cap {
+                if *steps > MAX_HEX_STEPS {
+                    return None;
+                }
+                if let Some(end) = match_hex_from(data, pos + step, &tokens[1..], steps) {
                     return Some(end);
                 }
             }
@@ -897,8 +984,21 @@ fn find_string_matches(def: &YaraStringDef, data: &[u8]) -> Vec<StringMatch> {
             if tokens.is_empty() {
                 return matches;
             }
+            let mut total_steps = 0usize;
             for i in 0..data.len() {
-                if let Some(end) = match_hex_from(data, i, tokens) {
+                if total_steps >= MAX_HEX_TOTAL_STEPS {
+                    break;
+                }
+                // Fast-path filter on first token to avoid entering recursive matcher unnecessarily
+                match tokens[0] {
+                    HexToken::Byte(b) if data[i] != b => continue,
+                    HexToken::Masked(val, mask) if (data[i] & mask) != val => continue,
+                    _ => {}
+                }
+                let mut steps = 0usize;
+                let hit = match_hex_from(data, i, tokens, &mut steps);
+                total_steps = total_steps.saturating_add(steps);
+                if let Some(end) = hit {
                     let len = end.saturating_sub(i);
                     matches.push(StringMatch {
                         id: def.id.clone(),
@@ -1077,10 +1177,10 @@ fn tokenize_condition(cond: &str) -> Result<Vec<CondTok>, String> {
                         let base = cond[start..i]
                             .parse::<i64>()
                             .map_err(|_| format!("invalid int '{}'", &cond[start..i]))?;
-                        if i + 2 <= len && cond[i..i + 2].eq_ignore_ascii_case("KB") {
+                        if i + 2 <= len && bytes[i..i + 2].eq_ignore_ascii_case(b"KB") {
                             i += 2;
                             base.saturating_mul(1024)
-                        } else if i + 2 <= len && cond[i..i + 2].eq_ignore_ascii_case("MB") {
+                        } else if i + 2 <= len && bytes[i..i + 2].eq_ignore_ascii_case(b"MB") {
                             i += 2;
                             base.saturating_mul(1024 * 1024)
                         } else {
@@ -1111,11 +1211,12 @@ fn tokenize_condition(cond: &str) -> Result<Vec<CondTok>, String> {
                 };
                 toks.push(tok);
             }
-            other => {
-                return Err(format!(
-                    "unexpected character '{}' in condition",
-                    other as char
-                ));
+            _ => {
+                let ch = cond
+                    .get(i..)
+                    .and_then(|tail| tail.chars().next())
+                    .unwrap_or(b as char);
+                return Err(format!("unexpected character '{ch}' in condition"));
             }
         }
     }
@@ -1125,6 +1226,7 @@ fn tokenize_condition(cond: &str) -> Result<Vec<CondTok>, String> {
 struct CondEval<'a> {
     toks: Vec<CondTok>,
     pos: usize,
+    depth: usize,
     data: &'a [u8],
     string_order: Vec<String>,
     matches: &'a BTreeMap<String, Vec<StringMatch>>,
@@ -1167,14 +1269,29 @@ impl<'a> CondEval<'a> {
         }
     }
 
-    fn parse_or(&mut self) -> Result<EvalVal, String> {
-        let mut lhs = self.parse_and()?;
-        while matches!(self.peek(), Some(CondTok::Or)) {
-            self.next();
-            let rhs = self.parse_and()?;
-            lhs = EvalVal::Bool(lhs.as_bool() || rhs.as_bool());
+    fn enter_depth(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_COND_DEPTH {
+            return Err(format!(
+                "condition recursion depth exceeds safety limit ({MAX_COND_DEPTH})"
+            ));
         }
-        Ok(lhs)
+        Ok(())
+    }
+
+    fn parse_or(&mut self) -> Result<EvalVal, String> {
+        self.enter_depth()?;
+        let res = (|| {
+            let mut lhs = self.parse_and()?;
+            while matches!(self.peek(), Some(CondTok::Or)) {
+                self.next();
+                let rhs = self.parse_and()?;
+                lhs = EvalVal::Bool(lhs.as_bool() || rhs.as_bool());
+            }
+            Ok(lhs)
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_and(&mut self) -> Result<EvalVal, String> {
@@ -1188,12 +1305,15 @@ impl<'a> CondEval<'a> {
     }
 
     fn parse_not(&mut self) -> Result<EvalVal, String> {
-        if matches!(self.peek(), Some(CondTok::Not)) {
+        self.enter_depth()?;
+        let res = if matches!(self.peek(), Some(CondTok::Not)) {
             self.next();
-            let v = self.parse_not()?;
-            return Ok(EvalVal::Bool(!v.as_bool()));
-        }
-        self.parse_cmp()
+            self.parse_not().map(|v| EvalVal::Bool(!v.as_bool()))
+        } else {
+            self.parse_cmp()
+        };
+        self.depth -= 1;
+        res
     }
 
     fn parse_cmp(&mut self) -> Result<EvalVal, String> {
@@ -1382,6 +1502,7 @@ pub fn evaluate_rule(rule: &YaraRule, data: &[u8]) -> Result<Option<RuleMatch>, 
     let mut eval = CondEval {
         toks,
         pos: 0,
+        depth: 0,
         data,
         string_order: order,
         matches: &match_map,

@@ -162,6 +162,11 @@ cd frontend && npm run dev
 | `--static-dir` | `GANTRY_STATIC_DIR` | *(embedded)* | Optional filesystem directory overriding embedded `frontend/dist` |
 | `--alert-threshold` | `GANTRY_ALERT_THRESHOLD` | `500` | Minimum submission score that automatically generates an alert |
 | `--log-level` | `GANTRY_LOG_LEVEL` | `info` | Base tracing log level (`RUST_LOG` overrides for fine-grained filters) |
+| `--icap-bind` | `GANTRY_ICAP_BIND` | *(disabled)* | Optional RFC 3507 ICAP CDR TCP bind address (e.g. `0.0.0.0:1344`) |
+| `--icap-policy` | `GANTRY_ICAP_POLICY` | `default` | Default CDR policy applied to ICAP requests without `?policy=` |
+| `--cors-origins` | `GANTRY_CORS_ORIGINS` | *(same-origin)* | Optional comma-separated allowed CORS origins |
+| `--service-api-key` | `GANTRY_SERVICE_API_KEY` | *(admin only)* | Dedicated shared secret for external `/api/v1/service/*` workers |
+| `--cookie-secure` | `GANTRY_COOKIE_SECURE` | `false` | Force `Secure` cookie flag (also auto-enabled under `X-Forwarded-Proto: https`) |
 
 ### Optional External Engine, CDR & SIEM Environment Variables
 
@@ -199,8 +204,9 @@ Gantry is organized as a **7-crate Cargo workspace** plus a **Vite 6 + React 19 
 
 ### Further Documentation
 
+- [**Threat Model & Security Posture**](docs/THREAT_MODEL.md) — Full STRIDE threat model across all trust boundaries, Critical/High remediations, and hardening roadmap.
 - [**Architecture Guide**](docs/ARCHITECTURE.md) — Crate dependency graph, upstream Assemblyline 4 parity & ecosystem matrices, pipeline sequence diagrams, storage layout, CDR/ingress/SIEM architecture, and extension points.
-- [**Unified API & WebSocket Contract**](docs/api-contract.md) — Complete `/api/v4/*` REST (including CDR disarm, fast-path ingress, and SIEM sinks), `/api/v4/ws/*` WebSocket, `/api/v1/service/*` worker, and 14-tool `/api/v4/mcp` specifications.
+- [**Unified API & WebSocket Contract**](docs/api-contract.md) — Complete `/api/v4/*` REST (including Enterprise CDR, fast-path ingress, ICAP, and SIEM sinks), `/api/v4/ws/*` WebSocket, `/api/v1/service/*` worker, and 17-tool `/api/v4/mcp` specifications.
 - [**Contributing Guide**](CONTRIBUTING.md) — Local development workflow, writing native Rust or external Python/Docker services, and running CI checks.
 - [**Upstream & Ecosystem Research Notes**](docs/research/) — Deep-dive specifications across [base & Rust](docs/research/01-base-and-rust.md), [core pipeline](docs/research/02-core-pipeline.md), [UI API & MCP](docs/research/03-ui-api-and-mcp.md), [service SDK](docs/research/04-service-sdk.md), [frontend UI](docs/research/05-frontend-ui.md), and [CDR, Strelka ingress, external connectors & SIEM sinks](docs/research/06-cdr-siem-ecosystem.md).
 
@@ -223,7 +229,7 @@ All 12 analyzers ship compiled into the `gantry` binary and are automatically re
 | `SECONDARY` | **`MetaDefender`** | External | Queries OPSWAT MetaDefender Cloud v4 (`/v4/hash/{sha256}`) for multi-AV hash reputation (`GANTRY_METADEFENDER_API_KEY`). Enforces `TLP:RED` outbound block. | `MD-1` High Consensus ≥3 engines (`+750`), `MD-2` Low Consensus 1–2 engines (`+300`) |
 | `SECONDARY` | **`VirusTotal`** | External | Queries VirusTotal v3 (`/api/v3/files/{sha256}`) for multi-engine detections and threat labels (`GANTRY_VT_API_KEY`). Enforces `TLP:RED` outbound block. | `VT-1` High Consensus ≥3 engines (`+750`), `VT-2` Low Consensus 1–2 engines (`+300`) |
 | `SECONDARY` | **`CapeSandbox`** | Dynamic Analysis | Integrates with CAPEv2 REST API v2 (`GANTRY_CAPE_URL`, optional `submit_on_miss`), mapping `malscore`, behavioral signatures + MITRE TTPs, `PROCESS_TREE`, and `CAPE.configs`. Enforces `TLP:RED` outbound block. | `CAPE-1` High Malscore ≥6.0 (`+800`), `CAPE-2` Moderate Malscore ≥3.0 (`+350`) |
-| `POST` | **`CdrSanitizer`** | Sanitization | DocBleach-inspired pure-Rust structural CDR for OOXML (macros/XLM/ActiveX/OLE/external `.rels`/DDE + `.docm`→`.docx` downgrade), PDF (`#XX` hex-names, JS/OpenAction/AA/Launch/XFA/embedded + verify pass), and HTML/SVG, plus optional `GANTRY_DANGERZONE_CMD` pixel-CDR hook. Emits a `sanitized_*` supplementary artifact. | `CDR-1` Macro / Active Content Disarmed (`+200`), `CDR-2` External Link / OLE / Embedded Disarmed (`+150`), `CDR-3` Script / JavaScript Disarmed (`+200`) |
+| `POST` | **`CdrSanitizer`** | Sanitization | Spec-driven pure-Rust CDR across PDF (`lopdf`), OOXML (`quick-xml` ECMA-376 allow-list, `.docm`→`.docx`), 5-format pixel-re-encoded images (JPEG/PNG/GIF/BMP/WebP), HTML/SVG, and recursive ZIP archives (`manifest.json`, `.txt` placeholders, Zip Slip normalisation), plus optional `GANTRY_DANGERZONE_CMD` hook. Emits a `sanitized_*` supplementary artifact. | `CDR-1` Macro / Active Content Disarmed (`+200`), `CDR-2` External Link / OLE / Embedded Disarmed (`+150`), `CDR-3` Script / JavaScript Disarmed (`+200`) |
 
 ---
 

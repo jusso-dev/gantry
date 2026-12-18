@@ -99,6 +99,14 @@ pub async fn get_submission_tree(
     let supplementary: Vec<String> = edges
         .iter()
         .filter(|e| e.is_supplementary)
+        .filter(|e| {
+            state
+                .db()
+                .get_file(&e.sha256)
+                .ok()
+                .flatten()
+                .is_none_or(|f| state.ensure_accessible(&user, &f.classification).is_ok())
+        })
         .map(|e| e.sha256.clone())
         .collect();
 

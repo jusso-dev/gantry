@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
@@ -34,6 +35,29 @@ fn normalize_tcp_addr(addr: &str) -> &str {
         .strip_prefix("tcp://")
         .or_else(|| trimmed.strip_prefix("clamd://"))
         .unwrap_or(trimmed)
+}
+
+/// Returns `true` only when `addr` targets a loopback host (`127.0.0.0/8`, `::1`, or `localhost`).
+pub(crate) fn is_loopback_addr(addr: &str) -> bool {
+    let normalized = normalize_tcp_addr(addr);
+    let host = if let Some(rest) = normalized.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else if normalized.matches(':').count() == 1 {
+        normalized.split_once(':').map(|(h, _)| h).unwrap_or("")
+    } else {
+        normalized
+    };
+    let host_clean = host.trim_end_matches('.');
+    if host_clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_clean
+        .parse::<IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
 }
 
 async fn connect_clamd(addr: &str) -> anyhow::Result<TcpStream> {
@@ -178,16 +202,16 @@ impl ClamAvService {
                 return Some(a.trim().to_string());
             }
         }
-        if let Some(p) = req.param_str("addr") {
-            if !p.trim().is_empty() {
-                return Some(p.trim().to_string());
-            }
-        }
         for key in ["GANTRY_CLAMD_ADDR", "CLAMD_ADDR"] {
             if let Ok(v) = std::env::var(key) {
                 if !v.trim().is_empty() {
                     return Some(v.trim().to_string());
                 }
+            }
+        }
+        if let Some(p) = req.param_str("addr") {
+            if !p.trim().is_empty() {
+                return Some(p.trim().to_string());
             }
         }
         None
@@ -234,6 +258,22 @@ impl GantryService for ClamAvService {
             return Ok(ServiceOutput::default());
         };
 
+        if !is_loopback_addr(&addr)
+            && crate::external_intel::is_tlp_red(&req.file_info.classification)
+        {
+            let mut out = ResultBuilder::new();
+            let sec = SectionBuilder::new(
+                "ClamAV: Outbound Scan Blocked (TLP:RED / TLP:AMBER+STRICT Guardrail)",
+            )
+            .text(format!(
+                "Skipped remote clamd scan at '{}' because file classification '{}' is restricted (>= TLP:AMBER+STRICT) or unparseable.",
+                normalize_tcp_addr(&addr),
+                req.file_info.classification
+            ));
+            out.add_section(sec);
+            return Ok(out.build());
+        }
+
         let outcome = match scan_clamd_tcp(&addr, &req.file_bytes).await {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -275,5 +315,21 @@ impl GantryService for ClamAvService {
         }
 
         Ok(out.build())
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_addr_detection_works() {
+        assert!(is_loopback_addr("127.0.0.1:3310"));
+        assert!(is_loopback_addr("tcp://127.0.0.1:3310"));
+        assert!(is_loopback_addr("clamd://localhost:3310"));
+        assert!(is_loopback_addr("[::1]:3310"));
+        assert!(!is_loopback_addr("10.0.0.5:3310"));
+        assert!(!is_loopback_addr("clamd.internal.corp:3310"));
+        assert!(!is_loopback_addr("169.254.169.254:3310"));
     }
 }

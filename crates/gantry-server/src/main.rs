@@ -35,12 +35,20 @@ async fn main() -> anyhow::Result<()> {
         .context("failed to seed default admin account")?;
 
     if seeded_admin {
-        info!(
-            username = "admin",
-            password = %cfg.admin_password,
-            clearance = %storage.markings.restricted(),
-            "seeded default administrator account (change password or set GANTRY_ADMIN_PASSWORD in production)"
-        );
+        let is_default_pw = cfg.admin_password == "gantry-admin";
+        if is_default_pw {
+            warn!(
+                username = "admin",
+                clearance = %storage.markings.restricted(),
+                "seeded default administrator account using factory dev password; change immediately or set GANTRY_ADMIN_PASSWORD in production"
+            );
+        } else {
+            info!(
+                username = "admin",
+                clearance = %storage.markings.restricted(),
+                "seeded administrator account from GANTRY_ADMIN_PASSWORD"
+            );
+        }
     }
 
     let storage_for_icap = Arc::new(storage.clone());
@@ -114,19 +122,37 @@ async fn main() -> anyhow::Result<()> {
         )
     };
 
+    let cors_origins: Vec<String> = cfg
+        .cors_origins
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
     let state = AppState::new(
         engine.clone(),
         cfg.no_auth,
         cfg.static_dir.clone(),
         cfg.alert_threshold,
     )
-    .with_icap(icap_config.clone(), icap_metrics);
+    .with_icap(icap_config.clone(), icap_metrics)
+    .with_security(cors_origins, cfg.service_api_key.clone(), cfg.cookie_secure);
     let app = build_router(state);
 
     let listener = TcpListener::bind(&cfg.bind)
         .await
         .with_context(|| format!("failed to bind TCP listener on {}", cfg.bind))?;
     let local_addr = listener.local_addr()?;
+
+    if cfg.no_auth && !local_addr.ip().is_loopback() {
+        warn!(
+            bind = %local_addr,
+            "SECURITY WARNING: --no-auth is enabled on a non-loopback address; all network callers have full administrator privileges!"
+        );
+    }
 
     let auth_mode = if cfg.no_auth {
         "disabled (--no-auth: auto-authenticated as admin)"

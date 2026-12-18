@@ -8,10 +8,25 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 use super::{is_timed_out, make_item, sha256_hex, ReportCollector};
 
 const MAX_PDF_DICT_OR_ARRAY_LEN: usize = 50_000;
+const MAX_PDF_DEPTH: usize = 64;
 
 pub(crate) fn find_pdf_header(bytes: &[u8]) -> Option<usize> {
     let limit = bytes.len().min(1024);
     bytes[..limit].windows(5).position(|w| w == b"%PDF-")
+}
+
+fn find_trailing_after_eof(bytes: &[u8]) -> Option<(usize, usize)> {
+    let last_eof = bytes.windows(5).rposition(|w| w == b"%%EOF")?;
+    let eof_end = last_eof + 5;
+    let tail = &bytes[eof_end..];
+    if tail
+        .iter()
+        .any(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C))
+    {
+        Some((eof_end, tail.len()))
+    } else {
+        None
+    }
 }
 
 fn count_pdf_eof(bytes: &[u8]) -> usize {
@@ -67,7 +82,7 @@ pub(crate) fn protect_pdf(
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
     let mut collector = ReportCollector::new();
 
-    let working = if let Some(offset) = find_pdf_header(bytes) {
+    let mut working = if let Some(offset) = find_pdf_header(bytes) {
         if offset > 0 {
             collector.record_remedy(
                 1012,
@@ -84,6 +99,18 @@ pub(crate) fn protect_pdf(
     } else {
         bytes
     };
+
+    if let Some((eof_end, trailing_len)) = find_trailing_after_eof(working) {
+        collector.record_remedy(
+            1012,
+            "PDF-POLYGLOT",
+            "pdf.structure",
+            "pdf/eof",
+            format!("Stripped {trailing_len} trailing polyglot byte(s) after final %%EOF"),
+            "high",
+        );
+        working = &working[..eof_end];
+    }
 
     if working.starts_with(b"%PDF-") {
         let ver_end = working
@@ -302,6 +329,17 @@ fn protect_pdf_lopdf(
                 {
                     stripped_annot_ids.insert(*id);
                 }
+                if matches!(
+                    dict.get(b"Subtype").ok(),
+                    Some(Object::Name(n))
+                        if matches!(
+                            n.as_slice(),
+                            b"RichMedia" | b"Screen" | b"Movie" | b"Sound" | b"3D"
+                        )
+                ) && policy.pdf.actions == PolicyAction::Sanitise
+                {
+                    stripped_annot_ids.insert(*id);
+                }
             }
         }
     }
@@ -378,9 +416,13 @@ fn protect_pdf_lopdf(
                 &image_obj_ids,
                 strip_images,
                 &stripped_annot_ids,
+                0,
                 &mut collector,
             );
             doc.objects.insert(id, obj);
+            if collector.disallowed {
+                break;
+            }
         }
     }
 
@@ -407,9 +449,41 @@ fn protect_pdf_lopdf(
         );
     }
 
-    // 3. Prune unreachable objects (transitive reachability from trailer) and strip incremental updates (`1010`)
+    // 3. Prune unreachable objects (transitive reachability from trailer), strip unpacked /ObjStm,
+    //    and strip incremental updates (`1010`)
     let has_incremental = count_pdf_eof(working) > 1 || doc.trailer.has(b"Prev");
-    let pruned = prune_unreachable_objects(doc);
+    let (pruned, ref_depth_overflow) = prune_unreachable_objects(doc);
+    if ref_depth_overflow {
+        collector.record_issue(
+            1013,
+            "PDF-DEPTH",
+            "pdf.structure",
+            "pdf/nesting",
+            format!("PDF object nesting depth exceeded safety limit ({MAX_PDF_DEPTH})"),
+            "high",
+            ProcessingResultCode::StructuralLimitExceeded,
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "pdf-cdr",
+                file_type,
+                original_filename,
+                safe_name.to_string(),
+                "application/pdf".to_string(),
+                original_bytes.len(),
+                0,
+                original_sha256,
+                String::new(),
+                detection_method,
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
     if !pruned.is_empty() || has_incremental {
         collector.record_remedy(
             1010,
@@ -504,52 +578,78 @@ fn object_dict(obj: &Object) -> Option<&Dictionary> {
     }
 }
 
-fn collect_object_refs(obj: &Object, queue: &mut Vec<ObjectId>) {
+fn collect_object_refs(obj: &Object, queue: &mut Vec<ObjectId>, depth: usize, overflow: &mut bool) {
+    if depth > MAX_PDF_DEPTH {
+        *overflow = true;
+        return;
+    }
     match obj {
         Object::Reference(id) => queue.push(*id),
         Object::Array(arr) => {
             for item in arr {
-                collect_object_refs(item, queue);
+                collect_object_refs(item, queue, depth + 1, overflow);
+                if *overflow {
+                    return;
+                }
             }
         }
         Object::Dictionary(dict) => {
             for (_, v) in dict.iter() {
-                collect_object_refs(v, queue);
+                collect_object_refs(v, queue, depth + 1, overflow);
+                if *overflow {
+                    return;
+                }
             }
         }
         Object::Stream(stream) => {
             for (_, v) in stream.dict.iter() {
-                collect_object_refs(v, queue);
+                collect_object_refs(v, queue, depth + 1, overflow);
+                if *overflow {
+                    return;
+                }
             }
         }
         _ => {}
     }
 }
 
-/// Remove every PDF object not transitively reachable from the document trailer.
-fn prune_unreachable_objects(doc: &mut Document) -> Vec<ObjectId> {
+/// Remove every PDF object not transitively reachable from the document trailer,
+/// as well as `/ObjStm` streams already unpacked into `doc.objects`.
+fn prune_unreachable_objects(doc: &mut Document) -> (Vec<ObjectId>, bool) {
     let mut visited: BTreeSet<ObjectId> = BTreeSet::new();
     let mut queue: Vec<ObjectId> = Vec::new();
+    let mut overflow = false;
     for (_, v) in doc.trailer.iter() {
-        collect_object_refs(v, &mut queue);
+        collect_object_refs(v, &mut queue, 0, &mut overflow);
     }
     while let Some(id) = queue.pop() {
+        if overflow {
+            break;
+        }
         if visited.insert(id) {
             if let Some(obj) = doc.objects.get(&id) {
-                collect_object_refs(obj, &mut queue);
+                collect_object_refs(obj, &mut queue, 0, &mut overflow);
             }
         }
     }
-    let unreachable: Vec<ObjectId> = doc
+    let to_remove: Vec<ObjectId> = doc
         .objects
         .iter()
         .filter_map(|(id, obj)| {
+            // Always strip unpacked /ObjStm containers so raw compressed objects cannot linger
+            if obj
+                .type_name()
+                .map(|name| name == "ObjStm")
+                .unwrap_or(false)
+            {
+                return Some(*id);
+            }
             if visited.contains(id) {
                 return None;
             }
             if obj
                 .type_name()
-                .map(|name| matches!(name, "ObjStm" | "XRef" | "Linearized"))
+                .map(|name| matches!(name, "XRef" | "Linearized"))
                 .unwrap_or(false)
             {
                 return None;
@@ -557,16 +657,17 @@ fn prune_unreachable_objects(doc: &mut Document) -> Vec<ObjectId> {
             Some(*id)
         })
         .collect();
-    for id in &unreachable {
+    for id in &to_remove {
         doc.objects.remove(id);
     }
-    unreachable
+    (to_remove, overflow)
 }
 
 fn is_name_eq(obj: Option<&Object>, expected: &[u8]) -> bool {
     matches!(obj, Some(Object::Name(n)) if n.as_slice() == expected)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sanitize_lopdf_object(
     obj: &mut Object,
     loc: &str,
@@ -574,8 +675,21 @@ fn sanitize_lopdf_object(
     image_obj_ids: &BTreeSet<ObjectId>,
     strip_images: bool,
     stripped_annot_ids: &BTreeSet<ObjectId>,
+    depth: usize,
     collector: &mut ReportCollector,
 ) {
+    if depth > MAX_PDF_DEPTH {
+        collector.record_issue(
+            1013,
+            "PDF-DEPTH",
+            "pdf.structure",
+            loc,
+            format!("PDF object nesting depth exceeded maximum ({MAX_PDF_DEPTH})"),
+            "high",
+            ProcessingResultCode::StructuralLimitExceeded,
+        );
+        return;
+    }
     match obj {
         Object::Dictionary(dict) => {
             sanitize_lopdf_dict(
@@ -585,10 +699,34 @@ fn sanitize_lopdf_object(
                 image_obj_ids,
                 strip_images,
                 stripped_annot_ids,
+                depth + 1,
                 collector,
             );
         }
         Object::Stream(stream) => {
+            // External stream file references (/F, /FFilter, /FDecodeParms) on stream dicts
+            for key in [
+                b"F".as_slice(),
+                b"FFilter".as_slice(),
+                b"FDecodeParms".as_slice(),
+            ] {
+                if stream.dict.has(key)
+                    && collector.apply(
+                        policy.pdf.embedded_files,
+                        1004,
+                        "PDF-EXTSTREAM",
+                        "pdf.embedded_files",
+                        format!("{loc}/{}", String::from_utf8_lossy(key)),
+                        format!(
+                            "External PDF stream reference (/{})",
+                            String::from_utf8_lossy(key)
+                        ),
+                        "high",
+                    )
+                {
+                    stream.dict.remove(key);
+                }
+            }
             sanitize_lopdf_dict(
                 &mut stream.dict,
                 loc,
@@ -596,6 +734,7 @@ fn sanitize_lopdf_object(
                 image_obj_ids,
                 strip_images,
                 stripped_annot_ids,
+                depth + 1,
                 collector,
             );
         }
@@ -619,14 +758,19 @@ fn sanitize_lopdf_object(
                     image_obj_ids,
                     strip_images,
                     stripped_annot_ids,
+                    depth + 1,
                     collector,
                 );
+                if collector.disallowed {
+                    return;
+                }
             }
         }
         _ => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sanitize_lopdf_dict(
     dict: &mut Dictionary,
     loc: &str,
@@ -634,8 +778,21 @@ fn sanitize_lopdf_dict(
     image_obj_ids: &BTreeSet<ObjectId>,
     strip_images: bool,
     stripped_annot_ids: &BTreeSet<ObjectId>,
+    depth: usize,
     collector: &mut ReportCollector,
 ) {
+    if depth > MAX_PDF_DEPTH {
+        collector.record_issue(
+            1013,
+            "PDF-DEPTH",
+            "pdf.structure",
+            loc,
+            format!("PDF dictionary nesting depth exceeded maximum ({MAX_PDF_DEPTH})"),
+            "high",
+            ProcessingResultCode::StructuralLimitExceeded,
+        );
+        return;
+    }
     if dict.len() > MAX_PDF_DICT_OR_ARRAY_LEN {
         let _ = collector.apply(
             policy.pdf.value_outside_reasonable_limits,
@@ -661,8 +818,12 @@ fn sanitize_lopdf_dict(
                 image_obj_ids,
                 strip_images,
                 stripped_annot_ids,
+                depth + 1,
                 collector,
             );
+            if collector.disallowed {
+                return;
+            }
         }
     }
 
@@ -754,11 +915,13 @@ fn sanitize_lopdf_dict(
                 }
             }
             b"Launch" | b"SubmitForm" | b"ImportData" | b"GoToR" | b"GoToE" | b"RichMedia"
-            | b"Sound" | b"Movie" | b"Rendition" | b"ResetForm" | b"SetOCGState"
-            | b"GoTo3DView" | b"Named" => {
+            | b"RichMediaExecute" | b"Hide" | b"Sound" | b"Movie" | b"Rendition" | b"ResetForm"
+            | b"SetOCGState" | b"GoTo3DView" | b"Named" => {
                 let s_name = String::from_utf8_lossy(s);
                 let code = if s.as_slice() == b"Launch" {
                     "PDF-LAUNCH"
+                } else if matches!(s.as_slice(), b"RichMedia" | b"RichMediaExecute") {
+                    "PDF-RICHMEDIA"
                 } else {
                     "PDF-ACTION"
                 };
@@ -776,10 +939,54 @@ fn sanitize_lopdf_dict(
                     dict.remove(b"Win");
                     dict.remove(b"Unix");
                     dict.remove(b"Mac");
+                    dict.remove(b"TA");
+                    dict.remove(b"CMD");
                     neutralized_action_dict = true;
                 }
             }
             _ => {}
+        }
+    }
+
+    // Dangerous annotation / media subtypes (/Subtype /RichMedia, /Screen, /Movie, /Sound, /3D)
+    let dangerous_subtype = match dict.get(b"Subtype") {
+        Ok(Object::Name(n))
+            if matches!(
+                n.as_slice(),
+                b"RichMedia" | b"Screen" | b"Movie" | b"Sound" | b"3D"
+            ) =>
+        {
+            Some(n.clone())
+        }
+        _ => None,
+    };
+    if let Some(sub) = dangerous_subtype {
+        let sub_name = String::from_utf8_lossy(&sub);
+        let code = if matches!(sub.as_slice(), b"RichMedia" | b"3D") {
+            "PDF-RICHMEDIA"
+        } else {
+            "PDF-ACTION"
+        };
+        if collector.apply(
+            policy.pdf.actions,
+            1002,
+            code,
+            "pdf.actions",
+            format!("{loc}/Subtype/{sub_name}"),
+            format!("PDF active multimedia/3D annotation (/Subtype /{sub_name})"),
+            "high",
+        ) {
+            dict.remove(b"Subtype");
+            dict.remove(b"RichMediaContent");
+            dict.remove(b"RichMediaSettings");
+            dict.remove(b"OnInstantiate");
+            dict.remove(b"3DD");
+            dict.remove(b"3DA");
+            dict.remove(b"A");
+            dict.remove(b"Rendition");
+            dict.remove(b"Movie");
+            dict.remove(b"Sound");
+            dict.remove(b"F");
         }
     }
 
@@ -844,6 +1051,40 @@ fn sanitize_lopdf_dict(
             "Embedded /RichMedia annotation",
         ),
         (
+            b"RichMediaContent".as_slice(),
+            "PDF-RICHMEDIA",
+            "Embedded /RichMediaContent payload",
+        ),
+        (
+            b"RichMediaSettings".as_slice(),
+            "PDF-RICHMEDIA",
+            "Embedded /RichMediaSettings configuration",
+        ),
+        (
+            b"OnInstantiate".as_slice(),
+            "PDF-RICHMEDIA",
+            "Embedded /OnInstantiate script trigger",
+        ),
+        (
+            b"RichMediaExecute".as_slice(),
+            "PDF-RICHMEDIA",
+            "Embedded /RichMediaExecute action",
+        ),
+        (
+            b"3DD".as_slice(),
+            "PDF-RICHMEDIA",
+            "Embedded /3DD 3D stream",
+        ),
+        (
+            b"3DA".as_slice(),
+            "PDF-RICHMEDIA",
+            "Embedded /3DA 3D activation dictionary",
+        ),
+        (b"Screen".as_slice(), "PDF-ACTION", "Embedded /Screen media"),
+        (b"Movie".as_slice(), "PDF-ACTION", "Embedded /Movie media"),
+        (b"Sound".as_slice(), "PDF-ACTION", "Embedded /Sound media"),
+        (b"Hide".as_slice(), "PDF-ACTION", "PDF /Hide action"),
+        (
             b"GoToR".as_slice(),
             "PDF-ACTION",
             "Remote /GoToR cross-document action",
@@ -900,21 +1141,29 @@ fn sanitize_lopdf_dict(
         dict.remove(b"AcroForm");
     }
 
-    // Embedded Files (`1004`)
+    // Embedded Files, Portfolios (/Collection), Associated Files (/AF), and External Streams (`1004`)
     for key in [
         b"EmbeddedFiles".as_slice(),
         b"EmbeddedFile".as_slice(),
         b"EF".as_slice(),
+        b"Collection".as_slice(),
+        b"AF".as_slice(),
+        b"FFilter".as_slice(),
+        b"FDecodeParms".as_slice(),
     ] {
         if dict.has(key)
             && collector.apply(
                 policy.pdf.embedded_files,
                 1004,
-                "PDF-EMBEDDED",
+                if matches!(key, b"FFilter" | b"FDecodeParms") {
+                    "PDF-EXTSTREAM"
+                } else {
+                    "PDF-EMBEDDED"
+                },
                 "pdf.embedded_files",
                 format!("{loc}/{}", String::from_utf8_lossy(key)),
                 format!(
-                    "PDF embedded file structure (/{})",
+                    "PDF embedded file / external stream structure (/{})",
                     String::from_utf8_lossy(key)
                 ),
                 "high",
@@ -1168,6 +1417,72 @@ const TRACKED_PDF_NAMES: &[PdfTokenDef] = &[
         rule: PdfRuleKind::Actions,
     },
     PdfTokenDef {
+        name: "RichMediaContent",
+        code: "PDF-RICHMEDIA",
+        description: "RichMediaContent embedded payload",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
+        name: "RichMediaSettings",
+        code: "PDF-RICHMEDIA",
+        description: "RichMediaSettings configuration",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
+        name: "OnInstantiate",
+        code: "PDF-RICHMEDIA",
+        description: "OnInstantiate 3D/RichMedia trigger",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
+        name: "RichMediaExecute",
+        code: "PDF-RICHMEDIA",
+        description: "RichMediaExecute action",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
+        name: "Screen",
+        code: "PDF-ACTION",
+        description: "Screen multimedia annotation",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
+        name: "Movie",
+        code: "PDF-ACTION",
+        description: "Movie multimedia annotation",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
+        name: "Sound",
+        code: "PDF-ACTION",
+        description: "Sound multimedia annotation",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
+        name: "3D",
+        code: "PDF-RICHMEDIA",
+        description: "3D annotation subtype",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
+        name: "3DD",
+        code: "PDF-RICHMEDIA",
+        description: "3DD embedded 3D stream",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
+        name: "3DA",
+        code: "PDF-RICHMEDIA",
+        description: "3DA 3D activation dictionary",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
+        name: "Hide",
+        code: "PDF-ACTION",
+        description: "PDF Hide action",
+        rule: PdfRuleKind::Actions,
+    },
+    PdfTokenDef {
         name: "EmbeddedFile",
         code: "PDF-EMBEDDED",
         description: "Embedded file stream",
@@ -1177,6 +1492,30 @@ const TRACKED_PDF_NAMES: &[PdfTokenDef] = &[
         name: "EmbeddedFiles",
         code: "PDF-EMBEDDED",
         description: "Embedded files name tree",
+        rule: PdfRuleKind::EmbeddedFiles,
+    },
+    PdfTokenDef {
+        name: "Collection",
+        code: "PDF-EMBEDDED",
+        description: "PDF Portfolio / Collection embedded container",
+        rule: PdfRuleKind::EmbeddedFiles,
+    },
+    PdfTokenDef {
+        name: "AF",
+        code: "PDF-EMBEDDED",
+        description: "PDF 2.0 Associated Files array",
+        rule: PdfRuleKind::EmbeddedFiles,
+    },
+    PdfTokenDef {
+        name: "FFilter",
+        code: "PDF-EXTSTREAM",
+        description: "External stream /FFilter specification",
+        rule: PdfRuleKind::EmbeddedFiles,
+    },
+    PdfTokenDef {
+        name: "FDecodeParms",
+        code: "PDF-EXTSTREAM",
+        description: "External stream /FDecodeParms specification",
         rule: PdfRuleKind::EmbeddedFiles,
     },
     PdfTokenDef {
@@ -1266,11 +1605,36 @@ fn split_pdf_segments(data: &[u8]) -> Vec<(bool, &[u8])> {
     while pos < data.len() {
         let mut found_stream = None;
         let mut scan = pos;
-        while scan + 6 <= data.len() {
-            if &data[scan..scan + 6] == b"stream" {
-                let prev_ok = scan == 0
-                    || is_pdf_whitespace(data[scan - 1])
-                    || is_pdf_delimiter(data[scan - 1]);
+        let mut last_non_ws_was_dict_end = false;
+
+        while scan < data.len() {
+            let b = data[scan];
+            // Skip PDF comments (`%...\n`) so `% stream\n` cannot spoof a binary stream start
+            if b == b'%' {
+                while scan < data.len() && data[scan] != b'\n' && data[scan] != b'\r' {
+                    scan += 1;
+                }
+                continue;
+            }
+            // Skip PDF literal strings (`(...)`) so `(stream\n)` cannot spoof a binary stream start
+            if b == b'(' {
+                scan = skip_pdf_literal_string(data, scan);
+                last_non_ws_was_dict_end = false;
+                continue;
+            }
+            if is_pdf_whitespace(b) {
+                scan += 1;
+                continue;
+            }
+            if scan + 1 < data.len() && &data[scan..scan + 2] == b">>" {
+                last_non_ws_was_dict_end = true;
+                scan += 2;
+                continue;
+            }
+            if last_non_ws_was_dict_end
+                && scan + 6 <= data.len()
+                && &data[scan..scan + 6] == b"stream"
+            {
                 let after = scan + 6;
                 let eol_len = if after + 1 < data.len() && &data[after..after + 2] == b"\r\n" {
                     Some(2)
@@ -1279,13 +1643,12 @@ fn split_pdf_segments(data: &[u8]) -> Vec<(bool, &[u8])> {
                 } else {
                     None
                 };
-                if prev_ok {
-                    if let Some(el) = eol_len {
-                        found_stream = Some((scan, after + el));
-                        break;
-                    }
+                if let Some(el) = eol_len {
+                    found_stream = Some((scan, after + el));
+                    break;
                 }
             }
+            last_non_ws_was_dict_end = false;
             scan += 1;
         }
 
@@ -1496,6 +1859,35 @@ fn skip_pdf_value(data: &[u8], start: usize) -> usize {
     p1
 }
 
+const EXT_STREAM_F_DEF: PdfTokenDef = PdfTokenDef {
+    name: "F",
+    code: "PDF-EXTSTREAM",
+    description: "External file /F stream specification",
+    rule: PdfRuleKind::EmbeddedFiles,
+};
+
+fn is_external_stream_f_key(seg: &[u8], after_name: usize) -> bool {
+    let next = skip_pdf_ws_and_comments(seg, after_name);
+    if next >= seg.len() {
+        return false;
+    }
+    matches!(seg[next], b'(' | b'<')
+}
+
+fn match_tracked_pdf_name_in_context(
+    decoded: &[u8],
+    seg: &[u8],
+    after_name: usize,
+) -> Option<&'static PdfTokenDef> {
+    if let Some(def) = match_tracked_pdf_name(decoded) {
+        return Some(def);
+    }
+    if decoded == b"F" && is_external_stream_f_key(seg, after_name) {
+        return Some(&EXT_STREAM_F_DEF);
+    }
+    None
+}
+
 fn scan_pdf_disallowed_tokens(seg: &[u8], policy: &CdrPolicy, collector: &mut ReportCollector) {
     let mut i = 0usize;
     while i < seg.len() {
@@ -1516,7 +1908,7 @@ fn scan_pdf_disallowed_tokens(seg: &[u8], policy: &CdrPolicy, collector: &mut Re
                 j += 1;
             }
             let (decoded, _) = decode_pdf_name_bytes(&seg[start..j]);
-            if let Some(def) = match_tracked_pdf_name(&decoded) {
+            if let Some(def) = match_tracked_pdf_name_in_context(&decoded, seg, j) {
                 if def.rule.action(policy) == PolicyAction::Disallow {
                     collector.record_issue(
                         def.rule.item_id(),
@@ -1573,7 +1965,7 @@ fn sanitize_pdf_segment(
             let raw_name = &seg[name_start..j];
             let (decoded, _) = decode_pdf_name_bytes(raw_name);
 
-            if let Some(def) = match_tracked_pdf_name(&decoded) {
+            if let Some(def) = match_tracked_pdf_name_in_context(&decoded, seg, j) {
                 let action = def.rule.action(policy);
                 let is_action_value =
                     matches!(prev_name.as_deref(), Some(b"S" | b"Subtype" | b"Type"));
@@ -1693,7 +2085,7 @@ fn find_remaining_sanitised_pdf_tokens(data: &[u8], policy: &CdrPolicy) -> Vec<S
                     j += 1;
                 }
                 let (decoded, _) = decode_pdf_name_bytes(&seg[start..j]);
-                if let Some(def) = match_tracked_pdf_name(&decoded) {
+                if let Some(def) = match_tracked_pdf_name_in_context(&decoded, seg, j) {
                     if def.rule.action(policy) == PolicyAction::Sanitise {
                         found.push(format!("/{}", def.name));
                     }

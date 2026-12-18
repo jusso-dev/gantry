@@ -1581,15 +1581,37 @@ endobj\n\
         assert!(empty_cape.sections.is_empty());
     }
 
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
     fn make_dirty_jpeg(with_exif: bool, with_comment: bool, trailing: &[u8]) -> Vec<u8> {
-        let mut jpg = Vec::new();
+        let mut img = image::RgbImage::new(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                img.put_pixel(x, y, image::Rgb([(x * 40) as u8, (y * 50) as u8, 128]));
+            }
+        }
+        let mut base_cur = Cursor::new(Vec::new());
+        img.write_to(&mut base_cur, image::ImageFormat::Jpeg)
+            .unwrap();
+        let base = base_cur.into_inner();
+        assert!(base.starts_with(&[0xFF, 0xD8]));
+
+        let mut jpg = Vec::with_capacity(base.len() + 128 + trailing.len());
         // SOI
         jpg.extend_from_slice(&[0xFF, 0xD8]);
-        // APP0 (JFIF) — must be preserved
-        let app0_payload = b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
-        jpg.extend_from_slice(&[0xFF, 0xE0]);
-        jpg.extend_from_slice(&((app0_payload.len() + 2) as u16).to_be_bytes());
-        jpg.extend_from_slice(app0_payload);
         // Optional APP1 (EXIF) — metadata
         if with_exif {
             let exif_payload = b"Exif\x00\x00SecretAuthorGPS=37.7749,-122.4194";
@@ -1604,25 +1626,8 @@ endobj\n\
             jpg.extend_from_slice(&((com_payload.len() + 2) as u16).to_be_bytes());
             jpg.extend_from_slice(com_payload);
         }
-        // DQT (minimal 65-byte quantization table)
-        let mut dqt = vec![0u8; 65];
-        dqt[0] = 0;
-        jpg.extend_from_slice(&[0xFF, 0xDB]);
-        jpg.extend_from_slice(&((dqt.len() + 2) as u16).to_be_bytes());
-        jpg.extend_from_slice(&dqt);
-        // SOF0 (8-bit, 16x16, 1 component)
-        let sof0 = [0x08u8, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00];
-        jpg.extend_from_slice(&[0xFF, 0xC0]);
-        jpg.extend_from_slice(&((sof0.len() + 2) as u16).to_be_bytes());
-        jpg.extend_from_slice(&sof0);
-        // SOS header + entropy-coded scan data including byte-stuffed 0xFF 0x00
-        let sos_hdr = [0x01u8, 0x01, 0x00, 0x00, 0x3F, 0x00];
-        jpg.extend_from_slice(&[0xFF, 0xDA]);
-        jpg.extend_from_slice(&((sos_hdr.len() + 2) as u16).to_be_bytes());
-        jpg.extend_from_slice(&sos_hdr);
-        jpg.extend_from_slice(&[0xAA, 0xFF, 0x00, 0xBB, 0xCC]);
-        // EOI
-        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        // Append real valid JPEG body (JFIF APP0, DQT, SOF0, DHT, SOS, EOI)
+        jpg.extend_from_slice(&base[2..]);
         // Optional trailing polyglot payload
         jpg.extend_from_slice(trailing);
         jpg
@@ -1632,35 +1637,34 @@ endobj\n\
         buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
         buf.extend_from_slice(chunk_type);
         buf.extend_from_slice(data);
-        // Placeholder CRC32 (CDR preserves kept chunk bytes verbatim)
-        buf.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(chunk_type);
+        crc_input.extend_from_slice(data);
+        buf.extend_from_slice(&crc32_ieee(&crc_input).to_be_bytes());
     }
 
     fn make_dirty_png(with_text: bool, with_exif: bool, trailing: &[u8]) -> Vec<u8> {
-        let mut png = Vec::new();
-        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-        // IHDR: 4x4, 8-bit RGB
-        let mut ihdr = Vec::new();
-        ihdr.extend_from_slice(&4u32.to_be_bytes());
-        ihdr.extend_from_slice(&4u32.to_be_bytes());
-        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-        push_png_chunk(&mut png, b"IHDR", &ihdr);
-        // Safe color chunk: sRGB (must be preserved)
-        push_png_chunk(&mut png, b"sRGB", &[0]);
+        let mut img = image::RgbImage::new(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                img.put_pixel(x, y, image::Rgb([(x * 40) as u8, (y * 50) as u8, 200]));
+            }
+        }
+        let mut base_cur = Cursor::new(Vec::new());
+        img.write_to(&mut base_cur, image::ImageFormat::Png)
+            .unwrap();
+        let base = base_cur.into_inner();
+        let iend_pos = base.windows(4).position(|w| w == b"IEND").unwrap() - 4;
+
+        let mut png = Vec::with_capacity(base.len() + 128 + trailing.len());
+        png.extend_from_slice(&base[..iend_pos]);
         if with_text {
             push_png_chunk(&mut png, b"tEXt", b"Author\x00InternalSecretUser");
         }
         if with_exif {
             push_png_chunk(&mut png, b"eXIf", b"MM\x00\x2aSecretCameraSerial");
         }
-        // IDAT
-        push_png_chunk(
-            &mut png,
-            b"IDAT",
-            &[0x78, 0x9C, 0x63, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01],
-        );
-        // IEND
-        push_png_chunk(&mut png, b"IEND", &[]);
+        png.extend_from_slice(&base[iend_pos..]);
         // Optional trailing polyglot bytes
         png.extend_from_slice(trailing);
         png
@@ -1962,9 +1966,9 @@ trailer\n\
             .any(|i| i.code == "IMG-TRAILING"));
         let png_clean = png_clean_opt.expect("sanitised PNG bytes");
         assert!(png_clean.starts_with(b"\x89PNG\r\n\x1a\n"));
-        // Preserves IHDR, sRGB, IDAT, IEND
+        // Cleanly re-encoded PNG is valid decodable image with IHDR, IDAT, IEND
+        assert!(image::load_from_memory(&png_clean).is_ok());
         assert!(png_clean.windows(4).any(|w| w == b"IHDR"));
-        assert!(png_clean.windows(4).any(|w| w == b"sRGB"));
         assert!(png_clean.windows(4).any(|w| w == b"IDAT"));
         assert!(png_clean.windows(4).any(|w| w == b"IEND"));
         // Stripped tEXt, eXIf, trailing payload

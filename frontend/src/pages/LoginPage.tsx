@@ -152,12 +152,10 @@ export function LoginPage() {
           </button>
         </form>
 
-        {/* Quiet Dev Credentials Hint */}
+        {/* Operator Authentication Note */}
         <div className="px-6 py-3.5 border-t border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[11px] text-[var(--color-muted)] leading-relaxed">
-          <span className="font-medium text-[var(--color-ink-2)]">Local dev default:</span>{' '}
-          <code className="font-mono text-[var(--color-ink)]">admin</code> /{' '}
-          <code className="font-mono text-[var(--color-ink)]">gantry-admin</code> (or check server
-          startup logs / <code className="font-mono text-[var(--color-ink-2)]">GANTRY_ADMIN_PASSWORD</code>).
+          Authenticate with your operator credentials or API key. Initial bootstrap credentials are
+          configured via <code className="font-mono text-[var(--color-ink-2)]">GANTRY_ADMIN_PASSWORD</code>.
         </div>
       </div>
     </div>

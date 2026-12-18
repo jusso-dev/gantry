@@ -5,6 +5,7 @@ mod ooxml;
 mod pdf;
 
 use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -39,6 +40,8 @@ pub struct DisarmedElement {
 pub struct CdrReport {
     pub supported: bool,
     pub modified: bool,
+    #[serde(default)]
+    pub disallowed: bool,
     pub engine: String,
     pub sanitized_filename: String,
     pub mime: String,
@@ -317,7 +320,7 @@ impl ReportCollector {
 }
 
 /// Optional Dangerzone pixel-rendering CLI hook (`GANTRY_DANGERZONE_CMD`).
-fn try_dangerzone_cli(bytes: &[u8], filename: &str) -> Option<CdrReport> {
+fn try_dangerzone_cli(bytes: &[u8], filename: &str, policy: &CdrPolicy) -> Option<CdrReport> {
     let cmd = std::env::var("GANTRY_DANGERZONE_CMD").ok()?;
     let cmd_trimmed = cmd.trim();
     if cmd_trimmed.is_empty() {
@@ -325,16 +328,11 @@ fn try_dangerzone_cli(bytes: &[u8], filename: &str) -> Option<CdrReport> {
     }
 
     let binary_path = resolve_executable(cmd_trimmed)?;
-
-    let unique = format!(
-        "gantry-dz-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    );
-    let work_dir = std::env::temp_dir().join(unique);
-    if std::fs::create_dir_all(&work_dir).is_err() {
-        return None;
-    }
+    let temp_dir = tempfile::Builder::new()
+        .prefix("gantry-dz-")
+        .tempdir()
+        .ok()?;
+    let work_dir = temp_dir.path();
 
     let safe_base = sanitize_filename_component(filename);
     let in_path = work_dir.join(&safe_base);
@@ -346,41 +344,69 @@ fn try_dangerzone_cli(bytes: &[u8], filename: &str) -> Option<CdrReport> {
     let out_name = format!("{stem}.safe.pdf");
     let out_path = work_dir.join(&out_name);
 
-    let result = (|| -> Option<CdrReport> {
-        std::fs::write(&in_path, bytes).ok()?;
-        let status = Command::new(&binary_path)
-            .arg(&in_path)
-            .arg("--output-filename")
-            .arg(&out_path)
-            .status()
-            .ok()?;
-        if !status.success() {
-            return None;
-        }
-        let pdf_bytes = std::fs::read(&out_path).ok()?;
-        if !pdf_bytes.starts_with(b"%PDF-") {
-            return None;
-        }
-        Some(CdrReport {
-            supported: true,
-            modified: true,
-            engine: "dangerzone-cli".to_string(),
-            sanitized_filename: out_name,
-            mime: "application/pdf".to_string(),
-            original_size: bytes.len(),
-            sanitized_size: pdf_bytes.len(),
-            disarmed_items: vec![DisarmedElement {
-                code: "CDR-PIXEL".to_string(),
-                location: safe_base,
-                description: "Document flattened to raw pixels and reconstructed as a clean PDF via Dangerzone CLI.".to_string(),
-                severity: "medium".to_string(),
-            }],
-            sanitized_bytes: pdf_bytes,
-        })
-    })();
+    std::fs::write(&in_path, bytes).ok()?;
+    let mut child = Command::new(&binary_path)
+        .arg(&in_path)
+        .arg("--output-filename")
+        .arg(&out_path)
+        .spawn()
+        .ok()?;
 
-    let _ = std::fs::remove_dir_all(&work_dir);
-    result
+    let timeout = Duration::from_secs(policy.sys.timeout_secs.max(1));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+
+    let max_out = policy.sys.max_input_bytes;
+    let meta = std::fs::metadata(&out_path).ok()?;
+    if meta.len() > max_out as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(&out_path).ok()?;
+    let mut pdf_bytes = Vec::new();
+    file.take((max_out as u64).saturating_add(1))
+        .read_to_end(&mut pdf_bytes)
+        .ok()?;
+    if pdf_bytes.len() > max_out || !pdf_bytes.starts_with(b"%PDF-") {
+        return None;
+    }
+
+    Some(CdrReport {
+        supported: true,
+        modified: true,
+        disallowed: false,
+        engine: "dangerzone-cli".to_string(),
+        sanitized_filename: out_name,
+        mime: "application/pdf".to_string(),
+        original_size: bytes.len(),
+        sanitized_size: pdf_bytes.len(),
+        disarmed_items: vec![DisarmedElement {
+            code: "CDR-PIXEL".to_string(),
+            location: safe_base,
+            description: "Document flattened to raw pixels and reconstructed as a clean PDF via Dangerzone CLI.".to_string(),
+            severity: "medium".to_string(),
+        }],
+        sanitized_bytes: pdf_bytes,
+    })
 }
 
 fn resolve_executable(cmd: &str) -> Option<PathBuf> {
@@ -465,6 +491,25 @@ pub(crate) fn default_mime_for_type(file_type: &str, filename: &str) -> String {
         return "application/zip".to_string();
     }
     "application/octet-stream".to_string()
+}
+
+/// Detect ZIP containers including those with prepended SFX/polyglot stubs before `PK\x03\x04`
+/// by probing for the ZIP End of Central Directory (`PK\x05\x06`) signature in the tail.
+pub(crate) fn looks_like_zip(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"PK\x03\x04") {
+        return true;
+    }
+    // ZIP EOCD is at least 22 bytes and comment length is at most 65,535 bytes.
+    const MAX_EOCD_TAIL: usize = 65_557;
+    if bytes.len() < 22 {
+        return false;
+    }
+    let tail_start = bytes.len().saturating_sub(MAX_EOCD_TAIL);
+    let tail = &bytes[tail_start..];
+    if tail.windows(4).any(|w| w == b"PK\x05\x06") {
+        return zip::ZipArchive::new(Cursor::new(bytes)).is_ok();
+    }
+    false
 }
 
 pub(crate) fn is_zip_slip_path(name: &str) -> bool {
@@ -632,24 +677,10 @@ pub(crate) fn protect_bytes_with_depth(
         );
     }
 
-    let is_zip = bytes.starts_with(b"PK\x03\x04");
-    let is_ooxml_candidate = is_zip
-        && (file_type.starts_with("document/office/")
-            || file_type == "archive/zip"
-            || lower_name.ends_with(".docx")
-            || lower_name.ends_with(".docm")
-            || lower_name.ends_with(".xlsx")
-            || lower_name.ends_with(".xlsm")
-            || lower_name.ends_with(".pptx")
-            || lower_name.ends_with(".pptm")
-            || lower_name.ends_with(".dotm")
-            || lower_name.ends_with(".xltm")
-            || lower_name.ends_with(".ppsm")
-            || lower_name.ends_with(".dotx")
-            || lower_name.ends_with(".xltx")
-            || lower_name.ends_with(".ppsx"));
+    let is_zip =
+        looks_like_zip(bytes) || matches!(file_type, "archive/zip" | "archive/apk" | "archive/jar");
 
-    if is_ooxml_candidate && ooxml::zip_contains_content_types(bytes) {
+    if is_zip && ooxml::zip_contains_content_types(bytes) {
         return ooxml::protect_ooxml(
             bytes,
             file_type,
@@ -783,37 +814,27 @@ pub(crate) fn protect_bytes_with_depth(
 /// Disarm active content in supported document, image, web, and archive formats using pure-Rust
 /// structural CDR with the default enterprise policy (plus optional `GANTRY_DANGERZONE_CMD` hook).
 pub fn disarm_bytes(bytes: &[u8], file_type: &str, filename: &str) -> CdrReport {
+    let policy = CdrPolicy::preset_default();
     let safe_name = sanitize_filename_component(filename);
     let lower_name = safe_name.to_ascii_lowercase();
 
-    let is_zip = bytes.starts_with(b"PK\x03\x04");
-    let is_ooxml_candidate = is_zip
-        && (file_type.starts_with("document/office/")
-            || file_type == "archive/zip"
-            || lower_name.ends_with(".docx")
-            || lower_name.ends_with(".docm")
-            || lower_name.ends_with(".xlsx")
-            || lower_name.ends_with(".xlsm")
-            || lower_name.ends_with(".pptx")
-            || lower_name.ends_with(".pptm")
-            || lower_name.ends_with(".dotm")
-            || lower_name.ends_with(".xltm")
-            || lower_name.ends_with(".ppsm")
-            || lower_name.ends_with(".dotx")
-            || lower_name.ends_with(".xltx")
-            || lower_name.ends_with(".ppsx"));
+    let is_zip = looks_like_zip(bytes);
+    let is_ooxml_candidate = is_zip && ooxml::zip_contains_content_types(bytes);
 
     let is_pdf = file_type == "document/pdf"
         || lower_name.ends_with(".pdf")
         || pdf::find_pdf_header(bytes).is_some();
 
-    if (is_ooxml_candidate || is_pdf) && std::env::var_os("GANTRY_DANGERZONE_CMD").is_some() {
-        if let Some(dz_report) = try_dangerzone_cli(bytes, &safe_name) {
+    if !bytes.is_empty()
+        && bytes.len() <= policy.sys.max_input_bytes
+        && (is_ooxml_candidate || is_pdf)
+        && std::env::var_os("GANTRY_DANGERZONE_CMD").is_some()
+    {
+        if let Some(dz_report) = try_dangerzone_cli(bytes, &safe_name, &policy) {
             return dz_report;
         }
     }
 
-    let policy = CdrPolicy::preset_default();
     let (analysis, out_bytes) = protect_bytes(bytes, file_type, filename, &policy);
 
     let mut disarmed_items = Vec::with_capacity(
@@ -835,12 +856,18 @@ pub fn disarm_bytes(bytes: &[u8], file_type: &str, filename: &str) -> CdrReport 
         });
     }
 
-    let sanitized_bytes = out_bytes.unwrap_or_else(|| bytes.to_vec());
+    let is_disallowed = analysis.outcome == CdrOutcome::Disallowed;
+    let sanitized_bytes = if is_disallowed {
+        Vec::new()
+    } else {
+        out_bytes.unwrap_or_else(|| bytes.to_vec())
+    };
     let sanitized_size = sanitized_bytes.len();
 
     CdrReport {
         supported: analysis.outcome != CdrOutcome::Unsupported,
         modified: analysis.outcome == CdrOutcome::Sanitised,
+        disallowed: is_disallowed,
         engine: analysis.engine,
         sanitized_filename: analysis.sanitized_filename,
         mime: analysis.mime,
@@ -883,7 +910,7 @@ impl GantryService for CdrSanitizerService {
             "Pure-Rust Content Disarm & Reconstruction (CDR) sanitizer for OOXML, PDF, HTML, SVG, JPEG/PNG/GIF/BMP/WebP images, and recursive ZIP archives.",
             "Sanitization",
             ServiceStage::Post,
-            "document/office/.*|document/pdf|code/html|image/svg.*|image/jpeg|image/png|image/gif|image/bmp|image/webp|archive/zip",
+            "document/office/.*|document/pdf|code/html|image/svg.*|image/jpeg|image/png|image/gif|image/bmp|image/webp|archive/zip|archive/apk|archive/jar",
             Some("empty|metadata/.*"),
             60,
             false,

@@ -59,8 +59,17 @@ fn merge_submission_params(
         base = serde_json::from_value(base_val)?;
     }
 
-    // Always force submitter to the authenticated user and verify classification clearance.
+    // Always force submitter to the authenticated user, strip untrusted `psid` (alert
+    // parent linking is reserved for server-side resubmit), clamp resource bounds, and
+    // verify classification clearance.
     base.submitter = user.username.clone();
+    base.psid = None;
+    base.max_depth = base.max_depth.clamp(1, 10);
+    base.max_extracted = base.max_extracted.clamp(1, 500);
+    base.max_supplementary = base.max_supplementary.clamp(1, 500);
+    if !user.is_admin {
+        base.ignore_size = false;
+    }
     base.classification =
         state.normalize_and_check_classification(user, Some(&base.classification))?;
 
@@ -199,7 +208,11 @@ pub async fn submit(
         }
         // Package URL into a safe `.url` / text indicator artifact for static analysis
         // without issuing outbound SSRF fetches from the server process.
-        let artifact = format!("[InternetShortcut]\nURL={url}\n");
+        let clean_url: String = url
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
+            .collect();
+        let artifact = format!("[InternetShortcut]\nURL={clean_url}\n");
         let sub = state
             .engine
             .submit_bytes(artifact.into_bytes(), filename, params, &user.username)

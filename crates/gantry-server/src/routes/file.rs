@@ -3,10 +3,15 @@ use std::io::{Cursor, Write};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{
+    CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
-use axum::response::Response;
-use gantry_models::{AnalysisError, AnalysisResult, FileInfo, OntologyRecord, ResultSection, User};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use gantry_models::{
+    AnalysisError, AnalysisResult, ApiEnvelope, FileInfo, OntologyRecord, ResultSection, User,
+};
 use gantry_services::cdr::{disarm_bytes, CdrReport};
 use gantry_store::BlobStore;
 use serde::{Deserialize, Serialize};
@@ -71,8 +76,14 @@ pub async fn get_file_result(
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect();
 
-    let childrens = state.db().get_file_children(&sha256)?;
-    let parents = state.db().get_file_parents(&sha256)?;
+    let childrens =
+        state
+            .db()
+            .get_file_children_accessible(&sha256, &user.classification, state.markings())?;
+    let parents =
+        state
+            .db()
+            .get_file_parents_accessible(&sha256, &user.classification, state.markings())?;
 
     ok(json!({
         "file_info": file_info,
@@ -126,6 +137,32 @@ pub struct HexLine {
     pub ascii: String,
 }
 
+fn validate_sha256_path(raw: &str) -> ApiResult<String> {
+    let sha_lower = raw.trim().to_ascii_lowercase();
+    if sha_lower.len() != 64 || !sha_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::BadRequest(format!(
+            "Invalid SHA-256 digest: '{raw}'"
+        )));
+    }
+    Ok(sha_lower)
+}
+
+/// Safe raster image MIME types allowed for inline preview (never `image/svg+xml`).
+fn is_safe_inline_raster_mime(mime: &str) -> bool {
+    matches!(
+        mime.trim().to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
+    )
+}
+
+fn attach_download_security_headers(headers: &mut axum::http::HeaderMap) {
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+}
+
 /// `GET /api/v4/file/hex/{sha256}`
 pub async fn get_file_hex(
     State(state): State<AppState>,
@@ -133,10 +170,12 @@ pub async fn get_file_hex(
     Path(sha256): Path<String>,
     Query(query): Query<HexQuery>,
 ) -> ApiResult<ApiJson<Value>> {
-    let sha_lower = sha256.trim().to_ascii_lowercase();
-    if let Some(file_info) = state.db().get_file(&sha_lower)? {
-        state.ensure_accessible(&user, &file_info.classification)?;
-    }
+    let sha_lower = validate_sha256_path(&sha256)?;
+    let file_info = state
+        .db()
+        .get_file(&sha_lower)?
+        .ok_or_else(|| ApiError::NotFound(format!("File '{sha_lower}' not found")))?;
+    state.ensure_accessible(&user, &file_info.classification)?;
 
     let length = query.length.unwrap_or(4096).min(65_536);
     let Some((bytes, total_size)) = state
@@ -205,10 +244,12 @@ pub async fn get_file_strings(
     Path(sha256): Path<String>,
     Query(query): Query<StringsQuery>,
 ) -> ApiResult<ApiJson<Value>> {
-    let sha_lower = sha256.trim().to_ascii_lowercase();
-    if let Some(file_info) = state.db().get_file(&sha_lower)? {
-        state.ensure_accessible(&user, &file_info.classification)?;
-    }
+    let sha_lower = validate_sha256_path(&sha256)?;
+    let file_info = state
+        .db()
+        .get_file(&sha_lower)?
+        .ok_or_else(|| ApiError::NotFound(format!("File '{sha_lower}' not found")))?;
+    state.ensure_accessible(&user, &file_info.classification)?;
 
     let Some(bytes) = state.filestore().get(&sha_lower).await? else {
         return Err(ApiError::NotFound(format!(
@@ -322,11 +363,12 @@ pub async fn download_file(
     Path(sha256): Path<String>,
     Query(query): Query<DownloadQuery>,
 ) -> ApiResult<Response> {
-    let sha_lower = sha256.trim().to_ascii_lowercase();
-    let file_info = state.db().get_file(&sha_lower)?;
-    if let Some(ref fi) = file_info {
-        state.ensure_accessible(&user, &fi.classification)?;
-    }
+    let sha_lower = validate_sha256_path(&sha256)?;
+    let file_info = state
+        .db()
+        .get_file(&sha_lower)?
+        .ok_or_else(|| ApiError::NotFound(format!("File '{sha_lower}' not found")))?;
+    state.ensure_accessible(&user, &file_info.classification)?;
 
     let Some(bytes) = state.filestore().get(&sha_lower).await? else {
         return Err(ApiError::NotFound(format!(
@@ -375,25 +417,27 @@ pub async fn download_file(
         if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{zip_filename}\"")) {
             resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
         }
+        attach_download_security_headers(resp.headers_mut());
         return Ok(resp);
     }
 
-    let content_type = file_info
-        .as_ref()
-        .and_then(|fi| fi.mime.as_deref())
-        .filter(|m| m.starts_with("image/"))
-        .unwrap_or("application/octet-stream");
+    let safe_inline_mime = file_info
+        .mime
+        .as_deref()
+        .filter(|m| is_safe_inline_raster_mime(m));
+    let content_type = safe_inline_mime.unwrap_or("application/octet-stream");
 
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     if let Ok(ct) = HeaderValue::from_str(content_type) {
         resp.headers_mut().insert(CONTENT_TYPE, ct);
     }
-    if !content_type.starts_with("image/") {
+    if safe_inline_mime.is_none() {
         if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
             resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
         }
     }
+    attach_download_security_headers(resp.headers_mut());
     Ok(resp)
 }
 
@@ -488,6 +532,19 @@ pub async fn disarm_file(
 ) -> ApiResult<Response> {
     let report = run_file_cdr(&state, &user, &sha256, query.name.as_deref()).await?;
 
+    // Fail closed: never serve original unsanitized bytes when CDR disallowed the file.
+    if report.supported && report.original_size > 0 && report.sanitized_bytes.is_empty() {
+        let envelope = ApiEnvelope::with_status(
+            StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+            &report,
+            format!(
+                "File '{}' was disallowed by CDR policy and cannot be downloaded",
+                report.sanitized_filename
+            ),
+        );
+        return Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(envelope)).into_response());
+    }
+
     let safe_filename = sanitize_download_name(&report.sanitized_filename);
     let disarmed_count = report.disarmed_items.len();
     let engine_header = report.engine;
@@ -515,6 +572,7 @@ pub async fn disarm_file(
         resp.headers_mut()
             .insert(HeaderName::from_static("x-gantry-cdr-disarmed-count"), val);
     }
+    attach_download_security_headers(resp.headers_mut());
 
     Ok(resp)
 }

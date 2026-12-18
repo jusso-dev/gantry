@@ -873,7 +873,7 @@ fn verify_api_key(raw_key: &str, stored_hash: &str) -> bool {
     constant_time_eq(
         candidate.as_bytes(),
         stored_hash.to_ascii_lowercase().as_bytes(),
-    ) || constant_time_eq(raw_key.as_bytes(), stored_hash.as_bytes())
+    )
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1156,6 +1156,50 @@ impl Datastore {
         Ok(out)
     }
 
+    /// Fetch parent edges filtered by caller classification against both the submission and parent file.
+    pub fn get_file_parents_accessible(
+        &self,
+        sha256: &str,
+        user_classification: &str,
+        markings: &ClassificationEngine,
+    ) -> StoreResult<Vec<SubmissionFileEdge>> {
+        let conn = self.conn()?;
+        let sha_lower = sha256.to_ascii_lowercase();
+        let mut stmt = conn.prepare(
+            "SELECT sf.sid, sf.sha256, sf.parent_sha256, sf.name, sf.depth,
+                    sf.is_supplementary, sf.result_keys_json,
+                    COALESCE(s.classification, ''), COALESCE(pf.classification, '')
+             FROM submission_files sf
+             LEFT JOIN submissions s ON s.sid = sf.sid
+             LEFT JOIN files pf ON pf.sha256 = sf.parent_sha256
+             WHERE sf.sha256 = ?1 AND sf.parent_sha256 != ''
+             ORDER BY sf.sid DESC",
+        )?;
+        let rows = stmt.query_map(params![sha_lower], |r| {
+            Ok((
+                row_to_edge(r)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (edge, sub_c12n, parent_c12n) = r?;
+            let sub_ok = sub_c12n.is_empty()
+                || markings
+                    .is_accessible(user_classification, &sub_c12n)
+                    .unwrap_or(false);
+            let parent_ok = parent_c12n.is_empty()
+                || markings
+                    .is_accessible(user_classification, &parent_c12n)
+                    .unwrap_or(false);
+            if sub_ok && parent_ok {
+                out.push(edge);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn get_file_children(&self, sha256: &str) -> StoreResult<Vec<SubmissionFileEdge>> {
         let conn = self.conn()?;
         let sha_lower = sha256.to_ascii_lowercase();
@@ -1169,6 +1213,50 @@ impl Datastore {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch child edges filtered by caller classification against both the submission and child file.
+    pub fn get_file_children_accessible(
+        &self,
+        sha256: &str,
+        user_classification: &str,
+        markings: &ClassificationEngine,
+    ) -> StoreResult<Vec<SubmissionFileEdge>> {
+        let conn = self.conn()?;
+        let sha_lower = sha256.to_ascii_lowercase();
+        let mut stmt = conn.prepare(
+            "SELECT sf.sid, sf.sha256, sf.parent_sha256, sf.name, sf.depth,
+                    sf.is_supplementary, sf.result_keys_json,
+                    COALESCE(s.classification, ''), COALESCE(cf.classification, '')
+             FROM submission_files sf
+             LEFT JOIN submissions s ON s.sid = sf.sid
+             LEFT JOIN files cf ON cf.sha256 = sf.sha256
+             WHERE sf.parent_sha256 = ?1
+             ORDER BY sf.sid DESC, sf.name ASC",
+        )?;
+        let rows = stmt.query_map(params![sha_lower], |r| {
+            Ok((
+                row_to_edge(r)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (edge, sub_c12n, child_c12n) = r?;
+            let sub_ok = sub_c12n.is_empty()
+                || markings
+                    .is_accessible(user_classification, &sub_c12n)
+                    .unwrap_or(false);
+            let child_ok = child_c12n.is_empty()
+                || markings
+                    .is_accessible(user_classification, &child_c12n)
+                    .unwrap_or(false);
+            if sub_ok && child_ok {
+                out.push(edge);
+            }
         }
         Ok(out)
     }
@@ -2568,6 +2656,16 @@ impl Datastore {
         Ok(deleted > 0)
     }
 
+    /// Revoke every active session belonging to `username` (e.g., on password change or account deactivation).
+    pub fn delete_user_sessions(&self, username: &str) -> StoreResult<u64> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM sessions WHERE username = ?1",
+            params![username],
+        )?;
+        Ok(deleted as u64)
+    }
+
     pub fn purge_expired_sessions(&self, now: DateTime<Utc>) -> StoreResult<u64> {
         let conn = self.conn()?;
         let deleted = conn.execute(
@@ -2763,7 +2861,7 @@ impl Datastore {
         let mut index_facets: BTreeMap<String, u64> = BTreeMap::new();
         let mut total = 0u64;
 
-        let cap = (offset.saturating_add(rows)).max(50);
+        let cap = (offset.saturating_add(rows)).clamp(50, 10_000);
         for schema in target_schemas {
             let res: SearchResult<serde_json::Value> =
                 match self.search_typed(schema, query, 0, cap, None, user_classification, markings)

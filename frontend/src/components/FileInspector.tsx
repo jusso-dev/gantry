@@ -402,7 +402,7 @@ export function FileInspector({
             <a
               href={fileApi.downloadUrl(sha256, 'zip', fileName ? `${fileName}.zip` : undefined)}
               className="g-btn-secondary h-8 px-2.5 text-xs"
-              title="Download password-protected ZIP (password: infected)"
+              title="Download ZIP-wrapped artifact archive"
             >
               <Archive className="w-3.5 h-3.5" />
               ZIP

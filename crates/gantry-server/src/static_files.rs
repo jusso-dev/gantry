@@ -65,9 +65,20 @@ fn serve_embedded(rel_path: &str) -> Response {
 }
 
 async fn serve_from_disk(root: &Path, rel_path: &str) -> Response {
-    if let Some(candidate) = safe_join(root, rel_path) {
-        if let Ok(bytes) = tokio::fs::read(&candidate).await {
-            return build_asset_response(rel_path, bytes);
+    if let (Ok(canon_root), Some(candidate)) = (
+        tokio::fs::canonicalize(root).await,
+        safe_join(root, rel_path),
+    ) {
+        if let Ok(canon_cand) = tokio::fs::canonicalize(&candidate).await {
+            if canon_cand.starts_with(&canon_root)
+                && tokio::fs::metadata(&canon_cand)
+                    .await
+                    .is_ok_and(|m| m.is_file())
+            {
+                if let Ok(bytes) = tokio::fs::read(&canon_cand).await {
+                    return build_asset_response(rel_path, bytes);
+                }
+            }
         }
     }
 

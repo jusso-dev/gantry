@@ -158,12 +158,26 @@ impl Alerter {
             detailed: detailed_map,
         };
 
-        let alert_id = submission
+        let candidate_alert_id = submission
             .params
             .psid
             .clone()
             .unwrap_or_else(|| submission.sid.clone());
-        let existing_alert = self.storage.db.get_alert(&alert_id)?;
+        // Prevent alert hijacking: only merge into an existing alert via `psid` if the
+        // submission has classification clearance for that alert; otherwise create a fresh alert.
+        let (alert_id, existing_alert) = match self.storage.db.get_alert(&candidate_alert_id)? {
+            Some(prev)
+                if candidate_alert_id != submission.sid
+                    && !self
+                        .storage
+                        .markings
+                        .is_accessible(&submission.classification, &prev.classification)
+                        .unwrap_or(false) =>
+            {
+                (submission.sid.clone(), None)
+            }
+            other => (candidate_alert_id, other),
+        };
         let is_update = existing_alert.is_some();
 
         let expiry_ts = if self.config.alert_ttl_days > 0 {

@@ -12,9 +12,10 @@ All REST API endpoints return the Assemblyline v4 JSON envelope (unless serving 
 ```
 
 ## Authentication
-- Session cookie `gantry_session` set by `POST /api/v4/auth/login/`
-- Or API key headers: `X-User: <username>` and `X-Apikey: <key>` (or `Authorization: Bearer <key>`)
-- Default bootstrap admin account: username `admin`, password printed on first startup (configurable via `GANTRY_ADMIN_PASSWORD`, default `gantry-admin` in dev)
+- Session cookie `gantry_session` (`HttpOnly; SameSite=Lax`, plus `Secure` over HTTPS / `GANTRY_COOKIE_SECURE=true`) set by `POST /api/v4/auth/login/`
+- Or API key headers: `X-User: <username>` and `X-Apikey: <key>` (or `Authorization: Bearer <key>`) with enforced `R` / `W` / `E` ACL scopes
+- External workers (`/api/v1/service/*`): dedicated `GANTRY_SERVICE_API_KEY` (`X-Service-Key` / `Bearer`) or Administrator credentials
+- Default bootstrap admin account: username `admin` (configurable via `GANTRY_ADMIN_PASSWORD`, default `gantry-admin` in local dev)
 - Optional `--no-auth` / `GANTRY_NO_AUTH=true` flag for single-user local lab mode (auto-authenticates as `admin`)
 
 ## Verdict / Score Thresholds
@@ -29,7 +30,7 @@ All REST API endpoints return the Assemblyline v4 JSON envelope (unless serving 
 ### Auth & Session
 - `GET  /api/v4/user/whoami/` -> `{ username, name, email, classification, roles, is_admin, is_active, settings, classification_definition, system_config, no_auth }`
 - `POST /api/v4/auth/login/` -> body `{ user, password }` -> sets session cookie, returns `{ username, privileges, session_duration }`
-- `GET  /api/v4/auth/logout/` -> clears session cookie
+- `POST /api/v4/auth/logout/` -> clears session cookie (POST-only to prevent logout CSRF)
 - `POST /api/v4/auth/apikey/` -> body `{ name, acl: ["R","W","E"] }` -> `{ apikey, name, acl }`
 - `DELETE /api/v4/auth/apikey/{name}/` -> `{ success: true }`
 
@@ -49,9 +50,18 @@ All REST API endpoints return the Assemblyline v4 JSON envelope (unless serving 
 - `GET  /api/v4/file/result/{sha256}/` -> `{ file_info: File, results: Result[], errors: Error[], heuristics, tags, childrens, parents }`
 - `GET  /api/v4/file/hex/{sha256}/` -> query `offset`, `length` (default 4096) -> `{ sha256, offset, length, total_size, hex_lines: [{ offset, hex, ascii }] }`
 - `GET  /api/v4/file/strings/{sha256}/` -> query `min_len` (default 4), `limit` (default 500) -> `{ sha256, strings: [{ offset, encoding, value }] }`
-- `GET  /api/v4/file/download/{sha256}/` -> query `encoding=raw|zip`, `name` -> raw binary bytes (or password-protected `infected` zip)
-- `GET  /api/v4/file/disarm/{sha256}/info/` -> query `name?` -> runs pure-Rust CDR (OOXML/PDF/HTML/SVG, or optional `GANTRY_DANGERZONE_CMD` pixel-CDR hook) enforcing user classification -> `CdrReport` (`{ supported, modified, engine, sanitized_filename, mime, original_size, sanitized_size, disarmed_items: [{ code, location, description, severity }] }`)
-- `GET  /api/v4/file/disarm/{sha256}/` -> query `name?` -> streams sanitized binary download with `Content-Type: <report.mime>`, `Content-Disposition: attachment; filename="<sanitized_filename>"`, `X-Gantry-CDR-Engine`, and `X-Gantry-CDR-Disarmed-Count`
+- `GET  /api/v4/file/download/{sha256}/` -> query `encoding=raw|zip`, `name` -> raw binary download (inline only for safe raster images `png`/`jpeg`/`gif`/`webp`/`bmp`, forced `attachment` + `CSP: default-src 'none'; sandbox` + `nosniff` for SVGs and binaries) or ZIP-wrapped artifact archive
+- `GET  /api/v4/file/disarm/{sha256}/info/` -> query `name?` -> runs pure-Rust CDR (PDF `lopdf`, OOXML `quick-xml`, HTML/SVG, JPEG/PNG/GIF/BMP/WebP pixel re-encode, recursive ZIP, or optional `GANTRY_DANGERZONE_CMD` hook) enforcing user classification -> `CdrReport`
+- `GET  /api/v4/file/disarm/{sha256}/` -> query `name?` -> streams sanitized binary download (`Content-Disposition: attachment`, `CSP: default-src 'none'; sandbox`, `X-Gantry-CDR-Engine`, `X-Gantry-CDR-Disarmed-Count`), or returns HTTP `422` when disallowed
+
+### Enterprise CDR Policies, Catalogue & Sync Protect (`/api/v4/cdr/...`)
+- `GET    /api/v4/cdr/catalogue/` -> immutable permanent numeric CDR Item ID catalogue (`1001..9006`)
+- `GET    /api/v4/cdr/policy/` -> list built-in (`default`, `strict`, `permissive`) and custom CDR policies (schema v1)
+- `GET    /api/v4/cdr/policy/{name}/` -> retrieve named CDR policy
+- `PUT    /api/v4/cdr/policy/{name}/` *(Admin)* -> create or update named CDR policy (41 switches + `sys` limits)
+- `DELETE /api/v4/cdr/policy/{name}/` *(Admin)* -> delete custom CDR policy (built-ins protected)
+- `POST   /api/v4/cdr/policy/{name}/reset/` *(Admin)* -> reset built-in preset to factory defaults
+- `POST   /api/v4/cdr/protect/` -> synchronous policy-driven CDR accepting `multipart/form-data` (`bin`/`file` + optional `policy`, `policy_json`, `format`, `name`) or raw body (`X-Gantry-Policy-Json` header); query `policy`, `format=json|xml|binary`, `name`; emits `X-Applied-Policy`, `X-Gantry-Result-Code`, `X-Gantry-Result-Label`, and `X-Gantry-CDR-*` headers
 - `GET  /api/v4/result/{key}/` -> `Result`
 - `GET  /api/v4/error/{key}/` -> `Error`
 - `GET  /api/v4/hash_search/{hash}/` -> `{ sha256, files: File[], badlist: Badlist[], safelist: Safelist[], submissions: Submission[] }`
@@ -117,36 +127,41 @@ All REST API endpoints return the Assemblyline v4 JSON envelope (unless serving 
 - `GET  /api/v4/user/settings/{username}/` -> `UserSettings`
 - `POST /api/v4/user/settings/{username}/` -> `{ success: true }`
 
+- `GET  /healthz` *(unauthenticated)* -> liveness probe (`{ status: "ok" }`)
+- `GET  /api/v4/openapi.json` *(unauthenticated)* -> OpenAPI 3.1.0 specification (47 paths)
 - `GET  /api/v4/system/status/` -> `{ status, version, uptime_secs, metrics, services_summary, queue_depth, storage_bytes, counts }`
+- `GET  /api/v4/system/icap/` -> live RFC 3507 ICAP gateway status and counters
 - `GET  /api/v4/system/classification/` -> `ClassificationDefinition`
 - `GET  /api/v4/help/configuration/` -> system configuration & UI constants
 
 ### SIEM / Sentinel / Elastic Output Sinks (`/api/v4/system/sinks/...`)
-- `GET    /api/v4/system/sinks/` -> `SinkStatus[]` (`{ id, name, kind, target, min_score, enabled, sent_count, error_count, last_sent, last_error }`; credentials redacted)
-- `POST   /api/v4/system/sinks/` *(Admin)* -> body `{ name, kind: "cef_syslog"|"sentinel_webhook"|"elastic_ecs"|"generic_webhook", target, min_score?, enabled?, host?, port?, protocol?, url?, bearer_token?, index?, ndjson_path?, api_key?, secret_header? }` -> `SinkStatus`
+- `GET    /api/v4/system/sinks/` *(Admin)* -> `SinkStatus[]` (credentials and URL query strings redacted)
+- `POST   /api/v4/system/sinks/` *(Admin)* -> body `{ name, kind: "cef_syslog"|"sentinel_webhook"|"elastic_ecs"|"generic_webhook", target, min_score?, enabled?, host?, port?, protocol?, url?, bearer_token?, index?, ndjson_path?, api_key?, secret_header? }` -> `SinkStatus` (`ndjson_path` confined to `GANTRY_DATA_DIR`; cloud-metadata URLs blocked)
 - `DELETE /api/v4/system/sinks/{id}/` *(Admin)* -> `{ success: true }`
 - `POST   /api/v4/system/sinks/{id}/test/` *(Admin)* -> dispatches synthetic test event -> `{ success: true, message }`
 
-### External Service Worker API (`/api/v1/service/...`)
-- `PUT  /api/v1/service/register/` -> register external service manifest
+### External Service Worker API (`/api/v1/service/...` — `WorkerAuth`: `GANTRY_SERVICE_API_KEY` or Admin)
+- `PUT  /api/v1/service/register/` -> register external service manifest (native service name collisions rejected)
 - `GET  /api/v1/service/task/` -> poll next service task
-- `GET  /api/v1/service/file/{sha256}/` -> download file blob
+- `GET  /api/v1/service/file/{sha256}/` -> download file blob (strict 64-hex SHA-256)
 - `POST /api/v1/service/task/` -> submit result or error
 - `PUT  /api/v1/service/file/{sha256}/` -> upload extracted/supplementary file
 
 ### Built-in MCP Server (`/api/v4/mcp`)
-- `POST /api/v4/mcp` -> JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) exposing **14 tools** with full auth and TLP classification enforcement:
+- `POST /api/v4/mcp` -> JSON-RPC 2.0 (`initialize`, `tools/list`, `tools/call`) exposing **17 tools** with full auth, API key ACLs, and TLP classification enforcement:
   - `search_submissions`, `search_alerts`, `get_submission`, `get_submission_summary`
-  - `get_file_info`, `hash_lookup`, `submit_content`, `disarm_file`
-  - `triage_alert`, `list_services`, `list_sinks`, `search_signatures`
+  - `get_file_info`, `hash_lookup`, `submit_content`, `disarm_file`, `protect_file`
+  - `list_cdr_policies`, `get_cdr_catalogue`
+  - `triage_alert`, `list_services`, `list_sinks` *(Admin)*, `search_signatures`
   - `add_badlist`, `add_safelist`
 
-## External Engine, CDR & SIEM Environment Variables
-- **External Analyzers** (gracefully skipped when unset; `MetaDefender`, `VirusTotal`, and `CapeSandbox` enforce a `TLP:RED` outbound block):
+## Server, ICAP, External Engine, CDR & SIEM Environment Variables
+- **Security & ICAP:** `GANTRY_CORS_ORIGINS` (comma-separated allowed origins; default same-origin only), `GANTRY_SERVICE_API_KEY` (dedicated `/api/v1/service/*` worker secret), `GANTRY_COOKIE_SECURE` (`true` forces `Secure` cookies), `GANTRY_ICAP_BIND` (e.g., `0.0.0.0:1344`), `GANTRY_ICAP_POLICY` (default `default`)
+- **External Analyzers** (gracefully skipped when unset; `MetaDefender`, `VirusTotal`, and `CapeSandbox` block `TLP:AMBER+STRICT` and `TLP:RED` outbound):
   - `GANTRY_CLAMD_ADDR` (alias `CLAMD_ADDR`), `GANTRY_METADEFENDER_API_KEY` (`GANTRY_METADEFENDER_URL`), `GANTRY_VT_API_KEY` (`GANTRY_VT_URL`), `GANTRY_CAPE_URL` (`GANTRY_CAPE_TOKEN`)
 - **CDR Pixel Hook:** `GANTRY_DANGERZONE_CMD` (optional Dangerzone CLI executable/wrapper path)
-- **SIEM Output Sinks** (auto-loaded on startup; `GANTRY_SIEM_MIN_SCORE` default `0`):
-  - `GANTRY_SYSLOG_ADDR` (`[udp|tcp]://host:port`), `GANTRY_SENTINEL_WEBHOOK_URL` (`GANTRY_SENTINEL_TOKEN`), `GANTRY_ELASTIC_URL` / `GANTRY_ELASTIC_NDJSON_PATH` (`GANTRY_ELASTIC_INDEX`, `GANTRY_ELASTIC_API_KEY`), `GANTRY_WEBHOOK_URL` (`GANTRY_WEBHOOK_SECRET`)
+- **SIEM Output Sinks** (auto-loaded on startup; `GANTRY_SIEM_MIN_SCORE` default `0`; `TLP:AMBER+STRICT`/`TLP:RED` blocked outbound unless `GANTRY_SIEM_ALLOW_RESTRICTED=true`):
+  - `GANTRY_SYSLOG_ADDR` (`[udp|tcp]://host:port`), `GANTRY_SENTINEL_WEBHOOK_URL` (`GANTRY_SENTINEL_TOKEN`), `GANTRY_ELASTIC_URL` / `GANTRY_ELASTIC_NDJSON_PATH` (`GANTRY_ELASTIC_INDEX`, `GANTRY_ELASTIC_API_KEY`), `GANTRY_WEBHOOK_URL` (`GANTRY_WEBHOOK_SECRET`), `GANTRY_SINK_HOSTNAME`
 
 ## WebSockets (`/api/v4/ws/...`)
 - `GET /api/v4/ws/submission/{sid}` -> streams JSON events for one submission:

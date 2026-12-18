@@ -134,6 +134,10 @@ pub async fn create_workflow(
         .map(str::to_string)
         .unwrap_or_else(|| format!("wf-{}", Uuid::new_v4().simple()));
 
+    if let Some(existing) = state.db().get_workflow(&workflow_id)? {
+        state.ensure_accessible(&user, &existing.classification)?;
+    }
+
     let now = Utc::now();
     let wf = Workflow {
         workflow_id: workflow_id.clone(),
@@ -242,7 +246,9 @@ pub async fn run_workflow(
         .ok_or_else(|| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
     state.ensure_accessible(&user, &wf.classification)?;
 
-    let (matched, updated) = state.engine.run_workflow_retroactive(&id)?;
+    let (matched, updated) = state
+        .engine
+        .run_workflow_retroactive_as(&id, Some(&user.classification))?;
     ok(json!({
         "matched": matched,
         "updated": updated,

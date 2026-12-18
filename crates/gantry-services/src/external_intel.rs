@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
 use std::time::Duration;
 
+use anyhow::{anyhow, bail};
 use async_trait::async_trait;
+use gantry_markings::ClassificationEngine;
 use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
@@ -13,34 +17,141 @@ use crate::sdk::{
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HTTP_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+/// Classification level threshold (`TLP:AMBER+STRICT` = 125, `TLP:RED` = 130) at or above
+/// which outbound transmission to external services is forbidden.
+const OUTBOUND_BLOCK_LEVEL: i32 = 125;
 
-/// Returns `true` when the classification string contains `TLP:RED` (case-insensitive),
-/// forbidding outbound transmission of hashes or payloads to external threat-intel services.
+/// Returns `true` when the classification is at or above `TLP:AMBER+STRICT` (level >= 125,
+/// covering `TLP:AMBER+STRICT`, `TLP:A+S`, `TLP:RED`, `TLP:R`, `RESTRICTED`), OR when
+/// the classification string fails to parse (fail-closed).
 pub fn is_tlp_red(classification: &str) -> bool {
-    classification.to_ascii_uppercase().contains("TLP:RED")
+    static ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(ClassificationEngine::default);
+    match engine.parts(classification) {
+        Ok(parts) => parts.level >= OUTBOUND_BLOCK_LEVEL,
+        Err(_) => true,
+    }
 }
 
 fn tlp_red_blocked_output(service_name: &str, classification: &str) -> ServiceOutput {
     let mut out = ResultBuilder::new();
     let sec = SectionBuilder::new(format!(
-        "{service_name}: Outbound Lookup Blocked (TLP:RED Guardrail)"
+        "{service_name}: Outbound Lookup Blocked (TLP:RED / TLP:AMBER+STRICT Guardrail)"
     ))
     .text(format!(
-        "Skipped outbound request because file classification '{classification}' contains TLP:RED."
+        "Skipped outbound request because file classification '{classification}' is restricted (>= TLP:AMBER+STRICT) or unparseable."
     ));
     out.add_section(sec);
     out.build()
 }
 
-fn build_http_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
-    if base_url.starts_with("http://127.0.0.1")
-        || base_url.starts_with("http://localhost")
-        || base_url.starts_with("http://[::1]")
+fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4 == Ipv4Addr::new(169, 254, 169, 254)
+                || v4 == Ipv4Addr::new(100, 100, 100, 200)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_metadata_ip(IpAddr::V4(mapped));
+            }
+            v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+    }
+}
+
+/// Validate that an external service base URL uses `http://` or `https://` and does not
+/// target cloud instance metadata endpoints.
+pub(crate) fn validate_external_url(raw_url: &str) -> anyhow::Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw_url)
+        .map_err(|e| anyhow!("invalid external service URL '{raw_url}': {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => bail!("unsupported URL scheme '{other}' for external service"),
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("external service URL is missing a host"))?;
+    let host_clean = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host_clean.is_empty() {
+        bail!("external service URL host is empty");
+    }
+    if matches!(
+        host_clean.as_str(),
+        "169.254.169.254"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "100.100.100.200"
+            | "fd00:ec2::254"
+    ) || host_clean.ends_with(".metadata.google.internal")
     {
+        bail!("external service URL targets blocked cloud metadata host '{host}'");
+    }
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        if is_blocked_metadata_ip(ip) {
+            bail!("external service URL targets blocked metadata IP '{ip}'");
+        }
+    }
+    Ok(parsed)
+}
+
+fn build_http_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
+    let parsed = validate_external_url(base_url)?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    let is_loopback = parsed
+        .host_str()
+        .map(|h| {
+            let clean = h.trim_start_matches('[').trim_end_matches(']');
+            clean.eq_ignore_ascii_case("localhost")
+                || clean
+                    .parse::<IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if is_loopback {
         builder = builder.no_proxy();
     }
     Ok(builder.build()?)
+}
+
+async fn read_json_bounded(mut resp: reqwest::Response) -> Option<Value> {
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_HTTP_RESPONSE_BYTES as u64 {
+            tracing::warn!(
+                content_length = cl,
+                limit = MAX_HTTP_RESPONSE_BYTES,
+                "External intel HTTP response exceeded size cap"
+            );
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+                    tracing::warn!(
+                        limit = MAX_HTTP_RESPONSE_BYTES,
+                        "External intel HTTP response body exceeded size cap while streaming"
+                    );
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    serde_json::from_slice(&buf).ok()
 }
 
 fn non_empty_env(keys: &[&str]) -> Option<String> {
@@ -99,12 +210,25 @@ impl MetaDefenderService {
                 return Some(k.trim().to_string());
             }
         }
+        if let Some(k) =
+            non_empty_env(&["GANTRY_METADEFENDER_API_KEY", "GANTRY_METADEFENDER_APIKEY"])
+        {
+            return Some(k);
+        }
         if let Some(k) = req.param_str("api_key") {
             if !k.trim().is_empty() {
                 return Some(k.trim().to_string());
             }
         }
-        non_empty_env(&["GANTRY_METADEFENDER_API_KEY", "GANTRY_METADEFENDER_APIKEY"])
+        None
+    }
+
+    fn has_server_api_key(&self) -> bool {
+        self.api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+            || non_empty_env(&["GANTRY_METADEFENDER_API_KEY", "GANTRY_METADEFENDER_APIKEY"])
+                .is_some()
     }
 
     fn resolve_base_url(&self, req: &ServiceRequest) -> String {
@@ -113,14 +237,17 @@ impl MetaDefenderService {
                 return u.trim().trim_end_matches('/').to_string();
             }
         }
-        if let Some(u) = req.param_str("base_url") {
-            if !u.trim().is_empty() {
-                return u.trim().trim_end_matches('/').to_string();
+        if let Some(u) = non_empty_env(&["GANTRY_METADEFENDER_URL"]) {
+            return u.trim_end_matches('/').to_string();
+        }
+        if !self.has_server_api_key() {
+            if let Some(u) = req.param_str("base_url") {
+                if !u.trim().is_empty() {
+                    return u.trim().trim_end_matches('/').to_string();
+                }
             }
         }
-        non_empty_env(&["GANTRY_METADEFENDER_URL"])
-            .map(|u| u.trim_end_matches('/').to_string())
-            .unwrap_or_else(|| MD_DEFAULT_BASE_URL.to_string())
+        MD_DEFAULT_BASE_URL.to_string()
     }
 }
 
@@ -204,7 +331,7 @@ impl GantryService for MetaDefenderService {
             return Ok(ServiceOutput::default());
         }
 
-        let Ok(body) = resp.json::<Value>().await else {
+        let Some(body) = read_json_bounded(resp).await else {
             return Ok(ServiceOutput::default());
         };
 
@@ -344,12 +471,22 @@ impl VirusTotalService {
                 return Some(k.trim().to_string());
             }
         }
+        if let Some(k) = non_empty_env(&["GANTRY_VT_API_KEY", "GANTRY_VT_APIKEY"]) {
+            return Some(k);
+        }
         if let Some(k) = req.param_str("api_key") {
             if !k.trim().is_empty() {
                 return Some(k.trim().to_string());
             }
         }
-        non_empty_env(&["GANTRY_VT_API_KEY", "GANTRY_VT_APIKEY"])
+        None
+    }
+
+    fn has_server_api_key(&self) -> bool {
+        self.api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+            || non_empty_env(&["GANTRY_VT_API_KEY", "GANTRY_VT_APIKEY"]).is_some()
     }
 
     fn resolve_base_url(&self, req: &ServiceRequest) -> String {
@@ -358,14 +495,17 @@ impl VirusTotalService {
                 return u.trim().trim_end_matches('/').to_string();
             }
         }
-        if let Some(u) = req.param_str("base_url") {
-            if !u.trim().is_empty() {
-                return u.trim().trim_end_matches('/').to_string();
+        if let Some(u) = non_empty_env(&["GANTRY_VT_URL"]) {
+            return u.trim_end_matches('/').to_string();
+        }
+        if !self.has_server_api_key() {
+            if let Some(u) = req.param_str("base_url") {
+                if !u.trim().is_empty() {
+                    return u.trim().trim_end_matches('/').to_string();
+                }
             }
         }
-        non_empty_env(&["GANTRY_VT_URL"])
-            .map(|u| u.trim_end_matches('/').to_string())
-            .unwrap_or_else(|| VT_DEFAULT_BASE_URL.to_string())
+        VT_DEFAULT_BASE_URL.to_string()
     }
 }
 
@@ -449,7 +589,7 @@ impl GantryService for VirusTotalService {
             return Ok(ServiceOutput::default());
         }
 
-        let Ok(body) = resp.json::<Value>().await else {
+        let Some(body) = read_json_bounded(resp).await else {
             return Ok(ServiceOutput::default());
         };
 
@@ -616,18 +756,28 @@ impl CapeSandboxService {
         }
     }
 
+    fn has_server_token(&self) -> bool {
+        self.token.as_deref().is_some_and(|t| !t.trim().is_empty())
+            || non_empty_env(&["GANTRY_CAPE_TOKEN"]).is_some()
+    }
+
     fn resolve_url(&self, req: &ServiceRequest) -> Option<String> {
         if let Some(ref u) = self.url {
             if !u.trim().is_empty() {
                 return Some(u.trim().trim_end_matches('/').to_string());
             }
         }
-        if let Some(u) = req.param_str("url") {
-            if !u.trim().is_empty() {
-                return Some(u.trim().trim_end_matches('/').to_string());
+        if let Some(u) = non_empty_env(&["GANTRY_CAPE_URL"]) {
+            return Some(u.trim_end_matches('/').to_string());
+        }
+        if !self.has_server_token() {
+            if let Some(u) = req.param_str("url") {
+                if !u.trim().is_empty() {
+                    return Some(u.trim().trim_end_matches('/').to_string());
+                }
             }
         }
-        non_empty_env(&["GANTRY_CAPE_URL"]).map(|u| u.trim_end_matches('/').to_string())
+        None
     }
 
     fn resolve_token(&self, req: &ServiceRequest) -> Option<String> {
@@ -636,12 +786,15 @@ impl CapeSandboxService {
                 return Some(t.trim().to_string());
             }
         }
+        if let Some(t) = non_empty_env(&["GANTRY_CAPE_TOKEN"]) {
+            return Some(t);
+        }
         if let Some(t) = req.param_str("token") {
             if !t.trim().is_empty() {
                 return Some(t.trim().to_string());
             }
         }
-        non_empty_env(&["GANTRY_CAPE_TOKEN"])
+        None
     }
 
     fn resolve_submit_on_miss(&self, req: &ServiceRequest) -> bool {
@@ -912,10 +1065,8 @@ impl GantryService for CapeSandboxService {
         };
 
         let task_id = if search_resp.status().is_success() {
-            search_resp
-                .json::<Value>()
+            read_json_bounded(search_resp)
                 .await
-                .ok()
                 .and_then(|v| extract_cape_task_id_from_search(&v))
         } else {
             None
@@ -936,7 +1087,7 @@ impl GantryService for CapeSandboxService {
                     .await
                 {
                     if r.status().is_success() {
-                        if let Ok(v) = r.json::<Value>().await {
+                        if let Some(v) = read_json_bounded(r).await {
                             if let Some(new_id) = extract_cape_task_id_from_create(&v) {
                                 let mut kv = BTreeMap::new();
                                 kv.insert("status", serde_json::json!("submitted"));
@@ -982,7 +1133,7 @@ impl GantryService for CapeSandboxService {
             return Ok(ServiceOutput::default());
         }
 
-        let Ok(report) = report_resp.json::<Value>().await else {
+        let Some(report) = read_json_bounded(report_resp).await else {
             return Ok(ServiceOutput::default());
         };
 
@@ -1154,5 +1305,59 @@ impl GantryService for CapeSandboxService {
         }
 
         Ok(out.build())
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn tlp_classification_blocks_amber_strict_red_aliases_and_invalid_fail_closed() {
+        // Allowed (< level 125)
+        assert!(!is_tlp_red("TLP:CLEAR"));
+        assert!(!is_tlp_red("TLP:C"));
+        assert!(!is_tlp_red("UNRESTRICTED"));
+        assert!(!is_tlp_red("TLP:GREEN"));
+        assert!(!is_tlp_red("TLP:G"));
+        assert!(!is_tlp_red("TLP:AMBER"));
+        assert!(!is_tlp_red("TLP:A"));
+
+        // Blocked (>= level 125)
+        assert!(is_tlp_red("TLP:AMBER+STRICT"));
+        assert!(is_tlp_red("TLP:A+S"));
+        assert!(is_tlp_red("TLP:AMBER_STRICT"));
+        assert!(is_tlp_red("TLP:RED"));
+        assert!(is_tlp_red("TLP:R"));
+        assert!(is_tlp_red("RESTRICTED"));
+        assert!(is_tlp_red("tlp:r"));
+
+        // Fail-closed on unparseable / empty / spoofed classification
+        assert!(is_tlp_red(""));
+        assert!(is_tlp_red("UNKNOWN_CLASSIFICATION"));
+        assert!(is_tlp_red("INVALID"));
+    }
+
+    #[test]
+    fn external_url_validation_blocks_bad_schemes_and_cloud_metadata_hosts() {
+        assert!(validate_external_url("https://api.metadefender.com").is_ok());
+        assert!(validate_external_url("http://127.0.0.1:8080").is_ok());
+
+        // Bad schemes
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("ftp://example.com/a").is_err());
+        assert!(validate_external_url("gopher://127.0.0.1:6379/_INFO").is_err());
+
+        // Cloud metadata endpoints
+        assert!(validate_external_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(
+            validate_external_url("http://metadata.google.internal/computeMetadata/v1/").is_err()
+        );
+        assert!(
+            validate_external_url("http://metadata.google.internal./computeMetadata/v1/").is_err()
+        );
+        assert!(validate_external_url("http://100.100.100.200/latest/meta-data/").is_err());
+        assert!(validate_external_url("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_external_url("http://[fd00:ec2::254]/").is_err());
     }
 }

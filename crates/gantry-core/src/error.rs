@@ -14,6 +14,9 @@ pub enum CoreError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    #[error("classification access denied: {0}")]
+    ClassificationDenied(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 

@@ -663,10 +663,17 @@ impl Dispatcher {
         let params_hash = hash_params(tool_version.as_deref(), &cache_hash_map);
 
         // Result cache check (unless ignore_cache or service.disable_cache).
+        // Only reuse a cached result if its classification is accessible at the current submission's clearance
+        // so higher-classified cached findings never leak into lower-classified submissions.
         if !params.ignore_cache && !spec.disable_cache {
             let candidate_key = result_cache_key(sha256, &spec.name, &spec.version, &params_hash);
             if let Ok(Some(cached)) = self.storage.db.get_result(&candidate_key) {
-                if self.verify_cached_result_integrity(&cached).await {
+                let c12n_ok = self
+                    .storage
+                    .markings
+                    .is_accessible(&params.classification, &cached.classification)
+                    .unwrap_or(false);
+                if c12n_ok && self.verify_cached_result_integrity(&cached).await {
                     debug!(
                         sid,
                         sha256,
@@ -1134,9 +1141,21 @@ impl Dispatcher {
             let mut tags: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut seen_hits = HashSet::new();
 
+            let mut max_badlist_c12n: Option<String> = None;
+
             for (tag_type, value, m) in badlist_tag_hits {
                 if !seen_hits.insert((tag_type.clone(), value.clone())) {
                     continue;
+                }
+                if !m.classification.is_empty() {
+                    max_badlist_c12n = Some(match max_badlist_c12n {
+                        Some(prev) => self
+                            .storage
+                            .markings
+                            .max_classification(&prev, &m.classification)
+                            .unwrap_or(prev),
+                        None => m.classification.clone(),
+                    });
                 }
                 sigs.insert(format!("badlist.tag.{}", m.id), 1);
                 rows.push(serde_json::json!({
@@ -1154,6 +1173,9 @@ impl Dispatcher {
 
             if !rows.is_empty() {
                 let mut sec = ResultSection::new("Badlisted IOC Tag Matched");
+                if let Some(c12n) = max_badlist_c12n {
+                    sec.classification = c12n;
+                }
                 sec.body_format = BodyFormat::Table;
                 sec.body = serde_json::to_string(&rows).ok();
                 sec.tags = tags;
@@ -1344,7 +1366,13 @@ impl Dispatcher {
             .filter(|(_, e)| self.is_accessible(&e.classification, user_classification))
             .collect();
 
-        let file_tree = self.build_file_tree_from_loaded(&submission, &edges, &files, &results);
+        let file_tree = self.build_file_tree_from_loaded(
+            &submission,
+            &edges,
+            &files,
+            &results,
+            user_classification.is_some(),
+        );
         let summary = self.build_summary_from_loaded(&submission, &results, user_classification);
 
         Ok(Some(SubmissionFull {
@@ -1392,7 +1420,13 @@ impl Dispatcher {
             .filter(|(_, r)| self.is_accessible(&r.classification, user_classification))
             .collect();
 
-        Ok(self.build_file_tree_from_loaded(&submission, &edges, &files, &results))
+        Ok(self.build_file_tree_from_loaded(
+            &submission,
+            &edges,
+            &files,
+            &results,
+            user_classification.is_some(),
+        ))
     }
 
     /// Build the aggregated `SubmissionSummary` (heuristics, ATT&CK matrix, tags,
@@ -1415,6 +1449,7 @@ impl Dispatcher {
         edges: &[SubmissionFileEdge],
         files: &BTreeMap<String, FileInfo>,
         results: &BTreeMap<String, AnalysisResult>,
+        filter_by_accessible_files: bool,
     ) -> Vec<FileTreeNode> {
         // Compute per-file score by summing all accessible results for that sha256.
         let mut file_scores: HashMap<String, i32> = HashMap::new();
@@ -1424,7 +1459,7 @@ impl Dispatcher {
             *entry = entry.saturating_add(res.score);
         }
 
-        // Group child edges by parent_sha256.
+        // Group child edges by parent_sha256, omitting children filtered out by classification.
         let mut children_by_parent: HashMap<String, Vec<ChildEdgeGroup>> = HashMap::new();
         for edge in edges {
             let Some(ref parent_raw) = edge.parent_sha256 else {
@@ -1432,6 +1467,9 @@ impl Dispatcher {
             };
             let parent = parent_raw.to_ascii_lowercase();
             let child = edge.sha256.to_ascii_lowercase();
+            if filter_by_accessible_files && !files.contains_key(&child) {
+                continue;
+            }
             let list = children_by_parent.entry(parent).or_default();
             if let Some(existing) = list.iter_mut().find(|g| g.sha256 == child) {
                 if !existing.names.contains(&edge.name) {
@@ -1807,6 +1845,26 @@ fn matches_service_selector(selectors: &[String], spec: &ServiceSpec) -> bool {
     })
 }
 
+/// Service configuration keys that control outbound endpoints, credentials, or
+/// external sample upload behavior and must NEVER be overridden by untrusted submission params.
+const RESTRICTED_SERVICE_PARAM_KEYS: &[&str] = &[
+    "base_url",
+    "url",
+    "addr",
+    "endpoint",
+    "host",
+    "port",
+    "api_key",
+    "apikey",
+    "token",
+    "bearer_token",
+    "secret",
+    "secret_header",
+    "password",
+    "submit_on_miss",
+    "dangerzone_cmd",
+];
+
 fn build_effective_service_params(
     spec: &ServiceSpec,
     params: &SubmissionParams,
@@ -1825,6 +1883,15 @@ fn build_effective_service_params(
     }
     if let Some(overrides) = params.service_spec.get(&spec.name) {
         for (k, v) in overrides {
+            let lower = k.trim().to_ascii_lowercase();
+            if RESTRICTED_SERVICE_PARAM_KEYS.contains(&lower.as_str()) {
+                warn!(
+                    service = %spec.name,
+                    param = %k,
+                    "blocked user-supplied override for restricted service parameter"
+                );
+                continue;
+            }
             map.insert(k.clone(), v.clone());
         }
     }

@@ -797,8 +797,17 @@ impl ClassificationEngine {
                     continue;
                 }
 
-                // 5. Dynamic group fallback when enabled
+                // 5. Dynamic group fallback when enabled (never accept reserved sentinels)
                 if self.definition.dynamic_groups {
+                    if token == EMPTY_GROUP
+                        || token == INVALID_CLASSIFICATION
+                        || token.chars().any(|c| c.is_control())
+                    {
+                        return Err(MarkingsError::InvalidClassification(format!(
+                            "reserved or invalid dynamic group token '{}' in '{}'",
+                            token, raw
+                        )));
+                    }
                     group_set.insert(token.to_string());
                     continue;
                 }
@@ -880,6 +889,12 @@ impl ClassificationEngine {
             return Ok(());
         }
         if self.definition.dynamic_groups {
+            if token == EMPTY_GROUP
+                || token == INVALID_CLASSIFICATION
+                || token.chars().any(|c| c.is_control())
+            {
+                return Err(MarkingsError::InvalidGroup(token.to_string()));
+            }
             group_set.insert(token.to_string());
             return Ok(());
         }

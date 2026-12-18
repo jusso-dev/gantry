@@ -1,0 +1,22 @@
+# Git & editor metadata
+.git
+.gitignore
+.hallmark
+.DS_Store
+
+# Rust build artifacts & local data
+target/
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend local builds & host node_modules (prevent OS/arch contamination)
+frontend/node_modules/
+frontend/dist/
+
+# Large documentation & screenshot assets not embedded in binary
+docs/
+README.md
+CONTRIBUTING.md
+design.md

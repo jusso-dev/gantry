@@ -143,7 +143,7 @@ export const authApi = {
       method: 'POST',
       body: { user, password },
     }),
-  logout: () => apiRequest<unknown>('/api/v4/auth/logout/'),
+  logout: () => apiRequest<unknown>('/api/v4/auth/logout/', { method: 'POST' }),
   createApiKey: (name: string, acl: string[]) =>
     apiRequest<{ apikey: string; name: string; acl: string[] }>('/api/v4/auth/apikey/', {
       method: 'POST',

@@ -201,51 +201,35 @@ pub(crate) fn protect_image(
             }
         }
         Err(_) => {
-            // For GIF/BMP/WebP (where structural inspection doesn't validate compressed bitstream),
-            // if pixel decoding fails, reject as corrupt. For JPEG/PNG, allow structurally-valid
-            // stripped output (preserves compatibility with synthetic minimal marker/chunk fixtures).
-            match format {
-                SupportedImageFormat::Jpeg | SupportedImageFormat::Png => {
-                    if collector.modified {
-                        stripped_structural
-                    } else {
-                        None
-                    }
-                }
-                SupportedImageFormat::Gif
-                | SupportedImageFormat::Bmp
-                | SupportedImageFormat::WebP => {
-                    collector.record_issue(
-                        4004,
-                        "IMG-CORRUPT",
-                        "image.structure",
-                        format.mime(),
-                        format!("Corrupt or undecodable {} image bitstream", format.mime()),
-                        "high",
-                        ProcessingResultCode::Rejected,
-                    );
-                    return (
-                        collector.into_report(
-                            CdrOutcome::Disallowed,
-                            policy,
-                            "image-cdr",
-                            file_type,
-                            original_filename,
-                            safe_name.to_string(),
-                            format.mime().to_string(),
-                            bytes.len(),
-                            0,
-                            original_sha256,
-                            String::new(),
-                            detection_method,
-                            started,
-                            Vec::new(),
-                            None,
-                        ),
-                        None,
-                    );
-                }
-            }
+            collector.record_issue(
+                4004,
+                "IMG-CORRUPT",
+                "image.structure",
+                format.mime(),
+                format!("Corrupt or undecodable {} image bitstream", format.mime()),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "image-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    format.mime().to_string(),
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    detection_method,
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
         }
     };
 
@@ -361,6 +345,7 @@ fn inspect_and_strip_jpeg(
     out.extend_from_slice(&[0xFF, 0xD8]);
     let mut pos = 2usize;
     let mut saw_eoi = false;
+    let mut saw_valid_jfif_app0 = false;
     let mut segment_count = 1usize;
 
     while pos < bytes.len() {
@@ -443,6 +428,33 @@ fn inspect_and_strip_jpeg(
 
         let seg_data = &bytes[pos..pos + seg_len];
         pos += seg_len;
+
+        // Flag non-standard or duplicate JPEG APP0 segments (e.g. extra APP0, JFXX, thumbnails)
+        if marker == 0xE0 {
+            let is_standard_jfif = !saw_valid_jfif_app0
+                && seg_data.len() == 16
+                && &seg_data[2..7] == b"JFIF\0"
+                && seg_data[14] == 0
+                && seg_data[15] == 0;
+            if is_standard_jfif {
+                saw_valid_jfif_app0 = true;
+            } else {
+                let strip = collector.apply(
+                    policy.image.metadata,
+                    4001,
+                    "IMG-METADATA",
+                    "image.metadata",
+                    "jpeg/APP0",
+                    format!("Non-standard or extra JPEG APP0 segment ({seg_len} bytes)"),
+                    "medium",
+                );
+                if !strip && policy.image.metadata == PolicyAction::Allow {
+                    out.extend_from_slice(&[0xFF, marker]);
+                    out.extend_from_slice(seg_data);
+                }
+                continue;
+            }
+        }
 
         if (0xE1..=0xEF).contains(&marker) || marker == 0xFE {
             let (code, loc, desc, risk) = if marker == 0xE1 {
@@ -812,6 +824,7 @@ fn inspect_and_strip_gif(
     }
     out.extend_from_slice(&bytes[..pos]);
     let mut blocks = 1usize;
+    let mut saw_trailer = false;
 
     while pos < bytes.len() {
         let intro = bytes[pos];
@@ -819,6 +832,7 @@ fn inspect_and_strip_gif(
         match intro {
             0x3B => {
                 // Trailer
+                saw_trailer = true;
                 out.push(0x3B);
                 pos += 1;
                 if pos < bytes.len() {
@@ -858,11 +872,13 @@ fn inspect_and_strip_gif(
                     pos = pos.saturating_add(sub_len).min(bytes.len());
                 }
                 let ext_slice = &bytes[ext_start..pos];
-                // 0xFE = Comment Extension, 0xFF = Application Extension (e.g. XMP; keep NETSCAPE2.0 animation loop)
-                let is_netscape = label == 0xFF
-                    && ext_slice.len() >= 14
-                    && (&ext_slice[3..14] == b"NETSCAPE2.0" || &ext_slice[3..14] == b"ANIMEXTS1.0");
-                if label == 0xFE || (label == 0xFF && !is_netscape) {
+                // Flag Comment (0xFE), PlainText (0x01), and Application (0xFF) extensions
+                if matches!(label, 0xFE | 0x01 | 0xFF) {
+                    let ext_kind = match label {
+                        0xFE => "Comment",
+                        0x01 => "PlainText",
+                        _ => "Application",
+                    };
                     let strip = collector.apply(
                         policy.image.metadata,
                         4001,
@@ -870,7 +886,7 @@ fn inspect_and_strip_gif(
                         "image.metadata",
                         format!("gif/ext:0x{label:02X}"),
                         format!(
-                            "GIF metadata/comment extension block ({} bytes)",
+                            "GIF {ext_kind} extension block (0x{label:02X}, {} bytes)",
                             ext_slice.len()
                         ),
                         "medium",
@@ -919,6 +935,18 @@ fn inspect_and_strip_gif(
     }
 
     collector.object_count = blocks;
+    if !saw_trailer && !collector.disallowed {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "gif/eof",
+            "Truncated GIF file: missing trailer (0x3B)",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
     if collector.modified {
         Some(out)
     } else {
@@ -945,9 +973,95 @@ fn inspect_and_strip_bmp(
     }
 
     let declared_size = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+    let bf_off_bits = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
+    let bi_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
     collector.object_count = 2;
 
-    if declared_size >= 26 && declared_size < bytes.len() {
+    let mut flagged_trailing = false;
+    let mut truncated_slice: Option<Vec<u8>> = None;
+
+    // 1. Detect hidden gap between BMP header/palette and pixel data (`bfOffBits`)
+    if bytes.len() >= 54 && bi_size >= 40 {
+        let bpp = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+        let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+        let clr_used = u32::from_le_bytes([bytes[46], bytes[47], bytes[48], bytes[49]]) as usize;
+        let palette_entries = if clr_used > 0 {
+            clr_used
+        } else if bpp <= 8 {
+            1usize << bpp
+        } else {
+            0
+        };
+        let masks_bytes = if bi_size == 40 && (compression == 3 || compression == 6) {
+            if compression == 6 {
+                16
+            } else {
+                12
+            }
+        } else {
+            0
+        };
+        let expected_hdr_end = 14usize
+            .saturating_add(bi_size)
+            .saturating_add(masks_bytes)
+            .saturating_add(palette_entries.saturating_mul(4));
+        if bf_off_bits > expected_hdr_end {
+            let gap = bf_off_bits - expected_hdr_end;
+            let _ = collector.apply(
+                policy.image.trailing_data,
+                4002,
+                "IMG-TRAILING",
+                "image.trailing_data",
+                format!("bmp/gap:0x{expected_hdr_end:x}"),
+                format!("Hidden BMP header-to-pixel gap ({gap} byte(s)) before pixel array"),
+                "high",
+            );
+        }
+
+        // 2. Detect inflated `bfSize` or trailing bytes beyond the uncompressed pixel array
+        if matches!(compression, 0 | 3 | 6) && bpp > 0 {
+            let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]])
+                .unsigned_abs() as usize;
+            let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]])
+                .unsigned_abs() as usize;
+            if width > 0
+                && height > 0
+                && width <= MAX_IMAGE_DIM as usize
+                && height <= MAX_IMAGE_DIM as usize
+            {
+                let row_stride =
+                    (width.saturating_mul(bpp).saturating_add(31) / 32).saturating_mul(4);
+                let expected_end = bf_off_bits.saturating_add(row_stride.saturating_mul(height));
+                if bytes.len() > expected_end
+                    || declared_size > expected_end
+                    || declared_size > bytes.len()
+                {
+                    flagged_trailing = true;
+                    let extra = bytes
+                        .len()
+                        .saturating_sub(expected_end)
+                        .max(declared_size.saturating_sub(expected_end));
+                    let strip = collector.apply(
+                        policy.image.trailing_data,
+                        4002,
+                        "IMG-TRAILING",
+                        "image.trailing_data",
+                        format!("bmp/offset:0x{expected_end:x}"),
+                        format!(
+                            "Inflated BMP bfSize or trailing data after pixel array ({extra} extra byte(s))"
+                        ),
+                        "high",
+                    );
+                    if strip && expected_end <= bytes.len() {
+                        truncated_slice = Some(bytes[..expected_end].to_vec());
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Detect trailing bytes appended after declared `bfSize` (for non-v3 or compressed BMPs)
+    if !flagged_trailing && declared_size >= 26 && declared_size < bytes.len() {
         let trailing_len = bytes.len() - declared_size;
         let strip = collector.apply(
             policy.image.trailing_data,
@@ -962,7 +1076,7 @@ fn inspect_and_strip_bmp(
             return Some(bytes[..declared_size].to_vec());
         }
     }
-    None
+    truncated_slice
 }
 
 fn inspect_and_strip_webp(
@@ -984,7 +1098,34 @@ fn inspect_and_strip_webp(
     }
 
     let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let riff_end = riff_size.saturating_add(8).min(bytes.len());
+    let Some(riff_end_raw) = riff_size.checked_add(8) else {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "webp/header",
+            "WebP RIFF size overflow",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    };
+    if riff_end_raw > bytes.len() {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "webp/header",
+            format!(
+                "Truncated WebP RIFF payload (declared {riff_end_raw} bytes, file is {} bytes)",
+                bytes.len()
+            ),
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+    let riff_end = riff_end_raw;
 
     let mut pos = 12usize;
     let mut chunks_kept: Vec<u8> = Vec::new();
@@ -1000,10 +1141,28 @@ fn inspect_and_strip_webp(
         ]) as usize;
         let padded = chunk_size.saturating_add(chunk_size % 2);
         let Some(chunk_end) = pos.checked_add(8).and_then(|v| v.checked_add(padded)) else {
-            break;
+            collector.record_issue(
+                4004,
+                "IMG-CORRUPT",
+                "image.structure",
+                format!("webp/offset:0x{pos:x}"),
+                "WebP chunk size overflow",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return None;
         };
         if chunk_end > riff_end {
-            break;
+            collector.record_issue(
+                4004,
+                "IMG-CORRUPT",
+                "image.structure",
+                format!("webp/offset:0x{pos:x}"),
+                "Truncated WebP RIFF chunk payload",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return None;
         }
         let raw_chunk = &bytes[pos..chunk_end];
         pos = chunk_end;
@@ -1023,6 +1182,27 @@ fn inspect_and_strip_webp(
                 "image.metadata",
                 format!("webp/{tag}"),
                 format!("WebP '{tag}' metadata chunk ({chunk_size} bytes)"),
+                "medium",
+            );
+            if !strip && policy.image.metadata == PolicyAction::Allow {
+                chunks_kept.extend_from_slice(raw_chunk);
+            }
+            continue;
+        }
+
+        // Strict FourCC allowlist for image data chunks
+        if !matches!(
+            fourcc,
+            b"VP8 " | b"VP8L" | b"VP8X" | b"ANIM" | b"ANMF" | b"ALPH"
+        ) {
+            let tag = String::from_utf8_lossy(fourcc).trim().to_string();
+            let strip = collector.apply(
+                policy.image.metadata,
+                4001,
+                "IMG-METADATA",
+                "image.metadata",
+                format!("webp/{tag}"),
+                format!("WebP unknown/ancillary FourCC chunk '{tag}' ({chunk_size} bytes)"),
                 "medium",
             );
             if !strip && policy.image.metadata == PolicyAction::Allow {

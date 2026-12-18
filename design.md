@@ -3,7 +3,7 @@
 A locked Hallmark design system for Gantry (enterprise Content Disarm & Reconstruction, file triage, and malware analysis platform). Every page and component reads this file before emitting code. Do not regenerate per page — extend or amend this file when the system needs to grow.
 
 ## Inspiration & Design Position
-- **Glasswall Halo & `docs.glasswall.com`**: Clean, sleek, authoritative enterprise CDR portal — Light-first executive alabaster surfaces, deep marine navy navigation rail (`#041B2D`) with precision teal (`#43C2DA` / `#199CB4`) active accents, Glasswall Enterprise Marine Blue (`#02548A`) primary actions, and a toggleable Midnight Marine dark workbench (`#030C16` / `#0D1622` / `#43C2DA`).
+- **Enterprise CDR Portal Aesthetic**: Clean, sleek, authoritative Light-first executive alabaster surfaces, deep marine navy navigation rail (`#041B2D`) with precision teal (`#43C2DA` / `#199CB4`) active accents, Enterprise Marine Blue (`#02548A`) primary actions, and a toggleable Midnight Marine dark workbench (`#030C16` / `#0D1622` / `#43C2DA`).
 - **Assemblyline 4** (CybercentreCanada): High-density, utilitarian CERT analyst workbench — crisp hairline divisions, split-pane recursive file tree + collapsible result sections, restrained chrome so threat verdicts carry immediate signal.
 - **CAPEv2 / Strelka / MetaDefender**: High-density telemetry strips, right-aligned `tabular-nums`, staged pipeline tables instead of floating icon-card grids.
 
@@ -14,7 +14,7 @@ A locked Hallmark design system for Gantry (enterprise Content Disarm & Reconstr
 - App pages: `Workbench` — fixed deep-marine side-rail (`N3`) + flush hairline command bar with inline search (no top TLP banner), full-bleed hairline-divided ledgers, Zero-Trust Clean File workbench, Content Management Policy matrix, and split-pane file/triage inspection canvas. Zero decorative hero fluff, zero card-in-card nesting.
 - Auth page: Crisp executive sign-in panel with deep marine brand header on cool alabaster paper (or midnight marine in dark mode).
 
-## Theme (Custom OKLCH — Glasswall Enterprise Light Executive Default & Midnight Marine Dark, Hue 238°–240° / 205°)
+## Theme (Custom OKLCH — Enterprise Light Executive Default & Midnight Marine Dark, Hue 238°–240° / 205°)
 
 ### Light Executive Mode (default)
 - `--color-paper`       `oklch(97.6% 0.004 240)` (`#F6F8FB` crisp cool alabaster)
@@ -23,10 +23,10 @@ A locked Hallmark design system for Gantry (enterprise Content Disarm & Reconstr
 - `--color-paper-inset` `oklch(95.8% 0.006 238)` (`#F0F4F8` crisp input/code well)
 - `--color-rule`        `oklch(89.5% 0.010 236)` (`#DCE3EC` sharp hairline divider)
 - `--color-rule-strong` `oklch(80% 0.014 236)`   (`#BFCAD8` crisp input/button border)
-- `--color-ink`         `oklch(17% 0.025 238)`   (`#091624` Glasswall deep marine navy ink)
+- `--color-ink`         `oklch(17% 0.025 238)`   (`#091624` deep marine navy ink)
 - `--color-ink-2`       `oklch(38% 0.020 238)`   (`#3D4E61` crisp slate-navy secondary)
 - `--color-muted`       `oklch(52% 0.016 236)`   (`#647487` clear captions — WCAG ≥ 4.5:1)
-- `--color-accent`      `oklch(43% 0.115 240)`   (`#02548A` Glasswall Enterprise Marine Blue)
+- `--color-accent`      `oklch(43% 0.115 240)`   (`#02548A` Enterprise Marine Blue)
 - `--color-accent-hover` `oklch(37% 0.118 240)`  (`#00406C`)
 - `--color-accent-soft` `oklch(43% 0.115 240 / 0.08)`
 - `--color-accent-ink`  `oklch(99% 0.002 240)`
@@ -41,7 +41,7 @@ A locked Hallmark design system for Gantry (enterprise Content Disarm & Reconstr
 - `--color-rail-muted`   `oklch(69% 0.018 232)` (section headings & secondary rail ink)
 - `--color-rail-accent`  `oklch(76% 0.115 205)` (`#43C2DA` precision teal active bar)
 
-### Midnight Marine Dark Mode (toggleable — matching `docs.glasswall.com` dark theme)
+### Midnight Marine Dark Mode (toggleable)
 - `--color-paper`       `oklch(13% 0.022 238)`   (`#030C16`)
 - `--color-paper-2`     `oklch(17.5% 0.024 238)` (`#0D1622`)
 - `--color-paper-3`     `oklch(22% 0.024 238)`   (`#162230`)
@@ -51,7 +51,7 @@ A locked Hallmark design system for Gantry (enterprise Content Disarm & Reconstr
 - `--color-ink`         `oklch(95% 0.006 230)`
 - `--color-ink-2`       `oklch(74% 0.014 236)`
 - `--color-muted`       `oklch(60% 0.015 236)`
-- `--color-accent`      `oklch(75% 0.118 205)`   (`#43C2DA` Glasswall Precision Teal)
+- `--color-accent`      `oklch(75% 0.118 205)`   (`#43C2DA` Precision Teal)
 - `--color-accent-hover` `oklch(80% 0.112 205)`
 - `--color-accent-soft` `oklch(75% 0.118 205 / 0.12)`
 - `--color-accent-ink`  `oklch(14% 0.028 238)`   (`#020B15`)
@@ -90,7 +90,7 @@ A locked Hallmark design system for Gantry (enterprise Content Disarm & Reconstr
 - Destructive CTA: `1px solid var(--verdict-critical-rule)` outline, subtle tint on hover.
 
 ## What Pages MUST Share
-- Glasswall-inspired OKLCH surfaces & deep marine rail (`tokens.css`) — zero Tailwind `slate-*`, `sky-*`, `indigo-*`, or `purple-*` defaults.
+- Enterprise OKLCH surfaces & deep marine rail (`tokens.css`) — zero Tailwind `slate-*`, `sky-*`, `indigo-*`, or `purple-*` defaults.
 - Hairline-divided flat ledgers — zero card-in-card nesting, zero 3-column icon-above-heading feature grids.
 - Precision Enterprise Marine Blue / Teal accent discipline.
 - Single Lucide icon set (`1.5px–1.75px` stroke), zero decorative emojis.

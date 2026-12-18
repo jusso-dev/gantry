@@ -419,8 +419,8 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
     let mut external_links = Vec::new();
     let mut has_vba_project = false;
 
-    // If OOXML (ZIP), inspect archive entries for vbaProject.bin, activeX, external rels
-    if data.starts_with(b"PK\x03\x04") {
+    // If OOXML (ZIP, including prepended SFX/polyglot stubs), inspect archive entries for vbaProject.bin, activeX, external rels
+    if crate::cdr::looks_like_zip(data) {
         if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) {
             let n = archive.len().min(100);
             for i in 0..n {
@@ -566,7 +566,7 @@ impl GantryService for ScriptDocAnalyzerService {
             "Inspects PDFs, HTML/JavaScript, PowerShell/Batch/Shell/Python scripts, and Office OLE/OOXML documents for active content, obfuscation, and macro/DDE indicators.",
             "Static Analysis",
             ServiceStage::Core,
-            "code/.*|document/pdf|document/office/.*|text/.*",
+            "code/.*|document/pdf|document/office/.*|text/.*|archive/apk|archive/jar",
             Some("empty|metadata/.*"),
             45,
             false,
@@ -628,7 +628,10 @@ impl GantryService for ScriptDocAnalyzerService {
         if ftype == "document/pdf" || data.starts_with(b"%PDF-") {
             analyze_pdf(data, &mut out);
         } else if ftype.starts_with("document/office/")
+            || ftype == "archive/apk"
+            || ftype == "archive/jar"
             || data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+            || crate::cdr::looks_like_zip(data)
         {
             analyze_office(data, &mut out);
         } else {

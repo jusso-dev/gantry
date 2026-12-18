@@ -73,6 +73,7 @@ impl From<StoreError> for ApiError {
 impl From<CoreError> for ApiError {
     fn from(err: CoreError) -> Self {
         match err {
+            CoreError::ClassificationDenied(m) => ApiError::Forbidden(m),
             CoreError::NotFound(m) => ApiError::NotFound(m),
             CoreError::InvalidInput(m) | CoreError::Workflow(m) => ApiError::BadRequest(m),
             CoreError::FileTooLarge { size, max_size } => ApiError::PayloadTooLarge(format!(

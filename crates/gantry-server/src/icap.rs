@@ -197,35 +197,52 @@ async fn handle_connection(
             }
             "RESPMOD" | "REQMOD" => {
                 let is_respmod = parsed.method == "RESPMOD";
-                let encapsulated = match read_encapsulated_payload(
-                    &mut reader,
-                    &mut write_half,
-                    &parsed.headers,
-                    is_respmod,
+                let encapsulated = match tokio::time::timeout(
+                    IDLE_READ_TIMEOUT,
+                    read_encapsulated_payload(
+                        &mut reader,
+                        &mut write_half,
+                        &parsed.headers,
+                        is_respmod,
+                    ),
                 )
                 .await
                 {
-                    Ok(enc) => enc,
-                    Err(err) => {
+                    Ok(Ok(enc)) => enc,
+                    Ok(Err(err)) => {
                         metrics.errors_count.fetch_add(1, Ordering::Relaxed);
                         let _ = write_simple_icap_error(&mut write_half, "400 Bad Request").await;
                         return Err(err);
                     }
+                    Err(_) => {
+                        metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                        let _ =
+                            write_simple_icap_error(&mut write_half, "408 Request Timeout").await;
+                        anyhow::bail!("ICAP encapsulated payload read timed out");
+                    }
                 };
 
-                let policy_name =
-                    extract_policy_param(&parsed.uri).unwrap_or_else(|| default_policy.to_string());
+                let explicit_policy = extract_policy_param(&parsed.uri);
+                let (policy_name, is_explicit_policy) = match explicit_policy {
+                    Some(p) => (p, true),
+                    None => (default_policy.to_string(), false),
+                };
 
-                handle_mod_request(
-                    &mut write_half,
-                    &storage,
-                    &metrics,
-                    &parsed,
-                    encapsulated,
-                    &policy_name,
-                    is_respmod,
+                tokio::time::timeout(
+                    IDLE_READ_TIMEOUT,
+                    handle_mod_request(
+                        &mut write_half,
+                        &storage,
+                        &metrics,
+                        &parsed,
+                        encapsulated,
+                        &policy_name,
+                        is_explicit_policy,
+                        is_respmod,
+                    ),
                 )
-                .await?;
+                .await
+                .map_err(|_| anyhow::anyhow!("ICAP mod response timed out"))??;
             }
             other => {
                 warn!(method = %other, "Unsupported ICAP method");
@@ -240,6 +257,7 @@ async fn handle_connection(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     storage: &Arc<Storage>,
@@ -247,6 +265,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     parsed: &ParsedIcapRequest,
     encapsulated: EncapsulatedPayload,
     policy_name: &str,
+    is_explicit_policy: bool,
     is_respmod: bool,
 ) -> anyhow::Result<()> {
     let allow_204 = parsed.allow_204();
@@ -331,6 +350,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                     "named"
                 };
                 (found, src)
+            }
+            None if is_explicit_policy => {
+                // Fail closed when a caller explicitly specifies an unknown `?policy=` name
+                // so a strict gateway can never be downgraded to `preset_default`.
+                metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                write_simple_icap_error(writer, "404 Service Not Found").await?;
+                return Ok(());
             }
             None => (CdrPolicy::preset_default(), "fallback"),
         };
@@ -791,6 +817,43 @@ where
     })
 }
 
+const MAX_ICAP_LINE_BYTES: usize = 4096;
+const MAX_ICAP_EMPTY_LINES: usize = 16;
+
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> anyhow::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_len {
+                anyhow::bail!("ICAP line exceeds maximum allowed length of {max_len} bytes");
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len() + len > max_len {
+            anyhow::bail!("ICAP line exceeds maximum allowed length of {max_len} bytes");
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("Invalid UTF-8 in ICAP framing line"))
+}
+
 /// Read an RFC 3507 ICAP chunked body (`<hex>[;ieof]\r\n<bytes>\r\n...0\r\n\r\n`).
 /// If the client sent a `Preview` header and the preview terminates with `0\r\n\r\n`
 /// (without `; ieof`), sends `ICAP/1.0 100 Continue\r\n\r\n` and reads the remainder.
@@ -805,17 +868,21 @@ where
 {
     let mut body = Vec::new();
     let mut continued = false;
+    let mut consecutive_empty = 0usize;
 
     loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).await?;
-        if n == 0 {
+        let Some(size_line) = read_bounded_line(reader, MAX_ICAP_LINE_BYTES).await? else {
             anyhow::bail!("Unexpected EOF while reading ICAP chunk size");
-        }
+        };
         let trimmed = size_line.trim();
         if trimmed.is_empty() {
+            consecutive_empty += 1;
+            if consecutive_empty > MAX_ICAP_EMPTY_LINES {
+                anyhow::bail!("Too many consecutive empty lines in ICAP chunked body");
+            }
             continue;
         }
+        consecutive_empty = 0;
 
         let (hex_part, ext_part) = match trimmed.split_once(';') {
             Some((h, ext)) => (h.trim(), Some(ext.trim())),
@@ -826,13 +893,18 @@ where
         let is_ieof = ext_part.is_some_and(|e| e.to_ascii_lowercase().contains("ieof"));
 
         if chunk_len == 0 {
-            // Drain trailer lines (normally just a single `\r\n`).
-            let mut trailer = String::new();
+            // Drain trailer lines (normally just a single `\r\n`), capped in count & length.
+            let mut trailer_lines = 0usize;
             loop {
-                trailer.clear();
-                let tn = reader.read_line(&mut trailer).await?;
-                if tn == 0 || trailer == "\r\n" || trailer == "\n" {
+                let Some(trailer) = read_bounded_line(reader, MAX_ICAP_LINE_BYTES).await? else {
                     break;
+                };
+                if trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+                trailer_lines += 1;
+                if trailer_lines > 64 {
+                    anyhow::bail!("Too many ICAP chunk trailer lines");
                 }
             }
 

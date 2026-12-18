@@ -319,8 +319,13 @@ pub async fn ingest(
         let report = tokio::task::spawn_blocking(move || disarm_bytes(&raw_bytes, &ftype, &fname))
             .await
             .map_err(|e| ApiError::Internal(format!("CDR sanitization task failed: {e}")))?;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&report.sanitized_bytes);
-        (Some(report), Some(encoded))
+        let encoded =
+            if report.supported && report.original_size > 0 && report.sanitized_bytes.is_empty() {
+                None
+            } else {
+                Some(base64::engine::general_purpose::STANDARD.encode(&report.sanitized_bytes))
+            };
+        (Some(report), encoded)
     } else {
         (None, None)
     };

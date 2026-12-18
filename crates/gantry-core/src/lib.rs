@@ -27,7 +27,7 @@ pub use registry::{
 };
 pub use sinks::{
     escape_cef_extension, escape_cef_header, format_cef_line, format_ecs_document,
-    format_sentinel_record, SinkConfig, SinkEvent, SinkHandle, SinkKind, SinkManager, SinkStatus,
-    SyslogProtocol,
+    format_sentinel_record, validate_sink_url, SinkConfig, SinkEvent, SinkHandle, SinkKind,
+    SinkManager, SinkStatus, SyslogProtocol,
 };
 pub use workflow::WorkflowEngine;

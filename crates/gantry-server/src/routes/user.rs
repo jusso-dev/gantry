@@ -90,6 +90,7 @@ pub async fn save_user(
         ));
     }
 
+    let mut revoke_sessions = false;
     let user = if let Some(mut u) = existing {
         if let Some(name) = req.name {
             u.name = name;
@@ -102,7 +103,11 @@ pub async fn save_user(
             };
         }
         if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty()) {
-            u.password_hash = hash_password(pw)?;
+            let pw_owned = pw.to_string();
+            u.password_hash = tokio::task::spawn_blocking(move || hash_password(&pw_owned))
+                .await
+                .map_err(|e| ApiError::Internal(format!("password hashing failed: {e}")))??;
+            revoke_sessions = true;
         }
         if caller.is_admin {
             if let Some(c12n) = req.classification {
@@ -115,6 +120,9 @@ pub async fn save_user(
                 u.is_admin = is_admin;
             }
             if let Some(is_active) = req.is_active {
+                if !is_active {
+                    revoke_sessions = true;
+                }
                 u.is_active = is_active;
             }
             if let Some(groups) = req.groups {
@@ -132,8 +140,11 @@ pub async fn save_user(
             .filter(|p| !p.is_empty())
             .ok_or_else(|| {
                 ApiError::BadRequest("Password is required when creating a new user".to_string())
-            })?;
-        let password_hash = hash_password(password)?;
+            })?
+            .to_string();
+        let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+            .await
+            .map_err(|e| ApiError::Internal(format!("password hashing failed: {e}")))??;
         let classification = state.markings().normalize_classification(
             req.classification
                 .as_deref()
@@ -174,6 +185,9 @@ pub async fn save_user(
     };
 
     state.db().put_user(&user)?;
+    if revoke_sessions {
+        let _ = state.db().delete_user_sessions(&user.username);
+    }
     ok(json!({ "success": true }))
 }
 

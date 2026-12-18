@@ -46,9 +46,30 @@ pub struct LoginRequest {
     pub password: String,
 }
 
+/// Static dummy Argon2id hash used to equalize login timing when a username does not exist.
+const DUMMY_ARGON2_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHlzYWx0eXNhbHR5cw$aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn request_is_https(headers: &HeaderMap, state: &AppState) -> bool {
+    if state.cookie_secure {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| {
+            p.split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("https")
+        })
+}
+
 /// `POST /api/v4/auth/login`
 pub async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
     let username = req.user.trim();
@@ -58,22 +79,39 @@ pub async fn login(
         ));
     }
 
-    let mut user = state
-        .db()
-        .get_user(username)?
-        .ok_or_else(|| ApiError::Unauthorized("Invalid username or password".to_string()))?;
-
-    if !user.is_active {
+    let rate_key = username.to_ascii_lowercase();
+    if state.is_login_rate_limited(&rate_key) {
         return Err(ApiError::Unauthorized(
-            "User account is disabled".to_string(),
+            "Too many failed login attempts; please wait before retrying".to_string(),
         ));
     }
 
-    if !verify_password(&req.password, &user.password_hash) {
+    let user_opt = state.db().get_user(username)?;
+    let stored_hash = user_opt
+        .as_ref()
+        .map(|u| u.password_hash.clone())
+        .unwrap_or_else(|| DUMMY_ARGON2_HASH.to_string());
+    let candidate_pw = req.password.clone();
+
+    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&candidate_pw, &stored_hash))
+        .await
+        .unwrap_or(false);
+
+    let Some(mut user) = user_opt else {
+        state.record_login_failure(&rate_key);
+        return Err(ApiError::Unauthorized(
+            "Invalid username or password".to_string(),
+        ));
+    };
+
+    if !pw_ok || !user.is_active {
+        state.record_login_failure(&rate_key);
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_string(),
         ));
     }
+
+    state.clear_login_failures(&rate_key);
 
     let session = state
         .db()
@@ -94,8 +132,13 @@ pub async fn login(
     }));
 
     let mut resp = body.into_response();
+    let secure_attr = if request_is_https(&headers, &state) {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie = format!(
-        "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{secure_attr}",
         session.token, state.session_duration_secs
     );
     if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -104,7 +147,7 @@ pub async fn login(
     Ok(resp)
 }
 
-/// `GET /api/v4/auth/logout` and `POST /api/v4/auth/logout`
+/// `POST /api/v4/auth/logout`
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     for val in headers.get_all(COOKIE) {
         if let Ok(raw) = val.to_str() {
@@ -115,7 +158,13 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
     }
 
     let mut resp = ApiJson::ok(json!({ "success": true })).into_response();
-    let clear_cookie = format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    let secure_attr = if request_is_https(&headers, &state) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let clear_cookie =
+        format!("{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}");
     if let Ok(val) = HeaderValue::from_str(&clear_cookie) {
         resp.headers_mut().append(SET_COOKIE, val);
     }

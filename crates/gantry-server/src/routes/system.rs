@@ -239,10 +239,94 @@ pub struct AddSinkRequest {
     pub api_key: Option<String>,
 }
 
-/// `GET /api/v4/system/sinks`
+/// Validate and confine an API-supplied `ndjson_path` strictly inside Gantry's `data_dir`
+/// to prevent arbitrary file writes, symlink escapes, or corruption of `gantry.db`.
+fn validate_and_confine_ndjson_path(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(ApiError::BadRequest(
+            "elastic_ecs ndjson_path cannot be empty or contain NUL bytes".to_string(),
+        ));
+    }
+    let data_dir =
+        state.filestore().root().parent().ok_or_else(|| {
+            ApiError::Internal("Unable to resolve Gantry data directory".to_string())
+        })?;
+    let canon_data_dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+
+    let candidate_raw = PathBuf::from(trimmed);
+    // Reject any `..` traversal components outright.
+    if candidate_raw
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ApiError::BadRequest(
+            "elastic_ecs ndjson_path must not contain '..' path traversal components".to_string(),
+        ));
+    }
+
+    // Bare filenames resolve inside `{data_dir}/sinks/{name}`; relative/absolute paths must
+    // stay strictly inside `data_dir`.
+    let resolved = if candidate_raw.is_absolute() {
+        candidate_raw
+    } else if candidate_raw.components().count() == 1 {
+        canon_data_dir.join("sinks").join(&candidate_raw)
+    } else {
+        canon_data_dir.join(&candidate_raw)
+    };
+
+    let file_name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| ApiError::BadRequest("Invalid ndjson_path filename".to_string()))?;
+    let lower_name = file_name.to_ascii_lowercase();
+    if !(lower_name.ends_with(".ndjson")
+        || lower_name.ends_with(".jsonl")
+        || lower_name.ends_with(".log"))
+    {
+        return Err(ApiError::BadRequest(
+            "elastic_ecs ndjson_path must end with '.ndjson', '.jsonl', or '.log'".to_string(),
+        ));
+    }
+    if lower_name.starts_with("gantry.db") {
+        return Err(ApiError::BadRequest(
+            "elastic_ecs ndjson_path cannot target the SQLite database".to_string(),
+        ));
+    }
+
+    // Verify canonicalized nearest existing ancestor stays within `canon_data_dir`.
+    let parent = resolved
+        .parent()
+        .ok_or_else(|| ApiError::BadRequest("Invalid ndjson_path parent directory".to_string()))?;
+    let mut probe = parent.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    let canon_probe = std::fs::canonicalize(&probe)
+        .map_err(|_| ApiError::BadRequest("Invalid ndjson_path directory".to_string()))?;
+    if !canon_probe.starts_with(&canon_data_dir) {
+        return Err(ApiError::BadRequest(format!(
+            "elastic_ecs ndjson_path must reside inside Gantry's data directory ({})",
+            canon_data_dir.display()
+        )));
+    }
+    // Reject if the target path itself already exists as a symlink.
+    if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+        if meta.file_type().is_symlink() {
+            return Err(ApiError::BadRequest(
+                "elastic_ecs ndjson_path must not target a symlink".to_string(),
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+/// `GET /api/v4/system/sinks` (Admin only — avoids leaking internal webhook targets/paths)
 pub async fn list_sinks(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AdminUser(_admin): AdminUser,
 ) -> ApiResult<ApiJson<Vec<SinkStatus>>> {
     ok(state.engine.sinks().status())
 }
@@ -301,6 +385,7 @@ pub async fn add_sink(
             let url = non_empty_trimmed(req.url).or(target).ok_or_else(|| {
                 ApiError::BadRequest("sentinel_webhook sink requires 'url' or 'target'".to_string())
             })?;
+            gantry_core::validate_sink_url(&url)?;
             SinkKind::SentinelWebhook {
                 url,
                 bearer_token: non_empty_trimmed(req.bearer_token),
@@ -309,22 +394,29 @@ pub async fn add_sink(
         }
         "elastic_ecs" => {
             let mut url = non_empty_trimmed(req.url);
-            let mut ndjson_path = non_empty_trimmed(req.ndjson_path).map(PathBuf::from);
-            if url.is_none() && ndjson_path.is_none() {
+            let mut raw_ndjson = non_empty_trimmed(req.ndjson_path);
+            if url.is_none() && raw_ndjson.is_none() {
                 if let Some(t) = target {
                     let lower = t.to_ascii_lowercase();
                     if lower.starts_with("http://") || lower.starts_with("https://") {
                         url = Some(t);
                     } else {
-                        ndjson_path = Some(PathBuf::from(t));
+                        raw_ndjson = Some(t);
                     }
                 }
             }
-            if url.is_none() && ndjson_path.is_none() {
+            if url.is_none() && raw_ndjson.is_none() {
                 return Err(ApiError::BadRequest(
                     "elastic_ecs sink requires 'url', 'ndjson_path', or 'target'".to_string(),
                 ));
             }
+            if let Some(ref u) = url {
+                gantry_core::validate_sink_url(u)?;
+            }
+            let ndjson_path = match raw_ndjson {
+                Some(p) => Some(validate_and_confine_ndjson_path(&state, &p)?),
+                None => None,
+            };
             let index = non_empty_trimmed(req.index)
                 .unwrap_or_else(|| "logs-gantry.triage-default".to_string());
             SinkKind::ElasticEcs {
@@ -339,6 +431,7 @@ pub async fn add_sink(
             let url = non_empty_trimmed(req.url).or(target).ok_or_else(|| {
                 ApiError::BadRequest("generic_webhook sink requires 'url' or 'target'".to_string())
             })?;
+            gantry_core::validate_sink_url(&url)?;
             SinkKind::GenericWebhook {
                 url,
                 secret_header: non_empty_trimmed(req.secret_header),

@@ -455,11 +455,16 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
         let mut has_content_types = false;
         let mut odt_mime: Option<String> = None;
 
-        for i in 0..archive.len() {
-            let Ok(file) = archive.by_index(i) else {
+        const MAX_ZIP_INSPECT_ENTRIES: usize = 4096;
+        let inspect_count = archive.len().min(MAX_ZIP_INSPECT_ENTRIES);
+        for i in 0..inspect_count {
+            let Ok(raw_entry) = archive.by_index_raw(i) else {
                 continue;
             };
-            let name = file.name().to_string();
+            let name = raw_entry.name().replace('\\', "/");
+            let declared_size = raw_entry.size();
+            drop(raw_entry);
+
             if name == "AndroidManifest.xml" {
                 has_android_manifest = true;
             } else if name == "word/document.xml" || name.starts_with("word/") {
@@ -470,19 +475,42 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
                 has_ppt = true;
             } else if name == "META-INF/MANIFEST.MF" {
                 has_jar_manifest = true;
-            } else if name == "[Content_Types].xml" {
+            } else if name.eq_ignore_ascii_case("[Content_Types].xml") {
                 has_content_types = true;
-            } else if name == "mimetype" && file.size() < 256 {
-                drop(file);
-                if let Ok(mut mf) = archive.by_index(i) {
+            } else if name == "mimetype" && declared_size < 256 {
+                if let Ok(mf) = archive.by_index(i) {
+                    let mut limited = std::io::Read::take(mf, 256);
                     let mut s = String::new();
-                    if std::io::Read::read_to_string(&mut mf, &mut s).is_ok() {
+                    if std::io::Read::read_to_string(&mut limited, &mut s).is_ok() {
                         odt_mime = Some(s.trim().to_string());
                     }
                 }
             }
         }
 
+        // Check OOXML signatures BEFORE AndroidManifest.xml so an attacker cannot
+        // disguise a macro-enabled Office document as an APK by adding AndroidManifest.xml.
+        if has_content_types && has_word {
+            return TypeMatch::new(
+                "document/office/word",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "Microsoft Word 2007+ (OOXML)",
+            );
+        }
+        if has_content_types && has_excel {
+            return TypeMatch::new(
+                "document/office/excel",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "Microsoft Excel 2007+ (OOXML)",
+            );
+        }
+        if has_content_types && has_ppt {
+            return TypeMatch::new(
+                "document/office/powerpoint",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "Microsoft PowerPoint 2007+ (OOXML)",
+            );
+        }
         if has_android_manifest {
             return TypeMatch::new(
                 "archive/apk",

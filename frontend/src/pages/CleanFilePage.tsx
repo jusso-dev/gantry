@@ -69,22 +69,26 @@ function formatSnakeLabel(raw?: string | null): string {
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
-function downloadBase64File(base64: string, filename: string, mime: string): void {
-  const binary = window.atob(base64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
+function downloadBase64File(base64: string, filename: string, _mime: string): void {
+  try {
+    const binary = window.atob(base64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename || 'cleaned.bin';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {
+    // Ignore malformed base64 payload gracefully
   }
-  const blob = new Blob([bytes], { type: mime || 'application/octet-stream' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename || 'cleaned.bin';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
 }
 
 function downloadTextFile(filename: string, content: string, mime: string): void {
@@ -96,7 +100,7 @@ function downloadTextFile(filename: string, content: string, mime: string): void
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function getOutcomeMeta(outcome: CdrOutcome) {

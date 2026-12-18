@@ -45,6 +45,26 @@ impl WorkflowEngine {
         let mut any_alert_changed = false;
 
         for mut wf in workflows {
+            // Only evaluate workflows whose creator (or workflow marking if creator is absent)
+            // has classification clearance for the target alert.
+            let wf_clearance = self
+                .storage
+                .db
+                .get_user(&wf.creator)
+                .ok()
+                .flatten()
+                .map(|u| u.classification)
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or_else(|| wf.classification.clone());
+            if !wf_clearance.is_empty()
+                && !self
+                    .storage
+                    .markings
+                    .is_accessible(&wf_clearance, &alert.classification)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
             match self.alert_matches_query(alert_id, &wf.query) {
                 Ok(true) => {
                     let changed = apply_workflow_to_alert(&mut alert, &wf, now);
@@ -83,15 +103,38 @@ impl WorkflowEngine {
     }
 
     /// Retroactively run a single workflow (by `workflow_id`) against all matching
-    /// alerts currently stored in `Datastore`.
+    /// alerts accessible to the workflow's classification.
     ///
     /// Returns `(matched, updated)` counts.
     pub fn run_workflow_retroactive(&self, workflow_id: &str) -> CoreResult<(u64, u64)> {
+        self.run_workflow_retroactive_as(workflow_id, None)
+    }
+
+    /// Retroactively run a single workflow scoped to the effective clearance of both the
+    /// workflow and `caller_classification` (when provided).
+    pub fn run_workflow_retroactive_as(
+        &self,
+        workflow_id: &str,
+        caller_classification: Option<&str>,
+    ) -> CoreResult<(u64, u64)> {
         let Some(mut wf) = self.storage.db.get_workflow(workflow_id)? else {
             return Err(CoreError::NotFound(format!(
                 "workflow '{workflow_id}' not found"
             )));
         };
+
+        let effective_c12n: Option<String> = caller_classification
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.storage
+                    .db
+                    .get_user(&wf.creator)
+                    .ok()
+                    .flatten()
+                    .map(|u| u.classification)
+                    .filter(|c| !c.trim().is_empty())
+            });
 
         let now = Utc::now();
         let mut matched: u64 = 0;
@@ -111,8 +154,8 @@ impl WorkflowEngine {
                     offset,
                     PAGE_SIZE,
                     Some("reporting_ts asc"),
-                    None,
-                    None,
+                    effective_c12n.as_deref(),
+                    Some(&self.storage.markings),
                 )
                 .map_err(|e| CoreError::Workflow(format!("invalid workflow query: {e}")))?;
 

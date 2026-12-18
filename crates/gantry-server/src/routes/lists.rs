@@ -238,6 +238,7 @@ pub async fn add_badlist(
 
     let now = Utc::now();
     let entry = if let Some(mut existing) = state.db().get_badlist(&id)? {
+        state.ensure_accessible(&user, &existing.classification)?;
         existing.enabled = resolved.enabled;
         existing.updated = now;
         if resolved.expiry_ts.is_some() {
@@ -361,6 +362,7 @@ pub async fn add_safelist(
 
     let now = Utc::now();
     let entry = if let Some(mut existing) = state.db().get_safelist(&id)? {
+        state.ensure_accessible(&user, &existing.classification)?;
         existing.enabled = resolved.enabled;
         existing.updated = now;
         if resolved.expiry_ts.is_some() {

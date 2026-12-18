@@ -47,4 +47,17 @@ pub struct ServerConfig {
     /// Default CDR policy applied to ICAP requests without an explicit `?policy=<name>` parameter.
     #[arg(long, env = "GANTRY_ICAP_POLICY", default_value = "default")]
     pub icap_policy: String,
+
+    /// Optional comma-separated list of allowed CORS origins (empty = same-origin only).
+    #[arg(long, env = "GANTRY_CORS_ORIGINS")]
+    pub cors_origins: Option<String>,
+
+    /// Dedicated shared secret for external service workers calling `/api/v1/service/*`.
+    #[arg(long, env = "GANTRY_SERVICE_API_KEY")]
+    pub service_api_key: Option<String>,
+
+    /// Force the `Secure` attribute on `gantry_session` cookies (also auto-enabled when
+    /// `X-Forwarded-Proto: https` is present).
+    #[arg(long, env = "GANTRY_COOKIE_SECURE", default_value_t = false)]
+    pub cookie_secure: bool,
 }

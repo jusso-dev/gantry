@@ -1,5 +1,7 @@
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
+use axum::http::header::{HOST, ORIGIN};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use chrono::Utc;
 use gantry_models::{LiveEvent, SubmissionEvent, SubmissionState, User};
@@ -7,7 +9,20 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
+use crate::is_allowed_origin;
 use crate::state::AppState;
+
+fn validate_ws_origin(headers: &HeaderMap, state: &AppState) -> ApiResult<()> {
+    if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = headers.get(HOST).and_then(|v| v.to_str().ok());
+        if !is_allowed_origin(origin, host, &state.cors_origins) {
+            return Err(ApiError::Forbidden(
+                "Cross-origin WebSocket connection rejected".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// `GET /api/v4/ws/submission/{sid}`
 ///
@@ -17,9 +32,11 @@ use crate::state::AppState;
 pub async fn ws_submission(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    headers: HeaderMap,
     Path(sid): Path<String>,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
+    validate_ws_origin(&headers, &state)?;
     let sub = state
         .db()
         .get_submission(&sid)?
@@ -31,22 +48,33 @@ pub async fn ws_submission(
     let rx = state.events().subscribe_submission(&sid);
     let current = state.db().get_submission(&sid)?.unwrap_or(sub);
 
-    Ok(ws.on_upgrade(move |socket| handle_submission_socket(socket, sid, current, rx)))
+    Ok(
+        ws.on_upgrade(move |socket| {
+            handle_submission_socket(socket, state, user, sid, current, rx)
+        }),
+    )
 }
 
 async fn handle_submission_socket(
     mut socket: WebSocket,
+    state: AppState,
+    user: User,
     sid: String,
     initial: gantry_models::Submission,
     mut rx: tokio::sync::broadcast::Receiver<SubmissionEvent>,
 ) {
     if initial.state != SubmissionState::Submitted {
-        let evt = SubmissionEvent::Completed {
-            sid,
-            submission: Box::new(initial),
-        };
-        if let Ok(text) = serde_json::to_string(&evt) {
-            let _ = socket.send(Message::Text(text.into())).await;
+        if state
+            .ensure_accessible(&user, &initial.classification)
+            .is_ok()
+        {
+            let evt = SubmissionEvent::Completed {
+                sid,
+                submission: Box::new(initial),
+            };
+            if let Ok(text) = serde_json::to_string(&evt) {
+                let _ = socket.send(Message::Text(text.into())).await;
+            }
         }
         let _ = socket.send(Message::Close(None)).await;
         return;
@@ -65,6 +93,15 @@ async fn handle_submission_socket(
             evt_res = rx.recv() => {
                 match evt_res {
                     Ok(evt) => {
+                        if let SubmissionEvent::Completed { ref submission, .. } = evt {
+                            if state
+                                .ensure_accessible(&user, &submission.classification)
+                                .is_err()
+                            {
+                                let _ = socket.send(Message::Close(None)).await;
+                                break;
+                            }
+                        }
                         let is_completed = matches!(evt, SubmissionEvent::Completed { .. });
                         if let Ok(text) = serde_json::to_string(&evt) {
                             if socket.send(Message::Text(text.into())).await.is_err() {
@@ -101,10 +138,12 @@ async fn handle_submission_socket(
 pub async fn ws_events(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
-) -> Response {
+) -> ApiResult<Response> {
+    validate_ws_origin(&headers, &state)?;
     let rx = state.events().subscribe_live();
-    ws.on_upgrade(move |socket| handle_events_socket(socket, state, user, rx))
+    Ok(ws.on_upgrade(move |socket| handle_events_socket(socket, state, user, rx)))
 }
 
 async fn handle_events_socket(

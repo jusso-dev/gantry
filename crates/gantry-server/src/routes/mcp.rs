@@ -615,6 +615,9 @@ async fn dispatch_tool(
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "list_sinks" => {
+            if !user.is_admin {
+                return Err("Administrator privileges required to inspect SIEM sinks".to_string());
+            }
             let sinks = state.engine.sinks().status();
             serde_json::to_value(sinks).map_err(|e| e.to_string())
         }
@@ -809,6 +812,11 @@ fn add_list_entry_mcp(
     }];
 
     if is_badlist {
+        if let Some(existing) = state.db().get_badlist(&id).map_err(|e| e.to_string())? {
+            state
+                .ensure_accessible(user, &existing.classification)
+                .map_err(|e| e.to_string())?;
+        }
         let entry = BadlistEntry {
             id: id.clone(),
             entry_type,
@@ -825,6 +833,11 @@ fn add_list_entry_mcp(
         };
         state.db().put_badlist(&entry).map_err(|e| e.to_string())?;
     } else {
+        if let Some(existing) = state.db().get_safelist(&id).map_err(|e| e.to_string())? {
+            state
+                .ensure_accessible(user, &existing.classification)
+                .map_err(|e| e.to_string())?;
+        }
         let entry = SafelistEntry {
             id: id.clone(),
             entry_type,

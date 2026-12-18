@@ -298,9 +298,18 @@ async fn auth_login_cookie_apikey_rbac_and_no_auth_flow() {
     let (st, _, _) = h.send(req_revoked).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-    // 7. Logout invalidates session cookie
+    // 7. GET /logout is rejected (CSRF protection), POST /logout invalidates session cookie
+    let req_get_logout = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v4/auth/logout/")
+        .header(COOKIE, &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (get_logout_st, _, _) = h.send(req_get_logout).await;
+    assert_eq!(get_logout_st, StatusCode::METHOD_NOT_ALLOWED);
+
     let (status, _, _) = h
-        .json_req(Method::GET, "/api/v4/auth/logout/", Some(&cookie), None)
+        .json_req(Method::POST, "/api/v4/auth/logout/", Some(&cookie), None)
         .await;
     assert_eq!(status, StatusCode::OK);
     let (status, _, _) = h
@@ -3137,4 +3146,285 @@ async fn cdr_policies_sync_protect_openapi_mcp_and_live_icap_server() {
     // Trigger graceful shutdown on ICAP server
     let _ = shutdown_tx.send(true);
     icap_task.await.expect("ICAP server task joined cleanly");
+}
+
+#[tokio::test]
+async fn security_threat_model_regressions() {
+    let h = TestHarness::new(false);
+    let admin_cookie = h.login_admin().await;
+
+    // Create a TLP:CLEAR non-admin analyst
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/user/clear_analyst/",
+            Some(&admin_cookie),
+            Some(json!({
+                "name": "Clear Analyst",
+                "password": "clear-password-123",
+                "classification": "TLP:CLEAR",
+                "is_admin": false
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, hdrs, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/auth/login/",
+            None,
+            Some(json!({ "user": "clear_analyst", "password": "clear-password-123" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let clear_cookie = hdrs
+        .get(SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. Global HTTP Security Headers & NO permissive wildcard CORS reflection
+    let req_cors = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v4/user/whoami/")
+        .header(COOKIE, &admin_cookie)
+        .header("origin", "https://evil.attacker.example")
+        .body(Body::empty())
+        .unwrap();
+    let (st, hdrs, _) = h.send(req_cors).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hdrs.get("access-control-allow-origin").is_none(),
+        "must not reflect arbitrary Origin headers by default"
+    );
+    assert_eq!(
+        hdrs.get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        hdrs.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert!(hdrs.get("content-security-policy").is_some());
+
+    // 2. CSRF protection rejects cross-origin cookie-authenticated mutations
+    let req_csrf = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/auth/apikey/")
+        .header(COOKIE, &admin_cookie)
+        .header("host", "gantry.local")
+        .header("origin", "https://evil.attacker.example")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"csrf-key","acl":["R","W","E"]}"#))
+        .unwrap();
+    let (st, _, _) = h.send(req_csrf).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Stored XSS via inline SVG prevented on raw file download
+    let svg_payload = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+    let (st, _, svg_sub) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/submit/",
+            Some(&admin_cookie),
+            Some(json!({
+                "content": svg_payload,
+                "name": "xss.svg",
+                "params": { "classification": "TLP:RED" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let svg_sid = svg_sub["api_response"]["sid"].as_str().unwrap().to_string();
+    let svg_sha = svg_sub["api_response"]["files"][0]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = h
+        .state
+        .engine
+        .wait_for_submission(&svg_sid, Duration::from_secs(20))
+        .await
+        .expect("wait svg sub");
+
+    let req_svg_dl = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/v4/file/download/{svg_sha}/?encoding=raw&name=xss.svg"
+        ))
+        .header(COOKIE, &admin_cookie)
+        .body(Body::empty())
+        .unwrap();
+    let (st, hdrs, _) = h.send(req_svg_dl).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        hdrs.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream"),
+        "SVG must never be rendered inline as image/svg+xml"
+    );
+    assert!(
+        hdrs.get(CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("attachment;")),
+        "SVG download must force Content-Disposition: attachment"
+    );
+    assert_eq!(
+        hdrs.get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; sandbox")
+    );
+
+    // 4. TLP:RED classification bypass & downgrade via submit_hash is blocked
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/submit/",
+            Some(&clear_cookie),
+            Some(json!({
+                "sha256": svg_sha,
+                "params": { "classification": "TLP:CLEAR" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let file_after = h.state.db().get_file(&svg_sha).unwrap().unwrap();
+    assert!(
+        file_after.classification.contains("RED"),
+        "submit_hash must never downgrade TLP:RED classification: {}",
+        file_after.classification
+    );
+
+    // 5. External Worker API blocks non-admin analysts & rejects native service collisions
+    let (st, _, _) = h
+        .json_req(
+            Method::GET,
+            &format!("/api/v1/service/file/{svg_sha}/"),
+            Some(&clear_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = h
+        .json_req(
+            Method::PUT,
+            "/api/v1/service/register/",
+            Some(&admin_cookie),
+            Some(json!({
+                "name": "YaraScanner",
+                "version": "9.9.9",
+                "stage": "CORE",
+                "category": "Antivirus",
+                "accepts": "^$"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 6. API Key ACL enforcement (read-only key cannot mutate or hit AdminUser) & Pass-the-Hash blocked
+    let (st, _, ro_key_resp) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/auth/apikey/",
+            Some(&admin_cookie),
+            Some(json!({ "name": "ro-only", "acl": ["R"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let ro_key = ro_key_resp["api_response"]["apikey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let req_ro_get = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v4/user/whoami/")
+        .header(AUTHORIZATION, format!("Bearer {ro_key}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(h.send(req_ro_get).await.0, StatusCode::OK);
+
+    let req_ro_post = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v4/auth/apikey/")
+        .header(AUTHORIZATION, format!("Bearer {ro_key}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"name":"escalated","acl":["R","W","E"]}"#))
+        .unwrap();
+    assert_eq!(h.send(req_ro_post).await.0, StatusCode::FORBIDDEN);
+
+    let req_ro_admin = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v4/user/list/")
+        .header(AUTHORIZATION, format!("Bearer {ro_key}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(h.send(req_ro_admin).await.0, StatusCode::FORBIDDEN);
+
+    // Pass-the-Hash: raw SHA-256 of the API key MUST NOT authenticate
+    let stored_hash = gantry_store::hash_api_key(&ro_key);
+    let req_pth = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v4/user/whoami/")
+        .header(AUTHORIZATION, format!("Bearer {stored_hash}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(h.send(req_pth).await.0, StatusCode::UNAUTHORIZED);
+
+    // 7. SIEM sink ndjson_path traversal & cloud metadata SSRF blocked; GET /sinks admin-only
+    let (st, _, _) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/system/sinks/",
+            Some(&clear_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/system/sinks/",
+            Some(&admin_cookie),
+            Some(json!({
+                "name": "Traversal Sink",
+                "kind": "elastic_ecs",
+                "ndjson_path": "../../etc/evil.ndjson"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/system/sinks/",
+            Some(&admin_cookie),
+            Some(json!({
+                "name": "Metadata SSRF",
+                "kind": "generic_webhook",
+                "url": "http://169.254.169.254/latest/meta-data/"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 8. Lucene deep-nesting DoS query rejected gracefully (400 Bad Request, no stack overflow)
+    let deep_query = format!("{}a{}", "(".repeat(200), ")".repeat(200));
+    let (st, _, _) = h
+        .json_req(
+            Method::GET,
+            &format!("/api/v4/search/submission/?query={deep_query}"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }

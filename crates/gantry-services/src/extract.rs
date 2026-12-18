@@ -239,7 +239,7 @@ fn extract_zip(
 
     for i in 0..count {
         // Inspect header metadata first without decompressing
-        let (raw_name, is_dir, encrypted, declared_size, compressed_size) = {
+        let (raw_name, is_dir, encrypted, unix_mode, declared_size, compressed_size) = {
             let Ok(raw) = archive.by_index_raw(i) else {
                 continue;
             };
@@ -247,10 +247,24 @@ fn extract_zip(
                 raw.name().to_string(),
                 raw.is_dir(),
                 raw.encrypted(),
+                raw.unix_mode(),
                 raw.size() as usize,
                 raw.compressed_size().max(1) as usize,
             )
         };
+
+        if (unix_mode.unwrap_or(0) & 0o170000) == 0o120000 {
+            let (safe_name, _) = sanitize_member_name(&raw_name);
+            state.path_traversals.push(format!("symlink:{raw_name}"));
+            state.rows.push(MemberRow {
+                name: safe_name,
+                size: declared_size,
+                file_type: "unknown".to_string(),
+                sha256: String::new(),
+                status: "skipped (symlink)".to_string(),
+            });
+            continue;
+        }
 
         if is_dir {
             continue;
@@ -399,7 +413,25 @@ fn extract_tar(
         let Ok(mut entry) = entry_res else {
             break;
         };
-        if !entry.header().entry_type().is_file() {
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            let raw_name = entry
+                .path()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "tar_symlink".to_string());
+            let (safe_name, _) = sanitize_member_name(&raw_name);
+            state.path_traversals.push(format!("symlink:{raw_name}"));
+            state.rows.push(MemberRow {
+                name: safe_name,
+                size: 0,
+                file_type: "unknown".to_string(),
+                sha256: String::new(),
+                status: "skipped (symlink)".to_string(),
+            });
+            continue;
+        }
+        if !entry_type.is_file() {
             continue;
         }
         let raw_name = entry
@@ -727,7 +759,9 @@ impl GantryService for ExtractService {
         let mut state = ExtractState::default();
         let mut out = ResultBuilder::new();
 
-        if data.starts_with(b"PK\x03\x04") || ftype == "archive/zip" {
+        if crate::cdr::looks_like_zip(data)
+            || matches!(ftype, "archive/zip" | "archive/apk" | "archive/jar")
+        {
             extract_zip(data, req, max_extracted, &mut state, &mut out);
         } else if data.starts_with(&[0x1F, 0x8B]) || ftype == "archive/gzip" {
             extract_gzip(data, req, max_extracted, &mut state, &mut out);

@@ -13,7 +13,7 @@ use tokio::sync::{oneshot, Notify};
 use tracing::{debug, info};
 use uuid::Uuid;
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 
 /// Task dispatched to an external worker via `/api/v1/service/task/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,6 +340,25 @@ impl ServiceRegistry {
 
     /// Register or update an external worker service (`is_external = true`).
     pub fn register_external(&self, mut spec: ServiceSpec) -> CoreResult<ServiceSpec> {
+        if self.native.contains_key(&spec.name) {
+            return Err(CoreError::InvalidInput(format!(
+                "cannot register external worker using built-in native service name '{}'",
+                spec.name
+            )));
+        }
+        if !spec.accepts.is_empty() && regex::Regex::new(&spec.accepts).is_err() {
+            return Err(CoreError::InvalidInput(format!(
+                "invalid 'accepts' regex pattern: '{}'",
+                spec.accepts
+            )));
+        }
+        if let Some(ref rej) = spec.rejects {
+            if !rej.is_empty() && regex::Regex::new(rej).is_err() {
+                return Err(CoreError::InvalidInput(format!(
+                    "invalid 'rejects' regex pattern: '{rej}'"
+                )));
+            }
+        }
         spec.is_external = true;
         if let Some(existing) = self.db.get_service(&spec.name)? {
             spec.stats = existing.stats;

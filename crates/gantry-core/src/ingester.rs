@@ -384,31 +384,53 @@ impl GantryEngine {
             )));
         };
 
-        let existing_file = self.storage.db.get_file(&sha_lower)?;
-        let default_name = existing_file
-            .as_ref()
-            .map(|_| sha_lower.clone())
-            .unwrap_or_else(|| sha_lower.clone());
+        let Some(existing_file) = self.storage.db.get_file(&sha_lower)? else {
+            return Err(CoreError::NotFound(format!(
+                "file metadata for sha256 '{sha_lower}' not found"
+            )));
+        };
+        let default_name = sha_lower.clone();
 
         let username = username.into();
         if !username.trim().is_empty() {
-            params.submitter = username;
+            params.submitter = username.clone();
         }
-        let normalized_c12n = self.normalize_submission_classification(&params.classification)?;
-        params.classification = normalized_c12n.clone();
+
+        // Enforce classification clearance against the existing file record so a
+        // lower-clearance caller can never access or downgrade a higher-classified blob via hash.
+        if !username.trim().is_empty() {
+            if let Ok(Some(caller)) = self.storage.db.get_user(&username) {
+                if !caller.classification.is_empty()
+                    && !self
+                        .storage
+                        .markings
+                        .is_accessible(&caller.classification, &existing_file.classification)
+                        .unwrap_or(false)
+                {
+                    return Err(CoreError::ClassificationDenied(format!(
+                        "user '{}' lacks clearance for file '{}'",
+                        username, sha_lower
+                    )));
+                }
+            }
+        }
+
+        let requested_c12n = self.normalize_submission_classification(&params.classification)?;
+        // Never allow hash-only resubmission to downgrade an existing file's classification.
+        let effective_c12n = self
+            .storage
+            .markings
+            .max_classification(&existing_file.classification, &requested_c12n)
+            .unwrap_or_else(|_| existing_file.classification.clone());
+        params.classification = effective_c12n.clone();
 
         let now = Utc::now();
         let expiry_ts = compute_expiry_ts(params.ttl, self.config.default_submission_ttl_days, now);
 
-        let file_info = if let Some(mut f) = existing_file {
-            f.seen_last = now;
-            f.classification = normalized_c12n.clone();
-            f.expiry_ts = expiry_ts;
-            f
-        } else {
-            let ident = identify_bytes_with_name(&bytes, Some(&default_name));
-            file_info_from_ident(ident, &normalized_c12n, expiry_ts, false, now)
-        };
+        let mut file_info = existing_file;
+        file_info.seen_last = now;
+        file_info.classification = effective_c12n;
+        file_info.expiry_ts = expiry_ts;
         let saved = self
             .storage
             .db
@@ -696,5 +718,14 @@ impl GantryEngine {
 
     pub fn run_workflow_retroactive(&self, workflow_id: &str) -> CoreResult<(u64, u64)> {
         self.workflows.run_workflow_retroactive(workflow_id)
+    }
+
+    pub fn run_workflow_retroactive_as(
+        &self,
+        workflow_id: &str,
+        caller_classification: Option<&str>,
+    ) -> CoreResult<(u64, u64)> {
+        self.workflows
+            .run_workflow_retroactive_as(workflow_id, caller_classification)
     }
 }

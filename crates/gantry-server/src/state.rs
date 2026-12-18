@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gantry_core::GantryEngine;
 use gantry_markings::ClassificationEngine;
@@ -40,6 +42,10 @@ pub struct AppState {
     pub session_duration_secs: i64,
     pub icap_metrics: Arc<IcapMetrics>,
     pub icap_config: IcapRuntimeConfig,
+    pub cors_origins: Vec<String>,
+    pub service_api_key: Option<String>,
+    pub cookie_secure: bool,
+    pub login_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
 }
 
 impl AppState {
@@ -57,7 +63,56 @@ impl AppState {
             session_duration_secs: DEFAULT_SESSION_DURATION_SECS,
             icap_metrics: Arc::new(IcapMetrics::new()),
             icap_config: IcapRuntimeConfig::default(),
+            cors_origins: Vec::new(),
+            service_api_key: None,
+            cookie_secure: false,
+            login_failures: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_security(
+        mut self,
+        cors_origins: Vec<String>,
+        service_api_key: Option<String>,
+        cookie_secure: bool,
+    ) -> Self {
+        self.cors_origins = cors_origins;
+        self.service_api_key = service_api_key.filter(|s| !s.trim().is_empty());
+        self.cookie_secure = cookie_secure;
+        self
+    }
+
+    /// Check whether `key` (username) is currently rate-limited for failed login attempts
+    /// (max 15 failures per 5-minute window).
+    pub fn is_login_rate_limited(&self, key: &str) -> bool {
+        let mut map = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
+        map.get(key).is_some_and(|(count, _)| *count >= 15)
+    }
+
+    pub fn record_login_failure(&self, key: &str) {
+        let mut map = self
+            .login_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let entry = map.entry(key.to_string()).or_insert((0, now));
+        if now.duration_since(entry.1) >= Duration::from_secs(300) {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+
+    pub fn clear_login_failures(&self, key: &str) {
+        self.login_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
     }
 
     pub fn with_icap(

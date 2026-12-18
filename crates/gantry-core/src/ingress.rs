@@ -95,6 +95,8 @@ pub struct StrelkaScanEvent {
     pub scan: StrelkaScanSummary,
     pub submission_id: Option<String>,
     pub alert_created: bool,
+    #[serde(default)]
+    pub classification: String,
     pub metadata: BTreeMap<String, String>,
 }
 
@@ -199,8 +201,25 @@ impl GantryEngine {
         let mut tags_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for res in results_map.values() {
+            if !self
+                .storage()
+                .markings
+                .is_accessible(&completed.classification, &res.classification)
+                .unwrap_or(false)
+            {
+                continue;
+            }
             services_set.insert(res.service_name.clone());
             for sec in &res.sections {
+                if !sec.classification.is_empty()
+                    && !self
+                        .storage()
+                        .markings
+                        .is_accessible(&completed.classification, &sec.classification)
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
                 collect_section_summary(
                     sec,
                     &mut heuristics_set,
@@ -262,6 +281,7 @@ impl GantryEngine {
             },
             submission_id,
             alert_created,
+            classification: completed.classification,
             metadata,
         })
     }
