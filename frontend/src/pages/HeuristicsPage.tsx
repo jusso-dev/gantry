@@ -78,7 +78,7 @@ export function HeuristicsPage() {
 
       <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left border-collapse">
+          <table className="w-full min-w-[680px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">ID</th>
@@ -99,7 +99,7 @@ export function HeuristicsPage() {
                   <td className="px-4 py-2.5 align-middle font-medium text-[var(--color-ink-2)] whitespace-nowrap">
                     {h.service_name || h.heur_id.split('.')[0]}
                   </td>
-                  <td className="px-4 py-2.5 align-middle max-w-md">
+                  <td className="px-4 py-2.5 align-middle max-w-[260px] lg:max-w-md">
                     <div className="font-semibold text-[var(--color-ink)]">{h.name}</div>
                     <div className="text-[11px] text-[var(--color-muted)] mt-0.5">
                       {h.description}

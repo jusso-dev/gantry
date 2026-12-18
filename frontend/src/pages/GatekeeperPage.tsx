@@ -791,7 +791,7 @@ function GatekeeperProfilesTab({
               type="button"
               onClick={() => void onRefreshProfiles()}
               disabled={loadingProfiles}
-              className="g-btn-secondary !h-8"
+              className="g-btn-secondary h-8"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${loadingProfiles ? 'animate-spin' : ''}`}
@@ -803,7 +803,7 @@ function GatekeeperProfilesTab({
               <button
                 type="button"
                 onClick={openCreateEditor}
-                className="g-btn-primary !h-8"
+                className="g-btn-primary h-8"
               >
                 <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
                 New profile
@@ -854,7 +854,7 @@ function GatekeeperProfilesTab({
                             <button
                               type="button"
                               onClick={() => openEditEditor(profile)}
-                              className="g-btn-ghost !h-7 !px-1.5"
+                              className="g-btn-ghost h-7 px-1.5"
                               title={`Edit ${profile.name}`}
                               aria-label={`Edit ${profile.name}`}
                             >
@@ -865,7 +865,7 @@ function GatekeeperProfilesTab({
                                 type="button"
                                 onClick={() => void handleDeleteProfile(profile)}
                                 disabled={deletingName === profile.name}
-                                className="g-btn-ghost !h-7 !px-1.5 text-[var(--verdict-critical)] hover:bg-[var(--verdict-critical-bg)]"
+                                className="g-btn-ghost h-7 px-1.5 text-[var(--verdict-critical)] hover:bg-[var(--verdict-critical-bg)]"
                                 title={`Delete ${profile.name}`}
                                 aria-label={`Delete ${profile.name}`}
                               >
@@ -971,7 +971,7 @@ function GatekeeperProfilesTab({
                   setEditingProfile(null);
                   setIsCreatingNew(false);
                 }}
-                className="g-btn-ghost !h-7 !px-1.5"
+                className="g-btn-ghost h-7 px-1.5"
                 aria-label="Close editor"
               >
                 <X className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -1222,14 +1222,14 @@ function GatekeeperProfilesTab({
                   setEditingProfile(null);
                   setIsCreatingNew(false);
                 }}
-                className="g-btn-secondary !h-8"
+                className="g-btn-secondary h-8"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={savingProfile}
-                className="g-btn-primary !h-8"
+                className="g-btn-primary h-8"
               >
                 {savingProfile ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
@@ -1266,7 +1266,7 @@ function GatekeeperProfilesTab({
               id="gk-eval-profile"
               value={evalProfileName}
               onChange={(e) => setEvalProfileName(e.target.value)}
-              className="g-input !h-8 !w-auto min-w-[155px] font-mono text-xs"
+              className="g-input h-8 w-auto min-w-[155px] font-mono text-xs"
             >
               {(profiles.length > 0
                 ? profiles.map((p) => p.name)
@@ -1318,7 +1318,7 @@ function GatekeeperProfilesTab({
                       setEvalFilename(sample.filename);
                       setEvalText(sample.content);
                     }}
-                    className="g-btn-secondary !h-7 !px-2 text-[11px]"
+                    className="g-btn-secondary h-7 px-2 text-[11px]"
                   >
                     {sample.label}
                   </button>
@@ -1342,7 +1342,7 @@ function GatekeeperProfilesTab({
                   value={evalFilename}
                   onChange={(e) => setEvalFilename(e.target.value)}
                   placeholder="invoice.pdf, report.csv, email.eml"
-                  className="g-input !h-8 !w-64 font-mono text-xs"
+                  className="g-input h-8 w-64 font-mono text-xs"
                 />
               </div>
               <textarea
@@ -1378,7 +1378,7 @@ function GatekeeperProfilesTab({
                 <button
                   type="button"
                   onClick={() => evalFileInputRef.current?.click()}
-                  className="g-btn-secondary !h-8"
+                  className="g-btn-secondary h-8"
                 >
                   Select file
                 </button>
@@ -1386,7 +1386,7 @@ function GatekeeperProfilesTab({
                   <button
                     type="button"
                     onClick={() => setEvalFile(null)}
-                    className="g-btn-ghost !h-8"
+                    className="g-btn-ghost h-8"
                   >
                     Clear
                   </button>
@@ -1677,7 +1677,7 @@ function ProactiveDlpTab({
             type="button"
             onClick={() => void onRefreshPolicies()}
             disabled={loadingPolicies}
-            className="g-btn-secondary !h-8"
+            className="g-btn-secondary h-8"
           >
             <RefreshCw
               className={`w-3.5 h-3.5 ${loadingPolicies ? 'animate-spin' : ''}`}
@@ -1802,7 +1802,7 @@ function ProactiveDlpTab({
                 id="dlp-policy-select"
                 value={selectedPolicy}
                 onChange={(e) => setSelectedPolicy(e.target.value)}
-                className="g-input !h-8 !w-auto min-w-[140px] font-mono text-xs"
+                className="g-input h-8 w-auto min-w-[140px] font-mono text-xs"
               >
                 {policyNames.map((name) => (
                   <option key={name} value={name}>
@@ -1858,7 +1858,7 @@ function ProactiveDlpTab({
                   setFilename('customer-export.csv');
                   setSampleText(SYNTHETIC_DLP_SAMPLE);
                 }}
-                className="g-btn-secondary !h-7 !px-2.5 text-[11px]"
+                className="g-btn-secondary h-7 px-2.5 text-[11px]"
               >
                 Load sample
               </button>
@@ -1880,7 +1880,7 @@ function ProactiveDlpTab({
                   value={filename}
                   onChange={(e) => setFilename(e.target.value)}
                   placeholder="customer-export.csv"
-                  className="g-input !h-8 !w-64 font-mono text-xs"
+                  className="g-input h-8 w-64 font-mono text-xs"
                 />
               </div>
               <textarea
@@ -1917,7 +1917,7 @@ function ProactiveDlpTab({
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="g-btn-secondary !h-8"
+                  className="g-btn-secondary h-8"
                 >
                   Choose file
                 </button>
@@ -1925,7 +1925,7 @@ function ProactiveDlpTab({
                   <button
                     type="button"
                     onClick={() => setUploadFile(null)}
-                    className="g-btn-ghost !h-8"
+                    className="g-btn-ghost h-8"
                   >
                     Clear
                   </button>
@@ -2009,7 +2009,7 @@ function ProactiveDlpTab({
                             scanResult.filename || `redacted_${filename}`
                           )
                         }
-                        className="g-btn-primary !h-7 !px-2.5 text-[11px]"
+                        className="g-btn-primary h-7 px-2.5 text-[11px]"
                       >
                         <Download className="w-3 h-3" strokeWidth={1.75} />
                         Download
@@ -2018,7 +2018,7 @@ function ProactiveDlpTab({
                         <button
                           type="button"
                           onClick={() => setShowRedactedPreview((prev) => !prev)}
-                          className="g-btn-secondary !h-7 !px-2 text-[11px]"
+                          className="g-btn-secondary h-7 px-2 text-[11px]"
                         >
                           {showRedactedPreview ? (
                             <EyeOff className="w-3 h-3" strokeWidth={1.75} />
@@ -2299,7 +2299,7 @@ function SbomVulnTab() {
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="g-btn-secondary !h-8"
+                  className="g-btn-secondary h-8"
                 >
                   <Upload className="w-3.5 h-3.5" strokeWidth={1.75} />
                   Select file
@@ -2308,7 +2308,7 @@ function SbomVulnTab() {
                   <button
                     type="button"
                     onClick={() => setSelectedFile(null)}
-                    className="g-btn-ghost !h-8"
+                    className="g-btn-ghost h-8"
                   >
                     Clear
                   </button>
@@ -2330,7 +2330,7 @@ function SbomVulnTab() {
                     type="text"
                     value={manifestName}
                     onChange={(e) => setManifestName(e.target.value)}
-                    className="g-input !h-8 !w-56 font-mono text-xs"
+                    className="g-input h-8 w-56 font-mono text-xs"
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -2343,7 +2343,7 @@ function SbomVulnTab() {
                         setManifestName(s.filename);
                         setManifestText(s.content);
                       }}
-                      className="g-btn-secondary !h-7 !px-2 text-[11px] font-mono"
+                      className="g-btn-secondary h-7 px-2 text-[11px] font-mono"
                     >
                       {s.label}
                     </button>
@@ -2520,7 +2520,7 @@ function SbomVulnTab() {
                 value={componentSearch}
                 onChange={(e) => setComponentSearch(e.target.value)}
                 placeholder="Filter package, ecosystem, or PURL..."
-                className="g-input !h-8 !w-64 text-xs"
+                className="g-input h-8 w-64 text-xs"
               />
             </div>
 
@@ -2814,7 +2814,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
               type="button"
               onClick={() => void loadMetaDefenderStatus()}
               disabled={loadingMd}
-              className="g-btn-secondary !h-8"
+              className="g-btn-secondary h-8"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${loadingMd ? 'animate-spin' : ''}`}
@@ -2964,7 +2964,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                       <button
                         type="button"
                         onClick={() => feedFileInputRef.current?.click()}
-                        className="g-btn-ghost !h-6 !px-2 text-[11px]"
+                        className="g-btn-ghost h-6 px-2 text-[11px]"
                       >
                         <Upload className="w-3 h-3" strokeWidth={1.75} />
                         Load from file
@@ -3107,7 +3107,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                       id="ioc-tlp"
                       value={iocTlp}
                       onChange={(e) => setIocTlp(e.target.value as TlpClassification)}
-                      className="g-input !pl-7 font-mono text-xs"
+                      className="g-input pl-7 font-mono text-xs"
                     >
                       <option value="TLP:CLEAR">TLP:CLEAR</option>
                       <option value="TLP:GREEN">TLP:GREEN</option>

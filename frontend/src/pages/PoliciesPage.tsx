@@ -1114,7 +1114,7 @@ export function PoliciesPage() {
                       updateDraft((p) => ({ ...p, description: e.target.value }))
                     }
                     placeholder="Policy description…"
-                    className="g-input !h-8 text-xs max-w-2xl"
+                    className="g-input h-8 text-xs max-w-2xl"
                   />
                 </div>
 
@@ -1317,7 +1317,7 @@ export function PoliciesPage() {
                           },
                         }))
                       }
-                      className="g-input !w-20 !h-8 text-right tabular-nums shrink-0"
+                      className="g-input w-20 h-8 text-right tabular-nums shrink-0"
                     />
                   </div>
 
@@ -1349,7 +1349,7 @@ export function PoliciesPage() {
                           },
                         }))
                       }
-                      className="g-input !w-24 !h-8 text-right tabular-nums shrink-0"
+                      className="g-input w-24 h-8 text-right tabular-nums shrink-0"
                     />
                   </div>
 
@@ -1382,7 +1382,7 @@ export function PoliciesPage() {
                           },
                         }));
                       }}
-                      className="g-input !w-24 !h-8 text-right tabular-nums shrink-0"
+                      className="g-input w-24 h-8 text-right tabular-nums shrink-0"
                     />
                   </div>
 
@@ -1414,7 +1414,7 @@ export function PoliciesPage() {
                           },
                         }))
                       }
-                      className="g-input !w-24 !h-8 text-right tabular-nums shrink-0"
+                      className="g-input w-24 h-8 text-right tabular-nums shrink-0"
                     />
                   </div>
                 </div>
@@ -1497,7 +1497,7 @@ export function PoliciesPage() {
                         },
                       }))
                     }
-                    className="g-input !w-auto min-w-[210px] !h-8 text-xs shrink-0"
+                    className="g-input w-auto min-w-[210px] h-8 text-xs shrink-0"
                   >
                     <option value="remove">Remove disallowed member</option>
                     <option value="disallow_archive">Disallow entire archive</option>
@@ -1591,7 +1591,7 @@ export function PoliciesPage() {
                       const mb = Math.max(1, Math.min(2048, Number(e.target.value) || 1));
                       updateSys({ max_input_bytes: mb * BYTES_PER_MB });
                     }}
-                    className="g-input !h-8 tabular-nums"
+                    className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
                     Maximum raw file size accepted by the CDR engine.
@@ -1613,7 +1613,7 @@ export function PoliciesPage() {
                       const mb = Math.max(1, Math.min(2048, Number(e.target.value) || 1));
                       updateSys({ max_stream_bytes: mb * BYTES_PER_MB });
                     }}
-                    className="g-input !h-8 tabular-nums"
+                    className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
                     Decompressed byte limit for individual PDF/OOXML streams.
@@ -1636,7 +1636,7 @@ export function PoliciesPage() {
                         max_object_count: Math.max(100, Math.min(2000000, Number(e.target.value) || 100)),
                       })
                     }
-                    className="g-input !h-8 tabular-nums"
+                    className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
                     Maximum indirect PDF objects or XML nodes parsed per file.
@@ -1659,7 +1659,7 @@ export function PoliciesPage() {
                         max_expansion_ratio: Math.max(2, Math.min(10000, Number(e.target.value) || 2)),
                       })
                     }
-                    className="g-input !h-8 tabular-nums"
+                    className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
                     Abort inflation if uncompressed-to-compressed ratio exceeds this threshold.
@@ -1682,7 +1682,7 @@ export function PoliciesPage() {
                         timeout_secs: Math.max(1, Math.min(600, Number(e.target.value) || 1)),
                       })
                     }
-                    className="g-input !h-8 tabular-nums"
+                    className="g-input h-8 tabular-nums"
                   />
                   <p className="text-[11px] text-[var(--color-muted)]">
                     Hard wall-clock budget for completing reconstruction of a single file.
@@ -1801,7 +1801,7 @@ export function PoliciesPage() {
                 value={catalogueSearch}
                 onChange={(e) => setCatalogueSearch(e.target.value)}
                 placeholder="Search by numeric ID (#2001), code, category, or description…"
-                className="g-input !h-8 pl-9!"
+                className="g-input h-8 pl-9!"
               />
             </div>
 
@@ -1809,7 +1809,7 @@ export function PoliciesPage() {
               <select
                 value={catalogueCategory}
                 onChange={(e) => setCatalogueCategory(e.target.value)}
-                className="g-input !h-8 !w-auto min-w-[150px] text-xs"
+                className="g-input h-8 w-auto min-w-[150px] text-xs"
               >
                 <option value="all">All Categories</option>
                 {catalogueCategories.map((cat) => (

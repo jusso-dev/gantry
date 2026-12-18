@@ -285,7 +285,7 @@ export function DashboardPage() {
 
             {/* Submissions Ledger Table */}
             <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left border-collapse">
+              <table className="w-full min-w-[560px] text-xs text-left border-collapse">
                 <thead className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                   <tr>
                     <th className="px-4 py-2 font-medium">Verdict</th>

@@ -7,3 +7,5 @@ frontend/dist
 .DS_Store
 .env
 data/
+frontend/test-results/
+frontend/playwright-report/

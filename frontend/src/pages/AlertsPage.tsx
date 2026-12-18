@@ -482,7 +482,7 @@ export function AlertsPage() {
       {/* Alerts Ledger Table */}
       <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left border-collapse">
+          <table className="w-full min-w-[700px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-3 py-2.5 w-9">

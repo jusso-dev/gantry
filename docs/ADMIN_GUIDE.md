@@ -1,0 +1,618 @@
+# Gantry Administrator & Deployment Guide
+
+This guide is a step-by-step operational runbook for deploying, hardening, configuring, and maintaining **Gantry** from a fresh host to a production environment.
+
+> **Looking for the analyst / operator guide?** If you only submit files, disarm documents, review alerts, or process quarantined transfers, see the [User Guide](USER_GUIDE.md).
+
+---
+
+## Table of Contents
+
+1. [Before You Deploy: Production Security Checklist](#before-you-deploy-production-security-checklist)
+2. [Step 1: Deploying Gantry (Docker Compose vs Single Binary)](#step-1-deploying-gantry-docker-compose-vs-single-binary)
+3. [Step 2: Users, RBAC Roles & Authentication](#step-2-users-rbac-roles--authentication)
+4. [Step 3: Configuring CDR Policies & Resource Limits](#step-3-configuring-cdr-policies--resource-limits)
+5. [Step 4: Setting Up Gatekeeper Profiles, Proactive DLP & Offline Threat Feeds](#step-4-setting-up-gatekeeper-profiles-proactive-dlp--offline-threat-feeds)
+6. [Step 5: Configuring Cross-Domain Transfers, Quarantine & Connectors](#step-5-configuring-cross-domain-transfers-quarantine--connectors)
+7. [Step 6: Connecting External Scanners, ICAP Gateways, SIEM Sinks & MCP](#step-6-connecting-external-scanners-icap-gateways-siem-sinks--mcp)
+8. [Step 7: Day-2 Operations, Backups & Troubleshooting](#step-7-day-2-operations-backups--troubleshooting)
+9. [Quick Reference: CLI Flags & Environment Variables](#quick-reference-cli-flags--environment-variables)
+
+---
+
+## Before You Deploy: Production Security Checklist
+
+Verify these five items before exposing Gantry to users or network traffic:
+
+### 1. Set a Strong Bootstrap Admin Password (Disable Lab Mode)
+- Set `GANTRY_ADMIN_PASSWORD` (or `--admin-password`) to a strong random password **before first boot**.
+- **Never** leave the factory default (`gantry-admin`) or set `GANTRY_NO_AUTH=true` (`--no-auth`) in production. `--no-auth` bypasses all authentication and grants every request full `admin` privileges.
+- `GANTRY_ADMIN_PASSWORD` is only used on **first database initialization** to seed the `admin` account. Changing it later does not rotate an existing password.
+
+### 2. Enable OS-rlimit CDR Sandboxing
+- Always enable `--cdr-sandbox` (`GANTRY_CDR_SANDBOX=true`) in production (enabled by default in `docker-compose.yml`).
+- When enabled, every untrusted document parse and reconstruction runs in a short-lived `gantry --cdr-worker` child process with OS `setrlimit` caps:
+  - `RLIMIT_CPU`: `policy.sys.timeout_secs.clamp(1, 300) + 5` seconds
+  - `RLIMIT_NOFILE`: `64` open file descriptors
+  - `RLIMIT_AS`: `512 MiB` virtual memory cap (Linux)
+  - Strict parent wall-clock timeout and `kill_on_drop(true)`
+- If a malformed file triggers a crash, OOM, or timeout, the worker fails closed (`Disallowed`, Item ID `9006`) while the main Gantry server stays completely unaffected.
+
+### 3. Terminate HTTPS & Enforce Secure Cookies
+- Gantry serves plain HTTP on `--bind` (default `127.0.0.1:8080`). Terminate TLS in front of Gantry using Nginx, Caddy, Envoy, HAProxy, or **Tailscale Serve**.
+- Pass `--cookie-secure` (`GANTRY_COOKIE_SECURE=true`) whenever Gantry is accessed over HTTPS, **and** ensure your reverse proxy sets `X-Forwarded-Proto: https` and preserves the original `Host` header.
+  - Gantry automatically sets the `Secure` attribute on the `HttpOnly; SameSite=Lax` `gantry_session` cookie whenever `--cookie-secure` is true **or** `X-Forwarded-Proto: https` is present.
+  - **Tailscale Serve note:** `tailscale serve --bg http://127.0.0.1:8080` automatically terminates TLS and forwards `X-Forwarded-Proto: https` and `Host`, so session cookies and CSRF origin checks work out of the box.
+- Keep `GANTRY_BIND` bound to `127.0.0.1:8080` on single-host deployments so traffic cannot bypass your TLS proxy.
+
+### 4. Choose Your Classification Scheme
+Select your marking lattice **before** seeding users and ingesting files using `--classification-preset` / `GANTRY_CLASSIFICATION_PRESET`:
+
+| Preset Value | Accepted Aliases | Levels | Caveats / Releasability |
+| :--- | :--- | :--- | :--- |
+| `tlp` *(default)* | `tlp2`, `default` | `TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, `TLP:RED` | Standard FIRST TLP 2.0 hierarchy |
+| `au_pspf_ism` | `au-pspf-ism`, `pspf`, `ism`, `au` | `OFFICIAL` (`O`), `OFFICIAL: Sensitive` (`OS`), `PROTECTED` (`P`), `SECRET` (`S`), `TOP SECRET` (`TS`) | **Markers:** `CABINET` (`CAB`), `NATIONAL CABINET` (`NC`), `LEGAL PRIVILEGE` (`LP`), `PERSONAL PRIVACY` (`PP`)<br>**Groups:** `AUSTEO`, `AGAO`, `REL FVEY` |
+
+> **Tip:** Under `au_pspf_ism`, legacy TLP strings are automatically normalized onto PSPF equivalents (`TLP:CLEAR` → `OFFICIAL`, `TLP:GREEN` → `OFFICIAL: Sensitive`, `TLP:AMBER` → `PROTECTED`, `TLP:AMBER+STRICT` / `TLP:RED` → `SECRET`), and `CABINET` / `NATIONAL CABINET` automatically elevate minimum classification to `PROTECTED`.
+
+### 5. Air-Gap & Egress Safety Guarantees
+Gantry is designed to operate in fully disconnected or high-assurance networks with zero external dependencies:
+- **Zero external frontend calls:** The React SPA and fonts are compiled and embedded directly into the `gantry` binary (`rust-embed`), with strict CSP (`default-src 'self'`). No CDNs, telemetry, or external font fetches occur.
+- **Self-contained local storage:** All metadata lives in a single SQLite WAL database (`<data_dir>/gantry.db`) and all samples/artifacts live in a 4-level sharded content-addressed directory (`<data_dir>/filestore/`).
+- **Opt-in external engines with strict outbound guardrails:** `MetaDefender`, `VirusTotal`, `CapeSandbox`, and `GANTRY_OSV_ONLINE` are disabled unless explicitly configured, and automatically **block all outbound lookups** for `TLP:RED` files.
+- **SIEM classification guardrail:** Outbound SIEM sinks automatically drop `TLP:AMBER+STRICT` / `TLP:RED` events (and under `au_pspf_ism`, `PROTECTED` and above or any caveat/group-marked events) unless you explicitly set `GANTRY_SIEM_ALLOW_RESTRICTED=true`.
+
+---
+
+## Step 1: Deploying Gantry (Docker Compose vs Single Binary)
+
+### Option A: Docker Compose (Recommended)
+
+The bundled [`docker-compose.yml`](../docker-compose.yml) already hardens the container (`no-new-privileges:true`, `cap_drop: [ALL]`, `init: true`, `GANTRY_CDR_SANDBOX=true`, localhost port binding, and `/readyz` healthcheck).
+
+1. Create a `.env` file alongside `docker-compose.yml` (keep permissions `chmod 600 .env`, never commit it):
+
+```bash
+cat <<'EOF' > .env
+GANTRY_BIND_HOST=127.0.0.1
+GANTRY_PORT=8080
+GANTRY_ADMIN_PASSWORD=replace-with-32-char-random-password
+GANTRY_NO_AUTH=false
+GANTRY_CDR_SANDBOX=true
+GANTRY_COOKIE_SECURE=true
+GANTRY_CLASSIFICATION_PRESET=tlp
+GANTRY_LOG_FORMAT=json
+GANTRY_SERVICE_API_KEY=replace-with-worker-secret
+EOF
+chmod 600 .env
+```
+
+2. To pass extra production flags (such as `GANTRY_CLASSIFICATION_PRESET`, `GANTRY_COOKIE_SECURE`, or optional RFC 3507 ICAP on port `1344`), add a `docker-compose.override.yml`:
+
+```yaml
+services:
+  gantry:
+    ports:
+      # Optional: expose RFC 3507 ICAP only on your internal proxy/mail VLAN
+      - "127.0.0.1:1344:1344"
+    environment:
+      GANTRY_COOKIE_SECURE: "${GANTRY_COOKIE_SECURE:-true}"
+      GANTRY_CLASSIFICATION_PRESET: "${GANTRY_CLASSIFICATION_PRESET:-tlp}"
+      GANTRY_ICAP_BIND: "0.0.0.0:1344"
+      GANTRY_ICAP_POLICY: "default"
+      GANTRY_API_RATE_LIMIT_RPM: "600"
+```
+
+3. Build and start Gantry:
+
+```bash
+docker compose up -d --build
+```
+
+Data persists in the named Docker volume `gantry_data` mounted at `/data` (`/data/gantry.db`, `/data/filestore/`, and `/data/transfers/`).
+
+### Option B: Single Native Binary (Linux / macOS)
+
+Build the frontend bundle first (so `rust-embed` packages `frontend/dist`), then compile the release binary:
+
+```bash
+cd frontend && npm ci && npm run build && cd ..
+cargo build --release -p gantry-server --bin gantry
+```
+
+Run Gantry directly (or wrap in `systemd` under a dedicated unprivileged `gantry` service account):
+
+```bash
+GANTRY_ADMIN_PASSWORD="replace-with-32-char-random-password" \
+GANTRY_CLASSIFICATION_PRESET="au_pspf_ism" \
+GANTRY_CDR_SANDBOX=true \
+GANTRY_COOKIE_SECURE=true \
+GANTRY_LOG_FORMAT=json \
+./target/release/gantry \
+  --bind 127.0.0.1:8080 \
+  --data-dir /var/lib/gantry \
+  --icap-bind 127.0.0.1:1344 \
+  --icap-policy default
+```
+
+### Verify Health & Readiness
+
+Confirm both probes return HTTP `200`:
+
+```bash
+curl -fsS http://127.0.0.1:8080/healthz
+# {"status":"ok","version":"..."}
+
+curl -fsS http://127.0.0.1:8080/readyz
+# {"datastore":"ok","filestore":"ok","status":"ready","version":"..."}
+```
+
+Open your browser to Gantry (`https://<your-host>` or `http://127.0.0.1:8080`) and sign in as `admin` with your `GANTRY_ADMIN_PASSWORD`.
+
+![Gantry sign-in screen](assets/screenshots/00-login.png)
+
+---
+
+## Step 2: Users, RBAC Roles & Authentication
+
+Gantry splits identity administration across three screens:
+- **System → Users** (`/admin/users`) — Create, inspect, and delete local operator accounts.
+- **Sanitize & transfer → Transfers → Folders & identity** (`/transfers`) — Configure TOTP MFA, OIDC PKCE SSO providers, and AD/LDAP directory sync.
+- **System → Account** (`/account`) — Rotate your own password and create/revoke personal API keys.
+
+### 1. Creating Operator Accounts & Clearance Levels
+
+1. Navigate to **System → Users** (`/admin/users`) and click **Create user**.
+2. Fill in **Username**, **Full Name**, **Email**, **Initial Password**, and **Max Classification** (sets the ceiling of submissions, files, and transfers the user can view).
+3. Leave **Grant Administrator privileges** unchecked for regular analysts, submitters, approvers, and auditors.
+
+### 2. Separation of Duties (SoD) & Granular RBAC Roles
+
+Gantry enforces role-based access control and **Separation of Duties** across cross-domain transfers:
+
+| Role | Purpose | Capabilities |
+| :--- | :--- | :--- |
+| `administration` *(or `is_admin: true`)* | Platform administrator | Full configuration, user management, SIEM sinks, threat feed imports, connectors, urgent overrides |
+| `approver` | Cross-domain release officer | View quarantine queue and `approve` / `remediate` / `reject` quarantined transfers |
+| `auditor` | Compliance & security auditor | Inspect compliance/quarantine records and audit trails without release authority |
+| `submitter` | Transfer / file submitter | Submit files and initiate cross-domain transfers |
+| `user` | Standard analyst | Triage submissions, alerts, Clean File CDR, and own items within clearance |
+
+**SoD Enforcement Rule:** A reviewer can **never** approve, remediate, or reject a quarantined transfer if their username matches either the transfer `submitter` or `sponsor` (case-insensitive) — **even if they are an administrator**. Always maintain at least two distinct accounts (`submitter` vs `approver`) for high-to-low workflows.
+
+**Assigning granular roles (`approver`, `auditor`, `submitter`):**
+The `/admin/users` UI creates standard `user` or `admin` accounts. To assign `approver`, `auditor`, or `submitter` roles directly to a local account, call `POST /api/v4/user/{username}` as an admin (or map IdP/LDAP groups automatically via `role_mappings` below):
+
+```bash
+curl -fsS -X POST "http://127.0.0.1:8080/api/v4/user/bob" \
+  -H "X-User: admin" -H "X-Apikey: $ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Bob Approver",
+    "email": "bob@agency.gov.au",
+    "password": "StrongInitialPassword!2026",
+    "classification": "SECRET",
+    "is_admin": false,
+    "roles": ["approver", "user"]
+  }'
+```
+
+### 3. Enforcing TOTP MFA & Recovery Codes
+
+Each operator (especially `admin` and `approver` accounts) should enroll RFC 6238 TOTP MFA (compatible with 1Password, Microsoft Authenticator, Google Authenticator, and Authy):
+
+1. Open **Transfers → Folders & identity** (`/transfers`) and locate the **Multi-Factor Authentication (TOTP)** panel (or call `POST /api/v4/auth/mfa/enroll`).
+2. Click **Enroll MFA** to generate a Base32 TOTP secret, `otpauth://` URI, and single-use recovery codes.
+3. Scan or enter the secret in your authenticator app and store the **recovery codes** in a password manager / break-glass vault (they are only shown once).
+4. Enter the 6-digit code to **Verify & Enable** (`POST /api/v4/auth/mfa/verify`).
+5. Subsequent logins will return an MFA challenge requiring a 6-digit `totp_code` or single-use `recovery_code` (strictly rate-limited to 5 attempts per window).
+
+### 4. Configuring OIDC PKCE SSO Providers
+
+Configure single sign-on (Entra ID / Azure AD, Okta, Keycloak, Authentik, PingFederate) with OIDC Authorization Code + PKCE (`S256`):
+
+1. Export the client secret in Gantry's environment (never store raw secrets in SQLite), e.g. `GANTRY_OIDC_CLIENT_SECRET=...`.
+2. Open **Transfers → Folders & identity** (`/transfers`) → **OIDC / SSO Providers** (or `PUT /api/v4/auth/sso/providers/{id}`).
+3. Fill in:
+   - **Provider ID**: URL-safe identifier (e.g. `entra-prod` or `keycloak`)
+   - **Display Name**: e.g. `Corporate Entra ID`
+   - **Protocol / Kind**: `oidc` (also supports `oauth2`, `saml`)
+   - **Issuer URL**: e.g. `https://login.microsoftonline.com/<tenant-id>/v2.0`
+   - **Client ID**: Application client ID from your IdP
+   - **Client Secret Env Var**: `GANTRY_OIDC_CLIENT_SECRET` *(environment variable name, not the secret value)*
+   - **Redirect URI**: `https://<your-gantry-host>/api/v4/auth/oidc/callback`
+   - **Scopes**: `openid`, `profile`, `email`, `groups`
+   - **Group Claim**: `groups`
+   - **Role Mappings**: map IdP group names/IDs to Gantry roles (e.g. `SG-Gantry-Approvers` → `approver`, `SG-Gantry-Auditors` → `auditor`, `SG-Gantry-Admins` → `administration`)
+   - **Clearance Mappings**: map IdP groups to max classification (e.g. `SG-Clearance-NV1` → `SECRET`)
+4. Save and verify PKCE initiation via `GET /api/v4/auth/oidc/{id}/authorize` (returns `authorize_url` + 10-minute `state` token).
+
+### 5. Configuring AD / LDAP Directory Sync (TLS Required)
+
+1. Export the service account bind password as an environment variable (e.g. `GANTRY_LDAP_BIND_PASSWORD=...`).
+2. Open **Transfers → Folders & identity** (`/transfers`) → **AD / LDAP Directory** (or `PUT /api/v4/auth/directory`).
+3. Configure:
+   - **Enabled**: `true`
+   - **Protocol**: `ldaps` (port `636`) or `ldap_starttls` (port `389`). *Plaintext `ldap://` is rejected by the backend.*
+   - **Host & Port**: e.g. `dc01.agency.internal`, port `636`
+   - **Base DN**: e.g. `DC=agency,DC=internal`
+   - **Bind DN**: e.g. `CN=svc-gantry,OU=ServiceAccounts,DC=agency,DC=internal`
+   - **Bind Password Env Var**: `GANTRY_LDAP_BIND_PASSWORD`
+   - **User Filter**: `(&(objectClass=user)(sAMAccountName={username}))`
+   - **Group Filter**: `(objectClass=group)`
+   - **Sync Interval (mins)**: `15` (`1`–`1440`)
+   - **Role & Clearance Mappings**: Map AD security groups to `administration`, `approver`, `auditor`, `submitter`, and classification ceilings.
+4. Click **Save directory config** and check **Status → Security Audit Log** for `directory.save`.
+
+### 6. Managing API Keys & External Worker Secrets
+
+- **User API Keys (`/account` or `POST /api/v4/auth/apikey`):** Generate scoped `gnt_...` keys with explicit ACLs:
+  - `R` — Read-only (`GET` / `HEAD`)
+  - `W` — Write (`POST` / `PUT` / `DELETE` on standard user endpoints)
+  - `E` — Extended/Admin (required **in addition** to `is_admin: true` to call admin endpoints with an API key)
+  - Authenticate with either `-H "X-User: <user>" -H "X-Apikey: <key>"` or `-H "Authorization: Bearer <key>"`.
+- **External Service Worker Secret (`GANTRY_SERVICE_API_KEY`):** Dedicated shared secret for external containerized workers calling `/api/v1/service/*` (`register`, `task`, `file/{sha256}`). Workers authenticate with `-H "X-Service-Key: $GANTRY_SERVICE_API_KEY"` or `Authorization: Bearer $GANTRY_SERVICE_API_KEY`. When unset, `/api/v1/service/*` falls back to requiring an Admin API key with `E` ACL.
+
+---
+
+## Step 3: Configuring CDR Policies & Resource Limits
+
+Open **Sanitize & transfer → Policies** (`/manage/policies`) to manage Content Disarm & Reconstruction (CDR) rules.
+
+![CDR Policy Editor and Item ID Catalogue](assets/screenshots/07-cdr-policies.png)
+
+### 1. Choosing or Creating a Policy
+
+Gantry ships with three built-in policies (cannot be deleted, can be tuned and reset to defaults via **Reset** / `POST /api/v4/cdr/policy/{name}/reset`):
+- **`default`**: Balanced sanitization — strips active content (macros, JS, links, metadata) and rebuilds clean output while preserving normal document usability.
+- **`strict`**: Zero-trust high-assurance — sets active threats (`javascript`, `actions`, `embedded_files`, `macros`, `activex`, `dde`, `field_codes`, `scripts`, `xml_entities`, `trailing_data`, archive `executables`) to **Disallow** (fail-closed rejection) and tightens system bounds (`25 MiB` max input, archive depth `3`).
+- **`permissive`**: Light sanitization for trusted internal flows where macros or external links may be permitted.
+
+To create a custom policy (e.g. `partner-inbound` or `cabinet-strict`), click **New policy** (or `PUT /api/v4/cdr/policy/{name}`), pick a baseline to clone from, and customize per format.
+
+### 2. Understanding Policy Actions (`Allow` / `Sanitise` / `Disallow`)
+
+Every rule across all five format groups accepts one of three dispositions:
+- **`Allow`**: Pass the element through unchanged.
+- **`Sanitise`**: Remove/neutralize the risky structure and rebuild a clean file from scratch (e.g. `.docm` → `.docx`, pixel re-encoding images, rewriting PDF/OOXML/HTML/SVG structures).
+- **`Disallow`**: Reject the entire file (or archive member) and fail closed with `CdrOutcome::Disallowed`.
+
+| Format Group | Key Controls |
+| :--- | :--- |
+| **PDF** | `javascript`, `actions` (`/OpenAction`, `/AA`, `/Launch`), `acroform` (AcroForm/XFA), `embedded_files`, `external_links`, `internal_hyperlinks`, `embedded_images`, `digital_signatures`, `value_outside_reasonable_limits`, `metadata` |
+| **Office / OOXML** | `macros` (`vbaProject.bin`), `activex`, `embedded_files` (OLE), `external_links` (remote templates), `internal_hyperlinks`, `dde`, `field_codes`, `embedded_images`, `embedded_fonts`, `review_comments`, `tracked_changes`, `hidden_data`, `digital_signatures`, `metadata` |
+| **Images** | `metadata` (EXIF/XMP/ICC/PNG text chunks), `trailing_data` (polyglot bytes past EOI/IEND) — full pixel decode & re-encode for JPEG, PNG, GIF, BMP, WebP |
+| **HTML / SVG** | `scripts`, `embedded_objects` (`<iframe>`/`<object>`/`<embed>`), `event_handlers` (`onload`/`onerror`), `external_uris` (`javascript:`/`data:`), `xml_entities` (DOCTYPE/XXE) |
+| **Archives (ZIP)** | `recursive`, `max_depth`, `max_files`, `executables`, `unsafe_entry_paths` (Zip Slip), `on_disallowed_member` (`remove_member` / `replace_with_placeholder` / `disallow_archive`), `max_uncompressed_bytes`, `max_nested_archives`, `write_manifest` (`manifest.json`), `write_placeholders` (`.txt`) |
+
+### 3. Configuring System Resource Limits (`sys`)
+
+Tune the **System Limits** panel in each policy to protect against zip bombs, billion-laughs XML, and parser DoS:
+- `max_input_bytes`: Default `50 MiB` (`25 MiB` in `strict`). Note: Gantry's global HTTP body cap is `100 MiB`.
+- `max_stream_bytes`: Default `64 MiB` (`32 MiB` in `strict`).
+- `max_object_count`: Default `50,000` (`25,000` in `strict`).
+- `max_expansion_ratio`: Default `100` (decompression ratio cap).
+- `timeout_secs`: Default `30` seconds (also drives `RLIMIT_CPU = timeout_secs + 5` in `--cdr-sandbox` mode).
+
+### 4. Using the Permanent Item ID Catalogue (`1001..9006`)
+
+Switch to the **Item ID Catalogue** panel on `/manage/policies` (or `GET /api/v4/cdr/catalogue`) to search Gantry's permanent, immutable numeric finding IDs:
+- `1001..1029` — PDF findings (e.g. `1001` = `PDF-JS`)
+- `2001..` — OOXML / Office findings
+- `3001..` — HTML / SVG findings
+- `4001..` — Image findings
+- `5001..` — Archive findings
+- `9001..9006` — System / limit / sandbox / unsupported findings (e.g. `9006` = `SYS-UNSUPPORTED` / worker isolation fail-closed)
+
+Use these stable numeric IDs in SIEM correlation rules and compliance reports — their meanings never change across upgrades.
+
+---
+
+## Step 4: Setting Up Gatekeeper Profiles, Proactive DLP & Offline Threat Feeds
+
+Open **Sanitize & transfer → Gatekeeper** (`/gatekeeper`). The workbench has four tabs: **Profiles**, **DLP**, **SBOM & CVEs**, and **Threat feeds**.
+
+![Gatekeeper Profiles, DLP, SBOM & Threat Feeds](assets/screenshots/08-gatekeeper.png)
+
+### 1. Building Channel Gatekeeper Profiles (**Profiles** tab)
+
+A **Gatekeeper Profile** chains five controls into a single deterministic verdict (`allow`, `sanitize`, `quarantine`, or `block`):
+1. **True-Type Verification** (`verify_true_type`, `block_on_type_mismatch`) — detects extension spoofing against magic bytes (e.g. HTML or PE disguised as `.pdf`).
+2. **Malware & Heuristic Score Gate** (`max_threat_score`, `on_threat_action`).
+3. **Proactive DLP** (`dlp_mode`: `off` / `detect` / `redact` / `block`, referencing `dlp_policy_name`).
+4. **Deep CDR** (`cdr_enabled`, `cdr_policy_name`, optional `cdr_watermark` stamping).
+5. **SBOM / CVE Gate & Encrypted Archives** (`cve_gate`: `none` / `critical` / `high` / `medium` / `low`; `encrypted_archive_action`: `allow` / `quarantine` / `block`).
+
+**Built-in presets:**
+
+| Profile | Channel | Max Score | Type Mismatch | DLP Mode (Policy) | CDR Policy (Watermark) | CVE Gate | Encrypted Archives | On Threat |
+| :--- | :--- | :---: | :---: | :--- | :--- | :---: | :---: | :---: |
+| `default` | `general` | `500` | Warn | `detect` (`default`) | `default` (`false`) | `none` | `quarantine` | `block` |
+| `zero-trust` | `web_upload` | `300` | Block | `redact` (`strict`) | `strict` (`true`) | `critical` | `block` | `block` |
+| `email-gateway` | `email` | `500` | Block | `block` (`default`) | `default` (`false`) | `high` | `quarantine` | `quarantine` |
+| `kiosk` | `kiosk` | `100` | Block | `block` (`strict`) | `strict` (`true`) | `high` | `block` | `block` |
+
+Create custom channel profiles (e.g. `email`, `web`, `usb`, `api`, `cross_domain`) in the **Profiles** tab or via `PUT /api/v4/gatekeeper/profile/{name}`, then test them live against sample files using the built-in evaluator (`POST /api/v4/gatekeeper/evaluate`).
+
+### 2. Configuring Proactive DLP Policies & Custom Regex Rules (**DLP** tab)
+
+Gantry ships with three built-in DLP policies (`GET /api/v4/dlp/policy`, `PUT /api/v4/dlp/policy/{name}`):
+- **`default`**: `detect` secrets, financial numbers, and government IDs; `allow` generic PII.
+- **`strict`**: `block` secrets, financial numbers, and government IDs; `detect` generic PII.
+- **`redact`**: inline `[REDACTED]` replacement across all four categories (works across plaintext, CSV, OOXML XML parts, and PDF text streams).
+
+To add organization-specific patterns (for example, Australian TFN/Medicare references, internal project codewords, or cabinet docket IDs):
+1. Select or create a DLP policy in **Gatekeeper → DLP**.
+2. Set category actions (`secrets_action`, `financial_action`, `gov_id_action`, `pii_action`) and your preferred `redaction_marker` (default `[REDACTED]`).
+3. Under **Custom Rules**, add rules with `id`, `name`, `pattern` (Rust `regex` syntax — compiled size capped at 2 MiB to prevent ReDoS), `category`, `severity` (`low` / `medium` / `high` / `critical`), and `action` (`allow` / `detect` / `redact` / `block`).
+4. Test immediately in the **DLP** tab (`POST /api/v4/dlp/scan`) before attaching the policy to a Gatekeeper profile.
+
+### 3. Importing Offline Open Threat Feeds & Air-Gap Bundles (**Threat feeds** tab)
+
+In **Gatekeeper → Threat feeds** (admin-only, `POST /api/v4/feeds/import`), Gantry ingests open-source threat intelligence with **zero paid API keys** and full offline/air-gap support:
+
+| Feed Kind (`kind`) | What It Imports | Target Store | Air-Gap Workflow |
+| :--- | :--- | :--- | :--- |
+| `malware_bazaar_sha256` | Abuse.ch **MalwareBazaar** SHA-256 CSV/text lists (or any exported SHA-256 hash list) | Local Badlist | Download on internet-connected staging host → transfer via approved media → paste/upload or `POST /api/v4/feeds/import` |
+| `threat_fox_ioc` | Abuse.ch **ThreatFox** JSON IOCs (domains, IPs, URLs, hashes). Also accepts normalized IOC JSON exported from **URLhaus**, **Feodo Tracker**, **OpenPhish**, or **CISA KEV** pipelines | Local Badlist | Stage JSON export → transfer across air gap → import via UI or API |
+| `yara_ruleset` | Community or internal `.yar` rule bundles | Local YARA Signature Store | Import `.yar` bundle → immediately compiled by `YaraScanner` |
+| `osv_advisory_bundle` | **OSV** JSON vulnerability advisory bundles for CycloneDX SBOM/CVE gating | Validated via API; persisted via `GANTRY_OSV_BUNDLE_PATH` | Place JSON bundle on disk (e.g. `/data/osv-bundle.json`) and set `GANTRY_OSV_BUNDLE_PATH=/data/osv-bundle.json` |
+
+> **Online OSV (Optional, Non-Air-Gapped):** Set `GANTRY_OSV_ONLINE=true` to allow `api.osv.dev` batch lookups for `SBOM & CVEs` (off by default; automatically skips `TLP:RED` files).
+
+**Example: Scripting an air-gap MalwareBazaar SHA-256 import:**
+
+```bash
+jq -Rs '{kind: "malware_bazaar_sha256", source: "malwarebazaar-2026-12", data: ., max_entries: 5000}' \
+  < malwarebazaar_sha256.txt \
+| curl -fsS -X POST "http://127.0.0.1:8080/api/v4/feeds/import" \
+    -H "X-User: admin" -H "X-Apikey: $ADMIN_API_KEY" \
+    -H "Content-Type: application/json" \
+    --data-binary @-
+```
+
+---
+
+## Step 5: Configuring Cross-Domain Transfers, Quarantine & Connectors
+
+Open **Sanitize & transfer → Transfers** (`/transfers`). The workspace has four tabs: **Quarantine**, **Policies & submit**, **External shares**, and **Folders & identity**.
+
+![Cross-Domain Transfers, Quarantine & External Shares](assets/screenshots/09-transfers.png)
+
+### 1. Directional Transfer Policies (**Policies & submit** tab)
+
+Directional policies prevent unintended **high-to-low** data spills across security domains (`GET /api/v4/transfer/policy`, `PUT /api/v4/transfer/policy/{name}`).
+
+**Built-in policies:**
+
+| Policy | Domains | Low → High | High → Low | Human Approval (High → Low) | CDR & DLP Required | Urgent Override |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `one-way-low-to-high` | `PROTECTED` → `SECRET` | Allowed | **Blocked** | N/A (blocked) | Yes (`require_cdr_before_release` + `require_dlp_clean`) | **No** |
+| `bidirectional-controlled` | `PROTECTED` ↔ `SECRET` | Allowed | Allowed (held in quarantine) | **Mandatory (SoD)** | Yes | Yes (admin only) |
+| `external-exchange` | `EXTERNAL` ↔ `INTERNAL` | Allowed | Allowed (held in quarantine) | **Mandatory (SoD)** | Yes | Yes (admin only) |
+
+> **Fail-Closed Guarantees:**
+> - When `require_cdr_before_release` is `true`, a file only auto-releases if CDR ran and returned `Clean` or `Sanitised` (unsupported formats hold for human review).
+> - When `require_dlp_clean` is `true`, **any** DLP match (even in `detect`-only mode) or skipped DLP stage holds the transfer in quarantine.
+> - Use `one-way-low-to-high` (with `allow_high_to_low: false` and `allow_urgent_override: false`) whenever you need a strict software diode posture that prohibits downward release.
+
+### 2. Quarantine Retention & Two-Person Approval (**Quarantine** tab)
+
+Transfers that require human review (e.g. high-to-low downgrade, DLP violation, CDR disallow, encrypted archive, or `urgent=true` manual hold) land in **Transfers → Quarantine** (`GET /api/v4/transfer/quarantine`).
+
+- **Two-Person Separation of Duties (SoD):** Only an `approver` or `admin` whose username is **different** from both `submitter` and `sponsor` can review the item via `POST /api/v4/transfer/quarantine/{id}/review` (`approve`, `remediate`, or `reject` with written justification).
+- **Hard-Block Safety:** Items held for `ThreatScoreExceeded`, `CdrDisallowed`, `DlpViolation`, `TypeMismatch`, or `DirectionalBlocked` cannot be approved by a standard approver — they require remediation, rejection, or an explicit administrator `urgent_override` (only when allowed by the directional policy).
+- **Retention & Expiry:** Set `retention_purpose` and `expires_at` on submissions; background housekeeping expires overdue items automatically.
+
+### 3. Creating External Entity Dropboxes (**External shares** tab)
+
+External shares let external partners upload or collect sanitized files through a scoped public URL (`/share/:token`) without needing a Gantry account (`POST /api/v4/shares`, revoke via `DELETE /api/v4/shares/{id}`):
+
+1. Open **Transfers → External shares** and click **Create share**.
+2. Configure:
+   - **Entity Name** & **Folder Label** (e.g. `Vendor-Acme`, `Q4-Audit-Evidence`)
+   - **Mode**: `write_only` (inbound dropbox — recommended for untrusted intake), `read_only` (outbound collection of a specific `file_sha256`), or `read_write`
+   - **Gatekeeper Profile**: e.g. `zero-trust` or `kiosk`
+   - **Passphrase**: Strongly recommended for all external shares (brute-force locked after 10 failed attempts; API clients supply it via `X-Share-Passphrase`)
+   - **Expiry & Usage Limits**: `expires_hours` (default `72`h, max `8760`h / 1 year), `max_uses`, and `retention_days` / `retention_purpose`
+3. Copy the generated `/share/:token` link and deliver the passphrase out-of-band. Every uploaded file runs through the configured Gatekeeper profile before landing in quarantine or release.
+
+### 4. Setting Up Confined Watched Folder Connectors (**Folders & identity** tab)
+
+Watched Folder connectors automate file pickup from drop directories (e.g. SFTP mounts, NFS shares, or data-diode landing zones) via `PUT /api/v4/transfer/connectors/{id}`:
+
+1. Create subdirectories strictly inside `<GANTRY_DATA_DIR>/transfers/` (for example `/data/transfers/diode_in`, `/data/transfers/diode_out`, `/data/transfers/diode_quarantine`).
+2. **Path confinement rules enforced by Gantry:**
+   - `watch_subdir`, `output_subdir`, and `quarantine_subdir` must be **relative POSIX paths** (no leading `/`, no `..`, no symlinks).
+   - All three directories must be **disjoint and non-nested** (you cannot nest `quarantine` inside `inbox`).
+3. In **Transfers → Folders & identity → Watched Folder Connectors**, create the connector:
+   - `kind`: `watched_folder` or `scheduled_pull`
+   - `watch_subdir`, `output_subdir`, `quarantine_subdir`
+   - `profile_name` (Gatekeeper profile) & `directional_policy_name`
+   - `classification` (source) & `target_classification` (destination)
+   - `poll_interval_secs` (e.g. `30`) and `delete_source_after_ingest` (`true` prevents re-processing)
+4. Click **Run now** (`POST /api/v4/transfer/connectors/{id}/run`) to trigger an immediate sweep (up to 32 files per sweep) and verify files land in `output_subdir` (released) or `quarantine_subdir` (held).
+
+### 5. Idempotency & Signed Status Webhook Callbacks
+
+For automated pipeline callers invoking `POST /api/v4/transfer/submit`:
+
+- **Idempotency (`Idempotency-Key`):** Send `-H "Idempotency-Key: <uuid>"` (up to 128 ASCII chars, 24h TTL). Retrying the identical request returns the cached result with `X-Idempotency-Replayed: true`; reusing the same key with a different payload returns `409 Conflict`.
+- **Signed Webhook Callbacks (`callback_url`):**
+  1. Set `GANTRY_CALLBACK_ALLOWED_HOSTS=soar.agency.gov.au,workflow.agency.gov.au` (required — callbacks **fail closed** if unset; only `https://` URLs resolving to globally routable DNS-pinned IPs are accepted).
+  2. Set `--callback-secret` / `GANTRY_CALLBACK_SECRET=<32+ byte random secret>`.
+  3. Gantry signs every callback with two headers:
+     - `X-Gantry-Timestamp`: Unix epoch seconds
+     - `X-Gantry-Signature-256`: `sha256=<hex>` HMAC-SHA256 over `{timestamp}.{raw_body}`
+
+---
+
+## Step 6: Connecting External Scanners, ICAP Gateways, SIEM Sinks & MCP
+
+### 1. Enabling External Scanners & Pixel CDR (`/manage/services`)
+
+All 12 built-in services register automatically on startup. External connectors safely no-op until their environment variable is configured. Open **Detection → Services** (`/manage/services`) to toggle services, adjust timeouts/stages, or inspect parameters.
+
+![Built-in and External Analysis Services](assets/screenshots/05-services.png)
+
+| Service | Environment Variable(s) | Egress / `TLP:RED` Safety |
+| :--- | :--- | :--- |
+| **`ClamAV`** | `GANTRY_CLAMD_ADDR=127.0.0.1:3310` (alias `CLAMD_ADDR`) | Local TCP `zINSTREAM\0` (64 KiB chunks) — safe for air-gapped networks |
+| **`MetaDefender`** | `GANTRY_METADEFENDER_API_KEY` (optional `GANTRY_METADEFENDER_URL`) | Hash lookup only; **strictly blocks `TLP:RED`** outbound queries |
+| **`VirusTotal`** | `GANTRY_VT_API_KEY` (optional `GANTRY_VT_URL`) | Hash lookup only; **strictly blocks `TLP:RED`** outbound queries |
+| **`CapeSandbox`** | `GANTRY_CAPE_URL` (optional `GANTRY_CAPE_TOKEN`) | On-prem/private sandbox; **strictly blocks `TLP:RED`** outbound queries |
+| **`CdrSanitizer` (Dangerzone)** | `GANTRY_DANGERZONE_CMD=/usr/local/bin/dangerzone-cli` | Local pixel-rendering PDF fallback for complex PDFs |
+
+### 2. Enabling the RFC 3507 ICAP Gateway (Proxies & Mail Gateways)
+
+Gantry includes a pure-Rust RFC 3507 ICAP CDR server supporting `OPTIONS`, `RESPMOD`, and `REQMOD` (100 concurrent connections, 60s idle read timeout):
+
+1. Start Gantry with `--icap-bind 0.0.0.0:1344 --icap-policy default` (or `GANTRY_ICAP_BIND=0.0.0.0:1344`).
+2. Point your web proxy (Squid, Envoy, F5, BlueCoat) or mail gateway at:
+   - `icap://<gantry-host>:1344/respmod?policy=strict` *(web downloads / inbound attachments)*
+   - `icap://<gantry-host>:1344/reqmod?policy=default` *(uploads / outbound traffic)*
+   - *Note:* Passing an unknown `?policy=` name fails closed rather than silently falling back.
+3. Gantry emits standard ICAP response headers on every transaction:
+   - `X-Gantry-CDR-Outcome`: `clean` | `sanitised` | `disallowed`
+   - `X-Gantry-CDR-Policy`, `X-Gantry-CDR-Engine`, `X-Gantry-Result-Code`, `X-Gantry-CDR-Sanitised-Count`
+   - `X-Infection-Found: Type=0; Resolution=2; Threat=Gantry-Policy-Disallowed;` (when disallowed)
+4. Monitor live ICAP counters on **System → Status** (`/status`) or `GET /api/v4/system/icap`.
+
+### 3. Strelka-Style Fast-Path Ingress (`POST /api/v4/ingest/`)
+
+For high-throughput email milters, proxy taps, or automated CI scanners that only want malicious files stored in SQLite:
+
+```bash
+curl -fsS -X POST "http://127.0.0.1:8080/api/v4/ingest/?source=postfix-milter&persist=malicious_only&cdr=true" \
+  -H "X-User: admin" -H "X-Apikey: $GANTRY_API_KEY" \
+  -F "bin=@./attachment.docm"
+```
+
+Returns a synchronous flat `StrelkaScanEvent` JSON verdict and an optional sanitized artifact without persisting clean files.
+
+### 4. Configuring SIEM Output Sinks (`/status` or Environment Variables)
+
+Open **System → Status** (`/status`) to add, test (`POST /api/v4/system/sinks/{id}/test`), and delete SIEM sinks live, or declare them statically via environment variables:
+
+![System Status, ICAP Telemetry, SIEM Sinks & Audit Log](assets/screenshots/06-siem-status.png)
+
+| Sink Type | Environment Variables | Notes |
+| :--- | :--- | :--- |
+| **CEF Syslog** | `GANTRY_SYSLOG_ADDR=udp://siem.internal:514` (or `tcp://...:6514`) | RFC 5424 + CEF v0 (Sentinel, QRadar, Splunk) |
+| **Microsoft Sentinel** | `GANTRY_SENTINEL_WEBHOOK_URL`, `GANTRY_SENTINEL_TOKEN` | Azure Monitor DCE/DCR JSON ingestion |
+| **Elastic ECS 8.11** | `GANTRY_ELASTIC_URL`, `GANTRY_ELASTIC_INDEX` (`gantry-events`), `GANTRY_ELASTIC_API_KEY`, `GANTRY_ELASTIC_NDJSON_PATH` | `_bulk` API and/or local NDJSON file for Filebeat/Vector |
+| **Generic Webhook** | `GANTRY_WEBHOOK_URL`, `GANTRY_WEBHOOK_SECRET` | JSON POST for SOAR, Slack, Teams, or Logic Apps |
+| **Filtering & Guardrail** | `GANTRY_SIEM_MIN_SCORE` (default `0`), `GANTRY_SIEM_ALLOW_RESTRICTED` (`false`) | Cloud metadata IPs (`169.254.169.254`, etc.) are always blocked |
+
+### 5. Connecting SOC & AI Agents to the Built-in 23-Tool MCP Server
+
+Gantry exposes an authenticated JSON-RPC 2.0 Model Context Protocol (MCP) server at **`POST /api/v4/mcp`** with **23 built-in tools**:
+- **Triage & Intel (12):** `search_submissions`, `search_alerts`, `get_submission`, `get_submission_summary`, `get_file_info`, `hash_lookup`, `submit_content`, `triage_alert`, `list_services`, `search_signatures`, `add_badlist`, `add_safelist`
+- **CDR & Sinks (5):** `disarm_file`, `list_sinks`, `list_cdr_policies`, `get_cdr_catalogue`, `protect_file`
+- **Gatekeeper, DLP, SBOM & Cross-Domain (6):** `list_gatekeeper_profiles`, `scan_dlp`, `assess_sbom`, `enrich_ioc`, `list_directional_policies`, `list_quarantine`
+
+Create a dedicated least-privilege API key (`R` for read-only SOC assistants, `R,W` for triage/submission agents) and verify connectivity:
+
+```bash
+curl -fsS -X POST "http://127.0.0.1:8080/api/v4/mcp" \
+  -H "Authorization: Bearer $MCP_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
+### 6. Managing Detection Rules, Workflows & Hash Lists
+
+Under the **Detection** section in the left rail:
+- **Signatures (`/manage/signatures`)**: Add, edit, and promote YARA rules between `DEPLOYED`, `NOISY`, and `DISABLED` (changes invalidate the `YaraScanner` ruleset cache automatically).
+- **Heuristics (`/manage/heuristics`)**: Inspect scoring weights and MITRE ATT&CK mappings across all registered analyzers.
+- **Workflows (`/manage/workflows`)**: Create Lucene-based alert automation rules (auto-label, set priority/status, suppress false positives) and dry-run them with **Run now** (`POST /api/v4/workflow/{id}/run`).
+- **Badlist (`/manage/badlist`) & Safelist (`/manage/safelist`)**: Override verdicts by SHA-256/SHA-1/MD5 hash or tag (`SafelistBadlist` executes in the `FILTER` stage).
+
+---
+
+## Step 7: Day-2 Operations, Backups & Troubleshooting
+
+### 1. Health, Metrics, Structured Logs & Audit Trail
+
+- **Liveness:** `GET /healthz` (unauthenticated — wire to container/Kubernetes liveness probe).
+- **Readiness:** `GET /readyz` (unauthenticated — verifies SQLite datastore + filestore accessibility; wire to load balancer & readiness probe).
+- **Prometheus Metrics:** `GET /metrics` — exposes `gantry_uptime_seconds`, `gantry_storage_bytes`, `gantry_queue_depth`, `gantry_active_submissions`, `gantry_external_queue_depth`, `gantry_live_ws_subscribers`, `gantry_records_total{collection=...}`, and `gantry_icap_*` counters. Requires admin auth by default; set `GANTRY_METRICS_PUBLIC=true` only if `/metrics` is restricted to an internal scrape network.
+- **JSON Logging:** Set `GANTRY_LOG_FORMAT=json` and `GANTRY_LOG_LEVEL=info` (or fine-grained `RUST_LOG=info,gantry_server=debug`) for log shippers.
+- **Security Audit Log:** Inspect logins, MFA events, user/role changes, policy edits, quarantine decisions, and feed imports on **System → Status** (`/status`) or via `GET /api/v4/system/audit?limit=50&action=auth.login` (admin-only).
+
+### 2. Safe Backup & Restore
+
+Gantry uses SQLite in **WAL mode** (`gantry.db`, `gantry.db-wal`, `gantry.db-shm`). **Never** copy a live `gantry.db` with plain `cp` or `tar` — you can capture a torn/corrupt snapshot.
+
+**Online Backup (Zero Downtime):**
+
+```bash
+BACKUP_DIR="/backups/gantry-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$BACKUP_DIR"
+
+# 1. Consistent online SQLite backup (safe while Gantry is serving traffic)
+sqlite3 /data/gantry.db ".backup '${BACKUP_DIR}/gantry.db'"
+
+# 2. Sync content-addressed filestore (and watched-folder state if used)
+rsync -a /data/filestore/ "${BACKUP_DIR}/filestore/"
+[ -d /data/transfers ] && rsync -a /data/transfers/ "${BACKUP_DIR}/transfers/"
+```
+
+*(In Docker, run `sqlite3` via a short-lived container mounting `gantry_data:/data` or `docker compose exec`.)*
+
+**Restore Procedure:**
+
+```bash
+# 1. Stop Gantry completely before replacing database files
+docker compose stop gantry
+
+# 2. Remove stale WAL/SHM sidecars and restore the backup
+rm -f /data/gantry.db-wal /data/gantry.db-shm
+cp "${BACKUP_DIR}/gantry.db" /data/gantry.db
+rsync -a --delete "${BACKUP_DIR}/filestore/" /data/filestore/
+
+# 3. Start Gantry and verify readiness
+docker compose start gantry
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+### 3. Troubleshooting Runbook
+
+| Symptom | Root Cause | Resolution |
+| :--- | :--- | :--- |
+| **`403 Cross-origin state-changing request rejected by CSRF protection`** | Reverse proxy rewrites `Host` so it no longer matches the browser's `Origin` header on cookie-authenticated `POST`/`PUT`/`DELETE` requests. | Configure your proxy to forward the original `Host` header (e.g. `proxy_set_header Host $http_host;`), **or** explicitly whitelist the UI origin in `GANTRY_CORS_ORIGINS=https://gantry.example.org`. |
+| **Login succeeds (`200`), then immediately redirects back to Login screen** | `GANTRY_COOKIE_SECURE=true` is set while accessing Gantry over plain `http://`, so the browser refuses to store/send the `Secure` `gantry_session` cookie. | Access Gantry via `https://` with your reverse proxy setting `X-Forwarded-Proto: https`, or set `GANTRY_COOKIE_SECURE=false` for local HTTP testing only. |
+| **ICAP `Connection refused`, `503 Service Unavailable`, or unexpected blocks** | `--icap-bind` not enabled, >100 concurrent ICAP connections, or proxy passed an unknown `?policy=<name>` (which fails closed). | Verify `GANTRY_ICAP_BIND=0.0.0.0:1344` and firewall/port mapping; check `GET /api/v4/system/icap`; verify the `?policy=` name exists under `/manage/policies`. |
+| **`403 Separation of duties violation: reviewer cannot approve or review their own transfer`** | The logged-in reviewer matches the transfer's `submitter` or `sponsor` (blocked even for admins), or the user lacks the `approver` role. | Have a **different** operator with the `approver` or `admin` role review the item in **Transfers → Quarantine**. |
+| **CDR rejects large/complex documents with Item ID `9006` under `--cdr-sandbox`** | The isolated `gantry --cdr-worker` hit the Linux 512 MiB `RLIMIT_AS` memory cap or `timeout_secs + 5s` CPU cap and failed closed. | Raise `sys.timeout_secs` / `sys.max_input_bytes` / `sys.max_stream_bytes` in the CDR policy (`/manage/policies`), or inspect worker logs with `RUST_LOG=gantry_server::cdr_sandbox=debug`. |
+| **`429 API rate limit exceeded`** | A single session, API key, or IP exceeded `GANTRY_API_RATE_LIMIT_RPM` (default `600` req/min). | Check `X-RateLimit-Remaining` and `Retry-After` headers; raise `--api-rate-limit-rpm` (or set `0` to disable) for high-volume ingest gateways. |
+| **Transfer webhook callbacks fail with `GANTRY_CALLBACK_ALLOWED_HOSTS` error** | Outbound callbacks fail closed unless target hostnames are explicitly whitelisted and resolve to globally routable HTTPS IPs. | Set `GANTRY_CALLBACK_ALLOWED_HOSTS=host1.example.org,host2.example.org` and `GANTRY_CALLBACK_SECRET=<secret>` in Gantry's environment. |
+| **Locked-out `admin` account (lost password or lost MFA device)** | `GANTRY_ADMIN_PASSWORD` only seeds a brand-new database; it does not overwrite an existing `admin` row. | 1. Stop Gantry and take an SQLite backup.<br>2. Start Gantry briefly bound **only to `127.0.0.1:8080`** with `GANTRY_NO_AUTH=true` (never on `0.0.0.0`!).<br>3. Rotate the `admin` password via `POST /api/v4/user/admin` (and disable MFA via `POST /api/v4/auth/mfa/disable` or remove the MFA row in SQLite if locked out of TOTP).<br>4. Immediately restart Gantry with `GANTRY_NO_AUTH=false` and verify normal login. |
+
+---
+
+## Quick Reference: CLI Flags & Environment Variables
+
+| CLI Flag | Environment Variable | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `--bind` | `GANTRY_BIND` | `127.0.0.1:8080` | HTTP / WebSocket bind address (`0.0.0.0:8080` in Docker) |
+| `--data-dir` | `GANTRY_DATA_DIR` | `./data` | Storage directory for `gantry.db`, `filestore/`, and `transfers/` |
+| `--admin-password` | `GANTRY_ADMIN_PASSWORD` | `gantry-admin` | Initial password for seeded `admin` user (first boot only) |
+| `--no-auth` | `GANTRY_NO_AUTH` | `false` | Local single-user lab mode (**never enable in production**) |
+| `--classification-preset` | `GANTRY_CLASSIFICATION_PRESET` | `tlp` | Classification scheme: `tlp` (TLP 2.0) or `au_pspf_ism` (`au-pspf-ism`) |
+| `--cdr-sandbox` | `GANTRY_CDR_SANDBOX` | `false` (`true` in Docker) | Run CDR parsing/rebuild in OS-rlimit `gantry --cdr-worker` child process |
+| `--cookie-secure` | `GANTRY_COOKIE_SECURE` | `false` | Force `Secure` flag on `gantry_session` cookie (auto-on under `X-Forwarded-Proto: https`) |
+| `--cors-origins` | `GANTRY_CORS_ORIGINS` | *(same-origin)* | Comma-separated allowed CORS / CSRF origins |
+| `--service-api-key` | `GANTRY_SERVICE_API_KEY` | *(admin only)* | Shared secret for external workers calling `/api/v1/service/*` |
+| `--icap-bind` | `GANTRY_ICAP_BIND` | *(disabled)* | Optional RFC 3507 ICAP TCP bind address (e.g. `0.0.0.0:1344`) |
+| `--icap-policy` | `GANTRY_ICAP_POLICY` | `default` | Default CDR policy for ICAP requests without `?policy=` |
+| `--alert-threshold` | `GANTRY_ALERT_THRESHOLD` | `500` | Minimum submission score that auto-generates an alert |
+| `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | `600` | Per-principal/IP API rate limit per minute (`0` disables) |
+| `--callback-secret` | `GANTRY_CALLBACK_SECRET` | *(unsigned)* | HMAC-SHA256 signing secret for transfer status webhooks |
+| *(env only)* | `GANTRY_CALLBACK_ALLOWED_HOSTS` | *(none — fails closed)* | Comma-separated HTTPS host allowlist for transfer status callbacks |
+| `--metrics-public` | `GANTRY_METRICS_PUBLIC` | `false` | Expose Prometheus `/metrics` without admin authentication |
+| `--log-level` | `GANTRY_LOG_LEVEL` | `info` | Base log level (`RUST_LOG` overrides for per-crate filters) |
+| `--log-format` | `GANTRY_LOG_FORMAT` | `pretty` | Log format: `pretty` or `json` |
+| `--static-dir` | `GANTRY_STATIC_DIR` | *(embedded)* | Override embedded React SPA with a local directory |
+| *(env only)* | `GANTRY_OSV_BUNDLE_PATH` / `GANTRY_OSV_ONLINE` | *(unset / `false`)* | Offline OSV JSON advisory bundle path / opt-in online OSV.dev lookup |
+| *(env only)* | `GANTRY_SIEM_ALLOW_RESTRICTED` | `false` | Permit SIEM export of `TLP:AMBER+STRICT`/`TLP:RED` or AU PSPF `PROTECTED`+ events |

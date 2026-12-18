@@ -1,0 +1,159 @@
+import { test, expect } from '@playwright/test';
+
+const ADMIN_USER = process.env.GANTRY_E2E_USER || 'admin';
+const ADMIN_PASS = process.env.GANTRY_E2E_PASS || 'e2e-test-password-123';
+
+async function signIn(page: import('@playwright/test').Page) {
+  await page.goto('/login');
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
+  await page.locator('#login-username').fill(ADMIN_USER);
+  await page.locator('#login-password').fill(ADMIN_PASS);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
+}
+
+test.describe('Gantry E2E Workbench', () => {
+  test('authentication, navigation, and theme toggle work with zero console errors', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await signIn(page);
+
+    // Toggle dark/light theme and verify html.dark class updates
+    const toggle = page.getByRole('button', { name: 'Toggle theme' });
+    await toggle.click();
+    await expect(page.locator('html')).toHaveClass(/dark/);
+    await toggle.click();
+    await expect(page.locator('html')).not.toHaveClass(/dark/);
+
+    // Verify all 14 pure-Rust services render cleanly on desktop & mobile
+    await page.goto('/manage/services');
+    await expect(page.getByRole('heading', { name: 'Analysis services' })).toBeVisible();
+    await expect(page.getByText('14 / 14 enabled')).toBeVisible();
+    await expect(page.locator('table').getByText('CdrSanitizer').first()).toBeVisible();
+    await expect(page.locator('table').getByText('ProactiveDlp').first()).toBeVisible();
+    await expect(page.locator('table').getByText('VulnSbom').first()).toBeVisible();
+
+    // Mobile responsiveness check on /manage/services (zero horizontal page overflow, stacked cards visible)
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobileOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth
+    );
+    expect(mobileOverflow).toBeLessThanOrEqual(1);
+    await expect(page.getByText('SafelistBadlist').first()).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('Clean file CDR sanitizes active HTML and shows Summary, XML, and JSON reports', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/clean');
+    await expect(page.getByRole('heading', { name: 'Clean file' })).toBeVisible();
+
+    const maliciousHtml = Buffer.from(
+      '<!doctype html><html><body><h1>Invoice</h1><script>alert("xss")</script><a href="javascript:evil()">Pay</a></body></html>'
+    );
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'invoice-xss.html',
+      mimeType: 'text/html',
+      buffer: maliciousHtml,
+    });
+
+    await page.getByRole('button', { name: /Clean & rebuild/i }).click();
+    await expect(page.getByText('Sanitised').first()).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByRole('button', { name: /Download clean file/i })).toBeVisible();
+
+    // Switch to XML and JSON report tabs
+    await page.getByRole('tab', { name: /XML report/i }).click();
+    await expect(page.locator('pre').first()).toContainText('<');
+    await page.getByRole('tab', { name: /JSON report/i }).click();
+    await expect(page.locator('pre').first()).toContainText('"outcome"');
+  });
+
+  test('Submit malicious sample, inspect Submission Detail, and verify Alert triage', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/submit');
+    await expect(page.getByRole('heading', { name: 'Submit' })).toBeVisible();
+
+    const eicar = Buffer.from(
+      'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+    );
+    await page.locator('input[type="file"]').setInputFiles({
+      name: 'eicar-e2e.com',
+      mimeType: 'application/octet-stream',
+      buffer: eicar,
+    });
+    await page.getByRole('button', { name: /Start analysis/i }).click();
+
+    await expect(page).toHaveURL(/\/submission\//, { timeout: 20_000 });
+    await expect(page.getByText('Detection summary')).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText('File tree')).toBeVisible();
+
+    // Verify alert was generated and renders in /alerts
+    await page.goto('/alerts');
+    await expect(page.getByRole('heading', { name: 'Alerts & triage' })).toBeVisible();
+    await expect(page.getByText(/eicar-e2e\.com/i).first()).toBeVisible({ timeout: 15_000 });
+  });
+
+  test('Gatekeeper workbench evaluates all 4 tabs cleanly', async ({ page }) => {
+    await signIn(page);
+    await page.goto('/gatekeeper');
+    await expect(page.getByRole('heading', { name: 'Gatekeeper' })).toBeVisible();
+    await expect(page.getByRole('tab', { name: /Profiles/i })).toBeVisible();
+
+    // Run evaluation with preloaded sample
+    await page.getByRole('button', { name: /Run evaluation/i }).click();
+    await expect(page.getByText(/Stage/i).first()).toBeVisible({ timeout: 15_000 });
+
+    // Switch through DLP, SBOM & CVEs, and Threat feeds tabs
+    await page.getByRole('tab', { name: /DLP/i }).click();
+    await expect(page.getByText(/DLP policies/i).first()).toBeVisible();
+
+    await page.getByRole('tab', { name: /SBOM & CVEs/i }).click();
+    await expect(page.getByText(/SBOM/i).first()).toBeVisible();
+
+    await page.getByRole('tab', { name: /Threat feeds/i }).click();
+    await expect(page.getByText(/feed/i).first()).toBeVisible();
+  });
+
+  test('Transfers workbench covers Quarantine, Policies, External Shares, and Folders & Identity', async ({
+    page,
+  }) => {
+    await signIn(page);
+    await page.goto('/transfers');
+    await expect(page.getByRole('heading', { name: 'Transfers' })).toBeVisible();
+
+    await page.getByRole('tab', { name: /Policies & submit/i }).click();
+    await expect(page.getByText('one-way-low-to-high').first()).toBeVisible();
+    await expect(page.getByText('bidirectional-controlled').first()).toBeVisible();
+
+    await page.getByRole('tab', { name: /External shares/i }).click();
+    await expect(page.getByText(/External shares|Create share/i).first()).toBeVisible();
+
+    await page.getByRole('tab', { name: /Folders & identity/i }).click();
+    await expect(page.getByText(/Two-factor authentication \(TOTP\)/i)).toBeVisible();
+    await expect(page.getByText(/Watched folders/i).first()).toBeVisible();
+    await expect(page.getByText(/OIDC & LDAPS/i).first()).toBeVisible();
+  });
+
+  test('CDR Policies, System Status, Search, and Account pages load cleanly', async ({ page }) => {
+    await signIn(page);
+
+    for (const [route, heading] of [
+      ['/manage/policies', 'CDR policies'],
+      ['/status', 'System status'],
+      ['/search', 'Search'],
+      ['/account', 'Account & API keys'],
+      ['/admin/users', 'Users'],
+      ['/manage/signatures', 'YARA signatures'],
+      ['/manage/heuristics', 'Detection heuristics'],
+    ] as const) {
+      await page.goto(route);
+      await expect(page.getByRole('heading', { name: heading })).toBeVisible();
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth
+      );
+      expect(overflow, `horizontal overflow on ${route}`).toBeLessThanOrEqual(1);
+    }
+  });
+});

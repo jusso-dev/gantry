@@ -2656,7 +2656,7 @@ function ExternalSharesTab({
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
                   Expires in (hours)
@@ -2713,7 +2713,7 @@ function ExternalSharesTab({
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
                   Retention (days)
@@ -2727,7 +2727,7 @@ function ExternalSharesTab({
                   className="g-input font-mono text-xs tabular-nums"
                 />
               </div>
-              <div className="col-span-2 space-y-1">
+              <div className="sm:col-span-2 space-y-1">
                 <label className="block text-xs font-medium text-[var(--color-ink-2)]">
                   Retention purpose
                 </label>
@@ -3829,7 +3829,7 @@ function IdentityAndConnectorsTab({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
                     Connector ID *
@@ -3857,7 +3857,7 @@ function IdentityAndConnectorsTab({
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
                     watch_subdir
@@ -3899,7 +3899,7 @@ function IdentityAndConnectorsTab({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
                     Directional policy
@@ -3950,7 +3950,7 @@ function IdentityAndConnectorsTab({
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <div className="space-y-1">
                   <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
                     Poll interval (s)
@@ -4180,7 +4180,7 @@ function IdentityAndConnectorsTab({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
                       Provider ID *
@@ -4222,7 +4222,7 @@ function IdentityAndConnectorsTab({
                   />
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
                       Client ID *
@@ -4252,7 +4252,7 @@ function IdentityAndConnectorsTab({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
                       Group claim
@@ -4279,7 +4279,7 @@ function IdentityAndConnectorsTab({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
                       Provider protocol
@@ -4396,7 +4396,7 @@ function IdentityAndConnectorsTab({
                   />
                 </div>
 
-                <div className="grid grid-cols-3 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
                       Transport
@@ -4416,8 +4416,8 @@ function IdentityAndConnectorsTab({
                     </select>
                   </div>
 
-                  <div className="col-span-2 grid grid-cols-3 gap-2">
-                    <div className="col-span-2 space-y-1">
+                  <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div className="sm:col-span-2 space-y-1">
                       <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
                         Directory host
                       </label>

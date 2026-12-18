@@ -635,7 +635,7 @@ export function CleanFilePage() {
               id="cdr-policy-select"
               value={selectedPolicy}
               onChange={(e) => setSelectedPolicy(e.target.value)}
-              className="g-input !h-8 !w-auto min-w-[160px] text-xs font-medium"
+              className="g-input h-8 w-auto min-w-[160px] text-xs font-medium"
             >
               {policyNames.map((name) => (
                 <option key={name} value={name}>

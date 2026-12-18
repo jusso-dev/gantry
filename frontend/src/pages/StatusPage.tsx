@@ -430,7 +430,7 @@ export function StatusPage() {
               href="/api/v4/openapi.json"
               target="_blank"
               rel="noopener noreferrer"
-              className="g-btn-secondary !h-7 !px-2.5 !text-[11px]"
+              className="g-btn-secondary h-7 px-2.5 text-[11px]"
             >
               <FileCode2 className="w-3 h-3" strokeWidth={1.75} />
               OpenAPI 3.1 JSON
@@ -440,7 +440,7 @@ export function StatusPage() {
               href="/metrics"
               target="_blank"
               rel="noopener noreferrer"
-              className="g-btn-secondary !h-7 !px-2.5 !text-[11px]"
+              className="g-btn-secondary h-7 px-2.5 text-[11px]"
               title="Prometheus metrics scrape endpoint"
             >
               <Activity className="w-3 h-3" strokeWidth={1.75} />
@@ -451,7 +451,7 @@ export function StatusPage() {
               href="/readyz"
               target="_blank"
               rel="noopener noreferrer"
-              className="g-btn-secondary !h-7 !px-2.5 !text-[11px]"
+              className="g-btn-secondary h-7 px-2.5 text-[11px]"
               title="Kubernetes readiness probe endpoint"
             >
               <HeartPulse className="w-3 h-3" strokeWidth={1.75} />
@@ -610,7 +610,7 @@ export function StatusPage() {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left border-collapse">
+          <table className="w-full min-w-[580px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2 font-medium">Sink</th>
@@ -866,7 +866,7 @@ export function StatusPage() {
           </span>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left border-collapse">
+          <table className="w-full min-w-[580px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2 font-medium">Service</th>
@@ -955,7 +955,7 @@ export function StatusPage() {
                   value={auditActionFilter}
                   onChange={(e) => setAuditActionFilter(e.target.value)}
                   placeholder="Filter action (e.g. auth.login)"
-                  className="g-input !h-7 !w-52 !pl-7 text-[11px]"
+                  className="g-input h-7 w-full sm:w-52 pl-7 text-[11px]"
                   aria-label="Filter audit log by action"
                 />
               </form>
@@ -963,7 +963,7 @@ export function StatusPage() {
                 type="button"
                 onClick={() => void loadAudit()}
                 disabled={auditLoading}
-                className="g-btn-secondary !h-7 !px-2.5 !text-[11px]"
+                className="g-btn-secondary h-7 px-2.5 text-[11px]"
               >
                 <RefreshCw
                   className={`w-3 h-3 ${auditLoading ? 'animate-spin' : ''}`}
@@ -978,7 +978,7 @@ export function StatusPage() {
             <div className="px-4 py-6 text-xs text-[var(--verdict-critical)]">{auditError}</div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left border-collapse">
+              <table className="w-full min-w-[580px] text-xs text-left border-collapse">
                 <thead>
                   <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                     <th className="px-4 py-2 font-medium">Timestamp</th>

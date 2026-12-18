@@ -308,9 +308,9 @@ export function Layout() {
                   value={quickQuery}
                   onChange={(e) => setQuickQuery(e.target.value)}
                   placeholder="Search hashes, submissions, alerts, YARA…"
-                  className="g-input !h-8 !pl-8 !pr-8 text-xs !bg-[var(--color-paper-2)]"
+                  className="g-input h-8 pl-8 pr-3 sm:pr-8 text-xs bg-[var(--color-paper-2)]"
                 />
-                <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono leading-none rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]">
+                <kbd className="hidden sm:inline-block pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono leading-none rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]">
                   /
                 </kbd>
               </div>
@@ -396,7 +396,7 @@ export function Layout() {
         </header>
 
         {/* Main Workspace */}
-        <main className="flex-1 min-w-0 px-4 py-5 lg:px-8 lg:py-7 overflow-x-clip">
+        <main className="flex-1 min-w-0 px-3.5 py-4 sm:px-5 sm:py-5 lg:px-8 lg:py-7 overflow-x-clip">
           <div className="max-w-[1440px] mx-auto min-w-0">
             <Outlet />
           </div>

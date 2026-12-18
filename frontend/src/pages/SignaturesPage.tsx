@@ -194,7 +194,7 @@ export function SignaturesPage() {
 
       <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left border-collapse">
+          <table className="w-full min-w-[680px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">Status</th>
@@ -224,7 +224,7 @@ export function SignaturesPage() {
                       {sig.name}
                     </div>
                     {sig.description && (
-                      <div className="text-[11px] text-[var(--color-muted)] truncate max-w-md mt-0.5">
+                      <div className="text-[11px] text-[var(--color-muted)] truncate max-w-[260px] lg:max-w-md mt-0.5">
                         {sig.description}
                       </div>
                     )}

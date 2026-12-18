@@ -165,7 +165,7 @@ export function WorkflowsPage() {
 
       <div className="g-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left border-collapse">
+          <table className="w-full min-w-[640px] text-xs text-left border-collapse">
             <thead>
               <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
                 <th className="px-4 py-2.5 font-medium">Name & query</th>
@@ -339,7 +339,7 @@ export function WorkflowsPage() {
               className="g-input"
             />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block font-medium text-[var(--color-ink-2)] mb-1">
                 Set Priority

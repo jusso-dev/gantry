@@ -22,13 +22,27 @@
 
 ---
 
+## Documentation & Guides
+
+- [**User & Analyst Guide**](docs/USER_GUIDE.md) — Step-by-step walkthrough for cleaning files, triaging alerts, running Gatekeeper/DLP/SBOM checks, reviewing quarantined transfers, and using external dropboxes.
+- [**Administrator & Deployment Guide**](docs/ADMIN_GUIDE.md) — Production security checklist, Docker & binary deployment, RBAC/SoD, MFA/SSO, CDR policies, ICAP, SIEM sinks, backups, and troubleshooting.
+- [**Enterprise & Government Readiness Audit**](docs/ENTERPRISE_READINESS_AUDIT.md) — Evidence-based PSPF / ISM / IRAP / Essential Eight gap analysis and 3-sprint production roadmap.
+
+---
+
 ## Screenshots
 
-### Operations Dashboard & Real-Time Telemetry
-![Gantry Operations Dashboard](docs/assets/screenshots/01-dashboard.png)
+### Overview Dashboard & Real-Time Telemetry
+![Gantry Overview Dashboard](docs/assets/screenshots/01-dashboard.png)
 
-### Zero-Trust Clean File Workbench (Inspect → Sanitise → Rebuild → Deliver)
+### Clean File CDR Workbench (Inspect → Sanitise → Rebuild → Deliver)
 ![Gantry Clean File CDR Workbench](docs/assets/screenshots/03-cdr-disarm.png)
+
+### Gatekeeper Profiles, Proactive DLP, SBOM & Threat Feeds
+![Gantry Gatekeeper Workbench](docs/assets/screenshots/08-gatekeeper.png)
+
+### Cross-Domain Transfers & Separation-of-Duties Quarantine Queue
+![Gantry Cross-Domain Transfers](docs/assets/screenshots/09-transfers.png)
 
 ### Granular CDR Policy Management (`Allow` / `Sanitise` / `Disallow`)
 ![Gantry CDR Policy Management](docs/assets/screenshots/07-cdr-policies.png)
@@ -39,7 +53,7 @@
 ### Alert Triage Queue & Slide-Over Investigation Drawer
 ![Gantry Alerts Triage](docs/assets/screenshots/04-alerts-triage.png)
 
-### 12 Built-in Analysis Services, RFC 3507 ICAP (`:1344`), OpenAPI 3.1 & SIEM Sinks
+### 14 Built-in Analysis Services, RFC 3507 ICAP (`:1344`), OpenAPI 3.1 & SIEM Sinks
 <table>
   <tr>
     <td><img src="docs/assets/screenshots/05-services.png" alt="Analysis Services" /></td>
@@ -52,9 +66,9 @@
 </table>
 
 <details>
-<summary>Operator Authentication Screen</summary>
+<summary>Operator Sign-In Screen</summary>
 
-![Gantry Operator Login](docs/assets/screenshots/00-login.png)
+![Gantry Operator Sign-In](docs/assets/screenshots/00-login.png)
 
 </details>
 
@@ -64,7 +78,7 @@
 
 Traditional automated malware analysis platforms require a heavy cluster of Elasticsearch, multiple Redis instances, Python API workers, Socket.IO servers, C FFI libraries (`libmagic`, `libyara`), and dozens of container sidecars just to triage a suspicious file.
 
-**Gantry** compiles the entire pipeline—multi-stage dispatcher, 14 pure-Rust analysis services (including Proactive DLP & SBOM/CVE assessment), spec-driven Content Disarm & Reconstruction (CDR), Unified Gatekeeper profiles, directional cross-domain transfer & quarantine/SoD workflows, RFC 3507 ICAP gateway, Strelka-inspired fast-path ingress, SIEM/Sentinel/Elastic output sinks, Assemblyline v4-compatible REST API with OpenAPI 3.1.0, pure-Rust TOTP MFA & OIDC/LDAP identity controls, external entity dropboxes, native WebSockets, external worker bridge, built-in 23-tool MCP server, and a Light Executive / Midnight Marine React 19 security console—into a **single self-contained Rust binary** (`gantry`):
+**Gantry** compiles the entire pipeline—multi-stage dispatcher, 14 pure-Rust analysis services (including Proactive DLP & SBOM/CVE assessment), spec-driven Content Disarm & Reconstruction (CDR), Unified Gatekeeper profiles, directional cross-domain transfer & quarantine/SoD workflows, RFC 3507 ICAP gateway, Strelka-inspired fast-path ingress, SIEM/Sentinel/Elastic output sinks, Assemblyline v4-compatible REST API with OpenAPI 3.1.0, pure-Rust TOTP MFA & OIDC/LDAP identity controls, external entity dropboxes, native WebSockets, external worker bridge, built-in 23-tool MCP server, and a clean warm-stone / matte-graphite React 19 security console—into a **single self-contained Rust binary** (`gantry`):
 
 - **Zero External Daemons Required:** Runs out of the box with embedded SQLite (WAL mode) and a 4-level sharded content-addressed local filestore. No Elasticsearch, Redis, Python runtime, or C FFI (`libmagic`, `libyara`, `libclamav`) required.
 - **Pure-Rust Speed & Memory Safety:** Binary parsing (`goblin`), archive unpacking, entropy analysis, string/IOC carving, YARA scanning, spec-driven CDR (`lopdf` PDF object-graph rebuild, `quick-xml` ECMA-376 OOXML allow-list rebuild, pixel-decoded JPEG/PNG/GIF/BMP/WebP re-encoding, HTML/SVG sanitisation, recursive ZIP reconstruction), RFC 3507 ICAP (`:1344`), and async `clamd` streaming execute natively in safe Rust inside Tokio.
@@ -193,25 +207,28 @@ All external engines, pixel CDR, and SIEM output sinks are **opt-in** and safely
 
 ## Architecture Overview
 
-Gantry is organized as a **7-crate Cargo workspace** plus a **Vite 6 + React 19 + TypeScript + Tailwind CSS v4** frontend embedded directly into the `gantry` binary:
+Gantry is organized as a **7-crate Cargo workspace** plus a **Vite 8 + React 19 + TypeScript + Tailwind CSS v4** frontend embedded directly into the `gantry` binary:
 
 | Component | Path | Responsibility |
 | :--- | :--- | :--- |
-| **`gantry-markings`** | `crates/gantry-markings` | Pure-Rust hierarchical TLP 2.0 & custom YAML classification lattice (`normalize`, `is_accessible`, `min`/`max`). |
+| **`gantry-markings`** | `crates/gantry-markings` | Pure-Rust hierarchical TLP 2.0, AU PSPF/ISM (`au-pspf-ism`), & custom YAML classification lattice (`normalize`, `is_accessible`, `min`/`max`). |
 | **`gantry-models`** | `crates/gantry-models` | Canonical domain models (`Submission`, `FileInfo`, `AnalysisResult`, 14 `BodyFormat` variants, `Alert`, `Workflow`, `Signature`, `Heuristic`, `Badlist`/`Safelist`), `ApiEnvelope<T>`, 5-tier `Verdict`, and MITRE ATT&CK table. |
 | **`gantry-identify`** | `crates/gantry-identify` | Zero-FFI single-pass file identification: MD5/SHA-1/SHA-256/SSDEEP hashing, Shannon & block entropy, and PE/ELF/Mach-O/ZIP/OOXML/OLE2/PDF/script classification. |
 | **`gantry-store`** | `crates/gantry-store` | Embedded SQLite WAL datastore (`rusqlite` + `r2d2`), safe parameterized Lucene query compiler & faceted search, 4-level sharded `LocalFileStore`, and `EventHub` broadcast channels. |
-| **`gantry-services`** | `crates/gantry-services` | Async `GantryService` trait SDK, result/section/tag builders, 12 built-in pure-Rust analysis/CDR/connector services, and 12 default YARA rules. |
+| **`gantry-services`** | `crates/gantry-services` | Async `GantryService` trait SDK, result/section/tag builders, 14 built-in pure-Rust analysis/CDR/DLP/SBOM/connector services, and 12 default YARA rules. |
 | **`gantry-core`** | `crates/gantry-core` | Tokio `GantryEngine`: ingester, per-submission 5-stage DAG dispatcher, Strelka fast-path ingress (`scan_ingress`), `SinkManager` (CEF/Sentinel/Elastic/Webhook), external worker task queue, alerter, workflow engine, and expiry/heartbeat housekeeping. |
-| **`gantry-server`** | `crates/gantry-server` | `gantry` binary entrypoint: Axum 0.8 REST API v4 (`/api/v4/*`, including CDR `/cdr/protect`, `/cdr/policy`, `/cdr/catalogue`, `/openapi.json`, `/ingest/`, and `/system/sinks/`), RFC 3507 ICAP server (`:1344`), WebSockets (`/api/v4/ws/*`), external worker API (`/api/v1/service/*`), 17-tool MCP server (`/api/v4/mcp`), Argon2id auth/RBAC, and embedded SPA serving. |
-| **`frontend/`** | `frontend/` | Light Executive (with Midnight Marine Dark toggle) React 19 security console using consistent Geist typography, Clean File CDR workbench, CDR Policy editor + searchable Item ID catalogue, live WebSocket file trees, all `BodyFormat` renderers, Hex/Strings viewers, ICAP & SIEM Sinks telemetry, alert triage drawer, and Lucene search. |
+| **`gantry-server`** | `crates/gantry-server` | `gantry` binary entrypoint: Axum 0.8 REST API v4 (`/api/v4/*`, including CDR `/cdr/protect`, `/cdr/policy`, `/cdr/catalogue`, Gatekeeper/DLP/SBOM/Feeds, Cross-Domain Transfers/Quarantine/Shares/TOTP, `/openapi.json`, `/ingest/`, and `/system/sinks/`), RFC 3507 ICAP server (`:1344`), WebSockets (`/api/v4/ws/*`), external worker API (`/api/v1/service/*`), 23-tool MCP server (`/api/v4/mcp`), Argon2id auth/RBAC, and embedded SPA serving. |
+| **`frontend/`** | `frontend/` | Clean warm-stone / matte-graphite React 19 workbench using self-hosted IBM Plex Sans & Mono typography, Clean File CDR workbench, Gatekeeper & Proactive DLP/SBOM/Feeds console, Cross-Domain Transfers & Quarantine SoD workbench, CDR Policy editor + searchable Item ID catalogue, live WebSocket file trees, Hex/Strings viewers, ICAP & SIEM telemetry, alert triage drawer, Playwright E2E tests (`npm run test:e2e`), and Lucene search. |
 
 ### Further Documentation
 
+- [**User & Analyst Guide**](docs/USER_GUIDE.md) — Plain-English step-by-step operator guide covering Clean File, Submit, Alerts, Gatekeeper, Cross-Domain Transfers, External Dropboxes, and Search.
+- [**Administrator & Deployment Guide**](docs/ADMIN_GUIDE.md) — Production security checklist, deployment, RBAC/SoD, MFA/SSO, policies, ICAP, SIEM sinks, backups, and troubleshooting.
+- [**Enterprise & Government Readiness Audit**](docs/ENTERPRISE_READINESS_AUDIT.md) — Evidence-based PSPF / ISM / IRAP / Essential Eight gap audit and 3-sprint hardening roadmap.
 - [**Security Policy**](SECURITY.md) — Supported versions, private vulnerability reporting, PoC sample handling, and response timelines.
 - [**Living Threat Model**](THREAT_MODEL.md) — Concise assets, actors, trust boundaries, data flows, top 10 abuse cases, and STRIDE posture maintained on every major PR (and full remediation ledger in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).
 - [**Architecture Guide**](docs/ARCHITECTURE.md) — Crate dependency graph, upstream Assemblyline 4 parity & ecosystem matrices, pipeline sequence diagrams, storage layout, CDR/ingress/SIEM architecture, and extension points.
-- [**Unified API & WebSocket Contract**](docs/api-contract.md) — Complete `/api/v4/*` REST (including Enterprise CDR, fast-path ingress, ICAP, and SIEM sinks), `/api/v4/ws/*` WebSocket, `/api/v1/service/*` worker, and 17-tool `/api/v4/mcp` specifications.
+- [**Unified API & WebSocket Contract**](docs/api-contract.md) — Complete `/api/v4/*` REST (including Enterprise CDR, fast-path ingress, ICAP, and SIEM sinks), `/api/v4/ws/*` WebSocket, `/api/v1/service/*` worker, and 23-tool `/api/v4/mcp` specifications.
 - [**Contributing Guide**](CONTRIBUTING.md) — Local development workflow, writing native Rust or external Python/Docker services, commit conventions, and running CI checks.
 - [**Code of Conduct**](CODE_OF_CONDUCT.md) | [**Support**](SUPPORT.md) | [**Changelog**](CHANGELOG.md)
 - [**Upstream & Ecosystem Research Notes**](docs/research/) — Deep-dive specifications across [base & Rust](docs/research/01-base-and-rust.md), [core pipeline](docs/research/02-core-pipeline.md), [UI API & MCP](docs/research/03-ui-api-and-mcp.md), [service SDK](docs/research/04-service-sdk.md), [frontend UI](docs/research/05-frontend-ui.md), and [CDR, Strelka ingress, external connectors & SIEM sinks](docs/research/06-cdr-siem-ecosystem.md).
@@ -220,7 +237,7 @@ Gantry is organized as a **7-crate Cargo workspace** plus a **Vite 6 + React 19 
 
 ## Built-in Analysis Services
 
-All 12 analyzers ship compiled into the `gantry` binary and are automatically registered on startup (external connectors gracefully return empty output when their environment variable / service param is unset):
+All 14 analyzers ship compiled into the `gantry` binary and are automatically registered on startup (external connectors gracefully return empty output when their environment variable / service param is unset):
 
 | Stage | Service | Category | What It Inspects | Heuristics (Default Score) |
 | :--- | :--- | :--- | :--- | :--- |
