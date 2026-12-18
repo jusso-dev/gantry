@@ -79,6 +79,21 @@ pub async fn serve_icap<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_icap_with_sandbox(listener, storage, metrics, default_policy, false, shutdown).await
+}
+
+/// Start the pure-Rust RFC 3507 ICAP CDR server with configurable out-of-process CDR worker isolation.
+pub async fn serve_icap_with_sandbox<F>(
+    listener: TcpListener,
+    storage: Arc<Storage>,
+    metrics: Arc<IcapMetrics>,
+    default_policy: String,
+    cdr_sandbox: bool,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let local_addr = listener.local_addr()?;
     let semaphore = Arc::new(Semaphore::new(ICAP_MAX_CONNECTIONS));
     let default_policy = Arc::new(default_policy);
@@ -86,6 +101,7 @@ where
     info!(
         bind = %local_addr,
         default_policy = %default_policy,
+        cdr_sandbox,
         max_connections = ICAP_MAX_CONNECTIONS,
         "Gantry RFC 3507 ICAP CDR server listening"
     );
@@ -127,7 +143,15 @@ where
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(err) = handle_connection(stream, storage, metrics.clone(), &default_policy).await {
+                    if let Err(err) = handle_connection(
+                        stream,
+                        storage,
+                        metrics.clone(),
+                        &default_policy,
+                        cdr_sandbox,
+                    )
+                    .await
+                    {
                         debug!(peer = %peer, error = %err, "ICAP connection closed with error");
                     }
                 });
@@ -143,6 +167,7 @@ async fn handle_connection(
     storage: Arc<Storage>,
     metrics: Arc<IcapMetrics>,
     default_policy: &str,
+    cdr_sandbox: bool,
 ) -> anyhow::Result<()> {
     let _ = stream.set_nodelay(true);
     let (read_half, mut write_half) = stream.into_split();
@@ -239,6 +264,7 @@ async fn handle_connection(
                         &policy_name,
                         is_explicit_policy,
                         is_respmod,
+                        cdr_sandbox,
                     ),
                 )
                 .await
@@ -267,6 +293,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     policy_name: &str,
     is_explicit_policy: bool,
     is_respmod: bool,
+    cdr_sandbox: bool,
 ) -> anyhow::Result<()> {
     let allow_204 = parsed.allow_204();
     let target_hdr_tag = if is_respmod { "res-hdr" } else { "req-hdr" };
@@ -366,20 +393,14 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         encapsulated.res_hdr.as_deref(),
     );
 
-    let body_for_cdr = body.clone();
-    let filename_for_cdr = filename.clone();
-    let policy_for_cdr = policy.clone();
-
-    let cdr_res = tokio::task::spawn_blocking(move || {
-        let ident =
-            gantry_identify::identify_bytes_with_name(&body_for_cdr, Some(&filename_for_cdr));
-        gantry_services::cdr::protect_bytes(
-            &body_for_cdr,
-            &ident.file_type,
-            &filename_for_cdr,
-            &policy_for_cdr,
-        )
-    })
+    let ident = gantry_identify::identify_bytes_with_name(&body, Some(&filename));
+    let cdr_res = crate::cdr_sandbox::protect_bytes_with_isolation(
+        body.clone(),
+        ident.file_type,
+        filename.clone(),
+        policy.clone(),
+        cdr_sandbox,
+    )
     .await;
 
     let (mut report, sanitized_opt) = match cdr_res {

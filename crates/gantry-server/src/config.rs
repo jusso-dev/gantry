@@ -40,6 +40,10 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_LOG_LEVEL", default_value = "info")]
     pub log_level: String,
 
+    /// Structured log output format (`pretty` or `json`).
+    #[arg(long, env = "GANTRY_LOG_FORMAT", default_value = "pretty")]
+    pub log_format: String,
+
     /// Optional socket address to bind the built-in RFC 3507 ICAP CDR server on (e.g. `0.0.0.0:1344`).
     #[arg(long, env = "GANTRY_ICAP_BIND")]
     pub icap_bind: Option<String>,
@@ -60,4 +64,17 @@ pub struct ServerConfig {
     /// `X-Forwarded-Proto: https` is present).
     #[arg(long, env = "GANTRY_COOKIE_SECURE", default_value_t = false)]
     pub cookie_secure: bool,
+
+    /// Isolate CDR document parsing & reconstruction in a resource-limited child process
+    /// (`gantry --cdr-worker`).
+    #[arg(long, env = "GANTRY_CDR_SANDBOX", default_value_t = false)]
+    pub cdr_sandbox: bool,
+
+    /// Allow unauthenticated scraping of Prometheus `/metrics` (default `false`: admin-only).
+    #[arg(long, env = "GANTRY_METRICS_PUBLIC", default_value_t = false)]
+    pub metrics_public: bool,
+
+    /// Internal mode: execute a single sandboxed CDR task over stdin/stdout and exit.
+    #[arg(long, hide = true, default_value_t = false)]
+    pub cdr_worker: bool,
 }

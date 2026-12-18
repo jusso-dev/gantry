@@ -29,8 +29,10 @@ use crate::state::AppState;
 /// ensures both `/api/v4/foo` and `/api/v4/foo/` resolve cleanly.
 pub fn api_router() -> Router<AppState> {
     Router::new()
-        // Health probe & Public OpenAPI 3.1.0 Specification (unauthenticated)
+        // Health, readiness, Prometheus metrics & Public OpenAPI 3.1.0 Specification
         .route("/healthz", get(system::healthz))
+        .route("/readyz", get(system::readyz))
+        .route("/metrics", get(system::prometheus_metrics))
         .route("/api/v4/openapi.json", get(openapi::openapi_spec))
         // Enterprise CDR Policies, Catalogue & Sync Protect
         .route("/api/v4/cdr/catalogue", get(cdr::get_catalogue))
@@ -189,6 +191,7 @@ pub fn api_router() -> Router<AppState> {
         // System & Help
         .route("/api/v4/system/status", get(system::system_status))
         .route("/api/v4/system/icap", get(system::system_icap))
+        .route("/api/v4/system/audit", get(system::list_audit_logs))
         .route(
             "/api/v4/system/classification",
             get(system::system_classification),

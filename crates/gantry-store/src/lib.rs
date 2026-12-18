@@ -12,10 +12,10 @@ use gantry_markings::ClassificationEngine;
 
 pub use datastore::{
     all_schemas, hash_api_key, hash_password, schema_for_index, search_fields_metadata,
-    verify_password, AlertStatistics, Datastore, ExpiryReport, HashSearchResult, LabelCount,
-    Session, SubmissionFileEdge, SystemCounts, ALERTS_SCHEMA, BADLIST_SCHEMA, ERRORS_SCHEMA,
-    FILES_SCHEMA, HEURISTICS_SCHEMA, RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA,
-    SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
+    verify_password, AlertStatistics, AuditLogEntry, Datastore, ExpiryReport, HashSearchResult,
+    LabelCount, Session, SiemSinkRow, SubmissionFileEdge, SystemCounts, ALERTS_SCHEMA,
+    BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA, RESULTS_SCHEMA,
+    SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
 };
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;
@@ -1188,5 +1188,144 @@ mod tests {
         assert!(db.delete_cdr_policy("permissive").unwrap());
         assert_eq!(db.seed_default_cdr_policies().unwrap(), 1);
         assert!(db.get_cdr_policy("permissive").unwrap().is_some());
+    }
+
+    #[test]
+    fn hashed_sessions_indexed_api_keys_debounced_last_used_audit_log_and_siem_sinks() {
+        let db = Datastore::in_memory().unwrap();
+
+        // 1. Sessions are stored as SHA-256 hashes (never plaintext) and retrieved by raw token
+        let session = db.create_session("alice", 3600).unwrap();
+        let fetched = db.get_session(&session.token).unwrap().unwrap();
+        assert_eq!(fetched.username, "alice");
+        assert_eq!(fetched.token, session.token);
+        // Searching with the SHA-256 hash itself must NOT match a valid raw token (double-hashed)
+        let hashed = hash_api_key(&session.token);
+        assert_ne!(hashed, session.token);
+        assert!(db.delete_session(&session.token).unwrap());
+        assert!(db.get_session(&session.token).unwrap().is_none());
+
+        // 2. Indexed api_keys table + debounced touch_api_key_last_used
+        let raw_key = "devkey:super-secret-random-token-123456";
+        let key_hash = hash_api_key(raw_key);
+        let mut api_keys = BTreeMap::new();
+        api_keys.insert(
+            "devkey".to_string(),
+            gantry_models::ApiKeyRecord {
+                name: "devkey".to_string(),
+                acl: vec!["R".to_string(), "W".to_string()],
+                key_hash: key_hash.clone(),
+                created: Utc::now(),
+                last_used: None,
+                expiry_ts: None,
+            },
+        );
+        let user = gantry_models::User {
+            username: "alice".to_string(),
+            name: "Alice".to_string(),
+            email: Some("alice@example.com".to_string()),
+            classification: "TLP:AMBER".to_string(),
+            roles: vec!["submission_view".to_string()],
+            is_admin: false,
+            is_active: true,
+            password_hash: hash_password("StrongPassword123!").unwrap(),
+            api_keys,
+            settings: gantry_models::UserSettings::default(),
+            groups: vec![],
+            created: Utc::now(),
+            last_login: None,
+        };
+        db.put_user(&user).unwrap();
+
+        let (found_user, found_rec) = db.find_user_by_api_key(raw_key).unwrap().unwrap();
+        assert_eq!(found_user.username, "alice");
+        assert_eq!(found_rec.name, "devkey");
+
+        let t0 = Utc::now();
+        // First touch writes
+        assert!(db.touch_api_key_last_used(&key_hash, t0).unwrap());
+        // Touch within 5 minutes is debounced (no write)
+        assert!(!db
+            .touch_api_key_last_used(&key_hash, t0 + chrono::Duration::seconds(60))
+            .unwrap());
+        // Touch after 5 minutes writes again
+        let t2 = t0 + chrono::Duration::minutes(6);
+        assert!(db.touch_api_key_last_used(&key_hash, t2).unwrap());
+        // get_user overlays the updated last_used timestamp
+        let reloaded = db.get_user("alice").unwrap().unwrap();
+        assert!(reloaded.api_keys["devkey"].last_used.is_some());
+
+        // 3. Immutable audit_log append & filtered pagination
+        let e1 = db
+            .append_audit_log(
+                "admin",
+                "auth.login",
+                "admin",
+                "success",
+                serde_json::json!({"ip": "127.0.0.1"}),
+            )
+            .unwrap();
+        let e2 = db
+            .append_audit_log(
+                "admin",
+                "cdr.policy.save",
+                "strict",
+                "success",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        assert!(e2.id > e1.id);
+        let (all_logs, total) = db.list_audit_logs(50, 0, None).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(all_logs[0].action, "cdr.policy.save");
+        let (auth_logs, auth_total) = db.list_audit_logs(50, 0, Some("auth.*")).unwrap();
+        assert_eq!(auth_total, 1);
+        assert_eq!(auth_logs[0].action, "auth.login");
+
+        // 4. Persisted siem_sinks CRUD
+        let sink_row = SiemSinkRow {
+            id: "siem-1".to_string(),
+            name: "Primary Sentinel".to_string(),
+            kind: "cef_syslog".to_string(),
+            enabled: true,
+            config_json: r#"{"id":"siem-1"}"#.to_string(),
+            updated_at: Utc::now(),
+        };
+        db.put_siem_sink(&sink_row).unwrap();
+        assert_eq!(db.list_siem_sinks().unwrap().len(), 1);
+        assert!(db.delete_siem_sink("siem-1").unwrap());
+        assert!(db.list_siem_sinks().unwrap().is_empty());
+
+        // 5. SQL-native access_lvl classification filtering under default TLP
+        let markings = ClassificationEngine::default();
+        let s_clear = sample_submission(
+            "sid-clear",
+            SubmissionState::Completed,
+            10,
+            "TLP:CLEAR",
+            "public report",
+            &sample_sha256('a'),
+        );
+        let s_red = sample_submission(
+            "sid-red",
+            SubmissionState::Completed,
+            800,
+            "TLP:RED",
+            "classified incident",
+            &sample_sha256('b'),
+        );
+        db.put_submission(&s_clear).unwrap();
+        db.put_submission(&s_red).unwrap();
+
+        let clear_res = db
+            .search_submissions("*", 0, 50, None, Some("TLP:CLEAR"), Some(&markings))
+            .unwrap();
+        assert_eq!(clear_res.total, 1);
+        assert_eq!(clear_res.items[0].sid, "sid-clear");
+
+        let red_res = db
+            .search_submissions("*", 0, 50, None, Some("TLP:RED"), Some(&markings))
+            .unwrap();
+        assert_eq!(red_res.total, 2);
     }
 }

@@ -9,6 +9,8 @@ use axum::http::header::{
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use gantry_models::{
     AnalysisError, AnalysisResult, ApiEnvelope, FileInfo, OntologyRecord, ResultSection, User,
 };
@@ -16,6 +18,7 @@ use gantry_services::cdr::{disarm_bytes, CdrReport};
 use gantry_store::BlobStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use zip::unstable::write::FileOptionsExt;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -383,7 +386,47 @@ pub async fn download_file(
         .trim()
         .to_ascii_lowercase();
 
+    if file_info
+        .classification
+        .to_ascii_uppercase()
+        .starts_with("TLP:RED")
+    {
+        let _ = state.db().append_audit_log(
+            &user.username,
+            "file.download.restricted",
+            &sha_lower,
+            "success",
+            json!({
+                "classification": file_info.classification,
+                "encoding": encoding,
+                "size": bytes.len(),
+            }),
+        );
+    }
+
     let safe_name = sanitize_download_name(query.name.as_deref().unwrap_or(&sha_lower));
+
+    if encoding == "cart" {
+        let cart_filename = if safe_name.ends_with(".cart") {
+            safe_name
+        } else {
+            format!("{safe_name}.cart")
+        };
+        let cart_bytes = pack_cart_v1(&bytes)
+            .map_err(|e| ApiError::Internal(format!("Failed packing CaRT container: {e}")))?;
+        let mut resp = Response::new(Body::from(cart_bytes));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{cart_filename}\""))
+        {
+            resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
+        }
+        attach_download_security_headers(resp.headers_mut());
+        return Ok(resp);
+    }
 
     if encoding == "zip" {
         let inner_name = safe_name
@@ -400,7 +443,7 @@ pub async fn download_file(
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zw = ZipWriter::new(&mut cursor);
-            let opts = SimpleFileOptions::default();
+            let opts = SimpleFileOptions::default().with_deprecated_encryption(b"infected");
             zw.start_file(inner_name, opts)
                 .map_err(|e| ApiError::Internal(format!("Failed creating ZIP entry: {e}")))?;
             zw.write_all(&bytes)
@@ -439,6 +482,64 @@ pub async fn download_file(
     }
     attach_download_security_headers(resp.headers_mut());
     Ok(resp)
+}
+
+/// Pack raw bytes into a standard Assemblyline / CSE CaRT v1 neutered malware container.
+///
+/// Format:
+/// - 38-byte mandatory header: `b"CART"`, `version=1 (u16 LE)`, `reserved=0 (u64 LE)`,
+///   16-byte default RC4 key (digits of pi), `opt_header_len=0 (u64 LE)`
+/// - Body: RC4-encrypted zlib-compressed payload
+/// - 28-byte mandatory footer: `b"TRAC"`, `reserved=0 (u64 LE)`,
+///   `opt_footer_pos (u64 LE)`, `opt_footer_len=0 (u64 LE)`
+pub(crate) fn pack_cart_v1(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    const CART_DEFAULT_RC4_KEY: [u8; 16] = [
+        0x03, 0x01, 0x04, 0x01, 0x05, 0x09, 0x02, 0x06, 0x03, 0x01, 0x04, 0x01, 0x05, 0x09, 0x02,
+        0x06,
+    ];
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(raw)?;
+    let mut encrypted_body = encoder.finish()?;
+    rc4_apply(&CART_DEFAULT_RC4_KEY, &mut encrypted_body);
+
+    let footer_pos = 38u64 + encrypted_body.len() as u64;
+    let mut out = Vec::with_capacity(38 + encrypted_body.len() + 28);
+    // 38-byte header
+    out.extend_from_slice(b"CART");
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&CART_DEFAULT_RC4_KEY);
+    out.extend_from_slice(&0u64.to_le_bytes());
+    // Encrypted zlib payload
+    out.extend_from_slice(&encrypted_body);
+    // 28-byte trailer
+    out.extend_from_slice(b"TRAC");
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&footer_pos.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    Ok(out)
+}
+
+fn rc4_apply(key: &[u8], data: &mut [u8]) {
+    let mut s = [0u8; 256];
+    for (i, slot) in s.iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    let mut j = 0u8;
+    for i in 0..256 {
+        j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+        s.swap(i, j as usize);
+    }
+    let mut i = 0u8;
+    let mut j = 0u8;
+    for b in data.iter_mut() {
+        i = i.wrapping_add(1);
+        j = j.wrapping_add(s[i as usize]);
+        s.swap(i as usize, j as usize);
+        let k = s[s[i as usize].wrapping_add(s[j as usize]) as usize];
+        *b ^= k;
+    }
 }
 
 fn sanitize_download_name(raw: &str) -> String {
@@ -493,6 +594,20 @@ pub(crate) async fn run_file_cdr(
         .get_file(&sha_lower)?
         .ok_or_else(|| ApiError::NotFound(format!("File '{sha_lower}' not found")))?;
     state.ensure_accessible(user, &file_info.classification)?;
+
+    if file_info
+        .classification
+        .to_ascii_uppercase()
+        .starts_with("TLP:RED")
+    {
+        let _ = state.db().append_audit_log(
+            &user.username,
+            "file.disarm.restricted",
+            &sha_lower,
+            "success",
+            json!({ "classification": file_info.classification }),
+        );
+    }
 
     let Some(bytes) = state.filestore().get(&sha_lower).await? else {
         return Err(ApiError::NotFound(format!(

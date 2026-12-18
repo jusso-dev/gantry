@@ -81,6 +81,13 @@ pub async fn login(
 
     let rate_key = username.to_ascii_lowercase();
     if state.is_login_rate_limited(&rate_key) {
+        let _ = state.db().append_audit_log(
+            username,
+            "auth.login",
+            username,
+            "rate_limited",
+            json!({}),
+        );
         return Err(ApiError::Unauthorized(
             "Too many failed login attempts; please wait before retrying".to_string(),
         ));
@@ -99,6 +106,13 @@ pub async fn login(
 
     let Some(mut user) = user_opt else {
         state.record_login_failure(&rate_key);
+        let _ = state.db().append_audit_log(
+            username,
+            "auth.login",
+            username,
+            "failure",
+            json!({ "reason": "unknown_user" }),
+        );
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_string(),
         ));
@@ -106,6 +120,13 @@ pub async fn login(
 
     if !pw_ok || !user.is_active {
         state.record_login_failure(&rate_key);
+        let _ = state.db().append_audit_log(
+            &user.username,
+            "auth.login",
+            &user.username,
+            "failure",
+            json!({ "reason": if !user.is_active { "inactive_account" } else { "invalid_password" } }),
+        );
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_string(),
         ));
@@ -118,6 +139,13 @@ pub async fn login(
         .create_session(&user.username, state.session_duration_secs)?;
     user.last_login = Some(Utc::now());
     let _ = state.db().put_user(&user);
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "auth.login",
+        &user.username,
+        "success",
+        json!({ "is_admin": user.is_admin }),
+    );
 
     let privileges: Vec<&str> = if user.is_admin {
         vec!["R", "W", "E", "C"]
@@ -149,12 +177,23 @@ pub async fn login(
 
 /// `POST /api/v4/auth/logout`
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    let mut actor: Option<String> = None;
     for val in headers.get_all(COOKIE) {
         if let Ok(raw) = val.to_str() {
             if let Some(token) = extract_session_cookie(raw) {
+                if actor.is_none() {
+                    if let Ok(Some(sess)) = state.db().get_session(&token) {
+                        actor = Some(sess.username);
+                    }
+                }
                 let _ = state.db().delete_session(&token);
             }
         }
+    }
+    if let Some(uname) = actor {
+        let _ = state
+            .db()
+            .append_audit_log(&uname, "auth.logout", &uname, "success", json!({}));
     }
 
     let mut resp = ApiJson::ok(json!({ "success": true })).into_response();
@@ -212,6 +251,13 @@ pub async fn create_apikey(
 
     user.api_keys.insert(name.to_string(), record);
     state.db().put_user(&user)?;
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "auth.apikey.create",
+        name,
+        "success",
+        json!({ "acl": acl }),
+    );
 
     ok(json!({
         "apikey": raw_key,
@@ -231,5 +277,12 @@ pub async fn delete_apikey(
         return Err(ApiError::NotFound(format!("API key '{name}' not found")));
     }
     state.db().put_user(&user)?;
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "auth.apikey.delete",
+        &name,
+        "success",
+        json!({}),
+    );
     ok(json!({ "success": true }))
 }

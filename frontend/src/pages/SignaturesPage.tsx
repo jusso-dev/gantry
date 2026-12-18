@@ -4,7 +4,7 @@ import { signatureApi } from '../api/client';
 import type { Signature, SignatureStatus } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
 import { useToast } from '../context/ToastContext';
-import { Modal } from '../components/Modal';
+import { ConfirmModal, Modal } from '../components/Modal';
 
 const STATUS_CYCLE: Record<SignatureStatus, SignatureStatus> = {
   DEPLOYED: 'NOISY',
@@ -48,6 +48,8 @@ export function SignaturesPage() {
   const [description, setDescription] = useState('');
   const [data, setData] = useState(DEFAULT_YARA);
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Signature | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -128,14 +130,18 @@ export function SignaturesPage() {
     }
   };
 
-  const handleDelete = async (sig: Signature) => {
-    if (!window.confirm(`Delete signature "${sig.name}"?`)) return;
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
     try {
-      await signatureApi.delete(sig.id);
-      toast.success(`Deleted ${sig.name}`);
+      await signatureApi.delete(deleteTarget.id);
+      toast.success(`Deleted ${deleteTarget.name}`);
+      setDeleteTarget(null);
       void load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -248,7 +254,7 @@ export function SignaturesPage() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => void handleDelete(sig)}
+                        onClick={() => setDeleteTarget(sig)}
                         className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
                         title="Delete signature"
                         aria-label={`Delete ${sig.name}`}
@@ -365,6 +371,21 @@ export function SignaturesPage() {
           </div>
         </div>
       </Modal>
+
+      <ConfirmModal
+        open={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={confirmDelete}
+        title="Delete YARA Signature"
+        confirmLabel={deleting ? 'Deleting…' : 'Delete signature'}
+        busy={deleting}
+        message={
+          <>
+            Permanently delete signature{' '}
+            <span className="font-semibold text-[var(--color-ink)]">{deleteTarget?.name}</span>?
+          </>
+        }
+      />
     </div>
   );
 }

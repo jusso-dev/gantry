@@ -7,7 +7,7 @@ import { formatRelativeTime } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
-import { Modal } from '../components/Modal';
+import { ConfirmModal, Modal } from '../components/Modal';
 
 export function UsersPage() {
   const { user: currentUser } = useAuth();
@@ -25,6 +25,8 @@ export function UsersPage() {
   const [classification, setClassification] = useState<string>('TLP:RED');
   const [isAdmin, setIsAdmin] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -74,18 +76,26 @@ export function UsersPage() {
     }
   };
 
-  const handleDelete = async (uname: string) => {
+  const requestDelete = (uname: string) => {
     if (uname === currentUser?.username) {
       toast.error('You cannot delete your own account.');
       return;
     }
-    if (!window.confirm(`Delete user "${uname}"?`)) return;
+    setDeleteTarget(uname);
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
     try {
-      await userApi.delete(uname);
-      toast.success(`Deleted user ${uname}`);
+      await userApi.delete(deleteTarget);
+      toast.success(`Deleted user ${deleteTarget}`);
+      setDeleteTarget(null);
       void load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -190,7 +200,7 @@ export function UsersPage() {
                     <button
                       type="button"
                       disabled={u.username === currentUser?.username}
-                      onClick={() => void handleDelete(u.username)}
+                      onClick={() => requestDelete(u.username)}
                       className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
                       title="Delete user"
                       aria-label={`Delete ${u.username}`}
@@ -307,6 +317,22 @@ export function UsersPage() {
           </label>
         </div>
       </Modal>
+
+      <ConfirmModal
+        open={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={confirmDelete}
+        title="Delete Operator Account"
+        confirmLabel={deleting ? 'Deleting…' : 'Delete user'}
+        busy={deleting}
+        message={
+          <>
+            Permanently delete operator account{' '}
+            <span className="font-semibold text-[var(--color-ink)]">{deleteTarget}</span> and
+            revoke all active sessions and API keys?
+          </>
+        }
+      />
     </div>
   );
 }

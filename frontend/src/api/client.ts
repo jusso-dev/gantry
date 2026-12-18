@@ -7,6 +7,7 @@ import type {
   AnalysisError,
   AnalysisResult,
   ApiEnvelope,
+  AuditLogEntry,
   CdrCatalogueEntry,
   CdrPolicy,
   CdrProtectResponse,
@@ -214,7 +215,7 @@ export const fileApi = {
     apiRequest<FileStringsResponse>(
       `/api/v4/file/strings/${encodeURIComponent(sha256)}/${buildQuery({ min_len, limit })}`
     ),
-  downloadUrl: (sha256: string, encoding: 'raw' | 'zip' = 'raw', name?: string) =>
+  downloadUrl: (sha256: string, encoding: 'raw' | 'zip' | 'cart' = 'raw', name?: string) =>
     `/api/v4/file/download/${encodeURIComponent(sha256)}/${buildQuery({ encoding, name })}`,
   disarmInfo: (sha256: string, name?: string) =>
     apiRequest<CdrReport>(
@@ -386,7 +387,7 @@ export const workflowApi = {
 export const userApi = {
   list: () => apiRequest<PaginatedResponse<User>>('/api/v4/user/list/'),
   get: (username: string) => apiRequest<User>(`/api/v4/user/${encodeURIComponent(username)}/`),
-  save: (username: string, data: Partial<User> & { password?: string }) =>
+  save: (username: string, data: Partial<User> & { password?: string; current_password?: string }) =>
     apiRequest<{ success: boolean }>(`/api/v4/user/${encodeURIComponent(username)}/`, {
       method: 'POST',
       body: data,
@@ -454,5 +455,9 @@ export const systemApi = {
     apiRequest<{ success: boolean; message: string }>(
       `/api/v4/system/sinks/${encodeURIComponent(id)}/test/`,
       { method: 'POST' }
+    ),
+  audit: (params?: { limit?: number; offset?: number; action?: string }) =>
+    apiRequest<{ items: AuditLogEntry[]; total: number }>(
+      '/api/v4/system/audit/' + buildQuery(params ?? {})
     ),
 };

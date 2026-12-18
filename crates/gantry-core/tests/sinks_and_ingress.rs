@@ -592,3 +592,63 @@ async fn strelka_scan_ingress_eicar_persists_alerts_and_returns_yara_signature()
         "ephemeral scan must not add a second alert"
     );
 }
+
+#[tokio::test]
+async fn siem_sinks_persist_across_restart_and_deliver_via_bounded_worker_queue() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("sinks.db");
+    let ndjson_path = dir.path().join("queued.ndjson");
+
+    {
+        let db = std::sync::Arc::new(gantry_store::Datastore::open(&db_path).unwrap());
+        let mgr = SinkManager::with_datastore(Some(db));
+        mgr.add_sink(SinkConfig {
+            id: "persisted-ecs".to_string(),
+            name: "Persisted Elastic NDJSON".to_string(),
+            enabled: true,
+            kind: SinkKind::ElasticEcs {
+                url: None,
+                index: "logs-gantry.triage-test".to_string(),
+                ndjson_path: Some(ndjson_path.clone()),
+                api_key: None,
+                min_score: 0,
+            },
+        });
+        assert_eq!(mgr.list_sinks().len(), 1);
+    }
+
+    // Reopen SQLite in a brand-new SinkManager and verify the sink was restored automatically
+    let db2 = std::sync::Arc::new(gantry_store::Datastore::open(&db_path).unwrap());
+    let mgr2 = SinkManager::with_datastore(Some(db2));
+    let restored = mgr2.list_sinks();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, "persisted-ecs");
+
+    // Non-blocking enqueue_event delivers through the dedicated bounded worker task
+    let ev = sample_malicious_event();
+    mgr2.enqueue_event(&ev);
+
+    let mut delivered = false;
+    for _ in 0..40 {
+        if mgr2
+            .get_status("persisted-ecs")
+            .is_some_and(|st| st.sent_count == 1 && st.dropped_count == 0)
+        {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        delivered,
+        "bounded sink worker did not deliver event in time"
+    );
+    let content = tokio::fs::read_to_string(&ndjson_path).await.unwrap();
+    assert_eq!(content.lines().count(), 1);
+
+    // Removing the sink deletes it from SQLite as well
+    assert!(mgr2.remove_sink("persisted-ecs"));
+    let db3 = std::sync::Arc::new(gantry_store::Datastore::open(&db_path).unwrap());
+    let mgr3 = SinkManager::with_datastore(Some(db3));
+    assert!(mgr3.list_sinks().is_empty());
+}

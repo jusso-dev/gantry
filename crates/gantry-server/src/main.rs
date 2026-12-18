@@ -6,7 +6,8 @@ use gantry_core::{EngineConfig, GantryEngine};
 use gantry_markings::ClassificationEngine;
 use gantry_models::API_SERVER_VERSION;
 use gantry_server::{
-    build_router, serve_icap, AppState, IcapMetrics, IcapRuntimeConfig, ServerConfig,
+    build_router, cdr_sandbox, serve_icap_with_sandbox, AppState, IcapMetrics, IcapRuntimeConfig,
+    ServerConfig,
 };
 use gantry_store::Storage;
 use tokio::net::TcpListener;
@@ -14,16 +15,37 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cfg = ServerConfig::parse();
 
+    // Isolated CDR worker mode: execute a single stdin/stdout CDR job with OS rlimits
+    // without spawning a Tokio thread pool or opening SQLite.
+    if cfg.cdr_worker {
+        return cdr_sandbox::run_cdr_worker_stdio();
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime")?;
+    rt.block_on(run_server(cfg))
+}
+
+async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(cfg.log_level.clone()));
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_target(true)
-        .init();
+    if cfg.log_format.trim().eq_ignore_ascii_case("json") {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_target(true)
+            .json()
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_target(true)
+            .init();
+    }
 
     let markings = ClassificationEngine::default();
     let storage = Storage::open(&cfg.data_dir, markings)
@@ -81,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
         let mut icap_shutdown_rx = shutdown_tx.subscribe();
         let metrics_clone = icap_metrics.clone();
         let default_policy = cfg.icap_policy.clone();
+        let icap_cdr_sandbox = cfg.cdr_sandbox;
 
         let handle = tokio::spawn(async move {
             let shutdown_fut = async move {
@@ -90,11 +113,12 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             };
-            if let Err(err) = serve_icap(
+            if let Err(err) = serve_icap_with_sandbox(
                 icap_listener,
                 storage_for_icap,
                 metrics_clone,
                 default_policy,
+                icap_cdr_sandbox,
                 shutdown_fut,
             )
             .await
@@ -139,7 +163,8 @@ async fn main() -> anyhow::Result<()> {
         cfg.alert_threshold,
     )
     .with_icap(icap_config.clone(), icap_metrics)
-    .with_security(cors_origins, cfg.service_api_key.clone(), cfg.cookie_secure);
+    .with_security(cors_origins, cfg.service_api_key.clone(), cfg.cookie_secure)
+    .with_runtime_flags(cfg.cdr_sandbox, cfg.metrics_public);
     let app = build_router(state);
 
     let listener = TcpListener::bind(&cfg.bind)
@@ -174,6 +199,8 @@ async fn main() -> anyhow::Result<()> {
         version = API_SERVER_VERSION,
         url = %format!("http://{local_addr}"),
         icap = %icap_mode,
+        cdr_sandbox = cfg.cdr_sandbox,
+        log_format = %cfg.log_format,
         auth = auth_mode,
         data_dir = %cfg.data_dir.display(),
         frontend = %spa_mode,

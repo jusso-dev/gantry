@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Globe, RefreshCw, Settings2 } from 'lucide-react';
+import { Globe, Lock, RefreshCw, Settings2 } from 'lucide-react';
 import { serviceApi } from '../api/client';
 import type { ServiceSpec, ServiceStage } from '../api/types';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/Modal';
 
 const STAGE_ORDER: ServiceStage[] = ['FILTER', 'EXTRACT', 'CORE', 'SECONDARY', 'POST'];
 
 export function ServicesPage() {
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.is_admin);
   const toast = useToast();
   const [services, setServices] = useState<ServiceSpec[]>([]);
   const [loading, setLoading] = useState(true);
@@ -45,6 +48,7 @@ export function ServicesPage() {
   const enabledCount = useMemo(() => services.filter((s) => s.enabled).length, [services]);
 
   const toggleEnabled = async (svc: ServiceSpec) => {
+    if (!isAdmin) return;
     const next = !svc.enabled;
     try {
       await serviceApi.update(svc.name, { enabled: next });
@@ -58,6 +62,7 @@ export function ServicesPage() {
   };
 
   const openEditor = (svc: ServiceSpec) => {
+    if (!isAdmin) return;
     setEditing(svc);
     setTimeoutVal(svc.timeout || 60);
     setAcceptsVal(svc.accepts || '.*');
@@ -121,6 +126,16 @@ export function ServicesPage() {
           </button>
         </div>
       </div>
+
+      {!isAdmin && (
+        <div className="g-surface-inset px-4 py-2.5 flex items-center gap-2 text-xs text-[var(--color-ink-2)]">
+          <Lock className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
+          <span>
+            Read-only view — administrator privileges are required to toggle or reconfigure
+            analysis services.
+          </span>
+        </div>
+      )}
 
       {grouped.map((group) => {
         const stageEnabled = group.items.filter((s) => s.enabled).length;
@@ -243,35 +258,54 @@ export function ServicesPage() {
                         </td>
 
                         <td className="px-4 py-3 align-middle text-right whitespace-nowrap">
-                          <div className="inline-flex items-center justify-end gap-3">
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-checked={svc.enabled}
-                              aria-label={`${svc.enabled ? 'Disable' : 'Enable'} ${svc.name}`}
-                              onClick={() => void toggleEnabled(svc)}
-                              className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full p-[2px] cursor-pointer transition-colors duration-[140ms] ${
+                          {isAdmin ? (
+                            <div className="inline-flex items-center justify-end gap-3">
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={svc.enabled}
+                                aria-label={`${svc.enabled ? 'Disable' : 'Enable'} ${svc.name}`}
+                                onClick={() => void toggleEnabled(svc)}
+                                className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full p-[2px] cursor-pointer transition-colors duration-[140ms] ${
+                                  svc.enabled
+                                    ? 'bg-[var(--color-accent)]'
+                                    : 'bg-[var(--color-rule-strong)]'
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-3.5 w-3.5 rounded-full bg-[var(--color-paper)] transition-transform duration-[140ms] ${
+                                    svc.enabled ? 'translate-x-3.5' : 'translate-x-0'
+                                  }`}
+                                />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => openEditor(svc)}
+                                className="g-btn-secondary h-7! px-2.5! text-xs!"
+                              >
+                                <Settings2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                                Configure
+                              </button>
+                            </div>
+                          ) : (
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${
                                 svc.enabled
-                                  ? 'bg-[var(--color-accent)]'
-                                  : 'bg-[var(--color-rule-strong)]'
+                                  ? 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]'
+                                  : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]'
                               }`}
                             >
                               <span
-                                className={`inline-block h-3.5 w-3.5 rounded-full bg-[var(--color-paper)] transition-transform duration-[140ms] ${
-                                  svc.enabled ? 'translate-x-3.5' : 'translate-x-0'
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  svc.enabled
+                                    ? 'bg-[var(--verdict-safe)]'
+                                    : 'bg-[var(--color-rule-strong)]'
                                 }`}
                               />
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => openEditor(svc)}
-                              className="g-btn-secondary h-7! px-2.5! text-xs!"
-                            >
-                              <Settings2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                              Configure
-                            </button>
-                          </div>
+                              {svc.enabled ? 'Enabled' : 'Disabled'}
+                            </span>
+                          )}
                         </td>
                       </tr>
                     );

@@ -15,6 +15,7 @@ import { scoreToVerdict } from '../lib/verdict';
 import { formatRelativeTime, formatTimestamp } from '../lib/format';
 import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
+import { ConfirmModal } from '../components/Modal';
 import { ScorePill, SubmissionStateBadge, VerdictBadge } from '../components/VerdictBadge';
 
 type VerdictFilter = 'all' | 'malicious' | 'suspicious' | 'info' | 'safe';
@@ -40,6 +41,8 @@ export function SubmissionsPage() {
   const [activeQuery, setActiveQuery] = useState('');
   const [verdictFilter, setVerdictFilter] = useState<VerdictFilter>('all');
   const [loading, setLoading] = useState(true);
+  const [deleteTargetSid, setDeleteTargetSid] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -86,15 +89,23 @@ export function SubmissionsPage() {
     }
   };
 
-  const handleDelete = async (e: React.MouseEvent, sid: string) => {
+  const handleDeleteClick = (e: React.MouseEvent, sid: string) => {
     e.stopPropagation();
-    if (!window.confirm(`Delete submission ${sid}?`)) return;
+    setDeleteTargetSid(sid);
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteTargetSid) return;
+    setDeleting(true);
     try {
-      await submissionApi.delete(sid);
-      toast.success(`Deleted submission ${sid}`);
+      await submissionApi.delete(deleteTargetSid);
+      toast.success(`Deleted submission ${deleteTargetSid}`);
+      setDeleteTargetSid(null);
       void load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -238,7 +249,7 @@ export function SubmissionsPage() {
                       </button>
                       <button
                         type="button"
-                        onClick={(e) => void handleDelete(e, sub.sid)}
+                        onClick={(e) => handleDeleteClick(e, sub.sid)}
                         title="Delete submission"
                         aria-label={`Delete ${sub.sid}`}
                         className="g-btn-ghost h-7 w-7 px-0 hover:text-[var(--verdict-critical)]"
@@ -289,6 +300,24 @@ export function SubmissionsPage() {
           </div>
         </div>
       </section>
+
+      <ConfirmModal
+        open={deleteTargetSid !== null}
+        onClose={() => setDeleteTargetSid(null)}
+        onConfirm={confirmDelete}
+        title="Delete Submission"
+        confirmLabel={deleting ? 'Deleting…' : 'Delete submission'}
+        busy={deleting}
+        message={
+          <>
+            Permanently delete submission{' '}
+            <span className="font-mono font-semibold text-[var(--color-ink)]">
+              {deleteTargetSid}
+            </span>{' '}
+            and its associated analysis record? This action cannot be undone.
+          </>
+        }
+      />
     </div>
   );
 }

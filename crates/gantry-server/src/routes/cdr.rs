@@ -490,7 +490,7 @@ pub async fn get_policy(
 /// `PUT /api/v4/cdr/policy/{name}` (Admin only)
 pub async fn put_policy(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     Path(name): Path<String>,
     Json(input): Json<CdrPolicyInput>,
 ) -> ApiResult<ApiJson<Value>> {
@@ -518,13 +518,20 @@ pub async fn put_policy(
     )?;
 
     state.db().put_cdr_policy(&policy)?;
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "cdr.policy.save",
+        &policy.name,
+        "success",
+        json!({ "is_builtin": policy.is_builtin }),
+    );
     ok(policy_to_json(&policy))
 }
 
 /// `DELETE /api/v4/cdr/policy/{name}` (Admin only)
 pub async fn delete_policy(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let trimmed = name.trim();
@@ -540,13 +547,20 @@ pub async fn delete_policy(
             "CDR policy '{trimmed}' not found"
         )));
     }
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "cdr.policy.delete",
+        trimmed,
+        "success",
+        json!({}),
+    );
     ok(json!({ "success": true }))
 }
 
 /// `POST /api/v4/cdr/policy/{name}/reset` (Admin only)
 pub async fn reset_policy(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let trimmed = name.trim();
@@ -557,6 +571,13 @@ pub async fn reset_policy(
     })?;
 
     state.db().put_cdr_policy(&preset)?;
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "cdr.policy.reset",
+        &preset.name,
+        "success",
+        json!({}),
+    );
     ok(policy_to_json(&preset))
 }
 
@@ -800,20 +821,15 @@ pub async fn protect(
     }
 
     let final_filename = filename.unwrap_or_else(|| "upload.bin".to_string());
-    let bytes_for_cdr = bytes.clone();
-    let filename_for_cdr = final_filename.clone();
-    let policy_for_cdr = policy.clone();
+    let ident = gantry_identify::identify_bytes_with_name(&bytes, Some(&final_filename));
 
-    let (mut report, sanitized_opt) = tokio::task::spawn_blocking(move || {
-        let ident =
-            gantry_identify::identify_bytes_with_name(&bytes_for_cdr, Some(&filename_for_cdr));
-        gantry_services::cdr::protect_bytes(
-            &bytes_for_cdr,
-            &ident.file_type,
-            &filename_for_cdr,
-            &policy_for_cdr,
-        )
-    })
+    let (mut report, sanitized_opt) = crate::cdr_sandbox::protect_bytes_with_isolation(
+        bytes.clone(),
+        ident.file_type,
+        final_filename.clone(),
+        policy.clone(),
+        state.cdr_sandbox,
+    )
     .await
     .map_err(|e| ApiError::Internal(format!("CDR protect worker task failed: {e}")))?;
     report.applied_policy_source = applied_source.to_string();

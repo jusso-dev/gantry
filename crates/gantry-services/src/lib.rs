@@ -32,8 +32,8 @@ pub use sdk::{
     SignatureProvider, StaticSignatureProvider,
 };
 pub use yara_scanner::{
-    default_signatures, evaluate_rule, parse_yara_rules, RuleMatch, StringMatch, YaraRule,
-    YaraScannerService,
+    compute_signatures_fingerprint, default_signatures, evaluate_rule, parse_yara_rules,
+    CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule, YaraScannerService,
 };
 
 /// Instantiate all 12 built-in pure-Rust Gantry analysis services in pipeline stage order.

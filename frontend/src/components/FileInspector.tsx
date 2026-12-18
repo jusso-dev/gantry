@@ -13,6 +13,7 @@ import {
   Info,
   Layers,
   Loader2,
+  Package,
   Search,
   ShieldBan,
   ShieldCheck,
@@ -402,10 +403,18 @@ export function FileInspector({
             <a
               href={fileApi.downloadUrl(sha256, 'zip', fileName ? `${fileName}.zip` : undefined)}
               className="g-btn-secondary h-8 px-2.5 text-xs"
-              title="Download ZIP-wrapped artifact archive"
+              title="Download password-protected ZIP (password: infected)"
             >
               <Archive className="w-3.5 h-3.5" />
               ZIP
+            </a>
+            <a
+              href={fileApi.downloadUrl(sha256, 'cart', fileName ? `${fileName}.cart` : undefined)}
+              className="g-btn-secondary h-8 px-2.5 text-xs"
+              title="Download CaRT neutered malware container"
+            >
+              <Package className="w-3.5 h-3.5" />
+              CaRT
             </a>
             <button
               type="button"

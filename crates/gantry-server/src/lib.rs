@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod cdr_sandbox;
 pub mod config;
 pub mod error;
 pub mod icap;
@@ -22,7 +23,7 @@ use tower_http::normalize_path::NormalizePath;
 use tower_http::trace::TraceLayer;
 
 pub use config::ServerConfig;
-pub use icap::{serve_icap, IcapMetrics, IcapStatus};
+pub use icap::{serve_icap, serve_icap_with_sandbox, IcapMetrics, IcapStatus};
 pub use state::{AppState, IcapRuntimeConfig};
 
 /// Maximum accepted HTTP request body / multipart upload size (100 MiB).
@@ -108,7 +109,7 @@ async fn security_headers_and_csrf(
         });
     headers.entry(CONTENT_SECURITY_POLICY).or_insert_with(|| {
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         )
     });
     resp

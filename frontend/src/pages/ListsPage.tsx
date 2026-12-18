@@ -4,7 +4,7 @@ import { listApi } from '../api/client';
 import type { ListEntry } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
 import { useToast } from '../context/ToastContext';
-import { Modal } from '../components/Modal';
+import { ConfirmModal, Modal } from '../components/Modal';
 
 export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
   const toast = useToast();
@@ -23,6 +23,8 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
   const [tagValue, setTagValue] = useState('');
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ListEntry | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -51,14 +53,18 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
     }
   };
 
-  const handleDelete = async (entry: ListEntry) => {
-    if (!window.confirm(`Remove entry ${entry.id} from ${title}?`)) return;
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
     try {
-      await listApi.delete(kind, entry.id);
+      await listApi.delete(kind, deleteTarget.id);
       toast.success(`Removed entry from ${title}`);
+      setDeleteTarget(null);
       void load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -248,7 +254,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                     <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                       <button
                         type="button"
-                        onClick={() => void handleDelete(entry)}
+                        onClick={() => setDeleteTarget(entry)}
                         className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
                         title={`Delete from ${title}`}
                         aria-label={`Delete entry ${entry.id}`}
@@ -377,6 +383,24 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
           </div>
         </div>
       </Modal>
+
+      <ConfirmModal
+        open={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={confirmDelete}
+        title={`Remove ${title} Entry`}
+        confirmLabel={deleting ? 'Removing…' : 'Remove entry'}
+        busy={deleting}
+        message={
+          <>
+            Remove entry{' '}
+            <span className="font-mono font-semibold text-[var(--color-ink)] break-all">
+              {deleteTarget?.id}
+            </span>{' '}
+            from {title}?
+          </>
+        }
+      />
     </div>
   );
 }

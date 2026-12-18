@@ -99,17 +99,21 @@ impl TestHarness {
     }
 
     async fn login_admin(&self) -> String {
+        self.login_as("admin", "test-admin-pw").await
+    }
+
+    async fn login_as(&self, username: &str, password: &str) -> String {
         let (status, headers, body) = self
             .json_req(
                 Method::POST,
                 "/api/v4/auth/login/",
                 None,
-                Some(json!({ "user": "admin", "password": "test-admin-pw" })),
+                Some(json!({ "user": username, "password": password })),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "login failed: {body}");
         assert_eq!(body["api_status_code"], 200);
-        assert_eq!(body["api_response"]["username"], "admin");
+        assert_eq!(body["api_response"]["username"], username);
 
         let set_cookie = headers
             .get(SET_COOKIE)
@@ -602,9 +606,13 @@ async fn multipart_eicar_and_zip_powershell_submission_file_endpoints_and_alerts
     );
     let mut archive = ZipArchive::new(Cursor::new(zip_dl_bytes)).expect("valid zip download");
     assert_eq!(archive.len(), 1);
+    assert!(
+        archive.by_index(0).is_err(),
+        "ZIP download should require password 'infected'"
+    );
     let mut extracted = Vec::new();
     archive
-        .by_index(0)
+        .by_index_decrypt(0, b"infected")
         .unwrap()
         .read_to_end(&mut extracted)
         .unwrap();
@@ -3427,4 +3435,287 @@ async fn security_threat_model_regressions() {
         )
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn enterprise_hardening_observability_cart_encrypted_zip_and_cdr_sandbox_e2e() {
+    let h = TestHarness::new(false);
+
+    // 1. /readyz unauthenticated probe + air-gapped CSP (zero Google Fonts)
+    let (st, headers, body) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let ready_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ready_json["status"], "ready");
+    assert_eq!(ready_json["datastore"], "ok");
+    assert_eq!(ready_json["filestore"], "ok");
+    let csp = headers
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        !csp.contains("fonts.googleapis.com") && !csp.contains("fonts.gstatic.com"),
+        "CSP must be air-gap safe with zero external Google Fonts origins: {csp}"
+    );
+
+    // Login as admin + create analyst account
+    let admin_cookie = h.login_admin().await;
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/user/analyst_ops/",
+            Some(&admin_cookie),
+            Some(json!({
+                "name": "Ops Analyst",
+                "password": "InitialPassword123!",
+                "classification": "TLP:CLEAR",
+                "is_admin": false
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let analyst_cookie = h.login_as("analyst_ops", "InitialPassword123!").await;
+
+    // 2. /metrics is admin-only by default and outputs Prometheus exposition text
+    let (st, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .header(COOKIE, &analyst_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, mheaders, mbody) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/metrics")
+                .header(COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mheaders
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("text/plain"));
+    let metrics_text = String::from_utf8_lossy(&mbody);
+    assert!(metrics_text.contains("gantry_uptime_seconds"));
+    assert!(metrics_text.contains("gantry_records_total{collection=\"users\"}"));
+    assert!(metrics_text.contains("gantry_icap_requests_total"));
+
+    // 3. /api/v4/system/audit/ is admin-only and records auth.login & user.create
+    let (st, _, _) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/system/audit/",
+            Some(&analyst_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, audit_resp) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/system/audit/?limit=50",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let audit_items = audit_resp["api_response"]["items"].as_array().unwrap();
+    assert!(audit_items.iter().any(|e| e["action"] == "auth.login"));
+    assert!(audit_items.iter().any(|e| e["action"] == "user.create"));
+
+    // 4. Self-service password change requires valid current_password and revokes old session
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/user/analyst_ops/",
+            Some(&analyst_cookie),
+            Some(json!({ "password": "RotatedPassword456!" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/user/analyst_ops/",
+            Some(&analyst_cookie),
+            Some(json!({
+                "current_password": "WrongPassword!",
+                "password": "RotatedPassword456!"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/user/analyst_ops/",
+            Some(&analyst_cookie),
+            Some(json!({
+                "current_password": "InitialPassword123!",
+                "password": "RotatedPassword456!"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Old analyst session is now revoked; new password logs in cleanly
+    let (st, _, _) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/user/whoami/",
+            Some(&analyst_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let _new_analyst_cookie = h.login_as("analyst_ops", "RotatedPassword456!").await;
+
+    // 5. Submit sample & verify ZipCrypto-encrypted ("infected") ZIP + CaRT v1 downloads
+    let sample_payload = b"GANTRY_SAMPLE_PAYLOAD_FOR_ENCRYPTED_ZIP_AND_CART_TEST_0123456789";
+    let (st, _, submit_resp) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/submit/",
+            Some(&admin_cookie),
+            Some(json!({
+                "content": String::from_utf8_lossy(sample_payload),
+                "name": "sample_payload.bin"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "submit failed: {submit_resp}");
+    let sha256 = submit_resp["api_response"]["files"][0]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 5a. Encrypted ZIP (`encoding=zip`)
+    let (st, _, zip_bytes) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v4/file/download/{sha256}/?encoding=zip&name=sample_payload.bin"
+                ))
+                .header(COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "encrypted zip download failed: {}",
+        String::from_utf8_lossy(&zip_bytes)
+    );
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&zip_bytes)).unwrap();
+    // Unencrypted read must fail because the entry is encrypted
+    assert!(
+        archive.by_index(0).is_err(),
+        "ZIP entry must be password-encrypted"
+    );
+    let mut decrypted_entry = archive
+        .by_index_decrypt(0, b"infected")
+        .expect("decrypt with password 'infected'");
+    let mut extracted = Vec::new();
+    std::io::Read::read_to_end(&mut decrypted_entry, &mut extracted).unwrap();
+    assert_eq!(extracted, sample_payload);
+
+    // 5b. CaRT v1 neutered malware container (`encoding=cart`)
+    let (st, cart_headers, cart_bytes) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v4/file/download/{sha256}/?encoding=cart&name=sample_payload.bin"
+                ))
+                .header(COOKIE, &admin_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cart_headers
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("sample_payload.bin.cart"));
+    assert!(cart_bytes.len() > 38 + 28);
+    assert_eq!(&cart_bytes[0..4], b"CART");
+    assert_eq!(u16::from_le_bytes([cart_bytes[4], cart_bytes[5]]), 1);
+    assert_eq!(
+        &cart_bytes[cart_bytes.len() - 28..cart_bytes.len() - 24],
+        b"TRAC"
+    );
+    // Raw plaintext must NOT appear inside the neutered CaRT container
+    assert!(!cart_bytes
+        .windows(b"GANTRY_SAMPLE_PAYLOAD".len())
+        .any(|w| w == b"GANTRY_SAMPLE_PAYLOAD"));
+
+    // 6. Isolated `gantry --cdr-worker` child process round-trip over stdin/stdout
+    let bin_path = env!("CARGO_BIN_EXE_gantry");
+    let policy = gantry_models::CdrPolicy::preset_default();
+    let meta_json = serde_json::to_vec(&json!({
+        "file_type": "code/html",
+        "filename": "sandbox_test.html",
+        "policy": policy,
+    }))
+    .unwrap();
+    let dirty_html = b"<html><body><p>Hello</p><script>alert(1)</script></body></html>";
+
+    let mut child = std::process::Command::new(bin_path)
+        .arg("--cdr-worker")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn gantry --cdr-worker");
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(&(meta_json.len() as u32).to_be_bytes())
+            .unwrap();
+        stdin.write_all(&meta_json).unwrap();
+        stdin
+            .write_all(&(dirty_html.len() as u32).to_be_bytes())
+            .unwrap();
+        stdin.write_all(dirty_html).unwrap();
+    }
+    let out = child.wait_with_output().expect("wait cdr-worker");
+    assert!(
+        out.status.success(),
+        "gantry --cdr-worker failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep_len = u32::from_be_bytes(out.stdout[0..4].try_into().unwrap()) as usize;
+    let rep: gantry_models::CdrAnalysisReport =
+        serde_json::from_slice(&out.stdout[4..4 + rep_len]).unwrap();
+    assert_eq!(rep.outcome, gantry_models::CdrOutcome::Sanitised);
+    assert_eq!(out.stdout[4 + rep_len], 1u8);
+    let san_len =
+        u32::from_be_bytes(out.stdout[5 + rep_len..9 + rep_len].try_into().unwrap()) as usize;
+    let san_str = String::from_utf8_lossy(&out.stdout[9 + rep_len..9 + rep_len + san_len]);
+    assert!(!san_str.to_ascii_lowercase().contains("<script"));
+    assert!(san_str.contains("Hello"));
 }

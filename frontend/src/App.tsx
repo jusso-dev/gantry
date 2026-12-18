@@ -1,8 +1,10 @@
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react';
+import React from 'react';
+import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom';
+import { AlertTriangle, ArrowLeft, Loader2, RefreshCw, ShieldAlert } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { ToastProvider } from './context/ToastContext';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
 import { AccountPage } from './pages/AccountPage';
 import { AlertsPage } from './pages/AlertsPage';
@@ -21,6 +23,48 @@ import { SubmissionsPage } from './pages/SubmissionsPage';
 import { SubmitPage } from './pages/SubmitPage';
 import { UsersPage } from './pages/UsersPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
+
+function AdminRoute({ children }: { children: React.ReactNode }) {
+  const { user } = useAuth();
+  if (!user?.is_admin) {
+    return (
+      <div className="py-16 flex items-center justify-center">
+        <div className="max-w-md w-full g-surface overflow-hidden">
+          <div className="g-panel-header bg-[var(--color-paper-inset)]">
+            <div className="flex items-center gap-2">
+              <ShieldAlert
+                className="w-4 h-4 text-[var(--verdict-critical)] shrink-0"
+                strokeWidth={1.75}
+              />
+              <span className="text-xs font-semibold uppercase tracking-[0.06em] text-[var(--color-ink)]">
+                Access Restricted
+              </span>
+            </div>
+            <span className="px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[10px] font-semibold tabular-nums text-[var(--verdict-critical)]">
+              403
+            </span>
+          </div>
+          <div className="p-5 space-y-4">
+            <div className="space-y-1.5">
+              <h1 className="text-base font-bold text-[var(--color-ink)]">
+                403 Administrator Access Required
+              </h1>
+              <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">
+                This management view is restricted to accounts with administrator privileges.
+                Contact a Gantry administrator if your role requires access.
+              </p>
+            </div>
+            <Link to="/" className="g-btn-primary inline-flex">
+              <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.75} />
+              Return to Dashboard
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  return <>{children}</>;
+}
 
 function AuthGate() {
   const { status, errorMessage, refresh } = useAuth();
@@ -58,31 +102,40 @@ function AuthGate() {
   }
 
   return (
-    <Routes>
-      <Route element={<Layout />}>
-        <Route index element={<DashboardPage />} />
-        <Route path="clean" element={<CleanFilePage />} />
-        <Route path="submit" element={<SubmitPage />} />
-        <Route path="submissions" element={<SubmissionsPage />} />
-        <Route path="submission/:sid" element={<SubmissionDetailPage />} />
-        <Route path="submission/:sid/:sha256" element={<SubmissionDetailPage />} />
-        <Route path="submission/detail/:sid" element={<SubmissionDetailPage />} />
-        <Route path="submission/detail/:sid/:sha256" element={<SubmissionDetailPage />} />
-        <Route path="alerts" element={<AlertsPage />} />
-        <Route path="search" element={<SearchPage />} />
-        <Route path="manage/policies" element={<PoliciesPage />} />
-        <Route path="manage/services" element={<ServicesPage />} />
-        <Route path="manage/signatures" element={<SignaturesPage />} />
-        <Route path="manage/heuristics" element={<HeuristicsPage />} />
-        <Route path="manage/workflows" element={<WorkflowsPage />} />
-        <Route path="manage/badlist" element={<ListsPage kind="badlist" />} />
-        <Route path="manage/safelist" element={<ListsPage kind="safelist" />} />
-        <Route path="status" element={<StatusPage />} />
-        <Route path="admin/users" element={<UsersPage />} />
-        <Route path="account" element={<AccountPage />} />
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Route>
-    </Routes>
+    <ErrorBoundary>
+      <Routes>
+        <Route element={<Layout />}>
+          <Route index element={<DashboardPage />} />
+          <Route path="clean" element={<CleanFilePage />} />
+          <Route path="submit" element={<SubmitPage />} />
+          <Route path="submissions" element={<SubmissionsPage />} />
+          <Route path="submission/:sid" element={<SubmissionDetailPage />} />
+          <Route path="submission/:sid/:sha256" element={<SubmissionDetailPage />} />
+          <Route path="submission/detail/:sid" element={<SubmissionDetailPage />} />
+          <Route path="submission/detail/:sid/:sha256" element={<SubmissionDetailPage />} />
+          <Route path="alerts" element={<AlertsPage />} />
+          <Route path="search" element={<SearchPage />} />
+          <Route path="manage/policies" element={<PoliciesPage />} />
+          <Route path="manage/services" element={<ServicesPage />} />
+          <Route path="manage/signatures" element={<SignaturesPage />} />
+          <Route path="manage/heuristics" element={<HeuristicsPage />} />
+          <Route path="manage/workflows" element={<WorkflowsPage />} />
+          <Route path="manage/badlist" element={<ListsPage kind="badlist" />} />
+          <Route path="manage/safelist" element={<ListsPage kind="safelist" />} />
+          <Route path="status" element={<StatusPage />} />
+          <Route
+            path="admin/users"
+            element={
+              <AdminRoute>
+                <UsersPage />
+              </AdminRoute>
+            }
+          />
+          <Route path="account" element={<AccountPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Route>
+      </Routes>
+    </ErrorBoundary>
   );
 }
 
@@ -92,7 +145,9 @@ export function App() {
       <ToastProvider>
         <AuthProvider>
           <BrowserRouter>
-            <AuthGate />
+            <ErrorBoundary>
+              <AuthGate />
+            </ErrorBoundary>
           </BrowserRouter>
         </AuthProvider>
       </ToastProvider>

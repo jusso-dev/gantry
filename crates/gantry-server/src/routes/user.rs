@@ -4,7 +4,7 @@ use axum::extract::{Path, State};
 use axum::Json;
 use chrono::Utc;
 use gantry_models::{User, UserSettings};
-use gantry_store::hash_password;
+use gantry_store::{hash_password, verify_password};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -51,6 +51,8 @@ pub struct SaveUserRequest {
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
+    pub current_password: Option<String>,
+    #[serde(default)]
     pub password: Option<String>,
     #[serde(default)]
     pub classification: Option<String>,
@@ -90,7 +92,9 @@ pub async fn save_user(
         ));
     }
 
+    let is_create = existing.is_none();
     let mut revoke_sessions = false;
+    let mut password_changed = false;
     let user = if let Some(mut u) = existing {
         if let Some(name) = req.name {
             u.name = name;
@@ -103,11 +107,45 @@ pub async fn save_user(
             };
         }
         if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty()) {
+            // Self-service password changes by non-admins (or whenever `current_password` is
+            // supplied) must prove knowledge of the existing password before rotation.
+            let require_current = !caller.is_admin || req.current_password.is_some();
+            if require_current && !state.no_auth {
+                let supplied_current = req
+                    .current_password
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(
+                            "current_password is required when changing your password".to_string(),
+                        )
+                    })?
+                    .to_string();
+                let stored_hash = u.password_hash.clone();
+                let verified = tokio::task::spawn_blocking(move || {
+                    verify_password(&supplied_current, &stored_hash)
+                })
+                .await
+                .unwrap_or(false);
+                if !verified {
+                    let _ = state.db().append_audit_log(
+                        &caller.username,
+                        "user.password_change",
+                        uname,
+                        "failure",
+                        json!({ "reason": "invalid_current_password" }),
+                    );
+                    return Err(ApiError::Unauthorized(
+                        "Current password is incorrect".to_string(),
+                    ));
+                }
+            }
             let pw_owned = pw.to_string();
             u.password_hash = tokio::task::spawn_blocking(move || hash_password(&pw_owned))
                 .await
                 .map_err(|e| ApiError::Internal(format!("password hashing failed: {e}")))??;
             revoke_sessions = true;
+            password_changed = true;
         }
         if caller.is_admin {
             if let Some(c12n) = req.classification {
@@ -188,6 +226,25 @@ pub async fn save_user(
     if revoke_sessions {
         let _ = state.db().delete_user_sessions(&user.username);
     }
+    let audit_action = if is_create {
+        "user.create"
+    } else if password_changed {
+        "user.password_change"
+    } else {
+        "user.update"
+    };
+    let _ = state.db().append_audit_log(
+        &caller.username,
+        audit_action,
+        &user.username,
+        "success",
+        json!({
+            "is_admin": user.is_admin,
+            "is_active": user.is_active,
+            "classification": user.classification,
+            "sessions_revoked": revoke_sessions,
+        }),
+    );
     ok(json!({ "success": true }))
 }
 
@@ -206,6 +263,13 @@ pub async fn delete_user(
     if !deleted {
         return Err(ApiError::NotFound(format!("User '{username}' not found")));
     }
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "user.delete",
+        &username,
+        "success",
+        json!({}),
+    );
     ok(json!({ "success": true }))
 }
 

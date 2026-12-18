@@ -24,6 +24,12 @@ services:
       GANTRY_SERVICE_API_KEY: "${GANTRY_SERVICE_API_KEY:-}"
       # Optional comma-separated allowed CORS origins (default: same-origin only)
       GANTRY_CORS_ORIGINS: "${GANTRY_CORS_ORIGINS:-}"
+      # Isolate untrusted CDR parsing & reconstruction in a resource-limited child process
+      GANTRY_CDR_SANDBOX: "${GANTRY_CDR_SANDBOX:-true}"
+      # Structured log format: "pretty" or "json"
+      GANTRY_LOG_FORMAT: "${GANTRY_LOG_FORMAT:-pretty}"
+      # Set to "true" to expose Prometheus /metrics without admin auth (internal scrape networks only)
+      GANTRY_METRICS_PUBLIC: "${GANTRY_METRICS_PUBLIC:-false}"
       RUST_LOG: "${RUST_LOG:-info,gantry=info}"
     volumes:
       - gantry_data:/data
@@ -31,7 +37,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "curl -fsS http://127.0.0.1:8080/healthz >/dev/null || exit 1",
+          "curl -fsS http://127.0.0.1:8080/readyz >/dev/null || exit 1",
         ]
       interval: 30s
       timeout: 5s

@@ -1,5 +1,21 @@
-import React, { useEffect } from 'react';
-import { X } from 'lucide-react';
+import React, { useEffect, useId } from 'react';
+import { AlertTriangle, Loader2, X } from 'lucide-react';
+
+function useDialogEffects(open: boolean, onClose: () => void) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [open, onClose]);
+}
 
 export function Modal({
   open,
@@ -18,14 +34,8 @@ export function Modal({
   children: React.ReactNode;
   footer?: React.ReactNode;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const titleId = useId();
+  useDialogEffects(open, onClose);
 
   if (!open) return null;
 
@@ -40,11 +50,14 @@ export function Modal({
       <div
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         className={`relative z-10 w-full ${maxWidth} rounded-[var(--radius-md)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-2)] flex flex-col max-h-[88vh]`}
       >
         <div className="flex items-start justify-between gap-4 px-5 py-3.5 border-b border-[var(--color-rule)]">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-[var(--color-ink)]">{title}</h2>
+            <h2 id={titleId} className="text-sm font-semibold text-[var(--color-ink)]">
+              {title}
+            </h2>
             {subtitle && (
               <p className="text-xs text-[var(--color-muted)] mt-0.5 truncate">{subtitle}</p>
             )}
@@ -69,6 +82,70 @@ export function Modal({
   );
 }
 
+export function ConfirmModal({
+  open,
+  onClose,
+  onConfirm,
+  title,
+  message,
+  confirmLabel = 'Confirm',
+  cancelLabel = 'Cancel',
+  variant = 'danger',
+  busy = false,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onConfirm: () => void | Promise<void>;
+  title: string;
+  message: React.ReactNode;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  variant?: 'danger' | 'primary';
+  busy?: boolean;
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={busy ? () => {} : onClose}
+      title={title}
+      maxWidth="max-w-md"
+      footer={
+        <>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onClose}
+            className="g-btn-secondary"
+          >
+            {cancelLabel}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void onConfirm()}
+            className={variant === 'danger' ? 'g-btn-danger' : 'g-btn-primary'}
+          >
+            {busy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            {confirmLabel}
+          </button>
+        </>
+      }
+    >
+      <div className="flex items-start gap-3 text-xs leading-relaxed text-[var(--color-ink-2)]">
+        <AlertTriangle
+          className={`w-4 h-4 shrink-0 mt-0.5 ${
+            variant === 'danger'
+              ? 'text-[var(--verdict-critical)]'
+              : 'text-[var(--color-accent)]'
+          }`}
+          strokeWidth={1.75}
+        />
+        <div className="min-w-0 flex-1">{message}</div>
+      </div>
+    </Modal>
+  );
+}
+
 export function SlideOver({
   open,
   onClose,
@@ -86,14 +163,8 @@ export function SlideOver({
   headerExtra?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const titleId = useId();
+  useDialogEffects(open, onClose);
 
   if (!open) return null;
 
@@ -108,11 +179,14 @@ export function SlideOver({
       <div
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
         className={`relative z-10 w-full ${widthClass} h-full bg-[var(--color-paper-2)] border-l border-[var(--color-rule-strong)] flex flex-col`}
       >
         <div className="flex items-start justify-between gap-3 px-5 py-3.5 border-b border-[var(--color-rule)] bg-[var(--color-paper)]">
           <div className="min-w-0 flex-1">
-            <h2 className="text-sm font-semibold text-[var(--color-ink)] truncate">{title}</h2>
+            <h2 id={titleId} className="text-sm font-semibold text-[var(--color-ink)] truncate">
+              {title}
+            </h2>
             {subtitle && (
               <p className="text-xs text-[var(--color-muted)] mt-0.5 truncate">
                 {subtitle}

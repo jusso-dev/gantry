@@ -137,17 +137,16 @@ impl FromRequestParts<AppState> for AuthUser {
             .filter(|s| !s.is_empty());
 
         if let (Some(username), Some(apikey)) = (x_user, x_apikey) {
-            if let Some((mut user, rec)) = state
+            if let Some((user, rec)) = state
                 .db()
                 .find_user_by_username_and_api_key(username, apikey)
                 .map_err(ApiError::from)?
             {
                 check_api_key_acl_for_method(&rec, &parts.method)?;
                 parts.extensions.insert(ApiKeyAcls(rec.acl.clone()));
-                if let Some(stored) = user.api_keys.get_mut(&rec.name) {
-                    stored.last_used = Some(Utc::now());
-                    let _ = state.db().put_user(&user);
-                }
+                let _ = state
+                    .db()
+                    .touch_api_key_last_used(&rec.key_hash, Utc::now());
                 return Ok(AuthUser(user));
             }
             return Err(ApiError::Unauthorized(
@@ -168,17 +167,16 @@ impl FromRequestParts<AppState> for AuthUser {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                if let Some((mut user, rec)) = state
+                if let Some((user, rec)) = state
                     .db()
                     .find_user_by_api_key(token)
                     .map_err(ApiError::from)?
                 {
                     check_api_key_acl_for_method(&rec, &parts.method)?;
                     parts.extensions.insert(ApiKeyAcls(rec.acl.clone()));
-                    if let Some(stored) = user.api_keys.get_mut(&rec.name) {
-                        stored.last_used = Some(Utc::now());
-                        let _ = state.db().put_user(&user);
-                    }
+                    let _ = state
+                        .db()
+                        .touch_api_key_last_used(&rec.key_hash, Utc::now());
                     return Ok(AuthUser(user));
                 }
                 return Err(ApiError::Unauthorized("Invalid Bearer API key".to_string()));

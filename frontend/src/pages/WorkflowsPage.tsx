@@ -4,7 +4,7 @@ import { workflowApi } from '../api/client';
 import type { AlertPriority, AlertStatus, Workflow } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
 import { useToast } from '../context/ToastContext';
-import { Modal } from '../components/Modal';
+import { ConfirmModal, Modal } from '../components/Modal';
 
 export function WorkflowsPage() {
   const toast = useToast();
@@ -22,6 +22,8 @@ export function WorkflowsPage() {
   const [status, setStatus] = useState<AlertStatus | ''>('');
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Workflow | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -114,15 +116,19 @@ export function WorkflowsPage() {
     }
   };
 
-  const handleDelete = async (wf: Workflow) => {
-    const id = wf.workflow_id || wf.id || '';
-    if (!window.confirm(`Delete workflow "${wf.name}"?`)) return;
+  const confirmDelete = async () => {
+    if (!deleteTarget) return;
+    const id = deleteTarget.workflow_id || deleteTarget.id || '';
+    setDeleting(true);
     try {
       await workflowApi.delete(id);
-      toast.success(`Deleted workflow "${wf.name}"`);
+      toast.success(`Deleted workflow "${deleteTarget.name}"`);
+      setDeleteTarget(null);
       void load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -248,7 +254,7 @@ export function WorkflowsPage() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void handleDelete(wf)}
+                          onClick={() => setDeleteTarget(wf)}
                           className="g-btn-ghost h-7! w-7! p-0! hover:text-[var(--verdict-critical)]! hover:bg-[var(--verdict-critical-bg)]!"
                           title="Delete workflow"
                           aria-label={`Delete ${wf.name}`}
@@ -378,6 +384,21 @@ export function WorkflowsPage() {
           </label>
         </div>
       </Modal>
+
+      <ConfirmModal
+        open={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={confirmDelete}
+        title="Delete Triage Workflow"
+        confirmLabel={deleting ? 'Deleting…' : 'Delete workflow'}
+        busy={deleting}
+        message={
+          <>
+            Permanently delete workflow{' '}
+            <span className="font-semibold text-[var(--color-ink)]">{deleteTarget?.name}</span>?
+          </>
+        }
+      />
     </div>
   );
 }

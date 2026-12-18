@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use gantry_core::{CoreError, SinkConfig, SinkKind, SinkStatus, SyslogProtocol};
 use gantry_models::{ServiceStage, API_SERVER_VERSION};
@@ -15,11 +18,194 @@ use crate::icap::IcapStatus;
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
-/// `GET /healthz` (unauthenticated health probe)
+/// `GET /healthz` (unauthenticated liveness probe)
 pub async fn healthz() -> Json<Value> {
     Json(json!({
         "status": "ok",
         "version": API_SERVER_VERSION,
+    }))
+}
+
+/// `GET /readyz` (unauthenticated readiness probe verifying SQLite datastore & filestore health)
+pub async fn readyz(State(state): State<AppState>) -> Response {
+    let db_ok = state.db().system_counts().is_ok();
+    let fs_ok = state.filestore().root().exists();
+    if db_ok && fs_ok {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "version": API_SERVER_VERSION,
+                "datastore": "ok",
+                "filestore": "ok",
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "not_ready",
+                "version": API_SERVER_VERSION,
+                "datastore": if db_ok { "ok" } else { "error" },
+                "filestore": if fs_ok { "ok" } else { "error" },
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// `GET /metrics` (Prometheus text exposition format; admin-only unless `GANTRY_METRICS_PUBLIC=true`)
+pub async fn prometheus_metrics(
+    State(state): State<AppState>,
+    req: Request,
+) -> ApiResult<Response> {
+    if !state.metrics_public && !state.no_auth {
+        let (mut parts, _body) = req.into_parts();
+        let _ = AdminUser::from_request_parts(&mut parts, &state).await?;
+    }
+
+    let counts = state.db().system_counts()?;
+    let storage_bytes = state.filestore().total_bytes().await.unwrap_or(0);
+    let uptime = state.engine.uptime_secs();
+    let queue_depth = state.engine.queue_depth();
+    let active_subs = state.engine.active_submissions();
+    let ext_queue_depth = state.engine.external_queue().queue_depth();
+    let live_subs = state.events().live_subscriber_count();
+    let icap = state.icap_status();
+    let sinks = state.engine.sinks().status();
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("# HELP gantry_uptime_seconds Gantry server uptime in seconds.\n");
+    out.push_str("# TYPE gantry_uptime_seconds gauge\n");
+    out.push_str(&format!("gantry_uptime_seconds {uptime}\n"));
+
+    out.push_str(
+        "# HELP gantry_storage_bytes Total bytes stored in content-addressed filestore.\n",
+    );
+    out.push_str("# TYPE gantry_storage_bytes gauge\n");
+    out.push_str(&format!("gantry_storage_bytes {storage_bytes}\n"));
+
+    out.push_str("# HELP gantry_queue_depth Current analysis pipeline queue depth.\n");
+    out.push_str("# TYPE gantry_queue_depth gauge\n");
+    out.push_str(&format!("gantry_queue_depth {queue_depth}\n"));
+
+    out.push_str("# HELP gantry_active_submissions Currently executing submissions.\n");
+    out.push_str("# TYPE gantry_active_submissions gauge\n");
+    out.push_str(&format!("gantry_active_submissions {active_subs}\n"));
+
+    out.push_str(
+        "# HELP gantry_external_queue_depth Pending tasks for external service workers.\n",
+    );
+    out.push_str("# TYPE gantry_external_queue_depth gauge\n");
+    out.push_str(&format!("gantry_external_queue_depth {ext_queue_depth}\n"));
+
+    out.push_str("# HELP gantry_live_ws_subscribers Active live WebSocket event subscribers.\n");
+    out.push_str("# TYPE gantry_live_ws_subscribers gauge\n");
+    out.push_str(&format!("gantry_live_ws_subscribers {live_subs}\n"));
+
+    out.push_str("# HELP gantry_records_total Total stored records per datastore collection.\n");
+    out.push_str("# TYPE gantry_records_total gauge\n");
+    for (collection, val) in [
+        ("submissions", counts.submissions),
+        ("files", counts.files),
+        ("results", counts.results),
+        ("errors", counts.errors),
+        ("alerts", counts.alerts),
+        ("workflows", counts.workflows),
+        ("services", counts.services),
+        ("heuristics", counts.heuristics),
+        ("signatures", counts.signatures),
+        ("badlist", counts.badlist),
+        ("safelist", counts.safelist),
+        ("users", counts.users),
+        ("sessions", counts.sessions),
+        ("ontologies", counts.ontologies),
+    ] {
+        out.push_str(&format!(
+            "gantry_records_total{{collection=\"{collection}\"}} {val}\n"
+        ));
+    }
+
+    out.push_str("# HELP gantry_icap_requests_total RFC 3507 ICAP requests handled.\n");
+    out.push_str("# TYPE gantry_icap_requests_total counter\n");
+    out.push_str(&format!(
+        "gantry_icap_requests_total {}\n",
+        icap.requests_total
+    ));
+    out.push_str("# HELP gantry_icap_outcomes_total RFC 3507 ICAP outcomes by disposition.\n");
+    out.push_str("# TYPE gantry_icap_outcomes_total counter\n");
+    out.push_str(&format!(
+        "gantry_icap_outcomes_total{{outcome=\"clean\"}} {}\n",
+        icap.clean_count
+    ));
+    out.push_str(&format!(
+        "gantry_icap_outcomes_total{{outcome=\"sanitised\"}} {}\n",
+        icap.sanitised_count
+    ));
+    out.push_str(&format!(
+        "gantry_icap_outcomes_total{{outcome=\"disallowed\"}} {}\n",
+        icap.disallowed_count
+    ));
+    out.push_str(&format!(
+        "gantry_icap_outcomes_total{{outcome=\"error\"}} {}\n",
+        icap.errors_count
+    ));
+
+    out.push_str("# HELP gantry_siem_sink_events_total SIEM sink delivery counters.\n");
+    out.push_str("# TYPE gantry_siem_sink_events_total counter\n");
+    for s in sinks {
+        let id_esc = s.id.replace('\\', "\\\\").replace('"', "\\\"");
+        let kind_esc = s.kind.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str(&format!(
+            "gantry_siem_sink_events_total{{sink_id=\"{id_esc}\",kind=\"{kind_esc}\",status=\"sent\"}} {}\n",
+            s.sent_count
+        ));
+        out.push_str(&format!(
+            "gantry_siem_sink_events_total{{sink_id=\"{id_esc}\",kind=\"{kind_esc}\",status=\"error\"}} {}\n",
+            s.error_count
+        ));
+        out.push_str(&format!(
+            "gantry_siem_sink_events_total{{sink_id=\"{id_esc}\",kind=\"{kind_esc}\",status=\"dropped\"}} {}\n",
+            s.dropped_count
+        ));
+    }
+
+    let mut resp = Response::new(axum::body::Body::from(out));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AuditLogQuery {
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+/// `GET /api/v4/system/audit` (Admin only — immutable security audit log)
+pub async fn list_audit_logs(
+    State(state): State<AppState>,
+    AdminUser(_admin): AdminUser,
+    Query(query): Query<AuditLogQuery>,
+) -> ApiResult<ApiJson<Value>> {
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
+    let (items, total) = state
+        .db()
+        .list_audit_logs(limit, offset, query.action.as_deref())?;
+    ok(json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
     }))
 }
 
@@ -334,7 +520,7 @@ pub async fn list_sinks(
 /// `POST /api/v4/system/sinks` (Admin only)
 pub async fn add_sink(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     Json(req): Json<AddSinkRequest>,
 ) -> ApiResult<ApiJson<SinkStatus>> {
     let name = req.name.trim().to_string();
@@ -453,16 +639,30 @@ pub async fn add_sink(
     };
 
     let status = state.engine.sinks().add_sink(cfg);
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "siem.sink.add",
+        &status.id,
+        "success",
+        json!({ "name": status.name, "kind": status.kind, "target": status.target }),
+    );
     ok(status)
 }
 
 /// `DELETE /api/v4/system/sinks/{id}` (Admin only)
 pub async fn delete_sink(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     if state.engine.sinks().remove_sink(&id) {
+        let _ = state.db().append_audit_log(
+            &admin.username,
+            "siem.sink.delete",
+            &id,
+            "success",
+            json!({}),
+        );
         ok(json!({ "success": true }))
     } else {
         Err(ApiError::NotFound(format!("Sink '{id}' not found")))

@@ -255,11 +255,11 @@ impl ClassificationDefinition {
 
     /// Parse a `ClassificationDefinition` from YAML text.
     pub fn from_yaml(yaml: &str) -> Result<Self, MarkingsError> {
-        serde_yaml::from_str(yaml).map_err(|e| MarkingsError::YamlError(e.to_string()))
+        serde_yaml_ng::from_str(yaml).map_err(|e| MarkingsError::YamlError(e.to_string()))
     }
 
     /// Serialize this definition to YAML.
     pub fn to_yaml(&self) -> Result<String, MarkingsError> {
-        serde_yaml::to_string(self).map_err(|e| MarkingsError::YamlError(e.to_string()))
+        serde_yaml_ng::to_string(self).map_err(|e| MarkingsError::YamlError(e.to_string()))
     }
 }

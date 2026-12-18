@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use argon2::password_hash::rand_core::OsRng;
@@ -106,6 +107,29 @@ pub struct ExpiryReport {
     pub safelist: u64,
     pub sessions: u64,
     pub expired_file_sha256s: Vec<String>,
+}
+
+/// Append-only security audit log entry (`GET /api/v4/system/audit/`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub ts: DateTime<Utc>,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub outcome: String,
+    pub detail: serde_json::Value,
+}
+
+/// Persisted SIEM sink configuration record stored in `siem_sinks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiemSinkRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub config_json: String,
+    pub updated_at: DateTime<Utc>,
 }
 
 // ============================================================================
@@ -952,10 +976,12 @@ impl Datastore {
     }
 
     /// Execute idempotent schema migrations for all Gantry collections and indexes,
-    /// and seed built-in CDR policies (`default`, `strict`, `permissive`) if missing.
+    /// backfill indexed `access_lvl` and `api_keys`, and seed built-in CDR policies.
     pub fn run_migrations(&self) -> StoreResult<()> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_access_lvl_columns(&mut conn)?;
+        backfill_api_keys_table(&mut conn)?;
         seed_default_cdr_policies_on_conn(&conn)?;
         Ok(())
     }
@@ -967,16 +993,18 @@ impl Datastore {
     pub fn put_submission(&self, submission: &Submission) -> StoreResult<()> {
         let conn = self.conn()?;
         let data = serde_json::to_string(submission)?;
+        let access_lvl = default_access_lvl(&submission.classification);
         conn.execute(
             "INSERT INTO submissions (
-                sid, state, max_score, verdict, classification, owner,
+                sid, state, max_score, verdict, classification, access_lvl, owner,
                 description, created, completed, expiry_ts, file_count, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(sid) DO UPDATE SET
                 state = excluded.state,
                 max_score = excluded.max_score,
                 verdict = excluded.verdict,
                 classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
                 owner = excluded.owner,
                 description = excluded.description,
                 created = excluded.created,
@@ -990,6 +1018,7 @@ impl Datastore {
                 submission.max_score,
                 submission.verdict.as_str(),
                 submission.classification,
+                access_lvl,
                 submission.params.submitter,
                 submission.params.description,
                 fmt_dt(submission.times.submitted),
@@ -1268,11 +1297,12 @@ impl Datastore {
     pub fn put_file(&self, file: &FileInfo) -> StoreResult<()> {
         let conn = self.conn()?;
         let data = serde_json::to_string(file)?;
+        let access_lvl = default_access_lvl(&file.classification);
         conn.execute(
             "INSERT INTO files (
                 sha256, sha1, md5, ssdeep, file_type, size, entropy,
-                classification, seen_first, seen_last, seen_count, expiry_ts, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                classification, access_lvl, seen_first, seen_last, seen_count, expiry_ts, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(sha256) DO UPDATE SET
                 sha1 = excluded.sha1,
                 md5 = excluded.md5,
@@ -1281,6 +1311,7 @@ impl Datastore {
                 size = excluded.size,
                 entropy = excluded.entropy,
                 classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
                 seen_first = excluded.seen_first,
                 seen_last = excluded.seen_last,
                 seen_count = excluded.seen_count,
@@ -1295,6 +1326,7 @@ impl Datastore {
                 file.size as i64,
                 file.entropy,
                 file.classification,
+                access_lvl,
                 fmt_dt(file.seen_first),
                 fmt_dt(file.seen_last),
                 file.seen_count as i64,
@@ -1420,17 +1452,19 @@ impl Datastore {
     pub fn put_result(&self, result: &AnalysisResult) -> StoreResult<()> {
         let conn = self.conn()?;
         let data = serde_json::to_string(result)?;
+        let access_lvl = default_access_lvl(&result.classification);
         conn.execute(
             "INSERT INTO results (
                 key, sha256, service_name, service_version, score,
-                classification, created, expiry_ts, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                classification, access_lvl, created, expiry_ts, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(key) DO UPDATE SET
                 sha256 = excluded.sha256,
                 service_name = excluded.service_name,
                 service_version = excluded.service_version,
                 score = excluded.score,
                 classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
                 created = excluded.created,
                 expiry_ts = excluded.expiry_ts,
                 data = excluded.data",
@@ -1441,6 +1475,7 @@ impl Datastore {
                 result.service_version,
                 result.score,
                 result.classification,
+                access_lvl,
                 fmt_dt(result.created),
                 result.expiry_ts.map(fmt_dt),
                 data,
@@ -1531,15 +1566,17 @@ impl Datastore {
     pub fn put_error(&self, error: &AnalysisError) -> StoreResult<()> {
         let conn = self.conn()?;
         let data = serde_json::to_string(error)?;
+        let access_lvl = default_access_lvl(&error.classification);
         conn.execute(
             "INSERT INTO errors (
-                key, sha256, service_name, error_type, classification, created, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                key, sha256, service_name, error_type, classification, access_lvl, created, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(key) DO UPDATE SET
                 sha256 = excluded.sha256,
                 service_name = excluded.service_name,
                 error_type = excluded.error_type,
                 classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
                 created = excluded.created,
                 data = excluded.data",
             params![
@@ -1548,6 +1585,7 @@ impl Datastore {
                 error.service_name,
                 error_type_str(error.error_type),
                 error.classification,
+                access_lvl,
                 fmt_dt(error.created),
                 data,
             ],
@@ -1637,11 +1675,12 @@ impl Datastore {
         let conn = self.conn()?;
         let data = serde_json::to_string(alert)?;
         let labels_text = format_labels_text(&alert.labels);
+        let access_lvl = default_access_lvl(&alert.classification);
         conn.execute(
             "INSERT INTO alerts (
                 alert_id, sid, sha256, score, verdict, priority, status, owner,
-                classification, reporting_ts, ts, expiry_ts, labels_text, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                classification, access_lvl, reporting_ts, ts, expiry_ts, labels_text, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(alert_id) DO UPDATE SET
                 sid = excluded.sid,
                 sha256 = excluded.sha256,
@@ -1651,6 +1690,7 @@ impl Datastore {
                 status = excluded.status,
                 owner = excluded.owner,
                 classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
                 reporting_ts = excluded.reporting_ts,
                 ts = excluded.ts,
                 expiry_ts = excluded.expiry_ts,
@@ -1666,6 +1706,7 @@ impl Datastore {
                 alert.status.map(alert_status_str),
                 alert.owner,
                 alert.classification,
+                access_lvl,
                 fmt_dt(alert.reporting_ts),
                 fmt_dt(alert.ts),
                 alert.expiry_ts.map(fmt_dt),
@@ -1784,17 +1825,19 @@ impl Datastore {
     pub fn put_workflow(&self, workflow: &Workflow) -> StoreResult<()> {
         let conn = self.conn()?;
         let data = serde_json::to_string(workflow)?;
+        let access_lvl = default_access_lvl(&workflow.classification);
         conn.execute(
             "INSERT INTO workflows (
                 workflow_id, name, enabled, priority, status,
-                classification, hit_count, last_edit, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                classification, access_lvl, hit_count, last_edit, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(workflow_id) DO UPDATE SET
                 name = excluded.name,
                 enabled = excluded.enabled,
                 priority = excluded.priority,
                 status = excluded.status,
                 classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
                 hit_count = excluded.hit_count,
                 last_edit = excluded.last_edit,
                 data = excluded.data",
@@ -1805,6 +1848,7 @@ impl Datastore {
                 workflow.priority.map(alert_priority_str),
                 workflow.status.map(alert_status_str),
                 workflow.classification,
+                access_lvl,
                 workflow.hit_count as i64,
                 fmt_dt(workflow.last_edit),
                 data,
@@ -1933,15 +1977,17 @@ impl Datastore {
     pub fn put_heuristic(&self, heuristic: &Heuristic) -> StoreResult<()> {
         let conn = self.conn()?;
         let data = serde_json::to_string(heuristic)?;
+        let access_lvl = default_access_lvl(&heuristic.classification);
         conn.execute(
             "INSERT INTO heuristics (
-                heur_id, service_name, name, score, classification, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                heur_id, service_name, name, score, classification, access_lvl, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(heur_id) DO UPDATE SET
                 service_name = excluded.service_name,
                 name = excluded.name,
                 score = excluded.score,
                 classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
                 data = excluded.data",
             params![
                 heuristic.heur_id,
@@ -1949,6 +1995,7 @@ impl Datastore {
                 heuristic.name,
                 heuristic.score,
                 heuristic.classification,
+                access_lvl,
                 data,
             ],
         )?;
@@ -2003,11 +2050,12 @@ impl Datastore {
     pub fn put_signature(&self, sig: &Signature) -> StoreResult<()> {
         let conn = self.conn()?;
         let data = serde_json::to_string(sig)?;
+        let access_lvl = default_access_lvl(&sig.classification);
         conn.execute(
             "INSERT INTO signatures (
                 id, signature_id, name, source, sig_type, status,
-                classification, last_modified, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                classification, access_lvl, last_modified, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 signature_id = excluded.signature_id,
                 name = excluded.name,
@@ -2015,6 +2063,7 @@ impl Datastore {
                 sig_type = excluded.sig_type,
                 status = excluded.status,
                 classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
                 last_modified = excluded.last_modified,
                 data = excluded.data",
             params![
@@ -2025,6 +2074,7 @@ impl Datastore {
                 sig.sig_type,
                 signature_status_str(sig.status),
                 sig.classification,
+                access_lvl,
                 fmt_dt(sig.last_modified),
                 data,
             ],
@@ -2103,11 +2153,12 @@ impl Datastore {
     pub fn put_badlist(&self, entry: &BadlistEntry) -> StoreResult<()> {
         let conn = self.conn()?;
         let data = serde_json::to_string(entry)?;
+        let access_lvl = default_access_lvl(&entry.classification);
         conn.execute(
             "INSERT INTO badlist (
                 id, entry_type, hash_sha256, hash_sha1, hash_md5,
-                tag_type, tag_value, enabled, classification, updated, expiry_ts, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                tag_type, tag_value, enabled, classification, access_lvl, updated, expiry_ts, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                 entry_type = excluded.entry_type,
                 hash_sha256 = excluded.hash_sha256,
@@ -2117,6 +2168,7 @@ impl Datastore {
                 tag_value = excluded.tag_value,
                 enabled = excluded.enabled,
                 classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
                 updated = excluded.updated,
                 expiry_ts = excluded.expiry_ts,
                 data = excluded.data",
@@ -2130,6 +2182,7 @@ impl Datastore {
                 entry.tag.as_ref().map(|t| t.value.as_str()),
                 if entry.enabled { 1i64 } else { 0i64 },
                 entry.classification,
+                access_lvl,
                 fmt_dt(entry.updated),
                 entry.expiry_ts.map(fmt_dt),
                 data,
@@ -2210,11 +2263,12 @@ impl Datastore {
     pub fn put_safelist(&self, entry: &SafelistEntry) -> StoreResult<()> {
         let conn = self.conn()?;
         let data = serde_json::to_string(entry)?;
+        let access_lvl = default_access_lvl(&entry.classification);
         conn.execute(
             "INSERT INTO safelist (
                 id, entry_type, hash_sha256, hash_sha1, hash_md5,
-                tag_type, tag_value, sig_name, enabled, classification, updated, expiry_ts, data
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                tag_type, tag_value, sig_name, enabled, classification, access_lvl, updated, expiry_ts, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                 entry_type = excluded.entry_type,
                 hash_sha256 = excluded.hash_sha256,
@@ -2225,6 +2279,7 @@ impl Datastore {
                 sig_name = excluded.sig_name,
                 enabled = excluded.enabled,
                 classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
                 updated = excluded.updated,
                 expiry_ts = excluded.expiry_ts,
                 data = excluded.data",
@@ -2239,6 +2294,7 @@ impl Datastore {
                 entry.signature.as_ref().map(|s| s.name.as_str()),
                 if entry.enabled { 1i64 } else { 0i64 },
                 entry.classification,
+                access_lvl,
                 fmt_dt(entry.updated),
                 entry.expiry_ts.map(fmt_dt),
                 data,
@@ -2408,7 +2464,8 @@ impl Datastore {
     // ------------------------------------------------------------------------
 
     pub fn put_user(&self, user: &User) -> StoreResult<()> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
         let data = serde_json::to_string(user)?;
         // Persist password_hash and api_key key_hashes out-of-band because
         // `gantry_models::User` intentionally marks both `#[serde(skip_serializing)]`.
@@ -2419,7 +2476,7 @@ impl Datastore {
             .collect();
         let key_hashes_json = serde_json::to_string(&key_hashes)?;
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO users (
                 username, is_admin, is_active, classification, created,
                 password_hash, api_key_hashes_json, data
@@ -2443,6 +2500,34 @@ impl Datastore {
                 data,
             ],
         )?;
+
+        // Sync indexed `api_keys` table for O(1) lookup by SHA-256 key hash.
+        tx.execute(
+            "DELETE FROM api_keys WHERE username = ?1",
+            params![user.username],
+        )?;
+        for (name, rec) in &user.api_keys {
+            if rec.key_hash.is_empty() || rec.key_hash.starts_with("$argon2") {
+                continue;
+            }
+            let acl_json = serde_json::to_string(&rec.acl)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO api_keys (
+                    key_hash, username, name, acl_json, created, last_used, expiry_ts
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    rec.key_hash.to_ascii_lowercase(),
+                    user.username,
+                    name,
+                    acl_json,
+                    fmt_dt(rec.created),
+                    rec.last_used.map(fmt_dt),
+                    rec.expiry_ts.map(fmt_dt),
+                ],
+            )?;
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -2456,7 +2541,12 @@ impl Datastore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        row.map(|(d, ph, kh)| hydrate_user(&d, ph, &kh)).transpose()
+        let Some((d, ph, kh)) = row else {
+            return Ok(None);
+        };
+        let mut user = hydrate_user(&d, ph, &kh)?;
+        overlay_api_key_last_used(&conn, &mut user)?;
+        Ok(Some(user))
     }
 
     pub fn list_users(&self) -> StoreResult<Vec<User>> {
@@ -2474,7 +2564,9 @@ impl Datastore {
         let mut out = Vec::new();
         for r in rows {
             let (d, ph, kh) = r?;
-            out.push(hydrate_user(&d, ph, &kh)?);
+            let mut user = hydrate_user(&d, ph, &kh)?;
+            overlay_api_key_last_used(&conn, &mut user)?;
+            out.push(user);
         }
         Ok(out)
     }
@@ -2486,21 +2578,80 @@ impl Datastore {
             "DELETE FROM sessions WHERE username = ?1",
             params![username],
         )?;
+        tx.execute(
+            "DELETE FROM api_keys WHERE username = ?1",
+            params![username],
+        )?;
         let deleted = tx.execute("DELETE FROM users WHERE username = ?1", params![username])?;
         tx.commit()?;
         Ok(deleted > 0)
     }
 
-    /// Look up an active user by raw API key (supporting both SHA-256 and Argon2 stored hashes).
+    /// Look up an active user by raw API key via O(1) indexed SHA-256 lookup in `api_keys`
+    /// (falling back to Argon2 verification only for legacy Argon2-hashed keys).
     pub fn find_user_by_api_key(&self, raw_key: &str) -> StoreResult<Option<(User, ApiKeyRecord)>> {
         if raw_key.trim().is_empty() {
             return Ok(None);
         }
         let now = Utc::now();
-        for user in self.list_users()? {
-            if !user.is_active {
-                continue;
+        let candidate_hash = hash_api_key(raw_key);
+        let conn = self.conn()?;
+
+        // 1. O(1) indexed SHA-256 lookup in `api_keys`.
+        let indexed: Option<(String, String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT username, name, last_used, expiry_ts
+                 FROM api_keys
+                 WHERE key_hash = ?1",
+                params![&candidate_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        if let Some((username, key_name, last_used_s, expiry_s)) = indexed {
+            if let Some(exp_s) = expiry_s {
+                if parse_dt(&exp_s).is_ok_and(|exp| exp <= now) {
+                    return Ok(None);
+                }
             }
+            drop(conn);
+            if let Some(user) = self.get_user(&username)? {
+                if !user.is_active {
+                    return Ok(None);
+                }
+                if let Some(mut rec) = user.api_keys.get(&key_name).cloned() {
+                    if rec.expiry_ts.is_some_and(|exp| exp <= now) {
+                        return Ok(None);
+                    }
+                    if let Some(lu_s) = last_used_s {
+                        if let Ok(lu) = parse_dt(&lu_s) {
+                            rec.last_used = Some(lu);
+                        }
+                    }
+                    if verify_api_key(raw_key, &rec.key_hash) {
+                        return Ok(Some((user, rec)));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+
+        // 2. Fallback strictly for legacy Argon2-hashed API keys (empty set in normal operation).
+        let mut stmt = conn.prepare(
+            "SELECT data, password_hash, api_key_hashes_json
+             FROM users
+             WHERE is_active = 1 AND api_key_hashes_json LIKE '%$argon2%'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for r in rows {
+            let (d, ph, kh) = r?;
+            let user = hydrate_user(&d, ph, &kh)?;
             for rec in user.api_keys.values() {
                 if rec.expiry_ts.is_some_and(|exp| exp <= now) {
                     continue;
@@ -2511,6 +2662,38 @@ impl Datastore {
             }
         }
         Ok(None)
+    }
+
+    /// Debounced update of `api_keys.last_used` (writes at most once every 5 minutes per key)
+    /// to avoid SQLite write amplification on high-throughput API key traffic.
+    pub fn touch_api_key_last_used(&self, key_hash: &str, now: DateTime<Utc>) -> StoreResult<bool> {
+        let normalized = key_hash.trim().to_ascii_lowercase();
+        if normalized.is_empty() || normalized.starts_with("$argon2") {
+            return Ok(false);
+        }
+        let conn = self.conn()?;
+        let existing: Option<Option<String>> = conn
+            .query_row(
+                "SELECT last_used FROM api_keys WHERE key_hash = ?1",
+                params![&normalized],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(last_used_opt) = existing else {
+            return Ok(false);
+        };
+        if let Some(prev_s) = last_used_opt {
+            if let Ok(prev_dt) = parse_dt(&prev_s) {
+                if now.signed_duration_since(prev_dt) < ChronoDuration::minutes(5) {
+                    return Ok(false);
+                }
+            }
+        }
+        let updated = conn.execute(
+            "UPDATE api_keys SET last_used = ?1 WHERE key_hash = ?2",
+            params![fmt_dt(now), &normalized],
+        )?;
+        Ok(updated > 0)
     }
 
     /// Look up a specific active user by username and raw API key.
@@ -2605,6 +2788,7 @@ impl Datastore {
 
     pub fn put_session(&self, session: &Session) -> StoreResult<()> {
         let conn = self.conn()?;
+        let token_hash = hash_api_key(&session.token);
         conn.execute(
             "INSERT INTO sessions (token, username, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -2613,7 +2797,7 @@ impl Datastore {
                 created_at = excluded.created_at,
                 expires_at = excluded.expires_at",
             params![
-                session.token,
+                token_hash,
                 session.username,
                 fmt_dt(session.created_at),
                 fmt_dt(session.expires_at),
@@ -2622,28 +2806,33 @@ impl Datastore {
         Ok(())
     }
 
-    /// Fetch an active (non-expired) session by token. Returns `None` if missing or expired.
+    /// Fetch an active (non-expired) session by raw token (stored hashed via SHA-256,
+    /// with seamless fallback for pre-upgrade plaintext tokens). Returns `None` if missing or expired.
     pub fn get_session(&self, token: &str) -> StoreResult<Option<Session>> {
         let conn = self.conn()?;
+        let token_hash = hash_api_key(token);
         let row: Option<(String, String, String, String)> = conn
             .query_row(
                 "SELECT token, username, created_at, expires_at
-                 FROM sessions WHERE token = ?1",
-                params![token],
+                 FROM sessions WHERE token = ?1 OR token = ?2",
+                params![&token_hash, token],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((tok, username, created_s, expires_s)) = row else {
+        let Some((stored_tok, username, created_s, expires_s)) = row else {
             return Ok(None);
         };
         let created_at = parse_dt(&created_s)?;
         let expires_at = parse_dt(&expires_s)?;
         if expires_at <= Utc::now() {
-            let _ = conn.execute("DELETE FROM sessions WHERE token = ?1", params![&tok]);
+            let _ = conn.execute(
+                "DELETE FROM sessions WHERE token = ?1",
+                params![&stored_tok],
+            );
             return Ok(None);
         }
         Ok(Some(Session {
-            token: tok,
+            token: token.to_string(),
             username,
             created_at,
             expires_at,
@@ -2652,7 +2841,11 @@ impl Datastore {
 
     pub fn delete_session(&self, token: &str) -> StoreResult<bool> {
         let conn = self.conn()?;
-        let deleted = conn.execute("DELETE FROM sessions WHERE token = ?1", params![token])?;
+        let token_hash = hash_api_key(token);
+        let deleted = conn.execute(
+            "DELETE FROM sessions WHERE token = ?1 OR token = ?2",
+            params![&token_hash, token],
+        )?;
         Ok(deleted > 0)
     }
 
@@ -2805,6 +2998,189 @@ impl Datastore {
     }
 
     // ------------------------------------------------------------------------
+    // Security Audit Log (Append-Only)
+    // ------------------------------------------------------------------------
+
+    /// Append an immutable security audit event to `audit_log`.
+    pub fn append_audit_log(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        outcome: &str,
+        detail: serde_json::Value,
+    ) -> StoreResult<AuditLogEntry> {
+        let conn = self.conn()?;
+        let raw_now = Utc::now();
+        let ts = DateTime::from_timestamp_micros(raw_now.timestamp_micros()).unwrap_or(raw_now);
+        let detail_json = serde_json::to_string(&detail)?;
+        conn.execute(
+            "INSERT INTO audit_log (ts, actor, action, target, outcome, detail_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![fmt_dt(ts), actor, action, target, outcome, detail_json],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(AuditLogEntry {
+            id,
+            ts,
+            actor: actor.to_string(),
+            action: action.to_string(),
+            target: target.to_string(),
+            outcome: outcome.to_string(),
+            detail,
+        })
+    }
+
+    /// List security audit log entries ordered newest-first, with optional exact or prefix `action` filter.
+    pub fn list_audit_logs(
+        &self,
+        limit: u64,
+        offset: u64,
+        action_filter: Option<&str>,
+    ) -> StoreResult<(Vec<AuditLogEntry>, u64)> {
+        let conn = self.conn()?;
+        let limit_i64 = limit.clamp(1, 500) as i64;
+        let offset_i64 = offset as i64;
+
+        let filter = action_filter.map(str::trim).filter(|s| !s.is_empty());
+        let (total, rows_vec): (i64, Vec<AuditLogEntry>) = if let Some(act) = filter {
+            if let Some(prefix) = act.strip_suffix('*') {
+                let pattern = format!("{prefix}%");
+                let total: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action LIKE ?1",
+                    params![&pattern],
+                    |r| r.get(0),
+                )?;
+                let mut stmt = conn.prepare(
+                    "SELECT id, ts, actor, action, target, outcome, detail_json
+                     FROM audit_log
+                     WHERE action LIKE ?1
+                     ORDER BY id DESC
+                     LIMIT ?2 OFFSET ?3",
+                )?;
+                let mapped =
+                    stmt.query_map(params![&pattern, limit_i64, offset_i64], row_to_audit_entry)?;
+                let mut out = Vec::new();
+                for r in mapped {
+                    out.push(r?);
+                }
+                (total, out)
+            } else {
+                let total: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action = ?1",
+                    params![act],
+                    |r| r.get(0),
+                )?;
+                let mut stmt = conn.prepare(
+                    "SELECT id, ts, actor, action, target, outcome, detail_json
+                     FROM audit_log
+                     WHERE action = ?1
+                     ORDER BY id DESC
+                     LIMIT ?2 OFFSET ?3",
+                )?;
+                let mapped =
+                    stmt.query_map(params![act, limit_i64, offset_i64], row_to_audit_entry)?;
+                let mut out = Vec::new();
+                for r in mapped {
+                    out.push(r?);
+                }
+                (total, out)
+            }
+        } else {
+            let total: i64 = conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
+            let mut stmt = conn.prepare(
+                "SELECT id, ts, actor, action, target, outcome, detail_json
+                 FROM audit_log
+                 ORDER BY id DESC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
+            let mapped = stmt.query_map(params![limit_i64, offset_i64], row_to_audit_entry)?;
+            let mut out = Vec::new();
+            for r in mapped {
+                out.push(r?);
+            }
+            (total, out)
+        };
+
+        Ok((rows_vec, total.max(0) as u64))
+    }
+
+    // ------------------------------------------------------------------------
+    // Persisted SIEM Sinks
+    // ------------------------------------------------------------------------
+
+    /// Load all persisted SIEM sink rows ordered by `id`.
+    pub fn list_siem_sinks(&self) -> StoreResult<Vec<SiemSinkRow>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, enabled, config_json, updated_at
+             FROM siem_sinks
+             ORDER BY id ASC",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            let updated_s: String = r.get(5)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, String>(4)?,
+                updated_s,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in mapped {
+            let (id, name, kind, enabled, config_json, updated_s) = item?;
+            out.push(SiemSinkRow {
+                id,
+                name,
+                kind,
+                enabled,
+                config_json,
+                updated_at: parse_dt(&updated_s)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Upsert a SIEM sink configuration row in SQLite.
+    pub fn put_siem_sink(&self, row: &SiemSinkRow) -> StoreResult<()> {
+        let trimmed = row.id.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidKey(
+                "SIEM sink id must not be empty".to_string(),
+            ));
+        }
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO siem_sinks (id, name, kind, enabled, config_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                kind = excluded.kind,
+                enabled = excluded.enabled,
+                config_json = excluded.config_json,
+                updated_at = excluded.updated_at",
+            params![
+                trimmed,
+                row.name,
+                row.kind,
+                if row.enabled { 1i64 } else { 0i64 },
+                row.config_json,
+                fmt_dt(row.updated_at),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a persisted SIEM sink row by `id`.
+    pub fn delete_siem_sink(&self, id: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM siem_sinks WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    // ------------------------------------------------------------------------
     // Unified Search, Hash Search, System Counts & Expiry Housekeeping
     // ------------------------------------------------------------------------
 
@@ -2916,10 +3292,10 @@ impl Datastore {
         let enforce_c12n =
             user_classification.is_some() && markings.is_some_and(ClassificationEngine::enforce);
 
-        let param_refs: Vec<&dyn ToSql> = compiled.params.iter().map(|p| p as &dyn ToSql).collect();
-
         if !enforce_c12n {
             // Fast SQL-level COUNT + LIMIT/OFFSET path.
+            let param_refs: Vec<&dyn ToSql> =
+                compiled.params.iter().map(|p| p as &dyn ToSql).collect();
             let count_sql = format!(
                 "SELECT COUNT(*) FROM {} WHERE {}",
                 schema.table, compiled.where_sql
@@ -2953,8 +3329,67 @@ impl Datastore {
             });
         }
 
-        // Enforced classification filtering path: evaluate `ClassificationEngine::is_accessible`
-        // per row so `total`, `offset`, and `rows` are 100% exact without leaking inaccessible docs.
+        // Fast SQL-native classification filtering path when using the standard level-only TLP
+        // definition: pushes `access_lvl <= ?` directly into SQLite `COUNT(*)` and `LIMIT/OFFSET`.
+        if let (Some(user_c), Some(engine)) = (user_classification, markings) {
+            if is_default_tlp_engine(engine) {
+                let Ok(user_parts) = engine.parts_with_options(user_c, true) else {
+                    return Ok(SearchResult {
+                        items: Vec::new(),
+                        total: 0,
+                        offset,
+                        rows,
+                        facets: BTreeMap::new(),
+                    });
+                };
+                let user_lvl = i64::from(user_parts.level);
+                let where_with_acl = format!("({}) AND access_lvl <= ?", compiled.where_sql);
+                let mut count_params = compiled.params.clone();
+                count_params.push(SqlValue::Integer(user_lvl));
+                let count_refs: Vec<&dyn ToSql> =
+                    count_params.iter().map(|p| p as &dyn ToSql).collect();
+
+                let count_sql = format!(
+                    "SELECT COUNT(*) FROM {} WHERE {}",
+                    schema.table, where_with_acl
+                );
+                let total: i64 =
+                    conn.query_row(&count_sql, count_refs.as_slice(), |row| row.get(0))?;
+
+                let mut items = Vec::new();
+                if rows > 0 && total > 0 {
+                    let data_sql = format!(
+                        "SELECT data FROM {} WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
+                        schema.table, where_with_acl, order_by
+                    );
+                    let mut data_params = count_params;
+                    data_params.push(SqlValue::Integer(rows as i64));
+                    data_params.push(SqlValue::Integer(offset as i64));
+                    let data_refs: Vec<&dyn ToSql> =
+                        data_params.iter().map(|p| p as &dyn ToSql).collect();
+
+                    let mut stmt = conn.prepare(&data_sql)?;
+                    let mapped =
+                        stmt.query_map(data_refs.as_slice(), |row| row.get::<_, String>(0))?;
+                    for r in mapped {
+                        items.push(serde_json::from_str(&r?)?);
+                    }
+                }
+
+                return Ok(SearchResult {
+                    items,
+                    total: total.max(0) as u64,
+                    offset,
+                    rows,
+                    facets: BTreeMap::new(),
+                });
+            }
+        }
+
+        // Custom classification YAML (groups/required/custom levels) path: evaluate
+        // `ClassificationEngine::is_accessible` per row so `total`, `offset`, and `rows`
+        // remain 100% exact without leaking inaccessible documents.
+        let param_refs: Vec<&dyn ToSql> = compiled.params.iter().map(|p| p as &dyn ToSql).collect();
         let sql = format!(
             "SELECT classification, data FROM {} WHERE {} ORDER BY {}",
             schema.table, compiled.where_sql, order_by
@@ -3257,6 +3692,183 @@ fn hydrate_user(data: &str, password_hash: String, key_hashes_json: &str) -> Sto
     Ok(user)
 }
 
+fn overlay_api_key_last_used(conn: &rusqlite::Connection, user: &mut User) -> StoreResult<()> {
+    if user.api_keys.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT name, last_used FROM api_keys WHERE username = ?1 AND last_used IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![&user.username], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for r in rows {
+        let (name, last_used_s) = r?;
+        if let Ok(ts) = parse_dt(&last_used_s) {
+            if let Some(rec) = user.api_keys.get_mut(&name) {
+                rec.last_used = Some(match rec.last_used {
+                    Some(existing) if existing > ts => existing,
+                    _ => ts,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn default_tlp_engine() -> &'static ClassificationEngine {
+    static ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
+    ENGINE.get_or_init(ClassificationEngine::default)
+}
+
+fn default_access_lvl(c12n: &str) -> i64 {
+    default_tlp_engine()
+        .parts(c12n)
+        .map(|p| i64::from(p.level))
+        .unwrap_or(i64::from(gantry_markings::INVALID_LVL))
+}
+
+fn is_default_tlp_engine(engine: &ClassificationEngine) -> bool {
+    let def = engine.definition();
+    let default_def = default_tlp_engine().definition();
+    def.required.is_empty()
+        && def.groups.is_empty()
+        && def.subgroups.is_empty()
+        && !def.dynamic_groups
+        && def.levels.len() == default_def.levels.len()
+        && def
+            .levels
+            .iter()
+            .zip(default_def.levels.iter())
+            .all(|(a, b)| a.lvl == b.lvl && a.name == b.name)
+}
+
+const CLASSIFIED_TABLES: &[&str] = &[
+    "submissions",
+    "files",
+    "results",
+    "errors",
+    "alerts",
+    "workflows",
+    "heuristics",
+    "signatures",
+    "badlist",
+    "safelist",
+];
+
+fn migrate_access_lvl_columns(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+    for &table in CLASSIFIED_TABLES {
+        let has_col: bool = {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for c in cols {
+                if c? == "access_lvl" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_col {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN access_lvl INTEGER NOT NULL DEFAULT 0"),
+                [],
+            )?;
+        }
+        conn.execute(
+            &format!("CREATE INDEX IF NOT EXISTS idx_{table}_access_lvl ON {table}(access_lvl)"),
+            [],
+        )?;
+
+        let to_backfill: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT rowid, classification FROM {table} WHERE access_lvl = 0"
+            ))?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if !to_backfill.is_empty() {
+            let tx = conn.transaction()?;
+            {
+                let mut upd = tx.prepare(&format!(
+                    "UPDATE {table} SET access_lvl = ?1 WHERE rowid = ?2"
+                ))?;
+                for (rowid, c12n) in to_backfill {
+                    upd.execute(params![default_access_lvl(&c12n), rowid])?;
+                }
+            }
+            tx.commit()?;
+        }
+    }
+    Ok(())
+}
+
+fn backfill_api_keys_table(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+    let users_rows: Vec<(String, String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT data, password_hash, api_key_hashes_json FROM users WHERE api_key_hashes_json != '{}'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if users_rows.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    for (data, ph, kh) in users_rows {
+        let Ok(user) = hydrate_user(&data, ph, &kh) else {
+            continue;
+        };
+        for (name, rec) in &user.api_keys {
+            if rec.key_hash.is_empty() || rec.key_hash.starts_with("$argon2") {
+                continue;
+            }
+            let acl_json = serde_json::to_string(&rec.acl)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO api_keys (
+                    key_hash, username, name, acl_json, created, last_used, expiry_ts
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    rec.key_hash.to_ascii_lowercase(),
+                    user.username,
+                    name,
+                    acl_json,
+                    fmt_dt(rec.created),
+                    rec.last_used.map(fmt_dt),
+                    rec.expiry_ts.map(fmt_dt),
+                ],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn row_to_audit_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
+    let ts_s: String = row.get(1)?;
+    let detail_s: String = row.get(6)?;
+    let ts = DateTime::parse_from_rfc3339(&ts_s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    let detail = serde_json::from_str(&detail_s).unwrap_or_else(|_| serde_json::json!({}));
+    Ok(AuditLogEntry {
+        id: row.get(0)?,
+        ts,
+        actor: row.get(2)?,
+        action: row.get(3)?,
+        target: row.get(4)?,
+        outcome: row.get(5)?,
+        detail,
+    })
+}
+
 fn is_accessible_row(
     doc_classification: &str,
     user_classification: Option<&str>,
@@ -3395,6 +4007,7 @@ CREATE TABLE IF NOT EXISTS submissions (
     max_score INTEGER NOT NULL,
     verdict TEXT NOT NULL,
     classification TEXT NOT NULL,
+    access_lvl INTEGER NOT NULL DEFAULT 0,
     owner TEXT NOT NULL,
     description TEXT NOT NULL,
     created TEXT NOT NULL,
@@ -3419,6 +4032,7 @@ CREATE TABLE IF NOT EXISTS files (
     size INTEGER NOT NULL,
     entropy REAL NOT NULL,
     classification TEXT NOT NULL,
+    access_lvl INTEGER NOT NULL DEFAULT 0,
     seen_first TEXT NOT NULL,
     seen_last TEXT NOT NULL,
     seen_count INTEGER NOT NULL,
@@ -3438,6 +4052,7 @@ CREATE TABLE IF NOT EXISTS results (
     service_version TEXT NOT NULL,
     score INTEGER NOT NULL,
     classification TEXT NOT NULL,
+    access_lvl INTEGER NOT NULL DEFAULT 0,
     created TEXT NOT NULL,
     expiry_ts TEXT,
     data TEXT NOT NULL
@@ -3454,6 +4069,7 @@ CREATE TABLE IF NOT EXISTS errors (
     service_name TEXT NOT NULL,
     error_type TEXT NOT NULL,
     classification TEXT NOT NULL,
+    access_lvl INTEGER NOT NULL DEFAULT 0,
     created TEXT NOT NULL,
     data TEXT NOT NULL
 );
@@ -3472,6 +4088,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     status TEXT,
     owner TEXT,
     classification TEXT NOT NULL,
+    access_lvl INTEGER NOT NULL DEFAULT 0,
     reporting_ts TEXT NOT NULL,
     ts TEXT NOT NULL,
     expiry_ts TEXT,
@@ -3495,6 +4112,7 @@ CREATE TABLE IF NOT EXISTS workflows (
     priority TEXT,
     status TEXT,
     classification TEXT NOT NULL,
+    access_lvl INTEGER NOT NULL DEFAULT 0,
     hit_count INTEGER NOT NULL,
     last_edit TEXT NOT NULL,
     data TEXT NOT NULL
@@ -3520,6 +4138,7 @@ CREATE TABLE IF NOT EXISTS heuristics (
     name TEXT NOT NULL,
     score INTEGER NOT NULL,
     classification TEXT NOT NULL,
+    access_lvl INTEGER NOT NULL DEFAULT 0,
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_heuristics_service ON heuristics(service_name);
@@ -3533,6 +4152,7 @@ CREATE TABLE IF NOT EXISTS signatures (
     sig_type TEXT NOT NULL,
     status TEXT NOT NULL,
     classification TEXT NOT NULL,
+    access_lvl INTEGER NOT NULL DEFAULT 0,
     last_modified TEXT NOT NULL,
     data TEXT NOT NULL
 );
@@ -3550,6 +4170,7 @@ CREATE TABLE IF NOT EXISTS badlist (
     tag_value TEXT,
     enabled INTEGER NOT NULL,
     classification TEXT NOT NULL,
+    access_lvl INTEGER NOT NULL DEFAULT 0,
     updated TEXT NOT NULL,
     expiry_ts TEXT,
     data TEXT NOT NULL
@@ -3572,6 +4193,7 @@ CREATE TABLE IF NOT EXISTS safelist (
     sig_name TEXT,
     enabled INTEGER NOT NULL,
     classification TEXT NOT NULL,
+    access_lvl INTEGER NOT NULL DEFAULT 0,
     updated TEXT NOT NULL,
     expiry_ts TEXT,
     data TEXT NOT NULL
@@ -3594,6 +4216,17 @@ CREATE TABLE IF NOT EXISTS users (
     api_key_hashes_json TEXT NOT NULL DEFAULT '{}',
     data TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    name TEXT NOT NULL,
+    acl_json TEXT NOT NULL,
+    created TEXT NOT NULL,
+    last_used TEXT,
+    expiry_ts TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_username ON api_keys(username);
 
 CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
@@ -3634,5 +4267,27 @@ CREATE TABLE IF NOT EXISTS cdr_policies (
     is_builtin INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
     data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);
+CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor);
+
+CREATE TABLE IF NOT EXISTS siem_sinks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 "#;

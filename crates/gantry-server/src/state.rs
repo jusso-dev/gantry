@@ -45,6 +45,8 @@ pub struct AppState {
     pub cors_origins: Vec<String>,
     pub service_api_key: Option<String>,
     pub cookie_secure: bool,
+    pub cdr_sandbox: bool,
+    pub metrics_public: bool,
     pub login_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
 }
 
@@ -66,6 +68,8 @@ impl AppState {
             cors_origins: Vec::new(),
             service_api_key: None,
             cookie_secure: false,
+            cdr_sandbox: false,
+            metrics_public: false,
             login_failures: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -79,6 +83,12 @@ impl AppState {
         self.cors_origins = cors_origins;
         self.service_api_key = service_api_key.filter(|s| !s.trim().is_empty());
         self.cookie_secure = cookie_secure;
+        self
+    }
+
+    pub fn with_runtime_flags(mut self, cdr_sandbox: bool, metrics_public: bool) -> Self {
+        self.cdr_sandbox = cdr_sandbox;
+        self.metrics_public = metrics_public;
         self
     }
 

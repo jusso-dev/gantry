@@ -37,6 +37,7 @@ import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { CopyButton } from '../components/CopyButton';
 import { FileInspector } from '../components/FileInspector';
+import { ConfirmModal } from '../components/Modal';
 import { SubmissionStateBadge } from '../components/VerdictBadge';
 
 const VERDICT_STYLE: Record<
@@ -557,14 +558,21 @@ export function SubmissionDetailPage() {
     }
   };
 
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
   const handleDelete = async () => {
-    if (!sid || !window.confirm(`Delete submission ${sid}?`)) return;
+    if (!sid) return;
+    setDeleting(true);
     try {
       await submissionApi.delete(sid);
       toast.success(`Deleted ${sid}`);
+      setDeleteOpen(false);
       navigate('/submissions');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Delete failed');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -716,7 +724,7 @@ export function SubmissionDetailPage() {
               </button>
               <button
                 type="button"
-                onClick={() => void handleDelete()}
+                onClick={() => setDeleteOpen(true)}
                 className="g-btn-danger h-8 px-2.5 text-xs"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -789,6 +797,22 @@ export function SubmissionDetailPage() {
             )}
           </div>
         </div>
+
+        <ConfirmModal
+          open={deleteOpen}
+          onClose={() => setDeleteOpen(false)}
+          onConfirm={handleDelete}
+          title="Delete Submission"
+          confirmLabel={deleting ? 'Deleting…' : 'Delete submission'}
+          busy={deleting}
+          message={
+            <>
+              Permanently delete submission{' '}
+              <span className="font-mono font-semibold text-[var(--color-ink)]">{sub.sid}</span>?
+              This action cannot be undone.
+            </>
+          }
+        />
       </div>
     </HighlightProvider>
   );

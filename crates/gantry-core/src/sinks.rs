@@ -7,13 +7,13 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures::future::join_all;
 use gantry_models::{Alert, FileInfo, LiveEvent, Submission};
-use gantry_store::{Datastore, EventHub};
+use gantry_store::{Datastore, EventHub, SiemSinkRow};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -25,6 +25,7 @@ const REDACTED_SECRET: &str = "[REDACTED]";
 const DEFAULT_ELASTIC_INDEX: &str = "logs-gantry.triage-default";
 const DEFAULT_SINK_HTTP_TIMEOUT_SECS: u64 = 15;
 const MAX_UDP_DATAGRAM_BYTES: usize = 60 * 1024;
+const SINK_QUEUE_CAPACITY: usize = 256;
 
 fn default_true() -> bool {
     true
@@ -257,6 +258,8 @@ pub struct SinkStatus {
     pub enabled: bool,
     pub sent_count: u64,
     pub error_count: u64,
+    #[serde(default)]
+    pub dropped_count: u64,
     pub last_sent: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
 }
@@ -858,8 +861,10 @@ struct SinkEntry {
     config: SinkConfig,
     sent_count: AtomicU64,
     error_count: AtomicU64,
+    dropped_count: AtomicU64,
     last_sent: Mutex<Option<DateTime<Utc>>>,
     last_error: Mutex<Option<String>>,
+    worker_tx: Mutex<Option<mpsc::Sender<SinkEvent>>>,
 }
 
 impl SinkEntry {
@@ -868,8 +873,10 @@ impl SinkEntry {
             config,
             sent_count: AtomicU64::new(0),
             error_count: AtomicU64::new(0),
+            dropped_count: AtomicU64::new(0),
             last_sent: Mutex::new(None),
             last_error: Mutex::new(None),
+            worker_tx: Mutex::new(None),
         }
     }
 
@@ -883,6 +890,7 @@ impl SinkEntry {
             enabled: self.config.enabled,
             sent_count: self.sent_count.load(Ordering::Relaxed),
             error_count: self.error_count.load(Ordering::Relaxed),
+            dropped_count: self.dropped_count.load(Ordering::Relaxed),
             last_sent: *self.last_sent.lock(),
             last_error: self.last_error.lock().clone(),
         }
@@ -897,6 +905,50 @@ impl SinkEntry {
     fn record_error(&self, err: String) {
         self.error_count.fetch_add(1, Ordering::Relaxed);
         *self.last_error.lock() = Some(err);
+    }
+
+    fn record_dropped(&self) {
+        self.dropped_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn ensure_worker(self: &Arc<Self>, http: &reqwest::Client) -> Option<mpsc::Sender<SinkEvent>> {
+        let mut slot = self.worker_tx.lock();
+        if let Some(ref tx) = *slot {
+            if !tx.is_closed() {
+                return Some(tx.clone());
+            }
+        }
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let (tx, mut rx) = mpsc::channel::<SinkEvent>(SINK_QUEUE_CAPACITY);
+        let entry = Arc::clone(self);
+        let http = http.clone();
+        handle.spawn(async move {
+            while let Some(event) = rx.recv().await {
+                match deliver_to_sink(&http, &entry.config, &event).await {
+                    Ok(()) => {
+                        entry.record_success();
+                        debug!(
+                            sink_id = %entry.config.id,
+                            sink_kind = %entry.config.kind.kind_str(),
+                            event_id = %event.event_id,
+                            "delivered queued SIEM sink event"
+                        );
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        entry.record_error(msg.clone());
+                        warn!(
+                            sink_id = %entry.config.id,
+                            sink_kind = %entry.config.kind.kind_str(),
+                            error = %msg,
+                            "failed to deliver queued SIEM sink event"
+                        );
+                    }
+                }
+            }
+        });
+        *slot = Some(tx.clone());
+        Some(tx)
     }
 }
 
@@ -950,7 +1002,8 @@ impl SinkManager {
         Self::with_datastore(None)
     }
 
-    /// Construct an empty `SinkManager` with optional `Datastore` enrichment.
+    /// Construct a `SinkManager` with optional `Datastore` enrichment and SQLite persistence,
+    /// automatically reloading any persisted sinks from `siem_sinks`.
     pub fn with_datastore(db: Option<Arc<Datastore>>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(DEFAULT_SINK_HTTP_TIMEOUT_SECS))
@@ -958,11 +1011,59 @@ impl SinkManager {
             .user_agent(format!("Gantry/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
+        let mgr = Self {
             sinks: RwLock::new(Vec::new()),
             http,
             db,
+        };
+        mgr.load_persisted_sinks();
+        mgr
+    }
+
+    fn load_persisted_sinks(&self) {
+        let Some(ref db) = self.db else {
+            return;
+        };
+        match db.list_siem_sinks() {
+            Ok(rows) => {
+                for row in rows {
+                    match serde_json::from_str::<SinkConfig>(&row.config_json) {
+                        Ok(cfg) => {
+                            self.register_sink_in_memory(cfg);
+                        }
+                        Err(err) => {
+                            warn!(
+                                sink_id = %row.id,
+                                error = %err,
+                                "skipping corrupt persisted SIEM sink config"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to load persisted SIEM sinks from datastore");
+            }
         }
+    }
+
+    fn register_sink_in_memory(&self, mut config: SinkConfig) -> SinkStatus {
+        if config.id.trim().is_empty() {
+            config.id = generate_sink_id();
+        }
+        if config.name.trim().is_empty() {
+            config.name = format!("{} sink", config.kind.kind_str());
+        }
+        let entry = Arc::new(SinkEntry::new(config));
+        let status = entry.status();
+
+        let mut guard = self.sinks.write();
+        if let Some(existing) = guard.iter_mut().find(|e| e.config.id == entry.config.id) {
+            *existing = entry;
+        } else {
+            guard.push(entry);
+        }
+        status
     }
 
     /// Construct a `SinkManager` automatically populated from environment variables:
@@ -978,22 +1079,24 @@ impl SinkManager {
             .and_then(|v| v.trim().parse::<i32>().ok())
             .unwrap_or(0);
 
-        // 1. CEF Syslog sink
+        // 1. CEF Syslog sink (environment-provisioned; does not overwrite persisted SQLite sinks)
         if let Ok(addr) = std::env::var("GANTRY_SYSLOG_ADDR") {
             let trimmed = addr.trim();
             if !trimmed.is_empty() {
                 if let Some((protocol, host, port)) = parse_syslog_addr(trimmed) {
-                    mgr.add_sink(SinkConfig {
-                        id: "env-cef-syslog".to_string(),
-                        name: "CEF Syslog (env)".to_string(),
-                        enabled: true,
-                        kind: SinkKind::CefSyslog {
-                            host,
-                            port,
-                            protocol,
-                            min_score: default_min_score,
-                        },
-                    });
+                    if mgr.get_status("env-cef-syslog").is_none() {
+                        mgr.register_sink_in_memory(SinkConfig {
+                            id: "env-cef-syslog".to_string(),
+                            name: "CEF Syslog (env)".to_string(),
+                            enabled: true,
+                            kind: SinkKind::CefSyslog {
+                                host,
+                                port,
+                                protocol,
+                                min_score: default_min_score,
+                            },
+                        });
+                    }
                 } else {
                     warn!(addr = %trimmed, "invalid GANTRY_SYSLOG_ADDR format; expected [udp|tcp]://host:port");
                 }
@@ -1003,12 +1106,12 @@ impl SinkManager {
         // 2. Microsoft Sentinel / Azure Monitor DCR Webhook sink
         if let Ok(url) = std::env::var("GANTRY_SENTINEL_WEBHOOK_URL") {
             let trimmed = url.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && mgr.get_status("env-sentinel-webhook").is_none() {
                 let bearer_token = std::env::var("GANTRY_SENTINEL_TOKEN")
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                mgr.add_sink(SinkConfig {
+                mgr.register_sink_in_memory(SinkConfig {
                     id: "env-sentinel-webhook".to_string(),
                     name: "Microsoft Sentinel Webhook (env)".to_string(),
                     enabled: true,
@@ -1031,7 +1134,9 @@ impl SinkManager {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        if elastic_url.is_some() || elastic_ndjson.is_some() {
+        if (elastic_url.is_some() || elastic_ndjson.is_some())
+            && mgr.get_status("env-elastic-ecs").is_none()
+        {
             let index = std::env::var("GANTRY_ELASTIC_INDEX")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -1041,7 +1146,7 @@ impl SinkManager {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            mgr.add_sink(SinkConfig {
+            mgr.register_sink_in_memory(SinkConfig {
                 id: "env-elastic-ecs".to_string(),
                 name: "Elastic ECS (env)".to_string(),
                 enabled: true,
@@ -1058,12 +1163,12 @@ impl SinkManager {
         // 4. Generic Webhook sink
         if let Ok(url) = std::env::var("GANTRY_WEBHOOK_URL") {
             let trimmed = url.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && mgr.get_status("env-generic-webhook").is_none() {
                 let secret_header = std::env::var("GANTRY_WEBHOOK_SECRET")
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                mgr.add_sink(SinkConfig {
+                mgr.register_sink_in_memory(SinkConfig {
                     id: "env-generic-webhook".to_string(),
                     name: "Generic Webhook (env)".to_string(),
                     enabled: true,
@@ -1088,7 +1193,8 @@ impl SinkManager {
             .collect()
     }
 
-    /// Register (or replace by `id`) a sink at runtime and return its initial `SinkStatus`.
+    /// Register (or replace by `id`) a sink at runtime, persisting to SQLite `siem_sinks`
+    /// when backed by a `Datastore`, and return its initial `SinkStatus`.
     pub fn add_sink(&self, mut config: SinkConfig) -> SinkStatus {
         if config.id.trim().is_empty() {
             config.id = generate_sink_id();
@@ -1096,24 +1202,39 @@ impl SinkManager {
         if config.name.trim().is_empty() {
             config.name = format!("{} sink", config.kind.kind_str());
         }
-        let entry = Arc::new(SinkEntry::new(config));
-        let status = entry.status();
-
-        let mut guard = self.sinks.write();
-        if let Some(existing) = guard.iter_mut().find(|e| e.config.id == entry.config.id) {
-            *existing = entry;
-        } else {
-            guard.push(entry);
+        if let Some(ref db) = self.db {
+            if let Ok(config_json) = serde_json::to_string(&config) {
+                let row = SiemSinkRow {
+                    id: config.id.clone(),
+                    name: config.name.clone(),
+                    kind: config.kind.kind_str().to_string(),
+                    enabled: config.enabled,
+                    config_json,
+                    updated_at: Utc::now(),
+                };
+                if let Err(err) = db.put_siem_sink(&row) {
+                    warn!(sink_id = %config.id, error = %err, "failed to persist SIEM sink to datastore");
+                }
+            }
         }
-        status
+        self.register_sink_in_memory(config)
     }
 
-    /// Remove a sink by `id`. Returns `true` if a sink was removed.
+    /// Remove a sink by `id` (from memory and persisted SQLite `siem_sinks`).
+    /// Returns `true` if a sink was removed.
     pub fn remove_sink(&self, id: &str) -> bool {
         let mut guard = self.sinks.write();
         let before = guard.len();
         guard.retain(|e| e.config.id != id);
-        guard.len() < before
+        let removed_mem = guard.len() < before;
+        drop(guard);
+
+        let removed_db = self
+            .db
+            .as_ref()
+            .and_then(|db| db.delete_siem_sink(id).ok())
+            .unwrap_or(false);
+        removed_mem || removed_db
     }
 
     /// Return delivery metrics and status for every configured sink.
@@ -1220,8 +1341,43 @@ impl SinkManager {
         }
     }
 
+    /// Non-blocking fan-out of a `SinkEvent` to each matching sink's dedicated bounded
+    /// worker queue (`mpsc::channel(256)`). Slow or unreachable sinks cannot stall other sinks
+    /// or the `EventHub` listener; full queues increment `dropped_count`.
+    pub fn enqueue_event(&self, event: &SinkEvent) {
+        if is_restricted_for_siem_export(&event.classification) {
+            debug!(
+                event_id = %event.event_id,
+                classification = %event.classification,
+                "blocked restricted classification event from outbound SIEM sink export"
+            );
+            return;
+        }
+        let snapshot: Vec<Arc<SinkEntry>> = self
+            .sinks
+            .read()
+            .iter()
+            .filter(|e| e.config.enabled && event.score >= e.config.kind.min_score())
+            .cloned()
+            .collect();
+
+        for entry in snapshot {
+            if let Some(tx) = entry.ensure_worker(&self.http) {
+                if let Err(err) = tx.try_send(event.clone()) {
+                    entry.record_dropped();
+                    warn!(
+                        sink_id = %entry.config.id,
+                        sink_kind = %entry.config.kind.kind_str(),
+                        error = %err,
+                        "SIEM sink queue saturated; dropping event to protect pipeline latency"
+                    );
+                }
+            }
+        }
+    }
+
     /// Spawn a background Tokio task subscribing to `EventHub::subscribe_live()` and forwarding
-    /// `AlertCreated`, `AlertUpdated`, and `SubmissionCompleted` events to all matching sinks.
+    /// `AlertCreated`, `AlertUpdated`, and `SubmissionCompleted` events to per-sink bounded workers.
     pub fn spawn_listener(self: &Arc<Self>, events: Arc<EventHub>) -> SinkHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let manager = Arc::clone(self);
@@ -1241,7 +1397,7 @@ impl SinkManager {
                         match recv {
                             Ok(live_ev) => {
                                 if let Some(sink_ev) = SinkEvent::from_live_event(&live_ev, manager.db.as_deref()) {
-                                    manager.dispatch_event(&sink_ev).await;
+                                    manager.enqueue_event(&sink_ev);
                                 }
                             }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {

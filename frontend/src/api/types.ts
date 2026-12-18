@@ -835,3 +835,13 @@ export interface AddSinkPayload {
   ndjson_path?: string;
   api_key?: string;
 }
+
+export interface AuditLogEntry {
+  id: number;
+  ts: string;
+  actor: string;
+  action: string;
+  target: string;
+  outcome: string;
+  detail: Record<string, unknown>;
+}

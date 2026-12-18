@@ -10,6 +10,7 @@ import {
   FileText,
   Image as ImageIcon,
   Loader2,
+  Lock,
   Plus,
   RotateCcw,
   Save,
@@ -29,6 +30,7 @@ import type {
   PdfPolicy,
   PolicyAction,
 } from '../api/types';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/Modal';
 
@@ -543,10 +545,12 @@ function ActionSegmentedControl({
   value,
   onChange,
   ariaLabel,
+  disabled = false,
 }: {
   value: PolicyAction;
   onChange: (next: PolicyAction) => void;
   ariaLabel: string;
+  disabled?: boolean;
 }) {
   const options: Array<{ id: PolicyAction; label: string; activeClass: string }> = [
     {
@@ -581,9 +585,12 @@ function ActionSegmentedControl({
           <button
             key={opt.id}
             type="button"
+            disabled={disabled}
             onClick={() => onChange(opt.id)}
             aria-pressed={selected}
-            className={`px-2.5 h-7 rounded-[var(--radius-xs)] border text-[11px] whitespace-nowrap transition-[background-color,color,border-color] duration-[var(--dur-short)] cursor-pointer ${
+            className={`px-2.5 h-7 rounded-[var(--radius-xs)] border text-[11px] whitespace-nowrap transition-[background-color,color,border-color] duration-[var(--dur-short)] ${
+              disabled ? 'cursor-not-allowed' : 'cursor-pointer'
+            } ${
               selected
                 ? opt.activeClass
                 : 'border-transparent text-[var(--color-ink-2)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)]'
@@ -601,19 +608,24 @@ function BooleanToggleButton({
   checked,
   onToggle,
   ariaLabel,
+  disabled = false,
 }: {
   checked: boolean;
   onToggle: () => void;
   ariaLabel: string;
+  disabled?: boolean;
 }) {
   return (
     <button
       type="button"
       role="switch"
+      disabled={disabled}
       aria-checked={checked}
       aria-label={ariaLabel}
       onClick={onToggle}
-      className={`inline-flex items-center gap-2 px-3 h-8 rounded-[var(--radius-sm)] border text-xs font-semibold transition-colors duration-[var(--dur-short)] cursor-pointer shrink-0 ${
+      className={`inline-flex items-center gap-2 px-3 h-8 rounded-[var(--radius-sm)] border text-xs font-semibold transition-colors duration-[var(--dur-short)] shrink-0 ${
+        disabled ? 'cursor-not-allowed' : 'cursor-pointer'
+      } ${
         checked
           ? 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]'
           : 'border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]'
@@ -636,6 +648,7 @@ function PolicyMatrixSection<T extends object>({
   rules,
   values,
   onRuleChange,
+  disabled = false,
 }: {
   title: string;
   subtitle: string;
@@ -643,6 +656,7 @@ function PolicyMatrixSection<T extends object>({
   rules: Array<RuleDefinition<Extract<keyof T, string>>>;
   values: T;
   onRuleChange: (key: Extract<keyof T, string>, action: PolicyAction) => void;
+  disabled?: boolean;
 }) {
   return (
     <section className="g-surface overflow-hidden">
@@ -681,6 +695,7 @@ function PolicyMatrixSection<T extends object>({
 
               <ActionSegmentedControl
                 value={current}
+                disabled={disabled}
                 onChange={(next) => onRuleChange(rule.key, next)}
                 ariaLabel={`${title} — ${rule.label}`}
               />
@@ -693,6 +708,8 @@ function PolicyMatrixSection<T extends object>({
 }
 
 export function PoliciesPage() {
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.is_admin);
   const toast = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -816,6 +833,7 @@ export function PoliciesPage() {
   };
 
   const updateDraft = (updater: (prev: CdrPolicy) => CdrPolicy) => {
+    if (!isAdmin) return;
     setDraft((prev) => {
       if (!prev) return prev;
       return updater(prev);
@@ -995,19 +1013,31 @@ export function PoliciesPage() {
             <FileCheck2 className="w-3.5 h-3.5" strokeWidth={1.75} />
             Test in Clean File
           </Link>
-          <button
-            type="button"
-            onClick={() => {
-              setCloneSource(selectedName || 'default');
-              setNewOpen(true);
-            }}
-            className="g-btn-primary"
-          >
-            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-            New Policy
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setCloneSource(selectedName || 'default');
+                setNewOpen(true);
+              }}
+              className="g-btn-primary"
+            >
+              <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+              New Policy
+            </button>
+          )}
         </div>
       </div>
+
+      {!isAdmin && (
+        <div className="g-surface-inset px-4 py-2.5 flex items-center gap-2 text-xs text-[var(--color-ink-2)]">
+          <Lock className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
+          <span>
+            Read-only view — administrator privileges are required to create, modify, reset, or
+            delete CDR policies.
+          </span>
+        </div>
+      )}
 
       {/* Policy Selector + Editor Split */}
       <div className="grid grid-cols-1 xl:grid-cols-[260px_1fr] gap-5 items-start">
@@ -1098,6 +1128,7 @@ export function PoliciesPage() {
 
                   <input
                     type="text"
+                    disabled={!isAdmin}
                     value={draft.description ?? ''}
                     onChange={(e) =>
                       updateDraft((p) => ({ ...p, description: e.target.value }))
@@ -1107,51 +1138,53 @@ export function PoliciesPage() {
                   />
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {isBuiltin ? (
-                    <button
-                      type="button"
-                      disabled={resetting || saving}
-                      onClick={() => void handleReset()}
-                      className="g-btn-secondary"
-                    >
-                      {resetting ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
-                      )}
-                      Reset to Defaults
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={deleting || saving}
-                      onClick={() => void handleDelete()}
-                      className="g-btn-danger"
-                    >
-                      {deleting ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-                      )}
-                      Delete
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() => void handleSave()}
-                    className="g-btn-primary"
-                  >
-                    {saving ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                {isAdmin && (
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {isBuiltin ? (
+                      <button
+                        type="button"
+                        disabled={resetting || saving}
+                        onClick={() => void handleReset()}
+                        className="g-btn-secondary"
+                      >
+                        {resetting ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        )}
+                        Reset to Defaults
+                      </button>
                     ) : (
-                      <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      <button
+                        type="button"
+                        disabled={deleting || saving}
+                        onClick={() => void handleDelete()}
+                        className="g-btn-danger"
+                      >
+                        {deleting ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        )}
+                        Delete
+                      </button>
                     )}
-                    {saving ? 'Saving…' : 'Save Policy'}
-                  </button>
-                </div>
+
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void handleSave()}
+                      className="g-btn-primary"
+                    >
+                      {saving ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      )}
+                      {saving ? 'Saving…' : 'Save Policy'}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Policy Action Distribution Strip */}
@@ -1190,6 +1223,7 @@ export function PoliciesPage() {
               icon={FileText}
               rules={PDF_RULES}
               values={draft.pdf}
+              disabled={!isAdmin}
               onRuleChange={(key, action) =>
                 updateDraft((p) => ({ ...p, pdf: { ...p.pdf, [key]: action } }))
               }
@@ -1202,6 +1236,7 @@ export function PoliciesPage() {
               icon={FileSpreadsheet}
               rules={OOXML_RULES}
               values={draft.ooxml}
+              disabled={!isAdmin}
               onRuleChange={(key, action) =>
                 updateDraft((p) => ({ ...p, ooxml: { ...p.ooxml, [key]: action } }))
               }
@@ -1214,6 +1249,7 @@ export function PoliciesPage() {
               icon={Code}
               rules={HTML_SVG_RULES}
               values={draft.html_svg}
+              disabled={!isAdmin}
               onRuleChange={(key, action) =>
                 updateDraft((p) => ({ ...p, html_svg: { ...p.html_svg, [key]: action } }))
               }
@@ -1226,6 +1262,7 @@ export function PoliciesPage() {
               icon={ImageIcon}
               rules={IMAGE_RULES}
               values={draft.images}
+              disabled={!isAdmin}
               onRuleChange={(key, action) =>
                 updateDraft((p) => ({ ...p, images: { ...p.images, [key]: action } }))
               }
@@ -1266,6 +1303,7 @@ export function PoliciesPage() {
                   </div>
                   <BooleanToggleButton
                     checked={draft.archive.recursive}
+                    disabled={!isAdmin}
                     ariaLabel="Archives — Recursive CDR"
                     onToggle={() =>
                       updateDraft((p) => ({
@@ -1293,6 +1331,7 @@ export function PoliciesPage() {
                     <input
                       id="archive-max-depth"
                       type="number"
+                      disabled={!isAdmin}
                       min={1}
                       max={16}
                       value={draft.archive.max_depth}
@@ -1324,6 +1363,7 @@ export function PoliciesPage() {
                     <input
                       id="archive-max-files"
                       type="number"
+                      disabled={!isAdmin}
                       min={1}
                       max={5000}
                       value={draft.archive.max_files}
@@ -1355,6 +1395,7 @@ export function PoliciesPage() {
                     <input
                       id="archive-max-uncompressed"
                       type="number"
+                      disabled={!isAdmin}
                       min={1}
                       max={4096}
                       value={Math.max(1, Math.round((draft.archive.max_uncompressed_bytes ?? 256 * BYTES_PER_MB) / BYTES_PER_MB))}
@@ -1387,6 +1428,7 @@ export function PoliciesPage() {
                     <input
                       id="archive-max-nested"
                       type="number"
+                      disabled={!isAdmin}
                       min={1}
                       max={256}
                       value={draft.archive.max_nested_archives ?? 16}
@@ -1419,6 +1461,7 @@ export function PoliciesPage() {
                   </div>
                   <ActionSegmentedControl
                     value={draft.archive.executables}
+                    disabled={!isAdmin}
                     onChange={(next) =>
                       updateDraft((p) => ({
                         ...p,
@@ -1444,6 +1487,7 @@ export function PoliciesPage() {
                   </div>
                   <ActionSegmentedControl
                     value={draft.archive.unsafe_entry_paths ?? 'sanitise'}
+                    disabled={!isAdmin}
                     onChange={(next) =>
                       updateDraft((p) => ({
                         ...p,
@@ -1469,6 +1513,7 @@ export function PoliciesPage() {
                   </div>
                   <select
                     id="archive-on-disallowed"
+                    disabled={!isAdmin}
                     value={draft.archive.on_disallowed_member}
                     onChange={(e) =>
                       updateDraft((p) => ({
@@ -1502,6 +1547,7 @@ export function PoliciesPage() {
                   </div>
                   <BooleanToggleButton
                     checked={draft.archive.write_manifest ?? true}
+                    disabled={!isAdmin}
                     ariaLabel="Archives — Write manifest.json"
                     onToggle={() =>
                       updateDraft((p) => ({
@@ -1527,6 +1573,7 @@ export function PoliciesPage() {
                   </div>
                   <BooleanToggleButton
                     checked={draft.archive.write_placeholders ?? true}
+                    disabled={!isAdmin}
                     ariaLabel="Archives — Write .txt Placeholders"
                     onToggle={() =>
                       updateDraft((p) => ({
@@ -1566,6 +1613,7 @@ export function PoliciesPage() {
                   <input
                     id="sys-max-input"
                     type="number"
+                    disabled={!isAdmin}
                     min={1}
                     max={2048}
                     value={Math.max(1, Math.round(sysLimits.max_input_bytes / BYTES_PER_MB))}
@@ -1587,6 +1635,7 @@ export function PoliciesPage() {
                   <input
                     id="sys-max-stream"
                     type="number"
+                    disabled={!isAdmin}
                     min={1}
                     max={2048}
                     value={Math.max(1, Math.round(sysLimits.max_stream_bytes / BYTES_PER_MB))}
@@ -1608,6 +1657,7 @@ export function PoliciesPage() {
                   <input
                     id="sys-max-objects"
                     type="number"
+                    disabled={!isAdmin}
                     min={100}
                     max={2000000}
                     value={sysLimits.max_object_count}
@@ -1630,6 +1680,7 @@ export function PoliciesPage() {
                   <input
                     id="sys-max-expansion"
                     type="number"
+                    disabled={!isAdmin}
                     min={2}
                     max={10000}
                     value={sysLimits.max_expansion_ratio}
@@ -1652,6 +1703,7 @@ export function PoliciesPage() {
                   <input
                     id="sys-timeout"
                     type="number"
+                    disabled={!isAdmin}
                     min={1}
                     max={600}
                     value={sysLimits.timeout_secs}

@@ -79,6 +79,47 @@ fn system_and_cdr_paths() -> Value {
                 }
             }
         },
+        "/readyz": {
+            "get": {
+                "tags": ["System & ICAP"],
+                "summary": "Unauthenticated readiness probe checking SQLite datastore and filestore health",
+                "security": [],
+                "responses": {
+                    "200": { "description": "Datastore and filestore are ready" },
+                    "503": { "description": "Datastore or filestore is unavailable" }
+                }
+            }
+        },
+        "/metrics": {
+            "get": {
+                "tags": ["System & ICAP"],
+                "summary": "Prometheus text exposition metrics (admin-only unless GANTRY_METRICS_PUBLIC=true)",
+                "responses": {
+                    "200": {
+                        "description": "Prometheus text/plain exposition payload",
+                        "content": {
+                            "text/plain": { "schema": { "type": "string" } }
+                        }
+                    },
+                    "403": { "description": "Administrator privileges required" }
+                }
+            }
+        },
+        "/api/v4/system/audit": {
+            "get": {
+                "tags": ["System & ICAP"],
+                "summary": "List immutable security audit log entries (Admin only)",
+                "parameters": [
+                    { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 100 } },
+                    { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0 } },
+                    { "name": "action", "in": "query", "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": { "description": "Paginated audit log items and total count" },
+                    "403": { "description": "Administrator privileges required" }
+                }
+            }
+        },
         "/api/v4/openapi.json": {
             "get": {
                 "tags": ["System & ICAP"],

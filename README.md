@@ -162,8 +162,11 @@ cd frontend && npm run dev
 | `--static-dir` | `GANTRY_STATIC_DIR` | *(embedded)* | Optional filesystem directory overriding embedded `frontend/dist` |
 | `--alert-threshold` | `GANTRY_ALERT_THRESHOLD` | `500` | Minimum submission score that automatically generates an alert |
 | `--log-level` | `GANTRY_LOG_LEVEL` | `info` | Base tracing log level (`RUST_LOG` overrides for fine-grained filters) |
+| `--log-format` | `GANTRY_LOG_FORMAT` | `pretty` | Log output format (`pretty` or `json` for structured SIEM/log ingestion) |
 | `--icap-bind` | `GANTRY_ICAP_BIND` | *(disabled)* | Optional RFC 3507 ICAP CDR TCP bind address (e.g. `0.0.0.0:1344`) |
 | `--icap-policy` | `GANTRY_ICAP_POLICY` | `default` | Default CDR policy applied to ICAP requests without `?policy=` |
+| `--cdr-sandbox` | `GANTRY_CDR_SANDBOX` | `false` (`true` in Docker Compose) | Isolate CDR document parsing & reconstruction in an OS-rlimit child process (`gantry --cdr-worker`) |
+| `--metrics-public` | `GANTRY_METRICS_PUBLIC` | `false` | Allow unauthenticated Prometheus `/metrics` scraping (default: admin-only) |
 | `--cors-origins` | `GANTRY_CORS_ORIGINS` | *(same-origin)* | Optional comma-separated allowed CORS origins |
 | `--service-api-key` | `GANTRY_SERVICE_API_KEY` | *(admin only)* | Dedicated shared secret for external `/api/v1/service/*` workers |
 | `--cookie-secure` | `GANTRY_COOKIE_SECURE` | `false` | Force `Secure` cookie flag (also auto-enabled under `X-Forwarded-Proto: https`) |
@@ -204,7 +207,7 @@ Gantry is organized as a **7-crate Cargo workspace** plus a **Vite 6 + React 19 
 
 ### Further Documentation
 
-- [**Threat Model & Security Posture**](docs/THREAT_MODEL.md) — Full STRIDE threat model across all trust boundaries, Critical/High remediations, and hardening roadmap.
+- [**Living Threat Model**](THREAT_MODEL.md) — Concise assets, actors, trust boundaries, data flows, top 10 abuse cases, and STRIDE posture maintained on every major PR (and full remediation ledger in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).
 - [**Architecture Guide**](docs/ARCHITECTURE.md) — Crate dependency graph, upstream Assemblyline 4 parity & ecosystem matrices, pipeline sequence diagrams, storage layout, CDR/ingress/SIEM architecture, and extension points.
 - [**Unified API & WebSocket Contract**](docs/api-contract.md) — Complete `/api/v4/*` REST (including Enterprise CDR, fast-path ingress, ICAP, and SIEM sinks), `/api/v4/ws/*` WebSocket, `/api/v1/service/*` worker, and 17-tool `/api/v4/mcp` specifications.
 - [**Contributing Guide**](CONTRIBUTING.md) — Local development workflow, writing native Rust or external Python/Docker services, and running CI checks.

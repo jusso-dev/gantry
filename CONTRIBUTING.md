@@ -250,6 +250,8 @@ docker compose up --build
 
 - [ ] `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass cleanly.
 - [ ] `cargo test --workspace` passes with new unit/integration tests covering your changes.
-- [ ] `npx tsc --noEmit` and `npm run build` succeed in `frontend/` if UI files were modified.
+- [ ] `cargo audit --deny warnings` and `npm audit --audit-level=high` report zero unaddressed advisories.
+- [ ] `npx tsc --noEmit` and `npm run build` succeed in `frontend/` if UI files were modified (with zero external CDN/font dependencies).
 - [ ] REST endpoints conform to the Assemblyline v4 JSON envelope (`api_response`, `api_error_message`, `api_server_version`, `api_status_code`) and enforce classification access checks (`gantry-markings`).
+- [ ] **Threat model updated:** If this PR modifies authentication, RBAC, classification markings, CDR parsers/rebuilders, storage paths, external connectors, ICAP/REST/MCP/WS endpoints, or container defaults, review and update [THREAT_MODEL.md](THREAT_MODEL.md) (and run an adversarial abuse-case check).
 - [ ] No secrets, tokens, or `.env` files are committed; no C/Python FFI dependencies added to core crates without prior architectural discussion.
