@@ -56,7 +56,7 @@ parking_lot = "0.12"
 # Crypto, Hashing & Parsing
 sha2 = "0.10"
 sha1 = "0.10"
-md-5 = "0.10"
+md-5 = "0.11"
 hex = "0.4"
 base64 = "0.22"
 argon2 = "0.5"
