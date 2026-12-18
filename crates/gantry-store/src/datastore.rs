@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use gantry_markings::ClassificationEngine;
@@ -17,6 +17,7 @@ use gantry_models::{
 };
 use r2d2::{Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
+use rand::rngs::OsRng;
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension, ToSql};
 use serde::de::DeserializeOwned;
@@ -894,9 +895,8 @@ pub fn search_fields_metadata() -> BTreeMap<String, Vec<serde_json::Value>> {
 
 /// Hash a plaintext password using Argon2id with a random cryptographic salt.
 pub fn hash_password(password: &str) -> StoreResult<String> {
-    let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| StoreError::Crypto(format!("argon2 hash failed: {e}")))
 }
