@@ -443,7 +443,11 @@ pub async fn download_file(
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zw = ZipWriter::new(&mut cursor);
-            let opts = SimpleFileOptions::default().with_deprecated_encryption(b"infected");
+            let opts = SimpleFileOptions::default()
+                .with_deprecated_encryption(b"infected")
+                .map_err(|e| {
+                    ApiError::Internal(format!("Failed configuring ZIP encryption: {e}"))
+                })?;
             zw.start_file(inner_name, opts)
                 .map_err(|e| ApiError::Internal(format!("Failed creating ZIP entry: {e}")))?;
             zw.write_all(&bytes)

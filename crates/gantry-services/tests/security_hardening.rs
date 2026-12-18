@@ -506,7 +506,7 @@ async fn archive_and_ooxml_encrypted_corrupt_symlink_exec_dedup_and_manifest() {
     let mut z_dup = ZipArchive::new(Cursor::new(out_dup.unwrap())).unwrap();
     let mut names = Vec::new();
     for i in 0..z_dup.len() {
-        names.push(z_dup.by_index(i).unwrap().name().to_string());
+        names.push(z_dup.by_index(i).unwrap().name().unwrap().to_string());
     }
     assert!(names.contains(&"report.docx".to_string()));
     assert!(names.contains(&"report (1).docx".to_string()));
@@ -595,7 +595,7 @@ fn ooxml_backslash_quickxml_utf16_xxe_malformed_split_instr_excel_and_customxml(
         .any(|i| i.code == "OOXML-VBA"));
     let mut z_bs = ZipArchive::new(Cursor::new(out_bs.unwrap())).unwrap();
     for i in 0..z_bs.len() {
-        let n = z_bs.by_index(i).unwrap().name().to_string();
+        let n = z_bs.by_index(i).unwrap().name().unwrap().to_string();
         assert!(!n.contains("activeX"), "activeX leaked: {n}");
         assert!(!n.contains("vbaProject"), "vbaProject leaked: {n}");
     }

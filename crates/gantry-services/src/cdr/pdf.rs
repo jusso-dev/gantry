@@ -639,7 +639,7 @@ fn prune_unreachable_objects(doc: &mut Document) -> (Vec<ObjectId>, bool) {
             // Always strip unpacked /ObjStm containers so raw compressed objects cannot linger
             if obj
                 .type_name()
-                .map(|name| name == "ObjStm")
+                .map(|name| name == b"ObjStm")
                 .unwrap_or(false)
             {
                 return Some(*id);
@@ -649,7 +649,7 @@ fn prune_unreachable_objects(doc: &mut Document) -> (Vec<ObjectId>, bool) {
             }
             if obj
                 .type_name()
-                .map(|name| matches!(name, "XRef" | "Linearized"))
+                .map(|name| matches!(name, b"XRef" | b"Linearized"))
                 .unwrap_or(false)
             {
                 return None;

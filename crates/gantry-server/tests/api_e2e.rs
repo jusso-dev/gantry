@@ -2339,8 +2339,11 @@ async fn cdr_policies_sync_protect_openapi_mcp_and_live_icap_server() {
     let rebuilt_zip =
         ZipArchive::new(Cursor::new(&rebuilt_docm)).expect("rebuilt OOXML is valid zip");
     assert!(
-        !(0..rebuilt_zip.len())
-            .any(|i| rebuilt_zip.name_for_index(i) == Some("word/vbaProject.bin")),
+        !(0..rebuilt_zip.len()).any(|i| rebuilt_zip
+            .name_for_index(i)
+            .and_then(Result::ok)
+            .as_deref()
+            == Some("word/vbaProject.bin")),
         "vbaProject.bin must be stripped from rebuilt OOXML"
     );
 

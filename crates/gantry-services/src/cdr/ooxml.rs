@@ -151,10 +151,10 @@ fn extract_unescaped_attrs(e: &BytesStart<'_>) -> Result<Vec<(String, String, St
     let mut out = Vec::new();
     for attr_res in e.attributes() {
         let attr = attr_res.map_err(|err| format!("invalid XML attribute: {err}"))?;
-        let raw_key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+        let raw_key = attr.key.as_ref().to_string();
         let local_key = local_name_lower(attr.key.as_ref());
         let val = attr
-            .unescape_value()
+            .normalized_value(quick_xml::XmlVersion::default())
             .map_err(|err| format!("invalid XML attribute entity: {err}"))?
             .into_owned();
         out.push((raw_key, local_key, val));
@@ -169,9 +169,11 @@ pub(crate) fn zip_contains_content_types(bytes: &[u8]) -> bool {
     let check_len = archive.len().min(MAX_OOXML_ENTRIES);
     for i in 0..check_len {
         if let Ok(entry) = archive.by_index_raw(i) {
-            let norm = entry.name().replace('\\', "/");
-            if norm.eq_ignore_ascii_case("[Content_Types].xml") {
-                return true;
+            if let Ok(raw_name) = entry.name() {
+                let norm = raw_name.replace('\\', "/");
+                if norm.eq_ignore_ascii_case("[Content_Types].xml") {
+                    return true;
+                }
             }
         }
     }
@@ -274,12 +276,12 @@ impl OoxmlRuleKind {
     }
 }
 
-fn local_name_lower(qname: &[u8]) -> String {
-    let local = match qname.iter().rposition(|&b| b == b':') {
+fn local_name_lower(qname: &str) -> String {
+    let local = match qname.rfind(':') {
         Some(idx) => &qname[idx + 1..],
         None => qname,
     };
-    String::from_utf8_lossy(local).to_ascii_lowercase()
+    local.to_ascii_lowercase()
 }
 
 fn classify_ooxml_part(
@@ -586,8 +588,8 @@ fn prescan_word_field_spans(xml: &str) -> Result<WordFieldSpanMap, String> {
             }
             Ok(Event::Text(ref e)) => {
                 if in_instr {
-                    let t = e
-                        .unescape()
+                    let raw_text = e.xml_content(quick_xml::XmlVersion::default());
+                    let t = quick_xml::escape::unescape(&raw_text)
                         .map_err(|err| format!("XML text entity error: {err}"))?;
                     if let Some((_, accum)) = span_stack.last_mut() {
                         accum.push_str(&t);
@@ -662,8 +664,8 @@ fn rewrite_ooxml_xml_part(
                     skip_depth += 1;
                     continue;
                 }
-                let qname_bytes = e.name().as_ref().to_vec();
-                let local = local_name_lower(&qname_bytes);
+                let qname_str = e.name().as_ref().to_string();
+                let local = local_name_lower(&qname_str);
 
                 // 1. DDE / ExternalLink / AttachedTemplate / OLE / ActiveX elements
                 if local == "ddelink" {
@@ -984,8 +986,8 @@ fn rewrite_ooxml_xml_part(
                 if skip_depth > 0 {
                     continue;
                 }
-                let qname_bytes = e.name().as_ref().to_vec();
-                let local = local_name_lower(&qname_bytes);
+                let qname_str = e.name().as_ref().to_string();
+                let local = local_name_lower(&qname_str);
 
                 if local == "ddelink" {
                     if collector.apply(
@@ -1383,7 +1385,8 @@ fn rewrite_ooxml_xml_part(
                     continue;
                 }
                 if in_instr_text {
-                    match e.unescape() {
+                    let raw_text = e.xml_content(quick_xml::XmlVersion::default());
+                    match quick_xml::escape::unescape(&raw_text) {
                         Ok(t) => instr_buf.push_str(&t),
                         Err(err) => {
                             record_malformed_xml(path, err, collector);
@@ -1393,7 +1396,8 @@ fn rewrite_ooxml_xml_part(
                     continue;
                 }
                 if in_excel_formula {
-                    match e.unescape() {
+                    let raw_text = e.xml_content(quick_xml::XmlVersion::default());
+                    match quick_xml::escape::unescape(&raw_text) {
                         Ok(t) => formula_buf.push_str(&t),
                         Err(err) => {
                             record_malformed_xml(path, err, collector);
@@ -1403,7 +1407,8 @@ fn rewrite_ooxml_xml_part(
                     continue;
                 }
                 if in_defined_name {
-                    match e.unescape() {
+                    let raw_text = e.xml_content(quick_xml::XmlVersion::default());
+                    match quick_xml::escape::unescape(&raw_text) {
                         Ok(t) => defined_name_buf.push_str(&t),
                         Err(err) => {
                             record_malformed_xml(path, err, collector);
@@ -1586,7 +1591,7 @@ fn strip_hidden_attr_if_present(
         return Ok(None);
     }
 
-    let name_str = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+    let name_str = e.name().as_ref().to_string();
     let mut rebuilt = BytesStart::new(name_str);
     for (raw_k, local_k, val) in &attrs {
         let drop_attr = (is_workbook && local_k == "state") || (!is_workbook && local_k == "show");
@@ -1964,7 +1969,7 @@ fn evaluate_content_type_elem(
                         format!("Downgraded macro-enabled content type '{from}' to '{to}'"),
                         "medium",
                     );
-                    let name_str = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let name_str = e.name().as_ref().to_string();
                     let mut rebuilt = BytesStart::new(name_str);
                     for (raw_k, local_k, val) in &attrs {
                         if local_k == "contenttype" {
@@ -2332,14 +2337,50 @@ pub(crate) fn protect_ooxml(
         // Inspect raw ZIP header metadata FIRST without decompressing
         let (raw_name, is_dir, encrypted, unix_mode, declared_size, compressed_size) = {
             match archive.by_index_raw(i) {
-                Ok(raw) => (
-                    raw.name().to_string(),
-                    raw.is_dir(),
-                    raw.encrypted(),
-                    raw.unix_mode(),
-                    raw.size(),
-                    raw.compressed_size(),
-                ),
+                Ok(raw) => {
+                    let name = match raw.name() {
+                        Ok(n) => n.into_owned(),
+                        Err(err) => {
+                            collector.record_issue(
+                                2015,
+                                "OOXML-CORRUPT",
+                                "ooxml.structure",
+                                safe_name,
+                                format!("Corrupt OOXML ZIP entry filename at index {i}: {err}"),
+                                "high",
+                                ProcessingResultCode::Rejected,
+                            );
+                            return (
+                                collector.into_report(
+                                    CdrOutcome::Disallowed,
+                                    policy,
+                                    "ooxml-cdr",
+                                    file_type,
+                                    original_filename,
+                                    safe_name.to_string(),
+                                    default_mime_for_type(file_type, safe_name),
+                                    bytes.len(),
+                                    0,
+                                    original_sha256,
+                                    String::new(),
+                                    "signature match",
+                                    started,
+                                    Vec::new(),
+                                    None,
+                                ),
+                                None,
+                            );
+                        }
+                    };
+                    (
+                        name,
+                        raw.is_dir(),
+                        raw.encrypted(),
+                        raw.unix_mode(),
+                        raw.size(),
+                        raw.compressed_size(),
+                    )
+                }
                 Err(err) => {
                     collector.record_issue(
                         2015,

@@ -427,7 +427,10 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
                 let Ok(mut entry) = archive.by_index(i) else {
                     continue;
                 };
-                let name = entry.name().to_string();
+                let Ok(raw_name) = entry.name() else {
+                    continue;
+                };
+                let name = raw_name.into_owned();
                 let lower_name = name.to_ascii_lowercase();
                 if lower_name.contains("vbaproject.bin") {
                     has_vba_project = true;

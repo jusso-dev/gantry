@@ -243,8 +243,11 @@ fn extract_zip(
             let Ok(raw) = archive.by_index_raw(i) else {
                 continue;
             };
+            let Ok(name) = raw.name() else {
+                continue;
+            };
             (
-                raw.name().to_string(),
+                name.into_owned(),
                 raw.is_dir(),
                 raw.encrypted(),
                 raw.unix_mode(),

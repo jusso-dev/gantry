@@ -382,14 +382,28 @@ pub(crate) fn protect_archive(
         // Inspect raw ZIP header metadata FIRST without decompressing
         let (orig_name, is_dir, encrypted, unix_mode, declared_size, compressed_size) = {
             match archive.by_index_raw(i) {
-                Ok(raw) => (
-                    raw.name().to_string(),
-                    raw.is_dir(),
-                    raw.encrypted(),
-                    raw.unix_mode(),
-                    raw.size(),
-                    raw.compressed_size(),
-                ),
+                Ok(raw) => match raw.name() {
+                    Ok(n) => (
+                        n.into_owned(),
+                        raw.is_dir(),
+                        raw.encrypted(),
+                        raw.unix_mode(),
+                        raw.size(),
+                        raw.compressed_size(),
+                    ),
+                    Err(err) => {
+                        collector.record_issue(
+                            5005,
+                            "ARCH-CORRUPT",
+                            "archive.structure",
+                            safe_name,
+                            format!("Corrupt ZIP entry filename at index {i}: {err}"),
+                            "high",
+                            ProcessingResultCode::Rejected,
+                        );
+                        break;
+                    }
+                },
                 Err(err) => {
                     collector.record_issue(
                         5005,

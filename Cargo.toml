@@ -42,9 +42,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 
 # Storage & Concurrency
-rusqlite = { version = "0.32", features = ["bundled", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
 r2d2 = "0.8"
-r2d2_sqlite = "0.25"
+r2d2_sqlite = "0.38"
 dashmap = "6"
 parking_lot = "0.12"
 
@@ -60,11 +60,11 @@ regex = "1"
 aho-corasick = "1"
 libc = "0.2"
 goblin = "0.9"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
-lopdf = "0.34"
-quick-xml = "0.37"
+lopdf = "0.48"
+quick-xml = "0.42"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
 
 # Static embedding & HTTP

@@ -461,7 +461,10 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
             let Ok(raw_entry) = archive.by_index_raw(i) else {
                 continue;
             };
-            let name = raw_entry.name().replace('\\', "/");
+            let Ok(raw_name) = raw_entry.name() else {
+                continue;
+            };
+            let name = raw_name.replace('\\', "/");
             let declared_size = raw_entry.size();
             drop(raw_entry);
 

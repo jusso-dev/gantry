@@ -448,7 +448,7 @@ fn ooxml_docm_rebuild_fidelity_and_strict_idempotency() {
     let clean_bytes = out1_opt.expect("rebuilt docx bytes");
     let mut z = ZipArchive::new(Cursor::new(&clean_bytes)).expect("valid rebuilt ZIP");
     let names: Vec<String> = (0..z.len())
-        .map(|i| z.by_index(i).unwrap().name().to_string())
+        .map(|i| z.by_index(i).unwrap().name().unwrap().to_string())
         .collect();
     assert!(!names.iter().any(|n| n.contains("vbaProject")));
     assert!(!names.iter().any(|n| n.contains("activeX")));
@@ -643,7 +643,7 @@ fn recursive_archive_zipslip_placeholders_manifest_and_strict_idempotency() {
     let clean_zip_bytes = out1_opt.expect("rebuilt ZIP");
     let mut z = ZipArchive::new(Cursor::new(&clean_zip_bytes)).expect("valid rebuilt ZIP");
     let names: Vec<String> = (0..z.len())
-        .map(|i| z.by_index(i).unwrap().name().to_string())
+        .map(|i| z.by_index(i).unwrap().name().unwrap().to_string())
         .collect();
     assert!(names.contains(&"evil.html".to_string()));
     assert!(names.contains(&"docs/report.docx".to_string()));
