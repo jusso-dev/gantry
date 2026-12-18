@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/jusso-dev/gantry/actions/workflows/ci.yml"><img src="https://github.com/jusso-dev/gantry/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-Pure%20Rust-orange.svg" alt="Rust" /></a>
   <a href="frontend/package.json"><img src="https://img.shields.io/badge/React-19%20%2B%20TypeScript-61dafb.svg" alt="React 19" /></a>
   <a href="frontend/package.json"><img src="https://img.shields.io/badge/Tailwind%20CSS-v4-38bdf8.svg" alt="Tailwind CSS v4" /></a>
@@ -71,7 +71,7 @@ Traditional automated malware analysis platforms require a heavy cluster of Elas
 - **Pluggable Ecosystem Connectors:** Enable built-in connectors for ClamAV (`clamd`), OPSWAT MetaDefender Cloud v4, VirusTotal v3, CAPEv2, Dangerzone pixel CDR, and SIEM/Sentinel/Elastic sinks via environment variables—or attach out-of-process Python, Go, Rust, or Assemblyline v4 Docker workers over `/api/v1/service/`.
 - **AI-Native SOC Workflows:** Includes a native Streamable HTTP **Model Context Protocol (MCP)** endpoint (`/api/v4/mcp`) exposing 17 tools so coding and SOC agents can search, submit, inspect, clean/protect files under named policies, query the permanent CDR ID catalogue, inspect SIEM sinks, and triage directly against Gantry with full authentication and TLP classification enforcement.
 
-Gantry is an independent Rust + React re-architecture inspired by [Assemblyline 4](https://github.com/CybercentreCanada/assemblyline) by the Canadian Centre for Cyber Security (`CybercentreCanada`), extended with ecosystem capabilities inspired by [DocBleach](https://github.com/docbleach/DocBleach), [Dangerzone](https://dangerzone.rocks/), [Strelka](https://github.com/target/strelka), [CAPEv2](https://github.com/kevoreilly/CAPEv2), [ClamAV](https://www.clamav.net/), and [MetaDefender Cloud](https://metadefender.opswat.com/), released under the MIT License.
+Gantry is an independent Rust + React re-architecture inspired by [Assemblyline 4](https://github.com/CybercentreCanada/assemblyline) by the Canadian Centre for Cyber Security (`CybercentreCanada`), extended with ecosystem capabilities inspired by [DocBleach](https://github.com/docbleach/DocBleach), [Dangerzone](https://dangerzone.rocks/), [Strelka](https://github.com/target/strelka), [CAPEv2](https://github.com/kevoreilly/CAPEv2), [ClamAV](https://www.clamav.net/), and [MetaDefender Cloud](https://metadefender.opswat.com/), released under the Apache License 2.0.
 
 ---
 
@@ -207,10 +207,12 @@ Gantry is organized as a **7-crate Cargo workspace** plus a **Vite 6 + React 19 
 
 ### Further Documentation
 
+- [**Security Policy**](SECURITY.md) — Supported versions, private vulnerability reporting, PoC sample handling, and response timelines.
 - [**Living Threat Model**](THREAT_MODEL.md) — Concise assets, actors, trust boundaries, data flows, top 10 abuse cases, and STRIDE posture maintained on every major PR (and full remediation ledger in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).
 - [**Architecture Guide**](docs/ARCHITECTURE.md) — Crate dependency graph, upstream Assemblyline 4 parity & ecosystem matrices, pipeline sequence diagrams, storage layout, CDR/ingress/SIEM architecture, and extension points.
 - [**Unified API & WebSocket Contract**](docs/api-contract.md) — Complete `/api/v4/*` REST (including Enterprise CDR, fast-path ingress, ICAP, and SIEM sinks), `/api/v4/ws/*` WebSocket, `/api/v1/service/*` worker, and 17-tool `/api/v4/mcp` specifications.
-- [**Contributing Guide**](CONTRIBUTING.md) — Local development workflow, writing native Rust or external Python/Docker services, and running CI checks.
+- [**Contributing Guide**](CONTRIBUTING.md) — Local development workflow, writing native Rust or external Python/Docker services, commit conventions, and running CI checks.
+- [**Code of Conduct**](CODE_OF_CONDUCT.md) | [**Support**](SUPPORT.md) | [**Changelog**](CHANGELOG.md)
 - [**Upstream & Ecosystem Research Notes**](docs/research/) — Deep-dive specifications across [base & Rust](docs/research/01-base-and-rust.md), [core pipeline](docs/research/02-core-pipeline.md), [UI API & MCP](docs/research/03-ui-api-and-mcp.md), [service SDK](docs/research/04-service-sdk.md), [frontend UI](docs/research/05-frontend-ui.md), and [CDR, Strelka ingress, external connectors & SIEM sinks](docs/research/06-cdr-siem-ecosystem.md).
 
 ---
@@ -328,7 +330,7 @@ curl -sS -X POST http://127.0.0.1:8080/api/v4/mcp \
 
 ## License & Acknowledgments
 
-Gantry is licensed under the [MIT License](LICENSE).
+Gantry is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for copyright and attribution notices.
 
 - **Assemblyline 4:** Gantry's domain model, REST API v4 contract, TLP 2.0 classification lattice, and external worker protocol are inspired by [Assemblyline 4](https://github.com/CybercentreCanada/assemblyline) by the Canadian Centre for Cyber Security (`CybercentreCanada`), licensed under MIT.
 - **Ecosystem Inspirations:** Structural CDR is inspired by [DocBleach](https://github.com/docbleach/DocBleach) and optional pixel-rendering CDR by [Dangerzone](https://dangerzone.rocks/); synchronous flat-event fast-path ingress is inspired by Target's [Strelka](https://github.com/target/strelka); built-in connectors integrate with [CAPEv2](https://github.com/kevoreilly/CAPEv2), [ClamAV](https://www.clamav.net/), [OPSWAT MetaDefender Cloud](https://metadefender.opswat.com/), VirusTotal, Microsoft Sentinel, and Elastic ECS.

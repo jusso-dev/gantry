@@ -32,7 +32,10 @@ pub fn build_openapi_spec() -> Value {
             "version": API_SERVER_VERSION,
             "summary": "Assemblyline v4-compatible automated malware triage, Strelka fast-path ingress, pure-Rust Zero-Trust Content Disarm & Reconstruction (CDR), RFC 3507 ICAP telemetry, SIEM sinks, and built-in MCP JSON-RPC 2.0 server.",
             "description": "Gantry provides a unified single-binary file analysis and Content Disarm & Reconstruction (CDR) platform. All `/api/v4/*` JSON endpoints return the standard `ApiEnvelope` (`api_response`, `api_error_message`, `api_server_version`, `api_status_code`) except `/api/v4/openapi.json` and `/api/v4/mcp`.",
-            "license": { "name": "MIT" }
+            "license": {
+                "name": "Apache-2.0",
+                "identifier": "Apache-2.0"
+            }
         },
         "servers": [
             {
@@ -46,7 +49,8 @@ pub fn build_openapi_spec() -> Value {
             { "SessionCookie": [] }
         ],
         "tags": [
-            { "name": "Enterprise CDR", "description": "Policy-driven pure-Rust Content Disarm & Reconstruction (lopdf PDF, ECMA-376 OOXML, HTML/SVG, pixel-re-encoded JPEG/PNG/GIF/BMP/WebP, Recursive ZIP with manifest & placeholders), permanent item ID catalogue, and policy management" },
+            { "name": "Enterprise CDR", "description": "Policy-driven pure-Rust Content Disarm & Reconstruction (lopdf PDF, ECMA-376 OOXML, ODF .odt/.ods/.odp, RFC 5322 .eml, CSV/DDE, RTF, HTML/SVG, pixel-re-encoded JPEG/PNG/GIF/BMP/WebP, Recursive ZIP with manifest & placeholders, provenance watermarking), permanent item ID catalogue, and policy management" },
+            { "name": "Gatekeeper, DLP & SBOM", "description": "Unified 5-stage Ingress Gatekeeper Profiles, pure-Rust Proactive DLP (detection & inline redaction), File-Based Vulnerability Assessment & CycloneDX 1.5 SBOM, Open Threat Feed Import, and cached IOC reputation / MetaDefender telemetry" },
             { "name": "Fast-Path Ingress", "description": "Strelka-inspired synchronous scanning with optional inline CDR" },
             { "name": "Submissions", "description": "Asynchronous multi-stage submission pipeline, file trees, and summaries" },
             { "name": "Files & Artifacts", "description": "File inspection, hex viewer, strings extraction, raw/ZIP/disarmed downloads, and hash search" },
@@ -118,6 +122,82 @@ fn system_and_cdr_paths() -> Value {
                     "200": { "description": "Paginated audit log items and total count" },
                     "403": { "description": "Administrator privileges required" }
                 }
+            }
+        },
+        "/api/v4/gatekeeper/profile": {
+            "get": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "List all unified Gatekeeper workflow profiles (built-in presets and custom profiles)",
+                "responses": { "200": { "description": "List of GatekeeperProfile records" } }
+            }
+        },
+        "/api/v4/gatekeeper/profile/{name}": {
+            "get": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Retrieve a named Gatekeeper profile",
+                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "GatekeeperProfile" }, "404": { "description": "Not found" } }
+            },
+            "put": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Create or update a named Gatekeeper profile (Admin only)",
+                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Saved GatekeeperProfile" }, "403": { "description": "Admin required" } }
+            },
+            "delete": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Delete a custom Gatekeeper profile (Admin only)",
+                "parameters": [{ "name": "name", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Deletion confirmation" }, "403": { "description": "Admin required" } }
+            }
+        },
+        "/api/v4/gatekeeper/evaluate": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Evaluate an artifact through all 5 pure-Rust Gatekeeper stages (True-Type, Malware Scan, Proactive DLP, Deep CDR + Watermark, SBOM/CVE Gate)",
+                "responses": { "200": { "description": "GatekeeperDecision, DLP/CDR/SBOM reports, and optional output_base64" } }
+            }
+        },
+        "/api/v4/dlp/policy": {
+            "get": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "List Proactive DLP policies (built-in presets and custom policies)",
+                "responses": { "200": { "description": "List of DlpPolicy records" } }
+            }
+        },
+        "/api/v4/dlp/scan": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Run pure-Rust Proactive DLP detection or inline redaction on uploaded/inline content",
+                "responses": { "200": { "description": "Masked DlpReport and optional redacted_base64" } }
+            }
+        },
+        "/api/v4/sbom/assess": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Extract CycloneDX 1.5 SBOM and run offline File-Based Vulnerability Assessment (CVE matching)",
+                "responses": { "200": { "description": "SbomVulnReport with components, vulnerabilities, and CycloneDX 1.5 JSON" } }
+            }
+        },
+        "/api/v4/feeds/import": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Import open-source threat intelligence feeds (MalwareBazaar SHA-256, ThreatFox IOC JSON, YARA bundles, OSV advisories) into Gantry (Admin only)",
+                "responses": { "200": { "description": "ThreatFeedSyncSummary" }, "403": { "description": "Admin required" } }
+            }
+        },
+        "/api/v4/intel/metadefender/status": {
+            "get": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Live MetaDefender Cloud v4 plan & daily quota snapshot (cached 60s; zero network traffic when unconfigured)",
+                "responses": { "200": { "description": "MetaDefenderStatusSnapshot" } }
+            }
+        },
+        "/api/v4/intel/ioc": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Cached & TLP-guarded IOC reputation lookup (local Badlist offline + optional MetaDefender Cloud v4)",
+                "responses": { "200": { "description": "IocReputationResult" } }
             }
         },
         "/api/v4/openapi.json": {

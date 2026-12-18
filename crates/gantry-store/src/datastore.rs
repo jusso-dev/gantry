@@ -10,9 +10,9 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use gantry_markings::ClassificationEngine;
 use gantry_models::{
     Alert, AlertPriority, AlertStatus, AnalysisError, AnalysisResult, ApiKeyRecord, BadlistEntry,
-    CdrPolicy, ErrorType, FileInfo, Heuristic, ListEntryType, OntologyRecord, SafelistEntry,
-    SearchResult, ServiceSpec, Signature, SignatureStatus, Submission, SubmissionState, User,
-    UserSettings, Workflow,
+    CdrPolicy, ErrorType, FileInfo, GatekeeperProfile, Heuristic, ListEntryType, OntologyRecord,
+    SafelistEntry, SearchResult, ServiceSpec, Signature, SignatureStatus, Submission,
+    SubmissionState, User, UserSettings, Workflow,
 };
 use r2d2::{Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -983,6 +983,7 @@ impl Datastore {
         migrate_access_lvl_columns(&mut conn)?;
         backfill_api_keys_table(&mut conn)?;
         seed_default_cdr_policies_on_conn(&conn)?;
+        seed_default_gatekeeper_profiles_on_conn(&conn)?;
         Ok(())
     }
 
@@ -2998,6 +2999,201 @@ impl Datastore {
     }
 
     // ------------------------------------------------------------------------
+    // Gatekeeper Workflow Profiles
+    // ------------------------------------------------------------------------
+
+    /// List all Gatekeeper profiles ordered with built-in presets first, then alphabetically.
+    pub fn list_gatekeeper_profiles(&self) -> StoreResult<Vec<GatekeeperProfile>> {
+        let conn = self.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT data FROM gatekeeper_profiles ORDER BY is_builtin DESC, name ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch a single Gatekeeper profile by exact name.
+    pub fn get_gatekeeper_profile(&self, name: &str) -> StoreResult<Option<GatekeeperProfile>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM gatekeeper_profiles WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    /// Insert or update a named Gatekeeper profile.
+    pub fn put_gatekeeper_profile(&self, profile: &GatekeeperProfile) -> StoreResult<()> {
+        let trimmed = profile.name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidKey(
+                "Gatekeeper profile name must not be empty".to_string(),
+            ));
+        }
+        let conn = self.conn()?;
+        let data = serde_json::to_string(profile)?;
+        conn.execute(
+            "INSERT INTO gatekeeper_profiles (name, is_builtin, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                is_builtin = excluded.is_builtin,
+                updated_at = excluded.updated_at,
+                data = excluded.data",
+            params![
+                trimmed,
+                if profile.is_builtin { 1i64 } else { 0i64 },
+                fmt_dt(profile.updated),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a Gatekeeper profile by name. Refuses to delete built-in `"default"`.
+    pub fn delete_gatekeeper_profile(&self, name: &str) -> StoreResult<bool> {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("default") {
+            return Err(StoreError::InvalidKey(
+                "cannot delete built-in 'default' Gatekeeper profile".to_string(),
+            ));
+        }
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM gatekeeper_profiles WHERE name = ?1",
+            params![trimmed],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    // ------------------------------------------------------------------------
+    // Proactive DLP Policies (JSON-backed to avoid crate cycles)
+    // ------------------------------------------------------------------------
+
+    pub fn list_dlp_policies_json(&self) -> StoreResult<Vec<serde_json::Value>> {
+        let conn = self.conn()?;
+        let mut stmt =
+            conn.prepare("SELECT data FROM dlp_policies ORDER BY is_builtin DESC, name ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_dlp_policy_json(&self, name: &str) -> StoreResult<Option<serde_json::Value>> {
+        let conn = self.conn()?;
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM dlp_policies WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn put_dlp_policy_json(
+        &self,
+        name: &str,
+        is_builtin: bool,
+        value: &serde_json::Value,
+    ) -> StoreResult<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidKey(
+                "DLP policy name must not be empty".to_string(),
+            ));
+        }
+        let conn = self.conn()?;
+        let data = serde_json::to_string(value)?;
+        conn.execute(
+            "INSERT INTO dlp_policies (name, is_builtin, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                is_builtin = excluded.is_builtin,
+                updated_at = excluded.updated_at,
+                data = excluded.data",
+            params![
+                trimmed,
+                if is_builtin { 1i64 } else { 0i64 },
+                fmt_dt(Utc::now()),
+                data,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_dlp_policy(&self, name: &str) -> StoreResult<bool> {
+        let trimmed = name.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "default" | "strict" | "redact"
+        ) {
+            return Err(StoreError::InvalidKey(
+                "cannot delete built-in DLP policy".to_string(),
+            ));
+        }
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM dlp_policies WHERE name = ?1", params![trimmed])?;
+        Ok(deleted > 0)
+    }
+
+    // ------------------------------------------------------------------------
+    // External Intel & OSV TTL Cache (Quota Protection)
+    // ------------------------------------------------------------------------
+
+    pub fn get_intel_cache(&self, cache_key: &str) -> StoreResult<Option<serde_json::Value>> {
+        let conn = self.conn()?;
+        let now_str = fmt_dt(Utc::now());
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM intel_cache WHERE cache_key = ?1 AND expires_at > ?2",
+                params![cache_key, now_str],
+                |r| r.get(0),
+            )
+            .optional()?;
+        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+    }
+
+    pub fn put_intel_cache(
+        &self,
+        cache_key: &str,
+        provider: &str,
+        ttl_secs: i64,
+        value: &serde_json::Value,
+    ) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let expires_at = Utc::now() + ChronoDuration::seconds(ttl_secs.max(1));
+        let data = serde_json::to_string(value)?;
+        conn.execute(
+            "INSERT INTO intel_cache (cache_key, provider, expires_at, data)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                provider = excluded.provider,
+                expires_at = excluded.expires_at,
+                data = excluded.data",
+            params![cache_key, provider, fmt_dt(expires_at), data],
+        )?;
+        Ok(())
+    }
+
+    pub fn purge_expired_intel_cache(&self) -> StoreResult<u64> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM intel_cache WHERE expires_at <= ?1",
+            params![fmt_dt(Utc::now())],
+        )?;
+        Ok(deleted as u64)
+    }
+
+    // ------------------------------------------------------------------------
     // Security Audit Log (Append-Only)
     // ------------------------------------------------------------------------
 
@@ -3988,6 +4184,25 @@ fn seed_default_cdr_policies_on_conn(conn: &rusqlite::Connection) -> StoreResult
     Ok(inserted)
 }
 
+fn seed_default_gatekeeper_profiles_on_conn(conn: &rusqlite::Connection) -> StoreResult<usize> {
+    let mut inserted = 0usize;
+    for profile in GatekeeperProfile::builtins() {
+        let data = serde_json::to_string(&profile)?;
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO gatekeeper_profiles (name, is_builtin, updated_at, data)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                profile.name,
+                if profile.is_builtin { 1i64 } else { 0i64 },
+                fmt_dt(profile.updated),
+                data,
+            ],
+        )?;
+        inserted += changed;
+    }
+    Ok(inserted)
+}
+
 fn list_entry_type_str(t: ListEntryType) -> &'static str {
     match t {
         ListEntryType::File => "file",
@@ -4290,4 +4505,26 @@ CREATE TABLE IF NOT EXISTS siem_sinks (
     config_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS gatekeeper_profiles (
+    name TEXT PRIMARY KEY,
+    is_builtin INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dlp_policies (
+    name TEXT PRIMARY KEY,
+    is_builtin INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS intel_cache (
+    cache_key TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_intel_cache_expires ON intel_cache(expires_at);
 "#;

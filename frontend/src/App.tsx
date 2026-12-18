@@ -10,6 +10,7 @@ import { AccountPage } from './pages/AccountPage';
 import { AlertsPage } from './pages/AlertsPage';
 import { CleanFilePage } from './pages/CleanFilePage';
 import { DashboardPage } from './pages/DashboardPage';
+import { GatekeeperPage } from './pages/GatekeeperPage';
 import { HeuristicsPage } from './pages/HeuristicsPage';
 import { ListsPage } from './pages/ListsPage';
 import { LoginPage } from './pages/LoginPage';
@@ -107,6 +108,7 @@ function AuthGate() {
         <Route element={<Layout />}>
           <Route index element={<DashboardPage />} />
           <Route path="clean" element={<CleanFilePage />} />
+          <Route path="gatekeeper" element={<GatekeeperPage />} />
           <Route path="submit" element={<SubmitPage />} />
           <Route path="submissions" element={<SubmissionsPage />} />
           <Route path="submission/:sid" element={<SubmissionDetailPage />} />

@@ -1,8 +1,14 @@
 [package]
 name = "gantry-server"
+description = "Single-binary Axum REST v4, WebSocket, ICAP, MCP server, and embedded React console for Gantry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "gantry"

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/jusso-dev/gantry/security/advisories/new
+    about: Privately report security issues (CDR bypasses, TLP leakage, auth/RBAC flaws, SSRF, XSS, DoS). Do not open public issues for security bugs.
+  - name: Questions & Community Support
+    url: https://github.com/jusso-dev/gantry/discussions
+    about: Ask usage questions, share deployment patterns, or discuss ideas with the community.

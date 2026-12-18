@@ -5,6 +5,7 @@ pub mod common;
 pub mod detection;
 pub mod events;
 pub mod file;
+pub mod gatekeeper;
 pub mod lists;
 pub mod ontology;
 pub mod result;
@@ -30,6 +31,11 @@ pub use common::{
 pub use detection::{Heuristic, Signature, SignatureStatus};
 pub use events::{LiveEvent, SubmissionEvent};
 pub use file::{FileInfo, UriInfo};
+pub use gatekeeper::{
+    CveSeverityGate, DlpGateMode, EncryptedArchiveAction, GatekeeperAction, GatekeeperDecision,
+    GatekeeperProfile, GatekeeperStageOutcome, IocReputationResult, MetaDefenderQuotaBucket,
+    MetaDefenderStatusSnapshot, ThreatFeedKind, ThreatFeedSyncSummary, TrueTypeCheckResult,
+};
 pub use lists::{
     BadlistEntry, ListEntryType, ListFileInfo, ListHashes, ListSource, SafelistEntry,
     SignatureEntry, TagEntry,

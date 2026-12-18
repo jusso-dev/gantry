@@ -32,6 +32,13 @@ RUN cargo build --locked --release --bin gantry \
 # ==============================================================================
 FROM debian:bookworm-slim AS runtime
 
+LABEL org.opencontainers.image.title="Gantry" \
+      org.opencontainers.image.description="Automated file triage, Zero-Trust CDR sanitization, and malware analysis pipeline in a single Rust binary" \
+      org.opencontainers.image.url="https://github.com/jusso-dev/gantry" \
+      org.opencontainers.image.source="https://github.com/jusso-dev/gantry" \
+      org.opencontainers.image.documentation="https://github.com/jusso-dev/gantry#readme" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \

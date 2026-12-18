@@ -1,8 +1,25 @@
 # Contributing to Gantry
 
-Thank you for contributing to **Gantry**! This guide covers local development, running the backend and React frontend together, writing native Rust or external worker services, and running the full test and lint suite.
+Thank you for your interest in contributing to **Gantry**! We welcome bug reports, documentation improvements, CDR format & rebuilder enhancements, YARA signatures, native Rust services, external worker integrations, UI improvements, and security hardening.
 
-For a deep dive into Gantry's 7-crate architecture, pipeline internals, storage layout, and Assemblyline v4 parity, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/api-contract.md](docs/api-contract.md).
+By participating in this project, you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md).
+
+> **Reporting a Security Vulnerability?** Do **not** open a public issue or pull request. Please follow the private disclosure instructions in [SECURITY.md](SECURITY.md).
+
+For a deep dive into Gantry's 7-crate architecture, pipeline internals, storage layout, and Assemblyline v4 / ecosystem parity, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/api-contract.md](docs/api-contract.md), and [THREAT_MODEL.md](THREAT_MODEL.md).
+
+---
+
+## Ways to Contribute
+
+- **Bug reports & CDR edge cases:** File an issue using the [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml) or [CDR Parser / Format Issue](.github/ISSUE_TEMPLATE/cdr_parser_issue.yml) forms with minimal, benign reproduction inputs (never upload live malware or confidential `TLP:AMBER`/`TLP:RED` files publicly).
+- **Code contributions:** Fix bugs, harden CDR parsers/rebuilders, expand test coverage, add native Rust services or SIEM sinks, or improve the React security console.
+- **Documentation & examples:** Improve API docs, deployment guides, external worker templates, or YARA rule documentation.
+- **Reviews & triage:** Test pull requests, reproduce reported issues, and share feedback in Discussions and Issues.
+
+### Before Starting Large Changes
+
+For substantial architectural changes, new API endpoints, new Cargo/npm dependencies, or changes to classification/CDR policy schemas, please open an issue or discussion first to align on design before writing code. Note that Gantry maintains a **zero-FFI pure-Rust core** (no `libmagic`, `libyara`, `libclamav`, or Python runtime dependencies in core crates) and **strict air-gap safety** (zero external CDN or font fetches in the frontend).
 
 ---
 
@@ -11,6 +28,7 @@ For a deep dive into Gantry's 7-crate architecture, pipeline internals, storage 
 - **Rust** 1.86+ (with `rustfmt` and `clippy`: `rustup component add rustfmt clippy`)
 - **Node.js** 22+ and `npm`
 - **Docker** (optional, for verifying the multi-stage container build or running external service workers)
+- **`cargo-audit`** (optional, for running RustSec vulnerability checks locally: `cargo install cargo-audit`)
 
 No external Elasticsearch, Redis, Python, `libmagic`, or `libyara` installations are required.
 
@@ -20,22 +38,25 @@ No external Elasticsearch, Redis, Python, `libmagic`, or `libyara` installations
 
 ```text
 gantry/
-├── Cargo.toml                 # 7-crate Rust workspace
+├── Cargo.toml                 # 7-crate Rust workspace (Apache-2.0)
 ├── crates/
 │   ├── gantry-markings/       # Hierarchical classification / TLP 2.0 lattice engine
-│   ├── gantry-models/         # Core domain models, BodyFormat, Verdict, ATT&CK table
+│   ├── gantry-models/         # Core domain models, BodyFormat, CDR schema, Verdict, ATT&CK table
 │   ├── gantry-identify/       # Pure-Rust file identification, hashing & entropy
 │   ├── gantry-store/          # Embedded SQLite WAL store, Lucene search & local filestore
-│   ├── gantry-services/       # GantryService trait SDK + 7 built-in Rust analyzers
-│   ├── gantry-core/           # Ingester, 5-stage DAG Dispatcher, Alerter, Workflows, Expiry
-│   └── gantry-server/         # Axum REST v4, WebSockets, /api/v1/service/, /api/v4/mcp, SPA embed
+│   ├── gantry-services/       # GantryService trait SDK + 12 built-in Rust services & CDR rebuilders
+│   ├── gantry-core/           # Ingester, 5-stage DAG Dispatcher, SIEM Sinks, Alerter, Workflows
+│   └── gantry-server/         # Axum REST v4, OpenAPI 3.1, ICAP, WS, /api/v1/service/, MCP, SPA embed
 ├── frontend/                  # Vite 6 + React 19 + TypeScript + Tailwind CSS v4 console
 ├── docs/
 │   ├── ARCHITECTURE.md        # System architecture & upstream parity matrix
 │   ├── api-contract.md        # REST API v4, WebSocket, External Worker & MCP contract
-│   └── research/              # Line-by-line upstream Assemblyline research specifications
-├── Dockerfile                 # Reproducible 3-stage container build
-├── docker-compose.yml         # Single-service compose stack + external worker example
+│   ├── THREAT_MODEL.md        # Full STRIDE threat register & remediation ledger
+│   └── research/              # Upstream Assemblyline & ecosystem research specifications
+├── THREAT_MODEL.md            # Living threat model (maintained alongside security-relevant PRs)
+├── SECURITY.md                # Private vulnerability reporting & security scope
+├── Dockerfile                 # Reproducible 3-stage non-root container build
+├── docker-compose.yml         # Hardened compose stack + external worker example
 └── .github/workflows/ci.yml   # GitHub Actions CI (ubuntu-latest)
 ```
 
@@ -43,18 +64,28 @@ gantry/
 
 ## Local Development Workflow
 
-### 1. Initial Frontend Build (Required Once Before Compiling `gantry-server`)
+### 1. Fork, Clone & Branch
+
+```bash
+git clone https://github.com/<your-username>/gantry.git
+cd gantry
+git checkout -b feat/my-change
+```
+
+Keep branches focused on a single logical change so reviews stay fast and clear.
+
+### 2. Initial Frontend Build (Required Once Before Compiling `gantry-server`)
 
 `gantry-server` embeds `frontend/dist` into the binary via `rust-embed`, so build the frontend once before running `cargo build` or `cargo run`:
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run build
 cd ..
 ```
 
-### 2. Run the Backend API Server
+### 3. Run the Backend API Server
 
 Start Gantry on `http://127.0.0.1:8080` storing data in `./data`:
 
@@ -76,9 +107,11 @@ GANTRY_ADMIN_PASSWORD=gantry-admin GANTRY_DATA_DIR=./data \
 | `GANTRY_DATA_DIR` | `./data` (`/data` in Docker) | Directory for `gantry.db` (SQLite WAL) and `filestore/` |
 | `GANTRY_ADMIN_PASSWORD` | `gantry-admin` (dev) | Bootstrap password for the initial `admin` user |
 | `GANTRY_NO_AUTH` | `false` | Set `true` (or pass `--no-auth`) to auto-authenticate as `admin` |
+| `GANTRY_CDR_SANDBOX` | `false` (`true` in Docker Compose) | Isolate CDR parsing/reconstruction in `gantry --cdr-worker` |
+| `GANTRY_LOG_FORMAT` | `pretty` | Log output format (`pretty` or `json`) |
 | `RUST_LOG` | `info,gantry=info` | `tracing-subscriber` log filter |
 
-### 3. Run the Vite Dev Server with API & WebSocket Proxy
+### 4. Run the Vite Dev Server with API & WebSocket Proxy
 
 In a second terminal, launch the Vite development server for instant React/Tailwind HMR:
 
@@ -89,7 +122,7 @@ npm run dev
 
 `frontend/vite.config.ts` proxies all `/api` HTTP requests **and** `/api/v4/ws/*` WebSocket upgrades to `http://127.0.0.1:8080`, so you can develop the UI at Vite's dev URL (typically `http://localhost:5173`) against your live Rust backend without rebuilding the binary on every frontend edit.
 
-### 4. Build a Standalone Production Binary
+### 5. Build a Standalone Production Binary
 
 ```bash
 cd frontend && npm ci && npm run build && cd ..
@@ -106,9 +139,10 @@ Native services live in `crates/gantry-services` and execute in-process with zer
 1. **Create a service module** under `crates/gantry-services/src/` (for example, `my_analyzer.rs`) and implement the `GantryService` trait:
    - **`manifest(&self) -> ServiceSpec`**: Define the service `name`, `version`, `stage` (`Filter`, `Extract`, `Core`, `Secondary`, or `Post`), `category`, `accepts` / `rejects` file-type regexes, `timeout`, `submission_params`, and every `Heuristic` (`heur_id`, `name`, `score`, `max_score`, `attack_id`, `description`) the service can emit.
    - **`execute(&self, req: &ServiceRequest) -> Result<ServiceOutput>`**: Inspect `req.file_info` and `req.bytes`, build one or more `ResultSection`s using any `BodyFormat` (`TEXT`, `KEY_VALUE`, `ORDERED_KEY_VALUE`, `TABLE`, `JSON`, `GRAPH_DATA`, `PROCESS_TREE`, `URL`, `MEMORY_DUMP`, `HEX`, `TIMELINE`, `MULTI`, `DIVIDER`, `IMAGE`), attach `SectionHeuristic`s and typed tags, and optionally emit extracted child files or supplementary files.
-2. **Keep CPU-heavy work non-blocking:** Service execution is dispatched on Tokio's blocking pool (`spawn_blocking`), and must remain memory-safe pure Rust with deterministic outputs (no global mutable state or import-time I/O).
-3. **Register the service:** Export the module from `crates/gantry-services/src/lib.rs` and add an instance to the default service registry builder so `gantry-core` seeds its manifest and heuristics on startup.
-4. **Add unit tests:** Test heuristic scoring, tag emission, edge cases (empty/corrupted inputs, malformed headers), and extracted child files directly inside the module's `#[cfg(test)]` block.
+2. **Keep CPU-heavy work safe & bounded:** Service execution must remain memory-safe pure Rust with deterministic outputs, explicit input/recursion limits (no unbounded allocations or regex backtracking), and zero global mutable state.
+3. **Respect TLP classification guardrails:** Any service that performs outbound network lookups MUST enforce Gantry's `TLP:RED` / `TLP:AMBER+STRICT` outbound egress block and SSRF URL validation.
+4. **Register the service:** Export the module from `crates/gantry-services/src/lib.rs` and add an instance to the default service registry builder so `gantry-core` seeds its manifest and heuristics on startup.
+5. **Add unit tests:** Test heuristic scoring, tag emission, edge cases (empty/corrupted inputs, malformed headers), and extracted child files directly inside the module's `#[cfg(test)]` block or `crates/gantry-services/tests/`.
 
 ---
 
@@ -130,6 +164,7 @@ When you need a language-specific toolchain (Python, Go, C++, Wine, sandbox VM, 
 import hashlib, time, requests
 
 GANTRY = "http://127.0.0.1:8080"
+# Authenticate using GANTRY_SERVICE_API_KEY (X-Service-Key) or admin API key (X-User + X-Apikey)
 HEADERS = {"X-User": "admin", "X-Apikey": "<your-api-key>"}
 
 # 1. Register external service
@@ -206,6 +241,21 @@ See the commented `worker-example` service in [docker-compose.yml](docker-compos
 
 ---
 
+## Commit & Pull Request Conventions
+
+We follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) so history and changelogs remain clear:
+
+- `feat(cdr): add OOXML embedded OLE strip test`
+- `fix(store): handle busy_timeout before WAL pragma`
+- `security(server): tighten ICAP framing size cap`
+- `docs(api): document /api/v4/cdr/protect headers`
+- `chore(deps): update lopdf and quick-xml`
+- `test(services): add Pass-2 CDR idempotency regression`
+
+Common scopes include `cdr`, `core`, `server`, `store`, `services`, `markings`, `identify`, `models`, `ui`, `icap`, `mcp`, `siem`, `docker`, `deps`, and `docs`.
+
+---
+
 ## Running Tests & Quality Checks
 
 Run the exact same checks executed by [.github/workflows/ci.yml](.github/workflows/ci.yml) before opening a pull request:
@@ -215,6 +265,9 @@ Run the exact same checks executed by [.github/workflows/ci.yml](.github/workflo
 ```bash
 cd frontend
 npm ci
+npm audit --audit-level=high
+# Verify air-gap safety (zero external Google Fonts references)
+! grep -rnE "fonts\.googleapis\.com|fonts\.gstatic\.com" index.html src/
 npx tsc --noEmit
 npm run build
 ```
@@ -228,13 +281,17 @@ cargo fmt --all -- --check
 # Lints (warnings are errors)
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Full workspace unit & integration tests
+# Full workspace unit & integration tests (including CDR idempotency & security hardening suites)
 cargo test --workspace
 
 # Run tests for a single crate
 cargo test -p gantry-markings
 cargo test -p gantry-identify
+cargo test -p gantry-services
 cargo test -p gantry-core
+
+# Supply-chain vulnerability audit
+cargo audit --deny warnings --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2024-0449
 ```
 
 ### Docker Build Verification
@@ -249,9 +306,16 @@ docker compose up --build
 ## Pull Request Checklist
 
 - [ ] `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass cleanly.
-- [ ] `cargo test --workspace` passes with new unit/integration tests covering your changes.
+- [ ] `cargo test --workspace` passes with new unit/integration tests covering your changes (including Pass-1/Pass-2 idempotency tests for CDR changes).
 - [ ] `cargo audit --deny warnings` and `npm audit --audit-level=high` report zero unaddressed advisories.
 - [ ] `npx tsc --noEmit` and `npm run build` succeed in `frontend/` if UI files were modified (with zero external CDN/font dependencies).
-- [ ] REST endpoints conform to the Assemblyline v4 JSON envelope (`api_response`, `api_error_message`, `api_server_version`, `api_status_code`) and enforce classification access checks (`gantry-markings`).
+- [ ] REST endpoints conform to the Assemblyline v4 JSON envelope (`api_response`, `api_error_message`, `api_server_version`, `api_status_code`), update `openapi.rs` when adding/changing routes, and enforce classification access checks (`gantry-markings`).
 - [ ] **Threat model updated:** If this PR modifies authentication, RBAC, classification markings, CDR parsers/rebuilders, storage paths, external connectors, ICAP/REST/MCP/WS endpoints, or container defaults, review and update [THREAT_MODEL.md](THREAT_MODEL.md) (and run an adversarial abuse-case check).
-- [ ] No secrets, tokens, or `.env` files are committed; no C/Python FFI dependencies added to core crates without prior architectural discussion.
+- [ ] User-facing changes are noted under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md) where appropriate.
+- [ ] No secrets, tokens, `.env` files, or live malware samples are committed; no C/Python FFI dependencies added to core crates without prior architectural discussion.
+
+---
+
+## Licensing of Contributions
+
+Gantry is licensed under the [Apache License 2.0](LICENSE). Under Section 5 of the Apache License 2.0, unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Gantry shall be licensed under the terms and conditions of the Apache License 2.0, without any additional terms or conditions.

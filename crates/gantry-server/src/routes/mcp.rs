@@ -316,6 +316,52 @@ fn mcp_tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "list_gatekeeper_profiles",
+            "description": "List all configured unified Gatekeeper workflow profiles (combining True-Type checks, Threat Score gates, Proactive DLP, Deep CDR + watermarking, and SBOM/CVE gates).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "scan_dlp",
+            "description": "Run Gantry's pure-Rust Proactive DLP engine on an ingested file by SHA-256 (or raw text) to detect secrets, credit cards, IBANs, AU TFNs/Medicare, and US SSNs (returns masked findings only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sha256": { "type": "string", "description": "Stored file SHA-256 hex digest" },
+                    "content": { "type": "string", "description": "Optional inline text content to scan if sha256 is omitted" },
+                    "filename": { "type": "string", "description": "Optional filename hint" },
+                    "policy": { "type": "string", "description": "DLP policy name: default, strict, redact, or custom" }
+                }
+            }
+        }),
+        json!({
+            "name": "assess_sbom",
+            "description": "Extract a CycloneDX 1.5 Software Bill of Materials (SBOM) and run offline File-Based Vulnerability Assessment (CVE matching) on an ingested file by SHA-256.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["sha256"],
+                "properties": {
+                    "sha256": { "type": "string", "description": "Stored file SHA-256 hex digest" },
+                    "filename": { "type": "string", "description": "Optional filename hint" }
+                }
+            }
+        }),
+        json!({
+            "name": "enrich_ioc",
+            "description": "Look up IP, domain, URL, or hash reputation against Gantry's local Badlist, SQLite intel cache, and optional MetaDefender Cloud v4 (with strict TLP:RED / TLP:AMBER+STRICT outbound blocking).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["ioc_type", "value"],
+                "properties": {
+                    "ioc_type": { "type": "string", "enum": ["ip", "domain", "url", "hash"] },
+                    "value": { "type": "string", "description": "IOC value to inspect" },
+                    "classification": { "type": "string", "description": "TLP classification (default TLP:CLEAR)" }
+                }
+            }
+        }),
     ]
 }
 
@@ -706,6 +752,137 @@ async fn dispatch_tool(
         }
         "get_cdr_catalogue" => serde_json::to_value(gantry_models::cdr_catalogue())
             .map_err(|e| format!("Failed to serialize CDR catalogue: {e}")),
+        "list_gatekeeper_profiles" => {
+            let profiles = state
+                .db()
+                .list_gatekeeper_profiles()
+                .map_err(|e| format!("Failed listing Gatekeeper profiles: {e}"))?;
+            serde_json::to_value(profiles)
+                .map_err(|e| format!("Failed serializing Gatekeeper profiles: {e}"))
+        }
+        "scan_dlp" => {
+            let policy_name = args
+                .get("policy")
+                .and_then(Value::as_str)
+                .unwrap_or("default");
+            let policy = state
+                .db()
+                .get_dlp_policy_json(policy_name)
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_value::<gantry_services::dlp::DlpPolicy>(v).ok())
+                .unwrap_or_else(|| gantry_services::dlp::DlpPolicy::from_mode(policy_name));
+
+            let (bytes, ftype, fname) =
+                if let Some(sha) = args.get("sha256").and_then(Value::as_str) {
+                    let sha_norm = sha.trim().to_ascii_lowercase();
+                    let info = state
+                        .db()
+                        .get_file(&sha_norm)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("File '{sha_norm}' not found"))?;
+                    state
+                        .ensure_accessible(user, &info.classification)
+                        .map_err(|e| e.to_string())?;
+                    let raw = state
+                        .filestore()
+                        .get(&sha_norm)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("Blob '{sha_norm}' not found"))?;
+                    let fname = args
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{sha_norm}.bin"));
+                    (raw, info.file_type, fname)
+                } else if let Some(text) = args.get("content").and_then(Value::as_str) {
+                    let fname = args
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .unwrap_or("snippet.txt")
+                        .to_string();
+                    (text.as_bytes().to_vec(), "text/plain".to_string(), fname)
+                } else {
+                    return Err("Provide either 'sha256' or 'content'".to_string());
+                };
+
+            let report = tokio::task::spawn_blocking(move || {
+                gantry_services::dlp::scan_bytes_dlp(&bytes, &ftype, &fname, &policy)
+            })
+            .await
+            .map_err(|e| format!("DLP scan task failed: {e}"))?;
+
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "assess_sbom" => {
+            let sha = args
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required 'sha256' argument".to_string())?
+                .trim()
+                .to_ascii_lowercase();
+            let info = state
+                .db()
+                .get_file(&sha)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("File '{sha}' not found"))?;
+            state
+                .ensure_accessible(user, &info.classification)
+                .map_err(|e| e.to_string())?;
+            let raw = state
+                .filestore()
+                .get(&sha)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Blob '{sha}' not found"))?;
+            let fname = args
+                .get("filename")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{sha}.bin"));
+            let ftype = info.file_type;
+            let report = tokio::task::spawn_blocking(move || {
+                let extra = gantry_services::sbom_vuln::OfflineVulnDb::load_from_env_bundle();
+                gantry_services::sbom_vuln::assess_bytes_sbom_vuln(
+                    &raw,
+                    &ftype,
+                    &fname,
+                    &sha,
+                    extra.as_ref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("SBOM assessment task failed: {e}"))?;
+
+            serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        "enrich_ioc" => {
+            let ioc_type = args
+                .get("ioc_type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required 'ioc_type' argument".to_string())?
+                .to_string();
+            let value = args
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing required 'value' argument".to_string())?
+                .to_string();
+            let classification = args
+                .get("classification")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let res = crate::routes::gatekeeper::lookup_ioc_inner(
+                state,
+                user,
+                &ioc_type,
+                &value,
+                classification.as_deref(),
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
         other => Err(format!("Unknown MCP tool: '{other}'")),
     }
 }

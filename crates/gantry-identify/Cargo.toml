@@ -1,8 +1,11 @@
 [package]
 name = "gantry-identify"
+description = "Pure-Rust single-pass file identification, hashing, and entropy analysis for Gantry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 sha2.workspace = true

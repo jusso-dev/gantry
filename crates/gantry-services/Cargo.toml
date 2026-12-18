@@ -1,8 +1,11 @@
 [package]
 name = "gantry-services"
+description = "GantryService trait SDK, pure-Rust CDR rebuilders, YARA engine, and built-in analyzers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 gantry-markings.workspace = true

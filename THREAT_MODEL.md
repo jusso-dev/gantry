@@ -69,9 +69,9 @@ flowchart LR
 | :--- | :--- | :--- |
 | **Ingress → HTTP/WS/MCP** | Session cookie (`HttpOnly`, `SameSite=Lax`, auto `Secure`), CSRF `Origin` check, Argon2id + login rate limit, API key ACLs (`R`/`W`/`E`), strict air-gap CSP | `crates/gantry-server/src/lib.rs`, `auth.rs`, `routes/auth.rs` |
 | **Analyst → Classified Data** | `ClassificationEngine::is_accessible`, SQL-indexed `access_lvl <= user_lvl`, section-level redaction, workflow clearance enforcement | `crates/gantry-markings/`, `crates/gantry-store/src/datastore.rs`, `crates/gantry-server/src/state.rs` |
-| **Server → Untrusted Parsers** | Out-of-process `gantry --cdr-worker` (`RLIMIT_CPU`, `RLIMIT_NOFILE`, Linux `RLIMIT_AS`, wall-clock kill), fail-closed CDR rebuilders, bounded YARA/Lucene depth | `crates/gantry-server/src/cdr_sandbox.rs`, `crates/gantry-services/src/cdr.rs`, `yara_scanner.rs` |
+| **Server → Untrusted Parsers** | Out-of-process `gantry --cdr-worker` (`RLIMIT_CPU`, `RLIMIT_NOFILE`, Linux `RLIMIT_AS`, wall-clock kill), fail-closed CDR rebuilders (PDF, OOXML, ODF, EML, CSV, RTF, HTML/SVG, Image, ZIP), bounded YARA/DLP/SBOM/Lucene depth & size limits | `crates/gantry-server/src/cdr_sandbox.rs`, `crates/gantry-services/src/cdr/`, `dlp.rs`, `sbom_vuln.rs`, `yara_scanner.rs` |
 | **Server → Local Disk** | SHA-256 path validation, confined `ndjson_path` inside `data_dir` (no `..`, no symlinks), non-root container user (`uid 10001`), `cap_drop: ALL` | `crates/gantry-store/src/filestore.rs`, `crates/gantry-server/src/routes/system.rs`, `Dockerfile` |
-| **Server → External Network** | `TLP:RED` / `TLP:AMBER+STRICT` outbound egress block, cloud-metadata/link-local SSRF filter, redirects disabled, bounded response sizes | `crates/gantry-core/src/sinks.rs`, `crates/gantry-services/src/external_intel.rs` |
+| **Server → External Network** | `TLP:RED` / `TLP:AMBER+STRICT` outbound egress block (incl. OSV & IOC lookups), `TLP:CLEAR`-only guard for community uploads, cloud-metadata/link-local SSRF filter, redirects disabled, bounded response sizes, masked DLP outputs | `crates/gantry-core/src/sinks.rs`, `crates/gantry-services/src/external_intel.rs`, `threat_feeds.rs`, `dlp.rs` |
 
 ---
 
@@ -121,4 +121,4 @@ flowchart LR
 | **Denial of Service** | `gantry --cdr-worker` rlimit sandbox, `SysPolicyLimits`, Lucene depth cap, YARA regex/hex budgets, bounded per-sink `mpsc` queues | `security_hardening`, `sinks_and_ingress`, `api_e2e` |
 | **Elevation of Privilege** | `AdminUser` + `E` ACL enforcement, `<AdminRoute>` UI guards, non-root container (`uid 10001`, `cap_drop: ALL`, `no-new-privileges`) | `api_e2e`, `Dockerfile`, `docker-compose.yml` |
 
-> **Compliance Notice:** Gantry is a community MIT-licensed open-source platform. It does not claim Common Criteria, NSA ISG, or IRAP certification.
+> **Compliance Notice:** Gantry is a community Apache-2.0-licensed open-source platform. It does not claim Common Criteria, NSA ISG, or IRAP certification.

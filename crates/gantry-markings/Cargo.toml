@@ -1,8 +1,11 @@
 [package]
 name = "gantry-markings"
+description = "Hierarchical TLP 2.0 and custom YAML classification lattice engine for Gantry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde.workspace = true

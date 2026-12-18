@@ -2,6 +2,7 @@ pub mod alert;
 pub mod auth;
 pub mod cdr;
 pub mod file;
+pub mod gatekeeper;
 pub mod heuristic;
 pub mod ingest;
 pub mod lists;
@@ -45,6 +46,28 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/v4/cdr/policy/{name}/reset", post(cdr::reset_policy))
         .route("/api/v4/cdr/protect", post(cdr::protect))
+        // Unified Gatekeeper Profiles, Proactive DLP, SBOM/CVE, Open Threat Feeds & Intel
+        .route("/api/v4/gatekeeper/profile", get(gatekeeper::list_profiles))
+        .route(
+            "/api/v4/gatekeeper/profile/{name}",
+            get(gatekeeper::get_profile)
+                .put(gatekeeper::put_profile)
+                .delete(gatekeeper::delete_profile),
+        )
+        .route("/api/v4/gatekeeper/evaluate", post(gatekeeper::evaluate))
+        .route("/api/v4/dlp/policy", get(gatekeeper::list_dlp_policies))
+        .route(
+            "/api/v4/dlp/policy/{name}",
+            put(gatekeeper::put_dlp_policy).delete(gatekeeper::delete_dlp_policy),
+        )
+        .route("/api/v4/dlp/scan", post(gatekeeper::scan_dlp))
+        .route("/api/v4/sbom/assess", post(gatekeeper::assess_sbom))
+        .route("/api/v4/feeds/import", post(gatekeeper::import_feed))
+        .route(
+            "/api/v4/intel/metadefender/status",
+            get(gatekeeper::metadefender_status),
+        )
+        .route("/api/v4/intel/ioc", post(gatekeeper::lookup_ioc))
         // Auth & Session
         .route("/api/v4/user/whoami", get(auth::whoami))
         .route("/api/v4/auth/login", post(auth::login))

@@ -1,0 +1,32 @@
+name: Feature Request
+description: Propose a new capability, analysis service, CDR format, SIEM sink, or UX improvement
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Motivation
+      description: What use case, workflow, or gap does this feature address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the desired behavior, API/CLI/UI shape, or architecture.
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Security, Air-Gap & Pure-Rust Considerations
+      description: Note any impact on TLP classification enforcement, CDR fail-closed guarantees, zero-FFI pure-Rust core, or air-gap UI compatibility.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds, external worker options, or alternative designs you considered.

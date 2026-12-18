@@ -1,0 +1,50 @@
+name: CDR Parser / Format Issue
+description: Report a benign file compatibility bug, false positive, or idempotency issue in Gantry's CDR rebuilders
+title: "[CDR]: "
+labels: ["cdr", "bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security Notice:** If active content, macros, scripts, or polyglots **bypassed** CDR and came through in a file marked clean, **do NOT open a public issue** — report it privately via [GitHub Security Advisories](https://github.com/jusso-dev/gantry/security/advisories/new) (`SECURITY.md`).
+        >
+        > Only attach **benign, non-confidential (`TLP:CLEAR`)** synthetic files here.
+
+  - type: dropdown
+    id: format
+    attributes:
+      label: File Format
+      options:
+        - PDF (lopdf)
+        - OOXML (.docx/.xlsx/.pptx/.docm/.xlsm/.pptm)
+        - Image (JPEG / PNG / GIF / BMP / WebP)
+        - HTML / SVG
+        - Recursive Archive (ZIP)
+        - ICAP Gateway (:1344)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: policy
+    attributes:
+      label: CDR Policy & Result Code
+      description: Policy name/profile used (e.g., default, strict, custom override) and returned X-Gantry-Result-Code or CdrOutcome.
+      placeholder: "e.g., default / result code 4 (Disallowed)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Issue Details & Expected Outcome
+      description: Describe how the sanitized file failed to open, lost expected benign content, or failed Pass-2 idempotency.
+    validations:
+      required: true
+
+  - type: textarea
+    id: report
+    attributes:
+      label: CdrReport JSON / Item IDs
+      description: Paste the sanitized CdrReport JSON or permanent catalogue IDs (1001..9006) if available.
+      render: json

@@ -2,12 +2,15 @@ pub mod binary_inspector;
 pub mod cdr;
 pub mod characterize;
 pub mod clamav;
+pub mod dlp;
 pub mod external_intel;
 pub mod extract;
 pub mod frankenstrings;
 pub mod safelist_badlist;
+pub mod sbom_vuln;
 pub mod script_doc;
 pub mod sdk;
+pub mod threat_feeds;
 pub mod yara_scanner;
 
 use std::sync::Arc;
@@ -15,28 +18,45 @@ use std::sync::Arc;
 use gantry_models::Signature;
 
 pub use binary_inspector::BinaryInspectorService;
-pub use cdr::{disarm_bytes, protect_bytes, CdrReport, CdrSanitizerService, DisarmedElement};
+pub use cdr::{
+    apply_image_watermark, apply_pdf_watermark, disarm_bytes, protect_bytes, CdrReport,
+    CdrSanitizerService, DisarmedElement,
+};
 pub use characterize::CharacterizeService;
 pub use clamav::{
     parse_clamd_response, ping_clamd_tcp, scan_clamd_tcp, version_clamd_tcp, ClamAvService,
     ClamScanOutcome,
 };
+pub use dlp::{
+    redact_bytes_dlp, scan_bytes_dlp, DlpAction, DlpCategory, DlpCustomRule, DlpFinding, DlpPolicy,
+    DlpReport, DlpSeverity, ProactiveDlpService,
+};
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
 pub use extract::ExtractService;
 pub use frankenstrings::FrankenStringsService;
 pub use safelist_badlist::SafelistBadlistService;
+pub use sbom_vuln::{
+    assess_bytes_sbom_vuln, build_cyclonedx_sbom, compare_versions, extract_components,
+    query_osv_online, CveSeverity, OfflineVulnDb, SbomComponent, SbomVulnReport, VulnAdvisory,
+    VulnFinding, VulnSbomService,
+};
 pub use script_doc::ScriptDocAnalyzerService;
 pub use sdk::{
     DefaultSignatureProvider, ExtractedArtifact, GantryService, InMemoryListLookup, ListLookup,
     ListMatch, NoopListLookup, ResultBuilder, SectionBuilder, ServiceOutput, ServiceRequest,
     SignatureProvider, StaticSignatureProvider,
 };
+pub use threat_feeds::{
+    check_true_file_type, fetch_metadefender_status, is_safe_for_community_upload,
+    lookup_metadefender_ioc, parse_malwarebazaar_sha256_feed, parse_threatfox_json_feed,
+    parse_yara_bundle,
+};
 pub use yara_scanner::{
     compute_signatures_fingerprint, default_signatures, evaluate_rule, parse_yara_rules,
     CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule, YaraScannerService,
 };
 
-/// Instantiate all 12 built-in pure-Rust Gantry analysis services in pipeline stage order.
+/// Instantiate all 14 built-in pure-Rust Gantry analysis services in pipeline stage order.
 pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
     vec![
         // Filter
@@ -49,6 +69,8 @@ pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
         Arc::new(FrankenStringsService::new()),
         Arc::new(YaraScannerService::new()),
         Arc::new(ScriptDocAnalyzerService::new()),
+        Arc::new(ProactiveDlpService::new()),
+        Arc::new(VulnSbomService::new()),
         Arc::new(ClamAvService::new()),
         // Secondary
         Arc::new(MetaDefenderService::new()),
@@ -306,7 +328,7 @@ mod tests {
     #[test]
     fn builtin_services_and_signatures_are_well_formed() {
         let services = builtin_services();
-        assert_eq!(services.len(), 12);
+        assert_eq!(services.len(), 14);
 
         let mut names = std::collections::BTreeSet::new();
         for svc in &services {

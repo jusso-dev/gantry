@@ -1,6 +1,8 @@
 # Git & editor metadata
 .git
+.github
 .gitignore
+.editorconfig
 .hallmark
 .DS_Store
 
@@ -15,8 +17,13 @@ data/
 frontend/node_modules/
 frontend/dist/
 
-# Large documentation & screenshot assets not embedded in binary
+# Documentation & community files not embedded in binary
 docs/
 README.md
 CONTRIBUTING.md
+SECURITY.md
+CODE_OF_CONDUCT.md
+CHANGELOG.md
+SUPPORT.md
+THREAT_MODEL.md
 design.md

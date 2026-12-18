@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 /// - `3001..=3019`: HTML / SVG
 /// - `4001..=4019`: Image
 /// - `5001..=5019`: Archive
+/// - `6001..=6019`: Email, CSV, RTF, OpenDocument & Watermark
 /// - `9001..=9019`: Engine / System
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CdrCatalogueEntry {
@@ -341,6 +342,99 @@ const CDR_CATALOGUE: &[CdrCatalogueEntry] = &[
         category: "archive.structure",
         risk_level: "low",
         description: "Archive rebuild manifest.json written into reconstructed archive",
+    },
+    // Email, CSV, RTF, OpenDocument & Watermark (6001..=6019)
+    CdrCatalogueEntry {
+        id: 6001,
+        code: "EML-HEADER",
+        category: "email.headers",
+        risk_level: "medium",
+        description:
+            "Sensitive or tracking email header scrubbed (X-Originating-IP, X-Mailer, Received)",
+    },
+    CdrCatalogueEntry {
+        id: 6002,
+        code: "EML-HTML",
+        category: "email.html_body",
+        risk_level: "high",
+        description: "Active content sanitized in HTML or SVG email body part",
+    },
+    CdrCatalogueEntry {
+        id: 6003,
+        code: "EML-ATTACH",
+        category: "email.attachments",
+        risk_level: "high",
+        description: "Email attachment recursively disarmed or replaced with placeholder",
+    },
+    CdrCatalogueEntry {
+        id: 6004,
+        code: "EML-MALFORMED",
+        category: "email.structure",
+        risk_level: "high",
+        description: "Malformed or overly deep RFC 5322 MIME email container rejected",
+    },
+    CdrCatalogueEntry {
+        id: 6005,
+        code: "CSV-FORMULA",
+        category: "csv.formula_injection",
+        risk_level: "high",
+        description: "CSV spreadsheet formula or DDE injection cell neutralized",
+    },
+    CdrCatalogueEntry {
+        id: 6006,
+        code: "RTF-ACTIVE",
+        category: "rtf.active_content",
+        risk_level: "high",
+        description: "RTF embedded object, field, datastore, or active destination group stripped",
+    },
+    CdrCatalogueEntry {
+        id: 6007,
+        code: "RTF-MALFORMED",
+        category: "rtf.structure",
+        risk_level: "high",
+        description: "Malformed, unbalanced, or overly deep RTF document rejected",
+    },
+    CdrCatalogueEntry {
+        id: 6008,
+        code: "ODF-SCRIPT",
+        category: "odf.scripts",
+        risk_level: "high",
+        description: "OpenDocument Basic/Scripts part or XML script/event handler stripped",
+    },
+    CdrCatalogueEntry {
+        id: 6009,
+        code: "ODF-EXTLINK",
+        category: "odf.external_links",
+        risk_level: "medium",
+        description: "OpenDocument external link or DDE source stripped",
+    },
+    CdrCatalogueEntry {
+        id: 6010,
+        code: "ODF-META",
+        category: "odf.metadata",
+        risk_level: "low",
+        description: "OpenDocument metadata (meta.xml) scrubbed",
+    },
+    CdrCatalogueEntry {
+        id: 6011,
+        code: "ODF-IMAGE",
+        category: "odf.embedded_images",
+        risk_level: "medium",
+        description: "OpenDocument embedded image pixel-re-encoded",
+    },
+    CdrCatalogueEntry {
+        id: 6012,
+        code: "ODF-MALFORMED",
+        category: "odf.structure",
+        risk_level: "high",
+        description: "Malformed OpenDocument archive or Zip Slip path rejected",
+    },
+    CdrCatalogueEntry {
+        id: 6013,
+        code: "CDR-WATERMARK",
+        category: "cdr.watermark",
+        risk_level: "low",
+        description: "Sanitization provenance watermark applied to reconstructed artifact",
     },
     // Engine / System (9001..=9019)
     CdrCatalogueEntry {

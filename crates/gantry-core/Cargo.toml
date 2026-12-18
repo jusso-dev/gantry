@@ -1,8 +1,11 @@
 [package]
 name = "gantry-core"
+description = "5-stage DAG submission dispatcher, fast-path ingress, alerting, workflows, and SIEM sinks for Gantry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 gantry-models = { workspace = true }

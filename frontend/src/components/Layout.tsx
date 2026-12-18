@@ -16,6 +16,7 @@ import {
   Menu,
   Moon,
   Search,
+  Shield,
   ShieldAlert,
   ShieldBan,
   ShieldCheck,
@@ -48,6 +49,7 @@ const NAV_SECTIONS: NavSection[] = [
     label: 'CDR & Rebuild',
     items: [
       { to: '/clean', label: 'Clean File', icon: FileCheck2 },
+      { to: '/gatekeeper', label: 'Gatekeeper & DLP', icon: Shield },
       { to: '/manage/policies', label: 'CDR Policies', icon: SlidersHorizontal },
     ],
   },

@@ -4,7 +4,7 @@
 >
 > **Last Reviewed:** 2026-12-18 (Commit series following P0 Deep CDR Hardening)
 >
-> **Important Note:** Gantry is an open-source MIT-licensed threat triage and Content Disarm & Reconstruction (CDR) platform. It does **not** claim formal Common Criteria, NSA ISG, or IRAP certifications.
+> **Important Note:** Gantry is an open-source Apache-2.0-licensed threat triage and Content Disarm & Reconstruction (CDR) platform. It does **not** claim formal Common Criteria, NSA ISG, or IRAP certifications.
 
 ---
 

@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to **Gantry** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [Unreleased]
+
+### Changed
+- Relicensed the repository from MIT to the **Apache License 2.0** (`LICENSE`, `NOTICE`, workspace `Cargo.toml` manifests, `frontend/package.json`, OpenAPI 3.1.0 specification, `Dockerfile` OCI labels, and documentation).
+
+### Added
+- **Pure-Rust MetaDefender-Core Independence Suite (Zero External Dependencies, Air-Gap & `TLP:RED` Safe):**
+  - **Proactive DLP (`ProactiveDlpService`, `/api/v4/dlp/*`):** Pure-Rust PII & secrets detection with mathematical checksum validators (Luhn credit cards, ATO mod-11 AU TFN, AU Medicare, US SSN, ISO 7064 mod-97 IBAN, AWS/GitHub/GCP/Stripe/Slack/JWT/PEM keys, bounded custom regexes), strict secret-masking invariant, and inline redaction across text, CSV, HTML, and OOXML/ODF documents.
+  - **Expanded Deep CDR Formats & Provenance Watermarking (`6001..=6013`):** Pure-Rust fail-closed, Pass-1/Pass-2 idempotent rebuilders for **RFC 5322 `.eml` emails** (recursive MIME & attachment CDR), **CSV formula/DDE neutralization**, **RTF active-group stripping**, **OpenDocument (`.odt`/`.ods`/`.odp`)** allow-list reconstruction, and deterministic **PDF/image provenance watermarking**.
+  - **File-Based Vulnerability Assessment & CycloneDX 1.5 SBOM (`VulnSbomService`, `/api/v4/sbom/assess`):** Extracts components from PE `VS_VERSION_INFO` and lockfiles/manifests (`Cargo.lock`, `package-lock.json`, `package.json`, `requirements.txt`, `go.mod`, `pom.xml`, `META-INF/MANIFEST.MF`, `composer.lock`, inside archives/JARs/TARs), emits CycloneDX 1.5 JSON (`sbom.cdx.json`), and matches CVEs against a built-in offline advisory DB, optional `GANTRY_OSV_BUNDLE_PATH`, or TLP-guarded `GANTRY_OSV_ONLINE`.
+  - **Unified Gatekeeper Profiles & Open Threat Feeds (`/api/v4/gatekeeper/*`, `/api/v4/feeds/import`, `/api/v4/ingest?profile=...`):** Chained 5-stage ingress profiles (`default`, `zero-trust`, `email-gateway`, `kiosk`) combining True-Type verification, Threat Score gate, Proactive DLP, Deep CDR + watermarking, and SBOM/CVE gates; offline importers for MalwareBazaar SHA-256, ThreatFox IOC JSON, multi-rule YARA bundles, and OSV bundles; SQLite TTL `intel_cache` + live MetaDefender Cloud v4 quota & cached IOC reputation (`/api/v4/intel/*`); 4 new MCP tools (21 total); and new **Gatekeeper & DLP** React workbench page (`/gatekeeper`).
+- Open-source community & governance documentation: `SECURITY.md`, `CODE_OF_CONDUCT.md`, `NOTICE`, `SUPPORT.md`, `CHANGELOG.md`, expanded `CONTRIBUTING.md`, GitHub issue forms, pull request template, `CODEOWNERS`, Dependabot configuration, and `.editorconfig`.
+
+### Security
+- Upgraded `rusqlite` (`0.43`), `lopdf` (`0.48`), `quick-xml` (`0.42`), and `zip` (`9.10`) to remediate 10 RustSec advisories.
+- Implemented architecture, security, and observability hardening upgrades including out-of-process `gantry --cdr-worker` resource-limited sandboxing (`--cdr-sandbox`), SHA-256 hashed sessions and API keys, `TLP:RED` outbound egress guardrails, SSRF and path-confinement protections, strict air-gap CSP with self-hosted Geist fonts, CSE CaRT v1 and ZipCrypto-encrypted malware downloads, and a living `THREAT_MODEL.md`.
+
+---
+
+## [0.1.0] - 2026-12-18
+
+### Added
+- **Single-Binary 7-Crate Rust Workspace + Embedded React 19 Console:** `gantry-markings`, `gantry-models`, `gantry-identify`, `gantry-store`, `gantry-services`, `gantry-core`, and `gantry-server`, with embedded Vite 6 + React 19 + TypeScript + Tailwind CSS v4 SPA via `rust-embed`.
+- **5-Stage DAG Analysis Pipeline & 12 Built-in Services:** `SafelistBadlist`, `Extract`, `Characterize`, `BinaryInspector`, `FrankenStrings`, `YaraScanner` (pure-Rust YARA engine with 12 built-in rules), `ScriptDocAnalyzer`, `ClamAV` (pure-Rust async TCP `zINSTREAM`), `MetaDefender`, `VirusTotal`, `CapeSandbox`, and `CdrSanitizer`.
+- **Enterprise Spec-Driven Pure-Rust CDR:** Policy-driven (`Allow` / `Sanitise` / `Disallow`) rebuilders for PDF (`lopdf`), OOXML (`quick-xml` + `zip`, `.docm`→`.docx` / `.xlsm`→`.xlsx` / `.pptm`→`.pptx`), Images (JPEG, PNG, GIF, BMP, WebP pixel re-encode), HTML/SVG, and Recursive ZIP archives with permanent numeric item ID catalogue (`1001..9006`), dynamic policy API (`/api/v4/cdr/protect/`, `/api/v4/cdr/policy/`), and RFC 3507 ICAP server (`:1344`).
+- **Assemblyline v4-Compatible REST API, OpenAPI 3.1.0, WebSockets & MCP:** Full `/api/v4/*` REST API, `/api/v4/openapi.json`, Strelka-inspired synchronous fast-path ingress (`/api/v4/ingest/`), live WebSocket streams (`/api/v4/ws/*`), external worker protocol (`/api/v1/service/*`), and 17-tool built-in Model Context Protocol server (`/api/v4/mcp`).
+- **SIEM Output Sinks & TLP 2.0 Classification:** CEF Syslog, Microsoft Sentinel DCE/DCR, Elastic ECS 8.11 (NDJSON / `_bulk`), and generic webhooks; full hierarchical TLP 2.0 lattice (`TLP:CLEAR` through `TLP:RED`) enforced across search, point lookups, WebSockets, workflows, and MCP.
+- **Packaging & CI:** Multi-stage non-root `Dockerfile`, hardened `docker-compose.yml`, and GitHub Actions CI covering frontend build/audit, Rust `fmt`/`clippy`/`test`, `cargo-audit`, and live container smoke tests.
+
+[Unreleased]: https://github.com/jusso-dev/gantry/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/jusso-dev/gantry/releases/tag/v0.1.0

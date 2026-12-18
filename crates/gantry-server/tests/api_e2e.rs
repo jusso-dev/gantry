@@ -833,7 +833,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let svc_list = svcs["api_response"].as_array().unwrap();
-    assert_eq!(svc_list.len(), 12);
+    assert_eq!(svc_list.len(), 14);
 
     let (st, _, constants) = h
         .json_req(Method::GET, "/api/v4/service/constants/", None, None)
@@ -1012,7 +1012,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
             .as_array()
             .unwrap()
             .len(),
-        12
+        14
     );
 
     let (st, _, cls) = h
@@ -1100,7 +1100,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let tools = mcp_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 21);
 
     let (st, _, mcp_submit) = h
         .json_req(
@@ -3721,4 +3721,186 @@ async fn enterprise_hardening_observability_cart_encrypted_zip_and_cdr_sandbox_e
     let san_str = String::from_utf8_lossy(&out.stdout[9 + rep_len..9 + rep_len + san_len]);
     assert!(!san_str.to_ascii_lowercase().contains("<script"));
     assert!(san_str.contains("Hello"));
+}
+
+#[tokio::test]
+async fn gatekeeper_dlp_sbom_feeds_and_intel_e2e() {
+    let h = TestHarness::new(false);
+    let admin_cookie = h.login_as("admin", "test-admin-pw").await;
+
+    // 1. Built-in Gatekeeper profiles seeded on boot
+    let (st, _, profiles) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/gatekeeper/profile",
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(profiles["api_response"]["total"].as_u64().unwrap() >= 4);
+
+    // 2. Proactive DLP scan & inline redaction via REST v4 (masking invariant enforced)
+    let raw_secret = "AKIAIOSFODNN7EXAMPLE";
+    let (st, _, dlp_resp) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/dlp/scan?policy=redact&redact=true",
+            Some(&admin_cookie),
+            Some(json!({
+                "filename": "notes.txt",
+                "content": format!("Deploy credential {raw_secret} for prod"),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "dlp scan failed: {dlp_resp}");
+    assert_eq!(dlp_resp["api_response"]["report"]["redacted"], true);
+    assert!(!dlp_resp["api_response"]["report"]
+        .to_string()
+        .contains(raw_secret));
+    let redacted_b64 = dlp_resp["api_response"]["redacted_base64"]
+        .as_str()
+        .unwrap();
+    let redacted_bytes = base64::engine::general_purpose::STANDARD
+        .decode(redacted_b64)
+        .unwrap();
+    let redacted_str = String::from_utf8_lossy(&redacted_bytes);
+    assert!(!redacted_str.contains(raw_secret));
+    assert!(redacted_str.contains("[REDACTED]"));
+
+    // 3. SBOM & File-Based Vulnerability Assessment (Log4Shell detection + CycloneDX 1.5)
+    let pom_xml = r#"<project><dependencies><dependency><groupId>org.apache.logging.log4j</groupId><artifactId>log4j-core</artifactId><version>2.14.1</version></dependency></dependencies></project>"#;
+    let (st, _, sbom_resp) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/sbom/assess",
+            Some(&admin_cookie),
+            Some(json!({
+                "filename": "pom.xml",
+                "content": pom_xml,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "sbom assess failed: {sbom_resp}");
+    assert_eq!(
+        sbom_resp["api_response"]["report"]["cyclonedx_json"]["bomFormat"],
+        "CycloneDX"
+    );
+    assert!(sbom_resp["api_response"]["report"]["vulnerabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["advisory_id"] == "CVE-2021-44228"));
+
+    // 4. Unified 5-stage Gatekeeper evaluation:
+    //    - `default` profile sanitizes CSV formula injection and allows clean output
+    //    - `zero-trust` profile blocks DDE/strict CDR violations and Critical CVEs (Log4Shell)
+    let (st, _, gk_csv) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/gatekeeper/evaluate?profile=default&run_scan=false",
+            Some(&admin_cookie),
+            Some(json!({
+                "filename": "ledger.csv",
+                "content": "item,formula\nA,=CMD|' /C calc'!A0\n",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "gatekeeper eval failed: {gk_csv}");
+    assert_eq!(gk_csv["api_response"]["decision"]["allowed"], true);
+    assert_eq!(gk_csv["api_response"]["decision"]["sanitized"], true);
+
+    let (st, _, gk_zt_cve) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/gatekeeper/evaluate?profile=zero-trust&run_scan=false",
+            Some(&admin_cookie),
+            Some(json!({
+                "filename": "pom.xml",
+                "content": pom_xml,
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "gatekeeper zero-trust eval failed: {gk_zt_cve}"
+    );
+    assert_eq!(gk_zt_cve["api_response"]["decision"]["allowed"], false);
+    assert_eq!(
+        gk_zt_cve["api_response"]["decision"]["final_action"],
+        "block"
+    );
+
+    // 5. Open-Source Threat Feed import (MalwareBazaar SHA-256) + offline IOC lookup + TLP:RED block
+    let bad_hash = "a".repeat(64);
+    let (st, _, feed_resp) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/feeds/import",
+            Some(&admin_cookie),
+            Some(json!({
+                "kind": "malware_bazaar_sha256",
+                "source": "MalwareBazaar-Test",
+                "data": format!("# comment\n{bad_hash}\n"),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "feed import failed: {feed_resp}");
+    assert_eq!(feed_resp["api_response"]["imported"], 1);
+
+    let (st, _, ioc_hit) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/intel/ioc",
+            Some(&admin_cookie),
+            Some(json!({
+                "ioc_type": "hash",
+                "value": bad_hash,
+                "classification": "TLP:CLEAR",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ioc_hit["api_response"]["verdict"], "malicious");
+    assert_eq!(ioc_hit["api_response"]["provider"], "local_badlist");
+
+    let (st, _, ioc_tlp_red) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/intel/ioc",
+            Some(&admin_cookie),
+            Some(json!({
+                "ioc_type": "ip",
+                "value": "8.8.8.8",
+                "classification": "TLP:RED",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ioc_tlp_red["api_response"]["verdict"], "blocked_tlp");
+
+    // 6. New MCP tools (`list_gatekeeper_profiles`)
+    let (st, _, mcp_gk) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/mcp",
+            Some(&admin_cookie),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_gatekeeper_profiles",
+                    "arguments": {}
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_gk["result"]["isError"], false);
+    assert!(mcp_gk["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("zero-trust"));
 }

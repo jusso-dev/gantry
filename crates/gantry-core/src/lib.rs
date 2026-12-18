@@ -3,6 +3,7 @@ pub mod alerter;
 pub mod config;
 pub mod dispatcher;
 pub mod error;
+pub mod gatekeeper;
 pub mod housekeeping;
 pub mod ingester;
 pub mod ingress;
@@ -15,6 +16,7 @@ pub use alerter::Alerter;
 pub use config::EngineConfig;
 pub use dispatcher::Dispatcher;
 pub use error::{CoreError, CoreResult};
+pub use gatekeeper::{evaluate_gatekeeper, GatekeeperEvalOutput};
 pub use housekeeping::{
     publish_heartbeat, run_housekeeping_once, spawn_housekeeping, HousekeepingHandle,
 };

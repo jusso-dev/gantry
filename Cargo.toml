@@ -13,7 +13,12 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
+repository = "https://github.com/jusso-dev/gantry"
+readme = "README.md"
+authors = ["Justin Middler <justin@yumait.com.au>"]
+keywords = ["security", "malware", "cdr", "triage", "yara"]
+categories = ["command-line-utilities", "web-programming"]
 
 [workspace.dependencies]
 # Internal crates

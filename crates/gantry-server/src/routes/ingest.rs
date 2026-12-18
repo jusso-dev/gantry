@@ -5,8 +5,10 @@ use axum::extract::{FromRequest, Multipart, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::Json;
 use base64::Engine as _;
-use gantry_core::{IngressOptions, PersistMode, StrelkaScanEvent};
+use gantry_core::{evaluate_gatekeeper, IngressOptions, PersistMode, StrelkaScanEvent};
+use gantry_models::{CdrPolicy, GatekeeperDecision};
 use gantry_services::cdr::{disarm_bytes, CdrReport};
+use gantry_services::dlp::DlpPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -34,6 +36,8 @@ pub struct IngestQuery {
     pub name: Option<String>,
     #[serde(default)]
     pub classification: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -57,6 +61,8 @@ struct JsonIngestRequest {
     #[serde(default)]
     classification: Option<String>,
     #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
     metadata: BTreeMap<String, String>,
 }
 
@@ -68,6 +74,8 @@ pub struct IngestResponse {
     pub cdr: Option<CdrReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sanitized_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gatekeeper: Option<GatekeeperDecision>,
 }
 
 fn parse_persist_mode(raw: &str) -> ApiResult<PersistMode> {
@@ -129,6 +137,7 @@ pub async fn ingest(
     let mut cdr_enabled = query.cdr;
     let mut timeout_secs = query.timeout_secs.or(query.timeout);
     let mut classification_raw = non_empty(query.classification);
+    let mut profile_name = non_empty(query.profile);
     let mut metadata: BTreeMap<String, String> = BTreeMap::new();
 
     let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
@@ -177,6 +186,9 @@ pub async fn ingest(
                     }
                     if let Some(cl) = non_empty(patch.classification) {
                         classification_raw = Some(cl);
+                    }
+                    if let Some(pr) = non_empty(patch.profile) {
+                        profile_name = Some(pr);
                     }
                     metadata.extend(patch.metadata);
                 }
@@ -269,6 +281,9 @@ pub async fn ingest(
         if let Some(cl) = non_empty(payload.classification) {
             classification_raw = Some(cl);
         }
+        if let Some(pr) = non_empty(payload.profile) {
+            profile_name = Some(pr);
+        }
         metadata.extend(payload.metadata);
         decoded
     } else {
@@ -296,13 +311,16 @@ pub async fn ingest(
         .unwrap_or(DEFAULT_INGEST_TIMEOUT_SECS)
         .clamp(1, MAX_INGEST_TIMEOUT_SECS);
     let run_cdr = cdr_enabled.unwrap_or(false);
-
-    let cdr_bytes = if run_cdr { Some(bytes.clone()) } else { None };
+    let post_bytes = if run_cdr || profile_name.is_some() {
+        Some(bytes.clone())
+    } else {
+        None
+    };
 
     let opts = IngressOptions {
         filename: final_filename,
         source,
-        classification: Some(normalized_classification),
+        classification: Some(normalized_classification.clone()),
         persist,
         timeout_secs: final_timeout,
         metadata,
@@ -313,26 +331,80 @@ pub async fn ingest(
         .scan_ingress(bytes, opts, &user.username)
         .await?;
 
-    let (cdr, sanitized_base64) = if let Some(raw_bytes) = cdr_bytes {
-        let ftype = event.file.file_type.clone();
-        let fname = event.file.name.clone();
-        let report = tokio::task::spawn_blocking(move || disarm_bytes(&raw_bytes, &ftype, &fname))
-            .await
-            .map_err(|e| ApiError::Internal(format!("CDR sanitization task failed: {e}")))?;
-        let encoded =
-            if report.supported && report.original_size > 0 && report.sanitized_bytes.is_empty() {
+    let (cdr, mut sanitized_base64) = if run_cdr {
+        if let Some(raw_bytes) = post_bytes.clone() {
+            let ftype = event.file.file_type.clone();
+            let fname = event.file.name.clone();
+            let report =
+                tokio::task::spawn_blocking(move || disarm_bytes(&raw_bytes, &ftype, &fname))
+                    .await
+                    .map_err(|e| {
+                        ApiError::Internal(format!("CDR sanitization task failed: {e}"))
+                    })?;
+            let encoded = if report.supported
+                && report.original_size > 0
+                && report.sanitized_bytes.is_empty()
+            {
                 None
             } else {
                 Some(base64::engine::general_purpose::STANDARD.encode(&report.sanitized_bytes))
             };
-        (Some(report), encoded)
+            (Some(report), encoded)
+        } else {
+            (None, None)
+        }
     } else {
         (None, None)
+    };
+
+    let gatekeeper = if let Some(prof_name) = profile_name {
+        let profile = state
+            .db()
+            .get_gatekeeper_profile(&prof_name)?
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("Gatekeeper profile '{prof_name}' not found"))
+            })?;
+        let cdr_policy = state
+            .db()
+            .get_cdr_policy(&profile.cdr_policy_name)?
+            .unwrap_or_else(CdrPolicy::preset_default);
+        let dlp_policy = state
+            .db()
+            .get_dlp_policy_json(&profile.dlp_policy_name)?
+            .and_then(|v| serde_json::from_value::<DlpPolicy>(v).ok())
+            .unwrap_or_else(|| DlpPolicy::from_mode(&profile.dlp_policy_name));
+        let gk_bytes = post_bytes.unwrap_or_default();
+        let fname = event.file.name.clone();
+        let score = event.scan.score;
+        let cls = normalized_classification;
+        let eval = tokio::task::spawn_blocking(move || {
+            evaluate_gatekeeper(
+                &gk_bytes,
+                &fname,
+                score,
+                &cls,
+                &profile,
+                &cdr_policy,
+                &dlp_policy,
+            )
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Gatekeeper evaluation failed: {e}")))?;
+        if sanitized_base64.is_none() {
+            sanitized_base64 = eval
+                .output_bytes
+                .as_ref()
+                .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+        }
+        Some(eval.decision)
+    } else {
+        None
     };
 
     ok(IngestResponse {
         event,
         cdr,
         sanitized_base64,
+        gatekeeper,
     })
 }

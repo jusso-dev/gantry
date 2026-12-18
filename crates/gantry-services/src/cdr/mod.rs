@@ -1,8 +1,14 @@
 mod archive;
+mod csv_rtf;
+mod email;
 mod html_svg;
 mod image;
+mod odf;
 mod ooxml;
 mod pdf;
+pub mod watermark;
+
+pub use watermark::{apply_image_watermark, apply_pdf_watermark};
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
@@ -490,6 +496,24 @@ pub(crate) fn default_mime_for_type(file_type: &str, filename: &str) -> String {
     if lower_name.ends_with(".zip") || file_type == "archive/zip" {
         return "application/zip".to_string();
     }
+    if lower_name.ends_with(".eml") || file_type == "document/email" {
+        return "message/rfc822".to_string();
+    }
+    if lower_name.ends_with(".csv") || file_type == "text/csv" {
+        return "text/csv".to_string();
+    }
+    if lower_name.ends_with(".rtf") || file_type == "document/rtf" {
+        return "application/rtf".to_string();
+    }
+    if lower_name.ends_with(".odt") || file_type == "document/office/odt" {
+        return "application/vnd.oasis.opendocument.text".to_string();
+    }
+    if lower_name.ends_with(".ods") || file_type == "document/office/ods" {
+        return "application/vnd.oasis.opendocument.spreadsheet".to_string();
+    }
+    if lower_name.ends_with(".odp") || file_type == "document/office/odp" {
+        return "application/vnd.oasis.opendocument.presentation".to_string();
+    }
     "application/octet-stream".to_string()
 }
 
@@ -693,6 +717,18 @@ pub(crate) fn protect_bytes_with_depth(
         );
     }
 
+    if is_zip && odf::zip_contains_odf_mimetype(bytes) {
+        return odf::protect_odf(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
     if is_zip {
         return archive::protect_archive(
             bytes,
@@ -742,6 +778,34 @@ pub(crate) fn protect_bytes_with_depth(
         );
     }
 
+    if csv_rtf::looks_like_rtf(bytes) || file_type == "document/rtf" || lower_name.ends_with(".rtf")
+    {
+        return csv_rtf::protect_rtf(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
+    if email::looks_like_eml(bytes) || file_type == "document/email" || lower_name.ends_with(".eml")
+    {
+        return email::protect_eml(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            depth,
+            nested_archives,
+            started,
+        );
+    }
+
     let is_svg_content = html_svg::looks_like_svg(bytes);
     let is_svg =
         file_type.starts_with("image/svg") || lower_name.ends_with(".svg") || is_svg_content;
@@ -785,6 +849,18 @@ pub(crate) fn protect_bytes_with_depth(
             &original_sha256,
             false,
             det_method,
+            policy,
+            started,
+        );
+    }
+
+    if csv_rtf::looks_like_csv(bytes, file_type, &lower_name) {
+        return csv_rtf::protect_csv(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
             policy,
             started,
         );
