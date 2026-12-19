@@ -155,7 +155,8 @@ fn validate_xml(text: &str, rule: &StructuredSchemaRule) -> StructuredValidation
     if rule.forbid_dtd_and_entities {
         let upper = text.to_ascii_uppercase();
         if upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY") {
-            violations.push("XML DOCTYPE/ENTITY declarations are prohibited (XXE guard)".to_string());
+            violations
+                .push("XML DOCTYPE/ENTITY declarations are prohibited (XXE guard)".to_string());
         }
     }
 
@@ -210,7 +211,8 @@ fn validate_xml(text: &str, rule: &StructuredSchemaRule) -> StructuredValidation
                 }
             }
             Ok(Event::PI(_)) => {
-                violations.push("XML processing instructions are prohibited by strict guard".to_string());
+                violations
+                    .push("XML processing instructions are prohibited by strict guard".to_string());
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -255,7 +257,9 @@ fn check_xml_element(
                     ));
                 }
             }
-            Err(err) => violations.push(format!("Malformed XML attribute on '<{elem_name}>': {err}")),
+            Err(err) => {
+                violations.push(format!("Malformed XML attribute on '<{elem_name}>': {err}"))
+            }
         }
     }
 }
@@ -379,7 +383,8 @@ fn validate_json_against_schema(
                 match Regex::new(pat) {
                     Ok(re) => {
                         if !re.is_match(s) {
-                            violations.push(format!("{path}: string does not match pattern '{pat}'"));
+                            violations
+                                .push(format!("{path}: string does not match pattern '{pat}'"));
                         }
                     }
                     Err(_) => violations.push(format!("{path}: invalid schema regex '{pat}'")),
@@ -415,7 +420,12 @@ fn validate_json_against_schema(
                 .unwrap_or(true);
             for (k, v) in map {
                 if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
-                    validate_json_against_schema(v, prop_schema, &format!("{path}.{k}"), violations);
+                    validate_json_against_schema(
+                        v,
+                        prop_schema,
+                        &format!("{path}.{k}"),
+                        violations,
+                    );
                 } else if !allow_additional {
                     violations.push(format!(
                         "{path}: unexpected additional property '{k}' prohibited by schema"
@@ -696,8 +706,16 @@ mod tests {
             csv_forbid_formula_prefixes: true,
         };
 
-        assert!(validate_structured_data(br#"{"sensor_id":"SENS-042","reading":88.5}"#, &rule).valid);
-        assert!(!validate_structured_data(br#"{"sensor_id":"SENS-042","reading":88.5,"extra":"smuggled"}"#, &rule).valid);
+        assert!(
+            validate_structured_data(br#"{"sensor_id":"SENS-042","reading":88.5}"#, &rule).valid
+        );
+        assert!(
+            !validate_structured_data(
+                br#"{"sensor_id":"SENS-042","reading":88.5,"extra":"smuggled"}"#,
+                &rule
+            )
+            .valid
+        );
         assert!(!validate_structured_data(br#"{"sensor_id":"BAD","reading":200}"#, &rule).valid);
     }
 

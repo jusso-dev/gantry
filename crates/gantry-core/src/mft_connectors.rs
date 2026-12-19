@@ -164,7 +164,11 @@ pub fn is_connector_due(
 }
 
 fn sanitize_leaf_filename(raw: &str) -> String {
-    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("object.bin").trim();
+    let leaf = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("object.bin")
+        .trim();
     let clean: String = leaf
         .chars()
         .map(|c| {
@@ -287,11 +291,7 @@ fn s3_host_from_endpoint(endpoint: &str) -> Result<String> {
         .strip_prefix("https://")
         .or_else(|| endpoint.trim().strip_prefix("http://"))
         .ok_or_else(|| anyhow::anyhow!("S3 endpoint must start with http:// or https://"))?;
-    let host = without_scheme
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .trim();
+    let host = without_scheme.split('/').next().unwrap_or("").trim();
     if host.is_empty() {
         bail!("S3 endpoint missing host");
     }
@@ -350,7 +350,10 @@ pub async fn s3_list_objects(
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let resp = req.send().await.context("S3 ListObjectsV2 request failed")?;
+    let resp = req
+        .send()
+        .await
+        .context("S3 ListObjectsV2 request failed")?;
     if !resp.status().is_success() {
         bail!("S3 ListObjectsV2 returned HTTP {}", resp.status());
     }
@@ -646,7 +649,10 @@ pub async fn sharepoint_acquire_token(
         .await
         .context("Microsoft Graph token request failed")?;
     if !resp.status().is_success() {
-        bail!("Microsoft Graph token endpoint returned HTTP {}", resp.status());
+        bail!(
+            "Microsoft Graph token endpoint returned HTTP {}",
+            resp.status()
+        );
     }
     let parsed: GraphTokenResp = resp
         .json()
@@ -836,7 +842,9 @@ async fn run_sftp_batch(cfg: &MftEndpointConfig, batch_commands: &str) -> Result
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = cmd.spawn().context("failed spawning OpenSSH 'sftp' binary")?;
+    let mut child = cmd
+        .spawn()
+        .context("failed spawning OpenSSH 'sftp' binary")?;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         stdin.write_all(batch_commands.as_bytes()).await?;
@@ -922,10 +930,9 @@ pub async fn smb_push_file(
             let _ = std::fs::remove_file(&self.0);
         }
     }
-    let auth_guard = TempAuthFile(std::env::temp_dir().join(format!(
-        "gantry-smb-{}.auth",
-        uuid::Uuid::new_v4().simple()
-    )));
+    let auth_guard = TempAuthFile(
+        std::env::temp_dir().join(format!("gantry-smb-{}.auth", uuid::Uuid::new_v4().simple())),
+    );
     let auth_path = &auth_guard.0;
     {
         use std::io::Write;
@@ -1061,7 +1068,8 @@ mod tests {
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
-                    let (status, ct, body) = if first_line.starts_with("GET /mybucket?list-type=2") {
+                    let (status, ct, body) = if first_line.starts_with("GET /mybucket?list-type=2")
+                    {
                         (
                             "200 OK",
                             "application/xml",
@@ -1085,7 +1093,9 @@ mod tests {
                         )
                     } else if first_line.starts_with("GET /v1.0/drives/drv1/items/item-1/content") {
                         ("200 OK", "application/octet-stream", "sp-bytes!")
-                    } else if first_line.starts_with("PUT /v1.0/drives/drv1/root:/clean/brief.txt:/content") {
+                    } else if first_line
+                        .starts_with("PUT /v1.0/drives/drv1/root:/clean/brief.txt:/content")
+                    {
                         ("201 Created", "application/json", r#"{"id":"item-2"}"#)
                     } else {
                         ("404 Not Found", "text/plain", "not found")
@@ -1109,7 +1119,9 @@ mod tests {
             remote_outbound_path: Some("out/".to_string()),
             ..Default::default()
         };
-        let objs = s3_list_objects(&http, &s3_cfg, "test-secret").await.unwrap();
+        let objs = s3_list_objects(&http, &s3_cfg, "test-secret")
+            .await
+            .unwrap();
         assert_eq!(objs.len(), 1);
         assert_eq!(objs[0].filename, "hello.txt");
         let data = s3_get_object(&http, &s3_cfg, "test-secret", &objs[0].remote_key)

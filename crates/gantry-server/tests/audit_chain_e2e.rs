@@ -57,7 +57,13 @@ fn audit_log_immutability_triggers_legacy_migration_and_tamper_detection() {
 
     // 3. Append a 4th entry and verify linkage to the migrated head
     let e4 = ds
-        .append_audit_log("carol", "policy.save", "default", "success", json!({"v": 2}))
+        .append_audit_log(
+            "carol",
+            "policy.save",
+            "default",
+            "success",
+            json!({"v": 2}),
+        )
         .expect("append e4");
     assert_eq!(e4.prev_hash, check.head_hash);
     assert_eq!(e4.entry_hash.len(), 64);
@@ -140,7 +146,13 @@ async fn audit_verify_and_signed_export_endpoints_work_end_to_end() {
 
     engine
         .db()
-        .append_audit_log("admin", "transfer.release", "tx-99", "success", json!({"to": "PROTECTED"}))
+        .append_audit_log(
+            "admin",
+            "transfer.release",
+            "tx-99",
+            "success",
+            json!({"to": "PROTECTED"}),
+        )
         .unwrap();
     engine
         .db()
@@ -201,7 +213,10 @@ async fn audit_verify_and_signed_export_endpoints_work_end_to_end() {
     let pub_pem = exp_json["api_response"]["signature"]["public_key_pem"]
         .as_str()
         .unwrap();
-    assert_eq!(exp_json["api_response"]["signature"]["algorithm"], "Ed25519");
+    assert_eq!(
+        exp_json["api_response"]["signature"]["algorithm"],
+        "Ed25519"
+    );
     verify_bytes(pub_pem, payload.as_bytes(), sig_b64).expect("valid Ed25519 export signature");
     assert!(
         verify_bytes(pub_pem, format!("{payload} ").as_bytes(), sig_b64).is_err(),
@@ -229,7 +244,8 @@ async fn audit_verify_and_signed_export_endpoints_work_end_to_end() {
     )
     .unwrap();
     let csv_payload = csv_json["api_response"]["payload"].as_str().unwrap();
-    assert!(csv_payload.starts_with("id,ts,actor,action,target,outcome,prev_hash,entry_hash,detail_json\n"));
+    assert!(csv_payload
+        .starts_with("id,ts,actor,action,target,outcome,prev_hash,entry_hash,detail_json\n"));
     verify_bytes(
         csv_json["api_response"]["signature"]["public_key_pem"]
             .as_str()
@@ -294,7 +310,10 @@ fn audit_chain_blocks_blank_hash_laundering_and_supports_read_only_verification(
 
     // Re-opening Storage must NOT launder row 2 because row 1 already has a hash.
     let storage2 = Storage::open(dir.path(), ClassificationEngine::default()).expect("reopen");
-    let report = storage2.db.verify_audit_chain().expect("verify after reopen");
+    let report = storage2
+        .db
+        .verify_audit_chain()
+        .expect("verify after reopen");
     assert!(
         !report.valid,
         "Blanking a row's entry_hash on an already-chained DB must NOT launder the audit chain"

@@ -4558,9 +4558,8 @@ impl Datastore {
                 }
             }
             (None, None) => {
-                let mut stmt = conn.prepare(
-                    "SELECT data FROM transfer_quarantine ORDER BY created_at ASC",
-                )?;
+                let mut stmt =
+                    conn.prepare("SELECT data FROM transfer_quarantine ORDER BY created_at ASC")?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
                 for r in rows {
                     out.push(serde_json::from_str(&r?)?);

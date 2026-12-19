@@ -107,7 +107,9 @@ pub fn load_icap_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Resu
     })?;
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(cert_file)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("Invalid PEM certificate in '{}': {e}", cert_path.display()))?;
+        .map_err(|e| {
+            anyhow::anyhow!("Invalid PEM certificate in '{}': {e}", cert_path.display())
+        })?;
     if certs.is_empty() {
         anyhow::bail!("No PEM certificates found in '{}'", cert_path.display());
     }
@@ -2188,8 +2190,13 @@ MNGVdij9Mo+/WDPuSlPs6Aw=
         let dir = tempfile::tempdir().unwrap();
         let cert = write(&dir, "cert.pem", "not a pem file\n");
         let key = write(&dir, "key.pem", &test_key_pem());
-        let err = load_icap_tls_acceptor(&cert, &key).err().expect("must fail");
-        assert!(err.to_string().contains("No PEM certificates found"), "{err}");
+        let err = load_icap_tls_acceptor(&cert, &key)
+            .err()
+            .expect("must fail");
+        assert!(
+            err.to_string().contains("No PEM certificates found"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2197,7 +2204,9 @@ MNGVdij9Mo+/WDPuSlPs6Aw=
         let dir = tempfile::tempdir().unwrap();
         let cert = write(&dir, "cert.pem", TEST_CERT_PEM);
         let key = write(&dir, "key.pem", TEST_CERT_PEM);
-        let err = load_icap_tls_acceptor(&cert, &key).err().expect("must fail");
+        let err = load_icap_tls_acceptor(&cert, &key)
+            .err()
+            .expect("must fail");
         assert!(err.to_string().contains("No private key found"), "{err}");
     }
 }
