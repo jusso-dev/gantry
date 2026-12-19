@@ -138,8 +138,34 @@ pub struct DirectionalPolicy {
     pub allow_urgent_override: bool,
     #[serde(default = "default_max_target_classification")]
     pub max_target_classification: String,
+    /// When true (default), inspect file banners, headers/footers, properties, and MIP labels
+    /// and hold transfers whose embedded marking exceeds the declared or target classification.
+    #[serde(default = "default_true")]
+    pub enforce_content_marking_match: bool,
+    /// Agency-defined dirty-word / keyword list checked case-insensitively across all extracted text.
+    #[serde(default)]
+    pub dirty_words: Vec<String>,
+    /// Caveat tokens (e.g. `AUSTEO`, `AGAO`, `REL`) blocked or held on transfers under this policy.
+    #[serde(default)]
+    pub blocked_caveats: Vec<String>,
+    /// Map of Microsoft Purview (MIP) sensitivity label GUIDs or label names to PSPF/TLP levels.
+    #[serde(default)]
+    pub mip_label_map: BTreeMap<String, String>,
+    /// Policy for RMS / Purview rights-protected encrypted files: `"hold"` (default) or `"block"`.
+    #[serde(default = "default_rms_policy")]
+    pub rms_encrypted_policy: String,
+    /// Optional policy-scoped decryption password list for password-protected ZIPs and PDFs.
+    #[serde(default)]
+    pub decryption_passwords: Vec<String>,
+    /// Optional structured data schema name (XML/JSON/CSV) enforced on transfers under this policy.
+    #[serde(default)]
+    pub structured_schema_name: Option<String>,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
+}
+
+fn default_rms_policy() -> String {
+    "hold".to_string()
 }
 
 impl Default for DirectionalPolicy {
@@ -167,6 +193,13 @@ impl DirectionalPolicy {
             require_dlp_clean: true,
             allow_urgent_override: false,
             max_target_classification: default_max_target_classification(),
+            enforce_content_marking_match: true,
+            dirty_words: Vec::new(),
+            blocked_caveats: Vec::new(),
+            mip_label_map: BTreeMap::new(),
+            rms_encrypted_policy: default_rms_policy(),
+            decryption_passwords: Vec::new(),
+            structured_schema_name: None,
             updated_at: Utc::now(),
         }
     }
@@ -189,6 +222,17 @@ impl DirectionalPolicy {
             require_dlp_clean: true,
             allow_urgent_override: true,
             max_target_classification: default_max_target_classification(),
+            enforce_content_marking_match: true,
+            dirty_words: Vec::new(),
+            blocked_caveats: vec![
+                "AUSTEO".to_string(),
+                "AGAO".to_string(),
+                "REL".to_string(),
+            ],
+            mip_label_map: BTreeMap::new(),
+            rms_encrypted_policy: default_rms_policy(),
+            decryption_passwords: Vec::new(),
+            structured_schema_name: None,
             updated_at: Utc::now(),
         }
     }
@@ -211,6 +255,17 @@ impl DirectionalPolicy {
             require_dlp_clean: true,
             allow_urgent_override: true,
             max_target_classification: default_max_target_classification(),
+            enforce_content_marking_match: true,
+            dirty_words: Vec::new(),
+            blocked_caveats: vec![
+                "AUSTEO".to_string(),
+                "AGAO".to_string(),
+                "REL".to_string(),
+            ],
+            mip_label_map: BTreeMap::new(),
+            rms_encrypted_policy: default_rms_policy(),
+            decryption_passwords: Vec::new(),
+            structured_schema_name: None,
             updated_at: Utc::now(),
         }
     }
@@ -286,6 +341,12 @@ pub enum QuarantineReason {
     CveGateBlocked,
     DirectionalBlocked,
     ManualHold,
+    MarkingMismatch,
+    MipLabelMismatch,
+    RmsProtected,
+    DirtyWordMatch,
+    CaveatBlocked,
+    StructuredDataInvalid,
 }
 
 impl QuarantineReason {
@@ -302,6 +363,12 @@ impl QuarantineReason {
             QuarantineReason::CveGateBlocked => "cve_gate_blocked",
             QuarantineReason::DirectionalBlocked => "directional_blocked",
             QuarantineReason::ManualHold => "manual_hold",
+            QuarantineReason::MarkingMismatch => "marking_mismatch",
+            QuarantineReason::MipLabelMismatch => "mip_label_mismatch",
+            QuarantineReason::RmsProtected => "rms_protected",
+            QuarantineReason::DirtyWordMatch => "dirty_word_match",
+            QuarantineReason::CaveatBlocked => "caveat_blocked",
+            QuarantineReason::StructuredDataInvalid => "structured_data_invalid",
         }
     }
 }

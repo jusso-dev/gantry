@@ -15,9 +15,12 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{Duration, Utc};
 use gantry_core::{
-    deliver_status_callback, evaluate_directional_transfer, evaluate_gatekeeper,
-    evaluate_gatekeeper_with_cdr, resolve_confined_transfer_dir, validate_callback_url,
-    GatekeeperEvalOutput, IngressOptions, PersistMode,
+    attempt_controlled_decryption, deliver_status_callback, evaluate_directional_transfer,
+    evaluate_gatekeeper, evaluate_gatekeeper_with_cdr, inspect_file_markings_and_keywords,
+    remediation_steps_for_reasons, resolve_confined_transfer_dir, sign_release_receipt,
+    spawn_transfer_notification, validate_callback_url, verify_signed_release_receipt,
+    DecryptOutcome, GatekeeperEvalOutput, IngressOptions, PersistMode, ReleaseReceiptManifest,
+    SignedReleaseReceipt, TransferNotificationEvent, TransferNotificationPayload,
 };
 use gantry_models::{
     check_separation_of_duties, ApiEnvelope, ApprovalDecision, CdrOutcome, CdrPolicy,
@@ -1224,6 +1227,8 @@ pub struct SubmitTransferQuery {
     pub retention_purpose: Option<String>,
     #[serde(default)]
     pub run_scan: Option<bool>,
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1258,6 +1263,8 @@ struct SubmitTransferJsonBody {
     retention_purpose: Option<String>,
     #[serde(default)]
     run_scan: Option<bool>,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 /// `POST /api/v4/transfer/submit` — Submit a controlled cross-domain transfer with optional
@@ -1288,6 +1295,14 @@ pub async fn submit_transfer(
     let mut retention_days = query.retention_days;
     let mut retention_purpose = non_empty(query.retention_purpose);
     let mut run_scan = query.run_scan;
+    let hdr_password = req
+        .headers()
+        .get("x-file-password")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut file_password = non_empty(query.password).or(hdr_password);
 
     let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
         let mut multipart = Multipart::from_request(req, &state).await.map_err(|e| {
@@ -1356,6 +1371,9 @@ pub async fn submit_transfer(
                     "run_scan" | "scan_threat" if run_scan.is_none() => {
                         run_scan = parse_bool_str(trimmed);
                     }
+                    "password" | "file_password" if file_password.is_none() => {
+                        file_password = Some(trimmed.to_string());
+                    }
                     _ => {}
                 }
             }
@@ -1413,6 +1431,9 @@ pub async fn submit_transfer(
         }
         if run_scan.is_none() {
             run_scan = body.run_scan;
+        }
+        if file_password.is_none() {
+            file_password = non_empty(body.password);
         }
         decode_json_bytes(body.content, body.content_base64, "transfer")?
     } else {
@@ -1576,7 +1597,33 @@ pub async fn submit_transfer(
 
     state.filestore().put(&orig_sha, &bytes).await?;
 
-    let should_scan = run_scan.unwrap_or(bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES);
+    // Priority 1 Item 5: Pre-inspection decryption for password-protected ZIPs and PDFs (ISM-1293).
+    let decrypt_outcome = attempt_controlled_decryption(
+        &bytes,
+        &final_filename,
+        file_password.as_deref(),
+        &dir_policy.decryption_passwords,
+    );
+    let (effective_bytes, decrypt_failed_reason) = match &decrypt_outcome {
+        DecryptOutcome::NotEncrypted => (bytes.clone(), None),
+        DecryptOutcome::Decrypted {
+            plaintext_bytes, ..
+        } => (plaintext_bytes.clone(), None),
+        DecryptOutcome::FailedClosed { reason, .. } => (bytes.clone(), Some(reason.clone())),
+    };
+
+    // Priority 1 Items 1, 2, 3: Protective markings, MIP sensitivity labels, RMS encryption,
+    // caveats (AUSTEO/AGAO/REL), and per-policy dirty-word lists (ISM-1965/1187/0669/1535).
+    let content_report = inspect_file_markings_and_keywords(
+        &effective_bytes,
+        &final_filename,
+        &classification,
+        &target_classification,
+        &dir_policy,
+        state.markings(),
+    );
+
+    let should_scan = run_scan.unwrap_or(effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES);
     let (threat_score, scan_skipped_reason) = if should_scan {
         let opts = IngressOptions {
             filename: final_filename.clone(),
@@ -1589,19 +1636,19 @@ pub async fn submit_transfer(
         let scan_event = state
             .engine
             .scan_ingress_for_user(
-                bytes.clone(),
+                effective_bytes.clone(),
                 opts,
                 &user.username,
                 Some(&user.classification),
             )
             .await?;
         (scan_event.scan.score, None)
-    } else if bytes.len() > DEFAULT_INLINE_SCAN_LIMIT_BYTES {
+    } else if effective_bytes.len() > DEFAULT_INLINE_SCAN_LIMIT_BYTES {
         (
             0,
             Some(format!(
                 "Payload ({} bytes) exceeded inline malware scan limit ({} bytes); held fail-closed for manual review",
-                bytes.len(),
+                effective_bytes.len(),
                 DEFAULT_INLINE_SCAN_LIMIT_BYTES
             )),
         )
@@ -1617,7 +1664,7 @@ pub async fn submit_transfer(
 
     let gk_eval = evaluate_gatekeeper_isolated(
         &state,
-        bytes.clone(),
+        effective_bytes.clone(),
         final_filename.clone(),
         threat_score,
         classification.clone(),
@@ -1627,7 +1674,7 @@ pub async fn submit_transfer(
     )
     .await?;
 
-    let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval);
+    let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval) && decrypt_failed_reason.is_none();
     let dlp_blocked = is_dlp_blocked(&gk_eval);
     let dir_eval = evaluate_directional_transfer(
         state.markings(),
@@ -1646,13 +1693,17 @@ pub async fn submit_transfer(
         None
     };
 
+    let content_hold_required = !content_report.hold_reasons.is_empty();
     let urgent_flag = urgent.unwrap_or(false);
-    // Council H6: Fail closed whenever inline malware scanning was skipped.
+    // Council H6 + ISM controls: Fail closed whenever inline scan skipped, decryption failed,
+    // or embedded protective markings / MIP labels / RMS / dirty words / caveats triggered.
     let hold_in_quarantine = !dir_eval.allowed
         || dir_eval.requires_human_approval
         || !gk_eval.decision.allowed
         || urgent_flag
-        || scan_skipped_reason.is_some();
+        || scan_skipped_reason.is_some()
+        || decrypt_failed_reason.is_some()
+        || content_hold_required;
     let released = !hold_in_quarantine;
 
     let (mut reasons, mut reason_details) = collect_quarantine_reasons(
@@ -1665,6 +1716,31 @@ pub async fn submit_transfer(
         push_unique_reason(&mut reasons, QuarantineReason::ManualHold);
         reason_details.push(skip_msg);
     }
+    if let Some(dec_msg) = decrypt_failed_reason {
+        push_unique_reason(&mut reasons, QuarantineReason::EncryptedArchive);
+        reason_details.push(dec_msg);
+    }
+    if content_report.rms_protected {
+        push_unique_reason(&mut reasons, QuarantineReason::RmsProtected);
+    }
+    if content_report.exceeds_declared_classification
+        || content_report.exceeds_target_classification
+    {
+        push_unique_reason(&mut reasons, QuarantineReason::MarkingMismatch);
+    }
+    if content_report.mip_exceeds_target_classification {
+        push_unique_reason(&mut reasons, QuarantineReason::MipLabelMismatch);
+    }
+    if !content_report.dirty_word_hits.is_empty() {
+        push_unique_reason(&mut reasons, QuarantineReason::DirtyWordMatch);
+    }
+    if !content_report.blocked_caveat_hits.is_empty() {
+        push_unique_reason(&mut reasons, QuarantineReason::CaveatBlocked);
+    }
+    for msg in &content_report.hold_reasons {
+        reason_details.push(msg.clone());
+    }
+    let remediation_steps = remediation_steps_for_reasons(&reasons);
 
     let now = Utc::now();
     let expires_at = retention_days.map(|d| now + Duration::days(i64::from(d.clamp(1, 3650))));
@@ -1741,10 +1817,43 @@ pub async fn submit_transfer(
         None
     };
 
+    let notif_event = if released {
+        TransferNotificationEvent::Released
+    } else {
+        TransferNotificationEvent::Held
+    };
+    spawn_transfer_notification(
+        TransferNotificationPayload {
+            event: notif_event.as_str().to_string(),
+            transfer_id: item.id.clone(),
+            filename: item.filename.clone(),
+            status: item.status.as_str().to_string(),
+            submitter: item.submitter.clone(),
+            source_domain: item.source_domain.clone(),
+            target_domain: item.target_domain.clone(),
+            classification: item.classification.clone(),
+            target_classification: item.target_classification.clone(),
+            summary: if released {
+                "Transfer passed all security checks and was released.".to_string()
+            } else {
+                format!("Transfer held for review ({} reason(s)).", item.reasons.len())
+            },
+            reasons: item.reasons.iter().map(|r| r.as_str().to_string()).collect(),
+            remediation_steps: remediation_steps.clone(),
+            timestamp: now,
+        },
+        item.callback_url.clone(),
+        user.email.clone(),
+        state.callback_signing_secret.clone(),
+    );
+
     let cached_response_data = json!({
         "transfer": item,
         "directional": dir_eval,
         "gatekeeper": gk_eval.decision,
+        "content_inspection": content_report,
+        "decryption": decrypt_outcome,
+        "remediation_steps": remediation_steps,
         "released": released,
         "clean_base64": Value::Null,
         "idempotent_replay": false,
@@ -4689,4 +4798,498 @@ pub async fn put_directory_config(
     );
 
     ok(cfg)
+}
+
+// ============================================================================
+// 7. Signed Release Receipts & Transfer Bundles (ISM-0664, ISM-0675)
+//    Transfer Status & Remediation Visibility, and Monthly ISM Report (ISM-1586)
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReceiptQuery {
+    /// When `true`, returns a ZIP bundle (`manifest.signed.json` + released file + detached `.sig`).
+    #[serde(default)]
+    pub bundle: Option<bool>,
+    /// Include detached Ed25519 signature over the released file bytes (default `true`).
+    #[serde(default)]
+    pub detached_sig: Option<bool>,
+}
+
+/// `GET /api/v4/transfer/quarantine/{id}/receipt` — Generate an Ed25519-signed release receipt
+/// manifest (JSON) or a downloadable signed transfer bundle (ZIP when `?bundle=true`).
+pub async fn get_transfer_receipt(
+    State(state): State<AppState>,
+    caller: CallerAuth,
+    Path(id): Path<String>,
+    Query(query): Query<ReceiptQuery>,
+) -> ApiResult<Response> {
+    let trimmed = id.trim();
+    let Some(item) = state.db().get_quarantine_item(trimmed)? else {
+        return Err(ApiError::NotFound(format!("Transfer '{trimmed}' not found")));
+    };
+    state.ensure_accessible(&caller.user, &item.classification)?;
+    if !caller.is_effective_admin() && item.submitter != caller.user.username {
+        return Err(ApiError::NotFound(format!("Transfer '{trimmed}' not found")));
+    }
+    if item.status != QuarantineStatus::ApprovedReleased {
+        return Err(ApiError::Forbidden(format!(
+            "Signed release receipt is only available for approved/released transfers (current status: '{}')",
+            item.status
+        )));
+    }
+
+    let output_sha = item
+        .clean_sha256
+        .clone()
+        .unwrap_or_else(|| item.sha256.clone());
+    let file_bytes = state
+        .filestore()
+        .get(&output_sha)
+        .await?
+        .ok_or_else(|| {
+            ApiError::NotFound("Released file blob is no longer available in filestore".to_string())
+        })?;
+
+    let approvers: Vec<String> = item
+        .approvals
+        .iter()
+        .filter(|a| a.action.eq_ignore_ascii_case("approve"))
+        .map(|a| a.reviewer.clone())
+        .collect();
+
+    let manifest = ReleaseReceiptManifest {
+        schema_version: "1.0".to_string(),
+        transfer_id: item.id.clone(),
+        sequence_number: None,
+        filename: item.filename.clone(),
+        input_sha256: item.sha256.clone(),
+        output_sha256: output_sha,
+        output_size_bytes: file_bytes.len() as u64,
+        source_domain: item.source_domain.clone(),
+        target_domain: item.target_domain.clone(),
+        source_classification: item.classification.clone(),
+        target_classification: item.target_classification.clone(),
+        policy_name: item.policy_name.clone(),
+        profile_name: item.profile_name.clone(),
+        submitter: item.submitter.clone(),
+        approvers,
+        verdicts: item.gatekeeper_summary.clone(),
+        issued_at: Utc::now(),
+        detached_file_signature_b64: None,
+    };
+
+    let include_detached = query.detached_sig.unwrap_or(true);
+    let receipt = sign_release_receipt(
+        &state.signing_key,
+        manifest,
+        if include_detached {
+            Some(&file_bytes)
+        } else {
+            None
+        },
+    )
+    .map_err(|e| ApiError::Internal(format!("Failed signing release receipt: {e}")))?;
+
+    let _ = state.db().append_audit_log(
+        &caller.user.username,
+        "transfer.receipt.issue",
+        &item.id,
+        "success",
+        json!({
+            "key_id": receipt.key_id,
+            "bundle": query.bundle.unwrap_or(false),
+            "output_sha256": receipt.manifest.output_sha256,
+        }),
+    );
+
+    if query.bundle.unwrap_or(false) {
+        let receipt_json = serde_json::to_vec_pretty(&receipt)
+            .map_err(|e| ApiError::Internal(format!("Receipt JSON serialization error: {e}")))?;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            use std::io::Write;
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("manifest.signed.json", opts)
+                .map_err(|e| ApiError::Internal(format!("ZIP bundle error: {e}")))?;
+            zw.write_all(&receipt_json)
+                .map_err(|e| ApiError::Internal(format!("ZIP bundle write error: {e}")))?;
+
+            let safe_name = sanitize_metadata_filename(&item.filename, "released.bin");
+            zw.start_file(&safe_name, opts)
+                .map_err(|e| ApiError::Internal(format!("ZIP bundle error: {e}")))?;
+            zw.write_all(&file_bytes)
+                .map_err(|e| ApiError::Internal(format!("ZIP bundle write error: {e}")))?;
+
+            if let Some(ref detached) = receipt.manifest.detached_file_signature_b64 {
+                zw.start_file(format!("{safe_name}.sig"), opts)
+                    .map_err(|e| ApiError::Internal(format!("ZIP bundle error: {e}")))?;
+                zw.write_all(detached.as_bytes())
+                    .map_err(|e| ApiError::Internal(format!("ZIP bundle write error: {e}")))?;
+            }
+            zw.finish()
+                .map_err(|e| ApiError::Internal(format!("ZIP bundle finish error: {e}")))?;
+        }
+        let zip_bytes = cursor.into_inner();
+        let mut resp = Response::new(Body::from(zip_bytes));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/zip"),
+        );
+        let disp = format!("attachment; filename=\"{}-signed-bundle.zip\"", item.id);
+        if let Ok(v) = HeaderValue::from_str(&disp) {
+            resp.headers_mut().insert(CONTENT_DISPOSITION, v);
+        }
+        resp.headers_mut().insert(
+            X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(resp);
+    }
+
+    ok_no_store(serde_json::to_value(&receipt).unwrap_or_else(|_| json!({})))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyReceiptRequest {
+    pub receipt: SignedReleaseReceipt,
+    #[serde(default)]
+    pub trusted_public_key_pem: Option<String>,
+    #[serde(default)]
+    pub file_base64: Option<String>,
+}
+
+/// `POST /api/v4/transfer/receipt/verify` — Receiving-side verification of an Ed25519 signed
+/// release receipt (and optional released file bytes + detached signature).
+pub async fn verify_transfer_receipt(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<VerifyReceiptRequest>,
+) -> ApiResult<ApiJson<Value>> {
+    let file_bytes = match req.file_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b64) => Some(
+            STANDARD
+                .decode(b64)
+                .map_err(|e| ApiError::BadRequest(format!("Invalid file_base64: {e}")))?,
+        ),
+        None => None,
+    };
+
+    match verify_signed_release_receipt(
+        &req.receipt,
+        req.trusted_public_key_pem.as_deref(),
+        file_bytes.as_deref(),
+    ) {
+        Ok(manifest) => {
+            let _ = state.db().append_audit_log(
+                &user.username,
+                "transfer.receipt.verify",
+                &manifest.transfer_id,
+                "success",
+                json!({
+                    "key_id": req.receipt.key_id,
+                    "output_sha256": manifest.output_sha256,
+                    "file_verified": file_bytes.is_some(),
+                }),
+            );
+            ok(json!({
+                "valid": true,
+                "key_id": req.receipt.key_id,
+                "file_verified": file_bytes.is_some(),
+                "manifest": manifest,
+            }))
+        }
+        Err(err) => {
+            let _ = state.db().append_audit_log(
+                &user.username,
+                "transfer.receipt.verify",
+                &req.receipt.manifest.transfer_id,
+                "failure",
+                json!({ "error": err.to_string() }),
+            );
+            ok(json!({
+                "valid": false,
+                "error": err.to_string(),
+            }))
+        }
+    }
+}
+
+/// `GET /api/v4/transfer/status/{id}` — Submitter and reviewer transfer status visibility
+/// including structured reasons and clear, non-jargon remediation steps.
+pub async fn get_transfer_status(
+    State(state): State<AppState>,
+    caller: CallerAuth,
+    Path(id): Path<String>,
+) -> ApiResult<ApiJson<Value>> {
+    let trimmed = id.trim();
+    let Some(item) = state.db().get_quarantine_item(trimmed)? else {
+        return Err(ApiError::NotFound(format!("Transfer '{trimmed}' not found")));
+    };
+    state.ensure_accessible(&caller.user, &item.classification)?;
+    if !caller.is_effective_admin() && item.submitter != caller.user.username {
+        return Err(ApiError::NotFound(format!("Transfer '{trimmed}' not found")));
+    }
+
+    let remediation_steps = remediation_steps_for_reasons(&item.reasons);
+    ok(json!({
+        "transfer_id": item.id,
+        "filename": item.filename,
+        "status": item.status,
+        "submitter": item.submitter,
+        "source_domain": item.source_domain,
+        "target_domain": item.target_domain,
+        "classification": item.classification,
+        "target_classification": item.target_classification,
+        "direction": item.direction,
+        "policy_name": item.policy_name,
+        "profile_name": item.profile_name,
+        "reasons": item.reasons,
+        "reason_details": item.reason_details,
+        "remediation_steps": remediation_steps,
+        "approvals": item.approvals,
+        "created_at": item.created_at,
+        "updated_at": item.updated_at,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MonthlyReportQuery {
+    /// Optional calendar month filter (`YYYY-MM`, e.g. `2026-12`).
+    #[serde(default)]
+    pub month: Option<String>,
+    /// Optional inclusive start RFC 3339 timestamp.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Optional inclusive end RFC 3339 timestamp.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Output format: `"json"` (default) or `"csv"`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Sign exported monthly verification report with agency Ed25519 key (`true`/`false`).
+    #[serde(default)]
+    pub sign: Option<bool>,
+}
+
+fn csv_escape_cell(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// `GET /api/v4/transfer/report/monthly` — ISM-1586 / ISM-1294 / ISM-0660 monthly transfer log
+/// verification export showing who authorised what, from where to where, when, why, and how
+/// (Admin only, supports `json` / `csv` and optional Ed25519 signature).
+pub async fn monthly_transfer_report(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Query(query): Query<MonthlyReportQuery>,
+) -> ApiResult<ApiJson<Value>> {
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .trim()
+        .to_ascii_lowercase();
+    let sign = query.sign.unwrap_or(false);
+
+    let (from_dt, to_dt) = if let Some(ref month) = query.month {
+        let trimmed = month.trim();
+        let parts: Vec<&str> = trimmed.split('-').collect();
+        if parts.len() != 2 {
+            return Err(ApiError::BadRequest(
+                "Invalid 'month' parameter; expected YYYY-MM".to_string(),
+            ));
+        }
+        let year: i32 = parts[0]
+            .parse()
+            .map_err(|_| ApiError::BadRequest("Invalid year in 'month'".to_string()))?;
+        let mon: u32 = parts[1]
+            .parse()
+            .map_err(|_| ApiError::BadRequest("Invalid month in 'month'".to_string()))?;
+        let start = chrono::NaiveDate::from_ymd_opt(year, mon, 1)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| chrono::DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc))
+            .ok_or_else(|| ApiError::BadRequest("Invalid YYYY-MM date".to_string()))?;
+        let (next_y, next_m) = if mon == 12 { (year + 1, 1) } else { (year, mon + 1) };
+        let end = chrono::NaiveDate::from_ymd_opt(next_y, next_m, 1)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| chrono::DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc) - Duration::nanoseconds(1))
+            .ok_or_else(|| ApiError::BadRequest("Invalid YYYY-MM range".to_string()))?;
+        (Some(start), Some(end))
+    } else {
+        let f = query
+            .from
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        let t = query
+            .to
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        (f, t)
+    };
+
+    let all_items = state.db().list_quarantine_items(None, 50_000)?;
+    let mut rows = Vec::new();
+    for item in all_items {
+        if let Some(f) = from_dt {
+            if item.created_at < f {
+                continue;
+            }
+        }
+        if let Some(t) = to_dt {
+            if item.created_at > t {
+                continue;
+            }
+        }
+        let approvers: Vec<String> = item
+            .approvals
+            .iter()
+            .map(|a| format!("{}({})", a.reviewer, a.action))
+            .collect();
+        let authorized_at = item
+            .approvals
+            .last()
+            .map(|a| a.decided_at.to_rfc3339())
+            .unwrap_or_default();
+        let why = item
+            .approvals
+            .last()
+            .map(|a| a.justification.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| item.retention_purpose.clone())
+            .or_else(|| item.urgent_justification.clone())
+            .unwrap_or_else(|| {
+                if item.reason_details.is_empty() {
+                    "Automated policy release".to_string()
+                } else {
+                    item.reason_details.join("; ")
+                }
+            });
+
+        rows.push(json!({
+            "transfer_id": item.id,
+            "who_submitted": item.submitter,
+            "who_authorised": approvers,
+            "what_filename": item.filename,
+            "what_file_type": item.file_type,
+            "what_size_bytes": item.size,
+            "what_input_sha256": item.sha256,
+            "what_output_sha256": item.clean_sha256,
+            "from_domain": item.source_domain,
+            "from_classification": item.classification,
+            "to_domain": item.target_domain,
+            "to_classification": item.target_classification,
+            "when_submitted": item.created_at.to_rfc3339(),
+            "when_authorised": authorized_at,
+            "why": why,
+            "how_policy": item.policy_name,
+            "how_profile": item.profile_name,
+            "how_direction": item.direction.as_str(),
+            "status": item.status.as_str(),
+        }));
+    }
+
+    let (content_type, payload_text) = if format == "csv" {
+        let mut csv = String::from(
+            "transfer_id,who_submitted,who_authorised,what_filename,what_file_type,what_size_bytes,what_input_sha256,what_output_sha256,from_domain,from_classification,to_domain,to_classification,when_submitted,when_authorised,why,how_policy,how_profile,how_direction,status\n",
+        );
+        for r in &rows {
+            let auth_joined = r["who_authorised"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(";")
+                })
+                .unwrap_or_default();
+            let fields = [
+                r["transfer_id"].as_str().unwrap_or(""),
+                r["who_submitted"].as_str().unwrap_or(""),
+                &auth_joined,
+                r["what_filename"].as_str().unwrap_or(""),
+                r["what_file_type"].as_str().unwrap_or(""),
+                &r["what_size_bytes"].to_string(),
+                r["what_input_sha256"].as_str().unwrap_or(""),
+                r["what_output_sha256"].as_str().unwrap_or(""),
+                r["from_domain"].as_str().unwrap_or(""),
+                r["from_classification"].as_str().unwrap_or(""),
+                r["to_domain"].as_str().unwrap_or(""),
+                r["to_classification"].as_str().unwrap_or(""),
+                r["when_submitted"].as_str().unwrap_or(""),
+                r["when_authorised"].as_str().unwrap_or(""),
+                r["why"].as_str().unwrap_or(""),
+                r["how_policy"].as_str().unwrap_or(""),
+                r["how_profile"].as_str().unwrap_or(""),
+                r["how_direction"].as_str().unwrap_or(""),
+                r["status"].as_str().unwrap_or(""),
+            ];
+            let line = fields
+                .iter()
+                .map(|f| csv_escape_cell(f))
+                .collect::<Vec<_>>()
+                .join(",");
+            csv.push_str(&line);
+            csv.push('\n');
+        }
+        ("text/csv", csv)
+    } else {
+        let doc = json!({
+            "report_type": "ism_monthly_transfer_verification",
+            "ism_controls": ["ISM-1586", "ISM-1294", "ISM-0660"],
+            "generated_at": Utc::now().to_rfc3339(),
+            "generated_by": admin.username,
+            "period_month": query.month,
+            "from": from_dt.map(|d| d.to_rfc3339()),
+            "to": to_dt.map(|d| d.to_rfc3339()),
+            "total_transfers": rows.len(),
+            "transfers": rows,
+        });
+        (
+            "application/json",
+            serde_json::to_string(&doc)
+                .map_err(|e| ApiError::Internal(format!("Report JSON error: {e}")))?,
+        )
+    };
+
+    let signature_obj = if sign {
+        json!({
+            "algorithm": "Ed25519",
+            "key_id": state.signing_key.key_id(),
+            "public_key_pem": state.signing_key.public_key_pem(),
+            "signature_b64": state.signing_key.sign_bytes(payload_text.as_bytes()),
+        })
+    } else {
+        Value::Null
+    };
+
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "transfer.report.monthly",
+        query.month.as_deref().unwrap_or("custom"),
+        "success",
+        json!({
+            "format": format,
+            "signed": sign,
+            "total_transfers": rows.len(),
+        }),
+    );
+
+    ok(json!({
+        "format": format,
+        "content_type": content_type,
+        "total_transfers": rows.len(),
+        "payload": payload_text,
+        "signature": signature_obj,
+    }))
 }

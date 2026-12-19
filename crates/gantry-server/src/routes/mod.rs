@@ -115,6 +115,22 @@ pub fn api_router() -> Router<AppState> {
             "/api/v4/transfer/quarantine/{id}/download",
             get(transfers::download_quarantine),
         )
+        .route(
+            "/api/v4/transfer/quarantine/{id}/receipt",
+            get(transfers::get_transfer_receipt),
+        )
+        .route(
+            "/api/v4/transfer/receipt/verify",
+            post(transfers::verify_transfer_receipt),
+        )
+        .route(
+            "/api/v4/transfer/status/{id}",
+            get(transfers::get_transfer_status),
+        )
+        .route(
+            "/api/v4/transfer/report/monthly",
+            get(transfers::monthly_transfer_report),
+        )
         // Watched Folder / Scheduled Transfer Connectors
         .route(
             "/api/v4/transfer/connectors",
