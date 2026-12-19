@@ -68,23 +68,38 @@ pub fn attempt_controlled_decryption(
 
 fn try_decrypt_zip(bytes: &[u8], candidates: &[(String, &'static str)]) -> DecryptOutcome {
     let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
-        return DecryptOutcome::NotEncrypted;
+        // Council M6: Fail closed on unparseable ZIP-magic containers instead of NotEncrypted.
+        return DecryptOutcome::FailedClosed {
+            format: "zip".to_string(),
+            reason: "ZIP container could not be parsed for encryption inspection".to_string(),
+            remediation: "Re-create the ZIP archive with standard tooling and re-submit.".to_string(),
+        };
     };
 
-    let mut has_encrypted = false;
-    let total_entries = archive.len().min(MAX_ARCHIVE_ENTRIES);
-    for i in 0..total_entries {
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return DecryptOutcome::FailedClosed {
+            format: "zip".to_string(),
+            reason: format!(
+                "ZIP archive contains {} entries, exceeding inspection cap ({MAX_ARCHIVE_ENTRIES})",
+                archive.len()
+            ),
+            remediation: "Split the archive into smaller bundles and re-submit.".to_string(),
+        };
+    }
+
+    let mut first_encrypted_idx: Option<usize> = None;
+    for i in 0..archive.len() {
         if let Ok(raw) = archive.by_index_raw(i) {
             if raw.encrypted() {
-                has_encrypted = true;
+                first_encrypted_idx = Some(i);
                 break;
             }
         }
     }
 
-    if !has_encrypted {
+    let Some(enc_idx) = first_encrypted_idx else {
         return DecryptOutcome::NotEncrypted;
-    }
+    };
 
     if candidates.is_empty() {
         return DecryptOutcome::FailedClosed {
@@ -97,7 +112,18 @@ fn try_decrypt_zip(bytes: &[u8], candidates: &[(String, &'static str)]) -> Decry
         };
     }
 
+    // Council M7: Probe the first encrypted entry cheaply before rebuilding the entire archive.
     for (pw, source) in candidates {
+        let probe_ok = match archive.by_index_decrypt(enc_idx, pw.as_bytes()) {
+            Ok(mut entry) => {
+                let mut probe = [0u8; 64];
+                entry.read(&mut probe).is_ok()
+            }
+            Err(_) => false,
+        };
+        if !probe_ok {
+            continue;
+        }
         if let Ok((rebuilt, count)) = decrypt_zip_with_password(bytes, pw.as_bytes()) {
             return DecryptOutcome::Decrypted {
                 format: "zip".to_string(),
@@ -160,10 +186,17 @@ fn decrypt_zip_with_password(bytes: &[u8], password: &[u8]) -> anyhow::Result<(V
 }
 
 fn try_decrypt_pdf(bytes: &[u8], candidates: &[(String, &'static str)]) -> DecryptOutcome {
+    if bytes.len() > MAX_DECRYPTED_TOTAL_BYTES {
+        return DecryptOutcome::FailedClosed {
+            format: "pdf".to_string(),
+            reason: "PDF exceeds controlled decryption memory budget".to_string(),
+            remediation: "Reduce PDF file size or submit an unencrypted copy.".to_string(),
+        };
+    }
     let Ok(mut doc) = lopdf::Document::load_mem(bytes) else {
-        // Check if raw header indicates encryption that failed initial load
-        let probe = String::from_utf8_lossy(&bytes[..bytes.len().min(65536)]);
-        if probe.contains("/Encrypt") {
+        // Council M6: Scan full PDF buffer (including trailing xref/trailer) for /Encrypt
+        let has_encrypt = bytes.windows(8).any(|w| w == b"/Encrypt");
+        if has_encrypt {
             return DecryptOutcome::FailedClosed {
                 format: "pdf".to_string(),
                 reason: "Encrypted PDF could not be parsed for decryption".to_string(),

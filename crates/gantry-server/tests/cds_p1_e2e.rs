@@ -119,6 +119,24 @@ async fn priority1_cds_controls_markings_mip_keywords_decrypt_receipts_and_month
         last_login: None,
     };
     engine.db().put_user(&admin).unwrap();
+    let regular_user = User {
+        username: "analyst1".to_string(),
+        name: "Analyst One".to_string(),
+        email: Some("analyst1@agency.gov.au".to_string()),
+        classification: "PROTECTED".to_string(),
+        roles: vec!["user".to_string(), "approver".to_string()],
+        is_admin: false,
+        is_active: true,
+        password_hash: hash_password("AnalystPass!2026").unwrap(),
+        api_keys: BTreeMap::new(),
+        settings: gantry_models::UserSettings::default(),
+        groups: vec![],
+        created: Utc::now(),
+        last_login: None,
+    };
+    engine.db().put_user(&regular_user).unwrap();
+    let analyst_sess = engine.db().create_session("analyst1", 3600).unwrap();
+    let analyst_cookie = format!("gantry_session={}", analyst_sess.token);
     let sess = engine.db().create_session("admin", 3600).unwrap();
     let cookie = format!("gantry_session={}", sess.token);
 
@@ -437,4 +455,119 @@ async fn priority1_cds_controls_markings_mip_keywords_decrypt_receipts_and_month
             .unwrap(),
     )
     .expect("valid Ed25519 signature on ISM monthly report");
+
+    // 8. Council H1 regression: forged receipt signed with an untrusted attacker key MUST fail
+    //    when trusted_public_key_pem is omitted (server defaults to its own agency key).
+    let attacker_key = gantry_core::AgencySigningKey::generate().unwrap();
+    let forged_manifest = gantry_core::ReleaseReceiptManifest {
+        schema_version: "1.0".to_string(),
+        transfer_id: "tx-forged".to_string(),
+        sequence_number: None,
+        filename: "forged.txt".to_string(),
+        input_sha256: "a".repeat(64),
+        output_sha256: "b".repeat(64),
+        output_size_bytes: 5,
+        source_domain: "OFFICIAL".to_string(),
+        target_domain: "PROTECTED".to_string(),
+        source_classification: "OFFICIAL".to_string(),
+        target_classification: "PROTECTED".to_string(),
+        policy_name: "au-cds-strict".to_string(),
+        profile_name: "default".to_string(),
+        submitter: "attacker".to_string(),
+        approvers: vec![],
+        cdr_applied: true,
+        urgent_override: false,
+        verdicts: json!({}),
+        issued_at: Utc::now(),
+        detached_file_signature_b64: None,
+    };
+    let forged_receipt =
+        gantry_core::sign_release_receipt(&attacker_key, forged_manifest, None).unwrap();
+    let verify_forged = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v4/transfer/receipt/verify")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    json!({ "receipt": forged_receipt }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let verify_forged_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(verify_forged.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        verify_forged_json["api_response"]["valid"], false,
+        "Untrusted attacker-signed receipt must NEVER verify when trusted_public_key_pem is omitted"
+    );
+
+    // 9. Council C1/H3 regression: non-admin user sees redacted decryption_passwords & dirty_words
+    let pol_list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v4/transfer/policy")
+                .header(header::COOKIE, &analyst_cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pol_list_resp.status(), StatusCode::OK);
+    let pol_list_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(pol_list_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let strict_pol = pol_list_json["api_response"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "au-cds-strict")
+        .expect("au-cds-strict policy");
+    assert!(
+        strict_pol["decryption_passwords"].as_array().unwrap().is_empty(),
+        "Non-admin MUST NOT see decryption_passwords"
+    );
+    assert!(
+        strict_pol["dirty_words"].as_array().unwrap().is_empty(),
+        "Non-admin MUST NOT see dirty_words"
+    );
+
+    // 10. Council C2 regression: approver cannot approve held MarkingMismatch/DirtyWordMatch item
+    //     without permitted admin urgent_override (and analyst1 lacks SECRET clearance too).
+    let approve_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v4/transfer/quarantine/{held_tx_id}/review"))
+                .header(header::COOKIE, &analyst_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "action": "approve",
+                        "justification": "Attempting to approve mislabelled doc"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        approve_resp.status(),
+        StatusCode::FORBIDDEN,
+        "Approver must not be able to approve a file with higher detected marking / content-policy hazards"
+    );
 }

@@ -794,6 +794,45 @@ pub fn build_oidc_authorize_url_with_mode(
     ))
 }
 
+/// Read a `reqwest::Response` body in bounded chunks, rejecting responses larger than `max_bytes`
+/// BEFORE buffering the full payload in memory.
+pub async fn read_capped_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > max_bytes {
+            bail!("{label} exceeds {max_bytes}-byte limit");
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed reading {label}: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("{label} exceeds {max_bytes}-byte limit");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Restrict `client_secret_env` to the `GANTRY_OIDC_*` namespace so an admin misconfiguration or
+/// compromised provider config cannot exfiltrate unrelated process environment variables
+/// (`GANTRY_ADMIN_PASSWORD`, `AWS_SECRET_ACCESS_KEY`, `GANTRY_SIGNING_KEY_PEM`, etc.).
+pub fn is_allowed_oidc_secret_env(var_name: &str) -> bool {
+    let trimmed = var_name.trim();
+    trimmed.starts_with("GANTRY_OIDC_")
+        && trimmed.len() > "GANTRY_OIDC_".len()
+        && trimmed.len() <= 128
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Fetch OpenID Connect discovery metadata from `{issuer_url}/.well-known/openid-configuration`.
 pub async fn discover_oidc_metadata(
     http: &reqwest::Client,
@@ -812,13 +851,7 @@ pub async fn discover_oidc_metadata(
     if !resp.status().is_success() {
         bail!("OIDC discovery endpoint returned HTTP {}", resp.status());
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed reading OIDC discovery body: {e}"))?;
-    if body.len() > 512 * 1024 {
-        bail!("OIDC discovery document exceeds 512 KiB limit");
-    }
+    let body = read_capped_bytes(resp, 512 * 1024, "OIDC discovery document").await?;
     let doc: OidcDiscoveryDocument = serde_json::from_slice(&body)
         .map_err(|e| anyhow::anyhow!("Invalid OIDC discovery JSON: {e}"))?;
     Ok(doc)
@@ -840,13 +873,7 @@ pub async fn fetch_oidc_jwks(
     if !resp.status().is_success() {
         bail!("OIDC JWKS endpoint returned HTTP {}", resp.status());
     }
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed reading OIDC JWKS body: {e}"))?;
-    if body.len() > 1024 * 1024 {
-        bail!("OIDC JWKS document exceeds 1 MiB limit");
-    }
+    let body = read_capped_bytes(resp, 1024 * 1024, "OIDC JWKS document").await?;
     let jwks: OidcJwkSet =
         serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("Invalid OIDC JWKS JSON: {e}"))?;
     if jwks.keys.is_empty() {
@@ -870,10 +897,30 @@ fn is_allowed_asymmetric_alg(alg: Algorithm) -> bool {
     )
 }
 
+fn jwt_alg_name(alg: Algorithm) -> &'static str {
+    match alg {
+        Algorithm::RS256 => "RS256",
+        Algorithm::RS384 => "RS384",
+        Algorithm::RS512 => "RS512",
+        Algorithm::PS256 => "PS256",
+        Algorithm::PS384 => "PS384",
+        Algorithm::PS512 => "PS512",
+        Algorithm::ES256 => "ES256",
+        Algorithm::ES384 => "ES384",
+        Algorithm::EdDSA => "EdDSA",
+        _ => "",
+    }
+}
+
 fn decoding_key_from_jwk(jwk: &OidcJwk, alg: Algorithm) -> Result<DecodingKey> {
     if let Some(key_use) = jwk.key_use.as_deref() {
         if !key_use.eq_ignore_ascii_case("sig") {
             bail!("JWK key_use '{key_use}' is not 'sig'");
+        }
+    }
+    if let Some(jwk_alg) = jwk.alg.as_deref() {
+        if !jwk_alg.eq_ignore_ascii_case(jwt_alg_name(alg)) {
+            bail!("JWK alg '{jwk_alg}' does not match JWT header alg '{alg:?}'");
         }
     }
     match (jwk.kty.as_str(), alg) {
@@ -898,6 +945,18 @@ fn decoding_key_from_jwk(jwk: &OidcJwk, alg: Algorithm) -> Result<DecodingKey> {
                 .map_err(|err| anyhow::anyhow!("Invalid RSA JWK components: {err}"))
         }
         ("EC", Algorithm::ES256 | Algorithm::ES384) => {
+            let expected_crv = match alg {
+                Algorithm::ES256 => "P-256",
+                Algorithm::ES384 => "P-384",
+                _ => unreachable!(),
+            };
+            match jwk.crv.as_deref() {
+                Some(crv) if crv == expected_crv => {}
+                Some(other) => {
+                    bail!("EC JWK curve '{other}' does not match expected '{expected_crv}' for {alg:?}");
+                }
+                None => bail!("EC JWK missing required 'crv' parameter"),
+            }
             let x = jwk
                 .x
                 .as_deref()
@@ -910,6 +969,11 @@ fn decoding_key_from_jwk(jwk: &OidcJwk, alg: Algorithm) -> Result<DecodingKey> {
                 .map_err(|err| anyhow::anyhow!("Invalid EC JWK components: {err}"))
         }
         ("OKP", Algorithm::EdDSA) => {
+            match jwk.crv.as_deref() {
+                Some("Ed25519") => {}
+                Some(other) => bail!("OKP JWK curve '{other}' is unsupported (expected Ed25519)"),
+                None => bail!("OKP JWK missing required 'crv' parameter"),
+            }
             let x = jwk
                 .x
                 .as_deref()
@@ -925,19 +989,77 @@ fn normalize_issuer(iss: &str) -> String {
     iss.trim().trim_end_matches('/').to_string()
 }
 
-fn issuer_matches(expected_issuer: &str, token_issuer: &str, claims: &serde_json::Value) -> bool {
+/// Replace ONLY the first path segment matching `placeholder` (`{tenantid}`, `common`, `organizations`)
+/// inside an issuer URL.
+fn substitute_first_tenant_segment(issuer: &str, placeholder: &str, tenant_id: &str) -> Option<String> {
+    let scheme_end = issuer.find("://")?;
+    let after_scheme = &issuer[scheme_end + 3..];
+    let path_start = after_scheme.find('/')?;
+    let authority = &issuer[..scheme_end + 3 + path_start];
+    let path = &after_scheme[path_start..];
+    let mut segments: Vec<&str> = path.split('/').collect();
+    // segments[0] is empty before leading '/'; tenant segment is segments[1]
+    if segments.get(1).copied() == Some(placeholder) {
+        segments[1] = tenant_id;
+        return Some(format!("{authority}{}", segments.join("/")));
+    }
+    None
+}
+
+/// Verify that an OIDC discovery document's `issuer` is compatible with the administrator-configured
+/// `issuer_url` (exact match, or Entra ID `common`/`organizations` -> `{tenantid}` template).
+pub fn verify_discovered_issuer(configured_issuer: &str, discovered_issuer: &str) -> Result<()> {
+    let cfg = normalize_issuer(configured_issuer);
+    let disc = normalize_issuer(discovered_issuer);
+    if cfg == disc {
+        return Ok(());
+    }
+    for placeholder in ["common", "organizations"] {
+        if let Some(templated) = substitute_first_tenant_segment(&cfg, placeholder, "{tenantid}") {
+            if templated == disc {
+                return Ok(());
+            }
+        }
+    }
+    bail!(
+        "OIDC discovery issuer '{disc}' does not match configured issuer_url '{cfg}'"
+    );
+}
+
+fn issuer_matches(
+    expected_issuer: &str,
+    token_issuer: &str,
+    claims: &serde_json::Value,
+    allowed_tenant_ids: &[String],
+) -> bool {
     let exp = normalize_issuer(expected_issuer);
     let got = normalize_issuer(token_issuer);
     if exp == got {
         return true;
     }
-    // Support Microsoft Entra ID multi-tenant `{tenantid}` / `common` / `organizations` issuer templates.
+    // Support Microsoft Entra ID multi-tenant `{tenantid}` / `common` / `organizations` issuer
+    // templates ONLY when the admin has configured an explicit `allowed_tenant_ids` allowlist.
+    if allowed_tenant_ids.is_empty() {
+        return false;
+    }
     if let Some(tid) = claims.get("tid").and_then(|v| v.as_str()) {
         let tid_clean = tid.trim();
-        if !tid_clean.is_empty() && !tid_clean.contains('/') {
+        let valid_tid_chars = !tid_clean.is_empty()
+            && tid_clean.len() <= 64
+            && tid_clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if valid_tid_chars
+            && allowed_tenant_ids
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(tid_clean))
+        {
             for placeholder in ["{tenantid}", "common", "organizations"] {
-                if exp.contains(placeholder) && exp.replace(placeholder, tid_clean) == got {
-                    return true;
+                if let Some(expanded) = substitute_first_tenant_segment(&exp, placeholder, tid_clean)
+                {
+                    if expanded == got {
+                        return true;
+                    }
                 }
             }
         }
@@ -1003,6 +1125,7 @@ pub fn verify_oidc_id_token(
     expected_client_id: &str,
     expected_nonce: &str,
     group_claim: &str,
+    allowed_tenant_ids: &[String],
 ) -> Result<VerifiedOidcIdentity> {
     let header = jsonwebtoken::decode_header(id_token)
         .map_err(|e| anyhow::anyhow!("Malformed OIDC ID token header: {e}"))?;
@@ -1080,7 +1203,7 @@ pub fn verify_oidc_id_token(
         .get("iss")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("OIDC ID token missing 'iss' claim"))?;
-    if !issuer_matches(expected_issuer, token_iss, &claims) {
+    if !issuer_matches(expected_issuer, token_iss, &claims, allowed_tenant_ids) {
         bail!(
             "OIDC ID token issuer mismatch: expected '{expected_issuer}', got '{token_iss}'"
         );

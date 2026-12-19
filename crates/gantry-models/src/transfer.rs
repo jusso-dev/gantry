@@ -227,7 +227,7 @@ impl DirectionalPolicy {
             blocked_caveats: vec![
                 "AUSTEO".to_string(),
                 "AGAO".to_string(),
-                "REL".to_string(),
+                "REL TO".to_string(),
             ],
             mip_label_map: BTreeMap::new(),
             rms_encrypted_policy: default_rms_policy(),
@@ -260,7 +260,7 @@ impl DirectionalPolicy {
             blocked_caveats: vec![
                 "AUSTEO".to_string(),
                 "AGAO".to_string(),
-                "REL".to_string(),
+                "REL TO".to_string(),
             ],
             mip_label_map: BTreeMap::new(),
             rms_encrypted_policy: default_rms_policy(),
@@ -448,6 +448,9 @@ pub struct TransferQuarantineItem {
     pub gatekeeper_summary: serde_json::Value,
     #[serde(default)]
     pub quarantine_file_rel: Option<String>,
+    /// Highest protective marking or MIP label detected inside the file content (if any).
+    #[serde(default)]
+    pub highest_detected_marking: Option<String>,
 }
 
 // =============================================================================
@@ -657,7 +660,12 @@ pub struct SsoProviderConfig {
     pub role_mappings: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub clearance_mappings: BTreeMap<String, String>,
-    #[serde(default = "default_true")]
+    /// Explicit tenant allowlist required when `issuer_url` uses Entra ID multi-tenant templates
+    /// (`{tenantid}`, `common`, `organizations`).
+    #[serde(default)]
+    pub allowed_tenant_ids: Vec<String>,
+    /// Safe default `false`: admins must opt in to just-in-time user provisioning per provider.
+    #[serde(default)]
     pub allow_jit_provisioning: bool,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,

@@ -11,7 +11,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -88,6 +88,18 @@ impl AgencySigningKey {
 
         let default_path = data_dir.join("agency_signing_key.pem");
         if default_path.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&default_path)?.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    bail!(
+                        "Refusing to load agency signing key '{}' with overly permissive mode {:04o} (expected 0600)",
+                        default_path.display(),
+                        mode
+                    );
+                }
+            }
             let pem = std::fs::read_to_string(&default_path).with_context(|| {
                 format!(
                     "Failed reading agency signing key at '{}'",
@@ -102,16 +114,32 @@ impl AgencySigningKey {
             let _ = std::fs::create_dir_all(parent);
         }
         let pem = key.to_pkcs8_pem()?;
-        std::fs::write(&default_path, pem.as_bytes()).with_context(|| {
-            format!(
-                "Failed writing agency signing key to '{}'",
-                default_path.display()
-            )
-        })?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&default_path, std::fs::Permissions::from_mode(0o600));
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&default_path)
+                .with_context(|| {
+                    format!(
+                        "Failed atomically creating agency signing key at '{}'",
+                        default_path.display()
+                    )
+                })?;
+            file.write_all(pem.as_bytes())?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&default_path, pem.as_bytes()).with_context(|| {
+                format!(
+                    "Failed writing agency signing key to '{}'",
+                    default_path.display()
+                )
+            })?;
         }
         Ok(key)
     }
@@ -151,8 +179,8 @@ pub fn verify_bytes(public_key_pem: &str, payload: &[u8], signature_b64: &str) -
         .map_err(|_| anyhow!("Ed25519 signature must be exactly 64 bytes"))?;
     let sig = Signature::from_bytes(&sig_arr);
     verifying
-        .verify(payload, &sig)
-        .map_err(|_| anyhow!("Ed25519 signature verification failed"))
+        .verify_strict(payload, &sig)
+        .map_err(|_| anyhow!("Ed25519 strict signature verification failed"))
 }
 
 /// Signed transfer release receipt manifest (ISM-0664, ISM-0675).
@@ -175,6 +203,10 @@ pub struct ReleaseReceiptManifest {
     pub submitter: String,
     pub approvers: Vec<String>,
     pub verdicts: serde_json::Value,
+    #[serde(default)]
+    pub cdr_applied: bool,
+    #[serde(default)]
+    pub urgent_override: bool,
     pub issued_at: DateTime<Utc>,
     #[serde(default)]
     pub detached_file_signature_b64: Option<String>,
@@ -220,19 +252,30 @@ pub fn sign_release_receipt(
     })
 }
 
-/// Verify a `SignedReleaseReceipt` against a trusted agency public key PEM (or the embedded key if
-/// `trusted_public_key_pem` is `None`), optionally verifying `released_file_bytes` hash and detached signature.
+/// Verify a `SignedReleaseReceipt` strictly against an explicitly trusted agency public key PEM
+/// (NEVER trusting an unauthenticated key embedded in the receipt itself), checking `key_id`,
+/// Ed25519 `verify_strict`, canonical manifest equality, and optional released file SHA-256 +
+/// detached signature.
 pub fn verify_signed_release_receipt(
     receipt: &SignedReleaseReceipt,
-    trusted_public_key_pem: Option<&str>,
+    trusted_public_key_pem: &str,
     released_file_bytes: Option<&[u8]>,
 ) -> Result<ReleaseReceiptManifest> {
     if receipt.algorithm != "Ed25519" {
         bail!("Unsupported receipt signature algorithm '{}'", receipt.algorithm);
     }
-    let pub_pem = trusted_public_key_pem.unwrap_or(&receipt.public_key_pem);
+    let verifying = VerifyingKey::from_public_key_pem(trusted_public_key_pem.trim())
+        .map_err(|e| anyhow!("Invalid trusted Ed25519 public key PEM: {e}"))?;
+    let expected_key_id = compute_key_id(verifying.as_bytes());
+    if !receipt.key_id.eq_ignore_ascii_case(&expected_key_id) {
+        bail!(
+            "Receipt key_id '{}' does not match trusted agency key '{}'",
+            receipt.key_id,
+            expected_key_id
+        );
+    }
     verify_bytes(
-        pub_pem,
+        trusted_public_key_pem,
         receipt.canonical_manifest_json.as_bytes(),
         &receipt.signature_b64,
     )?;
@@ -253,7 +296,7 @@ pub fn verify_signed_release_receipt(
             );
         }
         if let Some(ref detached_sig) = parsed.detached_file_signature_b64 {
-            verify_bytes(pub_pem, file_bytes, detached_sig)
+            verify_bytes(trusted_public_key_pem, file_bytes, detached_sig)
                 .context("Detached released-file Ed25519 signature verification failed")?;
         }
     }
@@ -288,6 +331,8 @@ mod tests {
             submitter: "alice".to_string(),
             approvers: vec!["bob".to_string()],
             verdicts: serde_json::json!({ "cdr": "sanitised", "dlp": "clean" }),
+            cdr_applied: true,
+            urgent_override: false,
             issued_at: Utc::now(),
             detached_file_signature_b64: None,
         };
@@ -297,7 +342,7 @@ mod tests {
 
         let verified = verify_signed_release_receipt(
             &receipt,
-            Some(key.public_key_pem()),
+            key.public_key_pem(),
             Some(file_bytes),
         )
         .unwrap();
@@ -306,7 +351,7 @@ mod tests {
         // Tampering with file bytes must fail
         assert!(verify_signed_release_receipt(
             &receipt,
-            Some(key.public_key_pem()),
+            key.public_key_pem(),
             Some(b"tampered bytes")
         )
         .is_err());
@@ -315,7 +360,7 @@ mod tests {
         let other_key = AgencySigningKey::generate().unwrap();
         assert!(verify_signed_release_receipt(
             &receipt,
-            Some(other_key.public_key_pem()),
+            other_key.public_key_pem(),
             Some(file_bytes)
         )
         .is_err());

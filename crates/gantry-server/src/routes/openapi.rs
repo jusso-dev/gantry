@@ -404,8 +404,91 @@ fn transfer_share_and_identity_paths() -> Value {
                 "responses": {
                     "200": { "description": "JSON session summary (when Accept: application/json)" },
                     "302": { "description": "Redirect to / with gantry_session HttpOnly cookie" },
-                    "401": { "description": "Invalid state, binding cookie, nonce, signature, issuer, audience, or expired token" }
+                    "401": { "description": "Invalid state, binding cookie, nonce, signature, issuer, audience, or expired token" },
+                    "403": { "description": "Account disabled, JIT disabled, or local username collision" }
                 }
+            }
+        },
+        "/api/v4/auth/sso/callback": {
+            "get": {
+                "tags": ["Authentication & Users"],
+                "summary": "Alias for /api/v4/auth/oidc/callback",
+                "security": [],
+                "parameters": [
+                    { "name": "code", "in": "query", "required": true, "schema": { "type": "string" } },
+                    { "name": "state", "in": "query", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": { "description": "JSON session summary (when Accept: application/json)" },
+                    "302": { "description": "Redirect to / with gantry_session HttpOnly cookie" },
+                    "401": { "description": "OIDC authentication failed" }
+                }
+            }
+        },
+        "/api/v4/transfer/quarantine/{id}/receipt": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Issue an Ed25519-signed release receipt JSON or downloadable ZIP bundle (?bundle=true) for an approved transfer",
+                "parameters": [
+                    { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "bundle", "in": "query", "required": false, "schema": { "type": "boolean" } },
+                    { "name": "detached_sig", "in": "query", "required": false, "schema": { "type": "boolean" } }
+                ],
+                "responses": {
+                    "200": { "description": "SignedReleaseReceipt JSON or application/zip signed bundle" },
+                    "403": { "description": "Transfer not approved/released or insufficient clearance" }
+                }
+            }
+        },
+        "/api/v4/transfer/receipt/verify": {
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Verify an Ed25519-signed release receipt (and optional file bytes) against an explicit trusted agency public key or the local agency signing key",
+                "responses": { "200": { "description": "Verification result" } }
+            }
+        },
+        "/api/v4/transfer/status/{id}": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Retrieve submitter-friendly transfer status and actionable remediation steps",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Transfer status and remediation steps" } }
+            }
+        },
+        "/api/v4/transfer/report/monthly": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Export ISM-1586 / ISM-1294 / ISM-0660 monthly transfer verification report (JSON or CSV, optionally Ed25519-signed) (Admin only)",
+                "parameters": [
+                    { "name": "month", "in": "query", "required": false, "schema": { "type": "string", "example": "2026-12" } },
+                    { "name": "from", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
+                    { "name": "to", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
+                    { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["json", "csv"] } },
+                    { "name": "sign", "in": "query", "required": false, "schema": { "type": "boolean" } }
+                ],
+                "responses": { "200": { "description": "Signed or unsigned monthly verification report" } }
+            }
+        },
+        "/api/v4/system/audit/verify": {
+            "get": {
+                "tags": ["System & ICAP"],
+                "summary": "Verify the SHA-256 tamper-evident audit log hash chain end-to-end (Admin only)",
+                "responses": { "200": { "description": "AuditChainVerificationReport + agency signing public key" } }
+            }
+        },
+        "/api/v4/system/audit/export": {
+            "get": {
+                "tags": ["System & ICAP"],
+                "summary": "Export ordered tamper-evident audit log entries (JSON or CSV) with optional Ed25519 signature (Admin only)",
+                "parameters": [
+                    { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["json", "csv"] } },
+                    { "name": "sign", "in": "query", "required": false, "schema": { "type": "boolean" } },
+                    { "name": "from", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
+                    { "name": "to", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
+                    { "name": "action", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer" } }
+                ],
+                "responses": { "200": { "description": "Audit export payload and optional Ed25519 signature" } }
             }
         },
         "/api/v4/auth/directory": {

@@ -73,14 +73,26 @@ fn main() -> anyhow::Result<()> {
         return cdr_sandbox::run_sandbox_selftest(cfg.sandbox_selftest_probe.as_deref());
     }
 
-    // Tamper-evident audit log chain verification CLI mode.
+    // Tamper-evident audit log chain verification CLI mode (read-only — never mutates or migrates DB).
     if cfg.verify_audit_log {
-        let markings = gantry_markings::config_from_preset(&cfg.classification_preset)
-            .and_then(|d| ClassificationEngine::new(d).ok())
-            .unwrap_or_default();
-        let storage = Storage::open(&cfg.data_dir, markings)
-            .with_context(|| format!("failed to open Gantry storage at {:?}", cfg.data_dir))?;
-        let report = storage.db.verify_audit_chain()?;
+        let db_path = cfg.data_dir.join("gantry.db");
+        let db = match gantry_store::Datastore::open_read_only(&db_path) {
+            Ok(d) => d,
+            Err(err) => {
+                eprintln!(
+                    "Error: failed to open Gantry database read-only at {}: {err}",
+                    db_path.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let report = match db.verify_audit_chain() {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("Error: audit chain verification failed with I/O or query error: {err}");
+                std::process::exit(2);
+            }
+        };
         println!("{}", serde_json::to_string_pretty(&report)?);
         if !report.valid {
             std::process::exit(1);

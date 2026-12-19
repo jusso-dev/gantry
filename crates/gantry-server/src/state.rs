@@ -66,6 +66,7 @@ pub struct AppState {
     pub api_rate_limiter: ApiRateLimiter,
     pub callback_signing_secret: Option<String>,
     pub signing_key: Arc<AgencySigningKey>,
+    pub oidc_http: reqwest::Client,
     pub login_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     pub argon2_semaphore: Arc<Semaphore>,
     pub ws_semaphore: Arc<Semaphore>,
@@ -79,11 +80,25 @@ impl AppState {
         static_dir: Option<PathBuf>,
         alert_threshold: i32,
     ) -> Self {
+        let key_dir = engine
+            .storage()
+            .filestore
+            .root()
+            .parent()
+            .unwrap_or(engine.storage().filestore.root());
         let signing_key = Arc::new(
-            AgencySigningKey::load_or_create(engine.storage().filestore.root().parent().unwrap_or(engine.storage().filestore.root()))
-                .or_else(|_| AgencySigningKey::generate())
-                .expect("Ed25519 agency signing key"),
+            AgencySigningKey::load_or_create(key_dir).unwrap_or_else(|err| {
+                panic!(
+                    "Failed loading or initializing Ed25519 agency signing key (check GANTRY_SIGNING_KEY_PEM / GANTRY_SIGNING_KEY_FILE / {}): {err}",
+                    key_dir.display()
+                );
+            }),
         );
+        let oidc_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("OIDC reqwest client");
         Self {
             engine,
             no_auth,
@@ -101,6 +116,7 @@ impl AppState {
             api_rate_limiter: ApiRateLimiter::new(0),
             callback_signing_secret: None,
             signing_key,
+            oidc_http,
             login_failures: Arc::new(Mutex::new(HashMap::new())),
             argon2_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2_JOBS)),
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CONNECTIONS)),

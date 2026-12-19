@@ -1028,8 +1028,15 @@ async fn dispatch_tool(
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "list_directional_policies" => {
-            let policies = crate::routes::transfers::merged_directional_policies(state)
+            let mut policies = crate::routes::transfers::merged_directional_policies(state)
                 .map_err(|e| format!("Failed listing directional policies: {e}"))?;
+            if !user.is_admin {
+                for p in &mut policies {
+                    p.decryption_passwords.clear();
+                    p.dirty_words.clear();
+                    p.blocked_caveats.clear();
+                }
+            }
             serde_json::to_value(policies).map_err(|e| e.to_string())
         }
         "list_quarantine" => {
@@ -1053,6 +1060,10 @@ async fn dispatch_tool(
                             || state
                                 .ensure_accessible(user, &item.target_classification)
                                 .is_ok())
+                        && item
+                            .highest_detected_marking
+                            .as_deref()
+                            .is_none_or(|m| state.ensure_accessible(user, m).is_ok())
                         && (can_see_all || item.submitter.eq_ignore_ascii_case(&user.username))
                 })
                 .collect();

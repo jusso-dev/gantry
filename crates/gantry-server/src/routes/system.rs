@@ -375,7 +375,10 @@ pub async fn verify_audit_logs(
     State(state): State<AppState>,
     AdminUser(_admin): AdminUser,
 ) -> ApiResult<ApiJson<Value>> {
-    let report = state.db().verify_audit_chain()?;
+    let db = state.db().clone();
+    let report = tokio::task::spawn_blocking(move || db.verify_audit_chain())
+        .await
+        .map_err(|e| ApiError::Internal(format!("Audit verification task failed: {e}")))??;
     ok(json!({
         "valid": report.valid,
         "total_entries": report.total_entries,
@@ -404,11 +407,16 @@ pub struct AuditExportQuery {
     pub limit: Option<u64>,
 }
 
+/// Neutralise spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`) and quote CSV fields.
 fn csv_escape_field(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let safe: std::borrow::Cow<'_, str> = match s.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => std::borrow::Cow::Owned(format!("'{s}")),
+        _ => std::borrow::Cow::Borrowed(s),
+    };
+    if safe.contains([',', '"', '\n', '\r']) || safe.starts_with('\'') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
-        s.to_string()
+        safe.into_owned()
     }
 }
 
@@ -416,7 +424,7 @@ fn csv_escape_field(s: &str) -> String {
 /// with chain verification status and optional Ed25519 digital signature (`sign=true`) (Admin only).
 pub async fn export_audit_logs(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     Query(query): Query<AuditExportQuery>,
 ) -> ApiResult<ApiJson<Value>> {
     let format = query
@@ -425,25 +433,63 @@ pub async fn export_audit_logs(
         .unwrap_or("json")
         .trim()
         .to_ascii_lowercase();
+    if format != "json" && format != "csv" {
+        return Err(ApiError::BadRequest(
+            "Invalid 'format' parameter; expected 'json' or 'csv'".to_string(),
+        ));
+    }
+    if let Some(ref f) = query.from {
+        if !f.trim().is_empty() && chrono::DateTime::parse_from_rfc3339(f.trim()).is_err() {
+            return Err(ApiError::BadRequest(
+                "Invalid 'from' timestamp; expected RFC 3339 format".to_string(),
+            ));
+        }
+    }
+    if let Some(ref t) = query.to {
+        if !t.trim().is_empty() && chrono::DateTime::parse_from_rfc3339(t.trim()).is_err() {
+            return Err(ApiError::BadRequest(
+                "Invalid 'to' timestamp; expected RFC 3339 format".to_string(),
+            ));
+        }
+    }
     let sign = query.sign.unwrap_or(false);
     let limit = query.limit.unwrap_or(10_000).clamp(1, 50_000);
+    let from_opt = query.from.clone();
+    let to_opt = query.to.clone();
+    let action_opt = query.action.clone();
+    let db = state.db().clone();
 
-    let verification = state.db().verify_audit_chain()?;
-    let entries = state.db().export_audit_logs_ordered(
-        query.from.as_deref(),
-        query.to.as_deref(),
-        query.action.as_deref(),
-        limit,
-    )?;
+    let (verification, entries) = tokio::task::spawn_blocking(move || {
+        let verification = db.verify_audit_chain()?;
+        let entries = db.export_audit_logs_ordered(
+            from_opt.as_deref(),
+            to_opt.as_deref(),
+            action_opt.as_deref(),
+            limit,
+        )?;
+        Ok::<_, gantry_store::StoreError>((verification, entries))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Audit export task failed: {e}")))??;
 
     let (content_type, payload_text) = if format == "csv" {
-        let mut csv = String::from("id,ts,actor,action,target,outcome,prev_hash,entry_hash,detail_json\n");
+        let mut csv =
+            String::from("id,ts,actor,action,target,outcome,prev_hash,entry_hash,detail_json\n");
         for e in &entries {
-            let detail_s = serde_json::to_string(&e.detail).unwrap_or_default();
+            let ts_str = if e.ts_raw.is_empty() {
+                e.ts.to_rfc3339()
+            } else {
+                e.ts_raw.clone()
+            };
+            let detail_s = if e.detail_json_raw.is_empty() {
+                serde_json::to_string(&e.detail).unwrap_or_default()
+            } else {
+                e.detail_json_raw.clone()
+            };
             csv.push_str(&format!(
                 "{},{},{},{},{},{},{},{},{}\n",
                 e.id,
-                csv_escape_field(&e.ts.to_rfc3339()),
+                csv_escape_field(&ts_str),
                 csv_escape_field(&e.actor),
                 csv_escape_field(&e.action),
                 csv_escape_field(&e.target),
@@ -480,6 +526,18 @@ pub async fn export_audit_logs(
     } else {
         Value::Null
     };
+
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "system.audit.export",
+        &format,
+        "success",
+        json!({
+            "count": entries.len(),
+            "signed": sign,
+            "chain_valid": verification.valid,
+        }),
+    );
 
     ok(json!({
         "format": format,

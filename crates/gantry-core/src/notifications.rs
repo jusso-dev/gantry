@@ -192,14 +192,38 @@ async fn read_smtp_reply(
     Ok((code, last_line))
 }
 
+fn sanitize_smtp_single_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect()
+}
+
+fn dot_stuff_smtp_body(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 32);
+    for line in raw.replace("\r\n", "\n").split('\n') {
+        let clean = line.trim_end_matches('\r');
+        if clean.starts_with('.') {
+            out.push('.');
+        }
+        out.push_str(clean);
+        out.push_str("\r\n");
+    }
+    out
+}
+
 /// Minimal pure-Rust async SMTP client (RFC 5321) for delivering transfer status notices
 /// to submitters and approvers via an internal relay or Exchange Smart Host.
+/// Strictly strips control characters, applies RFC 5321 dot-stuffing, and stamps
+/// Australian Government `X-Protective-Marking` headers.
 pub async fn send_smtp_notification(
     smtp_addr: &str,
     from_addr: &str,
     to_addr: &str,
     payload: &TransferNotificationPayload,
 ) -> anyhow::Result<()> {
+    let clean_from = sanitize_smtp_single_line(from_addr);
+    let clean_to = sanitize_smtp_single_line(to_addr);
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         TcpStream::connect(smtp_addr),
@@ -217,8 +241,8 @@ pub async fn send_smtp_notification(
 
     for cmd in [
         "EHLO gantry.local\r\n".to_string(),
-        format!("MAIL FROM:<{}>\r\n", from_addr.replace(['\r', '\n'], "")),
-        format!("RCPT TO:<{}>\r\n", to_addr.replace(['\r', '\n'], "")),
+        format!("MAIL FROM:<{clean_from}>\r\n"),
+        format!("RCPT TO:<{clean_to}>\r\n"),
         "DATA\r\n".to_string(),
     ] {
         write_half.write_all(cmd.as_bytes()).await?;
@@ -233,31 +257,38 @@ pub async fn send_smtp_notification(
         .remediation_steps
         .iter()
         .enumerate()
-        .map(|(i, s)| format!("  {}. {}", i + 1, s))
+        .map(|(i, s)| format!("  {}. {}", i + 1, sanitize_smtp_single_line(s)))
         .collect::<Vec<_>>()
-        .join("\r\n");
+        .join("\n");
+
+    let status = sanitize_smtp_single_line(&payload.status);
+    let file = sanitize_smtp_single_line(&payload.filename);
+    let id = sanitize_smtp_single_line(&payload.transfer_id);
+    let src_dom = sanitize_smtp_single_line(&payload.source_domain);
+    let src_cls = sanitize_smtp_single_line(&payload.classification);
+    let dst_dom = sanitize_smtp_single_line(&payload.target_domain);
+    let dst_cls = sanitize_smtp_single_line(&payload.target_classification);
+    let sub = sanitize_smtp_single_line(&payload.submitter);
+    let summary = sanitize_smtp_single_line(&payload.summary);
+
+    let body = format!(
+        "Transfer ID: {id}\n\
+         File: {file}\n\
+         Status: {status}\n\
+         Route: {src_dom} ({src_cls}) -> {dst_dom} ({dst_cls})\n\
+         Submitter: {sub}\n\
+         Summary: {summary}\n\n\
+         Next / Remediation Steps:\n{steps_text}"
+    );
+    let stuffed_body = dot_stuff_smtp_body(&body);
 
     let msg = format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: [Gantry] Transfer {status}: {file} ({id})\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
-         Transfer ID: {id}\r\n\
-         File: {file}\r\n\
-         Status: {status}\r\n\
-         Route: {src_dom} ({src_cls}) -> {dst_dom} ({dst_cls})\r\n\
-         Submitter: {sub}\r\n\
-         Summary: {summary}\r\n\r\n\
-         Next / Remediation Steps:\r\n{steps}\r\n.\r\n",
-        from = from_addr.replace(['\r', '\n'], ""),
-        to = to_addr.replace(['\r', '\n'], ""),
-        status = payload.status,
-        file = payload.filename.replace(['\r', '\n'], ""),
-        id = payload.transfer_id,
-        src_dom = payload.source_domain,
-        src_cls = payload.classification,
-        dst_dom = payload.target_domain,
-        dst_cls = payload.target_classification,
-        sub = payload.submitter,
-        summary = payload.summary,
-        steps = steps_text,
+        "From: {clean_from}\r\n\
+         To: {clean_to}\r\n\
+         Subject: [Gantry] Transfer {status}: {file} ({id}) [SEC={src_cls}]\r\n\
+         X-Protective-Marking: VER=2018.4, NS=gov.au, SEC={src_cls}\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\r\n\
+         {stuffed_body}.\r\n"
     );
     write_half.write_all(msg.as_bytes()).await?;
     write_half.flush().await?;

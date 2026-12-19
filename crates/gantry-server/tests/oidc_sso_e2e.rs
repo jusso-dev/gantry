@@ -528,8 +528,66 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
     *idp.override_alg.lock().unwrap() = None;
     assert_eq!(bad_alg.status(), StatusCode::UNAUTHORIZED);
 
-    // 12. Okta configuration happy path (browser redirect 302 + non-admin analyst role mapping)
-    let okta_cfg = json!({
+    // 12. Council C1 regression: IdP user attempting to take over local `admin` account is BLOCKED (403)
+    let (state_adm, nonce_adm, binding_adm, _) = start_auth_flow(&app, "entra-id").await;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": issuer,
+        "sub": "attacker-sub-999",
+        "aud": "gantry-entra-client",
+        "exp": exp,
+        "nonce": nonce_adm,
+        "preferred_username": "admin",
+        "upn": "admin",
+        "email": "admin@agency.gov.au",
+        "name": "Evil Attacker"
+    });
+    let takeover_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=evil-code&state={state_adm}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding_adm}"))
+                .header(header::ACCEPT, "application/json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        takeover_resp.status(),
+        StatusCode::FORBIDDEN,
+        "OIDC must NEVER auto-link or take over an existing local account such as 'admin'"
+    );
+
+    // 13. Council H5 regression: client_secret_env outside GANTRY_OIDC_* namespace is rejected (400)
+    let bad_env_cfg = json!({
+        "id": "bad-env-idp",
+        "name": "Bad Secret Env",
+        "kind": "oidc",
+        "enabled": true,
+        "issuer_url": issuer,
+        "client_id": "client-1",
+        "redirect_uri": "http://127.0.0.1:8080/api/v4/auth/oidc/callback",
+        "client_secret_env": "GANTRY_ADMIN_PASSWORD"
+    });
+    let bad_env_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v4/auth/sso/providers/bad-env-idp")
+                .header(header::COOKIE, &admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(bad_env_cfg.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_env_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 14. Okta config: verify allow_jit_provisioning defaults to false (403), then enable it for 302 happy path
+    let okta_cfg_no_jit = json!({
         "id": "okta",
         "name": "Okta Workforce Identity",
         "kind": "oidc",
@@ -544,6 +602,54 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
         "role_mappings": { "okta-analysts": ["user"] },
         "clearance_mappings": { "okta-official-sensitive": "OFFICIAL: Sensitive" }
     });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v4/auth/sso/providers/okta")
+                .header(header::COOKIE, &admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(okta_cfg_no_jit.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let (state_nojit, nonce_nojit, binding_nojit, _) = start_auth_flow(&app, "okta").await;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": issuer,
+        "sub": "okta-00u123",
+        "aud": "gantry-okta-client",
+        "exp": exp,
+        "nonce": nonce_nojit,
+        "preferred_username": "alex.okta@agency.gov.au",
+        "email": "alex.okta@agency.gov.au",
+        "name": "Alex Okta",
+        "groups": ["okta-analysts", "okta-official-sensitive"]
+    });
+    let okta_nojit_cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=okta-code&state={state_nojit}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding_nojit}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        okta_nojit_cb.status(),
+        StatusCode::FORBIDDEN,
+        "allow_jit_provisioning must default to false (fail closed)"
+    );
+
+    // Enable explicit JIT provisioning and verify Okta browser redirect 302 succeeds
+    let mut okta_cfg = okta_cfg_no_jit;
+    okta_cfg["allow_jit_provisioning"] = json!(true);
     let resp = app
         .clone()
         .oneshot(

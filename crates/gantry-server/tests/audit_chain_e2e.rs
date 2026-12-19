@@ -240,4 +240,64 @@ async fn audit_verify_and_signed_export_endpoints_work_end_to_end() {
             .unwrap(),
     )
     .expect("valid CSV Ed25519 signature");
+
+    // 4. Council H6/M5: CSV formula injection neutralisation & invalid timestamp rejected with 400
+    let bad_from = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v4/system/audit/export?from=not-a-date")
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_from.status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn audit_chain_blocks_blank_hash_laundering_and_supports_read_only_verification() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("gantry.db");
+    {
+        let storage = Storage::open(dir.path(), ClassificationEngine::default()).expect("open");
+        storage
+            .db
+            .append_audit_log("admin", "a1", "=CMD|calc", "ok", json!({"n": 1}))
+            .unwrap();
+        storage
+            .db
+            .append_audit_log("admin", "a2", "t2", "ok", json!({"n": 2}))
+            .unwrap();
+        assert!(storage.db.verify_audit_chain().unwrap().valid);
+    }
+
+    // Read-only verify works without mutating the DB.
+    let ro = gantry_store::Datastore::open_read_only(&db_path).expect("open read-only");
+    let ro_report = ro.verify_audit_chain().expect("ro verify");
+    assert!(ro_report.valid);
+    assert_eq!(ro_report.total_entries, 2);
+    drop(ro);
+
+    // Simulate Council H2 attack: attacker drops triggers, edits row 2, and blanks its entry_hash
+    // hoping startup migration will re-chain and launder the tamper.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_audit_log_no_update;
+             UPDATE audit_log SET target = 'laundered', entry_hash = '' WHERE id = 2;",
+        )
+        .unwrap();
+    }
+
+    // Re-opening Storage must NOT launder row 2 because row 1 already has a hash.
+    let storage2 = Storage::open(dir.path(), ClassificationEngine::default()).expect("reopen");
+    let report = storage2.db.verify_audit_chain().expect("verify after reopen");
+    assert!(
+        !report.valid,
+        "Blanking a row's entry_hash on an already-chained DB must NOT launder the audit chain"
+    );
+    assert_eq!(report.first_broken_id, Some(2));
 }

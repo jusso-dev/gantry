@@ -163,11 +163,15 @@ pub struct AuditChainVerification {
 pub struct AuditLogEntry {
     pub id: i64,
     pub ts: DateTime<Utc>,
+    #[serde(default)]
+    pub ts_raw: String,
     pub actor: String,
     pub action: String,
     pub target: String,
     pub outcome: String,
     pub detail: serde_json::Value,
+    #[serde(default)]
+    pub detail_json_raw: String,
     #[serde(default)]
     pub prev_hash: String,
     #[serde(default)]
@@ -1069,6 +1073,31 @@ impl Datastore {
         let store = Self { pool };
         store.run_migrations()?;
         Ok(store)
+    }
+
+    /// Open an existing SQLite database strictly read-only without running migrations
+    /// (used by `--verify-audit-log` so verification can never alter or launder the chain).
+    pub fn open_read_only(path: impl AsRef<Path>) -> StoreResult<Self> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("SQLite database not found at {}", path.display()),
+            )));
+        }
+        let manager = SqliteConnectionManager::file(path)
+            .with_flags(
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .with_init(|conn| {
+                conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;")
+            });
+        let pool = Pool::builder()
+            .max_size(4)
+            .connection_timeout(std::time::Duration::from_secs(10))
+            .build(manager)?;
+        Ok(Self { pool })
     }
 
     fn conn(&self) -> StoreResult<PooledConnection<SqliteConnectionManager>> {
@@ -4461,7 +4490,99 @@ impl Datastore {
         Ok(out)
     }
 
-    /// Atomically transition a quarantined transfer from `expected_status` to `updated.status`
+    /// Return all transfer records whose `created_at` falls within the optional RFC 3339
+    /// inclusive range (`from_ts`..=`to_ts`) in chronological order, without the UI 500-row cap
+    /// (used by the ISM-1586 monthly verification report).
+    pub fn list_quarantine_items_between(
+        &self,
+        from_ts: Option<&str>,
+        to_ts: Option<&str>,
+    ) -> StoreResult<Vec<TransferQuarantineItem>> {
+        let conn = self.conn()?;
+        let mut out = Vec::new();
+        match (from_ts, to_ts) {
+            (Some(f), Some(t)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT data FROM transfer_quarantine
+                     WHERE created_at >= ?1 AND created_at <= ?2
+                     ORDER BY created_at ASC",
+                )?;
+                let rows = stmt.query_map(params![f, t], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+            }
+            (Some(f), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT data FROM transfer_quarantine
+                     WHERE created_at >= ?1
+                     ORDER BY created_at ASC",
+                )?;
+                let rows = stmt.query_map(params![f], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+            }
+            (None, Some(t)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT data FROM transfer_quarantine
+                     WHERE created_at <= ?1
+                     ORDER BY created_at ASC",
+                )?;
+                let rows = stmt.query_map(params![t], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT data FROM transfer_quarantine ORDER BY created_at ASC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Look up the local Gantry username bound to an external OIDC `(provider_id, issuer, subject)` tuple.
+    pub fn get_oidc_identity(
+        &self,
+        provider_id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> StoreResult<Option<String>> {
+        let conn = self.conn()?;
+        let uname: Option<String> = conn
+            .query_row(
+                "SELECT username FROM oidc_identities
+                 WHERE provider_id = ?1 AND issuer = ?2 AND subject = ?3",
+                params![provider_id, issuer, subject],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(uname)
+    }
+
+    /// Bind an external OIDC `(provider_id, issuer, subject)` identity to a Gantry username.
+    pub fn put_oidc_identity(
+        &self,
+        provider_id: &str,
+        issuer: &str,
+        subject: &str,
+        username: &str,
+    ) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO oidc_identities (provider_id, issuer, subject, username, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(provider_id, issuer, subject) DO NOTHING",
+            params![provider_id, issuer, subject, username, fmt_dt(Utc::now())],
+        )?;
+        Ok(())
+    }
     /// inside an IMMEDIATE SQLite transaction (Council H4: prevents concurrent approve/reject
     /// races and expiry clobbering). Returns `Ok(true)` if the row transitioned, `Ok(false)` if
     /// the status no longer matched `expected_status`.
@@ -5778,11 +5899,13 @@ impl Datastore {
         Ok(AuditLogEntry {
             id,
             ts,
+            ts_raw: ts_str,
             actor: actor.to_string(),
             action: action.to_string(),
             target: target.to_string(),
             outcome: outcome.to_string(),
             detail,
+            detail_json_raw: detail_json,
             prev_hash,
             entry_hash,
         })
@@ -7240,18 +7363,21 @@ fn row_to_audit_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry
     Ok(AuditLogEntry {
         id: row.get(0)?,
         ts,
+        ts_raw: ts_s,
         actor: row.get(2)?,
         action: row.get(3)?,
         target: row.get(4)?,
         outcome: row.get(5)?,
         detail,
+        detail_json_raw: detail_s,
         prev_hash: row.get::<_, String>(7).unwrap_or_default(),
         entry_hash: row.get::<_, String>(8).unwrap_or_default(),
     })
 }
 
-/// Idempotently add `prev_hash` and `entry_hash` to `audit_log`, backfill any legacy unchained rows
-/// in ascending `id` order, and install SQLite immutability triggers rejecting `UPDATE` and `DELETE`.
+/// Idempotently add `prev_hash` and `entry_hash` to `audit_log`, backfill ONLY a legacy
+/// unchained database where NO chained rows exist yet (preventing chain-laundering of tampered
+/// databases on restart), and install SQLite immutability triggers rejecting `UPDATE` and `DELETE`.
 fn migrate_audit_log_hash_chain(conn: &mut rusqlite::Connection) -> StoreResult<()> {
     let mut existing_cols = std::collections::HashSet::new();
     {
@@ -7274,12 +7400,20 @@ fn migrate_audit_log_hash_chain(conn: &mut rusqlite::Connection) -> StoreResult<
         )?;
     }
 
+    let chained_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE entry_hash != '' AND prev_hash != ''",
+        [],
+        |r| r.get(0),
+    )?;
     let unchained_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM audit_log WHERE entry_hash = '' OR prev_hash = ''",
         [],
         |r| r.get(0),
     )?;
-    if unchained_count > 0 {
+    // Council H2/H6: ONLY migrate when zero chained rows exist (true legacy pre-hash-chain DB).
+    // If chained rows already exist and an attacker injected an unchained row, NEVER drop triggers
+    // or re-hash existing rows — let `verify_audit_chain()` report the exact tamper point!
+    if unchained_count > 0 && chained_count == 0 {
         conn.execute_batch(
             "DROP TRIGGER IF EXISTS trg_audit_log_no_update;
              DROP TRIGGER IF EXISTS trg_audit_log_no_delete;",
@@ -7792,6 +7926,15 @@ CREATE TABLE IF NOT EXISTS audit_log (
     prev_hash TEXT NOT NULL DEFAULT '',
     entry_hash TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS oidc_identities (
+    provider_id TEXT NOT NULL,
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    username TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (provider_id, issuer, subject)
+);
+CREATE INDEX IF NOT EXISTS idx_oidc_identities_username ON oidc_identities(username);
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);
 CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor);
