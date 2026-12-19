@@ -13,6 +13,7 @@ use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -35,8 +36,10 @@ impl std::fmt::Debug for AgencySigningKey {
 impl AgencySigningKey {
     /// Generate a fresh cryptographically random Ed25519 keypair.
     pub fn generate() -> Result<Self> {
-        let signing = SigningKey::generate(&mut OsRng);
-        Self::from_signing_key(signing)
+        // ed25519-dalek 3 uses rand_core 0.10; seed from the workspace OS CSPRNG directly.
+        let mut seed = zeroize::Zeroizing::new([0u8; ed25519_dalek::SECRET_KEY_LENGTH]);
+        OsRng.fill_bytes(seed.as_mut());
+        Self::from_signing_key(SigningKey::from_bytes(&seed))
     }
 
     fn from_signing_key(signing: SigningKey) -> Result<Self> {

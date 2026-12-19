@@ -30,6 +30,7 @@ hex = { workspace = true }
 base64 = { workspace = true }
 rand = { workspace = true }
 ed25519-dalek = { workspace = true }
+zeroize = { workspace = true }
 quick-xml = { workspace = true }
 zip = { workspace = true }
 lopdf = { workspace = true }

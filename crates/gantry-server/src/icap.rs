@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem};
 use gantry_store::Storage;
+use rustls_pki_types::pem::{Error as PemError, PemObject};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -103,8 +105,7 @@ pub fn load_icap_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Resu
             cert_path.display()
         )
     })?;
-    let mut cert_reader = std::io::BufReader::new(cert_file);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(cert_file)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| anyhow::anyhow!("Invalid PEM certificate in '{}': {e}", cert_path.display()))?;
     if certs.is_empty() {
@@ -117,10 +118,12 @@ pub fn load_icap_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Resu
             key_path.display()
         )
     })?;
-    let mut key_reader = std::io::BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| anyhow::anyhow!("Invalid PEM private key in '{}': {e}", key_path.display()))?
-        .ok_or_else(|| anyhow::anyhow!("No private key found in '{}'", key_path.display()))?;
+    let key = PrivateKeyDer::from_pem_reader(key_file).map_err(|e| match e {
+        PemError::NoItemsFound => {
+            anyhow::anyhow!("No private key found in '{}'", key_path.display())
+        }
+        e => anyhow::anyhow!("Invalid PEM private key in '{}': {e}", key_path.display()),
+    })?;
 
     let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
     let server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(provider))
@@ -2138,4 +2141,63 @@ fn sanitize_header_value(raw: &str) -> String {
     raw.chars()
         .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_icap_tls_acceptor;
+    use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
+    use ed25519_dalek::pkcs8::EncodePrivateKey;
+    use ed25519_dalek::SigningKey;
+
+    /// Self-signed Ed25519 test certificate for the fixed seed `[7u8; 32]` (CN=gantry-icaps-test).
+    const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBLTCB4KADAgECAhR9Id/nq2o0i/XHyz+GtLjmy1r+1zAFBgMrZXAwHDEaMBgG
+A1UEAwwRZ2FudHJ5LWljYXBzLXRlc3QwIBcNMjYxMjE5MTkyMzU3WhgPMjEyNjEx
+MjUxOTIzNTdaMBwxGjAYBgNVBAMMEWdhbnRyeS1pY2Fwcy10ZXN0MCowBQYDK2Vw
+AyEA6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iyjMjAwMB0GA1UdDgQW
+BBRMXs5AI6A0HuKs/8xNFxVKhU8C5TAPBgNVHRMBAf8EBTADAQH/MAUGAytlcANB
+AIUOUOLwbKLYHo+7gQfj6wXZfPKJocCgiGozJ2MObD/OoM1jGyWf4nyQzHR5EjMu
+MNGVdij9Mo+/WDPuSlPs6Aw=
+-----END CERTIFICATE-----
+";
+
+    fn test_key_pem() -> String {
+        SigningKey::from_bytes(&[7u8; 32])
+            .to_pkcs8_pem(LineEnding::LF)
+            .expect("pkcs8 pem")
+            .to_string()
+    }
+
+    fn write(dir: &tempfile::TempDir, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).expect("write test pem");
+        path
+    }
+
+    #[test]
+    fn loads_pem_cert_chain_and_pkcs8_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = write(&dir, "cert.pem", TEST_CERT_PEM);
+        let key = write(&dir, "key.pem", &test_key_pem());
+        load_icap_tls_acceptor(&cert, &key).expect("valid ICAPS TLS material");
+    }
+
+    #[test]
+    fn rejects_cert_file_without_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = write(&dir, "cert.pem", "not a pem file\n");
+        let key = write(&dir, "key.pem", &test_key_pem());
+        let err = load_icap_tls_acceptor(&cert, &key).err().expect("must fail");
+        assert!(err.to_string().contains("No PEM certificates found"), "{err}");
+    }
+
+    #[test]
+    fn rejects_key_file_without_private_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = write(&dir, "cert.pem", TEST_CERT_PEM);
+        let key = write(&dir, "key.pem", TEST_CERT_PEM);
+        let err = load_icap_tls_acceptor(&cert, &key).err().expect("must fail");
+        assert!(err.to_string().contains("No private key found"), "{err}");
+    }
 }

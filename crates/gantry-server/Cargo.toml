@@ -47,7 +47,7 @@ rand = { workspace = true }
 jsonwebtoken = { workspace = true }
 ed25519-dalek = { workspace = true }
 tokio-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
 reqwest = { workspace = true }
 zip = { workspace = true }
 flate2 = { workspace = true }
