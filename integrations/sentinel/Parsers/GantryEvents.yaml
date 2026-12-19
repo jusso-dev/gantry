@@ -1,0 +1,62 @@
+id: gantry-events-parser-v1
+Function:
+  Title: Gantry Cross-Domain, CDR & Malware Triage Parser
+  Version: '1.0.0'
+  LastUpdated: '2026-12-19'
+Category: Microsoft Sentinel Parser
+FunctionName: GantryEvents
+FunctionAlias: GantryEvents
+FunctionQuery: |
+  GantryEvents_CL
+  | extend
+      EventVendor = "Gantry",
+      EventProduct = "Gantry Cross-Domain CDR Gateway",
+      EventType = coalesce(EventType, Action, "unknown"),
+      Severity = coalesce(Severity, "Medium"),
+      Actor = coalesce(Actor, "system"),
+      Outcome = coalesce(Outcome, Verdict, "unknown"),
+      FileName = coalesce(FileName, ""),
+      FileSha256 = tolower(coalesce(FileSha256, "")),
+      OutputSha256 = tolower(coalesce(OutputSha256, "")),
+      ThreatScore = toint(coalesce(ThreatScore, 0)),
+      CdrOutcome = coalesce(CdrOutcome, ""),
+      TransferId = coalesce(TransferId, ""),
+      SourceDomain = coalesce(SourceDomain, ""),
+      TargetDomain = coalesce(TargetDomain, ""),
+      SourceClassification = coalesce(SourceClassification, ""),
+      TargetClassification = coalesce(TargetClassification, ""),
+      HighestDetectedMarking = coalesce(HighestDetectedMarking, ""),
+      Direction = coalesce(Direction, ""),
+      PolicyName = coalesce(PolicyName, ""),
+      DiodeChannel = coalesce(DiodeChannel, ""),
+      DiodeSequence = tolong(coalesce(DiodeSequence, 0))
+  | project
+      TimeGenerated,
+      EventVendor,
+      EventProduct,
+      EventType,
+      Severity,
+      Actor,
+      Action,
+      Outcome,
+      SubmissionId,
+      TransferId,
+      FileName,
+      FileSha256,
+      OutputSha256,
+      FileType,
+      Verdict,
+      ThreatScore,
+      CdrOutcome,
+      PolicyName,
+      SourceDomain,
+      TargetDomain,
+      SourceClassification,
+      TargetClassification,
+      HighestDetectedMarking,
+      Direction,
+      Reasons,
+      Approvers,
+      DiodeChannel,
+      DiodeSequence,
+      Details

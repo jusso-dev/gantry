@@ -53,6 +53,26 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_ICAP_POLICY", default_value = "default")]
     pub icap_policy: String,
 
+    /// Optional PEM certificate chain path to enable ICAPS (ICAP over TLS, e.g. port 11344).
+    #[arg(long, env = "GANTRY_ICAP_TLS_CERT")]
+    pub icap_tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key path paired with `--icap-tls-cert` for ICAPS (ICAP over TLS).
+    #[arg(long, env = "GANTRY_ICAP_TLS_KEY")]
+    pub icap_tls_key: Option<PathBuf>,
+
+    /// Optional socket address to bind the native SMTP Email Gateway relay (e.g. `0.0.0.0:2525`).
+    #[arg(long, env = "GANTRY_SMTP_BIND")]
+    pub smtp_bind: Option<String>,
+
+    /// Upstream SMTP smart host (`host:port`, e.g. Exchange relay) to forward clean/rebuilt emails to.
+    #[arg(long, env = "GANTRY_SMTP_UPSTREAM")]
+    pub smtp_upstream: Option<String>,
+
+    /// Directional policy applied by the native SMTP Email Gateway (default: `external-exchange`).
+    #[arg(long, env = "GANTRY_SMTP_POLICY", default_value = "external-exchange")]
+    pub smtp_policy: String,
+
     /// Optional comma-separated list of allowed CORS origins (empty = same-origin only).
     #[arg(long, env = "GANTRY_CORS_ORIGINS")]
     pub cors_origins: Option<String>,

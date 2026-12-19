@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod auth;
 pub mod cdr_sandbox;
 pub mod config;
@@ -7,6 +9,7 @@ pub mod icap;
 pub mod response;
 pub mod routes;
 pub mod seccomp;
+pub mod smtp_gateway;
 pub mod state;
 pub mod static_files;
 
@@ -28,7 +31,13 @@ use tower_http::normalize_path::NormalizePath;
 use tower_http::trace::TraceLayer;
 
 pub use config::ServerConfig;
-pub use icap::{serve_icap, serve_icap_with_sandbox, IcapMetrics, IcapStatus};
+pub use icap::{
+    load_icap_tls_acceptor, serve_icap, serve_icap_with_sandbox, serve_icap_with_tls, IcapMetrics,
+    IcapStatus, IcapTlsConfig,
+};
+pub use smtp_gateway::{
+    serve_smtp_gateway, SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus,
+};
 pub use state::{AppState, IcapRuntimeConfig};
 
 /// Maximum accepted HTTP request body / multipart upload size (100 MiB) on file-upload routes.

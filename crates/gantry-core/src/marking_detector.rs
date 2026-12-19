@@ -375,15 +375,19 @@ fn extract_any_file(
 fn decode_text_utf8_or_utf16(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         return String::from_utf16_lossy(&u16s);
     }
     if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         return String::from_utf16_lossy(&u16s);
     }
@@ -656,7 +660,7 @@ fn extract_pdf_text_operators(stream_text: &str) -> String {
             if i < chars.len() && chars[i] == '>' {
                 i += 1;
             }
-            if hex_str.len() >= 2 && hex_str.len() % 2 == 0 {
+            if hex_str.len() >= 2 && hex_str.len().is_multiple_of(2) {
                 if let Ok(raw_bytes) = hex::decode(&hex_str) {
                     let decoded = decode_text_utf8_or_utf16(&raw_bytes);
                     let printable: String = decoded

@@ -464,6 +464,10 @@ pub enum ConnectorKind {
     #[default]
     WatchedFolder,
     ScheduledPull,
+    Sftp,
+    Smb,
+    S3,
+    Sharepoint,
 }
 
 impl ConnectorKind {
@@ -472,6 +476,10 @@ impl ConnectorKind {
         match self {
             ConnectorKind::WatchedFolder => "watched_folder",
             ConnectorKind::ScheduledPull => "scheduled_pull",
+            ConnectorKind::Sftp => "sftp",
+            ConnectorKind::Smb => "smb",
+            ConnectorKind::S3 => "s3",
+            ConnectorKind::Sharepoint => "sharepoint",
         }
     }
 }
@@ -482,7 +490,51 @@ impl fmt::Display for ConnectorKind {
     }
 }
 
-/// Configuration and runtime counters for a confined watched-folder or scheduled transfer connector.
+/// Remote endpoint configuration for native MFT connectors (`sftp`, `smb`, `s3`, `sharepoint`).
+/// Secrets are referenced ONLY by environment variable name under `GANTRY_MFT_*` and are never
+/// stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MftEndpointConfig {
+    /// Endpoint URL or hostname (e.g. `sftp.partner.gov.au`, `https://s3.ap-southeast-2.amazonaws.com`,
+    /// `//fileserver.internal/drop`, or `https://graph.microsoft.com`).
+    #[serde(default)]
+    pub endpoint: String,
+    /// Optional TCP port (e.g. `22` for SFTP, `445` for SMB).
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Username, access key ID, or Entra ID client ID (non-secret identifier).
+    #[serde(default)]
+    pub username_or_client_id: Option<String>,
+    /// Environment variable name (`GANTRY_MFT_*`) holding the password, S3 secret key, or Graph client secret.
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    /// Optional SSH private key path (for SFTP) or known_hosts path.
+    #[serde(default)]
+    pub ssh_identity_file: Option<String>,
+    /// Optional SSH `known_hosts` file for strict host-key verification.
+    #[serde(default)]
+    pub ssh_known_hosts_file: Option<String>,
+    /// S3 bucket name, SMB share name, or SharePoint/Graph drive ID.
+    #[serde(default)]
+    pub bucket_or_drive: Option<String>,
+    /// S3 region (e.g. `ap-southeast-2`) or Microsoft Entra ID tenant ID (for SharePoint).
+    #[serde(default)]
+    pub region_or_tenant: Option<String>,
+    /// Remote inbound folder / object key prefix to pull from.
+    #[serde(default)]
+    pub remote_inbound_path: String,
+    /// Optional remote outbound folder / object key prefix to push cleaned files into.
+    #[serde(default)]
+    pub remote_outbound_path: Option<String>,
+    /// Optional OAuth2 token endpoint override (defaults to Microsoft Entra ID v2 token URL for SharePoint).
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    /// Optional cron/schedule description (e.g. `"*/5 * * * *"`). Execution interval is governed by `poll_interval_secs`.
+    #[serde(default)]
+    pub schedule_hint: Option<String>,
+}
+
+/// Configuration and runtime counters for a confined watched-folder or native MFT transfer connector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferConnector {
     pub id: String,
@@ -494,6 +546,8 @@ pub struct TransferConnector {
     pub watch_subdir: String,
     pub output_subdir: String,
     pub quarantine_subdir: String,
+    #[serde(default)]
+    pub mft_config: Option<MftEndpointConfig>,
     #[serde(default = "default_policy_name")]
     pub profile_name: String,
     #[serde(default = "default_directional_policy_name")]

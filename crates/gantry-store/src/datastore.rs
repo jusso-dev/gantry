@@ -158,6 +158,29 @@ pub struct AuditChainVerification {
     pub error: Option<String>,
 }
 
+/// Persisted monotonic sequence state for a one-way data diode channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiodeChannelState {
+    pub channel_id: String,
+    pub direction: String,
+    pub last_sequence: u64,
+    pub duplicate_count: u64,
+    pub missing_sequences: Vec<u64>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Outcome of recording an incoming high-side diode bundle sequence number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiodeSequenceCheck {
+    pub channel_id: String,
+    pub sequence_number: u64,
+    pub accepted: bool,
+    pub duplicate: bool,
+    pub previous_highest: u64,
+    pub new_missing_sequences: Vec<u64>,
+    pub outstanding_missing_sequences: Vec<u64>,
+}
+
 /// Append-only, hash-chained security audit log entry (`GET /api/v4/system/audit/`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditLogEntry {
@@ -4583,6 +4606,152 @@ impl Datastore {
         )?;
         Ok(())
     }
+
+    /// Atomically allocate the next monotonic outbound sequence number (`>= 1`) for a diode channel.
+    pub fn next_diode_send_sequence(&self, channel_id: &str) -> StoreResult<u64> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = fmt_dt(Utc::now());
+        tx.execute(
+            "INSERT INTO diode_channels (channel_id, direction, last_sequence, duplicate_count, missing_json, seen_json, updated_at)
+             VALUES (?1, 'send', 0, 0, '[]', '[]', ?2)
+             ON CONFLICT(channel_id) DO NOTHING",
+            params![channel_id, now],
+        )?;
+        let cur: i64 = tx.query_row(
+            "SELECT last_sequence FROM diode_channels WHERE channel_id = ?1",
+            params![channel_id],
+            |r| r.get(0),
+        )?;
+        let next = (cur.max(0) as u64).saturating_add(1);
+        tx.execute(
+            "UPDATE diode_channels SET last_sequence = ?1, updated_at = ?2 WHERE channel_id = ?3",
+            params![next as i64, now, channel_id],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    /// Atomically record an incoming high-side diode bundle sequence number, detecting duplicates
+    /// (replay rejection) and missing sequence gaps.
+    pub fn record_diode_receive_sequence(
+        &self,
+        channel_id: &str,
+        sequence_number: u64,
+    ) -> StoreResult<DiodeSequenceCheck> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = fmt_dt(Utc::now());
+        tx.execute(
+            "INSERT INTO diode_channels (channel_id, direction, last_sequence, duplicate_count, missing_json, seen_json, updated_at)
+             VALUES (?1, 'receive', 0, 0, '[]', '[]', ?2)
+             ON CONFLICT(channel_id) DO NOTHING",
+            params![channel_id, now],
+        )?;
+        let (last_seq_i64, dup_count_i64, missing_json, seen_json): (i64, i64, String, String) = tx
+            .query_row(
+                "SELECT last_sequence, duplicate_count, missing_json, seen_json
+                 FROM diode_channels WHERE channel_id = ?1",
+                params![channel_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let last_seq = last_seq_i64.max(0) as u64;
+        let mut dup_count = dup_count_i64.max(0) as u64;
+        let mut missing: Vec<u64> = serde_json::from_str(&missing_json).unwrap_or_default();
+        let mut seen: Vec<u64> = serde_json::from_str(&seen_json).unwrap_or_default();
+
+        if seen.contains(&sequence_number)
+            || (sequence_number <= last_seq && !missing.contains(&sequence_number))
+        {
+            dup_count = dup_count.saturating_add(1);
+            tx.execute(
+                "UPDATE diode_channels SET duplicate_count = ?1, updated_at = ?2 WHERE channel_id = ?3",
+                params![dup_count as i64, now, channel_id],
+            )?;
+            tx.commit()?;
+            return Ok(DiodeSequenceCheck {
+                channel_id: channel_id.to_string(),
+                sequence_number,
+                accepted: false,
+                duplicate: true,
+                previous_highest: last_seq,
+                new_missing_sequences: Vec::new(),
+                outstanding_missing_sequences: missing,
+            });
+        }
+
+        let mut newly_missing = Vec::new();
+        let new_highest = if sequence_number > last_seq {
+            if last_seq > 0 && sequence_number > last_seq + 1 {
+                // Bound gap recording to 1024 entries to avoid memory exhaustion on huge jumps
+                let cap_end = sequence_number.min(last_seq.saturating_add(1025));
+                for gap in (last_seq + 1)..cap_end {
+                    newly_missing.push(gap);
+                    if missing.len() < 4096 && !missing.contains(&gap) {
+                        missing.push(gap);
+                    }
+                }
+            }
+            sequence_number
+        } else {
+            // Out-of-order arrival filling a previously missing slot
+            missing.retain(|&m| m != sequence_number);
+            last_seq
+        };
+
+        seen.push(sequence_number);
+        if seen.len() > 2048 {
+            let drain_count = seen.len() - 2048;
+            seen.drain(0..drain_count);
+        }
+
+        tx.execute(
+            "UPDATE diode_channels
+             SET last_sequence = ?1, missing_json = ?2, seen_json = ?3, updated_at = ?4
+             WHERE channel_id = ?5",
+            params![
+                new_highest as i64,
+                serde_json::to_string(&missing)?,
+                serde_json::to_string(&seen)?,
+                now,
+                channel_id
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(DiodeSequenceCheck {
+            channel_id: channel_id.to_string(),
+            sequence_number,
+            accepted: true,
+            duplicate: false,
+            previous_highest: last_seq,
+            new_missing_sequences: newly_missing,
+            outstanding_missing_sequences: missing,
+        })
+    }
+
+    /// List persisted diode channels and their sequence state.
+    pub fn list_diode_channels(&self) -> StoreResult<Vec<DiodeChannelState>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT channel_id, direction, last_sequence, duplicate_count, missing_json, updated_at
+             FROM diode_channels ORDER BY channel_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let missing_s: String = r.get(4)?;
+                Ok(DiodeChannelState {
+                    channel_id: r.get(0)?,
+                    direction: r.get(1)?,
+                    last_sequence: r.get::<_, i64>(2)?.max(0) as u64,
+                    duplicate_count: r.get::<_, i64>(3)?.max(0) as u64,
+                    missing_sequences: serde_json::from_str(&missing_s).unwrap_or_default(),
+                    updated_at: parse_dt(&r.get::<_, String>(5)?).unwrap_or_else(|_| Utc::now()),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
     /// inside an IMMEDIATE SQLite transaction (Council H4: prevents concurrent approve/reject
     /// races and expiry clobbering). Returns `Ok(true)` if the row transitioned, `Ok(false)` if
     /// the status no longer matched `expected_status`.
@@ -7935,6 +8104,16 @@ CREATE TABLE IF NOT EXISTS oidc_identities (
     PRIMARY KEY (provider_id, issuer, subject)
 );
 CREATE INDEX IF NOT EXISTS idx_oidc_identities_username ON oidc_identities(username);
+
+CREATE TABLE IF NOT EXISTS diode_channels (
+    channel_id TEXT PRIMARY KEY,
+    direction TEXT NOT NULL,
+    last_sequence INTEGER NOT NULL DEFAULT 0,
+    duplicate_count INTEGER NOT NULL DEFAULT 0,
+    missing_json TEXT NOT NULL DEFAULT '[]',
+    seen_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);
 CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor);

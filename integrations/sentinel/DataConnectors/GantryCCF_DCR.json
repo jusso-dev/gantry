@@ -1,0 +1,167 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "title": "Gantry Cross-Domain & CDR Push Connector (CCF / Logs Ingestion API)",
+    "description": "Provisions the GantryEvents_CL custom table, Data Collection Endpoint (DCE), and Data Collection Rule (DCR) for ingesting Gantry CDR, malware, cross-domain transfer, diode, and audit telemetry into Microsoft Sentinel."
+  },
+  "parameters": {
+    "workspaceName": {
+      "type": "string",
+      "metadata": {
+        "description": "Target Microsoft Sentinel Log Analytics Workspace name."
+      }
+    },
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region (e.g. australiaeast, australiacentral)."
+      }
+    },
+    "dceName": {
+      "type": "string",
+      "defaultValue": "dce-gantry-sentinel",
+      "metadata": {
+        "description": "Data Collection Endpoint name."
+      }
+    },
+    "dcrName": {
+      "type": "string",
+      "defaultValue": "dcr-gantry-events",
+      "metadata": {
+        "description": "Data Collection Rule name."
+      }
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.OperationalInsights/workspaces/tables",
+      "apiVersion": "2022-10-01",
+      "name": "[format('{0}/GantryEvents_CL', parameters('workspaceName'))]",
+      "properties": {
+        "plan": "Analytics",
+        "schema": {
+          "name": "GantryEvents_CL",
+          "columns": [
+            { "name": "TimeGenerated", "type": "datetime" },
+            { "name": "EventType", "type": "string" },
+            { "name": "Severity", "type": "string" },
+            { "name": "Actor", "type": "string" },
+            { "name": "Action", "type": "string" },
+            { "name": "Outcome", "type": "string" },
+            { "name": "SubmissionId", "type": "string" },
+            { "name": "TransferId", "type": "string" },
+            { "name": "FileName", "type": "string" },
+            { "name": "FileSha256", "type": "string" },
+            { "name": "OutputSha256", "type": "string" },
+            { "name": "FileType", "type": "string" },
+            { "name": "Verdict", "type": "string" },
+            { "name": "ThreatScore", "type": "int" },
+            { "name": "CdrOutcome", "type": "string" },
+            { "name": "PolicyName", "type": "string" },
+            { "name": "SourceDomain", "type": "string" },
+            { "name": "TargetDomain", "type": "string" },
+            { "name": "SourceClassification", "type": "string" },
+            { "name": "TargetClassification", "type": "string" },
+            { "name": "HighestDetectedMarking", "type": "string" },
+            { "name": "Direction", "type": "string" },
+            { "name": "Reasons", "type": "dynamic" },
+            { "name": "Approvers", "type": "dynamic" },
+            { "name": "DiodeChannel", "type": "string" },
+            { "name": "DiodeSequence", "type": "long" },
+            { "name": "Details", "type": "dynamic" }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Insights/dataCollectionEndpoints",
+      "apiVersion": "2022-06-01",
+      "name": "[parameters('dceName')]",
+      "location": "[parameters('location')]",
+      "kind": "Linux",
+      "properties": {
+        "networkAcls": {
+          "publicNetworkAccess": "Enabled"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Insights/dataCollectionRules",
+      "apiVersion": "2022-06-01",
+      "name": "[parameters('dcrName')]",
+      "location": "[parameters('location')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces/tables', parameters('workspaceName'), 'GantryEvents_CL')]",
+        "[resourceId('Microsoft.Insights/dataCollectionEndpoints', parameters('dceName'))]"
+      ],
+      "properties": {
+        "dataCollectionEndpointId": "[resourceId('Microsoft.Insights/dataCollectionEndpoints', parameters('dceName'))]",
+        "streamDeclarations": {
+          "Custom-GantryEvents_CL": {
+            "columns": [
+              { "name": "TimeGenerated", "type": "datetime" },
+              { "name": "EventType", "type": "string" },
+              { "name": "Severity", "type": "string" },
+              { "name": "Actor", "type": "string" },
+              { "name": "Action", "type": "string" },
+              { "name": "Outcome", "type": "string" },
+              { "name": "SubmissionId", "type": "string" },
+              { "name": "TransferId", "type": "string" },
+              { "name": "FileName", "type": "string" },
+              { "name": "FileSha256", "type": "string" },
+              { "name": "OutputSha256", "type": "string" },
+              { "name": "FileType", "type": "string" },
+              { "name": "Verdict", "type": "string" },
+              { "name": "ThreatScore", "type": "int" },
+              { "name": "CdrOutcome", "type": "string" },
+              { "name": "PolicyName", "type": "string" },
+              { "name": "SourceDomain", "type": "string" },
+              { "name": "TargetDomain", "type": "string" },
+              { "name": "SourceClassification", "type": "string" },
+              { "name": "TargetClassification", "type": "string" },
+              { "name": "HighestDetectedMarking", "type": "string" },
+              { "name": "Direction", "type": "string" },
+              { "name": "Reasons", "type": "dynamic" },
+              { "name": "Approvers", "type": "dynamic" },
+              { "name": "DiodeChannel", "type": "string" },
+              { "name": "DiodeSequence", "type": "long" },
+              { "name": "Details", "type": "dynamic" }
+            ]
+          }
+        },
+        "destinations": {
+          "logAnalytics": [
+            {
+              "workspaceResourceId": "[resourceId('Microsoft.OperationalInsights/workspaces', parameters('workspaceName'))]",
+              "name": "sentinelWorkspace"
+            }
+          ]
+        },
+        "dataFlows": [
+          {
+            "streams": ["Custom-GantryEvents_CL"],
+            "destinations": ["sentinelWorkspace"],
+            "transformKql": "source | extend TimeGenerated = iff(isempty(TimeGenerated), now(), TimeGenerated)",
+            "outputStream": "Custom-GantryEvents_CL"
+          }
+        ]
+      }
+    }
+  ],
+  "outputs": {
+    "dceLogsIngestionEndpoint": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Insights/dataCollectionEndpoints', parameters('dceName'))).logsIngestion.endpoint]"
+    },
+    "dcrImmutableId": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Insights/dataCollectionRules', parameters('dcrName'))).immutableId]"
+    },
+    "streamName": {
+      "type": "string",
+      "value": "Custom-GantryEvents_CL"
+    }
+  }
+}

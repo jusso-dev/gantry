@@ -1,0 +1,90 @@
+rules:
+  - id: gantry-rule-marking-mismatch-001
+    name: Gantry - Protective Marking or MIP Sensitivity Label Mismatch (ISM-1965)
+    description: Detects attempts to transfer files containing higher internal protective markings, MIP sensitivity labels, or blocked caveats (AUSTEO/AGAO/REL TO) than the target domain classification.
+    severity: High
+    queryFrequency: 5m
+    queryPeriod: 15m
+    triggerOperator: gt
+    triggerThreshold: 0
+    tactics:
+      - Exfiltration
+      - Collection
+    techniques:
+      - T1048
+    query: |
+      GantryEvents
+      | where Reasons has_any ("marking_mismatch", "mip_label_mismatch", "caveat_blocked", "rms_protected")
+      | project TimeGenerated, Actor, TransferId, FileName, SourceDomain, TargetDomain, SourceClassification, HighestDetectedMarking, TargetClassification, Reasons
+
+  - id: gantry-rule-sod-bypass-002
+    name: Gantry - Separation of Duties Self-Approval Attempt (ISM-1294)
+    description: Alerts when a transfer submitter or sponsor attempts to review or approve their own cross-domain transfer.
+    severity: High
+    queryFrequency: 5m
+    queryPeriod: 15m
+    triggerOperator: gt
+    triggerThreshold: 0
+    tactics:
+      - DefenseEvasion
+      - PrivilegeEscalation
+    techniques:
+      - T1078
+    query: |
+      GantryEvents
+      | where Action == "transfer.sod_blocked"
+      | project TimeGenerated, Actor, TransferId, Outcome, Details
+
+  - id: gantry-rule-malware-cdr-disallowed-003
+    name: Gantry - Malicious File or Disallowed Active Content Blocked (ISM-1293)
+    description: Alerts when Gantry detects high-score malware, YARA hits, or disallowed CDR payloads across HTTP, ICAP, SMTP, or MFT connectors.
+    severity: High
+    queryFrequency: 5m
+    queryPeriod: 15m
+    triggerOperator: gt
+    triggerThreshold: 0
+    tactics:
+      - InitialAccess
+      - Execution
+    techniques:
+      - T1566.001
+    query: |
+      GantryEvents
+      | where Verdict == "malicious" or ThreatScore >= 500 or CdrOutcome == "disallowed" or Reasons has_any ("threat_score_exceeded", "cdr_disallowed")
+      | project TimeGenerated, Actor, SubmissionId, TransferId, FileName, FileSha256, ThreatScore, Verdict, CdrOutcome, PolicyName
+
+  - id: gantry-rule-diode-sequence-anomaly-004
+    name: Gantry - Hardware Diode Sequence Gap, Replay, or Signature Failure (ISM-0660)
+    description: Detects cryptographic verification failures, replayed sequence numbers, or missing bundle gaps on high-side data diode ingest.
+    severity: High
+    queryFrequency: 5m
+    queryPeriod: 15m
+    triggerOperator: gt
+    triggerThreshold: 0
+    tactics:
+      - Impact
+      - DefenseEvasion
+    techniques:
+      - T1565
+    query: |
+      GantryEvents
+      | where Action == "diode.ingest"
+      | where Outcome in ("rejected_signature", "rejected_duplicate", "held_pass2") or array_length(Details.missing_sequences) > 0
+      | project TimeGenerated, DiodeChannel, DiodeSequence, Outcome, Details
+
+  - id: gantry-rule-audit-tamper-005
+    name: Gantry - Tamper-Evident Audit Log Chain Verification Failure
+    description: Critical alert if Gantry reports a broken SHA-256 hash chain in its immutable security audit log.
+    severity: High
+    queryFrequency: 5m
+    queryPeriod: 15m
+    triggerOperator: gt
+    triggerThreshold: 0
+    tactics:
+      - DefenseEvasion
+    techniques:
+      - T1070
+    query: |
+      GantryEvents
+      | where Action == "system.audit.export" and Details.chain_valid == false
+      | project TimeGenerated, Actor, Action, Outcome, Details

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,9 +10,10 @@ use gantry_store::Storage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::MAX_BODY_SIZE_BYTES;
@@ -86,6 +88,50 @@ where
     serve_icap_with_sandbox(listener, storage, metrics, default_policy, false, shutdown).await
 }
 
+/// TLS certificate & private key paths for ICAPS (ICAP over TLS, RFC 3507 / port 11344).
+#[derive(Debug, Clone)]
+pub struct IcapTlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+/// Load a PEM certificate chain and private key into a `tokio_rustls::TlsAcceptor` for ICAPS.
+pub fn load_icap_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<TlsAcceptor> {
+    let cert_file = std::fs::File::open(cert_path).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed opening ICAPS TLS cert '{}': {e}",
+            cert_path.display()
+        )
+    })?;
+    let mut cert_reader = std::io::BufReader::new(cert_file);
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("Invalid PEM certificate in '{}': {e}", cert_path.display()))?;
+    if certs.is_empty() {
+        anyhow::bail!("No PEM certificates found in '{}'", cert_path.display());
+    }
+
+    let key_file = std::fs::File::open(key_path).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed opening ICAPS TLS private key '{}': {e}",
+            key_path.display()
+        )
+    })?;
+    let mut key_reader = std::io::BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| anyhow::anyhow!("Invalid PEM private key in '{}': {e}", key_path.display()))?
+        .ok_or_else(|| anyhow::anyhow!("No private key found in '{}'", key_path.display()))?;
+
+    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    let server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("Failed configuring TLS protocol versions: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| anyhow::anyhow!("Failed building ICAPS rustls ServerConfig: {e}"))?;
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
 /// Start the pure-Rust RFC 3507 ICAP CDR server with configurable out-of-process CDR worker isolation.
 pub async fn serve_icap_with_sandbox<F>(
     listener: TcpListener,
@@ -98,16 +144,43 @@ pub async fn serve_icap_with_sandbox<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_icap_with_tls(
+        listener,
+        storage,
+        metrics,
+        default_policy,
+        cdr_sandbox,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Start the pure-Rust RFC 3507 ICAP / ICAPS (TLS) CDR server on `listener` until `shutdown` resolves.
+pub async fn serve_icap_with_tls<F>(
+    listener: TcpListener,
+    storage: Arc<Storage>,
+    metrics: Arc<IcapMetrics>,
+    default_policy: String,
+    cdr_sandbox: bool,
+    tls_acceptor: Option<TlsAcceptor>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let local_addr = listener.local_addr()?;
     let semaphore = Arc::new(Semaphore::new(ICAP_MAX_CONNECTIONS));
     let default_policy = Arc::new(default_policy);
+    let tls_enabled = tls_acceptor.is_some();
 
     info!(
         bind = %local_addr,
         default_policy = %default_policy,
         cdr_sandbox,
+        tls = tls_enabled,
         max_connections = ICAP_MAX_CONNECTIONS,
-        "Gantry RFC 3507 ICAP CDR server listening"
+        "Gantry RFC 3507 ICAP/ICAPS CDR server listening"
     );
 
     tokio::pin!(shutdown);
@@ -127,16 +200,19 @@ where
                         continue;
                     }
                 };
+                let _ = stream.set_nodelay(true);
 
                 let permit = match semaphore.clone().try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => {
                         warn!(peer = %peer, "ICAP connection rejected: max connections reached");
                         metrics.errors_count.fetch_add(1, Ordering::Relaxed);
-                        let mut s = stream;
-                        let _ = s.write_all(
-                            b"ICAP/1.0 503 Service Unavailable\r\nISTag: \"GANTRY-0.1.0\"\r\nEncapsulated: null-body=0\r\n\r\n",
-                        ).await;
+                        if !tls_enabled {
+                            let mut s = stream;
+                            let _ = s.write_all(
+                                b"ICAP/1.0 503 Service Unavailable\r\nISTag: \"GANTRY-0.1.0\"\r\nEncapsulated: null-body=0\r\n\r\n",
+                            ).await;
+                        }
                         continue;
                     }
                 };
@@ -144,10 +220,35 @@ where
                 let storage = storage.clone();
                 let metrics = metrics.clone();
                 let default_policy = default_policy.clone();
+                let tls_opt = tls_acceptor.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(err) = handle_connection(
+                    if let Some(acceptor) = tls_opt {
+                        match tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream)).await {
+                            Ok(Ok(tls_stream)) => {
+                                if let Err(err) = handle_connection(
+                                    tls_stream,
+                                    storage,
+                                    metrics.clone(),
+                                    &default_policy,
+                                    cdr_sandbox,
+                                )
+                                .await
+                                {
+                                    debug!(peer = %peer, error = %err, "ICAPS TLS connection closed with error");
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                                debug!(peer = %peer, error = %err, "ICAPS TLS handshake failed");
+                            }
+                            Err(_) => {
+                                metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                                debug!(peer = %peer, "ICAPS TLS handshake timed out");
+                            }
+                        }
+                    } else if let Err(err) = handle_connection(
                         stream,
                         storage,
                         metrics.clone(),
@@ -166,15 +267,17 @@ where
     Ok(())
 }
 
-async fn handle_connection(
-    stream: TcpStream,
+async fn handle_connection<S>(
+    stream: S,
     storage: Arc<Storage>,
     metrics: Arc<IcapMetrics>,
     default_policy: &str,
     cdr_sandbox: bool,
-) -> anyhow::Result<()> {
-    let _ = stream.set_nodelay(true);
-    let (read_half, mut write_half) = stream.into_split();
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
     loop {

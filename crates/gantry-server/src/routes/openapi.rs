@@ -469,6 +469,38 @@ fn transfer_share_and_identity_paths() -> Value {
                 "responses": { "200": { "description": "Signed or unsigned monthly verification report" } }
             }
         },
+        "/api/v4/diode/package": {
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "Package an approved transfer into a sequenced, Ed25519-signed one-way diode ZIP bundle (Admin only)",
+                "responses": { "200": { "description": "Packed diode bundle with sequence_number and receipt" } }
+            }
+        },
+        "/api/v4/diode/ingest": {
+            "post": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "High-side diode bundle verification (Ed25519 signature, SHA-256, sequence gap/replay check, Pass-2 content inspection) (Admin only)",
+                "responses": {
+                    "200": { "description": "Pass-2 verification verdict and sequence telemetry" },
+                    "403": { "description": "Cryptographic signature or hash verification failed" },
+                    "409": { "description": "Duplicate/replayed sequence number rejected" }
+                }
+            }
+        },
+        "/api/v4/diode/channels": {
+            "get": {
+                "tags": ["Cross-Domain Transfers & Shares"],
+                "summary": "List one-way diode channel sequence and missing-gap telemetry (Admin only)",
+                "responses": { "200": { "description": "DiodeChannelState list" } }
+            }
+        },
+        "/api/v4/gatekeeper/structured/validate": {
+            "post": {
+                "tags": ["Gatekeeper & CDR"],
+                "summary": "Validate XML allow-list, JSON Schema, or fixed-layout CSV payloads through Gantry Structured Data Guard",
+                "responses": { "200": { "description": "StructuredValidationResult" } }
+            }
+        },
         "/api/v4/system/audit/verify": {
             "get": {
                 "tags": ["System & ICAP"],

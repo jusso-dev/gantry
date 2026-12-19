@@ -17,11 +17,11 @@ use chrono::{Duration, Utc};
 use gantry_core::{
     attempt_controlled_decryption, deliver_status_callback, evaluate_directional_transfer,
     evaluate_gatekeeper, evaluate_gatekeeper_with_cdr, inspect_file_markings_and_keywords,
-    remediation_steps_for_reasons, resolve_confined_transfer_dir, sign_release_receipt,
-    spawn_transfer_notification, validate_callback_url, verify_signed_release_receipt,
-    ContentInspectionReport, DecryptOutcome, GatekeeperEvalOutput, IngressOptions, PersistMode,
-    ReleaseReceiptManifest, SignedReleaseReceipt, TransferNotificationEvent,
-    TransferNotificationPayload,
+    pack_diode_bundle, remediation_steps_for_reasons, resolve_confined_transfer_dir,
+    sign_release_receipt, spawn_transfer_notification, validate_callback_url,
+    verify_and_unpack_diode_bundle, verify_signed_release_receipt, ContentInspectionReport,
+    DecryptOutcome, GatekeeperEvalOutput, IngressOptions, PersistMode, ReleaseReceiptManifest,
+    SignedReleaseReceipt, TransferNotificationEvent, TransferNotificationPayload,
 };
 use gantry_models::{
     check_separation_of_duties, ApiEnvelope, ApprovalDecision, CdrOutcome, CdrPolicy,
@@ -3495,6 +3495,23 @@ pub async fn put_connector(
     };
     conn.poll_interval_secs = conn.poll_interval_secs.clamp(5, 86_400);
 
+    if matches!(
+        conn.kind,
+        gantry_models::ConnectorKind::Sftp
+            | gantry_models::ConnectorKind::Smb
+            | gantry_models::ConnectorKind::S3
+            | gantry_models::ConnectorKind::Sharepoint
+    ) {
+        let Some(ref mft) = conn.mft_config else {
+            return Err(ApiError::BadRequest(format!(
+                "Connector kind '{}' requires 'mft_config'",
+                conn.kind
+            )));
+        };
+        gantry_core::validate_mft_config(conn.kind, mft)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    }
+
     let data_dir = resolve_data_dir(&state);
     let watch_dir = resolve_confined_transfer_dir(&data_dir, &conn.watch_subdir)
         .map_err(|e| ApiError::BadRequest(format!("Invalid watch_subdir: {e}")))?;
@@ -3570,6 +3587,23 @@ pub async fn run_connector_now(
         )));
     }
 
+    if matches!(
+        conn.kind,
+        gantry_models::ConnectorKind::Sftp
+            | gantry_models::ConnectorKind::Smb
+            | gantry_models::ConnectorKind::S3
+            | gantry_models::ConnectorKind::Sharepoint
+    ) {
+        let Some(ref mft) = conn.mft_config else {
+            return Err(ApiError::BadRequest(format!(
+                "Connector kind '{}' requires 'mft_config'",
+                conn.kind
+            )));
+        };
+        gantry_core::validate_mft_config(conn.kind, mft)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    }
+
     let data_dir = resolve_data_dir(&state);
     let watch_dir = resolve_confined_transfer_dir(&data_dir, &conn.watch_subdir)
         .map_err(|e| ApiError::BadRequest(format!("Invalid watch_subdir: {e}")))?;
@@ -3588,6 +3622,63 @@ pub async fn run_connector_now(
     tokio::fs::create_dir_all(&quarantine_dir)
         .await
         .map_err(|e| ApiError::Internal(format!("Failed creating quarantine directory: {e}")))?;
+
+    // Native MFT remote pull stage (Priority 2 Item 9): pull remote S3 / SharePoint objects into
+    // the confined watch_dir so they pass through the exact same decryption, marking, AV, Deep CDR,
+    // DLP, quarantine, and audit chain controls.
+    if let Some(ref mft) = conn.mft_config {
+        match conn.kind {
+            gantry_models::ConnectorKind::S3 => {
+                let secret = gantry_core::resolve_mft_secret(mft)
+                    .map_err(|e| ApiError::BadRequest(e.to_string()))?
+                    .unwrap_or_default();
+                let objs = gantry_core::s3_list_objects(&state.oidc_http, mft, &secret)
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("S3 pull list failed: {e}")))?;
+                for obj in objs.into_iter().take(MAX_CONNECTOR_SWEEP_FILES) {
+                    if let Ok(data) =
+                        gantry_core::s3_get_object(&state.oidc_http, mft, &secret, &obj.remote_key)
+                            .await
+                    {
+                        let _ = write_file_atomic_in_dir(&watch_dir, &obj.filename, &data).await;
+                        if conn.delete_source_after_ingest {
+                            let _ = gantry_core::s3_delete_object(
+                                &state.oidc_http,
+                                mft,
+                                &secret,
+                                &obj.remote_key,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            gantry_models::ConnectorKind::Sharepoint => {
+                let secret = gantry_core::resolve_mft_secret(mft)
+                    .map_err(|e| ApiError::BadRequest(e.to_string()))?
+                    .unwrap_or_default();
+                let token = gantry_core::sharepoint_acquire_token(&state.oidc_http, mft, &secret)
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("SharePoint auth failed: {e}")))?;
+                let items = gantry_core::sharepoint_list_files(&state.oidc_http, mft, &token)
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("SharePoint list failed: {e}")))?;
+                for item in items.into_iter().take(MAX_CONNECTOR_SWEEP_FILES) {
+                    if let Ok(data) = gantry_core::sharepoint_download_item(
+                        &state.oidc_http,
+                        mft,
+                        &token,
+                        &item.remote_key,
+                    )
+                    .await
+                    {
+                        let _ = write_file_atomic_in_dir(&watch_dir, &item.filename, &data).await;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
     let profile = resolve_gatekeeper_profile(&state, &conn.profile_name)?;
     let cdr_policy = resolve_cdr_policy(&state, &profile.cdr_policy_name)?;
@@ -3850,6 +3941,77 @@ pub async fn run_connector_now(
             let out_name = format!("{}_{safe_name}", &orig_sha[..8]);
             match write_file_atomic_in_dir(&output_dir, &out_name, out_bytes).await {
                 Ok(_) => {
+                    // Optional native MFT remote push on release (S3, SharePoint, SFTP, SMB)
+                    let mut remote_push_status: Option<String> = None;
+                    if let Some(ref mft) = conn.mft_config {
+                        let out_prefix = mft
+                            .remote_outbound_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(prefix) = out_prefix {
+                            let local_out_path = output_dir.join(&out_name);
+                            let push_res = match conn.kind {
+                                gantry_models::ConnectorKind::S3 => {
+                                    let secret = gantry_core::resolve_mft_secret(mft)
+                                        .unwrap_or(None)
+                                        .unwrap_or_default();
+                                    let key = format!("{}/{}", prefix.trim_matches('/'), out_name);
+                                    gantry_core::s3_put_object(
+                                        &state.oidc_http,
+                                        mft,
+                                        &secret,
+                                        &key,
+                                        out_bytes,
+                                    )
+                                    .await
+                                }
+                                gantry_models::ConnectorKind::Sharepoint => {
+                                    let secret = gantry_core::resolve_mft_secret(mft)
+                                        .unwrap_or(None)
+                                        .unwrap_or_default();
+                                    match gantry_core::sharepoint_acquire_token(
+                                        &state.oidc_http,
+                                        mft,
+                                        &secret,
+                                    )
+                                    .await
+                                    {
+                                        Ok(tok) => {
+                                            gantry_core::sharepoint_upload_item(
+                                                &state.oidc_http,
+                                                mft,
+                                                &tok,
+                                                &out_name,
+                                                out_bytes,
+                                            )
+                                            .await
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                gantry_models::ConnectorKind::Sftp => {
+                                    let dest = format!("{}/{}", prefix.trim_end_matches('/'), out_name);
+                                    gantry_core::sftp_push_file(mft, &local_out_path, &dest).await
+                                }
+                                gantry_models::ConnectorKind::Smb => {
+                                    let pw = gantry_core::resolve_mft_secret(mft).unwrap_or(None);
+                                    gantry_core::smb_push_file(
+                                        mft,
+                                        pw.as_deref(),
+                                        &local_out_path,
+                                        &out_name,
+                                    )
+                                    .await
+                                }
+                                _ => Ok(()),
+                            };
+                            remote_push_status = Some(match push_res {
+                                Ok(_) => "pushed".to_string(),
+                                Err(e) => format!("push_failed: {e}"),
+                            });
+                        }
+                    }
                     released_now += 1;
                     file_results.push(json!({
                         "filename": orig_name,
@@ -3857,6 +4019,7 @@ pub async fn run_connector_now(
                         "clean_sha256": clean_sha256,
                         "status": "released",
                         "output_file": out_name,
+                        "remote_push": remote_push_status,
                     }));
                 }
                 Err(reason) => {
@@ -4739,7 +4902,7 @@ pub async fn oidc_callback(
     };
 
     // 2. Mandatory per-browser binding cookie check (anti-Login-CSRF). Fail closed if absent.
-    let Some(ref expected_hash) = state_rec
+    let Some(expected_hash) = state_rec
         .browser_binding_hash
         .as_deref()
         .filter(|s| !s.is_empty())
@@ -5837,4 +6000,315 @@ pub async fn monthly_transfer_report(
         "payload": payload_text,
         "signature": signature_obj,
     }))
+}
+
+// ============================================================================
+// Priority 2 Item 8: Diode-Friendly One-Way Transport
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct DiodePackageRequest {
+    pub channel_id: String,
+    pub transfer_id: String,
+}
+
+/// `POST /api/v4/diode/package` — Package an approved/released transfer into a sequenced,
+/// Ed25519-signed one-way diode ZIP bundle (Admin only).
+pub async fn package_diode_transfer(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Json(req): Json<DiodePackageRequest>,
+) -> ApiResult<ApiJson<Value>> {
+    let channel_id = validate_identifier_name(&req.channel_id, "Diode channel")?;
+    let tx_id = req.transfer_id.trim();
+    let Some(item) = state.db().get_quarantine_item(tx_id)? else {
+        return Err(ApiError::NotFound(format!("Transfer '{tx_id}' not found")));
+    };
+    state.ensure_accessible(&admin, &item.classification)?;
+    if item.status != QuarantineStatus::ApprovedReleased {
+        return Err(ApiError::Forbidden(format!(
+            "Only approved/released transfers can be packaged for diode transport (status: '{}')",
+            item.status
+        )));
+    }
+    let output_sha = item
+        .clean_sha256
+        .clone()
+        .unwrap_or_else(|| item.sha256.clone());
+    let file_bytes = state
+        .filestore()
+        .get(&output_sha)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("Released file blob not found in filestore".to_string()))?;
+
+    let seq = state.db().next_diode_send_sequence(&channel_id)?;
+    let approvers: Vec<String> = item
+        .approvals
+        .iter()
+        .filter(|a| a.action.eq_ignore_ascii_case("approve"))
+        .map(|a| a.reviewer.clone())
+        .collect();
+    let manifest = ReleaseReceiptManifest {
+        schema_version: "1.0".to_string(),
+        transfer_id: item.id.clone(),
+        sequence_number: Some(seq),
+        filename: item.filename.clone(),
+        input_sha256: item.sha256.clone(),
+        output_sha256: output_sha,
+        output_size_bytes: file_bytes.len() as u64,
+        source_domain: item.source_domain.clone(),
+        target_domain: item.target_domain.clone(),
+        source_classification: item.classification.clone(),
+        target_classification: item.target_classification.clone(),
+        policy_name: item.policy_name.clone(),
+        profile_name: item.profile_name.clone(),
+        submitter: item.submitter.clone(),
+        approvers,
+        cdr_applied: item.clean_sha256.is_some(),
+        urgent_override: item.approvals.iter().any(|a| a.urgent_override),
+        verdicts: item.gatekeeper_summary.clone(),
+        issued_at: Utc::now(),
+        detached_file_signature_b64: None,
+    };
+
+    let signing_key = Arc::clone(&state.signing_key);
+    let ch_clone = channel_id.clone();
+    let packed = tokio::task::spawn_blocking(move || {
+        pack_diode_bundle(&signing_key, &ch_clone, seq, manifest, &file_bytes)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Diode bundle pack task failed: {e}")))?
+    .map_err(|e| ApiError::Internal(format!("Diode bundle pack error: {e}")))?;
+
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "diode.package",
+        &channel_id,
+        "success",
+        json!({
+            "transfer_id": item.id,
+            "sequence_number": packed.sequence_number,
+            "bundle_filename": packed.bundle_filename,
+            "bundle_size": packed.bundle_bytes.len(),
+            "key_id": packed.receipt.key_id,
+        }),
+    );
+
+    ok(json!({
+        "channel_id": channel_id,
+        "sequence_number": packed.sequence_number,
+        "bundle_filename": packed.bundle_filename,
+        "bundle_size_bytes": packed.bundle_bytes.len(),
+        "bundle_base64": STANDARD.encode(&packed.bundle_bytes),
+        "receipt": packed.receipt,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DiodeIngestRequest {
+    pub channel_id: String,
+    pub trusted_public_key_pem: String,
+    pub bundle_base64: String,
+    #[serde(default)]
+    pub policy: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// `POST /api/v4/diode/ingest` — High-side diode receiver: verifies Ed25519 signature, SHA-256,
+/// detached file signature, monotonic sequence (detecting gaps & rejecting duplicates), and
+/// executes Pass-2 content/Gatekeeper verification (Admin only).
+pub async fn ingest_diode_bundle(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Json(req): Json<DiodeIngestRequest>,
+) -> ApiResult<ApiJson<Value>> {
+    let channel_id = validate_identifier_name(&req.channel_id, "Diode channel")?;
+    let trusted_pem = req.trusted_public_key_pem.trim().to_string();
+    if trusted_pem.is_empty() {
+        return Err(ApiError::BadRequest(
+            "trusted_public_key_pem is required for high-side diode verification".to_string(),
+        ));
+    }
+    let cleaned_b64: String = req
+        .bundle_base64
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let bundle_bytes = STANDARD
+        .decode(cleaned_b64)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid bundle_base64: {e}")))?;
+
+    let verified = tokio::task::spawn_blocking(move || {
+        verify_and_unpack_diode_bundle(&bundle_bytes, &trusted_pem)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Diode verify task failed: {e}")))?
+    .map_err(|e| {
+        let _ = state.db().append_audit_log(
+            &admin.username,
+            "diode.ingest",
+            &channel_id,
+            "rejected_signature",
+            json!({ "error": e.to_string() }),
+        );
+        ApiError::Forbidden(format!("Diode bundle cryptographic verification failed: {e}"))
+    })?;
+
+    // Track monotonic sequence (reject duplicate replays; flag gaps).
+    let seq_check = state
+        .db()
+        .record_diode_receive_sequence(&channel_id, verified.sequence_number)?;
+    if seq_check.duplicate {
+        let _ = state.db().append_audit_log(
+            &admin.username,
+            "diode.ingest",
+            &channel_id,
+            "rejected_duplicate",
+            json!({
+                "sequence_number": verified.sequence_number,
+                "transfer_id": verified.manifest.transfer_id,
+            }),
+        );
+        return Err(ApiError::Conflict(format!(
+            "Duplicate/replayed diode sequence number {} rejected on channel '{}'",
+            verified.sequence_number, channel_id
+        )));
+    }
+
+    // Pass-2 content inspection & Gatekeeper verification on the receiving high side.
+    let policy_name = req
+        .policy
+        .as_deref()
+        .unwrap_or("one-way-low-to-high")
+        .trim()
+        .to_ascii_lowercase();
+    let profile_name = req
+        .profile
+        .as_deref()
+        .unwrap_or("default")
+        .trim()
+        .to_ascii_lowercase();
+    let dir_policy = resolve_directional_policy(&state, &policy_name)?;
+    let profile = resolve_gatekeeper_profile(&state, &profile_name)?;
+    let cdr_policy = resolve_cdr_policy(&state, &profile.cdr_policy_name)?;
+    let dlp_policy = resolve_dlp_policy(&state, &profile.dlp_policy_name)?;
+
+    let (_dec, effective_bytes, decrypt_err, content_report) = inspect_and_decrypt_off_thread(
+        &state,
+        verified.payload_bytes.clone(),
+        verified.payload_filename.clone(),
+        None,
+        verified.manifest.source_classification.clone(),
+        verified.manifest.target_classification.clone(),
+        dir_policy.clone(),
+    )
+    .await?;
+
+    let gk_eval = evaluate_gatekeeper_isolated(
+        &state,
+        effective_bytes.clone(),
+        verified.payload_filename.clone(),
+        0,
+        verified.manifest.target_classification.clone(),
+        profile,
+        cdr_policy,
+        dlp_policy,
+    )
+    .await?;
+
+    let pass2_clean = gk_eval.decision.allowed
+        && decrypt_err.is_none()
+        && content_report.hold_reasons.is_empty()
+        && !content_report.block_recommended;
+
+    let stored_sha = sha256_hex(&effective_bytes);
+    if pass2_clean {
+        let out_bytes = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
+        let out_sha = sha256_hex(out_bytes);
+        state.filestore().put(&out_sha, out_bytes).await?;
+    }
+
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "diode.ingest",
+        &channel_id,
+        if pass2_clean { "accepted" } else { "held_pass2" },
+        json!({
+            "sequence_number": verified.sequence_number,
+            "missing_sequences": seq_check.new_missing_sequences,
+            "transfer_id": verified.manifest.transfer_id,
+            "filename": verified.payload_filename,
+            "payload_sha256": stored_sha,
+            "pass2_clean": pass2_clean,
+        }),
+    );
+
+    ok(json!({
+        "channel_id": channel_id,
+        "accepted": pass2_clean,
+        "sequence": seq_check,
+        "manifest": verified.manifest,
+        "filename": verified.payload_filename,
+        "payload_sha256": stored_sha,
+        "pass2_clean": pass2_clean,
+        "pass2_content_inspection": content_report,
+        "pass2_gatekeeper": gk_eval.decision,
+    }))
+}
+
+/// `GET /api/v4/diode/channels` — List diode channel monotonic sequence & gap telemetry (Admin only).
+pub async fn list_diode_channels(
+    State(state): State<AppState>,
+    AdminUser(_admin): AdminUser,
+) -> ApiResult<ApiJson<Value>> {
+    let channels = state.db().list_diode_channels()?;
+    ok(json!({
+        "total": channels.len(),
+        "items": channels,
+    }))
+}
+
+// ============================================================================
+// Priority 2 Item 12: Structured Data Guard (XML / JSON Schema / Fixed CSV)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct StructuredValidateRequest {
+    pub rule: gantry_core::StructuredSchemaRule,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+}
+
+/// `POST /api/v4/gatekeeper/structured/validate` — Validate an XML, JSON, or fixed-layout CSV
+/// payload against a strict schema allow-list rule (Priority 2 Item 12).
+pub async fn validate_structured_payload(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<StructuredValidateRequest>,
+) -> ApiResult<ApiJson<gantry_core::StructuredValidationResult>> {
+    let bytes = decode_json_bytes(req.content, req.content_base64, "structured validation")?;
+    ensure_payload_bounds(&state, &bytes, "Structured payload")?;
+    let rule = req.rule;
+    let result =
+        tokio::task::spawn_blocking(move || gantry_core::validate_structured_data(&bytes, &rule))
+            .await
+            .map_err(|e| {
+                ApiError::Internal(format!("Structured validation worker failed: {e}"))
+            })?;
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "gatekeeper.structured.validate",
+        &result.schema_name,
+        if result.valid { "valid" } else { "invalid" },
+        json!({
+            "kind": result.kind,
+            "elements_checked": result.elements_checked,
+            "rows_checked": result.rows_checked,
+            "violation_count": result.violations.len(),
+        }),
+    );
+    ok(result)
 }

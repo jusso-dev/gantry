@@ -9,8 +9,9 @@ use gantry_core::{EngineConfig, GantryEngine};
 use gantry_markings::ClassificationEngine;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
 use gantry_server::{
-    build_router, cdr_sandbox, seccomp, serve_icap_with_sandbox, AppState, IcapMetrics,
-    IcapRuntimeConfig, ServerConfig,
+    build_router, cdr_sandbox, load_icap_tls_acceptor, seccomp, serve_icap_with_tls,
+    serve_smtp_gateway, AppState, IcapMetrics, IcapRuntimeConfig, ServerConfig, SmtpGatewayConfig,
+    SmtpGatewayMetrics,
 };
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
 use gantry_services::{
@@ -280,6 +281,16 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 cfg.icap_policy
             );
         }
+        let icap_tls_acceptor = match (cfg.icap_tls_cert.as_ref(), cfg.icap_tls_key.as_ref()) {
+            (Some(cert), Some(key)) => Some(
+                load_icap_tls_acceptor(cert, key)
+                    .context("failed initializing ICAPS TLS acceptor")?,
+            ),
+            (Some(_), None) | (None, Some(_)) => {
+                anyhow::bail!("Both --icap-tls-cert and --icap-tls-key must be provided together");
+            }
+            (None, None) => None,
+        };
         let icap_listener = TcpListener::bind(&bind_addr)
             .await
             .with_context(|| format!("failed to bind ICAP TCP listener on {bind_addr}"))?;
@@ -297,12 +308,13 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     }
                 }
             };
-            if let Err(err) = serve_icap_with_sandbox(
+            if let Err(err) = serve_icap_with_tls(
                 icap_listener,
                 storage_for_icap,
                 metrics_clone,
                 default_policy,
                 icap_cdr_sandbox,
+                icap_tls_acceptor,
                 shutdown_fut,
             )
             .await
@@ -328,6 +340,54 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             },
             None,
         )
+    };
+
+    let storage_for_smtp = Arc::new(engine.storage().clone());
+    let smtp_handle = if let Some(smtp_bind) = cfg
+        .smtp_bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let smtp_listener = TcpListener::bind(smtp_bind)
+            .await
+            .with_context(|| format!("failed to bind SMTP Email Gateway on {smtp_bind}"))?;
+        let mut smtp_shutdown_rx = shutdown_tx.subscribe();
+        let smtp_metrics = Arc::new(SmtpGatewayMetrics::new());
+        let smtp_cfg = SmtpGatewayConfig {
+            upstream: cfg
+                .smtp_upstream
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            directional_policy: cfg.smtp_policy.clone(),
+            gatekeeper_profile: "email-gateway".to_string(),
+            target_classification: String::new(),
+            cdr_sandbox: cfg.cdr_sandbox,
+        };
+        Some(tokio::spawn(async move {
+            let shutdown_fut = async move {
+                while !*smtp_shutdown_rx.borrow() {
+                    if smtp_shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            if let Err(err) = serve_smtp_gateway(
+                smtp_listener,
+                storage_for_smtp,
+                smtp_metrics,
+                smtp_cfg,
+                shutdown_fut,
+            )
+            .await
+            {
+                warn!(error = %err, "SMTP Email Gateway exited with error");
+            }
+        }))
+    } else {
+        None
     };
 
     let cors_origins: Vec<String> = cfg
@@ -417,6 +477,10 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     let _ = shutdown_tx.send(true);
     if let Some(handle) = icap_handle {
         info!("Waiting for ICAP server to shut down...");
+        let _ = handle.await;
+    }
+    if let Some(handle) = smtp_handle {
+        info!("Waiting for SMTP Email Gateway to shut down...");
         let _ = handle.await;
     }
 

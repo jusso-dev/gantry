@@ -1,0 +1,62 @@
+{
+  "version": "Notebook/1.0",
+  "items": [
+    {
+      "type": 1,
+      "content": {
+        "json": "# Gantry Cross-Domain File Security & CDR Overview\nReal-time visibility across file transfers, Deep CDR reconstruction, protective marking mismatches, MIP sensitivity labels, diode channels, and ISM-1586 audit activity."
+      },
+      "name": "header"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "GantryEvents\n| where TimeGenerated > ago(24h)\n| summarize TotalEvents = count(), Released = countif(Outcome in ('released', 'approved_released', 'clean', 'sanitised')), Held = countif(Outcome in ('quarantined', 'pending_review', 'held_pass2')), Blocked = countif(Outcome in ('rejected', 'disallowed', 'denied', 'malicious'))",
+        "size": 4,
+        "title": "24-Hour Transfer & CDR Summary",
+        "queryType": 0,
+        "visualization": "tiles"
+      },
+      "name": "summary-tiles"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "GantryEvents\n| where TimeGenerated > ago(7d)\n| where isnotempty(Direction)\n| summarize Transfers = count() by bin(TimeGenerated, 6h), Direction",
+        "size": 0,
+        "title": "Cross-Domain Transfers by Direction (7 Days)",
+        "queryType": 0,
+        "visualization": "barchart"
+      },
+      "name": "transfers-by-direction"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "GantryEvents\n| where TimeGenerated > ago(7d)\n| where array_length(Reasons) > 0\n| mv-expand Reason = Reasons\n| summarize Count = count() by tostring(Reason)\n| sort by Count desc",
+        "size": 0,
+        "title": "Top Hold & Block Reasons (Markings, MIP, Dirty Words, CDR, Malware)",
+        "queryType": 0,
+        "visualization": "piechart"
+      },
+      "name": "top-hold-reasons"
+    },
+    {
+      "type": 3,
+      "content": {
+        "version": "KqlItem/1.0",
+        "query": "GantryEvents\n| where TimeGenerated > ago(7d)\n| where Action == 'diode.ingest'\n| project TimeGenerated, DiodeChannel, DiodeSequence, Outcome, FileName, FileSha256, Details\n| sort by TimeGenerated desc\n| take 50",
+        "size": 0,
+        "title": "One-Way Data Diode High-Side Ingest & Sequence Telemetry",
+        "queryType": 0,
+        "visualization": "table"
+      },
+      "name": "diode-table"
+    }
+  ],
+  "fallbackResourceIds": [],
+  "$schema": "https://github.com/Microsoft/Application-Insights-Workbooks/blob/master/schema/workbook.json"
+}

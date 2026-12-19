@@ -131,6 +131,23 @@ pub fn api_router() -> Router<AppState> {
             "/api/v4/transfer/report/monthly",
             get(transfers::monthly_transfer_report),
         )
+        // Diode-Friendly One-Way Transport (Priority 2 Item 8)
+        .route(
+            "/api/v4/diode/package",
+            post(transfers::package_diode_transfer),
+        )
+        .route(
+            "/api/v4/diode/ingest",
+            post(transfers::ingest_diode_bundle)
+                .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
+        .route("/api/v4/diode/channels", get(transfers::list_diode_channels))
+        // Structured Data Guard (Priority 2 Item 12)
+        .route(
+            "/api/v4/gatekeeper/structured/validate",
+            post(transfers::validate_structured_payload)
+                .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
         // Watched Folder / Scheduled Transfer Connectors
         .route(
             "/api/v4/transfer/connectors",

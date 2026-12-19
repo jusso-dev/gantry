@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod alerter;
 pub mod config;
 pub mod decrypt;
+pub mod diode;
 pub mod directional;
 pub mod dispatcher;
 pub mod error;
@@ -10,16 +11,23 @@ pub mod housekeeping;
 pub mod ingester;
 pub mod ingress;
 pub mod marking_detector;
+pub mod mft_connectors;
 pub mod notifications;
 pub mod registry;
 pub mod signing;
 pub mod sinks;
+pub mod structured_data;
 pub mod workflow;
 
 pub use adapters::{StoreListLookup, StoreSignatureProvider};
 pub use alerter::Alerter;
 pub use config::EngineConfig;
 pub use decrypt::{attempt_controlled_decryption, DecryptOutcome};
+pub use diode::{
+    pack_diode_bundle, receive_diode_bundle_udp, send_diode_bundle_udp,
+    verify_and_unpack_diode_bundle, write_diode_drop_bundle, PackedDiodeBundle,
+    VerifiedDiodeBundle, DIODE_UDP_CHUNK_BYTES, MAX_DIODE_BUNDLE_BYTES,
+};
 pub use directional::{
     deliver_status_callback, evaluate_directional_transfer, hmac_sha256_hex,
     is_forbidden_callback_ip, resolve_confined_transfer_dir, validate_callback_url,
@@ -38,6 +46,13 @@ pub use marking_detector::{
     inspect_file_markings_and_keywords, ContentInspectionReport, DetectedMarkingHit, KeywordHit,
     MipSensitivityLabel,
 };
+pub use mft_connectors::{
+    build_s3_sigv4_headers, is_allowed_mft_secret_env, is_connector_due, resolve_mft_secret,
+    s3_delete_object, s3_get_object, s3_list_objects, s3_put_object, sftp_pull_file,
+    sftp_push_file, sharepoint_acquire_token, sharepoint_download_item, sharepoint_list_files,
+    sharepoint_upload_item, smb_push_file, validate_mft_config, RemoteMftObject,
+    MAX_MFT_OBJECT_BYTES, MAX_MFT_SWEEP_ITEMS,
+};
 pub use notifications::{
     remediation_steps_for_reasons, send_smtp_notification, spawn_transfer_notification,
     TransferNotificationEvent, TransferNotificationPayload,
@@ -53,5 +68,9 @@ pub use sinks::{
     build_mde_indicator_payload, escape_cef_extension, escape_cef_header, format_cef_line,
     format_ecs_document, format_sentinel_record, validate_sink_url, MdeIndicatorAction, SinkConfig,
     SinkEvent, SinkHandle, SinkKind, SinkManager, SinkStatus, SyslogProtocol,
+};
+pub use structured_data::{
+    validate_structured_data, CsvColumnType, StructuredSchemaKind, StructuredSchemaRule,
+    StructuredValidationResult,
 };
 pub use workflow::WorkflowEngine;
