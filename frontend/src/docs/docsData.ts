@@ -255,10 +255,10 @@ export const DOC_PAGES: DocPage[] = [
           'Cleared environment: Zero server secrets, API keys, or tokens are inherited by parser workers.',
           'OS resource caps (`setrlimit`): `RLIMIT_CORE=0`, bounded `RLIMIT_CPU`, `RLIMIT_NOFILE=64`, Linux `RLIMIT_AS=512 MiB`, bounded concurrency, and parent `kill_on_drop`.',
           'Linux `seccomp-bpf` syscall lockdown (`x86_64` & `aarch64`): `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`, and a strict BPF allowlist blocking `open`/`openat`, `socket`/`connect`, `execve`/`fork`/`clone`, and `PROT_EXEC` (`W^X`) with instant kernel termination (`SIGSYS`).',
-          'Fail-closed outputs & safe analyst downloads: Corrupt/polyglot/unsupported files fail closed (`Disallowed`), raw downloads force `application/octet-stream` + `sandbox` CSP, and malware exports use ZipCrypto (`infected`) or CSE CaRT v1.',
+          'Fail-closed outputs & safe analyst downloads: Corrupt/polyglot/unsupported files fail closed (`Disallowed`), images bake EXIF orientation upright before stripping GPS/EXIF metadata, raw downloads force `application/octet-stream` + `sandbox` CSP, and malware exports use ZipCrypto (`infected`) or CSE CaRT v1.',
         ],
         code: {
-          label: 'Verify live Linux kernel seccomp-bpf enforcement inside your container',
+          label: 'Verify live Linux seccomp-bpf lockdown & run the 29-case real-world CDR gauntlet',
           language: 'bash',
           content: `# 1. Verify normal CDR passes under active seccomp-bpf + rlimits (expect exit 0)
 docker exec gantry-homelab /usr/local/bin/gantry --sandbox-selftest
@@ -266,7 +266,10 @@ docker exec gantry-homelab /usr/local/bin/gantry --sandbox-selftest
 # 2. Verify forbidden syscalls are instantaneously killed by the Linux kernel (expect exit 159 / SIGSYS)
 docker exec gantry-homelab /usr/local/bin/gantry --sandbox-selftest --sandbox-selftest-probe=open
 docker exec gantry-homelab /usr/local/bin/gantry --sandbox-selftest --sandbox-selftest-probe=socket
-docker exec gantry-homelab /usr/local/bin/gantry --sandbox-selftest --sandbox-selftest-probe=exec`,
+docker exec gantry-homelab /usr/local/bin/gantry --sandbox-selftest --sandbox-selftest-probe=exec
+
+# 3. Run the 29-case real-world CDR, visual fidelity, ICAP & seccomp gauntlet (add --corpus-dir for your own files)
+GANTRY_API_KEY="gnt_..." python3 scripts/cdr-gauntlet.py --url https://gantry.example.org --icap-host gantry.example.org`,
         },
         callout: {
           tone: 'info',

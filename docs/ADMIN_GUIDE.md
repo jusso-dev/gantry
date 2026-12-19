@@ -42,6 +42,13 @@ Verify these five items before exposing Gantry to users or network traffic:
   gantry --sandbox-selftest --sandbox-selftest-probe=socket
   gantry --sandbox-selftest --sandbox-selftest-probe=exec
   ```
+- Run the end-to-end real-world CDR & sandbox verification gauntlet (`scripts/cdr-gauntlet.py`) against a live deployment (and optionally your own real-world document folder via `--corpus-dir`):
+  ```bash
+  GANTRY_API_KEY="gnt_..." python3 scripts/cdr-gauntlet.py \
+    --url https://gantry.example.org \
+    --icap-host gantry.example.org --icap-port 1344 \
+    --corpus-dir ~/path/to/test-files
+  ```
 - If a malformed file triggers a crash, OOM, disallowed syscall, or timeout, the worker fails closed (`Disallowed`, Item ID `9006` for CDR) while the main Gantry server stays completely unaffected.
 
 ### 3. Terminate HTTPS & Enforce Secure Cookies

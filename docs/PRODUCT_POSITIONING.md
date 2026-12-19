@@ -105,7 +105,7 @@ When a buyer asks *"If we feed hostile nation-state or ransomware files into Gan
      - **Live self-test proof:** Operators can verify kernel enforcement directly inside any Linux deployment with `gantry --sandbox-selftest` and negative probes (`--sandbox-selftest-probe=open|socket|exec`).
 4. **Fail-Closed CDR & Anti-Polyglot Architecture:**
    - Corrupt, encrypted, deeply nested, or unparseable documents and unsupported ICAP/Gatekeeper formats are **blocked (`Disallowed`)**, never passed through as "clean."
-   - All 5 image formats undergo full pixel decode + re-encode (stripping polyglots, EXIF/XMP/ICC payloads, and trailing blobs).
+   - All 5 image formats undergo full pixel decode + re-encode (baking EXIF orientation upright before stripping polyglots, EXIF/GPS/XMP/ICC payloads, and trailing blobs so portrait smartphone photos never rotate sideways).
    - ZIP/OOXML containers enforce single-EOCD, bounded ZIP64, header-consistency, duplicate-entry rejection, and strict Zip-Slip blocking.
    - Verified by Pass-1 → Pass-2 strict idempotency tests ([cdr_idempotency.rs](../crates/gantry-services/tests/cdr_idempotency.rs)) and adversarial parser-differential regression tests ([security_hardening.rs](../crates/gantry-services/tests/security_hardening.rs)).
 5. **Safe Analyst Handling (No Accidental Workstation Detonation):**
@@ -114,8 +114,9 @@ When a buyer asks *"If we feed hostile nation-state or ransomware files into Gan
 6. **Zero-Leakage Classification & Air-Gap Enforcement:**
    - `TLP:RED` / `PROTECTED+` samples are strictly blocked from all outbound cloud reputation/OSV/SIEM-payload exfiltration.
    - Zero external CDN/font dependencies; container runs non-root (`uid 10001`).
-7. **Deep Audit & Automated Verification:**
-   - Audited using the full 10-step Cloudflare security audit methodology (358 findings & primitives remediated), backed by a living [THREAT_MODEL.md](../THREAT_MODEL.md) and **221+ automated unit, security hardening, idempotency, and end-to-end API tests**.
+7. **Deep Audit, Automated Tests & Independent Real-World Verification Gauntlet:**
+   - Audited using the full 10-step Cloudflare security audit methodology (358 findings & primitives remediated), backed by a living [THREAT_MODEL.md](../THREAT_MODEL.md) and **222+ automated unit, security hardening, idempotency, and end-to-end API tests**.
+   - Includes a live 29-case verification harness ([scripts/cdr-gauntlet.py](../scripts/cdr-gauntlet.py)) that tests real LibreOffice/openpyxl/Pillow documents, weaponized canaries, fail-closed polyglots, RFC 3507 ICAP, and the full 16-service `seccomp-bpf` triage pipeline — verifying every rebuilt file with **independent third-party tools** (`soffice`, `pdfinfo`, `pdftoppm` visual similarity, `openpyxl`, `Pillow`, `unzip`) plus Pass-2 strict idempotency (`--corpus-dir` supported for customer file corpora).
 
 ### Roadmap for Formal Government Accreditation (Be Transparent With Buyers)
 Engineering assurance gets you into technical evaluation and pilots; formal government procurement also looks for independent external artifacts:
