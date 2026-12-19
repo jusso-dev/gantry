@@ -185,18 +185,12 @@ async fn read_smtp_reply(
         }
         break;
     }
-    let code: u16 = last_line
-        .get(..3)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let code: u16 = last_line.get(..3).and_then(|s| s.parse().ok()).unwrap_or(0);
     Ok((code, last_line))
 }
 
 fn sanitize_smtp_single_line(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control())
-        .take(512)
-        .collect()
+    raw.chars().filter(|c| !c.is_control()).take(512).collect()
 }
 
 fn dot_stuff_smtp_body(raw: &str) -> String {

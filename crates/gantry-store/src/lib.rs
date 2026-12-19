@@ -16,9 +16,9 @@ pub use datastore::{
     AlertStatistics, AuditChainVerification, AuditLogEntry, Datastore, DiodeChannelState,
     DiodeSequenceCheck, ExpiryReport, HashSearchResult, IdempotencyRecord, LabelCount,
     OidcStateFull, OidcStateRecord, Session, SiemSinkRow, SubmissionFileEdge, SystemCounts,
-    UserMfaRecord, ALERTS_SCHEMA,
-    AUDIT_GENESIS_HASH, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA,
-    RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
+    UserMfaRecord, ALERTS_SCHEMA, AUDIT_GENESIS_HASH, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA,
+    HEURISTICS_SCHEMA, RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA,
+    WORKFLOWS_SCHEMA,
 };
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;

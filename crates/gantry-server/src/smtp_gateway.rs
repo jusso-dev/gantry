@@ -256,12 +256,14 @@ async fn handle_smtp_session(
             return Ok(());
         } else if upper == "DATA" {
             let Some(sender) = mail_from.clone() else {
-                w.write_all(b"503 5.5.1 Need MAIL command first\r\n").await?;
+                w.write_all(b"503 5.5.1 Need MAIL command first\r\n")
+                    .await?;
                 w.flush().await?;
                 continue;
             };
             if rcpt_to.is_empty() {
-                w.write_all(b"503 5.5.1 Need RCPT command first\r\n").await?;
+                w.write_all(b"503 5.5.1 Need RCPT command first\r\n")
+                    .await?;
                 w.flush().await?;
                 continue;
             }
@@ -273,12 +275,10 @@ async fn handle_smtp_session(
             let mut oversized = false;
             loop {
                 let mut data_line = Vec::new();
-                let read = tokio::time::timeout(
-                    SMTP_IO_TIMEOUT,
-                    reader.read_until(b'\n', &mut data_line),
-                )
-                .await
-                .context("SMTP DATA timeout")??;
+                let read =
+                    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.read_until(b'\n', &mut data_line))
+                        .await
+                        .context("SMTP DATA timeout")??;
                 if read == 0 {
                     return Ok(());
                 }
@@ -533,7 +533,8 @@ async fn process_and_relay_message(
     // 2. Parse MIME multipart attachments, inspect & CDR-rebuild each attachment in-place.
     let mut attachments_scanned = 0usize;
     let mut any_sanitised = false;
-    let rebuilt_msg: Vec<u8> = if let Some((hdr_end, body_start)) = find_header_body_split(raw_msg) {
+    let rebuilt_msg: Vec<u8> = if let Some((hdr_end, body_start)) = find_header_body_split(raw_msg)
+    {
         let headers_str = String::from_utf8_lossy(&raw_msg[..hdr_end]).into_owned();
         if let Some(boundary) = extract_mime_boundary(&headers_str) {
             let delimiter = format!("--{boundary}");
@@ -589,7 +590,9 @@ async fn process_and_relay_message(
                     DecryptOutcome::Decrypted {
                         plaintext_bytes, ..
                     } => (plaintext_bytes, None),
-                    DecryptOutcome::FailedClosed { reason, .. } => (att_bytes.clone(), Some(reason)),
+                    DecryptOutcome::FailedClosed { reason, .. } => {
+                        (att_bytes.clone(), Some(reason))
+                    }
                 };
                 let att_report = inspect_file_markings_and_keywords(
                     &eff_bytes,
@@ -625,13 +628,7 @@ async fn process_and_relay_message(
                     let gk_dlp = dlp_policy.clone();
                     tokio::task::spawn_blocking(move || {
                         gantry_core::evaluate_gatekeeper(
-                            &gk_bytes,
-                            &gk_name,
-                            0,
-                            &gk_cls,
-                            &gk_prof,
-                            &gk_cdr,
-                            &gk_dlp,
+                            &gk_bytes, &gk_name, 0, &gk_cls, &gk_prof, &gk_cdr, &gk_dlp,
                         )
                     })
                     .await
@@ -731,7 +728,8 @@ async fn process_and_relay_message(
             rebuilt
         } else {
             let mut rebuilt = Vec::with_capacity(raw_msg.len() + 96);
-            rebuilt.extend_from_slice(b"X-Gantry-Gateway: scanned; outcome=clean; attachments=0\r\n");
+            rebuilt
+                .extend_from_slice(b"X-Gantry-Gateway: scanned; outcome=clean; attachments=0\r\n");
             rebuilt.extend_from_slice(raw_msg);
             rebuilt
         }
@@ -1104,7 +1102,11 @@ mod tests {
             reply2.starts_with("550 5.7.1"),
             "expected 550 quarantine rejection, got: {reply2}"
         );
-        assert_eq!(delivered.lock().await.len(), 1, "blocked email must never reach Exchange");
+        assert_eq!(
+            delivered.lock().await.len(),
+            1,
+            "blocked email must never reach Exchange"
+        );
         assert_eq!(metrics.messages_quarantined.load(Ordering::Relaxed), 1);
 
         let _ = tx_stop.send(());

@@ -174,7 +174,12 @@ pub fn inspect_file_markings_and_keywords(
 
     // 4. Scan all extracted segments for protective markings (PSPF + TLP + AGSVA SEC= headers)
     for seg in &segments {
-        scan_segment_for_markings(&seg.source, &seg.text, markings, &mut report.detected_markings);
+        scan_segment_for_markings(
+            &seg.source,
+            &seg.text,
+            markings,
+            &mut report.detected_markings,
+        );
     }
 
     // Deduplicate hits and compute highest detected marking
@@ -202,9 +207,10 @@ pub fn inspect_file_markings_and_keywords(
     let target_rank = level_rank_for_engine(target_classification, markings).unwrap_or(0);
 
     if policy.enforce_content_marking_match {
-        if let (Some(det_rank), Some(ref det_lvl)) =
-            (report.highest_detected_rank, &report.highest_detected_marking)
-        {
+        if let (Some(det_rank), Some(ref det_lvl)) = (
+            report.highest_detected_rank,
+            &report.highest_detected_marking,
+        ) {
             if det_rank > declared_rank {
                 report.exceeds_declared_classification = true;
                 report.hold_reasons.push(format!(
@@ -536,7 +542,11 @@ fn extract_pdf_segments(
                     let val_str = pdf_object_to_string(v);
                     if !val_str.is_empty() {
                         if key_str.contains("MSIP_Label_") {
-                            mip_props.push(("pdf:info".to_string(), key_str.clone(), val_str.clone()));
+                            mip_props.push((
+                                "pdf:info".to_string(),
+                                key_str.clone(),
+                                val_str.clone(),
+                            ));
                         }
                         info_text.push_str(&key_str);
                         info_text.push_str(": ");
@@ -557,11 +567,17 @@ fn extract_pdf_segments(
         let mut page_text = String::new();
         for (&_obj_id, obj) in &doc.objects {
             if let lopdf::Object::Stream(ref stream) = obj {
-                let Ok(decoded) = stream.decompressed_content().or_else(|_| Ok::<_, ()>(stream.content.clone())) else {
+                let Ok(decoded) = stream
+                    .decompressed_content()
+                    .or_else(|_| Ok::<_, ()>(stream.content.clone()))
+                else {
                     continue;
                 };
                 let text = String::from_utf8_lossy(&decoded);
-                if text.contains("xmpmeta") || text.contains("MSIP_Label_") || text.contains("rdf:RDF") {
+                if text.contains("xmpmeta")
+                    || text.contains("MSIP_Label_")
+                    || text.contains("rdf:RDF")
+                {
                     extract_xml_mip_and_text("pdf:xmp", &text, &mut xmp_text, mip_props);
                 } else if page_text.len() < MAX_EXTRACTED_TEXT_BYTES {
                     let extracted = extract_pdf_text_operators(&text);
@@ -585,7 +601,9 @@ fn extract_pdf_segments(
             });
         }
     } else {
-        warnings.push("PDF structure could not be fully parsed for protective marking inspection".to_string());
+        warnings.push(
+            "PDF structure could not be fully parsed for protective marking inspection".to_string(),
+        );
     }
 }
 
@@ -790,7 +808,9 @@ fn extract_zip_or_office_container(
             }
 
             let Ok(mut entry) = archive.by_index(idx) else {
-                warnings.push(format!("Could not decompress entry '{name}' in '{filename}'"));
+                warnings.push(format!(
+                    "Could not decompress entry '{name}' in '{filename}'"
+                ));
                 continue;
             };
             let remaining = MAX_EXTRACTED_TEXT_BYTES.saturating_sub(total_read);
@@ -900,10 +920,18 @@ fn extract_ooxml_label_info_xml(
                             mip_props.push((source.to_string(), format!("MSIP_Label_{g}_Name"), n));
                         }
                         if let Some(s) = site_id {
-                            mip_props.push((source.to_string(), format!("MSIP_Label_{g}_SiteId"), s));
+                            mip_props.push((
+                                source.to_string(),
+                                format!("MSIP_Label_{g}_SiteId"),
+                                s,
+                            ));
                         }
                         if let Some(m) = method {
-                            mip_props.push((source.to_string(), format!("MSIP_Label_{g}_Method"), m));
+                            mip_props.push((
+                                source.to_string(),
+                                format!("MSIP_Label_{g}_Method"),
+                                m,
+                            ));
                         }
                     }
                 }
@@ -945,7 +973,9 @@ fn extract_ooxml_custom_properties(
             }
             Ok(Event::GeneralRef(e)) => {
                 if cur_prop_name.is_some() {
-                    if let Some(ch) = resolve_xml_entity(&e.xml_content(quick_xml::XmlVersion::default())) {
+                    if let Some(ch) =
+                        resolve_xml_entity(&e.xml_content(quick_xml::XmlVersion::default()))
+                    {
                         cur_value.push_str(&ch);
                     }
                 }
@@ -960,11 +990,7 @@ fn extract_ooxml_custom_properties(
                     if let Some(prop_name) = cur_prop_name.take() {
                         let trimmed = cur_value.trim();
                         if prop_name.contains("MSIP_Label_") && !trimmed.is_empty() {
-                            mip_props.push((
-                                source.to_string(),
-                                prop_name,
-                                trimmed.to_string(),
-                            ));
+                            mip_props.push((source.to_string(), prop_name, trimmed.to_string()));
                         }
                     }
                     cur_value.clear();
@@ -983,12 +1009,15 @@ fn resolve_xml_entity(raw: &str) -> Option<String> {
         "gt" => Some(">".to_string()),
         "quot" => Some("\"".to_string()),
         "apos" => Some("'".to_string()),
-        s if s.starts_with("#x") || s.starts_with("#X") => {
-            u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32).map(|c| c.to_string())
-        }
-        s if s.starts_with('#') => {
-            s[1..].parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
-        }
+        s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string()),
+        s if s.starts_with('#') => s[1..]
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string()),
         _ => None,
     }
 }
@@ -1071,7 +1100,14 @@ fn extract_xml_mip_and_text(
                 // Insert line breaks only at paragraph/block boundaries
                 if matches!(
                     local.as_ref(),
-                    "p" | "si" | "row" | "tr" | "tc" | "title" | "subject" | "description" | "keywords"
+                    "p" | "si"
+                        | "row"
+                        | "tr"
+                        | "tc"
+                        | "title"
+                        | "subject"
+                        | "description"
+                        | "keywords"
                 ) {
                     text_out.push('\n');
                 }
@@ -1371,7 +1407,10 @@ mod tests {
         assert_eq!(report.highest_detected_marking.as_deref(), Some("SECRET"));
         assert!(report.detected_caveats.contains(&"AUSTEO".to_string()));
         // HTML `rel="stylesheet"` must NOT trigger `REL TO` caveat!
-        assert!(!report.blocked_caveat_hits.iter().any(|h| h.source.contains("page.html")));
+        assert!(!report
+            .blocked_caveat_hits
+            .iter()
+            .any(|h| h.source.contains("page.html")));
     }
 
     #[test]
@@ -1387,7 +1426,10 @@ mod tests {
             &au_engine(),
         );
         assert_eq!(report.format_inspected, "eml");
-        assert_eq!(report.highest_detected_marking.as_deref(), Some("PROTECTED"));
+        assert_eq!(
+            report.highest_detected_marking.as_deref(),
+            Some("PROTECTED")
+        );
         assert!(report.exceeds_declared_classification);
     }
 

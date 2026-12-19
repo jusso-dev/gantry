@@ -96,7 +96,9 @@ pub fn pack_diode_bundle(
     let manifest_json =
         serde_json::to_vec_pretty(&receipt).context("failed serializing diode manifest")?;
 
-    let mut cur = Cursor::new(Vec::with_capacity(file_bytes.len() + manifest_json.len() + 1024));
+    let mut cur = Cursor::new(Vec::with_capacity(
+        file_bytes.len() + manifest_json.len() + 1024,
+    ));
     {
         let mut zw = ZipWriter::new(&mut cur);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -198,8 +200,8 @@ pub fn verify_and_unpack_diode_bundle(
         }
     }
 
-    let manifest_raw =
-        manifest_bytes.ok_or_else(|| anyhow::anyhow!("Diode bundle missing manifest.signed.json"))?;
+    let manifest_raw = manifest_bytes
+        .ok_or_else(|| anyhow::anyhow!("Diode bundle missing manifest.signed.json"))?;
     let (payload_filename, payload_bytes) =
         payload_entry.ok_or_else(|| anyhow::anyhow!("Diode bundle missing payload file"))?;
 
@@ -217,7 +219,9 @@ pub fn verify_and_unpack_diode_bundle(
         receipt.manifest.detached_file_signature_b64.as_deref(),
     ) {
         if file_sig != manifest_sig.trim() {
-            bail!("Bundled .sig file does not match detached_file_signature_b64 in signed manifest");
+            bail!(
+                "Bundled .sig file does not match detached_file_signature_b64 in signed manifest"
+            );
         }
     }
 

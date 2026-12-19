@@ -874,8 +874,8 @@ pub async fn fetch_oidc_jwks(
         bail!("OIDC JWKS endpoint returned HTTP {}", resp.status());
     }
     let body = read_capped_bytes(resp, 1024 * 1024, "OIDC JWKS document").await?;
-    let jwks: OidcJwkSet =
-        serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("Invalid OIDC JWKS JSON: {e}"))?;
+    let jwks: OidcJwkSet = serde_json::from_slice(&body)
+        .map_err(|e| anyhow::anyhow!("Invalid OIDC JWKS JSON: {e}"))?;
     if jwks.keys.is_empty() {
         bail!("OIDC JWKS contains no keys");
     }
@@ -991,7 +991,11 @@ fn normalize_issuer(iss: &str) -> String {
 
 /// Replace ONLY the first path segment matching `placeholder` (`{tenantid}`, `common`, `organizations`)
 /// inside an issuer URL.
-fn substitute_first_tenant_segment(issuer: &str, placeholder: &str, tenant_id: &str) -> Option<String> {
+fn substitute_first_tenant_segment(
+    issuer: &str,
+    placeholder: &str,
+    tenant_id: &str,
+) -> Option<String> {
     let scheme_end = issuer.find("://")?;
     let after_scheme = &issuer[scheme_end + 3..];
     let path_start = after_scheme.find('/')?;
@@ -1021,9 +1025,7 @@ pub fn verify_discovered_issuer(configured_issuer: &str, discovered_issuer: &str
             }
         }
     }
-    bail!(
-        "OIDC discovery issuer '{disc}' does not match configured issuer_url '{cfg}'"
-    );
+    bail!("OIDC discovery issuer '{disc}' does not match configured issuer_url '{cfg}'");
 }
 
 fn issuer_matches(
@@ -1055,7 +1057,8 @@ fn issuer_matches(
                 .any(|allowed| allowed.trim().eq_ignore_ascii_case(tid_clean))
         {
             for placeholder in ["{tenantid}", "common", "organizations"] {
-                if let Some(expanded) = substitute_first_tenant_segment(&exp, placeholder, tid_clean)
+                if let Some(expanded) =
+                    substitute_first_tenant_segment(&exp, placeholder, tid_clean)
                 {
                     if expanded == got {
                         return true;
@@ -1204,9 +1207,7 @@ pub fn verify_oidc_id_token(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("OIDC ID token missing 'iss' claim"))?;
     if !issuer_matches(expected_issuer, token_iss, &claims, allowed_tenant_ids) {
-        bail!(
-            "OIDC ID token issuer mismatch: expected '{expected_issuer}', got '{token_iss}'"
-        );
+        bail!("OIDC ID token issuer mismatch: expected '{expected_issuer}', got '{token_iss}'");
     }
 
     // 2. Audience + Authorized Party (OIDC Core §3.1.3.7)
@@ -1270,7 +1271,10 @@ pub fn verify_oidc_id_token(
         .unwrap_or(&sub);
     let mut username = sanitize_oidc_username(raw_username);
     if username.is_empty() {
-        username = format!("oidc_{}", &hex::encode(Sha256::digest(sub.as_bytes()))[..16]);
+        username = format!(
+            "oidc_{}",
+            &hex::encode(Sha256::digest(sub.as_bytes()))[..16]
+        );
     }
 
     let display_name = claims
