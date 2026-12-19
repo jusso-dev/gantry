@@ -1063,6 +1063,7 @@ dependencies = [
  "mime_guess",
  "rand 0.8.8",
  "reqwest",
+ "rusqlite",
  "rust-embed",
  "rustls-pemfile",
  "serde",

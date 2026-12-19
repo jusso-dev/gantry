@@ -114,7 +114,51 @@ pub struct ExpiryReport {
     pub expired_file_sha256s: Vec<String>,
 }
 
-/// Append-only security audit log entry (`GET /api/v4/system/audit/`).
+/// Genesis `prev_hash` for the first entry in the tamper-evident `audit_log` hash chain.
+pub const AUDIT_GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Compute the canonical SHA-256 hash chain digest for a single `audit_log` row.
+/// Uses explicit length-prefixed framing so field contents cannot collide across boundaries.
+pub fn compute_audit_entry_hash(
+    prev_hash: &str,
+    ts_rfc3339: &str,
+    actor: &str,
+    action: &str,
+    target: &str,
+    outcome: &str,
+    detail_json: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    for field in [
+        prev_hash,
+        ts_rfc3339,
+        actor,
+        action,
+        target,
+        outcome,
+        detail_json,
+    ] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Result returned by `Datastore::verify_audit_chain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditChainVerification {
+    pub valid: bool,
+    pub total_entries: u64,
+    pub verified_entries: u64,
+    pub head_hash: String,
+    #[serde(default)]
+    pub first_broken_id: Option<i64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Append-only, hash-chained security audit log entry (`GET /api/v4/system/audit/`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditLogEntry {
     pub id: i64,
@@ -124,6 +168,10 @@ pub struct AuditLogEntry {
     pub target: String,
     pub outcome: String,
     pub detail: serde_json::Value,
+    #[serde(default)]
+    pub prev_hash: String,
+    #[serde(default)]
+    pub entry_hash: String,
 }
 
 /// Persisted SIEM sink configuration record stored in `siem_sinks`.
@@ -1034,6 +1082,7 @@ impl Datastore {
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_access_lvl_columns(&mut conn)?;
         migrate_oidc_states_columns(&mut conn)?;
+        migrate_audit_log_hash_chain(&mut conn)?;
         // Invalidate any legacy unhashed session tokens that are not 64-char SHA-256 hex digests.
         conn.execute("DELETE FROM sessions WHERE length(token) != 64", [])?;
         backfill_api_keys_table(&mut conn)?;
@@ -5674,7 +5723,7 @@ impl Datastore {
     // Security Audit Log (Append-Only)
     // ------------------------------------------------------------------------
 
-    /// Append an immutable security audit event to `audit_log`.
+    /// Append an immutable, SHA-256 hash-chained security audit event to `audit_log`.
     pub fn append_audit_log(
         &self,
         actor: &str,
@@ -5683,16 +5732,49 @@ impl Datastore {
         outcome: &str,
         detail: serde_json::Value,
     ) -> StoreResult<AuditLogEntry> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let raw_now = Utc::now();
         let ts = DateTime::from_timestamp_micros(raw_now.timestamp_micros()).unwrap_or(raw_now);
+        let ts_str = fmt_dt(ts);
         let detail_json = serde_json::to_string(&detail)?;
-        conn.execute(
-            "INSERT INTO audit_log (ts, actor, action, target, outcome, detail_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![fmt_dt(ts), actor, action, target, outcome, detail_json],
+
+        let prev_hash: String = tx
+            .query_row(
+                "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .filter(|h: &String| !h.is_empty())
+            .unwrap_or_else(|| AUDIT_GENESIS_HASH.to_string());
+
+        let entry_hash = compute_audit_entry_hash(
+            &prev_hash,
+            &ts_str,
+            actor,
+            action,
+            target,
+            outcome,
+            &detail_json,
+        );
+
+        tx.execute(
+            "INSERT INTO audit_log (ts, actor, action, target, outcome, detail_json, prev_hash, entry_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                ts_str,
+                actor,
+                action,
+                target,
+                outcome,
+                detail_json,
+                prev_hash,
+                entry_hash
+            ],
         )?;
-        let id = conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
         Ok(AuditLogEntry {
             id,
             ts,
@@ -5701,7 +5783,139 @@ impl Datastore {
             target: target.to_string(),
             outcome: outcome.to_string(),
             detail,
+            prev_hash,
+            entry_hash,
         })
+    }
+
+    /// Walk the entire `audit_log` hash chain in ascending `id` order and verify every
+    /// `prev_hash` linkage and `entry_hash` digest. Reports the first broken entry if tampered.
+    pub fn verify_audit_chain(&self) -> StoreResult<AuditChainVerification> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, actor, action, target, outcome, detail_json, prev_hash, entry_hash
+             FROM audit_log
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+
+        let mut expected_prev = AUDIT_GENESIS_HASH.to_string();
+        let mut total_entries: u64 = 0;
+        let mut verified_entries: u64 = 0;
+        let mut first_broken_id: Option<i64> = None;
+        let mut first_error: Option<String> = None;
+        let mut head_hash = AUDIT_GENESIS_HASH.to_string();
+
+        for row_res in rows {
+            let (id, ts_s, actor, action, target, outcome, detail_json, prev_hash, entry_hash) =
+                row_res?;
+            total_entries += 1;
+
+            if first_broken_id.is_none() {
+                if prev_hash != expected_prev {
+                    first_broken_id = Some(id);
+                    first_error = Some(format!(
+                        "Hash chain link broken at audit entry id={id}: prev_hash mismatch (expected {expected_prev}, found {prev_hash})"
+                    ));
+                } else {
+                    let recomputed = compute_audit_entry_hash(
+                        &prev_hash,
+                        &ts_s,
+                        &actor,
+                        &action,
+                        &target,
+                        &outcome,
+                        &detail_json,
+                    );
+                    if entry_hash != recomputed {
+                        first_broken_id = Some(id);
+                        first_error = Some(format!(
+                            "Audit entry tampered at id={id}: entry_hash mismatch (expected {recomputed}, found {entry_hash})"
+                        ));
+                    } else {
+                        verified_entries += 1;
+                        expected_prev = entry_hash.clone();
+                        head_hash = entry_hash;
+                    }
+                }
+            }
+        }
+
+        Ok(AuditChainVerification {
+            valid: first_broken_id.is_none(),
+            total_entries,
+            verified_entries,
+            head_hash,
+            first_broken_id,
+            error: first_error,
+        })
+    }
+
+    /// Export audit log entries in ascending chronological (`id ASC`) order with optional
+    /// RFC 3339 date range (`from_ts`..=`to_ts`) and exact or prefix `action` filter.
+    pub fn export_audit_logs_ordered(
+        &self,
+        from_ts: Option<&str>,
+        to_ts: Option<&str>,
+        action_filter: Option<&str>,
+        limit: u64,
+    ) -> StoreResult<Vec<AuditLogEntry>> {
+        let conn = self.conn()?;
+        let limit_i64 = limit.clamp(1, 50_000) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, ts, actor, action, target, outcome, detail_json, prev_hash, entry_hash
+             FROM audit_log
+             ORDER BY id ASC",
+        )?;
+        let mapped = stmt.query_map([], row_to_audit_entry)?;
+        let from_dt = from_ts
+            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        let to_dt = to_ts
+            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        let filter = action_filter.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut out = Vec::new();
+        for r in mapped {
+            let entry = r?;
+            if let Some(f) = from_dt {
+                if entry.ts < f {
+                    continue;
+                }
+            }
+            if let Some(t) = to_dt {
+                if entry.ts > t {
+                    continue;
+                }
+            }
+            if let Some(act) = filter {
+                if let Some(prefix) = act.strip_suffix('*') {
+                    if !entry.action.starts_with(prefix) {
+                        continue;
+                    }
+                } else if entry.action != act {
+                    continue;
+                }
+            }
+            out.push(entry);
+            if out.len() as i64 >= limit_i64 {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// List security audit log entries ordered newest-first, with optional exact or prefix `action` filter.
@@ -5725,7 +5939,7 @@ impl Datastore {
                     |r| r.get(0),
                 )?;
                 let mut stmt = conn.prepare(
-                    "SELECT id, ts, actor, action, target, outcome, detail_json
+                    "SELECT id, ts, actor, action, target, outcome, detail_json, prev_hash, entry_hash
                      FROM audit_log
                      WHERE action LIKE ?1
                      ORDER BY id DESC
@@ -5745,7 +5959,7 @@ impl Datastore {
                     |r| r.get(0),
                 )?;
                 let mut stmt = conn.prepare(
-                    "SELECT id, ts, actor, action, target, outcome, detail_json
+                    "SELECT id, ts, actor, action, target, outcome, detail_json, prev_hash, entry_hash
                      FROM audit_log
                      WHERE action = ?1
                      ORDER BY id DESC
@@ -5762,7 +5976,7 @@ impl Datastore {
         } else {
             let total: i64 = conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
             let mut stmt = conn.prepare(
-                "SELECT id, ts, actor, action, target, outcome, detail_json
+                "SELECT id, ts, actor, action, target, outcome, detail_json, prev_hash, entry_hash
                  FROM audit_log
                  ORDER BY id DESC
                  LIMIT ?1 OFFSET ?2",
@@ -7031,7 +7245,102 @@ fn row_to_audit_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry
         target: row.get(4)?,
         outcome: row.get(5)?,
         detail,
+        prev_hash: row.get::<_, String>(7).unwrap_or_default(),
+        entry_hash: row.get::<_, String>(8).unwrap_or_default(),
     })
+}
+
+/// Idempotently add `prev_hash` and `entry_hash` to `audit_log`, backfill any legacy unchained rows
+/// in ascending `id` order, and install SQLite immutability triggers rejecting `UPDATE` and `DELETE`.
+fn migrate_audit_log_hash_chain(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+    let mut existing_cols = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(audit_log)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for r in rows {
+            existing_cols.insert(r?);
+        }
+    }
+    if !existing_cols.contains("prev_hash") {
+        conn.execute(
+            "ALTER TABLE audit_log ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !existing_cols.contains("entry_hash") {
+        conn.execute(
+            "ALTER TABLE audit_log ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+
+    let unchained_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE entry_hash = '' OR prev_hash = ''",
+        [],
+        |r| r.get(0),
+    )?;
+    if unchained_count > 0 {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_audit_log_no_update;
+             DROP TRIGGER IF EXISTS trg_audit_log_no_delete;",
+        )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let rows_data: Vec<(i64, String, String, String, String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, ts, actor, action, target, outcome, detail_json
+                 FROM audit_log
+                 ORDER BY id ASC",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?;
+            let mut v = Vec::new();
+            for row in mapped {
+                v.push(row?);
+            }
+            v
+        };
+        let mut prev = AUDIT_GENESIS_HASH.to_string();
+        for (id, ts_s, actor, action, target, outcome, detail_json) in rows_data {
+            let hash = compute_audit_entry_hash(
+                &prev,
+                &ts_s,
+                &actor,
+                &action,
+                &target,
+                &outcome,
+                &detail_json,
+            );
+            tx.execute(
+                "UPDATE audit_log SET prev_hash = ?1, entry_hash = ?2 WHERE id = ?3",
+                params![prev, hash, id],
+            )?;
+            prev = hash;
+        }
+        tx.commit()?;
+    }
+
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_update
+         BEFORE UPDATE ON audit_log
+         BEGIN
+             SELECT RAISE(ABORT, 'audit_log is immutable: UPDATE is prohibited');
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_delete
+         BEFORE DELETE ON audit_log
+         BEGIN
+             SELECT RAISE(ABORT, 'audit_log is immutable: DELETE is prohibited');
+         END;",
+    )?;
+    Ok(())
 }
 
 fn is_accessible_row(
@@ -7479,7 +7788,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
     action TEXT NOT NULL,
     target TEXT NOT NULL,
     outcome TEXT NOT NULL,
-    detail_json TEXT NOT NULL
+    detail_json TEXT NOT NULL,
+    prev_hash TEXT NOT NULL DEFAULT '',
+    entry_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);

@@ -11,12 +11,13 @@ use chrono::{DateTime, Utc};
 use gantry_markings::ClassificationEngine;
 
 pub use datastore::{
-    all_schemas, hash_api_key, hash_password, redact_analysis_result, redact_list_sources,
-    schema_for_index, search_fields_metadata, verify_password, AlertStatistics, AuditLogEntry,
-    Datastore, ExpiryReport, HashSearchResult, IdempotencyRecord, LabelCount, OidcStateFull,
-    OidcStateRecord, Session, SiemSinkRow, SubmissionFileEdge, SystemCounts, UserMfaRecord,
-    ALERTS_SCHEMA, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA, RESULTS_SCHEMA,
-    SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
+    all_schemas, compute_audit_entry_hash, hash_api_key, hash_password, redact_analysis_result,
+    redact_list_sources, schema_for_index, search_fields_metadata, verify_password,
+    AlertStatistics, AuditChainVerification, AuditLogEntry, Datastore, ExpiryReport,
+    HashSearchResult, IdempotencyRecord, LabelCount, OidcStateFull, OidcStateRecord, Session,
+    SiemSinkRow, SubmissionFileEdge, SystemCounts, UserMfaRecord, ALERTS_SCHEMA,
+    AUDIT_GENESIS_HASH, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA,
+    RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
 };
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;

@@ -333,6 +333,8 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v4/system/icap", get(system::system_icap))
         .route("/api/v4/system/mde", get(system::system_mde))
         .route("/api/v4/system/audit", get(system::list_audit_logs))
+        .route("/api/v4/system/audit/verify", get(system::verify_audit_logs))
+        .route("/api/v4/system/audit/export", get(system::export_audit_logs))
         .route(
             "/api/v4/system/classification",
             get(system::system_classification),

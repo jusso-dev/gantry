@@ -102,4 +102,9 @@ pub struct ServerConfig {
     /// Optional syscall probe to execute after locking down `--sandbox-selftest` (`open`, `socket`, `exec`).
     #[arg(long, hide = true)]
     pub sandbox_selftest_probe: Option<String>,
+
+    /// Verify the SHA-256 tamper-evident hash chain over `audit_log` in `--data-dir` and exit
+    /// (`0` if valid, `1` if tampered).
+    #[arg(long, default_value_t = false)]
+    pub verify_audit_log: bool,
 }

@@ -9,6 +9,7 @@ pub mod housekeeping;
 pub mod ingester;
 pub mod ingress;
 pub mod registry;
+pub mod signing;
 pub mod sinks;
 pub mod workflow;
 
@@ -31,6 +32,10 @@ pub use ingress::{
 };
 pub use registry::{
     ExternalTask, ExternalTaskError, ExternalTaskQueue, ExternalTaskResult, ServiceRegistry,
+};
+pub use signing::{
+    compute_key_id, sign_release_receipt, verify_bytes, verify_signed_release_receipt,
+    AgencySigningKey, ReleaseReceiptManifest, SignedReleaseReceipt,
 };
 pub use sinks::{
     build_mde_indicator_payload, escape_cef_extension, escape_cef_header, format_cef_line,

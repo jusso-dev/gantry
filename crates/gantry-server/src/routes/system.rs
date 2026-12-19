@@ -369,6 +369,128 @@ pub async fn list_audit_logs(
     }))
 }
 
+/// `GET /api/v4/system/audit/verify` — Walk the entire SHA-256 `audit_log` hash chain and report
+/// integrity status and the first broken entry (if any) (Admin only).
+pub async fn verify_audit_logs(
+    State(state): State<AppState>,
+    AdminUser(_admin): AdminUser,
+) -> ApiResult<ApiJson<Value>> {
+    let report = state.db().verify_audit_chain()?;
+    ok(json!({
+        "valid": report.valid,
+        "total_entries": report.total_entries,
+        "verified_entries": report.verified_entries,
+        "head_hash": report.head_hash,
+        "first_broken_id": report.first_broken_id,
+        "error": report.error,
+        "public_key_pem": state.signing_key.public_key_pem(),
+        "key_id": state.signing_key.key_id(),
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AuditExportQuery {
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub sign: Option<bool>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+fn csv_escape_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// `GET /api/v4/system/audit/export` — Export ordered tamper-evident audit log records (`json` or `csv`)
+/// with chain verification status and optional Ed25519 digital signature (`sign=true`) (Admin only).
+pub async fn export_audit_logs(
+    State(state): State<AppState>,
+    AdminUser(_admin): AdminUser,
+    Query(query): Query<AuditExportQuery>,
+) -> ApiResult<ApiJson<Value>> {
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .trim()
+        .to_ascii_lowercase();
+    let sign = query.sign.unwrap_or(false);
+    let limit = query.limit.unwrap_or(10_000).clamp(1, 50_000);
+
+    let verification = state.db().verify_audit_chain()?;
+    let entries = state.db().export_audit_logs_ordered(
+        query.from.as_deref(),
+        query.to.as_deref(),
+        query.action.as_deref(),
+        limit,
+    )?;
+
+    let (content_type, payload_text) = if format == "csv" {
+        let mut csv = String::from("id,ts,actor,action,target,outcome,prev_hash,entry_hash,detail_json\n");
+        for e in &entries {
+            let detail_s = serde_json::to_string(&e.detail).unwrap_or_default();
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{}\n",
+                e.id,
+                csv_escape_field(&e.ts.to_rfc3339()),
+                csv_escape_field(&e.actor),
+                csv_escape_field(&e.action),
+                csv_escape_field(&e.target),
+                csv_escape_field(&e.outcome),
+                csv_escape_field(&e.prev_hash),
+                csv_escape_field(&e.entry_hash),
+                csv_escape_field(&detail_s),
+            ));
+        }
+        ("text/csv", csv)
+    } else {
+        let body = json!({
+            "exported_at": chrono::Utc::now().to_rfc3339(),
+            "chain_valid": verification.valid,
+            "head_hash": verification.head_hash,
+            "total_exported": entries.len(),
+            "entries": entries,
+        });
+        (
+            "application/json",
+            serde_json::to_string(&body)
+                .map_err(|e| ApiError::Internal(format!("Audit export JSON error: {e}")))?,
+        )
+    };
+
+    let signature_obj = if sign {
+        let sig_b64 = state.signing_key.sign_bytes(payload_text.as_bytes());
+        json!({
+            "algorithm": "Ed25519",
+            "key_id": state.signing_key.key_id(),
+            "public_key_pem": state.signing_key.public_key_pem(),
+            "signature_b64": sig_b64,
+        })
+    } else {
+        Value::Null
+    };
+
+    ok(json!({
+        "format": format,
+        "content_type": content_type,
+        "chain_verification": verification,
+        "count": entries.len(),
+        "payload": payload_text,
+        "signature": signature_obj,
+    }))
+}
+
 /// Build the classification definition JSON enriched with `levels_map` for the React console.
 pub fn build_classification_payload(state: &AppState) -> Value {
     let def = state.markings().definition();

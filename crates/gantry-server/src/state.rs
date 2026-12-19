@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gantry_core::GantryEngine;
+use gantry_core::{AgencySigningKey, GantryEngine};
 use gantry_markings::ClassificationEngine;
 use gantry_models::User;
 use gantry_store::{Datastore, EventHub, LocalFileStore, Storage};
@@ -65,6 +65,7 @@ pub struct AppState {
     pub oidc_allow_loopback: bool,
     pub api_rate_limiter: ApiRateLimiter,
     pub callback_signing_secret: Option<String>,
+    pub signing_key: Arc<AgencySigningKey>,
     pub login_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     pub argon2_semaphore: Arc<Semaphore>,
     pub ws_semaphore: Arc<Semaphore>,
@@ -78,6 +79,11 @@ impl AppState {
         static_dir: Option<PathBuf>,
         alert_threshold: i32,
     ) -> Self {
+        let signing_key = Arc::new(
+            AgencySigningKey::load_or_create(engine.storage().filestore.root().parent().unwrap_or(engine.storage().filestore.root()))
+                .or_else(|_| AgencySigningKey::generate())
+                .expect("Ed25519 agency signing key"),
+        );
         Self {
             engine,
             no_auth,
@@ -94,6 +100,7 @@ impl AppState {
             oidc_allow_loopback: false,
             api_rate_limiter: ApiRateLimiter::new(0),
             callback_signing_secret: None,
+            signing_key,
             login_failures: Arc::new(Mutex::new(HashMap::new())),
             argon2_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2_JOBS)),
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CONNECTIONS)),
