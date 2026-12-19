@@ -29,14 +29,20 @@ Verify these five items before exposing Gantry to users or network traffic:
 - **Never** leave the factory default (`gantry-admin`) or set `GANTRY_NO_AUTH=true` (`--no-auth`) in production. `--no-auth` bypasses all authentication and grants every request full `admin` privileges.
 - `GANTRY_ADMIN_PASSWORD` is only used on **first database initialization** to seed the `admin` account. Changing it later does not rotate an existing password.
 
-### 2. Enable OS-rlimit CDR Sandboxing
-- Always enable `--cdr-sandbox` (`GANTRY_CDR_SANDBOX=true`) in production (enabled by default in `docker-compose.yml`).
-- When enabled, every untrusted document parse and reconstruction runs in a short-lived `gantry --cdr-worker` child process with OS `setrlimit` caps:
-  - `RLIMIT_CPU`: `policy.sys.timeout_secs.clamp(1, 300) + 5` seconds
-  - `RLIMIT_NOFILE`: `64` open file descriptors
-  - `RLIMIT_AS`: `512 MiB` virtual memory cap (Linux)
-  - Strict parent wall-clock timeout and `kill_on_drop(true)`
-- If a malformed file triggers a crash, OOM, or timeout, the worker fails closed (`Disallowed`, Item ID `9006`) while the main Gantry server stays completely unaffected.
+### 2. Kernel-Enforced Parser & CDR Sandboxing (`seccomp-bpf` + `setrlimit`, On by Default)
+- `--cdr-sandbox` (`GANTRY_CDR_SANDBOX=true`) is **enabled by default** in both `ServerConfig` and Docker.
+- When enabled, Deep CDR (`gantry --cdr-worker`) **and** all 5 untrusted triage parsers (`Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `ProactiveDlp`, `VulnSbom` via `gantry --parser-worker`) run in short-lived child processes with:
+  - **Cleared environment:** Zero secrets, API keys, or callback tokens inherited from the parent server.
+  - **OS `setrlimit` caps:** `RLIMIT_CORE=0`, `RLIMIT_CPU = timeout_secs + 5s`, `RLIMIT_NOFILE=64`, Linux `RLIMIT_AS=512 MiB`, bounded concurrency semaphores, and strict parent wall-clock `kill_on_drop(true)`.
+  - **Linux `seccomp-bpf` syscall lockdown (`x86_64` & `aarch64`):** `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`, and a strict BPF filter installed after stdin is closed — allowing only pure-compute heap allocation (with `W^X`, blocking `PROT_EXEC`) and already-open stdio writes, and killing the worker (`SECCOMP_RET_KILL_PROCESS` / `SIGSYS`) on any `open`/`openat`, `socket`/`connect`, or `execve`/`fork`/`clone` call.
+- Verify live kernel enforcement inside any Linux deployment with:
+  ```bash
+  gantry --sandbox-selftest                                # expect exit 0 (seccomp_supported: true)
+  gantry --sandbox-selftest --sandbox-selftest-probe=open  # expect exit 159 (SIGSYS)
+  gantry --sandbox-selftest --sandbox-selftest-probe=socket
+  gantry --sandbox-selftest --sandbox-selftest-probe=exec
+  ```
+- If a malformed file triggers a crash, OOM, disallowed syscall, or timeout, the worker fails closed (`Disallowed`, Item ID `9006` for CDR) while the main Gantry server stays completely unaffected.
 
 ### 3. Terminate HTTPS & Enforce Secure Cookies
 - Gantry serves plain HTTP on `--bind` (default `127.0.0.1:8080`). Terminate TLS in front of Gantry using Nginx, Caddy, Envoy, HAProxy, or **Tailscale Serve**.
@@ -607,7 +613,7 @@ curl -fsS http://127.0.0.1:8080/readyz
 | `--admin-password` | `GANTRY_ADMIN_PASSWORD` | `gantry-admin` | Initial password for seeded `admin` user (first boot only) |
 | `--no-auth` | `GANTRY_NO_AUTH` | `false` | Local single-user lab mode (**never enable in production**) |
 | `--classification-preset` | `GANTRY_CLASSIFICATION_PRESET` | `tlp` | Classification scheme: `tlp` (TLP 2.0) or `au_pspf_ism` (`au-pspf-ism`) |
-| `--cdr-sandbox` | `GANTRY_CDR_SANDBOX` | `false` (`true` in Docker) | Run CDR parsing/rebuild in OS-rlimit `gantry --cdr-worker` child process |
+| `--cdr-sandbox` | `GANTRY_CDR_SANDBOX` | `true` | Isolate Deep CDR (`--cdr-worker`) and all 5 untrusted triage parsers (`--parser-worker`) with Linux `seccomp-bpf` + `setrlimit` + cleared env |
 | `--cookie-secure` | `GANTRY_COOKIE_SECURE` | `false` | Force `Secure` flag on `gantry_session` cookie (auto-on under `X-Forwarded-Proto: https`) |
 | `--cors-origins` | `GANTRY_CORS_ORIGINS` | *(same-origin)* | Comma-separated allowed CORS / CSRF origins |
 | `--service-api-key` | `GANTRY_SERVICE_API_KEY` | *(admin only)* | Shared secret for external workers calling `/api/v1/service/*` |

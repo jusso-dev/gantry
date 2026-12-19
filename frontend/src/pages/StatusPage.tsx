@@ -429,7 +429,7 @@ export function StatusPage() {
       </div>
 
       {/* Horizontal System Telemetry Strip */}
-      <div className="g-surface grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
+      <div className="g-surface grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
         <div className="px-4 py-3">
           <div className="text-[11px] font-medium text-[var(--color-muted)]">
             Status
@@ -469,12 +469,41 @@ export function StatusPage() {
           </div>
         </div>
 
-        <div className="px-4 py-3 col-span-2 sm:col-span-1">
+        <div className="px-4 py-3">
           <div className="text-[11px] font-medium text-[var(--color-muted)]">
             Storage size
           </div>
           <div className="mt-1 text-lg font-bold tabular-nums text-[var(--color-ink)]">
             {bytesToSize(status?.storage_bytes)}
+          </div>
+        </div>
+
+        <div className="px-4 py-3" title={status?.sandbox_mode || 'Unknown'}>
+          <div className="text-[11px] font-medium text-[var(--color-muted)]">
+            Parser sandbox
+          </div>
+          <div className="mt-1 flex items-center gap-1.5">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                status?.sandbox_mode?.startsWith('out-of-process')
+                  ? 'bg-[var(--verdict-safe)]'
+                  : 'bg-[var(--verdict-suspicious)]'
+              }`}
+            />
+            <span className="text-sm font-bold uppercase text-[var(--color-ink)] truncate">
+              {status?.sandbox_mode?.includes('seccomp-bpf')
+                ? 'SECCOMP-BPF'
+                : status?.sandbox_mode?.startsWith('out-of-process')
+                  ? 'RLIMITS'
+                  : 'IN-PROCESS'}
+            </span>
+          </div>
+          <div className="text-[10px] text-[var(--color-muted)] truncate">
+            {status?.sandbox_mode?.includes('seccomp-bpf')
+              ? 'CDR + 5 parsers isolated'
+              : status?.sandbox_mode?.startsWith('out-of-process')
+                ? 'OS rlimits + cleared env'
+                : 'Sandbox disabled'}
           </div>
         </div>
       </div>

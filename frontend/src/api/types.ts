@@ -553,6 +553,8 @@ export interface SystemStatusResponse {
   status: string;
   version: string;
   uptime_secs: number;
+  sandbox_mode?: string;
+  seccomp_supported?: boolean;
   metrics?: Record<string, unknown>;
   services_summary?: Array<{
     name: string;

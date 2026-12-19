@@ -173,6 +173,110 @@ export const DOC_PAGES: DocPage[] = [
     ],
   },
   {
+    slug: 'positioning',
+    group: 'Start here',
+    title: 'Positioning, integrations & assurance',
+    summary:
+      'What Gantry solves natively as a Sovereign File Security & Cross-Domain Control Plane, where it stands on the shoulders of third-party giants (MetaDefender, MDE, ClamAV, CAPEv2), and how malicious files are safely contained.',
+    primaryAction: { label: 'View System & Sandbox Status', to: '/manage/status' },
+    sections: [
+      {
+        id: 'elevator-pitch',
+        heading: 'What Gantry solves natively vs. third-party giants',
+        paragraphs: [
+          'Gantry is a sovereign, air-gap-ready File Security & Cross-Domain Control Plane. Instead of stitching together separate upload portals, CDR appliances, DLP scanners, quarantine spreadsheets, and ICAP filters, Gantry unifies policy enforcement, pure-Rust Deep CDR, Proactive DLP, offline SBOM/CVE gating, TLP/PSPF classification enforcement, and Separation-of-Duties approval into one deployable binary.',
+          'Where specialized commercial coverage is needed — such as 20+ offline commercial AV engines or live Windows VM detonation — Gantry stands on the shoulders of giants via built-in connectors and its External Worker SDK (`/api/v1/service/*`).',
+        ],
+        table: {
+          headers: ['Layer', 'Built into Gantry natively (offline)', 'Optional third-party giants'],
+          rows: [
+            {
+              cells: [
+                'Deep CDR (Sanitization)',
+                'Fail-closed pure-Rust rebuilders for 16 core formats (PDF, OOXML, ODF, RTF, EML, CSV, HTML, SVG, 5 image formats, ZIP) inside seccomp-bpf workers',
+                'Dangerzone hook (pixel-flattened PDFs) or OPSWAT MetaDefender Core for niche/legacy formats (CAD/DWG, legacy .doc/.xls/.ppt)',
+              ],
+              actionLabel: 'Clean file',
+              actionTo: '/clean',
+            },
+            {
+              cells: [
+                'Malware & AV Detection',
+                'Pure-Rust YARA engine, PE/ELF/Mach-O inspector, script/macro deobfuscation, entropy & ssdeep, SHA-256 badlist/safelist',
+                'Microsoft Defender (local mdatp + MDE Cloud), ClamAV (clamd), OPSWAT MetaDefender Core (20+ commercial AV engines), custom AV workers',
+              ],
+              actionLabel: 'Services',
+              actionTo: '/manage/services',
+            },
+            {
+              cells: [
+                'Behavioral Detonation',
+                'Intentionally never executes untrusted files inside Gantry',
+                'CAPEv2 dynamic sandbox integration for VM behavioral detonation',
+              ],
+            },
+            {
+              cells: [
+                'DLP & SBOM Gating',
+                'Proactive DLP + redaction (AU TFN/ABN/Medicare, cards, secrets, custom rules) and CycloneDX 1.5 offline SBOM/CVE matching',
+                'Opt-in online OSV.dev enrichment (strictly blocked for TLP:RED / PROTECTED+)',
+              ],
+              actionLabel: 'Gatekeeper',
+              actionTo: '/gatekeeper',
+            },
+            {
+              cells: [
+                'Cross-Domain & Identity',
+                'TLP 2.0 & AU PSPF/ISM lattice, directional policies, Separation-of-Duties quarantine, TOTP MFA, external dropboxes, audit log',
+                'Entra ID / Okta / Keycloak (OIDC/PKCE) + Sentinel, Elastic, Splunk, Syslog CEF & MDE Indicator push',
+              ],
+              actionLabel: 'Transfers',
+              actionTo: '/transfers',
+            },
+          ],
+        },
+      },
+      {
+        id: 'deployment-profiles',
+        heading: 'Three standard deployment profiles',
+        bullets: [
+          'Standalone Sovereign File Gateway: Gantry standalone (+ optional ClamAV / local MDE) for civilian government and regulated enterprises needing air-gap CDR, DLP, SBOM gating, and dual-person release without SaaS egress.',
+          'High-Assurance Multi-Engine Guard: Gantry as the sovereign PSPF/TLP control plane, pure-Rust CDR/DLP layer, and Separation-of-Duties gate orchestrating OPSWAT MetaDefender Core (multi-AV) and/or CAPEv2 (detonation).',
+          'Inline Proxy & AI/App Guard: RFC 3507 ICAP (:1344) behind Squid/NGINX/F5/Palo Alto, Strelka-compatible /api/v4/ingest, and the built-in 23-tool MCP server for AI pipelines.',
+        ],
+      },
+      {
+        id: 'malicious-file-assurance',
+        heading: 'How Gantry safely contains hostile files',
+        paragraphs: [
+          'Every untrusted document, image, archive, and binary parser runs in memory-safe Rust without ever executing uploaded files. On Linux, Gantry isolates Deep CDR (`--cdr-worker`) and all 5 untrusted triage parsers (`Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `ProactiveDlp`, `VulnSbom` via `--parser-worker`) inside ephemeral child processes locked down by the Linux kernel:',
+        ],
+        bullets: [
+          'Cleared environment: Zero server secrets, API keys, or tokens are inherited by parser workers.',
+          'OS resource caps (`setrlimit`): `RLIMIT_CORE=0`, bounded `RLIMIT_CPU`, `RLIMIT_NOFILE=64`, Linux `RLIMIT_AS=512 MiB`, bounded concurrency, and parent `kill_on_drop`.',
+          'Linux `seccomp-bpf` syscall lockdown (`x86_64` & `aarch64`): `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`, and a strict BPF allowlist blocking `open`/`openat`, `socket`/`connect`, `execve`/`fork`/`clone`, and `PROT_EXEC` (`W^X`) with instant kernel termination (`SIGSYS`).',
+          'Fail-closed outputs & safe analyst downloads: Corrupt/polyglot/unsupported files fail closed (`Disallowed`), raw downloads force `application/octet-stream` + `sandbox` CSP, and malware exports use ZipCrypto (`infected`) or CSE CaRT v1.',
+        ],
+        code: {
+          label: 'Verify live Linux kernel seccomp-bpf enforcement inside your container',
+          language: 'bash',
+          content: `# 1. Verify normal CDR passes under active seccomp-bpf + rlimits (expect exit 0)
+docker exec gantry-homelab /usr/local/bin/gantry --sandbox-selftest
+
+# 2. Verify forbidden syscalls are instantaneously killed by the Linux kernel (expect exit 159 / SIGSYS)
+docker exec gantry-homelab /usr/local/bin/gantry --sandbox-selftest --sandbox-selftest-probe=open
+docker exec gantry-homelab /usr/local/bin/gantry --sandbox-selftest --sandbox-selftest-probe=socket
+docker exec gantry-homelab /usr/local/bin/gantry --sandbox-selftest --sandbox-selftest-probe=exec`,
+        },
+        callout: {
+          tone: 'info',
+          title: 'Live verification in the console',
+          body: 'Open Manage → System status to confirm Parser sandbox reports SECCOMP-BPF (Linux) or RLIMITS (macOS) alongside live ICAP and SIEM sink telemetry.',
+        },
+      },
+    ],
+  },
+  {
     slug: 'how-it-works',
     group: 'Start here',
     title: 'How Gantry works',
