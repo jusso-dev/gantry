@@ -62,9 +62,10 @@ base64 = "0.22"
 argon2 = "0.6"
 rand = "0.8"
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
-ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
+zeroize = "1"
 tokio-rustls = "0.26"
-rustls-pemfile = "2"
+rustls-pki-types = { version = "1.12", features = ["std"] }
 regex = "1"
 aho-corasick = "1"
 libc = "0.2"

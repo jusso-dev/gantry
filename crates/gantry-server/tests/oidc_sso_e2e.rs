@@ -20,6 +20,7 @@ use gantry_server::{build_router, AppState};
 use gantry_store::{hash_password, Storage};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -38,9 +39,15 @@ struct MockIdpState {
     last_code_verifier: Arc<Mutex<Option<String>>>,
 }
 
+fn random_signing_key() -> SigningKey {
+    let mut seed = [0u8; ed25519_dalek::SECRET_KEY_LENGTH];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_bytes(&seed)
+}
+
 impl MockIdpState {
     fn new(issuer: String) -> Self {
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = random_signing_key();
         let pub_x_b64 = URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes());
         let priv_pem = signing
             .to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
@@ -67,7 +74,7 @@ impl MockIdpState {
             return jsonwebtoken::encode(&header, claims, &key).expect("hs256 encode");
         }
         let pem = if *self.override_wrong_key.lock().unwrap() {
-            let other = SigningKey::generate(&mut OsRng);
+            let other = random_signing_key();
             other
                 .to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
                 .unwrap()
