@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::Utc;
@@ -10,6 +12,10 @@ use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
+
+const MAX_BATCH_ALERT_IDS: usize = 200;
+const MAX_LABELS_PER_REQUEST: usize = 50;
+const MAX_LABEL_LEN: usize = 128;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListAlertsQuery {
@@ -127,7 +133,9 @@ pub async fn get_alert(
         .db()
         .get_alert(&alert_id)?
         .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state.ensure_accessible(&user, &alert.classification)?;
+    state
+        .ensure_accessible(&user, &alert.classification)
+        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
     ok(alert)
 }
 
@@ -150,11 +158,18 @@ pub async fn add_labels(
         .db()
         .get_alert(&alert_id)?
         .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state.ensure_accessible(&user, &alert.classification)?;
+    state
+        .ensure_accessible(&user, &alert.classification)
+        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
 
     let mut incoming = req.labels;
     if let Some(single) = req.label {
         incoming.push(single);
+    }
+    if incoming.len() > MAX_LABELS_PER_REQUEST {
+        return Err(ApiError::BadRequest(format!(
+            "Too many labels in a single request (maximum {MAX_LABELS_PER_REQUEST})"
+        )));
     }
 
     let mut added = Vec::new();
@@ -162,6 +177,11 @@ pub async fn add_labels(
         let lbl = raw.trim();
         if lbl.is_empty() {
             continue;
+        }
+        if lbl.len() > MAX_LABEL_LEN {
+            return Err(ApiError::BadRequest(format!(
+                "Alert label exceeds maximum length of {MAX_LABEL_LEN} bytes"
+            )));
         }
         if !alert.labels.iter().any(|existing| existing == lbl) {
             alert.labels.push(lbl.to_string());
@@ -199,7 +219,9 @@ pub async fn remove_label(
         .db()
         .get_alert(&alert_id)?
         .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state.ensure_accessible(&user, &alert.classification)?;
+    state
+        .ensure_accessible(&user, &alert.classification)
+        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
 
     let before = alert.labels.len();
     alert.labels.retain(|existing| existing != &label);
@@ -239,7 +261,9 @@ pub async fn set_priority(
         .db()
         .get_alert(&alert_id)?
         .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state.ensure_accessible(&user, &alert.classification)?;
+    state
+        .ensure_accessible(&user, &alert.classification)
+        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
 
     alert.priority = Some(req.priority);
     alert.events.push(AlertEvent {
@@ -276,7 +300,9 @@ pub async fn set_status(
         .db()
         .get_alert(&alert_id)?
         .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state.ensure_accessible(&user, &alert.classification)?;
+    state
+        .ensure_accessible(&user, &alert.classification)
+        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
 
     alert.status = Some(req.status);
     alert.events.push(AlertEvent {
@@ -307,9 +333,11 @@ pub async fn set_verdict(
         .db()
         .get_alert(&alert_id)?
         .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state.ensure_accessible(&user, &alert.classification)?;
+    state
+        .ensure_accessible(&user, &alert.classification)
+        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
 
-    apply_verdict_vote(&state, &mut alert, &user.username, &verdict)?;
+    apply_verdict_vote(&state, &user, &mut alert, &verdict)?;
     state.db().put_alert(&alert)?;
     state
         .events()
@@ -319,10 +347,11 @@ pub async fn set_verdict(
 
 fn apply_verdict_vote(
     state: &AppState,
+    user: &gantry_models::User,
     alert: &mut Alert,
-    username: &str,
     verdict: &str,
 ) -> ApiResult<()> {
+    let username = &user.username;
     match verdict.trim().to_ascii_lowercase().as_str() {
         "malicious" => {
             alert.verdict_non_malicious.retain(|u| u != username);
@@ -330,11 +359,13 @@ fn apply_verdict_vote(
                 alert.verdict_malicious.push(username.to_string());
             }
             if let Ok(Some(mut sub)) = state.db().get_submission(&alert.sid) {
-                sub.verdict_votes.non_malicious.retain(|u| u != username);
-                if !sub.verdict_votes.malicious.iter().any(|u| u == username) {
-                    sub.verdict_votes.malicious.push(username.to_string());
+                if state.ensure_accessible(user, &sub.classification).is_ok() {
+                    sub.verdict_votes.non_malicious.retain(|u| u != username);
+                    if !sub.verdict_votes.malicious.iter().any(|u| u == username) {
+                        sub.verdict_votes.malicious.push(username.to_string());
+                    }
+                    let _ = state.db().put_submission(&sub);
                 }
-                let _ = state.db().put_submission(&sub);
             }
             Ok(())
         }
@@ -344,16 +375,18 @@ fn apply_verdict_vote(
                 alert.verdict_non_malicious.push(username.to_string());
             }
             if let Ok(Some(mut sub)) = state.db().get_submission(&alert.sid) {
-                sub.verdict_votes.malicious.retain(|u| u != username);
-                if !sub
-                    .verdict_votes
-                    .non_malicious
-                    .iter()
-                    .any(|u| u == username)
-                {
-                    sub.verdict_votes.non_malicious.push(username.to_string());
+                if state.ensure_accessible(user, &sub.classification).is_ok() {
+                    sub.verdict_votes.malicious.retain(|u| u != username);
+                    if !sub
+                        .verdict_votes
+                        .non_malicious
+                        .iter()
+                        .any(|u| u == username)
+                    {
+                        sub.verdict_votes.non_malicious.push(username.to_string());
+                    }
+                    let _ = state.db().put_submission(&sub);
                 }
-                let _ = state.db().put_submission(&sub);
             }
             Ok(())
         }
@@ -373,7 +406,9 @@ pub async fn claim_ownership(
         .db()
         .get_alert(&alert_id)?
         .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state.ensure_accessible(&user, &alert.classification)?;
+    state
+        .ensure_accessible(&user, &alert.classification)
+        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
 
     alert.owner = Some(user.username.clone());
     alert.events.push(AlertEvent {
@@ -398,12 +433,114 @@ pub async fn claim_ownership(
     }))
 }
 
+/// Typed untagged value for `AlertBatchRequest` rejecting arbitrary nested JSON objects (`X-9a52ef6afc`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum AlertBatchValue {
+    Single(String),
+    List(Vec<String>),
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AlertBatchRequest {
     pub alert_ids: Vec<String>,
     pub action: String,
     #[serde(default)]
-    pub value: Option<Value>,
+    pub value: Option<AlertBatchValue>,
+}
+
+enum ParsedBatchAction {
+    Status(AlertStatus),
+    Priority(AlertPriority),
+    AddLabels(Vec<String>),
+    RemoveLabel(String),
+    Ownership,
+    Verdict(String),
+}
+
+fn parse_batch_action(
+    action: &str,
+    value: Option<&AlertBatchValue>,
+) -> ApiResult<ParsedBatchAction> {
+    match action {
+        "status" => {
+            let Some(AlertBatchValue::Single(s)) = value else {
+                return Err(ApiError::BadRequest(
+                    "Batch 'status' action requires a string value".to_string(),
+                ));
+            };
+            let status: AlertStatus = serde_json::from_value(Value::String(s.clone()))?;
+            Ok(ParsedBatchAction::Status(status))
+        }
+        "priority" => {
+            let Some(AlertBatchValue::Single(s)) = value else {
+                return Err(ApiError::BadRequest(
+                    "Batch 'priority' action requires a string value".to_string(),
+                ));
+            };
+            let priority: AlertPriority = serde_json::from_value(Value::String(s.clone()))?;
+            Ok(ParsedBatchAction::Priority(priority))
+        }
+        "label" | "add_label" | "labels" => {
+            let raw_labels: Vec<String> = match value {
+                Some(AlertBatchValue::Single(s)) => vec![s.clone()],
+                Some(AlertBatchValue::List(arr)) => arr.clone(),
+                None => {
+                    return Err(ApiError::BadRequest(
+                        "Batch 'label' action requires a string or string array value".to_string(),
+                    ));
+                }
+            };
+            if raw_labels.len() > MAX_LABELS_PER_REQUEST {
+                return Err(ApiError::BadRequest(format!(
+                    "Too many labels in batch request (maximum {MAX_LABELS_PER_REQUEST})"
+                )));
+            }
+            let mut cleaned = Vec::with_capacity(raw_labels.len());
+            for raw in raw_labels {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.len() > MAX_LABEL_LEN {
+                    return Err(ApiError::BadRequest(format!(
+                        "Alert label exceeds maximum length of {MAX_LABEL_LEN} bytes"
+                    )));
+                }
+                cleaned.push(trimmed.to_string());
+            }
+            Ok(ParsedBatchAction::AddLabels(cleaned))
+        }
+        "remove_label" => {
+            let Some(AlertBatchValue::Single(lbl)) = value else {
+                return Err(ApiError::BadRequest(
+                    "Batch 'remove_label' action requires a string value".to_string(),
+                ));
+            };
+            Ok(ParsedBatchAction::RemoveLabel(lbl.clone()))
+        }
+        "ownership" => Ok(ParsedBatchAction::Ownership),
+        "verdict" => {
+            let Some(AlertBatchValue::Single(vd)) = value else {
+                return Err(ApiError::BadRequest(
+                    "Batch 'verdict' action requires a string value".to_string(),
+                ));
+            };
+            let norm = vd.trim().to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                "malicious" | "non_malicious" | "non-malicious"
+            ) {
+                return Err(ApiError::BadRequest(format!(
+                    "Invalid verdict '{vd}'; expected 'malicious' or 'non_malicious'"
+                )));
+            }
+            Ok(ParsedBatchAction::Verdict(norm))
+        }
+        other => Err(ApiError::BadRequest(format!(
+            "Unsupported batch action: '{other}'"
+        ))),
+    }
 }
 
 /// `POST /api/v4/alert/batch`
@@ -412,11 +549,23 @@ pub async fn batch_alerts(
     AuthUser(user): AuthUser,
     Json(req): Json<AlertBatchRequest>,
 ) -> ApiResult<ApiJson<Value>> {
-    let action = req.action.trim().to_ascii_lowercase();
+    if req.alert_ids.len() > MAX_BATCH_ALERT_IDS {
+        return Err(ApiError::BadRequest(format!(
+            "Batch request exceeds maximum of {MAX_BATCH_ALERT_IDS} alert_ids"
+        )));
+    }
+    let action_name = req.action.trim().to_ascii_lowercase();
+    let parsed_action = parse_batch_action(&action_name, req.value.as_ref())?;
+
+    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(req.alert_ids.len());
     let mut updated = 0u64;
 
     for alert_id in &req.alert_ids {
-        let Some(mut alert) = state.db().get_alert(alert_id)? else {
+        let trimmed_id = alert_id.trim();
+        if trimmed_id.is_empty() || !seen_ids.insert(trimmed_id) {
+            continue;
+        }
+        let Some(mut alert) = state.db().get_alert(trimmed_id)? else {
             continue;
         };
         if state
@@ -438,78 +587,41 @@ pub async fn batch_alerts(
             priority: None,
         };
 
-        match action.as_str() {
-            "status" => {
-                let status: AlertStatus =
-                    serde_json::from_value(req.value.clone().ok_or_else(|| {
-                        ApiError::BadRequest("Batch 'status' action requires a value".to_string())
-                    })?)?;
-                alert.status = Some(status);
-                event.status = Some(status);
+        match &parsed_action {
+            ParsedBatchAction::Status(status) => {
+                alert.status = Some(*status);
+                event.status = Some(*status);
                 changed = true;
             }
-            "priority" => {
-                let priority: AlertPriority =
-                    serde_json::from_value(req.value.clone().ok_or_else(|| {
-                        ApiError::BadRequest("Batch 'priority' action requires a value".to_string())
-                    })?)?;
-                alert.priority = Some(priority);
-                event.priority = Some(priority);
+            ParsedBatchAction::Priority(priority) => {
+                alert.priority = Some(*priority);
+                event.priority = Some(*priority);
                 changed = true;
             }
-            "label" | "add_label" | "labels" => {
-                let labels: Vec<String> = match req.value.as_ref() {
-                    Some(Value::String(s)) => vec![s.clone()],
-                    Some(Value::Array(arr)) => arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect(),
-                    _ => {
-                        return Err(ApiError::BadRequest(
-                            "Batch 'label' action requires a string or string array value"
-                                .to_string(),
-                        ))
-                    }
-                };
-                for raw in labels {
-                    let lbl = raw.trim();
-                    if !lbl.is_empty() && !alert.labels.iter().any(|e| e == lbl) {
-                        alert.labels.push(lbl.to_string());
-                        event.labels.push(lbl.to_string());
+            ParsedBatchAction::AddLabels(labels) => {
+                for lbl in labels {
+                    if !alert.labels.iter().any(|e| e == lbl) {
+                        alert.labels.push(lbl.clone());
+                        event.labels.push(lbl.clone());
                         changed = true;
                     }
                 }
             }
-            "remove_label" => {
-                let lbl = req.value.as_ref().and_then(|v| v.as_str()).ok_or_else(|| {
-                    ApiError::BadRequest(
-                        "Batch 'remove_label' action requires a string value".to_string(),
-                    )
-                })?;
+            ParsedBatchAction::RemoveLabel(lbl) => {
                 let before = alert.labels.len();
                 alert.labels.retain(|e| e != lbl);
                 if alert.labels.len() != before {
-                    event.labels_removed.push(lbl.to_string());
+                    event.labels_removed.push(lbl.clone());
                     changed = true;
                 }
             }
-            "ownership" => {
+            ParsedBatchAction::Ownership => {
                 alert.owner = Some(user.username.clone());
                 changed = true;
             }
-            "verdict" => {
-                let vd = req.value.as_ref().and_then(|v| v.as_str()).ok_or_else(|| {
-                    ApiError::BadRequest(
-                        "Batch 'verdict' action requires a string value".to_string(),
-                    )
-                })?;
-                apply_verdict_vote(&state, &mut alert, &user.username, vd)?;
+            ParsedBatchAction::Verdict(vd) => {
+                apply_verdict_vote(&state, &user, &mut alert, vd)?;
                 changed = true;
-            }
-            other => {
-                return Err(ApiError::BadRequest(format!(
-                    "Unsupported batch action: '{other}'"
-                )));
             }
         }
 

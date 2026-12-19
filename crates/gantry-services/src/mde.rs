@@ -1,22 +1,24 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
-use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
+use gantry_models::{ServiceSpec, ServiceStage};
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use crate::external_intel::{is_tlp_red, validate_external_url};
+use crate::external_intel::{build_pinned_http_client, is_tlp_red};
 use crate::sdk::{
-    heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
-    SectionBuilder, ServiceOutput, ServiceRequest,
+    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
+    ServiceOutput, ServiceRequest,
 };
 
 const LOCAL_SERVICE_NAME: &str = "MicrosoftDefender";
@@ -24,10 +26,129 @@ const CLOUD_SERVICE_NAME: &str = "MicrosoftDefenderCloud";
 const SERVICE_VERSION: &str = "0.1.0";
 
 const DEFAULT_LOCAL_TIMEOUT_SECS: u64 = 30;
+const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 64 * 1024;
+const MDE_HEALTH_CACHE_TTL: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MDE_API_URL: &str = "https://au.api.security.microsoft.com";
 const DEFAULT_MDE_SCOPE: &str = "https://api.securitycenter.microsoft.com/.default";
+
+struct BoundedCommandOutput {
+    exit_code: Option<i32>,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Spawn `cmd` with piped stdout/stderr, strictly bounding buffered bytes per stream
+/// (`MAX_SUBPROCESS_OUTPUT_BYTES`) and killing the child immediately if either stream
+/// exceeds the cap or the timeout elapses.
+async fn run_command_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> anyhow::Result<BoundedCommandOutput> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {label}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let run_fut = async {
+        async fn read_opt<R: tokio::io::AsyncRead + Unpin>(
+            pipe: &mut Option<R>,
+            buf: &mut [u8],
+        ) -> std::io::Result<usize> {
+            match pipe.as_mut() {
+                Some(p) => p.read(buf).await,
+                None => std::future::pending().await,
+            }
+        }
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let mut out_chunk = [0u8; 4096];
+        let mut err_chunk = [0u8; 4096];
+        let mut truncated = false;
+
+        while stdout_pipe.is_some() || stderr_pipe.is_some() {
+            tokio::select! {
+                res = read_opt(&mut stdout_pipe, &mut out_chunk) => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            stdout_pipe = None;
+                        }
+                        Ok(n) => {
+                            let rem = MAX_SUBPROCESS_OUTPUT_BYTES.saturating_sub(stdout_buf.len());
+                            if rem == 0 {
+                                truncated = true;
+                                break;
+                            }
+                            let take = n.min(rem);
+                            stdout_buf.extend_from_slice(&out_chunk[..take]);
+                            if take < n {
+                                truncated = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                res = read_opt(&mut stderr_pipe, &mut err_chunk) => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            stderr_pipe = None;
+                        }
+                        Ok(n) => {
+                            let rem = MAX_SUBPROCESS_OUTPUT_BYTES.saturating_sub(stderr_buf.len());
+                            if rem == 0 {
+                                truncated = true;
+                                break;
+                            }
+                            let take = n.min(rem);
+                            stderr_buf.extend_from_slice(&err_chunk[..take]);
+                            if take < n {
+                                truncated = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        drop(stdout_pipe);
+        drop(stderr_pipe);
+
+        if truncated {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            bail!(
+                "{label} output exceeded {} byte safety cap",
+                MAX_SUBPROCESS_OUTPUT_BYTES
+            );
+        }
+
+        let status = child
+            .wait()
+            .await
+            .with_context(|| format!("failed waiting for {label}"))?;
+        Ok(BoundedCommandOutput {
+            exit_code: status.code(),
+            success: status.success(),
+            stdout: stdout_buf,
+            stderr: stderr_buf,
+        })
+    };
+
+    tokio::time::timeout(timeout, run_fut)
+        .await
+        .map_err(|_| anyhow!("{label} timed out after {}s", timeout.as_secs()))?
+}
 
 // =============================================================================
 // Layer 1: Local On-Prem Microsoft Defender (`mdatp` / `MpCmdRun`)
@@ -216,26 +337,19 @@ pub async fn scan_bytes_mde_local(
             .arg("--ignore-exclusions");
     }
 
-    let output = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| {
-            anyhow!(
-                "Microsoft Defender local scan timed out after {}s",
-                timeout.as_secs()
-            )
-        })?
-        .with_context(|| format!("failed to execute Microsoft Defender CLI '{cmd_trimmed}'"))?;
+    let output = run_command_bounded(
+        &mut cmd,
+        timeout,
+        &format!("Microsoft Defender CLI '{cmd_trimmed}'"),
+    )
+    .await?;
 
     // Explicitly drop tmp after scan completes so file is removed.
     drop(tmp);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    Ok(parse_mdatp_scan_output(
-        &stdout,
-        &stderr,
-        output.status.code(),
-    ))
+    Ok(parse_mdatp_scan_output(&stdout, &stderr, output.exit_code))
 }
 
 /// Parse `mdatp health --output json` output into a structured `MdeLocalHealth`.
@@ -291,18 +405,32 @@ pub fn parse_mdatp_health_json(raw: &str, command: String) -> MdeLocalHealth {
     health
 }
 
-/// Probe local `mdatp health --output json` (returns `configured: false` when `GANTRY_MDE_LOCAL_CMD` is unset).
+/// Probe local `mdatp health --output json` with a 30-second TTL cache
+/// (returns `configured: false` when `GANTRY_MDE_LOCAL_CMD` is unset).
 pub async fn check_mde_local_health() -> MdeLocalHealth {
+    static HEALTH_CACHE: OnceLock<std::sync::Mutex<Option<(String, Instant, MdeLocalHealth)>>> =
+        OnceLock::new();
+
     let cmd_path = match std::env::var("GANTRY_MDE_LOCAL_CMD") {
         Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
         _ => return MdeLocalHealth::default(),
     };
 
-    if is_mpcmdrun_binary(&cmd_path) {
+    let cache = HEALTH_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_cmd, ts, cached_health)) = guard.as_ref() {
+            if cached_cmd == &cmd_path && ts.elapsed() < MDE_HEALTH_CACHE_TTL {
+                return cached_health.clone();
+            }
+        }
+    }
+
+    let health = if is_mpcmdrun_binary(&cmd_path) {
         let exists = Path::new(&cmd_path).exists();
-        return MdeLocalHealth {
+        MdeLocalHealth {
             configured: true,
-            command: Some(cmd_path),
+            command: Some(cmd_path.clone()),
             healthy: exists,
             error: if exists {
                 None
@@ -310,63 +438,78 @@ pub async fn check_mde_local_health() -> MdeLocalHealth {
                 Some("MpCmdRun binary not found on disk".to_string())
             },
             ..Default::default()
-        };
-    }
-
-    let mut cmd = Command::new(&cmd_path);
-    cmd.arg("health")
-        .arg("--output")
-        .arg("json")
-        .kill_on_drop(true);
-
-    match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => {
-            parse_mdatp_health_json(&String::from_utf8_lossy(&out.stdout), cmd_path)
         }
-        Ok(Ok(out)) => MdeLocalHealth {
-            configured: true,
-            command: Some(cmd_path),
-            healthy: false,
-            error: Some(
-                String::from_utf8_lossy(&out.stderr)
-                    .trim()
-                    .chars()
-                    .take(200)
-                    .collect(),
-            ),
-            ..Default::default()
-        },
-        Ok(Err(err)) => MdeLocalHealth {
-            configured: true,
-            command: Some(cmd_path),
-            healthy: false,
-            error: Some(err.to_string()),
-            ..Default::default()
-        },
-        Err(_) => MdeLocalHealth {
-            configured: true,
-            command: Some(cmd_path),
-            healthy: false,
-            error: Some("mdatp health probe timed out".to_string()),
-            ..Default::default()
-        },
+    } else {
+        let mut cmd = Command::new(&cmd_path);
+        cmd.arg("health").arg("--output").arg("json");
+
+        match run_command_bounded(&mut cmd, Duration::from_secs(5), "mdatp health probe").await {
+            Ok(out) if out.success => {
+                parse_mdatp_health_json(&String::from_utf8_lossy(&out.stdout), cmd_path.clone())
+            }
+            Ok(out) => MdeLocalHealth {
+                configured: true,
+                command: Some(cmd_path.clone()),
+                healthy: false,
+                error: Some(
+                    String::from_utf8_lossy(&out.stderr)
+                        .trim()
+                        .chars()
+                        .take(200)
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            Err(err) => MdeLocalHealth {
+                configured: true,
+                command: Some(cmd_path.clone()),
+                healthy: false,
+                error: Some(err.to_string().chars().take(200).collect()),
+                ..Default::default()
+            },
+        }
+    };
+
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((cmd_path, Instant::now(), health.clone()));
     }
+    health
 }
 
 /// Local on-prem Microsoft Defender for Endpoint AV service (`mdatp` / `MpCmdRun`).
 ///
 /// Runs in `CORE` stage alongside `ClamAV` and `YaraScanner` for air-gap-safe multi-engine
 /// AV scanning using the customer's existing MDE license. Safely no-ops when unconfigured.
-#[derive(Debug, Default)]
-pub struct MicrosoftDefenderService;
+/// Configuration is sourced strictly from server struct fields or `GANTRY_MDE_LOCAL_*`
+/// environment variables — never from per-submission `req.service_params`.
+#[derive(Debug, Default, Clone)]
+pub struct MicrosoftDefenderService {
+    command: Option<String>,
+    fail_closed: Option<bool>,
+    timeout_secs: Option<u64>,
+}
 
 impl MicrosoftDefenderService {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
-    fn resolve_command(req: &ServiceRequest) -> Option<String> {
-        if let Some(val) = req.service_params.get("command").and_then(|v| v.as_str()) {
+    /// Construct a `MicrosoftDefenderService` pinned to explicit server-managed settings.
+    pub fn with_config(
+        command: impl Into<String>,
+        fail_closed: bool,
+        timeout_secs: Option<u64>,
+    ) -> Self {
+        Self {
+            command: Some(command.into()),
+            fail_closed: Some(fail_closed),
+            timeout_secs,
+        }
+    }
+
+    fn resolve_command(&self) -> Option<String> {
+        if let Some(ref val) = self.command {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
@@ -378,12 +521,8 @@ impl MicrosoftDefenderService {
             .filter(|s| !s.is_empty())
     }
 
-    fn resolve_fail_closed(req: &ServiceRequest) -> bool {
-        if let Some(b) = req
-            .service_params
-            .get("fail_closed")
-            .and_then(|v| v.as_bool())
-        {
+    fn resolve_fail_closed(&self) -> bool {
+        if let Some(b) = self.fail_closed {
             return b;
         }
         std::env::var("GANTRY_MDE_LOCAL_FAIL_CLOSED")
@@ -392,11 +531,9 @@ impl MicrosoftDefenderService {
             .unwrap_or(false)
     }
 
-    fn resolve_timeout(req: &ServiceRequest) -> Duration {
-        let secs = req
-            .service_params
-            .get("timeout_secs")
-            .and_then(|v| v.as_u64())
+    fn resolve_timeout(&self) -> Duration {
+        let secs = self
+            .timeout_secs
             .or_else(|| {
                 std::env::var("GANTRY_MDE_LOCAL_TIMEOUT_SECS")
                     .ok()
@@ -411,7 +548,7 @@ impl MicrosoftDefenderService {
 #[async_trait]
 impl GantryService for MicrosoftDefenderService {
     fn spec(&self) -> ServiceSpec {
-        let mut spec = service_spec(
+        service_spec(
             LOCAL_SERVICE_NAME,
             SERVICE_VERSION,
             "On-prem Microsoft Defender for Endpoint local AV scanner (mdatp on Linux/macOS or MpCmdRun on Windows). Air-gap safe; gracefully no-ops when GANTRY_MDE_LOCAL_CMD is unset.",
@@ -421,15 +558,7 @@ impl GantryService for MicrosoftDefenderService {
             Some("empty"),
             45,
             false,
-            vec![
-                param_def("command", ServiceParamType::Str, json!("")),
-                param_def("fail_closed", ServiceParamType::Bool, json!(false)),
-                param_def(
-                    "timeout_secs",
-                    ServiceParamType::Int,
-                    json!(DEFAULT_LOCAL_TIMEOUT_SECS),
-                ),
-            ],
+            Vec::new(),
             vec![
                 heuristic_def(
                     LOCAL_SERVICE_NAME,
@@ -452,22 +581,15 @@ impl GantryService for MicrosoftDefenderService {
                     &[],
                 ),
             ],
-        );
-        spec.config.insert("command".to_string(), json!(""));
-        spec.config.insert("fail_closed".to_string(), json!(false));
-        spec.config.insert(
-            "timeout_secs".to_string(),
-            json!(DEFAULT_LOCAL_TIMEOUT_SECS),
-        );
-        spec
+        )
     }
 
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
-        let Some(cmd_path) = Self::resolve_command(req) else {
+        let Some(cmd_path) = self.resolve_command() else {
             return Ok(ServiceOutput::default());
         };
-        let fail_closed = Self::resolve_fail_closed(req);
-        let timeout = Self::resolve_timeout(req);
+        let fail_closed = self.resolve_fail_closed();
+        let timeout = self.resolve_timeout();
 
         match scan_bytes_mde_local(&cmd_path, &req.file_bytes, timeout).await {
             Ok(MdeLocalScanOutcome::Clean) => Ok(ServiceOutput::default()),
@@ -626,26 +748,8 @@ pub fn mde_cloud_status() -> MdeCloudStatus {
     }
 }
 
-fn build_mde_http_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
-    let parsed = validate_external_url(base_url)?;
-    let mut builder = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none());
-    let is_loopback = parsed
-        .host_str()
-        .map(|h| {
-            let clean = h.trim_start_matches('[').trim_end_matches(']');
-            clean.eq_ignore_ascii_case("localhost")
-                || clean
-                    .parse::<std::net::IpAddr>()
-                    .map(|ip| ip.is_loopback())
-                    .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    if is_loopback {
-        builder = builder.no_proxy();
-    }
-    Ok(builder.build()?)
+async fn build_mde_http_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
+    build_pinned_http_client(base_url, HTTP_TIMEOUT, true).await
 }
 
 async fn read_json_bounded(mut resp: reqwest::Response) -> Option<Value> {
@@ -668,42 +772,102 @@ async fn read_json_bounded(mut resp: reqwest::Response) -> Option<Value> {
 ///
 /// Queries `GET /api/files/{sha256}` and `GET /api/files/{sha256}/stats` against the
 /// customer's geo-pinned MDE endpoint (defaults to `https://au.api.security.microsoft.com`).
-/// Strictly enforces Gantry's `TLP:RED` / `PROTECTED+` outbound guardrail.
-#[derive(Debug, Default)]
+/// Strictly enforces Gantry's `TLP:RED` / `PROTECTED+` outbound guardrail and sources
+/// credentials/endpoints solely from server-managed config or `GANTRY_MDE_*` env vars.
+#[derive(Debug, Default, Clone)]
 pub struct MicrosoftDefenderCloudService {
+    config: Option<MdeCloudConfig>,
     token_cache: Arc<Mutex<Option<(String, CachedToken)>>>,
+    #[cfg(test)]
+    allow_insecure_test_endpoints: bool,
 }
 
 impl MicrosoftDefenderCloudService {
     pub fn new() -> Self {
         Self {
+            config: None,
             token_cache: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            allow_insecure_test_endpoints: false,
         }
     }
 
-    fn resolve_config(req: &ServiceRequest) -> Option<MdeCloudConfig> {
-        let pick = |param_key: &str, env_key: &str| -> Option<String> {
-            req.service_params
-                .get(param_key)
-                .and_then(|v| v.as_str())
+    /// Construct a `MicrosoftDefenderCloudService` with explicit server-managed config.
+    pub fn with_config(
+        tenant_id: impl Into<String>,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+        api_url: Option<String>,
+        token_url: Option<String>,
+    ) -> Self {
+        let tenant = tenant_id.into().trim().to_string();
+        let api = api_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| DEFAULT_MDE_API_URL.to_string());
+        let token = token_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| {
+                format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
+            });
+        Self {
+            config: Some(MdeCloudConfig {
+                tenant_id: tenant,
+                client_id: client_id.into().trim().to_string(),
+                client_secret: client_secret.into().trim().to_string(),
+                api_url: api,
+                token_url: token,
+            }),
+            token_cache: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            allow_insecure_test_endpoints: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_config(
+        tenant_id: impl Into<String>,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+        api_url: impl Into<String>,
+        token_url: impl Into<String>,
+    ) -> Self {
+        let mut svc = Self::with_config(
+            tenant_id,
+            client_id,
+            client_secret,
+            Some(api_url.into()),
+            Some(token_url.into()),
+        );
+        svc.allow_insecure_test_endpoints = true;
+        svc
+    }
+
+    fn resolve_config(&self) -> Option<MdeCloudConfig> {
+        if let Some(ref cfg) = self.config {
+            if !cfg.tenant_id.is_empty()
+                && !cfg.client_id.is_empty()
+                && !cfg.client_secret.is_empty()
+            {
+                return Some(cfg.clone());
+            }
+        }
+        let env_non_empty = |env_key: &str| -> Option<String> {
+            std::env::var(env_key)
+                .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    std::env::var(env_key)
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                })
         };
 
-        let tenant_id = pick("tenant_id", "GANTRY_MDE_TENANT_ID")?;
-        let client_id = pick("client_id", "GANTRY_MDE_CLIENT_ID")?;
-        let client_secret = pick("client_secret", "GANTRY_MDE_CLIENT_SECRET")?;
-        let api_url = pick("api_url", "GANTRY_MDE_API_URL")
+        let tenant_id = env_non_empty("GANTRY_MDE_TENANT_ID")?;
+        let client_id = env_non_empty("GANTRY_MDE_CLIENT_ID")?;
+        let client_secret = env_non_empty("GANTRY_MDE_CLIENT_SECRET")?;
+        let api_url = env_non_empty("GANTRY_MDE_API_URL")
             .unwrap_or_else(|| DEFAULT_MDE_API_URL.to_string())
             .trim_end_matches('/')
             .to_string();
-        let token_url = pick("token_url", "GANTRY_MDE_TOKEN_URL").unwrap_or_else(|| {
+        let token_url = env_non_empty("GANTRY_MDE_TOKEN_URL").unwrap_or_else(|| {
             format!("https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token")
         });
 
@@ -716,8 +880,29 @@ impl MicrosoftDefenderCloudService {
         })
     }
 
+    async fn build_client(&self, url: &str) -> anyhow::Result<reqwest::Client> {
+        #[cfg(test)]
+        if self.allow_insecure_test_endpoints {
+            return build_pinned_http_client(url, HTTP_TIMEOUT, false).await;
+        }
+        build_mde_http_client(url).await
+    }
+
+    fn token_cache_key(cfg: &MdeCloudConfig) -> String {
+        let secret_digest = hex::encode(Sha256::digest(cfg.client_secret.as_bytes()));
+        format!(
+            "{}|{}|{}|{}",
+            cfg.tenant_id, cfg.client_id, cfg.token_url, secret_digest
+        )
+    }
+
+    async fn evict_cached_token(&self) {
+        let mut guard = self.token_cache.lock().await;
+        *guard = None;
+    }
+
     async fn get_bearer_token(&self, cfg: &MdeCloudConfig) -> anyhow::Result<String> {
-        let cache_key = format!("{}|{}|{}", cfg.tenant_id, cfg.client_id, cfg.token_url);
+        let cache_key = Self::token_cache_key(cfg);
         {
             let guard = self.token_cache.lock().await;
             if let Some((key, cached)) = guard.as_ref() {
@@ -728,7 +913,7 @@ impl MicrosoftDefenderCloudService {
             }
         }
 
-        let client = build_mde_http_client(&cfg.token_url)?;
+        let client = self.build_client(&cfg.token_url).await?;
         let resp = client
             .post(&cfg.token_url)
             .form(&[
@@ -773,7 +958,7 @@ impl MicrosoftDefenderCloudService {
 #[async_trait]
 impl GantryService for MicrosoftDefenderCloudService {
     fn spec(&self) -> ServiceSpec {
-        let mut spec = service_spec(
+        service_spec(
             CLOUD_SERVICE_NAME,
             SERVICE_VERSION,
             "Queries Microsoft Defender for Endpoint Cloud API (au.api.security.microsoft.com) for file threat determination and tenant fleet prevalence. Enforces strict TLP:RED / PROTECTED+ outbound guardrail.",
@@ -783,11 +968,7 @@ impl GantryService for MicrosoftDefenderCloudService {
             Some("empty|metadata/.*"),
             20,
             false,
-            vec![
-                param_def("api_url", ServiceParamType::Str, json!(DEFAULT_MDE_API_URL)),
-                param_def("tenant_id", ServiceParamType::Str, json!("")),
-                param_def("client_id", ServiceParamType::Str, json!("")),
-            ],
+            Vec::new(),
             vec![
                 heuristic_def(
                     CLOUD_SERVICE_NAME,
@@ -820,16 +1001,11 @@ impl GantryService for MicrosoftDefenderCloudService {
                     &["T1082"],
                 ),
             ],
-        );
-        spec.config
-            .insert("api_url".to_string(), json!(DEFAULT_MDE_API_URL));
-        spec.config.insert("tenant_id".to_string(), json!(""));
-        spec.config.insert("client_id".to_string(), json!(""));
-        spec
+        )
     }
 
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
-        let Some(cfg) = Self::resolve_config(req) else {
+        let Some(cfg) = self.resolve_config() else {
             return Ok(ServiceOutput::default());
         };
 
@@ -846,37 +1022,41 @@ impl GantryService for MicrosoftDefenderCloudService {
             return Ok(out.build());
         }
 
-        let token = match self.get_bearer_token(&cfg).await {
-            Ok(t) => t,
-            Err(err) => {
-                tracing::warn!(error = %err, "MDE Cloud OAuth2 token acquisition failed");
-                return Ok(ServiceOutput::default());
-            }
-        };
+        let mut token = self.get_bearer_token(&cfg).await?;
 
-        let client = build_mde_http_client(&cfg.api_url)?;
+        let client = self.build_client(&cfg.api_url).await?;
         let file_url = format!("{}/api/files/{}", cfg.api_url, req.sha256);
-        let resp = match client
+        let mut resp = client
             .get(&file_url)
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .header(ACCEPT, "application/json")
             .send()
             .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::warn!(error = %err, "MDE Cloud file lookup failed");
-                return Ok(ServiceOutput::default());
-            }
-        };
+            .context("MDE Cloud file lookup failed")?;
 
-        if resp.status().as_u16() == 404 || !resp.status().is_success() {
-            return Ok(ServiceOutput::default());
+        if matches!(resp.status().as_u16(), 401 | 403) {
+            // Evict potentially stale/revoked cached token and perform a single fresh retry.
+            self.evict_cached_token().await;
+            token = self.get_bearer_token(&cfg).await?;
+            resp = client
+                .get(&file_url)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header(ACCEPT, "application/json")
+                .send()
+                .await
+                .context("MDE Cloud file lookup retry failed")?;
         }
 
-        let Some(file_json) = read_json_bounded(resp).await else {
+        if resp.status().as_u16() == 404 {
             return Ok(ServiceOutput::default());
-        };
+        }
+        if !resp.status().is_success() {
+            bail!("MDE Cloud API returned HTTP {}", resp.status());
+        }
+
+        let file_json = read_json_bounded(resp)
+            .await
+            .ok_or_else(|| anyhow!("MDE Cloud API returned invalid or oversized JSON response"))?;
 
         // Best-effort tenant fleet prevalence stats (`/api/files/{sha256}/stats`)
         let stats_url = format!("{}/api/files/{}/stats", cfg.api_url, req.sha256);
@@ -1141,12 +1321,6 @@ Threat name: Virus:DOS/EICAR_Test_File
         .unwrap();
         std::fs::set_permissions(&detect_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let svc = MicrosoftDefenderService::new();
-        let mut params = BTreeMap::new();
-        params.insert(
-            "command".to_string(),
-            json!(detect_script.to_string_lossy().to_string()),
-        );
         let total_score = |o: &ServiceOutput| -> i32 {
             o.sections
                 .iter()
@@ -1154,7 +1328,17 @@ Threat name: Virus:DOS/EICAR_Test_File
                 .sum()
         };
 
-        let req = make_test_req(b"test-payload".to_vec(), "TLP:CLEAR", params);
+        let svc = MicrosoftDefenderService::with_config(
+            detect_script.to_string_lossy().to_string(),
+            false,
+            None,
+        );
+        // Untrusted service_params attempting to override command/fail_closed MUST be ignored
+        let mut hostile_params = BTreeMap::new();
+        hostile_params.insert("command".to_string(), json!("/bin/true"));
+        hostile_params.insert("fail_closed".to_string(), json!(false));
+
+        let req = make_test_req(b"test-payload".to_vec(), "TLP:CLEAR", hostile_params);
         let out = svc.execute(&req).await.expect("execute detect");
         assert_eq!(total_score(&out), 1000);
         assert!(out
@@ -1162,7 +1346,7 @@ Threat name: Virus:DOS/EICAR_Test_File
             .iter()
             .any(|s| s.title_text.contains("Trojan:Win32/GantryTest")));
 
-        // 2. Mock mdatp failing with fail_closed=true
+        // 2. Mock mdatp failing with fail_closed=true (even if service_params sets fail_closed=false)
         let fail_script = dir.path().join("mock-mdatp-fail.sh");
         std::fs::write(
             &fail_script,
@@ -1171,15 +1355,31 @@ Threat name: Virus:DOS/EICAR_Test_File
         .unwrap();
         std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut fail_params = BTreeMap::new();
-        fail_params.insert(
-            "command".to_string(),
-            json!(fail_script.to_string_lossy().to_string()),
+        let fail_svc = MicrosoftDefenderService::with_config(
+            fail_script.to_string_lossy().to_string(),
+            true,
+            None,
         );
-        fail_params.insert("fail_closed".to_string(), json!(true));
-        let fail_req = make_test_req(b"test-payload".to_vec(), "TLP:CLEAR", fail_params);
-        let fail_out = svc.execute(&fail_req).await.expect("execute fail_closed");
+        let mut bypass_params = BTreeMap::new();
+        bypass_params.insert("fail_closed".to_string(), json!(false));
+        bypass_params.insert("command".to_string(), json!("/bin/true"));
+        let fail_req = make_test_req(b"test-payload".to_vec(), "TLP:CLEAR", bypass_params);
+        let fail_out = fail_svc
+            .execute(&fail_req)
+            .await
+            .expect("execute fail_closed");
         assert_eq!(total_score(&fail_out), 500);
+
+        // 3. Unconfigured service MUST ignore untrusted command in service_params
+        let unconfigured = MicrosoftDefenderService::new();
+        let mut inject_params = BTreeMap::new();
+        inject_params.insert(
+            "command".to_string(),
+            json!(detect_script.to_string_lossy().to_string()),
+        );
+        let inject_req = make_test_req(b"test-payload".to_vec(), "TLP:CLEAR", inject_params);
+        let inject_out = unconfigured.execute(&inject_req).await.expect("no-op");
+        assert!(inject_out.sections.is_empty());
     }
 
     #[tokio::test]
@@ -1191,7 +1391,7 @@ Threat name: Virus:DOS/EICAR_Test_File
         let addr = listener.local_addr().unwrap();
 
         let server = tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -1218,18 +1418,12 @@ Threat name: Virus:DOS/EICAR_Test_File
             }
         });
 
-        let svc = MicrosoftDefenderCloudService::new();
-        let mut params = BTreeMap::new();
-        params.insert(
-            "tenant_id".to_string(),
-            json!("00000000-0000-0000-0000-000000000001"),
-        );
-        params.insert("client_id".to_string(), json!("gantry-mde-test"));
-        params.insert("client_secret".to_string(), json!("test-secret"));
-        params.insert("api_url".to_string(), json!(format!("http://{addr}")));
-        params.insert(
-            "token_url".to_string(),
-            json!(format!("http://{addr}/token")),
+        let svc = MicrosoftDefenderCloudService::with_test_config(
+            "00000000-0000-0000-0000-000000000001",
+            "gantry-mde-test",
+            "test-secret",
+            format!("http://{addr}"),
+            format!("http://{addr}/token"),
         );
 
         let total_score = |o: &ServiceOutput| -> i32 {
@@ -1240,18 +1434,28 @@ Threat name: Virus:DOS/EICAR_Test_File
         };
 
         // 1. TLP:RED and AU PSPF PROTECTED must be blocked before any outbound call
-        let red_req = make_test_req(b"secret-file".to_vec(), "TLP:RED", params.clone());
+        let red_req = make_test_req(b"secret-file".to_vec(), "TLP:RED", BTreeMap::new());
         let red_out = svc.execute(&red_req).await.expect("execute red");
         assert_eq!(total_score(&red_out), 0);
         assert!(red_out.sections[0].title_text.contains("Blocked"));
 
-        let pspf_req = make_test_req(b"secret-file".to_vec(), "PROTECTED", params.clone());
+        let pspf_req = make_test_req(b"secret-file".to_vec(), "PROTECTED", BTreeMap::new());
         let pspf_out = svc.execute(&pspf_req).await.expect("execute protected");
         assert_eq!(total_score(&pspf_out), 0);
         assert!(pspf_out.sections[0].title_text.contains("Blocked"));
 
         // 2. TLP:CLEAR queries token + file reputation + fleet stats -> 900 + 150 = 1050
-        let clear_req = make_test_req(b"malware-sample".to_vec(), "TLP:CLEAR", params);
+        //    Even if hostile service_params attempt to redirect token_url/api_url, they are ignored.
+        let mut hostile_params = BTreeMap::new();
+        hostile_params.insert(
+            "token_url".to_string(),
+            json!("https://attacker.example/steal"),
+        );
+        hostile_params.insert(
+            "api_url".to_string(),
+            json!("https://attacker.example/forge"),
+        );
+        let clear_req = make_test_req(b"malware-sample".to_vec(), "TLP:CLEAR", hostile_params);
         let clear_out = svc.execute(&clear_req).await.expect("execute clear");
         assert_eq!(total_score(&clear_out), 1050);
         assert!(clear_out
@@ -1262,6 +1466,117 @@ Threat name: Virus:DOS/EICAR_Test_File
             .sections
             .iter()
             .any(|s| s.title_text.contains("observed on 3 endpoint(s)")));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mde_http_client_enforces_https_and_blocks_private_loopback_metadata() {
+        for blocked in [
+            "http://au.api.security.microsoft.com",
+            "https://127.0.0.1/token",
+            "https://10.0.0.1/api",
+            "https://169.254.169.254/latest",
+            "https://[fe80::1]/api",
+            "https://[fc00::1]/api",
+            "https://[::ffff:127.0.0.1]/api",
+            "https://localhost/token",
+        ] {
+            assert!(
+                build_mde_http_client(blocked).await.is_err(),
+                "expected MDE HTTP client to reject {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_cache_key_changes_when_client_secret_rotates() {
+        let cfg1 = MdeCloudConfig {
+            tenant_id: "t".to_string(),
+            client_id: "c".to_string(),
+            client_secret: "secret-v1".to_string(),
+            api_url: DEFAULT_MDE_API_URL.to_string(),
+            token_url: "https://login.microsoftonline.com/t/oauth2/v2.0/token".to_string(),
+        };
+        let mut cfg2 = cfg1.clone();
+        cfg2.client_secret = "secret-v2".to_string();
+        assert_ne!(
+            MicrosoftDefenderCloudService::token_cache_key(&cfg1),
+            MicrosoftDefenderCloudService::token_cache_key(&cfg2)
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_mde_evicts_token_on_401_and_retries_once_or_returns_err() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let token_calls_srv = Arc::clone(&token_calls);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+
+                let (status, body) = if first_line.starts_with("POST /token") {
+                    let count = token_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count == 1 {
+                        (
+                            "200 OK",
+                            r#"{"access_token":"stale-tok","expires_in":3600}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"access_token":"fresh-tok","expires_in":3600}"#,
+                        )
+                    }
+                } else if req_str
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer stale-tok")
+                {
+                    ("401 Unauthorized", r#"{"error":"expired"}"#)
+                } else if first_line.contains("/stats ") {
+                    ("404 Not Found", "{}")
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"determinationType":"Malware","determinationValue":"Trojan:Test"}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let svc = MicrosoftDefenderCloudService::with_test_config(
+            "00000000-0000-0000-0000-000000000001",
+            "gantry-mde-test",
+            "test-secret",
+            format!("http://{addr}"),
+            format!("http://{addr}/token"),
+        );
+
+        let req = make_test_req(b"retry-sample".to_vec(), "TLP:CLEAR", BTreeMap::new());
+        let out = svc.execute(&req).await.expect("401 retry should succeed");
+        assert_eq!(token_calls.load(Ordering::SeqCst), 2);
+        assert!(out
+            .sections
+            .iter()
+            .any(|s| s.title_text.contains("Trojan:Test")));
 
         server.abort();
     }

@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::auth::AuthUser;
+use crate::auth::{AdminUser, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
@@ -54,7 +54,9 @@ pub async fn get_workflow(
         .db()
         .get_workflow(&id)?
         .ok_or_else(|| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
-    state.ensure_accessible(&user, &wf.classification)?;
+    state
+        .ensure_accessible(&user, &wf.classification)
+        .map_err(|_| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
     ok(wf)
 }
 
@@ -70,36 +72,36 @@ pub struct WorkflowInput {
     pub classification: Option<String>,
     #[serde(default)]
     pub labels: Option<Vec<String>>,
+    /// Scalar string (never unbounded `serde_json::Value`) to prevent JSON DOM OOM (`X-f3ba6a5088`).
     #[serde(default)]
-    pub priority: Option<Value>,
+    pub priority: Option<String>,
+    /// Scalar string (never unbounded `serde_json::Value`) to prevent JSON DOM OOM (`X-f3ba6a5088`).
     #[serde(default)]
-    pub status: Option<Value>,
+    pub status: Option<String>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub origin: Option<String>,
 }
 
-fn parse_optional_priority(val: Option<&Value>) -> ApiResult<Option<AlertPriority>> {
-    match val {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(v) => Ok(Some(serde_json::from_value(v.clone())?)),
+fn parse_optional_priority(val: Option<&str>) -> ApiResult<Option<AlertPriority>> {
+    match val.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => Ok(Some(serde_json::from_value(Value::String(s.to_string()))?)),
     }
 }
 
-fn parse_optional_status(val: Option<&Value>) -> ApiResult<Option<AlertStatus>> {
-    match val {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
-        Some(v) => Ok(Some(serde_json::from_value(v.clone())?)),
+fn parse_optional_status(val: Option<&str>) -> ApiResult<Option<AlertStatus>> {
+    match val.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) => Ok(Some(serde_json::from_value(Value::String(s.to_string()))?)),
     }
 }
 
-/// `POST /api/v4/workflow`
+/// `POST /api/v4/workflow` (Admin only — `X-f9ddc6a156`, `X-01d5afcf17`)
 pub async fn create_workflow(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AdminUser(user): AdminUser,
     Json(input): Json<WorkflowInput>,
 ) -> ApiResult<ApiJson<Value>> {
     let name = input
@@ -123,8 +125,8 @@ pub async fn create_workflow(
 
     let classification =
         state.normalize_and_check_classification(&user, input.classification.as_deref())?;
-    let priority = parse_optional_priority(input.priority.as_ref())?;
-    let status = parse_optional_status(input.status.as_ref())?;
+    let priority = parse_optional_priority(input.priority.as_deref())?;
+    let status = parse_optional_status(input.status.as_deref())?;
 
     let workflow_id = input
         .workflow_id
@@ -134,8 +136,11 @@ pub async fn create_workflow(
         .map(str::to_string)
         .unwrap_or_else(|| format!("wf-{}", Uuid::new_v4().simple()));
 
-    if let Some(existing) = state.db().get_workflow(&workflow_id)? {
-        state.ensure_accessible(&user, &existing.classification)?;
+    // Reject overwriting an existing workflow ID (prevents tampering & classification oracle).
+    if state.db().get_workflow(&workflow_id)?.is_some() {
+        return Err(ApiError::Conflict(format!(
+            "Workflow '{workflow_id}' already exists"
+        )));
     }
 
     let now = Utc::now();
@@ -147,7 +152,7 @@ pub async fn create_workflow(
         creator: user.username.clone(),
         creation_date: now,
         last_edit: now,
-        edited_by: user.username,
+        edited_by: user.username.clone(),
         labels: input.labels.unwrap_or_default(),
         priority,
         status,
@@ -159,13 +164,20 @@ pub async fn create_workflow(
     };
 
     state.db().put_workflow(&wf)?;
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "workflow.create",
+        &workflow_id,
+        "success",
+        json!({ "name": wf.name, "classification": wf.classification }),
+    );
     ok(json!({ "workflow_id": workflow_id }))
 }
 
-/// `PUT /api/v4/workflow/{id}`
+/// `PUT /api/v4/workflow/{id}` (Admin only — `X-f9ddc6a156`, `X-01d5afcf17`, `F-3bf5da2b7a`)
 pub async fn update_workflow(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AdminUser(user): AdminUser,
     Path(id): Path<String>,
     Json(input): Json<WorkflowInput>,
 ) -> ApiResult<ApiJson<Value>> {
@@ -173,7 +185,27 @@ pub async fn update_workflow(
         .db()
         .get_workflow(&id)?
         .ok_or_else(|| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
-    state.ensure_accessible(&user, &wf.classification)?;
+    state
+        .ensure_accessible(&user, &wf.classification)
+        .map_err(|_| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
+
+    // Prevent cross-clearance escalation when editing a workflow authored by a higher-clearance
+    // creator (`F-3bf5da2b7a`): if the editor's clearance does not dominate the original creator,
+    // re-bind `wf.creator` to the editor so evaluation cannot exceed the editor's clearance.
+    if wf.creator != user.username {
+        let editor_dominates_creator =
+            state
+                .db()
+                .get_user(&wf.creator)?
+                .is_some_and(|creator_user| {
+                    state
+                        .ensure_accessible(&user, &creator_user.classification)
+                        .is_ok()
+                });
+        if !editor_dominates_creator {
+            wf.creator = user.username.clone();
+        }
+    }
 
     if let Some(name) = input
         .name
@@ -200,10 +232,10 @@ pub async fn update_workflow(
         wf.labels = labels;
     }
     if input.priority.is_some() {
-        wf.priority = parse_optional_priority(input.priority.as_ref())?;
+        wf.priority = parse_optional_priority(input.priority.as_deref())?;
     }
     if input.status.is_some() {
-        wf.status = parse_optional_status(input.status.as_ref())?;
+        wf.status = parse_optional_status(input.status.as_deref())?;
     }
     if let Some(enabled) = input.enabled {
         wf.enabled = enabled;
@@ -212,43 +244,71 @@ pub async fn update_workflow(
         wf.origin = input.origin;
     }
     wf.last_edit = Utc::now();
-    wf.edited_by = user.username;
+    wf.edited_by = user.username.clone();
 
     state.db().put_workflow(&wf)?;
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "workflow.update",
+        &id,
+        "success",
+        json!({ "name": wf.name, "classification": wf.classification }),
+    );
     ok(json!({ "success": true }))
 }
 
-/// `DELETE /api/v4/workflow/{id}`
+/// `DELETE /api/v4/workflow/{id}` (Admin only — `X-f9ddc6a156`, `X-01d5afcf17`)
 pub async fn delete_workflow(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AdminUser(user): AdminUser,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let wf = state
         .db()
         .get_workflow(&id)?
         .ok_or_else(|| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
-    state.ensure_accessible(&user, &wf.classification)?;
+    state
+        .ensure_accessible(&user, &wf.classification)
+        .map_err(|_| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
 
     state.db().delete_workflow(&id)?;
+    let _ =
+        state
+            .db()
+            .append_audit_log(&user.username, "workflow.delete", &id, "success", json!({}));
     ok(json!({ "success": true }))
 }
 
-/// `POST /api/v4/workflow/{id}/run`
+/// `POST /api/v4/workflow/{id}/run` (Admin only — `X-01d5afcf17`, offloaded via `spawn_blocking` `X-34513b58e3`)
 pub async fn run_workflow(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AdminUser(user): AdminUser,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let wf = state
         .db()
         .get_workflow(&id)?
         .ok_or_else(|| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
-    state.ensure_accessible(&user, &wf.classification)?;
+    state
+        .ensure_accessible(&user, &wf.classification)
+        .map_err(|_| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
 
-    let (matched, updated) = state
-        .engine
-        .run_workflow_retroactive_as(&id, Some(&user.classification))?;
+    let engine = state.engine.clone();
+    let wf_id = id.clone();
+    let user_c12n = user.classification.clone();
+    let (matched, updated) = tokio::task::spawn_blocking(move || {
+        engine.run_workflow_retroactive_as(&wf_id, Some(&user_c12n))
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Workflow retroactive run task panicked: {e}")))??;
+
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "workflow.run",
+        &id,
+        "success",
+        json!({ "matched": matched, "updated": updated }),
+    );
     ok(json!({
         "matched": matched,
         "updated": updated,

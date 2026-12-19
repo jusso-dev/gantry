@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::collections::{BTreeMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -17,7 +17,15 @@ use crate::sdk::{
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_PROCESS_TREE_DEPTH: usize = 64;
+const MAX_PROCESS_TREE_NODES: usize = 512;
+const MAX_PROCESS_TAGS: usize = 200;
+const MAX_CAPE_SIGNATURES: usize = 500;
+const MAX_CAPE_ATTACK_IDS: usize = 200;
+const MAX_CAPE_CONFIGS: usize = 100;
+const MAX_AV_HIT_ROWS: usize = 256;
 /// Classification level threshold (`TLP:AMBER+STRICT` = 125, `TLP:RED` = 130) at or above
 /// which outbound transmission to external services is forbidden under FIRST TLP 2.0.
 const OUTBOUND_BLOCK_LEVEL: i32 = 125;
@@ -25,31 +33,84 @@ const OUTBOUND_BLOCK_LEVEL: i32 = 125;
 /// above which outbound transmission to external services is forbidden under AU PSPF/ISM.
 const PSPF_OUTBOUND_BLOCK_LEVEL: i32 = 120;
 
+fn is_pspf_engine(engine: &ClassificationEngine) -> bool {
+    engine.unrestricted().eq_ignore_ascii_case("OFFICIAL") || engine.parts("PROTECTED").is_ok()
+}
+
+fn is_pspf_preset_active() -> bool {
+    std::env::var("GANTRY_CLASSIFICATION_PRESET")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "au_pspf_ism" | "au-pspf-ism" | "pspf" | "ism" | "au"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Evaluate whether `classification` is restricted for outbound egress under the provided
+/// [`ClassificationEngine`].
+///
+/// - Under AU PSPF/ISM engines: blocks `PROTECTED` (`>= 120`, including unnormalized `TLP:AMBER`),
+///   `SECRET`, `TOP SECRET`, and any marking with required caveats or dissemination groups.
+/// - Under FIRST TLP 2.0 engines: blocks `TLP:AMBER+STRICT` (`>= 125`), `TLP:RED`, and any marking
+///   with required caveats or dissemination groups.
+/// - Empty or unparseable classifications always fail closed (`true`).
+pub fn is_restricted_for_egress(classification: &str, engine: &ClassificationEngine) -> bool {
+    if classification.trim().is_empty() {
+        return true;
+    }
+    let threshold = if is_pspf_engine(engine) {
+        PSPF_OUTBOUND_BLOCK_LEVEL
+    } else {
+        OUTBOUND_BLOCK_LEVEL
+    };
+    match engine.parts(classification) {
+        Ok(parts) => {
+            parts.level >= threshold || !parts.required.is_empty() || !parts.groups.is_empty()
+        }
+        Err(_) => true,
+    }
+}
+
 /// Returns `true` when the classification is restricted for outbound transmission:
-/// - Under TLP 2.0: `TLP:AMBER+STRICT` (`>= 125`) or `TLP:RED`.
-/// - Under AU PSPF/ISM: `PROTECTED` (`>= 120`), `SECRET`, `TOP SECRET`, or any marking with
-///   required caveats (`CABINET`, `LEGAL PRIVILEGE`, `PERSONAL PRIVACY`) or dissemination groups
-///   (`AUSTEO`, `AGAO`, `REL FVEY`).
-/// - Unparseable classifications always fail closed (`true`).
+/// - Evaluates against AU PSPF/ISM first when `GANTRY_CLASSIFICATION_PRESET` selects AU PSPF/ISM
+///   (so unnormalized `TLP:AMBER` maps to `PROTECTED` level 120 and is blocked).
+/// - Under TLP 2.0: blocks `TLP:AMBER+STRICT` (`>= 125`), `TLP:RED`, and any caveat/group.
+/// - Under AU PSPF/ISM (including fallback when TLP preset is active): blocks `PROTECTED`
+///   (`>= 120`), `SECRET`, `TOP SECRET`, or any marking with required caveats (`CABINET`,
+///   `LEGAL PRIVILEGE`, `PERSONAL PRIVACY`) or dissemination groups (`AUSTEO`, `AGAO`, `REL FVEY`).
+/// - Empty or unparseable classifications always fail closed (`true`).
 pub fn is_tlp_red(classification: &str) -> bool {
+    if classification.trim().is_empty() {
+        return true;
+    }
     static TLP_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
     static PSPF_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
     let tlp = TLP_ENGINE.get_or_init(ClassificationEngine::default);
-    if let Ok(parts) = tlp.parts(classification) {
-        return parts.level >= OUTBOUND_BLOCK_LEVEL;
-    }
     let pspf = PSPF_ENGINE.get_or_init(|| {
         ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
             .expect("built-in AU PSPF/ISM config must be valid")
     });
-    match pspf.parts(classification) {
-        Ok(parts) => {
-            parts.level >= PSPF_OUTBOUND_BLOCK_LEVEL
-                || !parts.required.is_empty()
-                || !parts.groups.is_empty()
+
+    if is_pspf_preset_active() {
+        if pspf.parts(classification).is_ok() {
+            return is_restricted_for_egress(classification, pspf);
         }
-        Err(_) => true,
+        if tlp.parts(classification).is_ok() {
+            return is_restricted_for_egress(classification, tlp);
+        }
+        return true;
     }
+
+    if tlp.parts(classification).is_ok() {
+        return is_restricted_for_egress(classification, tlp);
+    }
+    if pspf.parts(classification).is_ok() {
+        return is_restricted_for_egress(classification, pspf);
+    }
+    true
 }
 
 fn tlp_red_blocked_output(service_name: &str, classification: &str) -> ServiceOutput {
@@ -64,24 +125,127 @@ fn tlp_red_blocked_output(service_name: &str, classification: &str) -> ServiceOu
     out.build()
 }
 
-fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_blocked_metadata_hostname(host_clean: &str) -> bool {
+    matches!(
+        host_clean,
+        "metadata"
+            | "instance-data"
+            | "169.254.169.254"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "100.100.100.200"
+            | "fd00:ec2::254"
+    ) || host_clean.ends_with(".metadata.google.internal")
+        || host_clean.ends_with(".metadata.goog")
+}
+
+/// Returns `true` if `ip` belongs to cloud metadata, link-local, CGNAT, ULA, IPv4-mapped IPv6,
+/// multicast, documentation, unspecified, broadcast, or other RFC 6890 special-purpose ranges
+/// (excluding loopback and RFC 1918 private LAN addresses).
+pub(crate) fn is_blocked_metadata_or_link_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_link_local()
-                || v4 == Ipv4Addr::new(169, 254, 169, 254)
-                || v4 == Ipv4Addr::new(100, 100, 100, 200)
+            let [a, b, c, _d] = v4.octets();
+            // 0.0.0.0/8 ("This host on this network")
+            if a == 0 {
+                return true;
+            }
+            // 100.64.0.0/10 (CGNAT / Shared Address Space, includes Alibaba metadata 100.100.100.200)
+            if a == 100 && (b & 0xC0) == 64 {
+                return true;
+            }
+            // 169.254.0.0/16 (Link-local, includes AWS/GCP/Azure metadata 169.254.169.254)
+            if v4.is_link_local() || v4 == Ipv4Addr::new(169, 254, 169, 254) {
+                return true;
+            }
+            // 192.0.0.0/24 (IETF Protocol Assignments), 192.0.2.0/24 (TEST-NET-1), 192.88.99.0/24 (6to4 relay)
+            if a == 192 && ((b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99)) {
+                return true;
+            }
+            // 198.18.0.0/15 (Benchmarking), 198.51.100.0/24 (TEST-NET-2)
+            if a == 198 && ((b == 18 || b == 19) || (b == 51 && c == 100)) {
+                return true;
+            }
+            // 203.0.113.0/24 (TEST-NET-3)
+            if a == 203 && b == 0 && c == 113 {
+                return true;
+            }
+            // 224.0.0.0/4 (Multicast), 240.0.0.0/4 (Reserved), 255.255.255.255 (Broadcast)
+            if a >= 224 || v4.is_broadcast() || v4.is_multicast() {
+                return true;
+            }
+            false
         }
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_blocked_metadata_ip(IpAddr::V4(mapped));
+            let segs = v6.segments();
+            // Unspecified ::
+            if v6.is_unspecified() {
+                return true;
             }
-            v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+            // IPv4-mapped IPv6 ::ffff:0:0/96 — always block to prevent IPv4 filter bypasses
+            if v6.to_ipv4_mapped().is_some() {
+                return true;
+            }
+            // Deprecated IPv4-compatible ::/96 (excluding ::1 loopback)
+            if !v6.is_loopback() && segs[0..6] == [0, 0, 0, 0, 0, 0] {
+                return true;
+            }
+            // IPv4-translated ::ffff:0:0:0/96
+            if segs[0..5] == [0, 0, 0, 0, 0xffff] && segs[5] == 0 {
+                return true;
+            }
+            // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0])
+            {
+                return true;
+            }
+            // Discard-Only 100::/64
+            if segs[0] == 0x0100 && segs[1..4] == [0, 0, 0] {
+                return true;
+            }
+            // Teredo 2001::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32
+            if segs[0] == 0x2001
+                && (segs[1] == 0x0000 || segs[1] == 0x0db8 || (segs[1] == 0x0002 && segs[2] == 0))
+            {
+                return true;
+            }
+            // Unique Local Address fc00::/7 (includes AWS IPv6 metadata fd00:ec2::254)
+            if (segs[0] & 0xfe00) == 0xfc00
+                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+            {
+                return true;
+            }
+            // Link-Local Unicast fe80::/10
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // Multicast ff00::/8
+            if v6.is_multicast() || (segs[0] & 0xff00) == 0xff00 {
+                return true;
+            }
+            false
         }
     }
 }
 
+/// Returns `true` if `ip` is NOT a globally routable public unicast IP (blocks all RFC 6890
+/// special-purpose ranges, loopback, RFC 1918 private, link-local, ULA, CGNAT, metadata,
+/// multicast, documentation, and IPv4-mapped IPv6).
+pub(crate) fn is_non_global_ip(ip: IpAddr) -> bool {
+    if is_blocked_metadata_or_link_local_ip(ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
 /// Validate that an external service base URL uses `http://` or `https://` and does not
-/// target cloud instance metadata endpoints.
+/// target cloud instance metadata, link-local, RFC 1918 private, ULA, CGNAT, IPv4-mapped IPv6,
+/// multicast, documentation, or reserved IP ranges.
 pub(crate) fn validate_external_url(raw_url: &str) -> anyhow::Result<reqwest::Url> {
     let parsed = reqwest::Url::parse(raw_url)
         .map_err(|e| anyhow!("invalid external service URL '{raw_url}': {e}"))?;
@@ -100,45 +264,102 @@ pub(crate) fn validate_external_url(raw_url: &str) -> anyhow::Result<reqwest::Ur
     if host_clean.is_empty() {
         bail!("external service URL host is empty");
     }
-    if matches!(
-        host_clean.as_str(),
-        "169.254.169.254"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "100.100.100.200"
-            | "fd00:ec2::254"
-    ) || host_clean.ends_with(".metadata.google.internal")
-    {
+    if is_blocked_metadata_hostname(&host_clean) {
         bail!("external service URL targets blocked cloud metadata host '{host}'");
     }
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        if is_blocked_metadata_ip(ip) {
-            bail!("external service URL targets blocked metadata IP '{ip}'");
+        if is_blocked_metadata_or_link_local_ip(ip) || (is_non_global_ip(ip) && !ip.is_loopback()) {
+            bail!("external service URL targets blocked non-public IP '{ip}'");
         }
     }
     Ok(parsed)
 }
 
-fn build_http_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
+/// Build an SSRF-hardened, DNS-pinned `reqwest::Client` with `.no_proxy()` and disabled redirects.
+///
+/// - When `require_https_and_public` is `true`, requires `https://` and blocks ALL non-global IPs
+///   (including loopback literals and `localhost`).
+/// - When `require_https_and_public` is `false`, allows explicit loopback IP literals (e.g., local
+///   mock servers/proxies) while strictly rejecting any DNS hostname that resolves to a non-global
+///   IP (preventing DNS rebinding to loopback, private, link-local, metadata, ULA, CGNAT, or
+///   IPv4-mapped IPv6 addresses) and pinning all validated resolved addresses via `resolve_to_addrs`.
+pub(crate) async fn build_pinned_http_client(
+    base_url: &str,
+    timeout: Duration,
+    require_https_and_public: bool,
+) -> anyhow::Result<reqwest::Client> {
     let parsed = validate_external_url(base_url)?;
-    let mut builder = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none());
-    let is_loopback = parsed
-        .host_str()
-        .map(|h| {
-            let clean = h.trim_start_matches('[').trim_end_matches(']');
-            clean.eq_ignore_ascii_case("localhost")
-                || clean
-                    .parse::<IpAddr>()
-                    .map(|ip| ip.is_loopback())
-                    .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    if is_loopback {
-        builder = builder.no_proxy();
+    if require_https_and_public && parsed.scheme() != "https" {
+        bail!(
+            "external endpoint '{}' must use https:// scheme",
+            parsed.as_str()
+        );
     }
+
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("external service URL is missing a host"))?;
+    let host_clean = raw_host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+
+    if require_https_and_public && (host_clean == "localhost" || host_clean.ends_with(".localhost"))
+    {
+        bail!("external endpoint host '{raw_host}' is not permitted");
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        if require_https_and_public && is_non_global_ip(ip) {
+            bail!("external endpoint IP '{ip}' is not a globally routable public address");
+        }
+        if !require_https_and_public
+            && (is_blocked_metadata_or_link_local_ip(ip)
+                || (is_non_global_ip(ip) && !ip.is_loopback()))
+        {
+            bail!("external endpoint IP '{ip}' is blocked by SSRF policy");
+        }
+    } else {
+        let resolved: Vec<SocketAddr> = tokio::time::timeout(
+            DNS_LOOKUP_TIMEOUT,
+            tokio::net::lookup_host((host_clean.as_str(), port)),
+        )
+        .await
+        .map_err(|_| anyhow!("DNS lookup timed out for external host '{raw_host}'"))?
+        .map_err(|e| anyhow!("DNS lookup failed for external host '{raw_host}': {e}"))?
+        .collect();
+
+        if resolved.is_empty() {
+            bail!("DNS lookup returned no addresses for external host '{raw_host}'");
+        }
+        for sa in &resolved {
+            if is_non_global_ip(sa.ip()) {
+                bail!(
+                    "external host '{raw_host}' resolved to blocked non-global IP '{}'",
+                    sa.ip()
+                );
+            }
+        }
+        builder = builder.resolve_to_addrs(raw_host, &resolved);
+        if raw_host != host_clean {
+            builder = builder.resolve_to_addrs(&host_clean, &resolved);
+        }
+    }
+
     Ok(builder.build()?)
+}
+
+async fn build_http_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
+    build_pinned_http_client(base_url, HTTP_TIMEOUT, false).await
 }
 
 async fn read_json_bounded(mut resp: reqwest::Response) -> Option<Value> {
@@ -328,7 +549,7 @@ impl GantryService for MetaDefenderService {
         }
 
         let base_url = self.resolve_base_url(req);
-        let client = build_http_client(&base_url)?;
+        let client = build_http_client(&base_url).await?;
         let url = format!("{base_url}/v4/hash/{}", req.sha256);
 
         let resp = match client
@@ -372,6 +593,9 @@ impl GantryService for MetaDefenderService {
 
         if let Some(details) = scan_results.get("scan_details").and_then(Value::as_object) {
             for (engine, info) in details {
+                if rows.len() >= MAX_AV_HIT_ROWS {
+                    break;
+                }
                 let code = info
                     .get("scan_result_i")
                     .and_then(Value::as_i64)
@@ -586,7 +810,7 @@ impl GantryService for VirusTotalService {
         }
 
         let base_url = self.resolve_base_url(req);
-        let client = build_http_client(&base_url)?;
+        let client = build_http_client(&base_url).await?;
         let url = format!("{base_url}/api/v3/files/{}", req.sha256);
 
         let resp = match client
@@ -643,6 +867,9 @@ impl GantryService for VirusTotalService {
             .and_then(Value::as_object)
         {
             for (engine_key, info) in results {
+                if rows.len() >= MAX_AV_HIT_ROWS {
+                    break;
+                }
                 let category = info.get("category").and_then(Value::as_str).unwrap_or("");
                 if category == "malicious" || category == "suspicious" {
                     let engine_name = info
@@ -870,40 +1097,71 @@ fn extract_cape_task_id_from_create(val: &Value) -> Option<u64> {
 }
 
 fn parse_nested_processtree(items: &[Value]) -> Vec<ProcessTreeNode> {
-    items
-        .iter()
-        .map(|node| {
-            let pid = node
-                .get("pid")
-                .or_else(|| node.get("process_id"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let name = node
-                .get("name")
-                .or_else(|| node.get("process_name"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            let cmd = node
-                .get("command_line")
-                .or_else(|| node.get("environ").and_then(|e| e.get("CommandLine")))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let children = node
-                .get("children")
-                .and_then(Value::as_array)
-                .map(|c| parse_nested_processtree(c))
-                .unwrap_or_default();
-            ProcessTreeNode {
-                process_pid: pid,
-                process_name: name,
-                command_line: cmd,
-                signatures: BTreeMap::new(),
-                children,
+    let mut nodes: Vec<Option<ProcessTreeNode>> = Vec::new();
+    let mut parents: Vec<Option<usize>> = Vec::new();
+    let mut stack: Vec<(&Value, Option<usize>, usize)> = Vec::new();
+
+    for item in items.iter().rev() {
+        stack.push((item, None, 0));
+    }
+
+    while let Some((node, parent_slot, depth)) = stack.pop() {
+        if depth > MAX_PROCESS_TREE_DEPTH || nodes.len() >= MAX_PROCESS_TREE_NODES {
+            continue;
+        }
+        let pid = node
+            .get("pid")
+            .or_else(|| node.get("process_id"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let name = node
+            .get("name")
+            .or_else(|| node.get("process_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let cmd = node
+            .get("command_line")
+            .or_else(|| node.get("environ").and_then(|e| e.get("CommandLine")))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let slot = nodes.len();
+        nodes.push(Some(ProcessTreeNode {
+            process_pid: pid,
+            process_name: name,
+            command_line: cmd,
+            signatures: BTreeMap::new(),
+            children: Vec::new(),
+        }));
+        parents.push(parent_slot);
+
+        if depth < MAX_PROCESS_TREE_DEPTH {
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for child in children.iter().rev() {
+                    stack.push((child, Some(slot), depth + 1));
+                }
             }
-        })
-        .collect()
+        }
+    }
+
+    let mut roots = Vec::new();
+    for slot in (0..nodes.len()).rev() {
+        let Some(mut built) = nodes[slot].take() else {
+            continue;
+        };
+        built.children.reverse();
+        if let Some(p_slot) = parents[slot] {
+            if let Some(parent) = nodes[p_slot].as_mut() {
+                parent.children.push(built);
+            }
+        } else {
+            roots.push(built);
+        }
+    }
+    roots.reverse();
+    roots
 }
 
 fn build_processtree_from_flat_processes(processes: &[Value]) -> Vec<ProcessTreeNode> {
@@ -917,6 +1175,7 @@ fn build_processtree_from_flat_processes(processes: &[Value]) -> Vec<ProcessTree
 
     let flat: Vec<FlatProc> = processes
         .iter()
+        .take(MAX_PROCESS_TREE_NODES * 4)
         .map(|p| FlatProc {
             pid: p
                 .get("process_id")
@@ -943,48 +1202,72 @@ fn build_processtree_from_flat_processes(processes: &[Value]) -> Vec<ProcessTree
         })
         .collect();
 
-    let all_pids: BTreeSet<i64> = flat.iter().map(|p| p.pid).collect();
+    let all_pids: HashSet<i64> = flat.iter().map(|p| p.pid).collect();
     let mut children_map: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-    let mut roots = Vec::new();
+    let mut root_indices = Vec::new();
 
     for (idx, p) in flat.iter().enumerate() {
         if p.ppid != p.pid && all_pids.contains(&p.ppid) {
             children_map.entry(p.ppid).or_default().push(idx);
         } else {
-            roots.push(idx);
+            root_indices.push(idx);
         }
     }
 
-    fn build_node(
-        idx: usize,
-        flat: &[FlatProc],
-        children_map: &BTreeMap<i64, Vec<usize>>,
-        visited: &mut BTreeSet<usize>,
-    ) -> ProcessTreeNode {
-        let p = &flat[idx];
-        visited.insert(idx);
-        let mut kids = Vec::new();
-        if let Some(child_indices) = children_map.get(&p.pid) {
-            for &ci in child_indices {
-                if !visited.contains(&ci) {
-                    kids.push(build_node(ci, flat, children_map, visited));
-                }
-            }
+    let mut nodes: Vec<Option<ProcessTreeNode>> = Vec::new();
+    let mut parents: Vec<Option<usize>> = Vec::new();
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut stack: Vec<(usize, Option<usize>, usize)> = Vec::new();
+
+    for &r in root_indices.iter().rev() {
+        stack.push((r, None, 0));
+    }
+
+    while let Some((idx, parent_slot, depth)) = stack.pop() {
+        if depth > MAX_PROCESS_TREE_DEPTH || nodes.len() >= MAX_PROCESS_TREE_NODES {
+            continue;
         }
-        ProcessTreeNode {
+        if !visited.insert(idx) {
+            continue;
+        }
+        let p = &flat[idx];
+        let slot = nodes.len();
+        nodes.push(Some(ProcessTreeNode {
             process_pid: p.pid,
             process_name: p.name.clone(),
             command_line: p.cmd.clone(),
             signatures: BTreeMap::new(),
-            children: kids,
+            children: Vec::new(),
+        }));
+        parents.push(parent_slot);
+
+        if depth < MAX_PROCESS_TREE_DEPTH {
+            if let Some(child_indices) = children_map.get(&p.pid) {
+                for &ci in child_indices.iter().rev() {
+                    if !visited.contains(&ci) {
+                        stack.push((ci, Some(slot), depth + 1));
+                    }
+                }
+            }
         }
     }
 
-    let mut visited = BTreeSet::new();
+    let mut roots = Vec::new();
+    for slot in (0..nodes.len()).rev() {
+        let Some(mut built) = nodes[slot].take() else {
+            continue;
+        };
+        built.children.reverse();
+        if let Some(p_slot) = parents[slot] {
+            if let Some(parent) = nodes[p_slot].as_mut() {
+                parent.children.push(built);
+            }
+        } else {
+            roots.push(built);
+        }
+    }
+    roots.reverse();
     roots
-        .into_iter()
-        .map(|r| build_node(r, &flat, &children_map, &mut visited))
-        .collect()
 }
 
 fn collect_process_tags(
@@ -992,14 +1275,34 @@ fn collect_process_tags(
     names: &mut Vec<String>,
     cmds: &mut Vec<String>,
 ) {
-    for n in nodes {
-        if !n.process_name.is_empty() && !names.contains(&n.process_name) {
+    let mut seen_names: HashSet<&str> = HashSet::new();
+    let mut seen_cmds: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&ProcessTreeNode> = Vec::new();
+    for n in nodes.iter().rev() {
+        stack.push(n);
+    }
+
+    let mut visited = 0usize;
+    while let Some(n) = stack.pop() {
+        if visited >= MAX_PROCESS_TREE_NODES {
+            break;
+        }
+        visited += 1;
+        if !n.process_name.is_empty()
+            && names.len() < MAX_PROCESS_TAGS
+            && seen_names.insert(n.process_name.as_str())
+        {
             names.push(n.process_name.clone());
         }
-        if !n.command_line.is_empty() && !cmds.contains(&n.command_line) {
+        if !n.command_line.is_empty()
+            && cmds.len() < MAX_PROCESS_TAGS
+            && seen_cmds.insert(n.command_line.as_str())
+        {
             cmds.push(n.command_line.clone());
         }
-        collect_process_tags(&n.children, names, cmds);
+        for child in n.children.iter().rev() {
+            stack.push(child);
+        }
     }
 }
 
@@ -1064,7 +1367,7 @@ impl GantryService for CapeSandboxService {
 
         let token = self.resolve_token(req);
         let submit_on_miss = self.resolve_submit_on_miss(req);
-        let client = build_http_client(&base_url)?;
+        let client = build_http_client(&base_url).await?;
         let headers = Self::auth_headers(token.as_deref());
 
         // Step 1: Search existing tasks by SHA-256
@@ -1169,9 +1472,10 @@ impl GantryService for CapeSandboxService {
         let mut sig_rows = Vec::new();
         let mut sig_map = BTreeMap::new();
         let mut attack_ids: Vec<String> = Vec::new();
+        let mut seen_attack_ids: HashSet<String> = HashSet::new();
 
         if let Some(sigs) = report.get("signatures").and_then(Value::as_array) {
-            for s in sigs {
+            for s in sigs.iter().take(MAX_CAPE_SIGNATURES) {
                 let name = s
                     .get("name")
                     .and_then(Value::as_str)
@@ -1191,7 +1495,9 @@ impl GantryService for CapeSandboxService {
                             let tid_s = tid.trim().to_string();
                             if !tid_s.is_empty() {
                                 ttps_list.push(tid_s.clone());
-                                if !attack_ids.contains(&tid_s) {
+                                if attack_ids.len() < MAX_CAPE_ATTACK_IDS
+                                    && seen_attack_ids.insert(tid_s.clone())
+                                {
                                     attack_ids.push(tid_s);
                                 }
                             }
@@ -1228,12 +1534,12 @@ impl GantryService for CapeSandboxService {
             .unwrap_or_default();
 
         // Extracted malware configs (`CAPE.configs` or `cape.configs`)
-        let cape_configs = report
+        let cape_configs: Vec<Value> = report
             .get("CAPE")
             .or_else(|| report.get("cape"))
             .and_then(|c| c.get("configs"))
             .and_then(Value::as_array)
-            .cloned()
+            .map(|arr| arr.iter().take(MAX_CAPE_CONFIGS).cloned().collect())
             .unwrap_or_default();
 
         let mut out = ResultBuilder::new();
@@ -1366,8 +1672,9 @@ mod hardening_tests {
         assert!(validate_external_url("ftp://example.com/a").is_err());
         assert!(validate_external_url("gopher://127.0.0.1:6379/_INFO").is_err());
 
-        // Cloud metadata endpoints
+        // Cloud metadata, link-local, ULA, CGNAT, private, IPv4-mapped IPv6 endpoints
         assert!(validate_external_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_external_url("http://metadata/computeMetadata/v1/").is_err());
         assert!(
             validate_external_url("http://metadata.google.internal/computeMetadata/v1/").is_err()
         );
@@ -1375,7 +1682,56 @@ mod hardening_tests {
             validate_external_url("http://metadata.google.internal./computeMetadata/v1/").is_err()
         );
         assert!(validate_external_url("http://100.100.100.200/latest/meta-data/").is_err());
+        assert!(validate_external_url("http://100.64.0.1/").is_err());
         assert!(validate_external_url("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(validate_external_url("http://[::ffff:127.0.0.1]/").is_err());
         assert!(validate_external_url("http://[fd00:ec2::254]/").is_err());
+        assert!(validate_external_url("http://[fe80::1]/").is_err());
+        assert!(validate_external_url("http://[fc00::1]/").is_err());
+        assert!(validate_external_url("http://10.0.0.1/").is_err());
+        assert!(validate_external_url("http://192.168.1.1/").is_err());
+        assert!(validate_external_url("http://0.0.0.0/").is_err());
+    }
+
+    #[test]
+    fn restricted_for_egress_respects_active_classification_engine() {
+        let tlp = ClassificationEngine::default();
+        let pspf = ClassificationEngine::new(gantry_markings::au_pspf_ism_config()).unwrap();
+
+        // Under TLP 2.0: TLP:AMBER (120) is allowed, TLP:AMBER+STRICT (125) and TLP:RED (130) blocked
+        assert!(!is_restricted_for_egress("TLP:CLEAR", &tlp));
+        assert!(!is_restricted_for_egress("TLP:AMBER", &tlp));
+        assert!(is_restricted_for_egress("TLP:AMBER+STRICT", &tlp));
+        assert!(is_restricted_for_egress("TLP:RED", &tlp));
+        assert!(is_restricted_for_egress("", &tlp));
+
+        // Under AU PSPF/ISM: TLP:AMBER aliases PROTECTED (120) -> MUST be blocked
+        assert!(!is_restricted_for_egress("OFFICIAL", &pspf));
+        assert!(!is_restricted_for_egress("OFFICIAL: Sensitive", &pspf));
+        assert!(is_restricted_for_egress("TLP:AMBER", &pspf));
+        assert!(is_restricted_for_egress("PROTECTED", &pspf));
+        assert!(is_restricted_for_egress("SECRET", &pspf));
+        assert!(is_restricted_for_egress("OFFICIAL//CABINET", &pspf));
+        assert!(is_restricted_for_egress("", &pspf));
+    }
+
+    #[test]
+    fn deep_flat_process_chain_builds_iteratively_without_stack_overflow() {
+        let mut procs = Vec::new();
+        for i in 1..=2_000i64 {
+            procs.push(serde_json::json!({
+                "process_id": i,
+                "parent_id": i - 1,
+                "process_name": format!("proc_{i}.exe"),
+                "command_line": format!("proc_{i}.exe --step {i}")
+            }));
+        }
+        let tree = build_processtree_from_flat_processes(&procs);
+        assert_eq!(tree.len(), 1);
+        let mut names = Vec::new();
+        let mut cmds = Vec::new();
+        collect_process_tags(&tree, &mut names, &mut cmds);
+        assert!(names.len() <= MAX_PROCESS_TREE_DEPTH + 1);
+        assert!(cmds.len() <= MAX_PROCESS_TREE_DEPTH + 1);
     }
 }

@@ -7,10 +7,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::auth::AuthUser;
+use crate::auth::{AdminUser, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
+
+const MAX_SIGNATURE_BYTES: usize = 256 * 1024;
+const MAX_SIGNATURE_RULES: usize = 64;
+const MAX_SIGNATURE_STRINGS_TOTAL: usize = 512;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListSignaturesQuery {
@@ -61,7 +65,9 @@ pub async fn get_signature(
         .db()
         .get_signature(&id)?
         .ok_or_else(|| ApiError::NotFound(format!("Signature '{id}' not found")))?;
-    state.ensure_accessible(&user, &sig.classification)?;
+    state
+        .ensure_accessible(&user, &sig.classification)
+        .map_err(|_| ApiError::NotFound(format!("Signature '{id}' not found")))?;
     ok(sig)
 }
 
@@ -95,23 +101,44 @@ pub struct SignatureInput {
     pub order: Option<i32>,
 }
 
-fn validate_signature_body(sig_type: &str, data: &str) -> ApiResult<()> {
+/// Validate signature body size, syntax, and YARA rule/string bounds offloaded via `spawn_blocking`
+/// (`F-b7db83e18d`, `X-abbf3bde3a`).
+async fn validate_signature_body(sig_type: &str, data: &str) -> ApiResult<()> {
+    if data.len() > MAX_SIGNATURE_BYTES {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "Signature body exceeds maximum size of {MAX_SIGNATURE_BYTES} bytes"
+        )));
+    }
     if sig_type.eq_ignore_ascii_case("yara") {
-        let rules = parse_yara_rules(data)
+        let data_owned = data.to_string();
+        let rules = tokio::task::spawn_blocking(move || parse_yara_rules(&data_owned))
+            .await
+            .map_err(|e| ApiError::Internal(format!("YARA validation task panicked: {e}")))?
             .map_err(|e| ApiError::BadRequest(format!("Invalid YARA signature syntax: {e}")))?;
         if rules.is_empty() {
             return Err(ApiError::BadRequest(
                 "YARA signature must define at least one `rule` block".to_string(),
             ));
         }
+        if rules.len() > MAX_SIGNATURE_RULES {
+            return Err(ApiError::BadRequest(format!(
+                "YARA signature exceeds maximum of {MAX_SIGNATURE_RULES} rules per signature"
+            )));
+        }
+        let total_strings: usize = rules.iter().map(|r| r.strings.len()).sum();
+        if total_strings > MAX_SIGNATURE_STRINGS_TOTAL {
+            return Err(ApiError::BadRequest(format!(
+                "YARA signature exceeds maximum of {MAX_SIGNATURE_STRINGS_TOTAL} string definitions"
+            )));
+        }
     }
     Ok(())
 }
 
-/// `POST /api/v4/signature`
+/// `POST /api/v4/signature` (Admin only — `F-8431f71aab`)
 pub async fn create_signature(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AdminUser(user): AdminUser,
     Json(input): Json<SignatureInput>,
 ) -> ApiResult<ApiJson<Value>> {
     let name = input
@@ -138,7 +165,7 @@ pub async fn create_signature(
         .unwrap_or("yara")
         .to_ascii_lowercase();
 
-    validate_signature_body(&sig_type, &data)?;
+    validate_signature_body(&sig_type, &data).await?;
 
     let source = input
         .source
@@ -185,11 +212,12 @@ pub async fn create_signature(
         .map(str::to_string)
         .unwrap_or_else(|| name.clone());
 
-    let existing = state.db().get_signature(&id)?;
-    if let Some(ref ex) = existing {
-        state.ensure_accessible(&user, &ex.classification)?;
+    // Reject overwriting an existing signature via POST without leaking its classification (`F-8431f71aab`, `F-b1d043627b`).
+    if state.db().get_signature(&id)?.is_some() {
+        return Err(ApiError::Conflict(format!(
+            "Signature '{id}' already exists"
+        )));
     }
-    let existing_stats = existing.map(|s| s.stats).unwrap_or_else(Stats::default);
 
     let sig = Signature {
         id: id.clone(),
@@ -200,21 +228,28 @@ pub async fn create_signature(
         data,
         status: input.status.unwrap_or(SignatureStatus::Deployed),
         classification,
-        author: input.author.or(Some(user.username)),
+        author: input.author.or_else(|| Some(user.username.clone())),
         description: input.description,
         last_modified: Utc::now(),
         order: input.order.unwrap_or(1),
-        stats: existing_stats,
+        stats: Stats::default(),
     };
 
     state.db().put_signature(&sig)?;
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "signature.create",
+        &id,
+        "success",
+        json!({ "name": sig.name, "sig_type": sig.sig_type, "classification": sig.classification }),
+    );
     ok(json!({ "id": id }))
 }
 
-/// `PUT /api/v4/signature/{id}`
+/// `PUT /api/v4/signature/{id}` (Admin only — `F-8431f71aab`)
 pub async fn update_signature(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AdminUser(user): AdminUser,
     Path(id): Path<String>,
     Json(input): Json<SignatureInput>,
 ) -> ApiResult<ApiJson<Value>> {
@@ -222,7 +257,9 @@ pub async fn update_signature(
         .db()
         .get_signature(&id)?
         .ok_or_else(|| ApiError::NotFound(format!("Signature '{id}' not found")))?;
-    state.ensure_accessible(&user, &sig.classification)?;
+    state
+        .ensure_accessible(&user, &sig.classification)
+        .map_err(|_| ApiError::NotFound(format!("Signature '{id}' not found")))?;
 
     if let Some(name) = input
         .name
@@ -240,6 +277,7 @@ pub async fn update_signature(
     {
         sig.source = source.to_string();
     }
+    let mut type_changed = false;
     if let Some(st) = input
         .sig_type
         .as_deref()
@@ -248,10 +286,13 @@ pub async fn update_signature(
         .filter(|s| !s.is_empty())
     {
         sig.sig_type = st.to_ascii_lowercase();
+        type_changed = true;
     }
     if let Some(data) = input.data {
-        validate_signature_body(&sig.sig_type, &data)?;
+        validate_signature_body(&sig.sig_type, &data).await?;
         sig.data = data;
+    } else if type_changed {
+        validate_signature_body(&sig.sig_type, &sig.data).await?;
     }
     if let Some(status) = input.status {
         sig.status = status;
@@ -272,20 +313,29 @@ pub async fn update_signature(
     sig.last_modified = Utc::now();
 
     state.db().put_signature(&sig)?;
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "signature.update",
+        &id,
+        "success",
+        json!({ "name": sig.name, "sig_type": sig.sig_type, "classification": sig.classification }),
+    );
     ok(json!({ "success": true }))
 }
 
-/// `PUT /api/v4/signature/change_status/{id}/{status}`
+/// `PUT /api/v4/signature/change_status/{id}/{status}` (Admin only — `F-8431f71aab`)
 pub async fn change_signature_status(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AdminUser(user): AdminUser,
     Path((id, status_raw)): Path<(String, String)>,
 ) -> ApiResult<ApiJson<Value>> {
     let mut sig = state
         .db()
         .get_signature(&id)?
         .ok_or_else(|| ApiError::NotFound(format!("Signature '{id}' not found")))?;
-    state.ensure_accessible(&user, &sig.classification)?;
+    state
+        .ensure_accessible(&user, &sig.classification)
+        .map_err(|_| ApiError::NotFound(format!("Signature '{id}' not found")))?;
 
     let new_status = match status_raw.trim().to_ascii_uppercase().as_str() {
         "DEPLOYED" => SignatureStatus::Deployed,
@@ -301,21 +351,37 @@ pub async fn change_signature_status(
     sig.status = new_status;
     sig.last_modified = Utc::now();
     state.db().put_signature(&sig)?;
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "signature.status",
+        &id,
+        "success",
+        json!({ "status": status_raw.trim().to_ascii_uppercase() }),
+    );
     ok(json!({ "success": true }))
 }
 
-/// `DELETE /api/v4/signature/{id}`
+/// `DELETE /api/v4/signature/{id}` (Admin only — `F-8431f71aab`)
 pub async fn delete_signature(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    AdminUser(user): AdminUser,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let sig = state
         .db()
         .get_signature(&id)?
         .ok_or_else(|| ApiError::NotFound(format!("Signature '{id}' not found")))?;
-    state.ensure_accessible(&user, &sig.classification)?;
+    state
+        .ensure_accessible(&user, &sig.classification)
+        .map_err(|_| ApiError::NotFound(format!("Signature '{id}' not found")))?;
 
     state.db().delete_signature(&id)?;
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "signature.delete",
+        &id,
+        "success",
+        json!({}),
+    );
     ok(json!({ "success": true }))
 }

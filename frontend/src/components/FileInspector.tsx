@@ -365,6 +365,19 @@ export function FileInspector({
   const fileType = getFileTypeLabel(fileInfo);
   const totalScore = sortedResults.reduce((acc, r) => acc + normalizeResult(r).score, 0);
 
+  const cdrDisallowed = Boolean(
+    cdrReport &&
+      (cdrReport.disallowed ||
+        (cdrReport.supported && cdrReport.original_size > 0 && cdrReport.sanitized_size === 0))
+  );
+  const cdrUnsupported = Boolean(cdrReport && !cdrReport.supported);
+  const cdrCanDownloadClean = Boolean(
+    cdrReport &&
+      cdrReport.supported &&
+      !cdrDisallowed &&
+      (cdrReport.sanitized_size > 0 || cdrReport.original_size === 0)
+  );
+
   const hashRows = [
     { label: 'SHA256', value: sha256, copy: true },
     ...(fileInfo?.sha1 ? [{ label: 'SHA1', value: fileInfo.sha1, copy: true }] : []),
@@ -795,7 +808,7 @@ export function FileInspector({
             >
               Close
             </button>
-            {cdrReport && (
+            {cdrCanDownloadClean && cdrReport && (
               <a
                 href={fileApi.disarmDownloadUrl(sha256, fileName)}
                 download={cdrReport.sanitized_filename || undefined}
@@ -847,13 +860,23 @@ export function FileInspector({
               className="rounded-[4px] border border-l-2 bg-[var(--color-paper-inset)] px-4 py-3 text-xs flex items-start gap-3"
               style={{
                 borderColor: 'var(--color-rule)',
-                borderLeftColor: !cdrReport.supported
-                  ? 'var(--color-muted)'
-                  : 'var(--verdict-safe)',
+                borderLeftColor: cdrDisallowed
+                  ? 'var(--verdict-critical)'
+                  : cdrUnsupported
+                    ? 'var(--verdict-suspicious)'
+                    : 'var(--verdict-safe)',
               }}
             >
-              {!cdrReport.supported ? (
-                <Info className="w-4 h-4 text-[var(--color-muted)] shrink-0 mt-0.5" />
+              {cdrDisallowed ? (
+                <ShieldBan
+                  className="w-4 h-4 shrink-0 mt-0.5"
+                  style={{ color: 'var(--verdict-critical)' }}
+                />
+              ) : cdrUnsupported ? (
+                <Info
+                  className="w-4 h-4 shrink-0 mt-0.5"
+                  style={{ color: 'var(--verdict-suspicious)' }}
+                />
               ) : cdrReport.modified ? (
                 <ShieldCheck
                   className="w-4 h-4 shrink-0 mt-0.5"
@@ -866,21 +889,30 @@ export function FileInspector({
                 />
               )}
               <div className="min-w-0">
-                <div className="font-semibold text-[var(--color-ink)]">
-                  {!cdrReport.supported
-                    ? 'Format not eligible for structural CDR — passthrough'
-                    : cdrReport.modified
-                      ? `Safe copy reconstructed — ${cdrReport.disarmed_items.length} active ${
-                          cdrReport.disarmed_items.length === 1 ? 'element' : 'elements'
-                        } neutralized`
-                      : 'Document structure verified clean — no active content detected'}
+                <div
+                  className="font-semibold"
+                  style={{
+                    color: cdrDisallowed ? 'var(--verdict-critical)' : 'var(--color-ink)',
+                  }}
+                >
+                  {cdrDisallowed
+                    ? 'Disallowed by CDR policy — file blocked'
+                    : cdrUnsupported
+                      ? 'Format not supported for structural CDR — not sanitized'
+                      : cdrReport.modified
+                        ? `Safe copy reconstructed — ${cdrReport.disarmed_items.length} active ${
+                            cdrReport.disarmed_items.length === 1 ? 'element' : 'elements'
+                          } neutralized`
+                        : 'Document structure verified clean — no active content detected'}
                 </div>
                 <p className="text-[var(--color-ink-2)] mt-0.5">
-                  {!cdrReport.supported
-                    ? 'Structural CDR currently sanitizes Office OOXML documents, PDFs, HTML, and SVG files. Downloading returns the original bytes unchanged.'
-                    : cdrReport.modified
-                      ? 'Macros, embedded scripts, external templates, and active triggers were stripped from the reconstructed artifact.'
-                      : 'The CDR engine parsed this file and confirmed there were no macros, scripts, or unsafe triggers to strip.'}
+                  {cdrDisallowed
+                    ? 'This file violated the active CDR policy or could not be safely reconstructed. No clean copy was emitted and download is disabled.'
+                    : cdrUnsupported
+                      ? 'Structural CDR does not reconstruct this format. No clean copy was generated; use the Raw, ZIP, or CaRT actions in the file header only if you intentionally require the original unsanitized bytes.'
+                      : cdrReport.modified
+                        ? 'Macros, embedded scripts, external templates, and active triggers were stripped from the reconstructed artifact.'
+                        : 'The CDR engine parsed this file and confirmed there were no macros, scripts, or unsafe triggers to strip.'}
                 </p>
               </div>
             </div>
@@ -912,19 +944,40 @@ export function FileInspector({
                     Reconstructed
                   </div>
                   <div
-                    className="mt-1 text-xs font-semibold text-[var(--color-ink)] truncate"
-                    title={cdrReport.sanitized_filename}
+                    className="mt-1 text-xs font-semibold truncate"
+                    style={{
+                      color: cdrDisallowed
+                        ? 'var(--verdict-critical)'
+                        : cdrUnsupported
+                          ? 'var(--verdict-suspicious)'
+                          : 'var(--color-ink)',
+                    }}
+                    title={
+                      cdrDisallowed
+                        ? 'Blocked by CDR policy'
+                        : cdrUnsupported
+                          ? 'Not rebuilt (unsupported format)'
+                          : cdrReport.sanitized_filename
+                    }
                   >
-                    {cdrReport.sanitized_filename}
+                    {cdrDisallowed
+                      ? 'None (blocked by policy)'
+                      : cdrUnsupported
+                        ? 'Not rebuilt (unsupported)'
+                        : cdrReport.sanitized_filename}
                   </div>
                   <div className="mt-0.5 text-[11px] tabular-nums text-[var(--color-muted)]">
-                    {bytesToSize(cdrReport.sanitized_size)} (
-                    {cdrReport.original_size === cdrReport.sanitized_size
-                      ? '0 B delta'
-                      : `${cdrReport.sanitized_size - cdrReport.original_size > 0 ? '+' : ''}${(
-                          cdrReport.sanitized_size - cdrReport.original_size
-                        ).toLocaleString()} B`}
-                    )
+                    {cdrDisallowed
+                      ? '0 B (no clean output emitted)'
+                      : cdrUnsupported
+                        ? 'Unsanitized format — no clean copy emitted'
+                        : `${bytesToSize(cdrReport.sanitized_size)} (${
+                            cdrReport.original_size === cdrReport.sanitized_size
+                              ? '0 B delta'
+                              : `${cdrReport.sanitized_size - cdrReport.original_size > 0 ? '+' : ''}${(
+                                  cdrReport.sanitized_size - cdrReport.original_size
+                                ).toLocaleString()} B`
+                          })`}
                   </div>
                 </div>
               </div>
@@ -940,21 +993,35 @@ export function FileInspector({
                     </span>
                   )}
                 </div>
-                <span className="font-medium text-[var(--color-ink)]">
-                  {cdrReport.disarmed_items.length}{' '}
-                  {cdrReport.disarmed_items.length === 1
-                    ? 'active element'
-                    : 'active elements'}{' '}
-                  neutralized
+                <span
+                  className="font-medium"
+                  style={{ color: cdrDisallowed ? 'var(--verdict-critical)' : 'var(--color-ink)' }}
+                >
+                  {cdrDisallowed
+                    ? `${cdrReport.disarmed_items.length} blocking ${
+                        cdrReport.disarmed_items.length === 1 ? 'issue' : 'issues'
+                      }`
+                    : `${cdrReport.disarmed_items.length} ${
+                        cdrReport.disarmed_items.length === 1
+                          ? 'active element'
+                          : 'active elements'
+                      } neutralized`}
                 </span>
               </div>
             </div>
 
-            {/* Neutralized Elements Ledger Table */}
+            {/* Neutralized Elements / Blocking Issues Ledger Table */}
             {cdrReport.disarmed_items.length > 0 ? (
               <div className="rounded-[4px] border border-[var(--color-rule)] overflow-hidden">
-                <div className="px-3.5 py-2 bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] font-semibold uppercase tracking-wider text-[var(--color-muted)]">
-                  Neutralized Elements ({cdrReport.disarmed_items.length})
+                <div
+                  className="px-3.5 py-2 bg-[var(--color-paper-inset)] border-b border-[var(--color-rule)] text-[10px] font-semibold uppercase tracking-wider"
+                  style={{
+                    color: cdrDisallowed ? 'var(--verdict-critical)' : 'var(--color-muted)',
+                  }}
+                >
+                  {cdrDisallowed
+                    ? `Blocking Issues (${cdrReport.disarmed_items.length})`
+                    : `Neutralized Elements (${cdrReport.disarmed_items.length})`}
                 </div>
                 <div className="overflow-x-auto max-h-[300px]">
                   <table className="w-full text-xs text-left border-collapse">
@@ -963,7 +1030,9 @@ export function FileInspector({
                         <th className="px-3 py-2 font-medium whitespace-nowrap">Code</th>
                         <th className="px-3 py-2 font-medium whitespace-nowrap">Severity</th>
                         <th className="px-3 py-2 font-medium whitespace-nowrap">Location</th>
-                        <th className="px-3 py-2 font-medium">Action taken</th>
+                        <th className="px-3 py-2 font-medium">
+                          {cdrDisallowed ? 'Issue details' : 'Action taken'}
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
@@ -1004,9 +1073,11 @@ export function FileInspector({
               </div>
             ) : (
               <div className="rounded-[4px] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] p-6 text-center text-xs text-[var(--color-muted)]">
-                {cdrReport.supported
-                  ? 'No active threats found in this document.'
-                  : 'No disarmed elements — unsupported format for structural CDR.'}
+                {cdrDisallowed
+                  ? 'File was disallowed by CDR policy — no clean copy emitted.'
+                  : cdrReport.supported
+                    ? 'No active threats found in this document.'
+                    : 'No disarmed elements — unsupported format for structural CDR.'}
               </div>
             )}
           </div>

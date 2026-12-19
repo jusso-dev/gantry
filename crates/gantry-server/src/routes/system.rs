@@ -1,5 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
@@ -15,11 +17,120 @@ use gantry_store::BlobStore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{AdminUser, AuthUser};
+use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::icap::IcapStatus;
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
+
+const STORAGE_BYTES_CACHE_TTL: Duration = Duration::from_secs(30);
+
+async fn cached_filestore_total_bytes(state: &AppState) -> u64 {
+    static CACHE: OnceLock<tokio::sync::Mutex<HashMap<PathBuf, (u64, Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let root = state.filestore().root().to_path_buf();
+    let now = Instant::now();
+
+    {
+        let guard = cache.lock().await;
+        if let Some(&(bytes, ts)) = guard.get(&root) {
+            if now.duration_since(ts) < STORAGE_BYTES_CACHE_TTL {
+                return bytes;
+            }
+        }
+    }
+
+    let bytes = state.filestore().total_bytes().await.unwrap_or(0);
+    let mut guard = cache.lock().await;
+    // Prune stale entries to keep the cache bounded.
+    guard.retain(|_, (_, ts)| Instant::now().duration_since(*ts) < STORAGE_BYTES_CACHE_TTL * 4);
+    guard.insert(root, (bytes, Instant::now()));
+    bytes
+}
+
+fn validate_cef_syslog_host(host: &str, port: u16) -> ApiResult<()> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || port == 0 {
+        return Err(ApiError::BadRequest(
+            "cef_syslog sink requires non-empty host and port between 1 and 65535".to_string(),
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('@')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err(ApiError::BadRequest(
+            "cef_syslog host contains forbidden characters".to_string(),
+        ));
+    }
+    let synthetic_url = if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("http://[{trimmed}]:{port}")
+    } else {
+        format!("http://{trimmed}:{port}")
+    };
+    gantry_core::validate_sink_url(&synthetic_url)?;
+    Ok(())
+}
+
+fn validate_mde_client_secret_env(env_name: &str) -> ApiResult<()> {
+    let trimmed = env_name.trim();
+    if !trimmed.starts_with("GANTRY_MDE_")
+        || trimmed.len() <= "GANTRY_MDE_".len()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(ApiError::BadRequest(
+            "mde_indicators client_secret_env must be an allowlisted GANTRY_MDE_* variable name"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mde_token_url_for_env_secret(token_url: &str) -> ApiResult<()> {
+    let trimmed = token_url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "mde_indicators token_url must use https:// when reading secrets from the environment"
+                    .to_string(),
+            )
+        })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') || authority.contains('\\') {
+        return Err(ApiError::BadRequest(
+            "mde_indicators token_url authority must not contain userinfo or backslashes"
+                .to_string(),
+        ));
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let allowed = matches!(
+        host.as_str(),
+        "login.microsoftonline.com"
+            | "login.microsoftonline.us"
+            | "login.chinacloudapi.cn"
+            | "login.microsoftonline.de"
+    );
+    if !allowed {
+        return Err(ApiError::BadRequest(format!(
+            "mde_indicators token_url host '{host}' is not an approved Microsoft Entra ID endpoint"
+        )));
+    }
+    Ok(())
+}
 
 /// `GET /healthz` (unauthenticated liveness probe)
 pub async fn healthz() -> Json<Value> {
@@ -31,8 +142,13 @@ pub async fn healthz() -> Json<Value> {
 
 /// `GET /readyz` (unauthenticated readiness probe verifying SQLite datastore & filestore health)
 pub async fn readyz(State(state): State<AppState>) -> Response {
-    let db_ok = state.db().system_counts().is_ok();
-    let fs_ok = state.filestore().root().exists();
+    let db = state.db().clone();
+    let db_ok = tokio::task::spawn_blocking(move || db.ping().is_ok())
+        .await
+        .unwrap_or(false);
+    let fs_ok = tokio::fs::try_exists(state.filestore().root())
+        .await
+        .unwrap_or(false);
     if db_ok && fs_ok {
         (
             StatusCode::OK,
@@ -68,8 +184,11 @@ pub async fn prometheus_metrics(
         let _ = AdminUser::from_request_parts(&mut parts, &state).await?;
     }
 
-    let counts = state.db().system_counts()?;
-    let storage_bytes = state.filestore().total_bytes().await.unwrap_or(0);
+    let db = state.db().clone();
+    let counts = tokio::task::spawn_blocking(move || db.system_counts())
+        .await
+        .map_err(|e| ApiError::Internal(format!("Metrics task panicked: {e}")))??;
+    let storage_bytes = cached_filestore_total_bytes(&state).await;
     let uptime = state.engine.uptime_secs();
     let queue_depth = state.engine.queue_depth();
     let active_subs = state.engine.active_submissions();
@@ -319,48 +438,84 @@ pub fn build_system_config(state: &AppState) -> Value {
 /// `GET /api/v4/system/status`
 pub async fn system_status(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<Value>> {
-    let counts = state.db().system_counts()?;
-    let storage_bytes = state.filestore().total_bytes().await.unwrap_or(0);
+    let is_admin = caller.is_effective_admin();
     let services = state.engine.registry().list_specs()?;
     let services_summary: Vec<Value> = services
         .iter()
         .map(|s| {
-            json!({
-                "name": s.name,
-                "stage": s.stage.as_str(),
-                "category": s.category,
-                "enabled": s.enabled,
-                "version": s.version,
-                "is_external": s.is_external,
-                "runs": s.stats.runs,
-                "errors": s.stats.errors,
-                "avg_ms": s.stats.avg_ms,
-            })
+            if is_admin {
+                json!({
+                    "name": s.name,
+                    "stage": s.stage.as_str(),
+                    "category": s.category,
+                    "enabled": s.enabled,
+                    "version": s.version,
+                    "is_external": s.is_external,
+                    "runs": s.stats.runs,
+                    "errors": s.stats.errors,
+                    "avg_ms": s.stats.avg_ms,
+                })
+            } else {
+                json!({
+                    "name": s.name,
+                    "stage": s.stage.as_str(),
+                    "category": s.category,
+                    "enabled": s.enabled,
+                    "version": s.version,
+                    "is_external": s.is_external,
+                })
+            }
         })
         .collect();
 
-    let queue_depth = state.engine.queue_depth();
-    let active_submissions = state.engine.active_submissions();
-    let external_queue_depth = state.engine.external_queue().queue_depth();
-    let live_subscribers = state.events().live_subscriber_count();
+    if is_admin {
+        let db = state.db().clone();
+        let counts = tokio::task::spawn_blocking(move || db.system_counts())
+            .await
+            .map_err(|e| ApiError::Internal(format!("Status task panicked: {e}")))??;
+        let storage_bytes = cached_filestore_total_bytes(&state).await;
+        let queue_depth = state.engine.queue_depth();
+        let active_submissions = state.engine.active_submissions();
+        let external_queue_depth = state.engine.external_queue().queue_depth();
+        let live_subscribers = state.events().live_subscriber_count();
 
-    ok(json!({
-        "status": "online",
-        "version": API_SERVER_VERSION,
-        "uptime_secs": state.engine.uptime_secs(),
-        "metrics": {
-            "active_submissions": active_submissions,
-            "external_queue_depth": external_queue_depth,
-            "live_subscribers": live_subscribers,
-            "active_submission_channels": state.events().active_submission_channels(),
-        },
-        "services_summary": services_summary,
-        "queue_depth": queue_depth,
-        "storage_bytes": storage_bytes,
-        "counts": counts,
-    }))
+        ok(json!({
+            "status": "online",
+            "version": API_SERVER_VERSION,
+            "uptime_secs": state.engine.uptime_secs(),
+            "metrics": {
+                "active_submissions": active_submissions,
+                "external_queue_depth": external_queue_depth,
+                "live_subscribers": live_subscribers,
+                "active_submission_channels": state.events().active_submission_channels(),
+            },
+            "services_summary": services_summary,
+            "queue_depth": queue_depth,
+            "storage_bytes": storage_bytes,
+            "counts": counts,
+        }))
+    } else {
+        let db = state.db().clone();
+        let markings = state.markings().clone();
+        let user_c12n = caller.user.classification.clone();
+        let mut counts = tokio::task::spawn_blocking(move || {
+            db.system_counts_for_clearance(&user_c12n, &markings)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Status task panicked: {e}")))??;
+        counts.users = 0;
+        counts.sessions = 0;
+
+        ok(json!({
+            "status": "online",
+            "version": API_SERVER_VERSION,
+            "uptime_secs": state.engine.uptime_secs(),
+            "services_summary": services_summary,
+            "counts": counts,
+        }))
+    }
 }
 
 /// `GET /api/v4/system/icap`
@@ -485,9 +640,10 @@ pub struct AddSinkRequest {
 
 /// `GET /api/v4/system/mde` — Live status of all 3 Microsoft Defender for Endpoint layers
 /// (local `mdatp`/`MpCmdRun` engine health, cloud reputation config, and indicator push sinks).
+/// Admin-only (`X-237f907a80`).
 pub async fn system_mde(
     State(state): State<AppState>,
-    _user: AuthUser,
+    AdminUser(_admin): AdminUser,
 ) -> ApiResult<ApiJson<Value>> {
     let local = check_mde_local_health().await;
     let cloud = mde_cloud_status();
@@ -636,12 +792,7 @@ pub async fn add_sink(
                     "cef_syslog sink requires 'host' (or 'target')".to_string(),
                 ));
             };
-            if host.is_empty() || port == 0 {
-                return Err(ApiError::BadRequest(
-                    "cef_syslog sink requires non-empty host and port between 1 and 65535"
-                        .to_string(),
-                ));
-            }
+            validate_cef_syslog_host(&host, port)?;
             SinkKind::CefSyslog {
                 host,
                 port,
@@ -731,13 +882,22 @@ pub async fn add_sink(
                 None => MdeIndicatorAction::Block,
             };
             let expiration_days = req.expiration_days.unwrap_or(90).clamp(1, 3650);
+            let client_secret = non_empty_trimmed(req.client_secret);
             let client_secret_env = non_empty_trimmed(req.client_secret_env)
                 .or_else(|| Some("GANTRY_MDE_CLIENT_SECRET".to_string()));
+            if let Some(ref env_name) = client_secret_env {
+                validate_mde_client_secret_env(env_name)?;
+            }
+            if client_secret.is_none() {
+                if let Some(ref tu) = token_url {
+                    validate_mde_token_url_for_env_secret(tu)?;
+                }
+            }
             SinkKind::MdeIndicators {
                 tenant_id,
                 client_id,
                 client_secret_env,
-                client_secret: non_empty_trimmed(req.client_secret),
+                client_secret,
                 api_url,
                 token_url,
                 action,

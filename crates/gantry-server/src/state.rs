@@ -7,6 +7,8 @@ use gantry_core::GantryEngine;
 use gantry_markings::ClassificationEngine;
 use gantry_models::User;
 use gantry_store::{Datastore, EventHub, LocalFileStore, Storage};
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::enterprise_auth::ApiRateLimiter;
 use crate::error::ApiError;
@@ -14,6 +16,18 @@ use crate::icap::{IcapMetrics, IcapStatus};
 
 /// Default session cookie duration in seconds (24 hours).
 pub const DEFAULT_SESSION_DURATION_SECS: i64 = 86_400;
+/// Maximum number of distinct hashed keys tracked in `login_failures` at once.
+pub const MAX_LOGIN_FAILURE_ENTRIES: usize = 10_000;
+/// Maximum concurrent Argon2id password verification / hashing jobs.
+pub const MAX_CONCURRENT_ARGON2_JOBS: usize = 8;
+/// Maximum concurrent WebSocket connections across all clients.
+pub const MAX_CONCURRENT_WS_CONNECTIONS: usize = 128;
+/// Maximum concurrent archive / CaRT packing jobs.
+pub const MAX_CONCURRENT_PACKING_JOBS: usize = 4;
+
+fn hash_rate_key(key: &str) -> String {
+    hex::encode(Sha256::digest(key.as_bytes()))
+}
 
 /// Runtime configuration metadata for the built-in RFC 3507 ICAP CDR gateway.
 #[derive(Debug, Clone)]
@@ -51,6 +65,9 @@ pub struct AppState {
     pub api_rate_limiter: ApiRateLimiter,
     pub callback_signing_secret: Option<String>,
     pub login_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
+    pub argon2_semaphore: Arc<Semaphore>,
+    pub ws_semaphore: Arc<Semaphore>,
+    pub packing_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -71,11 +88,14 @@ impl AppState {
             cors_origins: Vec::new(),
             service_api_key: None,
             cookie_secure: false,
-            cdr_sandbox: false,
+            cdr_sandbox: true,
             metrics_public: false,
             api_rate_limiter: ApiRateLimiter::new(0),
             callback_signing_secret: None,
             login_failures: Arc::new(Mutex::new(HashMap::new())),
+            argon2_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2_JOBS)),
+            ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CONNECTIONS)),
+            packing_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PACKING_JOBS)),
         }
     }
 
@@ -109,56 +129,77 @@ impl AppState {
 
     /// Atomically consume a login attempt slot BEFORE Argon2/MFA verification so a burst
     /// of concurrent requests cannot bypass the 15-attempt / 5-minute window (Council H2).
+    /// Keys are SHA-256 hashed and bounded to `MAX_LOGIN_FAILURE_ENTRIES` to prevent OOM DoS.
     pub fn try_consume_login_attempt(&self, key: &str, max_attempts: u32) -> bool {
+        let hashed = hash_rate_key(key);
         let mut map = self
             .login_failures
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
-        let entry = map.entry(key.to_string()).or_insert((0, now));
-        if now.duration_since(entry.1) >= Duration::from_secs(300) {
-            *entry = (1, now);
+        if let Some(entry) = map.get_mut(&hashed) {
+            if now.duration_since(entry.1) >= Duration::from_secs(300) {
+                *entry = (1, now);
+                return true;
+            }
+            if entry.0 >= max_attempts {
+                return false;
+            }
+            entry.0 = entry.0.saturating_add(1);
             return true;
         }
-        if entry.0 >= max_attempts {
+        if map.len() >= MAX_LOGIN_FAILURE_ENTRIES {
+            map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
+        }
+        if map.len() >= MAX_LOGIN_FAILURE_ENTRIES {
             return false;
         }
-        entry.0 = entry.0.saturating_add(1);
+        map.insert(hashed, (1, now));
         true
     }
 
-    /// Check whether `key` (username) is currently rate-limited for failed login attempts
+    /// Check whether `key` is currently rate-limited for failed login attempts
     /// (max 15 failures per 5-minute window).
     pub fn is_login_rate_limited(&self, key: &str) -> bool {
+        let hashed = hash_rate_key(key);
         let mut map = self
             .login_failures
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
-        map.get(key).is_some_and(|(count, _)| *count >= 15)
+        map.get(&hashed).is_some_and(|(count, _)| *count >= 15)
     }
 
     pub fn record_login_failure(&self, key: &str) {
+        let hashed = hash_rate_key(key);
         let mut map = self
             .login_failures
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let entry = map.entry(key.to_string()).or_insert((0, now));
-        if now.duration_since(entry.1) >= Duration::from_secs(300) {
-            *entry = (1, now);
-        } else {
-            entry.0 = entry.0.saturating_add(1);
+        if let Some(entry) = map.get_mut(&hashed) {
+            if now.duration_since(entry.1) >= Duration::from_secs(300) {
+                *entry = (1, now);
+            } else {
+                entry.0 = entry.0.saturating_add(1);
+            }
+            return;
+        }
+        if map.len() >= MAX_LOGIN_FAILURE_ENTRIES {
+            map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
+        }
+        if map.len() < MAX_LOGIN_FAILURE_ENTRIES {
+            map.insert(hashed, (1, now));
         }
     }
 
     pub fn clear_login_failures(&self, key: &str) {
+        let hashed = hash_rate_key(key);
         self.login_failures
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+            .remove(&hashed);
     }
 
     pub fn with_icap(
@@ -199,8 +240,8 @@ impl AppState {
         self.engine.markings()
     }
 
-    /// Enforce classification clearance: returns `403 Forbidden` if `user` cannot
-    /// access an item marked with `item_classification`.
+    /// Enforce classification clearance: returns `403 Forbidden` without leaking the target
+    /// item's classification or compartment markings.
     pub fn ensure_accessible(
         &self,
         user: &User,
@@ -216,11 +257,28 @@ impl AppState {
         if allowed {
             Ok(())
         } else {
-            Err(ApiError::Forbidden(format!(
-                "Insufficient classification clearance (user: {}, required: {})",
-                user.classification, item_classification
-            )))
+            Err(ApiError::Forbidden(
+                "Insufficient classification clearance".to_string(),
+            ))
         }
+    }
+
+    /// Enforce classification clearance on point lookups, returning a uniform `404 Not Found`
+    /// so unauthorized callers cannot distinguish inaccessible items from non-existent ones.
+    pub fn ensure_accessible_or_not_found(
+        &self,
+        user: &User,
+        item_classification: &str,
+        resource: &str,
+    ) -> Result<(), ApiError> {
+        self.ensure_accessible(user, item_classification)
+            .map_err(|_| ApiError::NotFound(format!("{resource} not found")))
+    }
+
+    /// Check whether `classification` is restricted from external egress under the active
+    /// classification marking engine (e.g. TLP:RED, TLP:AMBER+STRICT, or AU PSPF SECRET/TOP SECRET).
+    pub fn is_restricted_classification(&self, classification: &str) -> bool {
+        gantry_services::external_intel::is_restricted_for_egress(classification, self.markings())
     }
 
     /// Normalize a classification string (falling back to unrestricted when empty),

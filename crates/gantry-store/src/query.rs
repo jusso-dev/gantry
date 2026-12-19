@@ -136,15 +136,25 @@ pub fn compile_ast(ast: &QueryAst, schema: &TableSchema) -> StoreResult<Compiled
     Ok(CompiledQuery { where_sql, params })
 }
 
+const MAX_SORT_LEN: usize = 256;
+const MAX_SORT_CLAUSES: usize = 8;
+
 /// Compile an optional sort expression (e.g. `"created desc"`, `"score:asc"`, `"-max_score"`)
 /// into a safe SQL `ORDER BY` expression (without the leading `ORDER BY` keyword).
 pub fn compile_sort(sort: Option<&str>, schema: &TableSchema) -> String {
     let Some(raw) = sort.map(str::trim).filter(|s| !s.is_empty()) else {
         return schema.default_sort.to_string();
     };
+    if raw.len() > MAX_SORT_LEN {
+        return schema.default_sort.to_string();
+    }
 
     let mut clauses = Vec::new();
+    let mut seen_cols: Vec<&'static str> = Vec::new();
     for part in raw.split(',') {
+        if clauses.len() >= MAX_SORT_CLAUSES {
+            break;
+        }
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -177,7 +187,10 @@ pub fn compile_sort(sort: Option<&str>, schema: &TableSchema) -> String {
         };
 
         if let Some(col) = schema.lookup_sort_column(field_raw) {
-            clauses.push(format!("{col} {dir}"));
+            if !seen_cols.contains(&col) {
+                seen_cols.push(col);
+                clauses.push(format!("{col} {dir}"));
+            }
         }
     }
 

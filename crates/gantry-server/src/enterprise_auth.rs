@@ -305,20 +305,18 @@ pub fn build_otpauth_uri(issuer: &str, username: &str, secret_b32: &str) -> Stri
 }
 
 fn canonical_recovery_code(raw: &str) -> String {
-    let stripped: String = raw
+    let chars: Vec<char> = raw
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && *c != '-')
         .map(|c| c.to_ascii_uppercase())
         .collect();
-    if stripped.len() == 12 {
-        format!(
-            "{}-{}-{}",
-            &stripped[0..4],
-            &stripped[4..8],
-            &stripped[8..12]
-        )
+    if chars.len() == 12 && chars.iter().all(char::is_ascii) {
+        let g1: String = chars[0..4].iter().collect();
+        let g2: String = chars[4..8].iter().collect();
+        let g3: String = chars[8..12].iter().collect();
+        format!("{g1}-{g2}-{g3}")
     } else {
-        stripped
+        chars.into_iter().collect()
     }
 }
 
@@ -403,48 +401,21 @@ pub fn generate_state_token() -> String {
     hex::encode(bytes)
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+fn is_forbidden_oidc_hostname(host_lower: &str) -> bool {
+    host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower == "metadata"
+        || host_lower == "metadata.goog"
+        || host_lower.ends_with(".metadata.goog")
+        || host_lower == "metadata.google.internal"
+        || host_lower == "instance-data"
 }
 
-fn is_cloud_metadata_host(host: &str) -> bool {
-    let lower = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                return v4.is_link_local()
-                    || v4 == std::net::Ipv4Addr::new(169, 254, 169, 254)
-                    || v4 == std::net::Ipv4Addr::new(169, 254, 170, 2)
-                    || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200);
-            }
-            std::net::IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    return mapped.is_link_local()
-                        || mapped == std::net::Ipv4Addr::new(169, 254, 169, 254)
-                        || mapped == std::net::Ipv4Addr::new(169, 254, 170, 2)
-                        || mapped == std::net::Ipv4Addr::new(100, 100, 100, 200);
-                }
-                if v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
-                    return true;
-                }
-            }
-        }
-    }
-    lower == "169.254.169.254"
-        || lower == "169.254.170.2"
-        || lower == "100.100.100.200"
-        || lower == "fd00:ec2::254"
-        || lower == "metadata.google.internal"
-        || lower == "metadata.goog"
-        || lower == "metadata"
-        || lower.starts_with("169.254.")
-}
-
-/// Validate an OIDC issuer or endpoint URL (https:// or loopback http://, blocking metadata hosts).
+/// Validate an OIDC issuer or endpoint URL (strict HTTPS-only, canonical URL parser,
+/// no userinfo/backslashes/trailing dots, full RFC 6890 non-global IP blocklist).
 pub fn validate_oidc_endpoint_url(raw: &str, label: &str) -> Result<()> {
     validate_oidc_url(raw, label)
 }
@@ -455,18 +426,21 @@ fn validate_oidc_url(raw: &str, label: &str) -> Result<()> {
         bail!("{label} must not be empty");
     }
     if trimmed
-        .chars()
-        .any(|c| c.is_ascii_whitespace() || c.is_control())
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
     {
         bail!("{label} contains invalid whitespace or control characters");
     }
 
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
-        bail!("{label} must use https:// (or loopback http:// for local testing)");
+    // Require strict https:// (case-insensitive scheme prefix)
+    let Some(rest) = trimmed.strip_prefix("https://").or_else(|| {
+        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+            Some(&trimmed[8..])
+        } else {
+            None
+        }
+    }) else {
+        bail!("{label} must use https://");
     };
 
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -476,8 +450,16 @@ fn validate_oidc_url(raw: &str, label: &str) -> Result<()> {
     if authority.contains('@') {
         bail!("{label} must not contain userinfo credentials");
     }
+    if authority.contains('\\') {
+        bail!("{label} authority must not contain backslashes");
+    }
 
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+    // Run canonical WHATWG URL parser + metadata/RFC 6890 checks via gantry_core::validate_sink_url
+    // (catches decimal/octal/hex IPv4 encodings, trailing dots, and special-purpose IPs).
+    gantry_core::validate_sink_url(trimmed)
+        .map_err(|e| anyhow::anyhow!("{label} failed SSRF validation: {e}"))?;
+
+    let host_raw = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some(end) = bracketed.find(']') else {
             bail!("{label} has malformed IPv6 host");
         };
@@ -486,14 +468,20 @@ fn validate_oidc_url(raw: &str, label: &str) -> Result<()> {
         authority.split(':').next().unwrap_or_default()
     };
 
-    if host.is_empty() {
+    if host_raw.is_empty() {
         bail!("{label} is missing a host");
     }
-    if is_cloud_metadata_host(host) {
-        bail!("{label} targets a forbidden cloud metadata host: {host}");
+    if host_raw.ends_with('.') {
+        bail!("{label} host must not have a trailing dot: {host_raw}");
     }
-    if !is_https && !is_loopback_host(host) {
-        bail!("{label} must use https:// for non-loopback host: {host}");
+    let host_lower = host_raw.to_ascii_lowercase();
+    if is_forbidden_oidc_hostname(&host_lower) {
+        bail!("{label} targets a forbidden local or metadata host: {host_raw}");
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        if gantry_core::is_forbidden_callback_ip(ip) {
+            bail!("{label} targets a forbidden non-global IP address: {ip}");
+        }
     }
 
     Ok(())
@@ -743,37 +731,17 @@ impl ApiRateLimiter {
             map.retain(|_, (_, started)| now.saturating_duration_since(*started) < self.window);
         }
         if map.len() >= self.max_keys {
-            // Council M5: Never evict active buckets (which would let a throttled caller reset
-            // their own window) and avoid O(N log N) sorting under the lock. Route overflow keys
-            // into a bounded shared overflow bucket instead.
-            const OVERFLOW_KEY: &str = "__overflow__";
-            let entry = map.entry(OVERFLOW_KEY.to_string()).or_insert((0, now));
-            let elapsed = now.saturating_duration_since(entry.1);
-            if elapsed >= self.window {
-                *entry = (1, now);
-                return RateLimitDecision {
-                    allowed: true,
-                    limit: self.max_rpm,
-                    remaining: self.max_rpm.saturating_sub(1),
-                    reset_secs: self.window.as_secs(),
-                };
+            // Evict the oldest non-throttled bucket (preserving actively throttled abusers
+            // while avoiding a shared __overflow__ bucket DoS against newly arriving clients).
+            let victim = map
+                .iter()
+                .filter(|(_, (count, _))| *count < self.max_rpm)
+                .min_by_key(|(_, (_, started))| *started)
+                .or_else(|| map.iter().min_by_key(|(_, (_, started))| *started))
+                .map(|(k, _)| k.clone());
+            if let Some(evict_key) = victim {
+                map.remove(&evict_key);
             }
-            let reset_secs = self.window.saturating_sub(elapsed).as_secs().max(1);
-            if entry.0 < self.max_rpm {
-                entry.0 += 1;
-                return RateLimitDecision {
-                    allowed: true,
-                    limit: self.max_rpm,
-                    remaining: self.max_rpm.saturating_sub(entry.0),
-                    reset_secs,
-                };
-            }
-            return RateLimitDecision {
-                allowed: false,
-                limit: self.max_rpm,
-                remaining: 0,
-                reset_secs,
-            };
         }
 
         map.insert(key.to_string(), (1, now));
@@ -907,7 +875,9 @@ mod tests {
         assert!(consume_recovery_code(&variant, &mut hashes));
         assert_eq!(hashes.len(), 3);
         assert!(!consume_recovery_code(&codes[0], &mut hashes));
-        assert!(!consume_recovery_code("ZZZZ-ZZZZ-ZZZZ", &mut hashes));
+        // Multi-byte UTF-8 input of 12 UTF-8 bytes must never panic on char boundary slicing
+        assert!(!consume_recovery_code("🔥🦀🚀", &mut hashes));
+        assert!(!consume_recovery_code("éééééé", &mut hashes));
     }
 
     #[test]
@@ -948,36 +918,21 @@ mod tests {
         assert!(url.contains("state=state123"));
         assert!(url.contains("code_challenge_method=S256"));
 
-        // Loopback http:// allowed for local testing
-        assert!(build_oidc_authorize_url(
-            "http://127.0.0.1:8080",
-            Some("http://localhost:8080/auth"),
-            "client",
-            "http://127.0.0.1:3000/callback",
-            &[],
-            "s",
-            &challenge,
-        )
-        .is_ok());
-
-        // Non-loopback http:// rejected
-        assert!(build_oidc_authorize_url(
-            "http://idp.example.com",
-            None,
-            "client",
-            "https://gantry.example.com/cb",
-            &[],
-            "s",
-            &challenge,
-        )
-        .is_err());
-
-        // Cloud metadata hosts rejected
+        // Non-HTTPS, loopback, private, metadata, trailing-dot, and alternate-IP URLs rejected
         for bad in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080/auth",
+            "http://idp.example.com",
+            "https://127.0.0.1/authorize",
+            "https://10.0.0.1/authorize",
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254/authorize",
+            "https://169.254.169.254./authorize",
+            "https://2852039166/authorize",
+            "https://[::ffff:169.254.169.254]/authorize",
             "https://metadata.google.internal/computeMetadata/v1",
             "https://[fd00:ec2::254]/authorize",
+            "https://169.254.169.254\\@idp.example.com/authorize",
         ] {
             assert!(
                 build_oidc_authorize_url(
@@ -990,7 +945,7 @@ mod tests {
                     &challenge,
                 )
                 .is_err(),
-                "expected metadata URL to be rejected: {bad}"
+                "expected forbidden/non-HTTPS URL to be rejected: {bad}"
             );
         }
     }
@@ -1068,8 +1023,8 @@ mod tests {
         // Independent key still allowed
         assert!(limiter.check("user:bob").allowed);
 
-        // Bounded overflow bucket under flood: active keys are never evicted, and overflow keys
-        // share a throttled bucket rather than bypassing the limiter.
+        // Bounded eviction under flood: exhausted buckets are preserved while oldest
+        // non-throttled buckets are evicted cleanly (no shared overflow bucket DoS).
         let bounded = ApiRateLimiter {
             max_rpm: 5,
             max_keys: 20,
@@ -1084,13 +1039,13 @@ mod tests {
         for i in 1..20 {
             assert!(bounded.check(&format!("ip:{i}")).allowed);
         }
-        // Next 5 overflow keys share the bounded __overflow__ bucket, then are denied
-        for i in 20..25 {
+        // New clients are admitted by evicting oldest non-throttled buckets
+        for i in 20..30 {
             assert!(bounded.check(&format!("ip:{i}")).allowed);
-            assert!(bounded.tracked_keys() <= 21);
+            assert!(bounded.tracked_keys() <= 20);
         }
-        assert!(!bounded.check("ip:99").allowed);
-        // Active bucket ip:0 must still be throttled (never evicted)
+        assert!(bounded.check("ip:99").allowed);
+        // Active exhausted bucket ip:0 must still be throttled (never evicted while non-throttled keys exist)
         assert!(!bounded.check("ip:0").allowed);
 
         // Expired entries are cleaned up before evicting fresh ones

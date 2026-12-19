@@ -4,14 +4,34 @@ use axum::extract::{Path, State};
 use axum::Json;
 use chrono::Utc;
 use gantry_models::{User, UserSettings};
-use gantry_store::{hash_password, verify_password};
+use gantry_store::{hash_password, verify_password, StoreError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{AdminUser, AuthUser};
+use crate::auth::{AdminUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
+
+const MAX_USERNAME_BYTES: usize = 256;
+const MAX_PASSWORD_BYTES: usize = 1024;
+
+fn clamp_user_settings(mut settings: UserSettings) -> UserSettings {
+    settings.ttl = settings.ttl.clamp(1, 365);
+    settings
+}
+
+fn disable_workflows_for_user(state: &AppState, username: &str) {
+    if let Ok(workflows) = state.db().list_enabled_workflows() {
+        for mut wf in workflows {
+            if wf.creator.eq_ignore_ascii_case(username) {
+                wf.enabled = false;
+                wf.last_edit = Utc::now();
+                let _ = state.db().put_workflow(&wf);
+            }
+        }
+    }
+}
 
 /// `GET /api/v4/user/list`
 pub async fn list_users(
@@ -29,10 +49,10 @@ pub async fn list_users(
 /// `GET /api/v4/user/{username}`
 pub async fn get_user(
     State(state): State<AppState>,
-    AuthUser(caller): AuthUser,
+    caller: CallerAuth,
     Path(username): Path<String>,
 ) -> ApiResult<ApiJson<User>> {
-    if !caller.is_admin && caller.username != username {
+    if !caller.is_effective_admin() && caller.user.username != username {
         return Err(ApiError::Forbidden(
             "Cannot inspect another user's profile".to_string(),
         ));
@@ -71,7 +91,7 @@ pub struct SaveUserRequest {
 /// `POST /api/v4/user/{username}`
 pub async fn save_user(
     State(state): State<AppState>,
-    AuthUser(caller): AuthUser,
+    caller: CallerAuth,
     Path(username): Path<String>,
     Json(req): Json<SaveUserRequest>,
 ) -> ApiResult<ApiJson<Value>> {
@@ -79,37 +99,50 @@ pub async fn save_user(
     if uname.is_empty() {
         return Err(ApiError::BadRequest("Username cannot be empty".to_string()));
     }
-
-    let existing = state.db().get_user(uname)?;
-    if existing.is_none() && !caller.is_admin {
-        return Err(ApiError::Forbidden(
-            "Only administrators may create users".to_string(),
-        ));
+    if uname.len() > MAX_USERNAME_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "Username exceeds maximum allowed length of {MAX_USERNAME_BYTES} bytes"
+        )));
     }
-    if !caller.is_admin && caller.username != uname {
+    if req
+        .password
+        .as_deref()
+        .is_some_and(|p| p.len() > MAX_PASSWORD_BYTES)
+        || req
+            .current_password
+            .as_deref()
+            .is_some_and(|p| p.len() > MAX_PASSWORD_BYTES)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "Password exceeds maximum allowed length of {MAX_PASSWORD_BYTES} bytes"
+        )));
+    }
+
+    let is_admin = caller.is_effective_admin();
+    // Authorize BEFORE looking up `uname` in the database so non-admins cannot use
+    // differing 403 messages to enumerate existing usernames.
+    if !is_admin && caller.user.username != uname {
         return Err(ApiError::Forbidden(
             "Cannot modify another user's account".to_string(),
         ));
     }
 
-    let is_create = existing.is_none();
-    let mut revoke_sessions = false;
-    let mut password_changed = false;
-    let user = if let Some(mut u) = existing {
-        if let Some(name) = req.name {
-            u.name = name;
-        }
-        if let Some(email) = req.email {
-            u.email = if email.trim().is_empty() {
-                None
-            } else {
-                Some(email)
-            };
-        }
+    let existing = state.db().get_user(uname)?;
+    if existing.is_none() && !is_admin {
+        return Err(ApiError::Unauthorized(
+            "Account is no longer active".to_string(),
+        ));
+    }
+
+    if let Some(existing_snapshot) = existing {
+        // --- Existing user update (atomic transaction after Argon2id work) ---
+        let mut new_password_hash: Option<String> = None;
+        let mut expected_prev_password_hash: Option<String> = None;
+
         if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty()) {
             // Self-service password changes by non-admins (or whenever `current_password` is
             // supplied) must prove knowledge of the existing password before rotation.
-            let require_current = !caller.is_admin || req.current_password.is_some();
+            let require_current = !is_admin || req.current_password.is_some();
             if require_current && !state.no_auth {
                 let supplied_current = req
                     .current_password
@@ -121,15 +154,29 @@ pub async fn save_user(
                         )
                     })?
                     .to_string();
-                let stored_hash = u.password_hash.clone();
-                let verified = tokio::task::spawn_blocking(move || {
-                    verify_password(&supplied_current, &stored_hash)
-                })
-                .await
-                .unwrap_or(false);
+                let pw_rate_key = format!("pwchange:{}", uname.to_ascii_lowercase());
+                if !state.try_consume_login_attempt(&pw_rate_key, 15) {
+                    return Err(ApiError::TooManyRequests(
+                        "Too many password verification attempts; please wait before retrying"
+                            .to_string(),
+                    ));
+                }
+                let stored_hash = existing_snapshot.password_hash.clone();
+                let verified = {
+                    let _argon_permit = state.argon2_semaphore.try_acquire().map_err(|_| {
+                        ApiError::TooManyRequests(
+                            "Authentication service is busy; please retry shortly".to_string(),
+                        )
+                    })?;
+                    tokio::task::spawn_blocking(move || {
+                        verify_password(&supplied_current, &stored_hash)
+                    })
+                    .await
+                    .unwrap_or(false)
+                };
                 if !verified {
                     let _ = state.db().append_audit_log(
-                        &caller.username,
+                        &caller.user.username,
                         "user.password_change",
                         uname,
                         "failure",
@@ -139,110 +186,253 @@ pub async fn save_user(
                         "Current password is incorrect".to_string(),
                     ));
                 }
+                state.clear_login_failures(&pw_rate_key);
             }
+
             let pw_owned = pw.to_string();
-            u.password_hash = tokio::task::spawn_blocking(move || hash_password(&pw_owned))
-                .await
-                .map_err(|e| ApiError::Internal(format!("password hashing failed: {e}")))??;
-            revoke_sessions = true;
-            password_changed = true;
+            let hashed = {
+                let _argon_permit = state.argon2_semaphore.try_acquire().map_err(|_| {
+                    ApiError::TooManyRequests(
+                        "Authentication service is busy; please retry shortly".to_string(),
+                    )
+                })?;
+                tokio::task::spawn_blocking(move || hash_password(&pw_owned))
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("password hashing failed: {e}")))??
+            };
+            new_password_hash = Some(hashed);
+            expected_prev_password_hash = Some(existing_snapshot.password_hash.clone());
         }
-        if caller.is_admin {
-            if let Some(c12n) = req.classification {
-                u.classification = state.markings().normalize_classification(&c12n, true)?;
-            }
-            if let Some(roles) = req.roles {
-                u.roles = roles;
-            }
-            if let Some(is_admin) = req.is_admin {
-                u.is_admin = is_admin;
-            }
-            if let Some(is_active) = req.is_active {
-                if !is_active {
-                    revoke_sessions = true;
-                }
-                u.is_active = is_active;
-            }
-            if let Some(groups) = req.groups {
-                u.groups = groups;
-            }
-        }
-        if let Some(settings) = req.settings {
-            u.settings = settings;
-        }
-        u
-    } else {
-        let password = req
-            .password
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| {
-                ApiError::BadRequest("Password is required when creating a new user".to_string())
-            })?
-            .to_string();
-        let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
-            .await
-            .map_err(|e| ApiError::Internal(format!("password hashing failed: {e}")))??;
-        let classification = state.markings().normalize_classification(
-            req.classification
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| state.markings().unrestricted()),
-            true,
-        )?;
-        let is_admin = req.is_admin.unwrap_or(false);
-        let roles = req.roles.unwrap_or_else(|| {
-            if is_admin {
-                vec!["administration".to_string()]
+
+        // Normalize user clearance with `skip_auto_select = true` so auto-select markings are not
+        // implicitly granted to a user's clearance ceiling.
+        let normalized_classification = if is_admin {
+            if let Some(ref c12n) = req.classification {
+                Some(
+                    state
+                        .markings()
+                        .normalize_classification_with_options(c12n, true, true)?,
+                )
             } else {
-                vec![
-                    "submission_create".to_string(),
-                    "submission_view".to_string(),
-                ]
+                None
             }
-        });
-        let settings = req.settings.unwrap_or_else(|| UserSettings {
-            classification: classification.clone(),
-            ..UserSettings::default()
-        });
-        User {
-            username: uname.to_string(),
-            name: req.name.unwrap_or_else(|| uname.to_string()),
-            email: req.email.filter(|s| !s.trim().is_empty()),
-            classification,
-            roles,
-            is_admin,
-            is_active: req.is_active.unwrap_or(true),
-            password_hash,
-            api_keys: BTreeMap::new(),
-            settings,
-            groups: req.groups.unwrap_or_else(|| vec!["USERS".to_string()]),
-            created: Utc::now(),
-            last_login: None,
+        } else {
+            None
+        };
+
+        let clamped_settings = req.settings.map(clamp_user_settings);
+        let req_name = req.name;
+        let req_email = req.email;
+        let req_roles = if is_admin { req.roles } else { None };
+        let req_is_admin = if is_admin { req.is_admin } else { None };
+        let req_is_active = if is_admin { req.is_active } else { None };
+        let req_groups = if is_admin { req.groups } else { None };
+        let markings = state.markings().clone();
+
+        let mut password_changed = false;
+        let mut revoked_credentials = false;
+        let mut revoked_shares_and_workflows = false;
+        let mut race_abort_reason: Option<&'static str> = None;
+
+        let updated_opt = state
+            .db()
+            .update_existing_user_atomic(uname, |u| {
+                // Non-admin self-updates must never succeed if the account was concurrently
+                // deactivated or its password was concurrently reset by an admin.
+                if !is_admin {
+                    if !u.is_active {
+                        race_abort_reason = Some("inactive");
+                        return Err(StoreError::InvalidKey("account_inactive".to_string()));
+                    }
+                    if let Some(ref prev_hash) = expected_prev_password_hash {
+                        if u.password_hash != *prev_hash {
+                            race_abort_reason = Some("password_conflict");
+                            return Err(StoreError::InvalidKey(
+                                "concurrent_password_change".to_string(),
+                            ));
+                        }
+                    }
+                }
+
+                let was_active = u.is_active;
+                let was_admin = u.is_admin;
+                let prev_roles = u.roles.clone();
+                let prev_classification = u.classification.clone();
+
+                if let Some(name) = req_name {
+                    u.name = name;
+                }
+                if let Some(email) = req_email {
+                    u.email = if email.trim().is_empty() {
+                        None
+                    } else {
+                        Some(email)
+                    };
+                }
+                if let Some(hashed_pw) = new_password_hash {
+                    u.password_hash = hashed_pw;
+                    password_changed = true;
+                }
+                if let Some(c12n) = normalized_classification {
+                    u.classification = c12n;
+                }
+                if let Some(roles) = req_roles {
+                    u.roles = roles;
+                }
+                if let Some(admin_flag) = req_is_admin {
+                    u.is_admin = admin_flag;
+                }
+                if let Some(active_flag) = req_is_active {
+                    u.is_active = active_flag;
+                }
+                if let Some(groups) = req_groups {
+                    u.groups = groups;
+                }
+                if let Some(settings) = clamped_settings {
+                    u.settings = settings;
+                }
+
+                let deactivated = was_active && !u.is_active;
+                let admin_removed = was_admin && !u.is_admin;
+                let roles_removed = prev_roles.iter().any(|r| !u.roles.contains(r));
+                let clearance_lowered = prev_classification != u.classification
+                    && !markings
+                        .is_accessible(&u.classification, &prev_classification)
+                        .unwrap_or(false);
+
+                if deactivated
+                    || password_changed
+                    || admin_removed
+                    || roles_removed
+                    || clearance_lowered
+                {
+                    // Clear API keys inside the same IMMEDIATE transaction so pre-existing keys
+                    // cannot survive deactivation, password reset, demotion, or clearance downgrade.
+                    u.api_keys.clear();
+                    revoked_credentials = true;
+                    revoked_shares_and_workflows =
+                        deactivated || admin_removed || roles_removed || clearance_lowered;
+                }
+
+                Ok(())
+            })
+            .map_err(|err| match race_abort_reason {
+                Some("inactive") => ApiError::Unauthorized("User account is disabled".to_string()),
+                Some("password_conflict") => ApiError::Conflict(
+                    "Account credentials changed concurrently; please re-authenticate and retry"
+                        .to_string(),
+                ),
+                _ => ApiError::from(err),
+            })?;
+
+        let Some(updated_user) = updated_opt else {
+            return Err(ApiError::NotFound(format!("User '{uname}' not found")));
+        };
+
+        if revoked_credentials {
+            let _ = state.db().revoke_all_user_api_keys(&updated_user.username);
+            let _ = state.db().delete_user_sessions(&updated_user.username);
+            let _ = state.db().revoke_shares_for_creator(&updated_user.username);
+            disable_workflows_for_user(&state, &updated_user.username);
         }
+
+        let audit_action = if password_changed {
+            "user.password_change"
+        } else {
+            "user.update"
+        };
+        let _ = state.db().append_audit_log(
+            &caller.user.username,
+            audit_action,
+            &updated_user.username,
+            "success",
+            json!({
+                "is_admin": updated_user.is_admin,
+                "is_active": updated_user.is_active,
+                "classification": updated_user.classification,
+                "sessions_revoked": revoked_credentials,
+                "api_keys_revoked": revoked_credentials,
+                "shares_and_workflows_revoked": revoked_shares_and_workflows,
+            }),
+        );
+        return ok(json!({ "success": true }));
+    }
+
+    // --- New user creation (admin only) ---
+    if state.db().is_username_deleted(uname)? {
+        return Err(ApiError::Conflict(format!(
+            "Username '{uname}' was previously deleted and cannot be reused"
+        )));
+    }
+
+    let password = req
+        .password
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest("Password is required when creating a new user".to_string())
+        })?
+        .to_string();
+    let password_hash = {
+        let _argon_permit = state.argon2_semaphore.try_acquire().map_err(|_| {
+            ApiError::TooManyRequests(
+                "Authentication service is busy; please retry shortly".to_string(),
+            )
+        })?;
+        tokio::task::spawn_blocking(move || hash_password(&password))
+            .await
+            .map_err(|e| ApiError::Internal(format!("password hashing failed: {e}")))??
+    };
+    let classification = state.markings().normalize_classification_with_options(
+        req.classification
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| state.markings().unrestricted()),
+        true,
+        true,
+    )?;
+    let new_is_admin = req.is_admin.unwrap_or(false);
+    let roles = req.roles.unwrap_or_else(|| {
+        if new_is_admin {
+            vec!["administration".to_string()]
+        } else {
+            vec![
+                "submission_create".to_string(),
+                "submission_view".to_string(),
+            ]
+        }
+    });
+    let settings = clamp_user_settings(req.settings.unwrap_or_else(|| UserSettings {
+        classification: classification.clone(),
+        ..UserSettings::default()
+    }));
+    let user = User {
+        username: uname.to_string(),
+        name: req.name.unwrap_or_else(|| uname.to_string()),
+        email: req.email.filter(|s| !s.trim().is_empty()),
+        classification,
+        roles,
+        is_admin: new_is_admin,
+        is_active: req.is_active.unwrap_or(true),
+        password_hash,
+        api_keys: BTreeMap::new(),
+        settings,
+        groups: req.groups.unwrap_or_else(|| vec!["USERS".to_string()]),
+        created: Utc::now(),
+        last_login: None,
     };
 
     state.db().put_user(&user)?;
-    if revoke_sessions {
-        let _ = state.db().delete_user_sessions(&user.username);
-    }
-    let audit_action = if is_create {
-        "user.create"
-    } else if password_changed {
-        "user.password_change"
-    } else {
-        "user.update"
-    };
     let _ = state.db().append_audit_log(
-        &caller.username,
-        audit_action,
+        &caller.user.username,
+        "user.create",
         &user.username,
         "success",
         json!({
             "is_admin": user.is_admin,
             "is_active": user.is_active,
             "classification": user.classification,
-            "sessions_revoked": revoke_sessions,
+            "sessions_revoked": false,
         }),
     );
     ok(json!({ "success": true }))
@@ -273,13 +463,36 @@ pub async fn delete_user(
     ok(json!({ "success": true }))
 }
 
+/// `DELETE /api/v4/user/{username}/mfa` (AdminUser: recover a locked-out user's MFA enrollment)
+pub async fn reset_user_mfa(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Path(username): Path<String>,
+) -> ApiResult<ApiJson<Value>> {
+    let exists = state.db().get_user(&username)?.is_some();
+    if !exists {
+        return Err(ApiError::NotFound(format!("User '{username}' not found")));
+    }
+    let removed = state.db().delete_user_mfa(&username)?;
+    let _ = state.db().delete_user_sessions(&username);
+    let _ = state.db().revoke_all_user_api_keys(&username);
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "user.mfa.reset",
+        &username,
+        "success",
+        json!({ "mfa_removed": removed }),
+    );
+    ok(json!({ "success": true, "mfa_removed": removed }))
+}
+
 /// `GET /api/v4/user/settings/{username}`
 pub async fn get_user_settings(
     State(state): State<AppState>,
-    AuthUser(caller): AuthUser,
+    caller: CallerAuth,
     Path(username): Path<String>,
 ) -> ApiResult<ApiJson<UserSettings>> {
-    if !caller.is_admin && caller.username != username {
+    if !caller.is_effective_admin() && caller.user.username != username {
         return Err(ApiError::Forbidden(
             "Cannot view another user's settings".to_string(),
         ));
@@ -294,20 +507,23 @@ pub async fn get_user_settings(
 /// `POST /api/v4/user/settings/{username}`
 pub async fn save_user_settings(
     State(state): State<AppState>,
-    AuthUser(caller): AuthUser,
+    caller: CallerAuth,
     Path(username): Path<String>,
     Json(settings): Json<UserSettings>,
 ) -> ApiResult<ApiJson<Value>> {
-    if !caller.is_admin && caller.username != username {
+    if !caller.is_effective_admin() && caller.user.username != username {
         return Err(ApiError::Forbidden(
             "Cannot modify another user's settings".to_string(),
         ));
     }
-    let mut user = state
+    let clamped = clamp_user_settings(settings);
+    let updated = state
         .db()
-        .get_user(&username)?
-        .ok_or_else(|| ApiError::NotFound(format!("User '{username}' not found")))?;
-    user.settings = settings;
-    state.db().put_user(&user)?;
+        .update_user_settings_atomic(&username, &clamped)?;
+    if !updated {
+        return Err(ApiError::NotFound(format!(
+            "User '{username}' not found or inactive"
+        )));
+    }
     ok(json!({ "success": true }))
 }

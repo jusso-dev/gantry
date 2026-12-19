@@ -17,12 +17,16 @@ use reqwest::header::ACCEPT;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::external_intel::{is_tlp_red, validate_external_url};
+use crate::external_intel::{build_pinned_http_client, is_tlp_red};
 use crate::yara_scanner::{parse_yara_rules, MetaValue};
 
 const MD_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FEED_ERRORS: usize = 50;
 const MAX_MD_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FEED_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FEED_LINE_BYTES: usize = 16 * 1024;
+const MAX_FEED_ENTRIES_HARD_CAP: usize = 100_000;
+const MAX_YARA_BUNDLE_RULES_HARD_CAP: usize = 5_000;
 /// TLP:CLEAR classification level (`TLP:CLEAR`, `TLP:WHITE`, `UNRESTRICTED`, `UNCLASSIFIED`).
 const TLP_CLEAR_MAX_LEVEL: i32 = 100;
 
@@ -30,14 +34,20 @@ const TLP_CLEAR_MAX_LEVEL: i32 = 100;
 // 1. True-Type Verification Gate
 // ============================================================================
 
-/// Extract the lowercase extension from a filename, ignoring path components and
-/// dotfiles without an extension (e.g. `.gitignore`).
+/// Extract the lowercase extension from a filename, ignoring path components,
+/// trailing dots/whitespace (which Windows silently strips), and dotfiles without
+/// an extension (e.g. `.gitignore`).
 fn extract_lowercase_extension(filename: &str) -> Option<String> {
     let trimmed = filename.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    let basename = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     if basename.is_empty() {
         return None;
     }
@@ -150,18 +160,29 @@ pub fn check_true_file_type(filename: &str, detected_type: &str) -> TrueTypeChec
     let detected_clean = detected_type.trim();
     let detected_lower = detected_clean.to_ascii_lowercase();
 
-    if detected_lower.is_empty() || detected_lower == "unknown" || detected_lower == "empty" {
-        return TrueTypeCheckResult {
-            filename: filename.to_string(),
-            extension,
-            detected_type: detected_clean.to_string(),
-            mismatch: false,
-            reason: None,
-        };
-    }
-
     if let Some(ref ext) = extension {
         if let Some(allowed) = allowed_type_prefixes_for_ext(ext) {
+            // Fail closed for strictly typed extensions when magic/type detection yields
+            // "unknown", "empty", or an empty string.
+            if detected_lower.is_empty() || detected_lower == "unknown" || detected_lower == "empty"
+            {
+                let label = if detected_clean.is_empty() {
+                    "empty"
+                } else {
+                    detected_clean
+                };
+                return TrueTypeCheckResult {
+                    filename: filename.to_string(),
+                    extension: extension.clone(),
+                    detected_type: detected_clean.to_string(),
+                    mismatch: true,
+                    reason: Some(format!(
+                        "Extension '.{ext}' could not be verified: detected file type is '{label}' (expected: {})",
+                        allowed.join(", ")
+                    )),
+                };
+            }
+
             let matches = allowed
                 .iter()
                 .any(|prefix| detected_lower.starts_with(prefix));
@@ -260,6 +281,18 @@ pub fn parse_malwarebazaar_sha256_feed(
     source_name: &str,
     max_entries: usize,
 ) -> (Vec<BadlistEntry>, usize, Vec<String>) {
+    if raw.len() > MAX_FEED_INPUT_BYTES {
+        return (
+            Vec::new(),
+            0,
+            vec![format!(
+                "MalwareBazaar feed exceeds maximum size limit ({} > {} bytes)",
+                raw.len(),
+                MAX_FEED_INPUT_BYTES
+            )],
+        );
+    }
+    let effective_max = max_entries.min(MAX_FEED_ENTRIES_HARD_CAP);
     let mut entries = Vec::new();
     let mut skipped = 0usize;
     let mut errors = Vec::new();
@@ -272,12 +305,20 @@ pub fn parse_malwarebazaar_sha256_feed(
     };
 
     for (line_idx, raw_line) in raw.lines().enumerate() {
+        if raw_line.len() > MAX_FEED_LINE_BYTES {
+            skipped += 1;
+            push_capped_error(
+                &mut errors,
+                format!("line {}: exceeds maximum line length", line_idx + 1),
+            );
+            continue;
+        }
         let line = raw_line.trim_start_matches('\u{FEFF}').trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
 
-        if entries.len() >= max_entries {
+        if entries.len() >= effective_max {
             skipped += 1;
             continue;
         }
@@ -449,6 +490,18 @@ pub fn parse_threatfox_json_feed(
     source_name: &str,
     max_entries: usize,
 ) -> (Vec<BadlistEntry>, usize, Vec<String>) {
+    if raw.len() > MAX_FEED_INPUT_BYTES {
+        return (
+            Vec::new(),
+            0,
+            vec![format!(
+                "ThreatFox feed exceeds maximum size limit ({} > {} bytes)",
+                raw.len(),
+                MAX_FEED_INPUT_BYTES
+            )],
+        );
+    }
+    let effective_max = max_entries.min(MAX_FEED_ENTRIES_HARD_CAP);
     let parsed: Value = match serde_json::from_str(raw.trim_start_matches('\u{FEFF}')) {
         Ok(v) => v,
         Err(e) => return (Vec::new(), 0, vec![format!("invalid ThreatFox JSON: {e}")]),
@@ -496,7 +549,7 @@ pub fn parse_threatfox_json_feed(
     };
 
     for (idx, rec) in records.into_iter().enumerate() {
-        if entries.len() >= max_entries {
+        if entries.len() >= effective_max {
             skipped += 1;
             continue;
         }
@@ -930,6 +983,18 @@ pub fn parse_yara_bundle(
     source_name: &str,
     max_rules: usize,
 ) -> (Vec<Signature>, usize, Vec<String>) {
+    if raw.len() > MAX_FEED_INPUT_BYTES {
+        return (
+            Vec::new(),
+            0,
+            vec![format!(
+                "YARA bundle exceeds maximum size limit ({} > {} bytes)",
+                raw.len(),
+                MAX_FEED_INPUT_BYTES
+            )],
+        );
+    }
+    let effective_max = max_rules.min(MAX_YARA_BUNDLE_RULES_HARD_CAP);
     let trimmed = raw.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         return (Vec::new(), 0, Vec::new());
@@ -955,6 +1020,10 @@ pub fn parse_yara_bundle(
     };
 
     for block_res in blocks {
+        if signatures.len() >= effective_max {
+            skipped += 1;
+            continue;
+        }
         let block_src = match block_res {
             Ok(s) => s,
             Err(e) => {
@@ -982,7 +1051,7 @@ pub fn parse_yara_bundle(
                 skipped += 1;
                 continue;
             }
-            if signatures.len() >= max_rules {
+            if signatures.len() >= effective_max {
                 skipped += 1;
                 continue;
             }
@@ -1022,28 +1091,8 @@ pub fn parse_yara_bundle(
 // 4. MetaDefender Cloud v4 Telemetry, IOC Lookup & Community Upload Guard
 // ============================================================================
 
-fn build_ssrf_safe_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
-    let parsed = validate_external_url(base_url)?;
-    let mut builder = reqwest::Client::builder()
-        .timeout(MD_HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none());
-
-    let is_loopback = parsed
-        .host_str()
-        .map(|h| {
-            let clean = h.trim_start_matches('[').trim_end_matches(']');
-            clean.eq_ignore_ascii_case("localhost")
-                || clean
-                    .parse::<IpAddr>()
-                    .map(|ip| ip.is_loopback())
-                    .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    if is_loopback {
-        builder = builder.no_proxy();
-    }
-
-    Ok(builder.build()?)
+async fn build_ssrf_safe_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
+    build_pinned_http_client(base_url, MD_HTTP_TIMEOUT, false).await
 }
 
 async fn read_json_bounded(mut resp: reqwest::Response) -> anyhow::Result<Value> {
@@ -1085,17 +1134,52 @@ fn json_bool(v: Option<&Value>) -> bool {
     }
 }
 
-/// Percent-encode a string using RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).
+/// Percent-encode a string for safe inclusion as a single URL path segment.
+/// Always percent-encodes dot-segments (`.` / `..` / dot-only strings) so HTTP clients
+/// and reverse proxies cannot normalize them into parent-directory traversal.
 fn percent_encode_path_segment(input: &str) -> String {
+    let encode_dots = !input.is_empty() && input.bytes().all(|b| b == b'.');
     let mut out = String::with_capacity(input.len() * 2);
     for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'~')
+            || (b == b'.' && !encode_dots);
+        if keep {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
     }
     out
+}
+
+fn is_valid_domain_ioc(raw: &str) -> bool {
+    let stripped = raw.strip_suffix('.').unwrap_or(raw);
+    if stripped.is_empty() || stripped.len() > 253 || stripped == "." || stripped == ".." {
+        return false;
+    }
+    let labels: Vec<&str> = stripped.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    // TLD must contain at least one ASCII letter (prevents IPv4 or dot-only confusion).
+    labels
+        .last()
+        .is_some_and(|tld| tld.len() >= 2 && tld.bytes().any(|b| b.is_ascii_alphabetic()))
 }
 
 /// Query OPSWAT MetaDefender Cloud v4 `GET /v4/apikey/` and `GET /v4/apikey/limits`
@@ -1107,7 +1191,7 @@ pub async fn fetch_metadefender_status(
     api_key: &str,
     base_url: &str,
 ) -> anyhow::Result<MetaDefenderStatusSnapshot> {
-    let client = build_ssrf_safe_client(base_url)?;
+    let client = build_ssrf_safe_client(base_url).await?;
     let key = api_key.trim();
     let now = Utc::now();
 
@@ -1330,15 +1414,20 @@ pub async fn lookup_metadefender_ioc(
         });
     }
 
-    if val.is_empty() {
-        bail!("IOC value cannot be empty");
+    if val.is_empty()
+        || val == "."
+        || val == ".."
+        || val.bytes().all(|b| b == b'.')
+        || val.chars().any(char::is_control)
+    {
+        bail!("invalid IOC value '{val}'");
     }
     let key = api_key.trim();
     if key.is_empty() {
         bail!("MetaDefender API key is not configured");
     }
 
-    let client = build_ssrf_safe_client(base_url)?;
+    let client = build_ssrf_safe_client(base_url).await?;
     let base = base_url.trim().trim_end_matches('/');
 
     let endpoint = match ioc_kind.as_str() {
@@ -1350,17 +1439,19 @@ pub async fn lookup_metadefender_ioc(
             format!("{base}/v4/ip/{encoded}")
         }
         "domain" => {
-            if val.contains('/')
-                || val.contains('?')
-                || val.contains('#')
-                || val.chars().any(char::is_whitespace)
-            {
+            let lower = val.to_ascii_lowercase();
+            if !is_valid_domain_ioc(&lower) {
                 bail!("invalid domain IOC '{val}'");
             }
-            let encoded = percent_encode_path_segment(&val.to_ascii_lowercase());
+            let encoded = percent_encode_path_segment(lower.trim_end_matches('.'));
             format!("{base}/v4/domain/{encoded}")
         }
         "url" => {
+            let parsed_ioc = reqwest::Url::parse(val)
+                .map_err(|_| anyhow!("invalid URL IOC '{val}' (must be valid http/https URL)"))?;
+            if !matches!(parsed_ioc.scheme(), "http" | "https") || parsed_ioc.host_str().is_none() {
+                bail!("invalid URL IOC '{val}' (only http/https URLs with a host are permitted)");
+            }
             let encoded = percent_encode_path_segment(val);
             format!("{base}/v4/url/{encoded}")
         }
@@ -1590,8 +1681,15 @@ mod tests {
         assert!(!check_true_file_type("sample.bin", "executable/windows/pe32").mismatch);
         assert!(!check_true_file_type("upload.tmp", "archive/zip").mismatch);
         assert!(!check_true_file_type("blob.dat", "document/pdf").mismatch);
-        assert!(!check_true_file_type("empty.pdf", "empty").mismatch);
-        assert!(!check_true_file_type("opaque.pdf", "unknown").mismatch);
+        assert!(!check_true_file_type("blob.bin", "unknown").mismatch);
+        assert!(!check_true_file_type("empty.dat", "empty").mismatch);
+
+        // Strictly typed extensions MUST fail closed on unknown/empty and trailing dots
+        assert!(check_true_file_type("empty.pdf", "empty").mismatch);
+        assert!(check_true_file_type("opaque.pdf", "unknown").mismatch);
+        assert!(check_true_file_type("opaque.pdf", "").mismatch);
+        assert!(check_true_file_type("invoice.pdf.", "executable/windows/pe32").mismatch);
+        assert!(check_true_file_type("photo.jpg.. ", "code/powershell").mismatch);
     }
 
     #[test]
@@ -1994,5 +2092,26 @@ mod tests {
         assert_eq!(hash_res.detected_by, 8);
         assert_eq!(hash_res.total_sources, 32);
         assert!(hash_res.categories.contains(&"Trojan.Test".to_string()));
+
+        // Dot-segment traversal and invalid URL/domain IOCs MUST be rejected
+        assert_eq!(percent_encode_path_segment("."), "%2E");
+        assert_eq!(percent_encode_path_segment(".."), "%2E%2E");
+        for (kind, bad) in [
+            ("url", ".."),
+            ("url", "."),
+            ("url", "not-a-url"),
+            ("url", "file:///etc/passwd"),
+            ("domain", ".."),
+            ("domain", "."),
+            ("domain", "../v4"),
+            ("domain", "singlelabel"),
+        ] {
+            assert!(
+                lookup_metadefender_ioc("key", &base_url, kind, bad, "TLP:CLEAR")
+                    .await
+                    .is_err(),
+                "expected ({kind}, {bad}) to be rejected"
+            );
+        }
     }
 }

@@ -8,6 +8,8 @@ use gantry_models::{
     ProcessingResultCode,
 };
 
+use sha2::{Digest, Sha256};
+
 use super::{
     is_timed_out, make_item, protect_bytes_with_depth, sanitize_filename_component, sha256_hex,
     ReportCollector,
@@ -81,23 +83,30 @@ fn is_valid_header_name(name: &str) -> bool {
 }
 
 /// Validate and parse RFC 5322 headers (handling folded continuation lines).
-fn parse_headers(header_bytes: &[u8]) -> Result<Vec<ParsedHeader>, &'static str> {
+///
+/// Fails closed on bare `\r` (CR without LF), control characters, invalid header names,
+/// and duplicate structural MIME headers (`Content-Type`, `Content-Transfer-Encoding`,
+/// `Content-Disposition`, `MIME-Version`).
+fn parse_headers(header_bytes: &[u8], strict: bool) -> Result<Vec<ParsedHeader>, &'static str> {
     if header_bytes.is_empty() {
         return Err("empty RFC 5322 header block");
     }
     if header_bytes.len() > MAX_HEADER_BYTES {
         return Err("RFC 5322 header block exceeds size limit");
     }
-    if header_bytes
-        .iter()
-        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t')))
-    {
-        return Err("invalid control characters in RFC 5322 header block");
+    for (idx, &b) in header_bytes.iter().enumerate() {
+        if b == 0 || (b < 0x20 && !matches!(b, b'\r' | b'\n' | b'\t')) {
+            return Err("invalid control characters in RFC 5322 header block");
+        }
+        if strict && b == b'\r' && header_bytes.get(idx + 1) != Some(&b'\n') {
+            return Err("bare carriage return (CR) in RFC 5322 header block");
+        }
     }
     let header_str = std::str::from_utf8(header_bytes)
         .map_err(|_| "non-UTF-8 bytes in RFC 5322 header block")?;
 
     let mut headers: Vec<ParsedHeader> = Vec::new();
+    let mut seen_structural: BTreeSet<String> = BTreeSet::new();
     let mut line_count = 0usize;
 
     for raw_line in header_str.split('\n') {
@@ -128,6 +137,19 @@ fn parse_headers(header_bytes: &[u8]) -> Result<Vec<ParsedHeader>, &'static str>
         if !is_valid_header_name(raw_name) {
             return Err("invalid RFC 5322 header field name");
         }
+        let lower_name = raw_name.to_ascii_lowercase();
+        if strict
+            && matches!(
+                lower_name.as_str(),
+                "content-type"
+                    | "content-transfer-encoding"
+                    | "content-disposition"
+                    | "mime-version"
+            )
+            && !seen_structural.insert(lower_name)
+        {
+            return Err("duplicate structural MIME header");
+        }
         headers.push(ParsedHeader {
             name: raw_name.to_string(),
             value: raw_val.trim().to_string(),
@@ -143,7 +165,7 @@ fn parse_headers(header_bytes: &[u8]) -> Result<Vec<ParsedHeader>, &'static str>
 fn parse_message(bytes: &[u8]) -> Result<ParsedMessage<'_>, &'static str> {
     let (hdr_end, body_start) =
         find_header_body_split(bytes).ok_or("missing RFC 5322 header/body separator")?;
-    let headers = parse_headers(&bytes[..hdr_end])?;
+    let headers = parse_headers(&bytes[..hdr_end], true)?;
     Ok(ParsedMessage {
         headers,
         body: &bytes[body_start..],
@@ -166,7 +188,7 @@ pub(crate) fn looks_like_eml(bytes: &[u8]) -> bool {
         return false;
     }
     let header_bytes = &bytes[..hdr_end];
-    if parse_headers(header_bytes).is_err() {
+    if parse_headers(header_bytes, false).is_err() {
         return false;
     }
 
@@ -226,9 +248,17 @@ fn find_header<'a>(headers: &'a [ParsedHeader], name_lower: &str) -> Option<&'a 
         .map(|h| h.value.as_str())
 }
 
-/// Parse a MIME header value such as `multipart/mixed; boundary="abc"; name="foo.txt"`
+type ParsedMimeHeaderParams = (String, Vec<(String, String)>);
+
+/// Strictly parse a MIME header value such as `multipart/mixed; boundary="abc"; name="foo.txt"`
 /// into `(main_value_lower, Vec<(param_key_lower, param_value)>)`.
-fn parse_mime_header_params(raw: &str) -> (String, Vec<(String, String)>) {
+///
+/// Fails closed on RFC 5322/2045 CFWS comments (`(...)`), unclosed quotes, whitespace inside
+/// the main MIME token (e.g. `multipart / mixed`), or duplicate parameter keys.
+fn parse_mime_header_params_strict(
+    raw: &str,
+    require_slash_token: bool,
+) -> Result<ParsedMimeHeaderParams, &'static str> {
     let mut parts: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -252,11 +282,16 @@ fn parse_mime_header_params(raw: &str) -> (String, Vec<(String, String)>) {
         } else if ch == '"' {
             in_quotes = true;
             current.push(ch);
+        } else if ch == '(' || ch == ')' {
+            return Err("RFC 5322 comment (CFWS) not permitted in structural MIME header");
         } else if ch == ';' {
             parts.push(std::mem::take(&mut current));
         } else {
             current.push(ch);
         }
+    }
+    if in_quotes || escaped {
+        return Err("unclosed quoted string in structural MIME header");
     }
     parts.push(current);
 
@@ -264,20 +299,44 @@ fn parse_mime_header_params(raw: &str) -> (String, Vec<(String, String)>) {
         .first()
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let mut params = Vec::new();
-    for seg in parts.iter().skip(1) {
-        if let Some((k, v)) = seg.split_once('=') {
-            let key = k.trim().to_ascii_lowercase();
-            let mut val = v.trim().to_string();
-            if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
-                val = val[1..val.len() - 1].to_string();
-            }
-            if !key.is_empty() {
-                params.push((key, val));
+    if !main.is_empty() {
+        if main.chars().any(char::is_whitespace) {
+            return Err("unexpected whitespace inside structural MIME type token");
+        }
+        if require_slash_token {
+            let Some((maj, min)) = main.split_once('/') else {
+                return Err("malformed Content-Type missing '/' subtype separator");
+            };
+            if maj.is_empty() || min.is_empty() || min.contains('/') {
+                return Err("malformed Content-Type media type token");
             }
         }
     }
-    (main, params)
+
+    let mut params = Vec::new();
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+    for seg in parts.iter().skip(1) {
+        let seg_trimmed = seg.trim();
+        if seg_trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = seg_trimmed.split_once('=') else {
+            return Err("malformed MIME header parameter missing '='");
+        };
+        let key = k.trim().to_ascii_lowercase();
+        if key.is_empty() || key.chars().any(char::is_whitespace) {
+            return Err("invalid MIME header parameter name");
+        }
+        if !seen_keys.insert(key.clone()) {
+            return Err("duplicate MIME header parameter");
+        }
+        let mut val = v.trim().to_string();
+        if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+            val = val[1..val.len() - 1].to_string();
+        }
+        params.push((key, val));
+    }
+    Ok((main, params))
 }
 
 fn get_param<'a>(params: &'a [(String, String)], key_lower: &str) -> Option<&'a str> {
@@ -426,12 +485,21 @@ fn sanitize_header_value(val: &str) -> String {
 
 fn set_or_replace_header(headers: &mut Vec<ParsedHeader>, name: &str, value: String) {
     let clean_val = sanitize_header_value(&value);
-    if let Some(existing) = headers
-        .iter_mut()
-        .find(|h| h.name.eq_ignore_ascii_case(name))
-    {
-        existing.value = clean_val;
-    } else {
+    let mut replaced = false;
+    headers.retain_mut(|h| {
+        if h.name.eq_ignore_ascii_case(name) {
+            if !replaced {
+                h.value = clean_val.clone();
+                replaced = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    });
+    if !replaced {
         headers.push(ParsedHeader {
             name: name.to_string(),
             value: clean_val,
@@ -452,14 +520,19 @@ fn serialize_message(headers: &[ParsedHeader], body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Split a `multipart/*` body cleanly by RFC 2046 `--{boundary}` / `--{boundary}--` markers.
+/// Split a `multipart/*` body cleanly by RFC 2046 `--{boundary}` / `--{boundary}--` markers
+/// in a single O(1)-auxiliary-memory streaming pass (avoiding per-line span allocation DoS).
 fn split_multipart_body<'a>(
     body: &'a [u8],
     boundary: &str,
 ) -> Result<(Vec<u8>, Vec<&'a [u8]>), &'static str> {
     if boundary.is_empty()
         || boundary.len() > 128
-        || boundary.bytes().any(|b| !(0x20..=0x7E).contains(&b))
+        || boundary.starts_with(' ')
+        || boundary.ends_with(' ')
+        || boundary
+            .bytes()
+            .any(|b| !(0x20..=0x7E).contains(&b) || b == b'"')
     {
         return Err("invalid or empty MIME multipart boundary");
     }
@@ -469,33 +542,25 @@ fn split_multipart_body<'a>(
     let delim_bytes = delim.as_bytes();
     let close_bytes = close_delim.as_bytes();
 
-    // Walk line-by-line keeping byte offsets so binary parts remain intact.
-    let mut line_spans: Vec<(usize, usize, usize)> = Vec::new(); // (line_start, content_end, next_start)
-    let mut pos = 0usize;
-    while pos < body.len() {
-        let start = pos;
-        while pos < body.len() && body[pos] != b'\n' {
-            pos += 1;
-        }
-        let next = if pos < body.len() && body[pos] == b'\n' {
-            pos + 1
-        } else {
-            pos
-        };
-        let mut content_end = pos;
-        if content_end > start && body[content_end - 1] == b'\r' {
-            content_end -= 1;
-        }
-        line_spans.push((start, content_end, next));
-        pos = next;
-    }
-
     let mut preamble = Vec::new();
     let mut parts: Vec<&'a [u8]> = Vec::new();
     let mut current_start: Option<usize> = None;
     let mut saw_close = false;
 
-    for &(line_start, content_end, next_start) in &line_spans {
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let line_start = pos;
+        let rel_nl = body[pos..].iter().position(|&b| b == b'\n');
+        let (nl_pos, next_start) = match rel_nl {
+            Some(off) => (pos + off, pos + off + 1),
+            None => (body.len(), body.len()),
+        };
+        let content_end = if nl_pos > line_start && body[nl_pos - 1] == b'\r' {
+            nl_pos - 1
+        } else {
+            nl_pos
+        };
+
         let line = &body[line_start..content_end];
         let line_trimmed = trim_trailing_lwsp(line);
         if line_trimmed == close_bytes {
@@ -508,6 +573,9 @@ fn split_multipart_body<'a>(
         }
         if line_trimmed == delim_bytes {
             if let Some(pstart) = current_start {
+                if parts.len() >= MAX_MIME_PARTS {
+                    return Err("MIME part count exceeds safety limit");
+                }
                 let pend = strip_single_trailing_crlf(body, pstart, line_start);
                 parts.push(&body[pstart..pend]);
             } else if line_start > 0 {
@@ -516,6 +584,8 @@ fn split_multipart_body<'a>(
             }
             current_start = Some(next_start);
         }
+
+        pos = next_start;
     }
 
     if !saw_close {
@@ -525,6 +595,269 @@ fn split_multipart_body<'a>(
         return Err("MIME multipart container contains no parts");
     }
     Ok((preamble, parts))
+}
+
+fn bytes_contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Generate a fresh MIME boundary guaranteed not to collide with any byte sequence in
+/// `preamble` or any rebuilt child part (preventing second-order MIME boundary injection).
+fn generate_safe_boundary(
+    old_boundary: &str,
+    preamble: &[u8],
+    rebuilt_parts: &[Vec<u8>],
+) -> String {
+    let mut counter = 0u64;
+    loop {
+        let mut hasher = Sha256::new();
+        hasher.update(b"gantry-mime-boundary-v1:");
+        hasher.update(old_boundary.as_bytes());
+        hasher.update(counter.to_le_bytes());
+        hasher.update((preamble.len() as u64).to_le_bytes());
+        hasher.update(preamble);
+        for part in rebuilt_parts {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+        let digest = hex::encode(hasher.finalize());
+        let candidate = format!("=_gantry_{}", &digest[..32]);
+        let needle = candidate.as_bytes();
+        let collides = bytes_contains_subslice(preamble, needle)
+            || rebuilt_parts
+                .iter()
+                .any(|p| bytes_contains_subslice(p, needle));
+        if !collides {
+            return candidate;
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
+fn format_content_type_with_param(
+    media_type: &str,
+    existing_params: &[(String, String)],
+    replace_key: &str,
+    replace_val: &str,
+) -> String {
+    let mut out = media_type.to_string();
+    let mut replaced = false;
+    for (k, v) in existing_params {
+        if k.eq_ignore_ascii_case(replace_key) {
+            let safe_v = sanitize_header_value(replace_val).replace('"', "");
+            out.push_str(&format!("; {replace_key}=\"{safe_v}\""));
+            replaced = true;
+        } else {
+            let safe_v = sanitize_header_value(v).replace('"', "");
+            out.push_str(&format!("; {k}=\"{safe_v}\""));
+        }
+    }
+    if !replaced {
+        let safe_v = sanitize_header_value(replace_val).replace('"', "");
+        out.push_str(&format!("; {replace_key}=\"{safe_v}\""));
+    }
+    out
+}
+
+fn decode_utf16_for_email(bytes: &[u8], little_endian: bool) -> Result<Vec<u8>, &'static str> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("odd byte length in UTF-16 MIME body");
+    }
+    let units = bytes.as_chunks::<2>().0.iter().map(|c| {
+        if little_endian {
+            u16::from_le_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], c[1]])
+        }
+    });
+    let mut out = String::with_capacity(bytes.len() / 2);
+    for ch in char::decode_utf16(units) {
+        match ch {
+            Ok(c) => out.push(c),
+            Err(_) => return Err("invalid UTF-16 surrogate in MIME body"),
+        }
+    }
+    Ok(out.into_bytes())
+}
+
+/// Honor and normalize MIME `charset` parameters for HTML/SVG parts into canonical UTF-8,
+/// failing closed on unsupported or ambiguous charsets (e.g. UTF-7, ISO-2022-*, Shift_JIS).
+fn transcode_mime_charset_to_utf8(
+    decoded: Vec<u8>,
+    charset: Option<&str>,
+) -> Result<(Vec<u8>, bool), &'static str> {
+    let Some(raw_cs) = charset else {
+        return Ok((decoded, false));
+    };
+    let cs = raw_cs.trim().to_ascii_lowercase();
+    match cs.as_str() {
+        "" | "utf-8" | "utf8" | "us-ascii" | "ascii" => Ok((decoded, false)),
+        "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" => {
+            if std::str::from_utf8(&decoded).is_ok() {
+                Ok((decoded, false))
+            } else {
+                let s: String = decoded.iter().map(|&b| b as char).collect();
+                Ok((s.into_bytes(), true))
+            }
+        }
+        "utf-16le" | "utf16le" => {
+            let slice = decoded.strip_prefix(&[0xFF, 0xFE]).unwrap_or(&decoded);
+            Ok((decode_utf16_for_email(slice, true)?, true))
+        }
+        "utf-16be" | "utf16be" => {
+            let slice = decoded.strip_prefix(&[0xFE, 0xFF]).unwrap_or(&decoded);
+            Ok((decode_utf16_for_email(slice, false)?, true))
+        }
+        "utf-16" | "utf16" => {
+            if let Some(rest) = decoded.strip_prefix(&[0xFF, 0xFE]) {
+                Ok((decode_utf16_for_email(rest, true)?, true))
+            } else if let Some(rest) = decoded.strip_prefix(&[0xFE, 0xFF]) {
+                Ok((decode_utf16_for_email(rest, false)?, true))
+            } else {
+                // Default BOM-less UTF-16 as little-endian if odd bytes are NUL, else big-endian
+                let odd_nuls = decoded
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .filter(|c| c[1] == 0)
+                    .count();
+                let even_nuls = decoded
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .filter(|c| c[0] == 0)
+                    .count();
+                Ok((
+                    decode_utf16_for_email(&decoded, odd_nuls >= even_nuls)?,
+                    true,
+                ))
+            }
+        }
+        _ => Err("unsupported MIME charset parameter"),
+    }
+}
+
+/// Detect executable email attachments by identified type, file extension, MIME Content-Type,
+/// or executable magic bytes (PE, ELF, Mach-O, LNK, script shebang).
+fn is_executable_attachment(
+    file_type: &str,
+    filename: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> bool {
+    if file_type.starts_with("executable/")
+        || matches!(
+            file_type,
+            "shortcut/windows"
+                | "java/class"
+                | "android/dex"
+                | "code/powershell"
+                | "code/batch"
+                | "code/vbs"
+                | "code/shell"
+                | "code/javascript"
+        )
+    {
+        return true;
+    }
+
+    let lower = filename.to_ascii_lowercase();
+    const EXEC_EXTS: &[&str] = &[
+        ".exe", ".dll", ".scr", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".hta", ".msi",
+        ".pif", ".lnk", ".elf", ".so", ".dylib", ".js", ".jse", ".wsf", ".wsh", ".cpl", ".jar",
+        ".apk", ".sh", ".chm", ".iso", ".img", ".vhd", ".reg", ".url", ".scf", ".xll", ".wll",
+        ".msc", ".msp", ".mst", ".app", ".command", ".dmg", ".pkg",
+    ];
+    if EXEC_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
+
+    if matches!(
+        content_type,
+        "application/x-msdownload"
+            | "application/x-msdos-program"
+            | "application/x-dosexec"
+            | "application/x-executable"
+            | "application/x-sharedlib"
+            | "application/x-mach-binary"
+            | "application/vnd.microsoft.portable-executable"
+            | "application/x-sh"
+            | "application/x-shellscript"
+            | "application/x-csh"
+            | "application/x-bat"
+            | "application/javascript"
+            | "text/javascript"
+            | "application/x-javascript"
+            | "application/hta"
+            | "application/x-msi"
+            | "application/java-archive"
+            | "application/vnd.android.package-archive"
+            | "application/x-ms-shortcut"
+            | "application/x-iso9660-image"
+    ) {
+        return true;
+    }
+
+    // Magic-byte checks for PE (`MZ`), ELF (`\x7FELF`), Mach-O, Windows LNK, and Unix shebang (`#!`)
+    if bytes.starts_with(b"MZ")
+        || bytes.starts_with(b"\x7FELF")
+        || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
+        || bytes.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+        || bytes.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
+        || bytes.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+        || bytes.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
+        || bytes.starts_with(&[0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00])
+        || bytes.starts_with(b"#!/")
+        || bytes.starts_with(b"#! /")
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Check whether an attachment is strictly a Gantry-generated plain-text CDR placeholder
+/// so Pass-2 idempotency on previously placeholdered emails remains `Clean`.
+fn is_gantry_placeholder_attachment(
+    content_type: &str,
+    safe_att_name: &str,
+    ident_file_type: &str,
+    decoded: &[u8],
+) -> bool {
+    if content_type != "text/plain"
+        || !safe_att_name.to_ascii_lowercase().ends_with(".txt")
+        || ident_file_type != "text/plain"
+        || decoded.len() > 1024
+        || decoded.contains(&0)
+    {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(decoded) else {
+        return false;
+    };
+    let lines: Vec<&str> = text.split("\r\n").collect();
+    lines.len() == 5
+        && lines[0] == "Gantry CDR Placeholder"
+        && lines[1].starts_with("Original attachment: ")
+        && lines[2] == "Outcome: disallowed"
+        && lines[3].starts_with("Reason: ")
+        && lines[4].is_empty()
+}
+
+/// Map an explicitly declared MIME `Content-Type` to a Gantry file type so attachments
+/// disguised with benign filenames (e.g. `Content-Type: text/html; filename="note.txt"`)
+/// are always routed through the matching CDR engine.
+fn file_type_from_mime<'a>(content_type: &str, fallback: &'a str) -> &'a str {
+    match content_type {
+        "text/html" | "application/xhtml+xml" => "code/html",
+        "image/svg+xml" => "image/svg",
+        "message/rfc822" => "document/email",
+        "text/csv" => "text/csv",
+        "text/tab-separated-values" => "text/tab-separated-values",
+        "application/rtf" | "text/rtf" => "document/rtf",
+        "application/pdf" => "document/pdf",
+        _ => fallback,
+    }
 }
 
 fn trim_trailing_lwsp(mut s: &[u8]) -> &[u8] {
@@ -578,6 +911,7 @@ struct MimeContext<'a> {
     nested_archives: &'a mut usize,
     started: Instant,
     total_parts: usize,
+    has_unsupported: bool,
     collector: &'a mut ReportCollector,
     archive_members: &'a mut Vec<ArchiveMemberReport>,
 }
@@ -666,7 +1000,21 @@ fn process_mime_entity(
     }
 
     let ct_raw = find_header(&kept_headers, "content-type").unwrap_or("text/plain");
-    let (content_type, ct_params) = parse_mime_header_params(ct_raw);
+    let (content_type, ct_params) = match parse_mime_header_params_strict(ct_raw, true) {
+        Ok(v) => v,
+        Err(err) => {
+            ctx.collector.record_issue(
+                6004,
+                "EML-MALFORMED",
+                "email.structure",
+                location_prefix,
+                format!("Malformed Content-Type header: {err}"),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return Err(());
+        }
+    };
     let content_type = if content_type.is_empty() {
         "text/plain".to_string()
     } else {
@@ -674,11 +1022,45 @@ fn process_mime_entity(
     };
 
     let cd_raw = find_header(&kept_headers, "content-disposition").unwrap_or("");
-    let (disposition, cd_params) = parse_mime_header_params(cd_raw);
-    let cte = find_header(&kept_headers, "content-transfer-encoding")
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let (disposition, cd_params) = if cd_raw.is_empty() {
+        (String::new(), Vec::new())
+    } else {
+        match parse_mime_header_params_strict(cd_raw, false) {
+            Ok(v) => v,
+            Err(err) => {
+                ctx.collector.record_issue(
+                    6004,
+                    "EML-MALFORMED",
+                    "email.structure",
+                    location_prefix,
+                    format!("Malformed Content-Disposition header: {err}"),
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                return Err(());
+            }
+        }
+    };
+    let cte_raw = find_header(&kept_headers, "content-transfer-encoding").unwrap_or("");
+    let cte = if cte_raw.is_empty() {
+        String::new()
+    } else {
+        match parse_mime_header_params_strict(cte_raw, false) {
+            Ok((tok, _)) => tok,
+            Err(err) => {
+                ctx.collector.record_issue(
+                    6004,
+                    "EML-MALFORMED",
+                    "email.structure",
+                    location_prefix,
+                    format!("Malformed Content-Transfer-Encoding header: {err}"),
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                return Err(());
+            }
+        }
+    };
 
     // 1. Multipart container
     if content_type.starts_with("multipart/") {
@@ -764,6 +1146,13 @@ fn process_mime_entity(
             return Ok((raw_entity.to_vec(), false));
         }
 
+        // Always generate a fresh non-colliding boundary on reconstruction so sanitization
+        // cannot expose attacker-controlled `--{boundary}` delimiters inside child parts.
+        let safe_boundary = generate_safe_boundary(boundary, &preamble, &rebuilt_parts);
+        let updated_ct =
+            format_content_type_with_param(&content_type, &ct_params, "boundary", &safe_boundary);
+        set_or_replace_header(&mut kept_headers, "Content-Type", updated_ct);
+
         let mut body_out = Vec::with_capacity(parsed.body.len() + 256);
         if !preamble.is_empty() {
             body_out.extend_from_slice(&preamble);
@@ -771,13 +1160,13 @@ fn process_mime_entity(
         }
         for part in &rebuilt_parts {
             body_out.extend_from_slice(b"--");
-            body_out.extend_from_slice(boundary.as_bytes());
+            body_out.extend_from_slice(safe_boundary.as_bytes());
             body_out.extend_from_slice(b"\r\n");
             body_out.extend_from_slice(part);
             body_out.extend_from_slice(b"\r\n");
         }
         body_out.extend_from_slice(b"--");
-        body_out.extend_from_slice(boundary.as_bytes());
+        body_out.extend_from_slice(safe_boundary.as_bytes());
         body_out.extend_from_slice(b"--\r\n");
 
         return Ok((serialize_message(&kept_headers, &body_out), true));
@@ -785,12 +1174,14 @@ fn process_mime_entity(
 
     // Determine whether this leaf entity is an inline HTML/SVG body or an attachment/binary part.
     let explicit_attachment = disposition == "attachment";
-    let is_html_or_svg = content_type == "text/html" || content_type == "image/svg+xml";
+    let is_html_or_svg = content_type == "text/html"
+        || content_type == "application/xhtml+xml"
+        || content_type == "image/svg+xml";
     let is_plain_text = content_type == "text/plain";
 
     // 2. Inline HTML or SVG body part
     if is_html_or_svg && !explicit_attachment {
-        let decoded = match decode_transfer_encoding(parsed.body, &cte) {
+        let decoded_raw = match decode_transfer_encoding(parsed.body, &cte) {
             Ok(d) => d,
             Err(err) => {
                 ctx.collector.record_issue(
@@ -805,6 +1196,38 @@ fn process_mime_entity(
                 return Err(());
             }
         };
+
+        let declared_charset = get_param(&ct_params, "charset");
+        let (decoded, charset_transcoded) =
+            match transcode_mime_charset_to_utf8(decoded_raw, declared_charset) {
+                Ok(v) => v,
+                Err(err) => {
+                    ctx.collector.record_issue(
+                        6004,
+                        "EML-MALFORMED",
+                        "email.structure",
+                        location_prefix,
+                        format!("Rejected HTML/SVG MIME body charset: {err}"),
+                        "high",
+                        ProcessingResultCode::Rejected,
+                    );
+                    return Err(());
+                }
+            };
+        if charset_transcoded {
+            let updated_ct =
+                format_content_type_with_param(&content_type, &ct_params, "charset", "utf-8");
+            set_or_replace_header(&mut kept_headers, "Content-Type", updated_ct);
+            ctx.collector.record_remedy(
+                6002,
+                "EML-HTML",
+                "email.html_body",
+                location_prefix,
+                "Transcoded non-UTF-8 MIME HTML/SVG body charset to canonical UTF-8",
+                "medium",
+            );
+            entity_modified = true;
+        }
 
         let is_svg = content_type == "image/svg+xml";
         let part_ft = if is_svg { "image/svg" } else { "code/html" };
@@ -871,6 +1294,18 @@ fn process_mime_entity(
                 return Ok((serialize_message(&kept_headers, &reencoded), true));
             }
             CdrOutcome::Clean | CdrOutcome::Unsupported => {
+                if charset_transcoded {
+                    let body_bytes = html_out.unwrap_or(decoded);
+                    let (reencoded, new_cte) = reencode_body_for_cte(&body_bytes, &cte);
+                    if let Some(cte_name) = new_cte {
+                        set_or_replace_header(
+                            &mut kept_headers,
+                            "Content-Transfer-Encoding",
+                            cte_name.to_string(),
+                        );
+                    }
+                    return Ok((serialize_message(&kept_headers, &reencoded), true));
+                }
                 if entity_modified {
                     return Ok((serialize_message(&kept_headers, parsed.body), true));
                 }
@@ -894,7 +1329,7 @@ fn process_mime_entity(
         .unwrap_or_else(|| format!("attachment.{}", infer_extension_for_mime(&content_type)));
     let safe_att_name = sanitize_filename_component(&raw_att_name);
 
-    let decoded = match decode_transfer_encoding(parsed.body, &cte) {
+    let decoded_raw = match decode_transfer_encoding(parsed.body, &cte) {
         Ok(d) => d,
         Err(err) => {
             ctx.collector.record_issue(
@@ -910,7 +1345,7 @@ fn process_mime_entity(
         }
     };
 
-    if decoded.len() as u64 > ctx.policy.sys.max_stream_bytes {
+    if decoded_raw.len() as u64 > ctx.policy.sys.max_stream_bytes {
         ctx.collector.record_issue(
             6004,
             "EML-MALFORMED",
@@ -919,7 +1354,7 @@ fn process_mime_entity(
             format!(
                 "Decoded attachment '{}' ({} bytes) exceeds stream limit ({})",
                 safe_att_name,
-                decoded.len(),
+                decoded_raw.len(),
                 ctx.policy.sys.max_stream_bytes
             ),
             "high",
@@ -928,10 +1363,105 @@ fn process_mime_entity(
         return Err(());
     }
 
+    // Honor MIME charset parameter on HTML/SVG attachments before recursive CDR
+    let (decoded, att_charset_transcoded) = if is_html_or_svg {
+        match transcode_mime_charset_to_utf8(decoded_raw, get_param(&ct_params, "charset")) {
+            Ok(v) => v,
+            Err(err) => {
+                ctx.collector.record_issue(
+                    6004,
+                    "EML-MALFORMED",
+                    "email.structure",
+                    format!("{location_prefix}/{safe_att_name}"),
+                    format!("Rejected attachment '{safe_att_name}' charset: {err}"),
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                return Err(());
+            }
+        }
+    } else {
+        (decoded_raw, false)
+    };
+
     let ident = identify_bytes_with_name(&decoded, Some(&safe_att_name));
+
+    // Preserve Gantry-generated plain-text CDR placeholders cleanly for Pass-2 idempotency
+    if is_gantry_placeholder_attachment(&content_type, &safe_att_name, &ident.file_type, &decoded) {
+        ctx.archive_members.push(ArchiveMemberReport {
+            path: safe_att_name,
+            file_type: ident.file_type,
+            engine: "email-placeholder".to_string(),
+            outcome: CdrOutcome::Clean,
+            sanitised_count: 0,
+            issue_count: 0,
+        });
+        if entity_modified {
+            return Ok((serialize_message(&kept_headers, parsed.body), true));
+        }
+        return Ok((raw_entity.to_vec(), false));
+    }
+
+    // Enforce `policy.archive.strip_executables` on email attachments (magic bytes, MIME, extension, type)
+    if is_executable_attachment(&ident.file_type, &safe_att_name, &content_type, &decoded) {
+        let strip_exec = ctx.collector.apply(
+            ctx.policy.archive.strip_executables,
+            5003,
+            "ARCH-EXEC",
+            "archive.strip_executables",
+            format!("{location_prefix}/{safe_att_name}"),
+            format!("Executable email attachment '{safe_att_name}' detected ({content_type})"),
+            "high",
+        );
+        if ctx.collector.disallowed {
+            ctx.archive_members.push(ArchiveMemberReport {
+                path: safe_att_name,
+                file_type: ident.file_type,
+                engine: "email-cdr".to_string(),
+                outcome: CdrOutcome::Disallowed,
+                sanitised_count: 0,
+                issue_count: 1,
+            });
+            return Err(());
+        }
+        if strip_exec {
+            let ph_name = format!("{safe_att_name}.txt");
+            let ph_body = make_attachment_placeholder(
+                &safe_att_name,
+                "Executable attachment stripped by CDR policy",
+            );
+            ctx.archive_members.push(ArchiveMemberReport {
+                path: safe_att_name.clone(),
+                file_type: ident.file_type,
+                engine: "email-cdr".to_string(),
+                outcome: CdrOutcome::Sanitised,
+                sanitised_count: 1,
+                issue_count: 0,
+            });
+            set_or_replace_header(
+                &mut kept_headers,
+                "Content-Type",
+                format!("text/plain; charset=\"utf-8\"; name=\"{ph_name}\""),
+            );
+            set_or_replace_header(
+                &mut kept_headers,
+                "Content-Disposition",
+                format!("attachment; filename=\"{ph_name}\""),
+            );
+            set_or_replace_header(
+                &mut kept_headers,
+                "Content-Transfer-Encoding",
+                "8bit".to_string(),
+            );
+            return Ok((serialize_message(&kept_headers, &ph_body), true));
+        }
+    }
+
+    // Honor declared MIME Content-Type (e.g. text/html, image/svg+xml, message/rfc822) even if filename is .txt
+    let effective_file_type = file_type_from_mime(&content_type, &ident.file_type);
     let (child_report, child_bytes_opt) = protect_bytes_with_depth(
         &decoded,
-        &ident.file_type,
+        effective_file_type,
         &safe_att_name,
         ctx.policy,
         depth + 1,
@@ -941,7 +1471,7 @@ fn process_mime_entity(
 
     ctx.archive_members.push(ArchiveMemberReport {
         path: safe_att_name.clone(),
-        file_type: ident.file_type.clone(),
+        file_type: effective_file_type.to_string(),
         engine: child_report.engine.clone(),
         outcome: child_report.outcome,
         sanitised_count: child_report.sanitisation_items.len(),
@@ -986,11 +1516,12 @@ fn process_mime_entity(
                 disposition.as_str()
             };
 
-            set_or_replace_header(
-                &mut kept_headers,
-                "Content-Type",
-                format!("{final_mime}; name=\"{final_att_name}\""),
-            );
+            let ct_val = if is_html_or_svg {
+                format!("{final_mime}; charset=\"utf-8\"; name=\"{final_att_name}\"")
+            } else {
+                format!("{final_mime}; name=\"{final_att_name}\"")
+            };
+            set_or_replace_header(&mut kept_headers, "Content-Type", ct_val);
             set_or_replace_header(
                 &mut kept_headers,
                 "Content-Disposition",
@@ -1063,7 +1594,58 @@ fn process_mime_entity(
                 Err(())
             }
         }
-        CdrOutcome::Clean | CdrOutcome::Unsupported => {
+        CdrOutcome::Clean => {
+            if att_charset_transcoded {
+                ctx.collector.modified = true;
+                let final_att_bytes = child_bytes_opt.unwrap_or(decoded);
+                set_or_replace_header(
+                    &mut kept_headers,
+                    "Content-Type",
+                    format!("{content_type}; charset=\"utf-8\"; name=\"{safe_att_name}\""),
+                );
+                set_or_replace_header(
+                    &mut kept_headers,
+                    "Content-Transfer-Encoding",
+                    "base64".to_string(),
+                );
+                let encoded = encode_base64_wrapped(&final_att_bytes);
+                return Ok((serialize_message(&kept_headers, &encoded), true));
+            }
+            if entity_modified {
+                Ok((serialize_message(&kept_headers, parsed.body), true))
+            } else {
+                Ok((raw_entity.to_vec(), false))
+            }
+        }
+        CdrOutcome::Unsupported => {
+            // Never launder an Unsupported attachment into Clean or Sanitised.
+            if ctx.policy.archive.on_disallowed_member == PolicyAction::Disallow {
+                ctx.collector.record_issue(
+                    6003,
+                    "EML-ATTACH",
+                    "email.attachments",
+                    format!("{location_prefix}/{safe_att_name}"),
+                    format!(
+                        "Email blocked because attachment '{safe_att_name}' ({effective_file_type}) is an unsupported format"
+                    ),
+                    "high",
+                    ProcessingResultCode::UnsupportedFileType,
+                );
+                return Err(());
+            }
+            ctx.has_unsupported = true;
+            ctx.collector.content_items.push(make_item(
+                9006,
+                "SYS-UNSUPPORTED",
+                "sys.filetype",
+                format!("{location_prefix}/{safe_att_name}"),
+                format!(
+                    "Unsupported email attachment '{safe_att_name}' ({effective_file_type}) cannot be disarmed"
+                ),
+                "medium",
+                "unsupported",
+                1,
+            ));
             if entity_modified {
                 Ok((serialize_message(&kept_headers, parsed.body), true))
             } else {
@@ -1129,16 +1711,18 @@ pub(crate) fn protect_eml(
         );
     }
 
-    let result = {
+    let (result, has_unsupported) = {
         let mut ctx = MimeContext {
             policy,
             nested_archives,
             started,
             total_parts: 0,
+            has_unsupported: false,
             collector: &mut collector,
             archive_members: &mut archive_members,
         };
-        process_mime_entity(bytes, "eml", true, depth, &mut ctx)
+        let res = process_mime_entity(bytes, "eml", true, depth, &mut ctx);
+        (res, ctx.has_unsupported)
     };
 
     match result {
@@ -1186,7 +1770,15 @@ pub(crate) fn protect_eml(
                 );
             }
 
-            let (outcome, final_bytes, sanitized_sha256) = if modified || collector.modified {
+            let (outcome, final_bytes, sanitized_sha256) = if has_unsupported {
+                let final_b = if modified || collector.modified {
+                    rebuilt_bytes
+                } else {
+                    bytes.to_vec()
+                };
+                let sha = sha256_hex(&final_b);
+                (CdrOutcome::Unsupported, final_b, sha)
+            } else if modified || collector.modified {
                 let sha = sha256_hex(&rebuilt_bytes);
                 (CdrOutcome::Sanitised, rebuilt_bytes, sha)
             } else {

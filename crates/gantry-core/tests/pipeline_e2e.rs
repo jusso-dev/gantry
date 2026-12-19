@@ -25,6 +25,10 @@ fn setup_engine() -> (tempfile::TempDir, GantryEngine) {
         ClassificationEngine::default(),
     )
     .expect("storage");
+    storage
+        .db
+        .seed_default_admin("test-admin-pw", storage.markings.restricted())
+        .expect("seed admin");
     let engine = GantryEngine::with_defaults(storage);
     engine.bootstrap().expect("bootstrap");
     (dir, engine)
@@ -750,42 +754,48 @@ async fn e2e_bootstrap_preserves_overrides_external_worker_and_housekeeping() {
     let worker_queue = engine.external_queue();
     let worker_fs = engine.filestore().clone();
     let worker_handle = tokio::spawn(async move {
-        let task = worker_queue
+        let mut handled = 0usize;
+        while let Some(task) = worker_queue
             .poll_task("ExternalDemo", Duration::from_secs(5))
             .await
-            .expect("external task polled");
-        let blob = worker_fs
-            .get(&task.sha256)
-            .await
-            .unwrap()
-            .expect("blob downloadable");
-        assert!(!blob.is_empty());
+        {
+            let blob = worker_fs
+                .get(&task.sha256)
+                .await
+                .unwrap()
+                .expect("blob downloadable");
+            assert!(!blob.is_empty());
 
-        let mut sec = ResultSection::new("External Worker Finding");
-        sec.heuristic = Some(SectionHeuristic {
-            heur_id: "EXT-DEMO-1".to_string(),
-            name: "External Detection".to_string(),
-            score: 400,
-            signatures: BTreeMap::new(),
-            attack_ids: vec!["T1059".to_string()],
-            description: Some("Flagged by external worker".to_string()),
-        });
+            let mut sec = ResultSection::new("External Worker Finding");
+            sec.heuristic = Some(SectionHeuristic {
+                heur_id: "EXT-DEMO-1".to_string(),
+                name: "External Detection".to_string(),
+                score: 400,
+                signatures: BTreeMap::new(),
+                attack_ids: vec!["T1059".to_string()],
+                description: Some("Flagged by external worker".to_string()),
+            });
 
-        worker_queue
-            .complete_task(ExternalTaskResult {
-                task_id: task.task_id,
-                service_name: "ExternalDemo".to_string(),
-                service_version: Some("1.0.0".to_string()),
-                service_tool_version: Some("ext-v1".to_string()),
-                classification: None,
-                sections: vec![sec],
-                extracted: Vec::new(),
-                supplementary: Vec::new(),
-                drop_file: false,
-                temp_submission_data: BTreeMap::new(),
-                error: None,
-            })
-            .unwrap();
+            worker_queue
+                .complete_task(ExternalTaskResult {
+                    task_id: task.task_id,
+                    service_name: "ExternalDemo".to_string(),
+                    service_version: Some("1.0.0".to_string()),
+                    service_tool_version: Some("ext-v1".to_string()),
+                    classification: None,
+                    sections: vec![sec],
+                    extracted: Vec::new(),
+                    supplementary: Vec::new(),
+                    drop_file: false,
+                    temp_submission_data: BTreeMap::new(),
+                    error: None,
+                })
+                .unwrap();
+            handled += 1;
+            if handled >= 2 {
+                break;
+            }
+        }
     });
 
     let sub = engine
@@ -797,7 +807,6 @@ async fn e2e_bootstrap_preserves_overrides_external_worker_and_housekeeping() {
         )
         .await
         .unwrap();
-    worker_handle.await.unwrap();
     assert!(sub.max_score >= 400);
 
     // 3. Submit by hash & Resubmit
@@ -818,6 +827,7 @@ async fn e2e_bootstrap_preserves_overrides_external_worker_and_housekeeping() {
         .await
         .unwrap();
     assert_eq!(resub_done.state, SubmissionState::Completed);
+    worker_handle.abort();
 
     // 4. Housekeeping expiry purge & Heartbeat broadcast
     let mut expired_sub = resub_done.clone();

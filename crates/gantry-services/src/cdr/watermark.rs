@@ -7,8 +7,8 @@ use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 const MAX_WATERMARK_LABEL_CHARS: usize = 96;
 const DEFAULT_WATERMARK_LABEL: &str = "Sanitized by Gantry CDR";
 const MAX_WATERMARK_IMAGE_DIM: u32 = 16_384;
-const MAX_WATERMARK_IMAGE_PIXELS: u64 = 64_000_000;
-const MAX_WATERMARK_IMAGE_ALLOC: u64 = 256 * 1024 * 1024;
+const MAX_WATERMARK_IMAGE_PIXELS: u64 = 16_000_000;
+const MAX_WATERMARK_IMAGE_ALLOC: u64 = 64 * 1024 * 1024;
 const WATERMARK_FONT_RESOURCE_NAME: &str = "GantryWmF1";
 
 /// Sanitize a watermark provenance label to printable ASCII (`0x20..=0x7E`),
@@ -427,7 +427,7 @@ pub fn apply_image_watermark(img_bytes: &[u8], mime: &str, label: &str) -> Resul
         bail!("Image dimensions {w}x{h} exceed watermark safety limits");
     }
 
-    let mut rgba = dyn_img.to_rgba8();
+    let mut rgba = dyn_img.into_rgba8();
     let clean_label = sanitize_watermark_label(label);
 
     let scale: u32 = if w >= 800 && h >= 400 { 2 } else { 1 };
@@ -501,19 +501,19 @@ pub fn apply_image_watermark(img_bytes: &[u8], mime: &str, label: &str) -> Resul
                 .map_err(|e| anyhow!("Failed to encode watermarked PNG: {e}"))?;
         }
         "image/jpeg" | "image/jpg" => {
-            let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
+            let rgb = DynamicImage::ImageRgba8(rgba).into_rgb8();
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
             enc.encode_image(&rgb)
                 .map_err(|e| anyhow!("Failed to encode watermarked JPEG: {e}"))?;
         }
         "image/gif" => {
-            let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+            let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut out, 30);
             enc.encode_frame(Frame::new(rgba))
                 .map_err(|e| anyhow!("Failed to encode watermarked GIF: {e}"))?;
         }
         "image/bmp" => {
             DynamicImage::ImageRgba8(rgba)
-                .to_rgb8()
+                .into_rgb8()
                 .write_to(&mut out, ImageFormat::Bmp)
                 .map_err(|e| anyhow!("Failed to encode watermarked BMP: {e}"))?;
         }

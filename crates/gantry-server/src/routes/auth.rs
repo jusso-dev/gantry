@@ -1,5 +1,8 @@
-use axum::extract::{Path, State};
-use axum::http::header::{COOKIE, SET_COOKIE};
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
+use axum::http::header::{CACHE_CONTROL, COOKIE, PRAGMA, SET_COOKIE};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -10,11 +13,37 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{extract_session_cookie, AuthUser, SESSION_COOKIE_NAME};
+use crate::auth::{extract_session_cookie, AuthUser, CallerAuth, SESSION_COOKIE_NAME};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::routes::system::{build_classification_payload, build_system_config};
 use crate::state::AppState;
+
+const MAX_USERNAME_BYTES: usize = 256;
+const MAX_PASSWORD_BYTES: usize = 1024;
+const MAX_API_KEY_NAME_BYTES: usize = 128;
+
+/// Optional peer IP extracted from `ConnectInfo<SocketAddr>` when available (falls back cleanly
+/// to `None` in `tower::ServiceExt::oneshot` unit tests).
+pub struct MaybePeerIp(pub Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybePeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        Ok(MaybePeerIp(ip))
+    }
+}
+
+fn attach_no_store_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+}
 
 /// `GET /api/v4/user/whoami`
 pub async fn whoami(
@@ -73,6 +102,7 @@ fn request_is_https(headers: &HeaderMap, state: &AppState) -> bool {
 /// `POST /api/v4/auth/login`
 pub async fn login(
     State(state): State<AppState>,
+    MaybePeerIp(peer_ip): MaybePeerIp,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
@@ -82,11 +112,36 @@ pub async fn login(
             "Username and password are required".to_string(),
         ));
     }
+    if username.len() > MAX_USERNAME_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "Username exceeds maximum allowed length of {MAX_USERNAME_BYTES} bytes"
+        )));
+    }
+    if req.password.len() > MAX_PASSWORD_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "Password exceeds maximum allowed length of {MAX_PASSWORD_BYTES} bytes"
+        )));
+    }
+    if req.totp_code.as_deref().is_some_and(|c| c.len() > 32)
+        || req.recovery_code.as_deref().is_some_and(|c| c.len() > 64)
+    {
+        return Err(ApiError::BadRequest(
+            "MFA verification code exceeds maximum allowed length".to_string(),
+        ));
+    }
 
-    let rate_key = username.to_ascii_lowercase();
-    // Council H2: atomically consume an attempt slot BEFORE Argon2/MFA verification so
-    // parallel request bursts cannot bypass the brute-force window.
-    if !state.try_consume_login_attempt(&rate_key, 15) {
+    let peer_tag = peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "local".to_string());
+    let norm_user = username.to_ascii_lowercase();
+    // Separate namespaces (`login_ip:`, `login:`, `mfa_login:`) and per-(IP, username) keys
+    // prevent third-party lockout of legitimate account owners and bucket namespace collisions.
+    let ip_rate_key = format!("login_ip:{peer_tag}");
+    let pair_rate_key = format!("login:{peer_tag}:{norm_user}");
+
+    if !state.try_consume_login_attempt(&ip_rate_key, 60)
+        || !state.try_consume_login_attempt(&pair_rate_key, 15)
+    {
         let _ = state.db().append_audit_log(
             username,
             "auth.login",
@@ -106,11 +161,18 @@ pub async fn login(
         .unwrap_or_else(|| DUMMY_ARGON2_HASH.to_string());
     let candidate_pw = req.password.clone();
 
-    let pw_ok = tokio::task::spawn_blocking(move || verify_password(&candidate_pw, &stored_hash))
-        .await
-        .unwrap_or(false);
+    let pw_ok = {
+        let _argon_permit = state.argon2_semaphore.try_acquire().map_err(|_| {
+            ApiError::TooManyRequests(
+                "Authentication service is busy; please retry shortly".to_string(),
+            )
+        })?;
+        tokio::task::spawn_blocking(move || verify_password(&candidate_pw, &stored_hash))
+            .await
+            .unwrap_or(false)
+    };
 
-    let Some(mut user) = user_opt else {
+    let Some(user) = user_opt else {
         let _ = state.db().append_audit_log(
             username,
             "auth.login",
@@ -136,10 +198,7 @@ pub async fn login(
         ));
     }
 
-    // Enforce TOTP MFA / single-use recovery code when enabled on the account (Council H2 & C1:
-    // prompt cleanly with `{ mfa_required: true }` when no code is sent yet, without burning a
-    // brute-force strike; enforce strict 5-attempt MFA bucket + atomic replay guard when a code
-    // is submitted).
+    // Enforce TOTP MFA / single-use recovery code when enabled on the account.
     if let Some(mfa) = state.db().get_user_mfa(&user.username)? {
         if mfa.enabled {
             let supplied_totp = req
@@ -154,7 +213,7 @@ pub async fn login(
                 .filter(|s| !s.is_empty());
 
             if supplied_totp.is_none() && supplied_recovery.is_none() {
-                state.clear_login_failures(&rate_key);
+                state.clear_login_failures(&pair_rate_key);
                 let _ = state.db().append_audit_log(
                     &user.username,
                     "auth.login",
@@ -167,10 +226,12 @@ pub async fn login(
                     json!({ "mfa_required": true }),
                     "Multi-factor authentication required: enter a 6-digit TOTP code or recovery code",
                 );
-                return Ok((StatusCode::UNAUTHORIZED, Json(envelope)).into_response());
+                let mut resp = (StatusCode::UNAUTHORIZED, Json(envelope)).into_response();
+                attach_no_store_headers(&mut resp);
+                return Ok(resp);
             }
 
-            let mfa_rate_key = format!("mfa:{rate_key}");
+            let mfa_rate_key = format!("mfa_login:{peer_tag}:{norm_user}");
             if !state.try_consume_login_attempt(&mfa_rate_key, 5) {
                 let _ = state.db().append_audit_log(
                     &user.username,
@@ -219,34 +280,57 @@ pub async fn login(
         }
     }
 
-    state.clear_login_failures(&rate_key);
+    // Re-fetch and verify the user is still active and credentials did not rotate concurrently
+    // during Argon2id/MFA verification so an in-flight login cannot mint a session post-revocation.
+    let Some(fresh_user) = state.db().get_user(&user.username)? else {
+        return Err(ApiError::Unauthorized(
+            "Invalid username or password".to_string(),
+        ));
+    };
+    if !fresh_user.is_active || fresh_user.password_hash != user.password_hash {
+        let _ = state.db().append_audit_log(
+            &fresh_user.username,
+            "auth.login",
+            &fresh_user.username,
+            "failure",
+            json!({ "reason": "account_changed_during_login" }),
+        );
+        return Err(ApiError::Unauthorized(
+            "Invalid username or password".to_string(),
+        ));
+    }
+
+    state.clear_login_failures(&pair_rate_key);
 
     let session = state
         .db()
-        .create_session(&user.username, state.session_duration_secs)?;
-    user.last_login = Some(Utc::now());
-    let _ = state.db().put_user(&user);
+        .create_session(&fresh_user.username, state.session_duration_secs)?;
+    // Atomically update ONLY `last_login` (never full-row `put_user` with a stale snapshot).
+    let _ = state
+        .db()
+        .update_user_last_login(&fresh_user.username, Utc::now());
     let _ = state.db().append_audit_log(
-        &user.username,
+        &fresh_user.username,
         "auth.login",
-        &user.username,
+        &fresh_user.username,
         "success",
-        json!({ "is_admin": user.is_admin }),
+        json!({ "is_admin": fresh_user.is_admin }),
     );
 
-    let privileges: Vec<&str> = if user.is_admin {
+    let privileges: Vec<&str> = if fresh_user.is_admin {
         vec!["R", "W", "E", "C"]
     } else {
         vec!["R", "W"]
     };
 
     let body = ApiJson::ok(json!({
-        "username": user.username,
+        "username": fresh_user.username,
         "privileges": privileges,
         "session_duration": state.session_duration_secs,
     }));
 
     let mut resp = body.into_response();
+    attach_no_store_headers(&mut resp);
     let secure_attr = if request_is_https(&headers, &state) {
         "; Secure"
     } else {
@@ -284,6 +368,7 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
     }
 
     let mut resp = ApiJson::ok(json!({ "success": true })).into_response();
+    attach_no_store_headers(&mut resp);
     let secure_attr = if request_is_https(&headers, &state) {
         "; Secure"
     } else {
@@ -304,24 +389,64 @@ pub struct CreateApiKeyRequest {
     pub acl: Vec<String>,
 }
 
+fn normalize_requested_acls(raw_acls: Vec<String>) -> ApiResult<Vec<String>> {
+    if raw_acls.is_empty() {
+        return Ok(vec!["R".to_string(), "W".to_string()]);
+    }
+    let mut normalized = Vec::with_capacity(raw_acls.len());
+    for entry in raw_acls {
+        let upper = entry.trim().to_ascii_uppercase();
+        if !matches!(upper.as_str(), "R" | "W" | "E" | "C") {
+            return Err(ApiError::BadRequest(format!(
+                "Invalid API key ACL '{entry}'; expected one of: R, W, E, C"
+            )));
+        }
+        if !normalized.contains(&upper) {
+            normalized.push(upper);
+        }
+    }
+    Ok(normalized)
+}
+
 /// `POST /api/v4/auth/apikey`
 pub async fn create_apikey(
     State(state): State<AppState>,
-    AuthUser(mut user): AuthUser,
+    caller: CallerAuth,
     Json(req): Json<CreateApiKeyRequest>,
-) -> ApiResult<ApiJson<Value>> {
+) -> ApiResult<Response> {
     let name = req.name.trim();
     if name.is_empty() {
         return Err(ApiError::BadRequest(
             "API key name cannot be empty".to_string(),
         ));
     }
+    if name.len() > MAX_API_KEY_NAME_BYTES || name.chars().any(|c| c.is_control()) {
+        return Err(ApiError::BadRequest(format!(
+            "API key name must be at most {MAX_API_KEY_NAME_BYTES} bytes without control characters"
+        )));
+    }
 
-    let acl = if req.acl.is_empty() {
-        vec!["R".to_string(), "W".to_string()]
-    } else {
-        req.acl
-    };
+    let acl = normalize_requested_acls(req.acl)?;
+
+    // Prevent ACL escalation:
+    // 1. Extended/admin ACLs (`E` / `C`) require an effective administrator.
+    let requests_extended = acl.iter().any(|a| a == "E" || a == "C");
+    if requests_extended && !caller.is_effective_admin() {
+        return Err(ApiError::Forbidden(
+            "Administrator privileges with extended ('E') ACL are required to mint E/C API keys"
+                .to_string(),
+        ));
+    }
+    // 2. An API-key caller may ONLY mint keys whose ACLs are a subset of its own ACLs.
+    if caller.is_api_key() {
+        for req_acl in &acl {
+            if !caller.allows_acl(req_acl) {
+                return Err(ApiError::Forbidden(format!(
+                    "API key lacks required '{req_acl}' ACL to mint a key with that permission"
+                )));
+            }
+        }
+    }
 
     let mut random_bytes = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut random_bytes);
@@ -336,36 +461,74 @@ pub async fn create_apikey(
         expiry_ts: None,
     };
 
-    user.api_keys.insert(name.to_string(), record);
-    state.db().put_user(&user)?;
+    // Atomic transactional insertion conditioned on the user still existing and being active
+    // (never overwrites with a stale full-User snapshot via `put_user`).
+    let added = state
+        .db()
+        .add_user_api_key(&caller.user.username, name, record)?;
+    if !added {
+        return Err(ApiError::Unauthorized(
+            "Account is no longer active".to_string(),
+        ));
+    }
+
     let _ = state.db().append_audit_log(
-        &user.username,
+        &caller.user.username,
         "auth.apikey.create",
         name,
         "success",
         json!({ "acl": acl }),
     );
 
-    ok(json!({
+    let mut resp = ApiJson::ok(json!({
         "apikey": raw_key,
         "name": name,
         "acl": acl,
     }))
+    .into_response();
+    attach_no_store_headers(&mut resp);
+    Ok(resp)
 }
 
 /// `DELETE /api/v4/auth/apikey/{name}`
 pub async fn delete_apikey(
     State(state): State<AppState>,
-    AuthUser(mut user): AuthUser,
+    caller: CallerAuth,
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    let removed = user.api_keys.remove(&name).is_some();
+    // Enforce ACL dominance when revoking keys via an API key: a low-privilege W or R/W key
+    // cannot revoke higher-privilege E/C or R keys on the same account.
+    if caller.is_api_key() && !caller.allows_acl("E") {
+        let fresh_user = state
+            .db()
+            .get_user(&caller.user.username)?
+            .ok_or_else(|| ApiError::Unauthorized("Account is no longer active".to_string()))?;
+        if !fresh_user.is_active {
+            return Err(ApiError::Unauthorized(
+                "Account is no longer active".to_string(),
+            ));
+        }
+        if let Some(target_key) = fresh_user.api_keys.get(&name) {
+            let dominates = target_key
+                .acl
+                .iter()
+                .all(|target_acl| caller.allows_acl(target_acl));
+            if !dominates {
+                return Err(ApiError::Forbidden(
+                    "Insufficient API key ACL to revoke a higher-privilege API key".to_string(),
+                ));
+            }
+        }
+    }
+
+    let removed = state
+        .db()
+        .remove_user_api_key(&caller.user.username, &name)?;
     if !removed {
         return Err(ApiError::NotFound(format!("API key '{name}' not found")));
     }
-    state.db().put_user(&user)?;
     let _ = state.db().append_audit_log(
-        &user.username,
+        &caller.user.username,
         "auth.apikey.delete",
         &name,
         "success",

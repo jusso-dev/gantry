@@ -19,8 +19,9 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
 
     /// Bootstrap password for the default `admin` account (used only on first seed).
-    #[arg(long, env = "GANTRY_ADMIN_PASSWORD", default_value = "gantry-admin")]
-    pub admin_password: String,
+    /// Must be provided when binding a non-loopback address on a new datastore.
+    #[arg(long, env = "GANTRY_ADMIN_PASSWORD")]
+    pub admin_password: Option<String>,
 
     /// Disable authentication checks and auto-authenticate every request as `admin`
     /// (intended for single-user local lab mode).
@@ -67,7 +68,7 @@ pub struct ServerConfig {
 
     /// Isolate CDR document parsing & reconstruction in a resource-limited child process
     /// (`gantry --cdr-worker`).
-    #[arg(long, env = "GANTRY_CDR_SANDBOX", default_value_t = false)]
+    #[arg(long, env = "GANTRY_CDR_SANDBOX", default_value_t = true)]
     pub cdr_sandbox: bool,
 
     /// Allow unauthenticated scraping of Prometheus `/metrics` (default `false`: admin-only).

@@ -47,18 +47,30 @@ fn fnv_update(h: u32, b: u8) -> u32 {
     h.wrapping_mul(HASH_PRIME) ^ (b as u32)
 }
 
-fn compute_at_blocksize(data: &[u8], blocksize: u32) -> (String, String) {
+fn compute_at_blocksize_with_histogram(
+    data: &[u8],
+    blocksize: u32,
+    record_histogram: bool,
+) -> (String, String, [u32; 32]) {
     let mut rh = RollingHash::new();
     let mut h1 = HASH_INIT;
     let mut h2 = HASH_INIT;
     let mut out1 = Vec::with_capacity(SPAMSUM_LENGTH);
     let mut out2 = Vec::with_capacity(SPAMSUM_LENGTH);
     let bs2 = blocksize.saturating_mul(2);
+    let mut level_triggers = [0u32; 32];
 
     for &b in data {
         h1 = fnv_update(h1, b);
         h2 = fnv_update(h2, b);
         let r = rh.update(b);
+
+        if record_histogram && (r % MIN_BLOCKSIZE) == (MIN_BLOCKSIZE - 1) {
+            // Because u32::MAX % 3 == 0, r % 3 == 2 guarantees r < u32::MAX so r + 1 never overflows.
+            // A rolling hash triggers blocksize = 3 << k iff r % 3 == 2 and (r + 1).trailing_zeros() >= k.
+            let max_k = (r + 1).trailing_zeros().min(31) as usize;
+            level_triggers[max_k] = level_triggers[max_k].saturating_add(1);
+        }
 
         if (r % blocksize) == (blocksize - 1) {
             if out1.len() < SPAMSUM_LENGTH - 1 {
@@ -80,33 +92,64 @@ fn compute_at_blocksize(data: &[u8], blocksize: u32) -> (String, String) {
     (
         String::from_utf8(out1).unwrap_or_default(),
         String::from_utf8(out2).unwrap_or_default(),
+        level_triggers,
     )
 }
 
 /// Compute an ssdeep-compatible CTPH fuzzy hash (`blocksize:hash1:hash2`) in pure Rust.
+///
+/// Uses a trigger-level histogram on the first pass so degenerate zero-filled or constant-byte
+/// inputs complete in a single pass and any blocksize halving completes in at most two passes.
 pub fn compute_ssdeep(data: &[u8]) -> String {
     if data.is_empty() {
         return "3::".to_string();
     }
 
-    // Select initial blocksize = MIN_BLOCKSIZE * 2^n such that blocksize * SPAMSUM_LENGTH >= len
+    // Select initial blocksize = MIN_BLOCKSIZE * 2^init_k such that blocksize * SPAMSUM_LENGTH >= len
     let len = data.len() as u64;
+    let mut init_k: u32 = 0;
     let mut blocksize = MIN_BLOCKSIZE;
     while (blocksize as u64) * (SPAMSUM_LENGTH as u64) < len {
         match blocksize.checked_mul(2) {
-            Some(next) => blocksize = next,
+            Some(next) => {
+                blocksize = next;
+                init_k += 1;
+            }
             None => break,
         }
     }
 
-    // Halve blocksize until hash1 reaches at least SPAMSUM_LENGTH / 2 chars or hits MIN_BLOCKSIZE
-    loop {
-        let (h1, h2) = compute_at_blocksize(data, blocksize);
-        if blocksize <= MIN_BLOCKSIZE || h1.len() >= SPAMSUM_LENGTH / 2 {
-            return format!("{blocksize}:{h1}:{h2}");
-        }
-        blocksize /= 2;
+    // Pass 1: compute at initial blocksize while recording exact trigger counts for all smaller
+    // candidate blocksizes (MIN_BLOCKSIZE << k).
+    let (h1, h2, level_triggers) = compute_at_blocksize_with_histogram(data, blocksize, true);
+    if blocksize <= MIN_BLOCKSIZE || h1.len() >= SPAMSUM_LENGTH / 2 {
+        return format!("{blocksize}:{h1}:{h2}");
     }
+
+    // Compute exact trigger counts via suffix sum over k = 31..=0.
+    // Because one trailing character is always appended for non-empty data,
+    // h1.len() >= SPAMSUM_LENGTH / 2 iff trigger_count >= (SPAMSUM_LENGTH / 2) - 1.
+    let min_triggers = (SPAMSUM_LENGTH / 2 - 1) as u32;
+    let mut cumulative: u32 = 0;
+    let mut best_k: Option<u32> = None;
+    for k in (0..32usize).rev() {
+        cumulative = cumulative.saturating_add(level_triggers[k]);
+        if (k as u32) < init_k && best_k.is_none() && cumulative >= min_triggers {
+            best_k = Some(k as u32);
+        }
+    }
+
+    // If zero triggers occurred even at MIN_BLOCKSIZE (e.g., all-zero input), the FNV digest is
+    // identical across all blocksizes so no second pass is needed.
+    if cumulative == 0 {
+        return format!("{MIN_BLOCKSIZE}:{h1}:{h2}");
+    }
+
+    // Pass 2 (bounded to at most one extra pass): jump directly to the exact target blocksize.
+    let target_blocksize = MIN_BLOCKSIZE << best_k.unwrap_or(0);
+    let (final_h1, final_h2, _) =
+        compute_at_blocksize_with_histogram(data, target_blocksize, false);
+    format!("{target_blocksize}:{final_h1}:{final_h2}")
 }
 
 /// Collapse runs of >3 identical characters (standard ssdeep normalization before scoring).
@@ -249,5 +292,21 @@ mod tests {
             "similar blobs should have high ssdeep similarity: {ha} vs {hb}"
         );
         assert_eq!(ssdeep_compare(&ha, &hc), 0);
+    }
+
+    #[test]
+    fn ssdeep_handles_zero_and_constant_inputs_without_multipass_amplification() {
+        let zeros = vec![0u8; 256 * 1024];
+        let hz = compute_ssdeep(&zeros);
+        let parts: Vec<&str> = hz.split(':').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "3");
+        assert_eq!(parts[1].len(), 1);
+        assert_eq!(parts[1], parts[2]);
+
+        let const_a = vec![b'A'; 256 * 1024];
+        let ha = compute_ssdeep(&const_a);
+        assert_eq!(ha.split(':').count(), 3);
+        assert_eq!(ssdeep_compare(&ha, &ha), 100);
     }
 }

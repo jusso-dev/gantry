@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use flate2::read::GzDecoder;
-use gantry_identify::identify_bytes_with_name;
+use gantry_identify::{identify_bytes_with_name, open_zip_validated};
 use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 use regex::Regex;
 use serde::Serialize;
@@ -23,8 +23,18 @@ const SERVICE_VERSION: &str = "0.1.0";
 const DEFAULT_MAX_EXTRACTED: usize = 50;
 /// Maximum individual extracted file size (25 MiB) to guard against archive bombs.
 const MAX_MEMBER_SIZE: usize = 25 * 1024 * 1024;
-/// Maximum aggregate extracted bytes per container (100 MiB).
+/// Maximum aggregate extracted / decompressed bytes per container (100 MiB).
 const MAX_TOTAL_EXTRACTED: usize = 100 * 1024 * 1024;
+/// Maximum total archive entries inspected per container to prevent O(entries) CPU/memory DoS.
+const MAX_INSPECTED_ENTRIES: usize = 1024;
+/// Maximum summary rows and `file.name.extracted` tags recorded per container.
+const MAX_SUMMARY_ROWS: usize = 200;
+/// Maximum number of candidate passwords tried against encrypted archives.
+const MAX_PASSWORDS: usize = 32;
+/// Maximum byte length of a single candidate password.
+const MAX_PASSWORD_BYTES: usize = 256;
+/// Maximum cumulative decryption attempts across all encrypted entries in a single archive.
+const MAX_DECRYPT_ATTEMPTS: usize = 128;
 /// Compression ratio threshold above which large expansions are treated as archive bombs.
 const MAX_COMPRESSION_RATIO: f64 = 100.0;
 /// Minimum expanded size before ratio check triggers an archive bomb heuristic (1 MiB).
@@ -54,14 +64,40 @@ struct MemberRow {
 struct ExtractState {
     rows: Vec<MemberRow>,
     total_extracted_bytes: usize,
+    total_decompressed_bytes: usize,
     extracted_count: usize,
     encrypted_detected: bool,
     password_used: Option<String>,
     bomb_detected: bool,
     bomb_details: Vec<String>,
+    malformed_warnings: Vec<String>,
     executables_found: Vec<String>,
     path_traversals: Vec<String>,
     container_format: String,
+}
+
+impl ExtractState {
+    fn push_row(&mut self, row: MemberRow) {
+        if self.rows.len() < MAX_SUMMARY_ROWS {
+            self.rows.push(row);
+        }
+    }
+
+    fn remaining_decompression_budget(&self) -> usize {
+        MAX_TOTAL_EXTRACTED.saturating_sub(self.total_decompressed_bytes)
+    }
+
+    fn charge_decompressed(&mut self, bytes: usize) {
+        self.total_decompressed_bytes = self.total_decompressed_bytes.saturating_add(bytes);
+    }
+}
+
+struct ExtractParams {
+    file_name: String,
+    file_type: String,
+    max_extracted: usize,
+    can_extract_more: bool,
+    passwords: Vec<String>,
 }
 
 /// Extract-stage service unpacking ZIP, GZIP, TAR, TAR.GZ archives and embedded Base64/PE payloads.
@@ -116,22 +152,37 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 fn collect_passwords(req: &ServiceRequest) -> Vec<String> {
-    let mut pwds = Vec::new();
-    if let Some(p) = req.param_str("password").filter(|s| !s.is_empty()) {
-        pwds.push(p.to_string());
+    let mut pwds = Vec::with_capacity(MAX_PASSWORDS);
+    let mut seen: HashSet<String> = HashSet::with_capacity(MAX_PASSWORDS);
+
+    let mut push_pwd = |s: &str| -> bool {
+        if pwds.len() >= MAX_PASSWORDS {
+            return false;
+        }
+        if s.is_empty() || s.len() > MAX_PASSWORD_BYTES {
+            return true;
+        }
+        if seen.insert(s.to_string()) {
+            pwds.push(s.to_string());
+        }
+        pwds.len() < MAX_PASSWORDS
+    };
+
+    if let Some(p) = req.param_str("password") {
+        let _ = push_pwd(p);
     }
     if let Some(arr) = req.temp_data.get("passwords").and_then(|v| v.as_array()) {
         for v in arr {
-            if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
-                if !pwds.iter().any(|x| x == s) {
-                    pwds.push(s.to_string());
+            if let Some(s) = v.as_str() {
+                if !push_pwd(s) {
+                    break;
                 }
             }
         }
     }
     for &p in DEFAULT_PASSWORDS {
-        if !pwds.iter().any(|x| x == p) {
-            pwds.push(p.to_string());
+        if !push_pwd(p) {
+            break;
         }
     }
     pwds
@@ -152,14 +203,13 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<(Ve
 fn record_extracted_member(
     state: &mut ExtractState,
     out: &mut ResultBuilder,
-    req: &ServiceRequest,
-    max_extracted: usize,
+    params: &ExtractParams,
     name: String,
     data: Vec<u8>,
     description: String,
 ) {
     if data.is_empty() {
-        state.rows.push(MemberRow {
+        state.push_row(MemberRow {
             name,
             size: 0,
             file_type: "empty".to_string(),
@@ -169,12 +219,12 @@ fn record_extracted_member(
         return;
     }
 
-    if state.extracted_count >= max_extracted {
-        state.rows.push(MemberRow {
+    if state.extracted_count >= params.max_extracted {
+        state.push_row(MemberRow {
             name,
             size: data.len(),
             file_type: "unknown".to_string(),
-            sha256: sha256_hex(&data),
+            sha256: String::new(),
             status: "skipped (max_extracted)".to_string(),
         });
         return;
@@ -186,11 +236,11 @@ fn record_extracted_member(
             "{name}: aggregate extracted size exceeds {} MiB safety limit",
             MAX_TOTAL_EXTRACTED / (1024 * 1024)
         ));
-        state.rows.push(MemberRow {
+        state.push_row(MemberRow {
             name,
             size: data.len(),
             file_type: "unknown".to_string(),
-            sha256: sha256_hex(&data),
+            sha256: String::new(),
             status: "blocked (total size limit)".to_string(),
         });
         return;
@@ -203,17 +253,17 @@ fn record_extracted_member(
             .push(format!("{name} ({})", ident.file_type));
     }
 
-    state.total_extracted_bytes += data.len();
+    state.total_extracted_bytes = state.total_extracted_bytes.saturating_add(data.len());
     state.extracted_count += 1;
 
-    let status = if req.can_extract_more() {
+    let status = if params.can_extract_more {
         out.add_extracted(name.clone(), data, description);
         "extracted".to_string()
     } else {
         "inspected (max_depth)".to_string()
     };
 
-    state.rows.push(MemberRow {
+    state.push_row(MemberRow {
         name,
         size: ident.size as usize,
         file_type: ident.file_type,
@@ -224,30 +274,61 @@ fn record_extracted_member(
 
 fn extract_zip(
     data: &[u8],
-    req: &ServiceRequest,
-    max_extracted: usize,
+    params: &ExtractParams,
     state: &mut ExtractState,
     out: &mut ResultBuilder,
 ) {
-    let cursor = Cursor::new(data);
-    let Ok(mut archive) = zip::ZipArchive::new(cursor) else {
-        return;
+    let mut archive = match open_zip_validated(data) {
+        Ok(a) => a,
+        Err(reason) => {
+            state.container_format = "ZIP".to_string();
+            state
+                .malformed_warnings
+                .push(format!("ZIP validation rejected archive: {reason}"));
+            return;
+        }
     };
     state.container_format = "ZIP".to_string();
-    let passwords = collect_passwords(req);
-    let count = archive.len();
+    let total_entries = archive.len();
+    let count = total_entries.min(MAX_INSPECTED_ENTRIES);
+    if total_entries > MAX_INSPECTED_ENTRIES {
+        state.malformed_warnings.push(format!(
+            "ZIP contains {total_entries} entries, exceeding inspection cap of {MAX_INSPECTED_ENTRIES}"
+        ));
+    }
+    let mut decrypt_attempts: usize = 0;
 
     for i in 0..count {
+        if state.bomb_detected
+            || state.extracted_count >= params.max_extracted
+            || state.remaining_decompression_budget() == 0
+        {
+            break;
+        }
+
         // Inspect header metadata first without decompressing
-        let (raw_name, is_dir, encrypted, unix_mode, declared_size, compressed_size) = {
+        let (
+            raw_name,
+            invalid_utf8_name,
+            is_dir,
+            encrypted,
+            unix_mode,
+            declared_size,
+            compressed_size,
+        ) = {
             let Ok(raw) = archive.by_index_raw(i) else {
+                state
+                    .malformed_warnings
+                    .push(format!("ZIP entry #{i} header could not be read"));
                 continue;
             };
-            let Ok(name) = raw.name() else {
-                continue;
+            let (name, invalid_name) = match raw.name() {
+                Ok(n) => (n.into_owned(), false),
+                Err(_) => (String::from_utf8_lossy(raw.name_raw()).into_owned(), true),
             };
             (
-                name.into_owned(),
+                name,
+                invalid_name,
                 raw.is_dir(),
                 raw.encrypted(),
                 raw.unix_mode(),
@@ -259,7 +340,7 @@ fn extract_zip(
         if (unix_mode.unwrap_or(0) & 0o170000) == 0o120000 {
             let (safe_name, _) = sanitize_member_name(&raw_name);
             state.path_traversals.push(format!("symlink:{raw_name}"));
-            state.rows.push(MemberRow {
+            state.push_row(MemberRow {
                 name: safe_name,
                 size: declared_size,
                 file_type: "unknown".to_string(),
@@ -277,6 +358,14 @@ fn extract_zip(
         if traversal {
             state.path_traversals.push(raw_name.clone());
         }
+        if invalid_utf8_name {
+            state
+                .path_traversals
+                .push(format!("non_utf8_name:{safe_name}"));
+            state.malformed_warnings.push(format!(
+                "ZIP entry #{i} had invalid/non-UTF-8 filename; decoded lossily as '{safe_name}'"
+            ));
+        }
 
         // Zip-bomb pre-check on declared header sizes
         let declared_ratio = declared_size as f64 / compressed_size as f64;
@@ -287,53 +376,66 @@ fn extract_zip(
             state.bomb_details.push(format!(
                 "{safe_name}: declared {declared_size} bytes from {compressed_size} compressed ({declared_ratio:.1}x)"
             ));
-            state.rows.push(MemberRow {
+            state.push_row(MemberRow {
                 name: safe_name,
                 size: declared_size,
                 file_type: "unknown".to_string(),
                 sha256: String::new(),
                 status: "blocked (archive bomb)".to_string(),
             });
-            continue;
+            break;
         }
 
-        if state.extracted_count >= max_extracted {
-            state.rows.push(MemberRow {
-                name: safe_name,
-                size: declared_size,
-                file_type: "unknown".to_string(),
-                sha256: String::new(),
-                status: "skipped (max_extracted)".to_string(),
-            });
-            continue;
+        let remaining_budget = state.remaining_decompression_budget();
+        if remaining_budget == 0 {
+            state.bomb_detected = true;
+            state.bomb_details.push(format!(
+                "{safe_name}: cumulative decompression budget ({} MiB) exhausted",
+                MAX_TOTAL_EXTRACTED / (1024 * 1024)
+            ));
+            break;
         }
+        let read_limit = MAX_MEMBER_SIZE.min(remaining_budget);
 
         let read_result: Option<Result<(Vec<u8>, bool), String>> = if encrypted {
             state.encrypted_detected = true;
             let mut decrypted = None;
-            for pwd in &passwords {
+            for pwd in &params.passwords {
+                if decrypt_attempts >= MAX_DECRYPT_ATTEMPTS
+                    || state.remaining_decompression_budget() == 0
+                {
+                    break;
+                }
+                decrypt_attempts += 1;
+                let attempt_limit = MAX_MEMBER_SIZE.min(state.remaining_decompression_budget());
+                if attempt_limit == 0 {
+                    break;
+                }
                 match archive.by_index_decrypt(i, pwd.as_bytes()) {
-                    Ok(mut file) => {
-                        match read_bounded(&mut file, MAX_MEMBER_SIZE) {
-                            Ok(pair) => {
-                                state.password_used = Some(pwd.clone());
-                                decrypted = Some(Ok(pair));
-                                break;
-                            }
-                            Err(_) => {
-                                // Wrong ZipCrypto password often surfaces during deflate CRC/read
-                                continue;
-                            }
+                    Ok(mut file) => match read_bounded(&mut file, attempt_limit) {
+                        Ok((buf, exceeded)) => {
+                            state.charge_decompressed(buf.len());
+                            state.password_used = Some(pwd.clone());
+                            decrypted = Some(Ok((buf, exceeded)));
+                            break;
                         }
-                    }
+                        Err(_) => {
+                            // Wrong ZipCrypto password often surfaces during deflate CRC/read;
+                            // charge nominal attempt overhead to bound total work.
+                            continue;
+                        }
+                    },
                     Err(_) => continue,
                 }
             }
             decrypted.or_else(|| Some(Err("encrypted (password unknown)".to_string())))
         } else {
             match archive.by_index(i) {
-                Ok(mut file) => match read_bounded(&mut file, MAX_MEMBER_SIZE) {
-                    Ok(pair) => Some(Ok(pair)),
+                Ok(mut file) => match read_bounded(&mut file, read_limit) {
+                    Ok((buf, exceeded)) => {
+                        state.charge_decompressed(buf.len());
+                        Some(Ok((buf, exceeded)))
+                    }
                     Err(e) => Some(Err(format!("decompression error: {e}"))),
                 },
                 Err(e) => {
@@ -360,28 +462,23 @@ fn extract_zip(
                         "{safe_name}: expanded >= {} bytes ({actual_ratio:.1}x ratio)",
                         member_bytes.len()
                     ));
-                    state.rows.push(MemberRow {
+                    state.push_row(MemberRow {
                         name: safe_name,
                         size: member_bytes.len(),
                         file_type: "unknown".to_string(),
                         sha256: String::new(),
                         status: "blocked (archive bomb)".to_string(),
                     });
-                    continue;
+                    break;
                 }
-                let desc = format!("Extracted from ZIP archive ({})", req.file_name);
-                record_extracted_member(
-                    state,
-                    out,
-                    req,
-                    max_extracted,
-                    safe_name,
-                    member_bytes,
-                    desc,
-                );
+                let desc = format!("Extracted from ZIP archive ({})", params.file_name);
+                record_extracted_member(state, out, params, safe_name, member_bytes, desc);
+                if state.bomb_detected {
+                    break;
+                }
             }
             Some(Err(err_status)) => {
-                state.rows.push(MemberRow {
+                state.push_row(MemberRow {
                     name: safe_name,
                     size: declared_size,
                     file_type: "unknown".to_string(),
@@ -400,8 +497,7 @@ fn is_tar_buffer(data: &[u8]) -> bool {
 
 fn extract_tar(
     data: &[u8],
-    req: &ServiceRequest,
-    max_extracted: usize,
+    params: &ExtractParams,
     state: &mut ExtractState,
     out: &mut ResultBuilder,
 ) {
@@ -412,7 +508,20 @@ fn extract_tar(
     if state.container_format.is_empty() {
         state.container_format = "TAR".to_string();
     }
-    for entry_res in entries {
+    for (inspected, entry_res) in entries.enumerate() {
+        if inspected >= MAX_INSPECTED_ENTRIES
+            || state.bomb_detected
+            || state.extracted_count >= params.max_extracted
+            || state.remaining_decompression_budget() == 0
+        {
+            if inspected >= MAX_INSPECTED_ENTRIES {
+                state.malformed_warnings.push(format!(
+                    "TAR archive exceeded inspection cap of {MAX_INSPECTED_ENTRIES} entries"
+                ));
+            }
+            break;
+        }
+
         let Ok(mut entry) = entry_res else {
             break;
         };
@@ -425,7 +534,7 @@ fn extract_tar(
                 .unwrap_or_else(|| "tar_symlink".to_string());
             let (safe_name, _) = sanitize_member_name(&raw_name);
             state.path_traversals.push(format!("symlink:{raw_name}"));
-            state.rows.push(MemberRow {
+            state.push_row(MemberRow {
                 name: safe_name,
                 size: 0,
                 file_type: "unknown".to_string(),
@@ -453,38 +562,45 @@ fn extract_tar(
             state.bomb_details.push(format!(
                 "{safe_name}: TAR member size {declared_size} exceeds 25 MiB limit"
             ));
-            state.rows.push(MemberRow {
+            state.push_row(MemberRow {
                 name: safe_name,
                 size: declared_size,
                 file_type: "unknown".to_string(),
                 sha256: String::new(),
                 status: "blocked (size limit)".to_string(),
             });
-            continue;
+            break;
         }
 
-        match read_bounded(&mut entry, MAX_MEMBER_SIZE) {
+        let remaining_budget = state.remaining_decompression_budget();
+        if remaining_budget == 0 {
+            state.bomb_detected = true;
+            state.bomb_details.push(format!(
+                "{safe_name}: cumulative TAR extraction budget ({} MiB) exhausted",
+                MAX_TOTAL_EXTRACTED / (1024 * 1024)
+            ));
+            break;
+        }
+        let read_limit = MAX_MEMBER_SIZE.min(remaining_budget);
+
+        match read_bounded(&mut entry, read_limit) {
             Ok((member_bytes, exceeded)) => {
+                state.charge_decompressed(member_bytes.len());
                 if exceeded {
                     state.bomb_detected = true;
                     state
                         .bomb_details
-                        .push(format!("{safe_name}: exceeded 25 MiB limit"));
-                    continue;
+                        .push(format!("{safe_name}: exceeded 25 MiB or cumulative limit"));
+                    break;
                 }
-                let desc = format!("Extracted from TAR archive ({})", req.file_name);
-                record_extracted_member(
-                    state,
-                    out,
-                    req,
-                    max_extracted,
-                    safe_name,
-                    member_bytes,
-                    desc,
-                );
+                let desc = format!("Extracted from TAR archive ({})", params.file_name);
+                record_extracted_member(state, out, params, safe_name, member_bytes, desc);
+                if state.bomb_detected {
+                    break;
+                }
             }
             Err(e) => {
-                state.rows.push(MemberRow {
+                state.push_row(MemberRow {
                     name: safe_name,
                     size: declared_size,
                     file_type: "unknown".to_string(),
@@ -498,8 +614,7 @@ fn extract_tar(
 
 fn extract_gzip(
     data: &[u8],
-    req: &ServiceRequest,
-    max_extracted: usize,
+    params: &ExtractParams,
     state: &mut ExtractState,
     out: &mut ResultBuilder,
 ) {
@@ -508,6 +623,7 @@ fn extract_gzip(
     let Ok((decompressed, exceeded)) = read_bounded(decoder, MAX_MEMBER_SIZE) else {
         return;
     };
+    state.charge_decompressed(decompressed.len());
 
     let ratio = decompressed.len() as f64 / compressed_len as f64;
     if exceeded || (decompressed.len() >= BOMB_MIN_EXPANDED_BYTES && ratio > MAX_COMPRESSION_RATIO)
@@ -516,11 +632,11 @@ fn extract_gzip(
         state.bomb_detected = true;
         state.bomb_details.push(format!(
             "{}: GZIP expanded to >= {} bytes ({ratio:.1}x ratio)",
-            req.file_name,
+            params.file_name,
             decompressed.len()
         ));
-        state.rows.push(MemberRow {
-            name: req.file_name.clone(),
+        state.push_row(MemberRow {
+            name: params.file_name.clone(),
             size: decompressed.len(),
             file_type: "unknown".to_string(),
             sha256: String::new(),
@@ -531,29 +647,21 @@ fn extract_gzip(
 
     if is_tar_buffer(&decompressed) {
         state.container_format = "TAR.GZ".to_string();
-        extract_tar(&decompressed, req, max_extracted, state, out);
+        extract_tar(&decompressed, params, state, out);
         return;
     }
 
     state.container_format = "GZIP".to_string();
-    let base_name = req
+    let base_name = params
         .file_name
         .strip_suffix(".gz")
-        .or_else(|| req.file_name.strip_suffix(".gzip"))
+        .or_else(|| params.file_name.strip_suffix(".gzip"))
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("{}.unpacked", req.file_name));
+        .unwrap_or_else(|| format!("{}.unpacked", params.file_name));
 
-    let desc = format!("Decompressed from GZIP stream ({})", req.file_name);
-    record_extracted_member(
-        state,
-        out,
-        req,
-        max_extracted,
-        base_name,
-        decompressed,
-        desc,
-    );
+    let desc = format!("Decompressed from GZIP stream ({})", params.file_name);
+    record_extracted_member(state, out, params, base_name, decompressed, desc);
 }
 
 fn b64_payload_re() -> &'static Regex {
@@ -563,17 +671,16 @@ fn b64_payload_re() -> &'static Regex {
 
 fn extract_embedded_script_payloads(
     data: &[u8],
-    req: &ServiceRequest,
-    max_extracted: usize,
+    params: &ExtractParams,
     state: &mut ExtractState,
     out: &mut ResultBuilder,
 ) {
     let text = String::from_utf8_lossy(data);
     let mut idx = 0usize;
-    let mut seen_hashes = Vec::new();
+    let mut seen_hashes: HashSet<String> = HashSet::new();
 
     for m in b64_payload_re().find_iter(&text) {
-        if state.extracted_count >= max_extracted {
+        if state.extracted_count >= params.max_extracted || state.bomb_detected {
             break;
         }
         let candidate = m.as_str();
@@ -628,16 +735,15 @@ fn extract_embedded_script_payloads(
         };
 
         let hash = sha256_hex(&payload_bytes);
-        if seen_hashes.contains(&hash) {
+        if !seen_hashes.insert(hash) {
             continue;
         }
-        seen_hashes.push(hash);
 
         idx += 1;
         state.container_format = "Embedded Base64 Payload".to_string();
         let name = format!("decoded_payload_{idx}.{ext}");
-        let desc = format!("Base64-decoded payload extracted from {}", req.file_name);
-        record_extracted_member(state, out, req, max_extracted, name, payload_bytes, desc);
+        let desc = format!("Base64-decoded payload extracted from {}", params.file_name);
+        record_extracted_member(state, out, params, name, payload_bytes, desc);
     }
 }
 
@@ -744,41 +850,69 @@ impl GantryService for ExtractService {
                     Some(500),
                     &["T1027.009"],
                 ),
+                heuristic_def(
+                    SERVICE_NAME,
+                    "EXT-4",
+                    "Malformed or Evasive Archive Structure",
+                    "Archive contains duplicate central directory names, header inconsistencies, overlapping entries, multi-EOCD cloaking, or non-UTF-8 entry names.",
+                    "archive/.*",
+                    500,
+                    Some(500),
+                    &["T1027"],
+                ),
             ],
         )
     }
 
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
-        let data = req.file_bytes.as_slice();
-        if data.is_empty() {
+        if req.file_bytes.is_empty() {
             return Ok(ServiceOutput::default());
         }
 
-        let max_extracted = req
-            .param_usize("max_extracted", DEFAULT_MAX_EXTRACTED)
-            .clamp(1, 200);
-        let ftype = req.file_info.file_type.as_str();
+        let file_bytes = Arc::clone(&req.file_bytes);
+        let params = ExtractParams {
+            file_name: req.file_name.clone(),
+            file_type: req.file_info.file_type.clone(),
+            max_extracted: req
+                .param_usize("max_extracted", DEFAULT_MAX_EXTRACTED)
+                .clamp(1, 200),
+            can_extract_more: req.can_extract_more(),
+            passwords: collect_passwords(req),
+        };
 
-        let mut state = ExtractState::default();
-        let mut out = ResultBuilder::new();
+        tokio::task::spawn_blocking(move || run_extract_blocking(&file_bytes, &params))
+            .await
+            .map_err(|e| anyhow::anyhow!("Extract worker task failed: {e}"))
+    }
+}
 
-        if crate::cdr::looks_like_zip(data)
-            || matches!(ftype, "archive/zip" | "archive/apk" | "archive/jar")
-        {
-            extract_zip(data, req, max_extracted, &mut state, &mut out);
-        } else if data.starts_with(&[0x1F, 0x8B]) || ftype == "archive/gzip" {
-            extract_gzip(data, req, max_extracted, &mut state, &mut out);
-        } else if is_tar_buffer(data) || ftype == "archive/tar" {
-            extract_tar(data, req, max_extracted, &mut state, &mut out);
-        } else if ftype.starts_with("code/") || ftype.starts_with("text/") {
-            extract_embedded_script_payloads(data, req, max_extracted, &mut state, &mut out);
-        }
+fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
+    let ftype = params.file_type.as_str();
+    let mut state = ExtractState::default();
+    let mut out = ResultBuilder::new();
 
-        if state.rows.is_empty() && !state.encrypted_detected && !state.bomb_detected {
-            return Ok(out.build());
-        }
+    if crate::cdr::looks_like_zip(data)
+        || matches!(ftype, "archive/zip" | "archive/apk" | "archive/jar")
+    {
+        extract_zip(data, params, &mut state, &mut out);
+    } else if data.starts_with(&[0x1F, 0x8B]) || ftype == "archive/gzip" {
+        extract_gzip(data, params, &mut state, &mut out);
+    } else if is_tar_buffer(data) || ftype == "archive/tar" {
+        extract_tar(data, params, &mut state, &mut out);
+    } else if ftype.starts_with("code/") || ftype.starts_with("text/") {
+        extract_embedded_script_payloads(data, params, &mut state, &mut out);
+    }
 
-        // Main TABLE section of extracted / inspected members
+    if state.rows.is_empty()
+        && !state.encrypted_detected
+        && !state.bomb_detected
+        && state.malformed_warnings.is_empty()
+    {
+        return out.build();
+    }
+
+    // Main TABLE section of extracted / inspected members
+    if !state.rows.is_empty() || !state.path_traversals.is_empty() {
         let mut table_sec = SectionBuilder::new(format!(
             "{} Extraction Summary ({} extracted, {} total inspected)",
             if state.container_format.is_empty() {
@@ -798,80 +932,102 @@ impl GantryService for ExtractService {
             table_sec = table_sec.tag("file.name.anomaly", trav.clone());
         }
         out.add_section(table_sec);
-
-        if state.encrypted_detected {
-            let mut sigs = BTreeMap::new();
-            sigs.insert("encrypted_archive".to_string(), 1);
-            let msg = match &state.password_used {
-                Some(pwd) => {
-                    out.add_temp_data("last_archive_password", serde_json::json!(pwd));
-                    format!("Archive was password-protected and unlocked with password '{pwd}'.")
-                }
-                None => "Archive is encrypted and could not be unlocked with known passwords."
-                    .to_string(),
-            };
-            out.add_section(
-                SectionBuilder::new("Password-Protected Archive Detected")
-                    .text(msg)
-                    .heuristic(section_heuristic(
-                        "EXT-1",
-                        "Encrypted / Password-Protected Archive",
-                        100,
-                        &["T1027"],
-                        sigs,
-                        "Archive contains encrypted entries.",
-                    ))
-                    .tag("technique.obfuscation", "password_protected_archive"),
-            );
-        }
-
-        if state.bomb_detected {
-            let mut sigs = BTreeMap::new();
-            sigs.insert(
-                "archive_bomb".to_string(),
-                state.bomb_details.len().max(1) as u32,
-            );
-            out.add_section(
-                SectionBuilder::new("Archive Bomb / Excessive Expansion Blocked")
-                    .text(state.bomb_details.join("\n"))
-                    .heuristic(section_heuristic(
-                        "EXT-2",
-                        "Archive Bomb / Excessive Compression Ratio",
-                        500,
-                        &["T1499"],
-                        sigs,
-                        "Archive expansion exceeded safety compression ratio or size threshold.",
-                    ))
-                    .tag("file.behavior", "archive_bomb"),
-            );
-        }
-
-        if !state.executables_found.is_empty() {
-            let mut sigs = BTreeMap::new();
-            sigs.insert(
-                "executable_in_archive".to_string(),
-                state.executables_found.len() as u32,
-            );
-            let mut sec = SectionBuilder::new(format!(
-                "Executable Payload(s) Found in Archive ({})",
-                state.executables_found.len()
-            ))
-            .text(state.executables_found.join("\n"))
-            .heuristic(section_heuristic(
-                "EXT-3",
-                "Executable Inside Archive",
-                250,
-                &["T1027.009"],
-                sigs,
-                "Container held executable or active script file(s).",
-            ))
-            .tag("file.behavior", "embedded_executable");
-            for exe in &state.executables_found {
-                sec = sec.tag("file.name.extracted", exe.clone());
-            }
-            out.add_section(sec);
-        }
-
-        Ok(out.build())
     }
+
+    if !state.malformed_warnings.is_empty() {
+        let mut sigs = BTreeMap::new();
+        sigs.insert(
+            "malformed_evasive_archive".to_string(),
+            state.malformed_warnings.len().max(1) as u32,
+        );
+        out.add_section(
+            SectionBuilder::new("Malformed or Evasive Archive Structure Detected")
+                .text(state.malformed_warnings.join("\n"))
+                .heuristic(section_heuristic(
+                    "EXT-4",
+                    "Malformed or Evasive Archive Structure",
+                    500,
+                    &["T1027"],
+                    sigs,
+                    "Archive failed structural validation (e.g., duplicate central directory entries, header mismatch, overlapping entries, or malformed filenames).",
+                ))
+                .tag("file.behavior", "archive_evasion"),
+        );
+    }
+
+    if state.encrypted_detected {
+        let mut sigs = BTreeMap::new();
+        sigs.insert("encrypted_archive".to_string(), 1);
+        let msg = match &state.password_used {
+            Some(pwd) => {
+                out.add_temp_data("last_archive_password", serde_json::json!(pwd));
+                format!("Archive was password-protected and unlocked with password '{pwd}'.")
+            }
+            None => {
+                "Archive is encrypted and could not be unlocked with known passwords.".to_string()
+            }
+        };
+        out.add_section(
+            SectionBuilder::new("Password-Protected Archive Detected")
+                .text(msg)
+                .heuristic(section_heuristic(
+                    "EXT-1",
+                    "Encrypted / Password-Protected Archive",
+                    100,
+                    &["T1027"],
+                    sigs,
+                    "Archive contains encrypted entries.",
+                ))
+                .tag("technique.obfuscation", "password_protected_archive"),
+        );
+    }
+
+    if state.bomb_detected {
+        let mut sigs = BTreeMap::new();
+        sigs.insert(
+            "archive_bomb".to_string(),
+            state.bomb_details.len().max(1) as u32,
+        );
+        out.add_section(
+            SectionBuilder::new("Archive Bomb / Excessive Expansion Blocked")
+                .text(state.bomb_details.join("\n"))
+                .heuristic(section_heuristic(
+                    "EXT-2",
+                    "Archive Bomb / Excessive Compression Ratio",
+                    500,
+                    &["T1499"],
+                    sigs,
+                    "Archive expansion exceeded safety compression ratio or size threshold.",
+                ))
+                .tag("file.behavior", "archive_bomb"),
+        );
+    }
+
+    if !state.executables_found.is_empty() {
+        let mut sigs = BTreeMap::new();
+        sigs.insert(
+            "executable_in_archive".to_string(),
+            state.executables_found.len() as u32,
+        );
+        let mut sec = SectionBuilder::new(format!(
+            "Executable Payload(s) Found in Archive ({})",
+            state.executables_found.len()
+        ))
+        .text(state.executables_found.join("\n"))
+        .heuristic(section_heuristic(
+            "EXT-3",
+            "Executable Inside Archive",
+            250,
+            &["T1027.009"],
+            sigs,
+            "Container held executable or active script file(s).",
+        ))
+        .tag("file.behavior", "embedded_executable");
+        for exe in &state.executables_found {
+            sec = sec.tag("file.name.extracted", exe.clone());
+        }
+        out.add_section(sec);
+    }
+
+    out.build()
 }

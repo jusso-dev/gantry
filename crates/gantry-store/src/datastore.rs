@@ -11,9 +11,10 @@ use gantry_markings::ClassificationEngine;
 use gantry_models::{
     Alert, AlertPriority, AlertStatus, AnalysisError, AnalysisResult, ApiKeyRecord, BadlistEntry,
     CdrPolicy, DirectionalPolicy, DirectoryConfig, ErrorType, ExternalShare, FileInfo,
-    GatekeeperProfile, Heuristic, ListEntryType, OntologyRecord, SafelistEntry, SearchResult,
-    ServiceSpec, Signature, SignatureStatus, SsoProviderConfig, Submission, SubmissionState,
-    TransferConnector, TransferQuarantineItem, User, UserSettings, Workflow,
+    GatekeeperProfile, Heuristic, ListEntryType, ListSource, OntologyRecord, ResultSection,
+    SafelistEntry, SearchResult, ServiceSpec, Signature, SignatureStatus, SsoProviderConfig,
+    Submission, SubmissionState, TransferConnector, TransferQuarantineItem, User, UserSettings,
+    Workflow,
 };
 use r2d2::{Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -25,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{StoreError, StoreResult};
-use crate::query::{compile_query, compile_sort, FieldDef, FieldType, SqlValue, TableSchema};
+use crate::query::{
+    compile_ast, compile_sort, parse_query, FieldDef, FieldType, QueryAst, SqlValue, TableSchema,
+};
 
 /// Authenticated browser/API session record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +166,20 @@ pub struct OidcStateRecord {
     pub provider_id: String,
     pub code_verifier: String,
     pub expires_at: DateTime<Utc>,
+}
+
+/// Extended single-use OIDC PKCE authorization state including provider binding,
+/// browser cookie binding, OIDC nonce, and redirect URI (`oidc_states`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcStateFull {
+    pub state_token: String,
+    pub provider_id: String,
+    pub code_verifier: String,
+    pub expires_at: DateTime<Utc>,
+    pub provider_updated_at: Option<DateTime<Utc>>,
+    pub browser_binding_hash: Option<String>,
+    pub nonce: Option<String>,
+    pub redirect_uri: Option<String>,
 }
 
 // ============================================================================
@@ -966,6 +983,7 @@ impl Datastore {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
+                restrict_dir_mode_0700(parent);
             }
         }
         let manager = SqliteConnectionManager::file(path).with_init(|conn| {
@@ -981,8 +999,10 @@ impl Datastore {
             .max_size(16)
             .connection_timeout(Duration::from_secs(10))
             .build(manager)?;
+        restrict_sqlite_files_0600(path);
         let store = Self { pool };
         store.run_migrations()?;
+        restrict_sqlite_files_0600(path);
         Ok(store)
     }
 
@@ -1013,10 +1033,102 @@ impl Datastore {
         let mut conn = self.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_access_lvl_columns(&mut conn)?;
+        migrate_oidc_states_columns(&mut conn)?;
+        // Invalidate any legacy unhashed session tokens that are not 64-char SHA-256 hex digests.
+        conn.execute("DELETE FROM sessions WHERE length(token) != 64", [])?;
         backfill_api_keys_table(&mut conn)?;
         seed_default_cdr_policies_on_conn(&conn)?;
         seed_default_gatekeeper_profiles_on_conn(&conn)?;
         seed_default_directional_policies_on_conn(&conn)?;
+        Ok(())
+    }
+
+    /// Lightweight database liveness probe executing `SELECT 1`.
+    pub fn ping(&self) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
+        Ok(())
+    }
+
+    /// Return the persisted classification preset name recorded in `system_meta`, if any.
+    pub fn get_classification_preset(&self) -> StoreResult<Option<String>> {
+        let conn = self.conn()?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM system_meta WHERE key = 'classification_preset'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// Persist the active classification preset in `system_meta` on first initialization and
+    /// refuse opening an existing datastore under a mismatched preset when classified rows exist.
+    pub fn verify_or_store_classification_preset(&self, preset: &str) -> StoreResult<()> {
+        let normalized = preset.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(StoreError::InvalidKey(
+                "classification preset name must not be empty".to_string(),
+            ));
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT value FROM system_meta WHERE key = 'classification_preset'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(stored) = existing {
+            if stored.eq_ignore_ascii_case(&normalized) {
+                tx.commit()?;
+                return Ok(());
+            }
+            if has_any_classified_rows(&tx)? {
+                return Err(StoreError::InvalidKey(format!(
+                    "classification preset mismatch: datastore was initialized under '{stored}' and contains classified rows; refusing to open under '{normalized}'"
+                )));
+            }
+            tx.execute(
+                "UPDATE system_meta SET value = ?1, updated_at = ?2 WHERE key = 'classification_preset'",
+                params![&normalized, fmt_dt(Utc::now())],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+
+        // First initialization (or pre-metadata upgrade): if classified rows already exist
+        // under a built-in preset, verify existing markings are valid under the requested preset.
+        if matches!(normalized.as_str(), "tlp" | "au_pspf_ism") && has_any_classified_rows(&tx)? {
+            let validator: &ClassificationEngine = if normalized == "au_pspf_ism" {
+                default_pspf_engine()
+            } else {
+                default_tlp_engine()
+            };
+            for &table in CLASSIFIED_TABLES {
+                let mut stmt =
+                    tx.prepare(&format!("SELECT DISTINCT classification FROM {table}"))?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for c in rows {
+                    let c12n = c?;
+                    if !validator.is_valid(&c12n) {
+                        return Err(StoreError::InvalidKey(format!(
+                            "classification preset mismatch: table '{table}' contains marking '{c12n}' incompatible with preset '{normalized}'"
+                        )));
+                    }
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO system_meta (key, value, updated_at)
+             VALUES ('classification_preset', ?1, ?2)",
+            params![&normalized, fmt_dt(Utc::now())],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1063,6 +1175,48 @@ impl Datastore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Atomically update an existing submission row without resurrecting a deleted submission.
+    /// Returns `Ok(true)` if the row existed and was updated, `Ok(false)` if missing.
+    pub fn update_submission_if_exists(&self, submission: &Submission) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let data = serde_json::to_string(submission)?;
+        let access_lvl = default_access_lvl(&submission.classification);
+        let changed = tx.execute(
+            "UPDATE submissions SET
+                state = ?1,
+                max_score = ?2,
+                verdict = ?3,
+                classification = ?4,
+                access_lvl = ?5,
+                owner = ?6,
+                description = ?7,
+                created = ?8,
+                completed = ?9,
+                expiry_ts = ?10,
+                file_count = ?11,
+                data = ?12
+             WHERE sid = ?13",
+            params![
+                submission_state_str(submission.state),
+                submission.max_score,
+                submission.verdict.as_str(),
+                submission.classification,
+                access_lvl,
+                submission.params.submitter,
+                submission.params.description,
+                fmt_dt(submission.times.submitted),
+                submission.times.completed.map(fmt_dt),
+                submission.expiry_ts.map(fmt_dt),
+                i64::from(submission.file_count),
+                data,
+                submission.sid,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     pub fn get_submission(&self, sid: &str) -> StoreResult<Option<Submission>> {
@@ -1220,6 +1374,7 @@ impl Datastore {
     }
 
     /// Fetch parent edges filtered by caller classification against both the submission and parent file.
+    /// Fails closed when the joined submission or parent file row or classification is missing/empty.
     pub fn get_file_parents_accessible(
         &self,
         sha256: &str,
@@ -1231,10 +1386,10 @@ impl Datastore {
         let mut stmt = conn.prepare(
             "SELECT sf.sid, sf.sha256, sf.parent_sha256, sf.name, sf.depth,
                     sf.is_supplementary, sf.result_keys_json,
-                    COALESCE(s.classification, ''), COALESCE(pf.classification, '')
+                    s.classification, pf.classification
              FROM submission_files sf
-             LEFT JOIN submissions s ON s.sid = sf.sid
-             LEFT JOIN files pf ON pf.sha256 = sf.parent_sha256
+             INNER JOIN submissions s ON s.sid = sf.sid
+             INNER JOIN files pf ON pf.sha256 = sf.parent_sha256
              WHERE sf.sha256 = ?1 AND sf.parent_sha256 != ''
              ORDER BY sf.sid DESC",
         )?;
@@ -1248,12 +1403,12 @@ impl Datastore {
         let mut out = Vec::new();
         for r in rows {
             let (edge, sub_c12n, parent_c12n) = r?;
-            let sub_ok = sub_c12n.is_empty()
-                || markings
+            let sub_ok = !sub_c12n.trim().is_empty()
+                && markings
                     .is_accessible(user_classification, &sub_c12n)
                     .unwrap_or(false);
-            let parent_ok = parent_c12n.is_empty()
-                || markings
+            let parent_ok = !parent_c12n.trim().is_empty()
+                && markings
                     .is_accessible(user_classification, &parent_c12n)
                     .unwrap_or(false);
             if sub_ok && parent_ok {
@@ -1281,6 +1436,7 @@ impl Datastore {
     }
 
     /// Fetch child edges filtered by caller classification against both the submission and child file.
+    /// Fails closed when the joined submission or child file row or classification is missing/empty.
     pub fn get_file_children_accessible(
         &self,
         sha256: &str,
@@ -1292,10 +1448,10 @@ impl Datastore {
         let mut stmt = conn.prepare(
             "SELECT sf.sid, sf.sha256, sf.parent_sha256, sf.name, sf.depth,
                     sf.is_supplementary, sf.result_keys_json,
-                    COALESCE(s.classification, ''), COALESCE(cf.classification, '')
+                    s.classification, cf.classification
              FROM submission_files sf
-             LEFT JOIN submissions s ON s.sid = sf.sid
-             LEFT JOIN files cf ON cf.sha256 = sf.sha256
+             INNER JOIN submissions s ON s.sid = sf.sid
+             INNER JOIN files cf ON cf.sha256 = sf.sha256
              WHERE sf.parent_sha256 = ?1
              ORDER BY sf.sid DESC, sf.name ASC",
         )?;
@@ -1309,12 +1465,12 @@ impl Datastore {
         let mut out = Vec::new();
         for r in rows {
             let (edge, sub_c12n, child_c12n) = r?;
-            let sub_ok = sub_c12n.is_empty()
-                || markings
+            let sub_ok = !sub_c12n.trim().is_empty()
+                && markings
                     .is_accessible(user_classification, &sub_c12n)
                     .unwrap_or(false);
-            let child_ok = child_c12n.is_empty()
-                || markings
+            let child_ok = !child_c12n.trim().is_empty()
+                && markings
                     .is_accessible(user_classification, &child_c12n)
                     .unwrap_or(false);
             if sub_ok && child_ok {
@@ -1371,16 +1527,28 @@ impl Datastore {
         Ok(())
     }
 
-    /// Save a new `FileInfo` or freshen an existing record (incrementing `seen_count`,
-    /// extending `expiry_ts`, updating `seen_last`, and taking the least restrictive
-    /// classification when `markings` is provided).
+    /// Save a new `FileInfo` or freshen an existing record atomically (incrementing `seen_count`,
+    /// extending `expiry_ts`, updating `seen_last`, and monotonically maintaining the high-water
+    /// mark classification via `max_classification` — never downgrading `files.classification`,
+    /// failing closed on `DisjointGroups` or invalid markings).
     pub fn save_or_freshen_file(
         &self,
         incoming: &FileInfo,
         markings: Option<&ClassificationEngine>,
     ) -> StoreResult<FileInfo> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let sha_lower = incoming.sha256.to_ascii_lowercase();
-        let merged = if let Some(mut existing) = self.get_file(&sha_lower)? {
+        let existing_raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM files WHERE sha256 = ?1",
+                params![&sha_lower],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let merged = if let Some(raw) = existing_raw {
+            let mut existing: FileInfo = serde_json::from_str(&raw)?;
             existing.seen_count = existing.seen_count.saturating_add(1);
             if incoming.seen_first < existing.seen_first {
                 existing.seen_first = incoming.seen_first;
@@ -1394,10 +1562,9 @@ impl Datastore {
             };
             existing.is_supplementary = existing.is_supplementary && incoming.is_supplementary;
             if let Some(engine) = markings {
-                if let Ok(min_c) =
-                    engine.min_classification(&existing.classification, &incoming.classification)
-                {
-                    existing.classification = min_c;
+                if engine.enforce() {
+                    existing.classification = engine
+                        .max_classification(&existing.classification, &incoming.classification)?;
                 }
             }
             for label in &incoming.labels {
@@ -1411,10 +1578,54 @@ impl Datastore {
             copy.sha256 = sha_lower;
             copy.sha1 = copy.sha1.to_ascii_lowercase();
             copy.md5 = copy.md5.to_ascii_lowercase();
+            if let Some(engine) = markings {
+                if engine.enforce() {
+                    copy.classification =
+                        engine.normalize_classification(&copy.classification, true)?;
+                }
+            }
             copy
         };
 
-        self.put_file(&merged)?;
+        let data = serde_json::to_string(&merged)?;
+        let access_lvl = default_access_lvl(&merged.classification);
+        tx.execute(
+            "INSERT INTO files (
+                sha256, sha1, md5, ssdeep, file_type, size, entropy,
+                classification, access_lvl, seen_first, seen_last, seen_count, expiry_ts, data
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(sha256) DO UPDATE SET
+                sha1 = excluded.sha1,
+                md5 = excluded.md5,
+                ssdeep = excluded.ssdeep,
+                file_type = excluded.file_type,
+                size = excluded.size,
+                entropy = excluded.entropy,
+                classification = excluded.classification,
+                access_lvl = excluded.access_lvl,
+                seen_first = excluded.seen_first,
+                seen_last = excluded.seen_last,
+                seen_count = excluded.seen_count,
+                expiry_ts = excluded.expiry_ts,
+                data = excluded.data",
+            params![
+                merged.sha256.to_ascii_lowercase(),
+                merged.sha1.to_ascii_lowercase(),
+                merged.md5.to_ascii_lowercase(),
+                merged.ssdeep,
+                merged.file_type,
+                merged.size as i64,
+                merged.entropy,
+                merged.classification,
+                access_lvl,
+                fmt_dt(merged.seen_first),
+                fmt_dt(merged.seen_last),
+                merged.seen_count as i64,
+                merged.expiry_ts.map(fmt_dt),
+                data,
+            ],
+        )?;
+        tx.commit()?;
         Ok(merged)
     }
 
@@ -1769,6 +1980,73 @@ impl Datastore {
         Ok(deleted > 0)
     }
 
+    /// Atomically reload, mutate, and persist an existing alert inside an IMMEDIATE transaction
+    /// without resurrecting a concurrently deleted alert.
+    ///
+    /// Returns `Ok(None)` if the alert does not exist. If `mutate` returns `Ok(false)`, the row
+    /// is left unmodified and `Ok(Some(alert))` is returned.
+    pub fn update_alert_atomic<F>(&self, alert_id: &str, mutate: F) -> StoreResult<Option<Alert>>
+    where
+        F: FnOnce(&mut Alert) -> StoreResult<bool>,
+    {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM alerts WHERE alert_id = ?1",
+                params![alert_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(d) = raw else {
+            return Ok(None);
+        };
+        let mut alert: Alert = serde_json::from_str(&d)?;
+        let should_save = mutate(&mut alert)?;
+        if should_save {
+            let data = serde_json::to_string(&alert)?;
+            let labels_text = format_labels_text(&alert.labels);
+            let access_lvl = default_access_lvl(&alert.classification);
+            tx.execute(
+                "UPDATE alerts SET
+                    sid = ?1,
+                    sha256 = ?2,
+                    score = ?3,
+                    verdict = ?4,
+                    priority = ?5,
+                    status = ?6,
+                    owner = ?7,
+                    classification = ?8,
+                    access_lvl = ?9,
+                    reporting_ts = ?10,
+                    ts = ?11,
+                    expiry_ts = ?12,
+                    labels_text = ?13,
+                    data = ?14
+                 WHERE alert_id = ?15",
+                params![
+                    alert.sid,
+                    alert.file.sha256.to_ascii_lowercase(),
+                    alert.score,
+                    alert.verdict.as_str(),
+                    alert.priority.map(alert_priority_str),
+                    alert.status.map(alert_status_str),
+                    alert.owner,
+                    alert.classification,
+                    access_lvl,
+                    fmt_dt(alert.reporting_ts),
+                    fmt_dt(alert.ts),
+                    alert.expiry_ts.map(fmt_dt),
+                    labels_text,
+                    data,
+                    alert_id,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(alert))
+    }
+
     pub fn search_alerts(
         &self,
         query: &str,
@@ -1912,6 +2190,49 @@ impl Datastore {
         Ok(deleted > 0)
     }
 
+    /// Atomically increment a workflow's hit counter and `first_seen`/`last_seen` timestamps
+    /// inside an IMMEDIATE transaction without resurrecting a deleted (or disabled, when
+    /// `require_enabled` is true) workflow.
+    pub fn record_workflow_hits(
+        &self,
+        workflow_id: &str,
+        delta: u64,
+        now: DateTime<Utc>,
+        require_enabled: bool,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let select_sql = if require_enabled {
+            "SELECT data FROM workflows WHERE workflow_id = ?1 AND enabled = 1"
+        } else {
+            "SELECT data FROM workflows WHERE workflow_id = ?1"
+        };
+        let raw: Option<String> = tx
+            .query_row(select_sql, params![workflow_id], |r| r.get(0))
+            .optional()?;
+        let Some(d) = raw else {
+            return Ok(false);
+        };
+        let mut wf: Workflow = serde_json::from_str(&d)?;
+        if require_enabled && !wf.enabled {
+            return Ok(false);
+        }
+        wf.hit_count = wf.hit_count.saturating_add(delta);
+        if wf.first_seen.is_none() {
+            wf.first_seen = Some(now);
+        }
+        wf.last_seen = Some(now);
+        let data = serde_json::to_string(&wf)?;
+        let update_sql = if require_enabled {
+            "UPDATE workflows SET hit_count = ?1, data = ?2 WHERE workflow_id = ?3 AND enabled = 1"
+        } else {
+            "UPDATE workflows SET hit_count = ?1, data = ?2 WHERE workflow_id = ?3"
+        };
+        let changed = tx.execute(update_sql, params![wf.hit_count as i64, data, workflow_id])?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     pub fn list_enabled_workflows(&self) -> StoreResult<Vec<Workflow>> {
         let conn = self.conn()?;
         let mut stmt =
@@ -2002,6 +2323,47 @@ impl Datastore {
         let conn = self.conn()?;
         let deleted = conn.execute("DELETE FROM services WHERE name = ?1", params![name])?;
         Ok(deleted > 0)
+    }
+
+    /// Atomically update only runtime stats fields (`runs`, `errors`, `avg_ms`, `last_run`)
+    /// inside an IMMEDIATE transaction without clobbering concurrent configuration edits or
+    /// resurrecting deleted services.
+    pub fn update_service_stats_atomic(
+        &self,
+        name: &str,
+        runs_delta: u64,
+        errors_delta: u64,
+        total_ms_delta: u64,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM services WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(d) = raw else {
+            return Ok(false);
+        };
+        let mut svc: ServiceSpec = serde_json::from_str(&d)?;
+        let prev_runs = svc.stats.runs;
+        let prev_total_ms = svc.stats.avg_ms * (prev_runs as f64);
+        let new_runs = prev_runs.saturating_add(runs_delta);
+        svc.stats.runs = new_runs;
+        svc.stats.errors = svc.stats.errors.saturating_add(errors_delta);
+        if new_runs > 0 {
+            svc.stats.avg_ms = (prev_total_ms + (total_ms_delta as f64)) / (new_runs as f64);
+        }
+        svc.stats.last_run = Some(Utc::now());
+        let data = serde_json::to_string(&svc)?;
+        let changed = tx.execute(
+            "UPDATE services SET data = ?1 WHERE name = ?2",
+            params![data, name],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
     }
 
     // ------------------------------------------------------------------------
@@ -2236,13 +2598,152 @@ impl Datastore {
     }
 
     pub fn set_badlist_enabled(&self, id: &str, enabled: bool) -> StoreResult<bool> {
-        let Some(mut entry) = self.get_badlist(id)? else {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row("SELECT data FROM badlist WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(d) = raw else {
             return Ok(false);
         };
+        let mut entry: BadlistEntry = serde_json::from_str(&d)?;
         entry.enabled = enabled;
         entry.updated = Utc::now();
-        self.put_badlist(&entry)?;
-        Ok(true)
+        let data = serde_json::to_string(&entry)?;
+        let changed = tx.execute(
+            "UPDATE badlist SET enabled = ?1, updated = ?2, data = ?3 WHERE id = ?4",
+            params![
+                if enabled { 1i64 } else { 0i64 },
+                fmt_dt(entry.updated),
+                data,
+                id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Atomically toggle `badlist.enabled` while verifying caller clearance inside the same
+    /// IMMEDIATE transaction. Returns `Ok(None)` if missing, `Ok(Some(false))` if inaccessible,
+    /// or `Ok(Some(true))` if updated.
+    pub fn set_badlist_enabled_with_clearance(
+        &self,
+        id: &str,
+        enabled: bool,
+        user_classification: &str,
+        markings: &ClassificationEngine,
+    ) -> StoreResult<Option<bool>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row("SELECT data FROM badlist WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(d) = raw else {
+            return Ok(None);
+        };
+        let mut entry: BadlistEntry = serde_json::from_str(&d)?;
+        if !is_accessible_row(
+            &entry.classification,
+            Some(user_classification),
+            Some(markings),
+        ) {
+            return Ok(Some(false));
+        }
+        entry.enabled = enabled;
+        entry.updated = Utc::now();
+        let data = serde_json::to_string(&entry)?;
+        let changed = tx.execute(
+            "UPDATE badlist SET enabled = ?1, updated = ?2, data = ?3 WHERE id = ?4",
+            params![
+                if enabled { 1i64 } else { 0i64 },
+                fmt_dt(entry.updated),
+                data,
+                id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(if changed == 1 { Some(true) } else { None })
+    }
+
+    /// Atomically read-modify-write a badlist entry inside an IMMEDIATE transaction.
+    pub fn upsert_badlist_atomic<F>(&self, id: &str, build: F) -> StoreResult<BadlistEntry>
+    where
+        F: FnOnce(Option<BadlistEntry>) -> StoreResult<BadlistEntry>,
+    {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing: Option<BadlistEntry> = tx
+            .query_row("SELECT data FROM badlist WHERE id = ?1", params![id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .map(|d| Ok::<_, StoreError>(serde_json::from_str(&d)?))
+            .transpose()?;
+        let existed = existing.is_some();
+        let entry = build(existing)?;
+        let data = serde_json::to_string(&entry)?;
+        let access_lvl = default_access_lvl(&entry.classification);
+        if existed {
+            tx.execute(
+                "UPDATE badlist SET
+                    entry_type = ?1,
+                    hash_sha256 = ?2,
+                    hash_sha1 = ?3,
+                    hash_md5 = ?4,
+                    tag_type = ?5,
+                    tag_value = ?6,
+                    enabled = ?7,
+                    classification = ?8,
+                    access_lvl = ?9,
+                    updated = ?10,
+                    expiry_ts = ?11,
+                    data = ?12
+                 WHERE id = ?13",
+                params![
+                    list_entry_type_str(entry.entry_type),
+                    entry.hashes.sha256.as_deref().map(str::to_ascii_lowercase),
+                    entry.hashes.sha1.as_deref().map(str::to_ascii_lowercase),
+                    entry.hashes.md5.as_deref().map(str::to_ascii_lowercase),
+                    entry.tag.as_ref().map(|t| t.tag_type.as_str()),
+                    entry.tag.as_ref().map(|t| t.value.as_str()),
+                    if entry.enabled { 1i64 } else { 0i64 },
+                    entry.classification,
+                    access_lvl,
+                    fmt_dt(entry.updated),
+                    entry.expiry_ts.map(fmt_dt),
+                    data,
+                    entry.id,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO badlist (
+                    id, entry_type, hash_sha256, hash_sha1, hash_md5,
+                    tag_type, tag_value, enabled, classification, access_lvl, updated, expiry_ts, data
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    entry.id,
+                    list_entry_type_str(entry.entry_type),
+                    entry.hashes.sha256.as_deref().map(str::to_ascii_lowercase),
+                    entry.hashes.sha1.as_deref().map(str::to_ascii_lowercase),
+                    entry.hashes.md5.as_deref().map(str::to_ascii_lowercase),
+                    entry.tag.as_ref().map(|t| t.tag_type.as_str()),
+                    entry.tag.as_ref().map(|t| t.value.as_str()),
+                    if entry.enabled { 1i64 } else { 0i64 },
+                    entry.classification,
+                    access_lvl,
+                    fmt_dt(entry.updated),
+                    entry.expiry_ts.map(fmt_dt),
+                    data,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(entry)
     }
 
     pub fn delete_badlist(&self, id: &str) -> StoreResult<bool> {
@@ -2350,13 +2851,185 @@ impl Datastore {
     }
 
     pub fn set_safelist_enabled(&self, id: &str, enabled: bool) -> StoreResult<bool> {
-        let Some(mut entry) = self.get_safelist(id)? else {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM safelist WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(d) = raw else {
             return Ok(false);
         };
+        let mut entry: SafelistEntry = serde_json::from_str(&d)?;
         entry.enabled = enabled;
         entry.updated = Utc::now();
-        self.put_safelist(&entry)?;
-        Ok(true)
+        let data = serde_json::to_string(&entry)?;
+        let changed = tx.execute(
+            "UPDATE safelist SET enabled = ?1, updated = ?2, data = ?3 WHERE id = ?4",
+            params![
+                if enabled { 1i64 } else { 0i64 },
+                fmt_dt(entry.updated),
+                data,
+                id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Atomically toggle `safelist.enabled` while verifying caller clearance inside the same
+    /// IMMEDIATE transaction. Returns `Ok(None)` if missing, `Ok(Some(false))` if inaccessible,
+    /// or `Ok(Some(true))` if updated.
+    pub fn set_safelist_enabled_with_clearance(
+        &self,
+        id: &str,
+        enabled: bool,
+        user_classification: &str,
+        markings: &ClassificationEngine,
+    ) -> StoreResult<Option<bool>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM safelist WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(d) = raw else {
+            return Ok(None);
+        };
+        let mut entry: SafelistEntry = serde_json::from_str(&d)?;
+        if !is_accessible_row(
+            &entry.classification,
+            Some(user_classification),
+            Some(markings),
+        ) {
+            return Ok(Some(false));
+        }
+        entry.enabled = enabled;
+        entry.updated = Utc::now();
+        let data = serde_json::to_string(&entry)?;
+        let changed = tx.execute(
+            "UPDATE safelist SET enabled = ?1, updated = ?2, data = ?3 WHERE id = ?4",
+            params![
+                if enabled { 1i64 } else { 0i64 },
+                fmt_dt(entry.updated),
+                data,
+                id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(if changed == 1 { Some(true) } else { None })
+    }
+
+    /// Atomically read-modify-write a safelist entry inside an IMMEDIATE transaction.
+    pub fn upsert_safelist_atomic<F>(&self, id: &str, build: F) -> StoreResult<SafelistEntry>
+    where
+        F: FnOnce(Option<SafelistEntry>) -> StoreResult<SafelistEntry>,
+    {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing: Option<SafelistEntry> = tx
+            .query_row(
+                "SELECT data FROM safelist WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|d| Ok::<_, StoreError>(serde_json::from_str(&d)?))
+            .transpose()?;
+        let existed = existing.is_some();
+        let entry = build(existing)?;
+        let data = serde_json::to_string(&entry)?;
+        let access_lvl = default_access_lvl(&entry.classification);
+        if existed {
+            tx.execute(
+                "UPDATE safelist SET
+                    entry_type = ?1,
+                    hash_sha256 = ?2,
+                    hash_sha1 = ?3,
+                    hash_md5 = ?4,
+                    tag_type = ?5,
+                    tag_value = ?6,
+                    sig_name = ?7,
+                    enabled = ?8,
+                    classification = ?9,
+                    access_lvl = ?10,
+                    updated = ?11,
+                    expiry_ts = ?12,
+                    data = ?13
+                 WHERE id = ?14",
+                params![
+                    list_entry_type_str(entry.entry_type),
+                    entry.hashes.sha256.as_deref().map(str::to_ascii_lowercase),
+                    entry.hashes.sha1.as_deref().map(str::to_ascii_lowercase),
+                    entry.hashes.md5.as_deref().map(str::to_ascii_lowercase),
+                    entry.tag.as_ref().map(|t| t.tag_type.as_str()),
+                    entry.tag.as_ref().map(|t| t.value.as_str()),
+                    entry.signature.as_ref().map(|s| s.name.as_str()),
+                    if entry.enabled { 1i64 } else { 0i64 },
+                    entry.classification,
+                    access_lvl,
+                    fmt_dt(entry.updated),
+                    entry.expiry_ts.map(fmt_dt),
+                    data,
+                    entry.id,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO safelist (
+                    id, entry_type, hash_sha256, hash_sha1, hash_md5,
+                    tag_type, tag_value, sig_name, enabled, classification, access_lvl, updated, expiry_ts, data
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    entry.id,
+                    list_entry_type_str(entry.entry_type),
+                    entry.hashes.sha256.as_deref().map(str::to_ascii_lowercase),
+                    entry.hashes.sha1.as_deref().map(str::to_ascii_lowercase),
+                    entry.hashes.md5.as_deref().map(str::to_ascii_lowercase),
+                    entry.tag.as_ref().map(|t| t.tag_type.as_str()),
+                    entry.tag.as_ref().map(|t| t.value.as_str()),
+                    entry.signature.as_ref().map(|s| s.name.as_str()),
+                    if entry.enabled { 1i64 } else { 0i64 },
+                    entry.classification,
+                    access_lvl,
+                    fmt_dt(entry.updated),
+                    entry.expiry_ts.map(fmt_dt),
+                    data,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(entry)
+    }
+
+    /// Return a fast generation fingerprint over active non-expired `badlist` and `safelist`
+    /// entries so dispatch result caches automatically invalidate on list changes.
+    pub fn list_generation_fingerprint(&self) -> StoreResult<String> {
+        let conn = self.conn()?;
+        let now_s = fmt_dt(Utc::now());
+        let (b_cnt, b_max, b_len): (i64, String, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(updated), ''), COALESCE(SUM(LENGTH(data)), 0)
+             FROM badlist
+             WHERE enabled = 1 AND (expiry_ts IS NULL OR expiry_ts > ?1)",
+            params![&now_s],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let (s_cnt, s_max, s_len): (i64, String, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(updated), ''), COALESCE(SUM(LENGTH(data)), 0)
+             FROM safelist
+             WHERE enabled = 1 AND (expiry_ts IS NULL OR expiry_ts > ?1)",
+            params![&now_s],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(format!(
+            "b:{b_cnt}:{b_max}:{b_len}|s:{s_cnt}:{s_max}:{s_len}"
+        ))
     }
 
     pub fn delete_safelist(&self, id: &str) -> StoreResult<bool> {
@@ -2607,7 +3280,7 @@ impl Datastore {
 
     pub fn delete_user(&self, username: &str) -> StoreResult<bool> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM sessions WHERE username = ?1",
             params![username],
@@ -2616,9 +3289,354 @@ impl Datastore {
             "DELETE FROM api_keys WHERE username = ?1",
             params![username],
         )?;
+        tx.execute(
+            "DELETE FROM user_mfa WHERE username = ?1",
+            params![username],
+        )?;
+        let transfer_prefix = format!("transfer:{username}:");
+        let direct_prefix = format!("{username}:");
+        tx.execute(
+            "DELETE FROM idempotency_keys
+             WHERE substr(key, 1, length(?1)) = ?1
+                OR substr(key, 1, length(?2)) = ?2
+                OR (instr(key, ':') > 0 AND substr(key, instr(key, ':') + 1, length(?2)) = ?2)",
+            params![&transfer_prefix, &direct_prefix],
+        )?;
+        let _ = revoke_shares_for_creator_in_tx(&tx, username)?;
+
+        // Disable all workflows created by the deleted user (column + JSON payload).
+        let wf_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT workflow_id, data FROM workflows
+                 WHERE enabled = 1 AND json_extract(data, '$.creator') = ?1",
+            )?;
+            let mapped = stmt.query_map(params![username], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        for (wf_id, raw) in wf_rows {
+            if let Ok(mut wf) = serde_json::from_str::<Workflow>(&raw) {
+                wf.enabled = false;
+                let updated_json = serde_json::to_string(&wf)?;
+                tx.execute(
+                    "UPDATE workflows SET enabled = 0, data = ?1 WHERE workflow_id = ?2",
+                    params![updated_json, wf_id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE workflows SET enabled = 0 WHERE workflow_id = ?1",
+                    params![wf_id],
+                )?;
+            }
+        }
+
         let deleted = tx.execute("DELETE FROM users WHERE username = ?1", params![username])?;
+        if deleted > 0 {
+            tx.execute(
+                "INSERT OR REPLACE INTO deleted_usernames (username, deleted_at)
+                 VALUES (?1, ?2)",
+                params![username, fmt_dt(Utc::now())],
+            )?;
+        }
         tx.commit()?;
         Ok(deleted > 0)
+    }
+
+    /// Check whether `username` was previously deleted and tombstoned.
+    pub fn is_username_deleted(&self, username: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let found: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deleted_usernames WHERE LOWER(username) = LOWER(?1))",
+            params![username],
+            |r| r.get(0),
+        )?;
+        Ok(found != 0)
+    }
+
+    /// Atomically add an API key to an existing active user inside an IMMEDIATE transaction.
+    /// Returns `Ok(false)` if the user does not exist or is inactive.
+    pub fn add_user_api_key(
+        &self,
+        username: &str,
+        key_name: &str,
+        key: ApiKeyRecord,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String, i64)> = tx
+            .query_row(
+                "SELECT data, password_hash, api_key_hashes_json, is_active
+                 FROM users WHERE username = ?1",
+                params![username],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((d, ph, kh, is_active)) = row else {
+            return Ok(false);
+        };
+        if is_active == 0 {
+            return Ok(false);
+        }
+        let mut user = hydrate_user(&d, ph, &kh)?;
+        user.api_keys.insert(key_name.to_string(), key.clone());
+        let data = serde_json::to_string(&user)?;
+        let key_hashes: BTreeMap<String, String> = user
+            .api_keys
+            .iter()
+            .map(|(k, rec)| (k.clone(), rec.key_hash.clone()))
+            .collect();
+        let key_hashes_json = serde_json::to_string(&key_hashes)?;
+        let changed = tx.execute(
+            "UPDATE users SET api_key_hashes_json = ?1, data = ?2
+             WHERE username = ?3 AND is_active = 1",
+            params![key_hashes_json, data, username],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM api_keys WHERE username = ?1 AND name = ?2",
+            params![username, key_name],
+        )?;
+        if !key.key_hash.is_empty() && !key.key_hash.starts_with("$argon2") {
+            let acl_json = serde_json::to_string(&key.acl)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO api_keys (
+                    key_hash, username, name, acl_json, created, last_used, expiry_ts
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    key.key_hash.to_ascii_lowercase(),
+                    username,
+                    key_name,
+                    acl_json,
+                    fmt_dt(key.created),
+                    key.last_used.map(fmt_dt),
+                    key.expiry_ts.map(fmt_dt),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Atomically remove a named API key from an existing user inside an IMMEDIATE transaction.
+    /// Returns `Ok(false)` if the user or key does not exist.
+    pub fn remove_user_api_key(&self, username: &str, key_name: &str) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT data, password_hash, api_key_hashes_json
+                 FROM users WHERE username = ?1",
+                params![username],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((d, ph, kh)) = row else {
+            return Ok(false);
+        };
+        let mut user = hydrate_user(&d, ph, &kh)?;
+        if user.api_keys.remove(key_name).is_none() {
+            return Ok(false);
+        }
+        let data = serde_json::to_string(&user)?;
+        let key_hashes: BTreeMap<String, String> = user
+            .api_keys
+            .iter()
+            .map(|(k, rec)| (k.clone(), rec.key_hash.clone()))
+            .collect();
+        let key_hashes_json = serde_json::to_string(&key_hashes)?;
+        tx.execute(
+            "UPDATE users SET api_key_hashes_json = ?1, data = ?2 WHERE username = ?3",
+            params![key_hashes_json, data, username],
+        )?;
+        tx.execute(
+            "DELETE FROM api_keys WHERE username = ?1 AND name = ?2",
+            params![username, key_name],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Atomically revoke every API key belonging to `username`, clearing both `api_keys`
+    /// and `users.data.api_keys` inside an IMMEDIATE transaction.
+    pub fn revoke_all_user_api_keys(&self, username: &str) -> StoreResult<usize> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let deleted_indexed = tx.execute(
+            "DELETE FROM api_keys WHERE username = ?1",
+            params![username],
+        )?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT data, password_hash, api_key_hashes_json
+                 FROM users WHERE username = ?1",
+                params![username],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let mut revoked = deleted_indexed;
+        if let Some((d, ph, kh)) = row {
+            let mut user = hydrate_user(&d, ph, &kh)?;
+            revoked = revoked.max(user.api_keys.len());
+            user.api_keys.clear();
+            let data = serde_json::to_string(&user)?;
+            tx.execute(
+                "UPDATE users SET api_key_hashes_json = '{}', data = ?1 WHERE username = ?2",
+                params![data, username],
+            )?;
+        }
+        tx.commit()?;
+        Ok(revoked)
+    }
+
+    /// Atomically update only `last_login` on an existing user without touching credentials,
+    /// roles, active status, or API keys.
+    pub fn update_user_last_login(&self, username: &str, ts: DateTime<Utc>) -> StoreResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM users WHERE username = ?1",
+                params![username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(d) = raw {
+            let mut user: User = serde_json::from_str(&d)?;
+            user.last_login = Some(ts);
+            let updated = serde_json::to_string(&user)?;
+            tx.execute(
+                "UPDATE users SET data = ?1 WHERE username = ?2",
+                params![updated, username],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically update only `settings` on an existing active user inside an IMMEDIATE transaction.
+    pub fn update_user_settings_atomic(
+        &self,
+        username: &str,
+        settings: &UserSettings,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT data, is_active FROM users WHERE username = ?1",
+                params![username],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((d, is_active)) = row else {
+            return Ok(false);
+        };
+        if is_active == 0 {
+            return Ok(false);
+        }
+        let mut user: User = serde_json::from_str(&d)?;
+        user.settings = settings.clone();
+        let updated = serde_json::to_string(&user)?;
+        let changed = tx.execute(
+            "UPDATE users SET data = ?1 WHERE username = ?2 AND is_active = 1",
+            params![updated, username],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Atomically load, mutate, and persist an existing user inside an IMMEDIATE transaction
+    /// without ever resurrecting a concurrently deleted user. Syncs `api_keys` only if changed.
+    pub fn update_existing_user_atomic<F>(
+        &self,
+        username: &str,
+        mutate: F,
+    ) -> StoreResult<Option<User>>
+    where
+        F: FnOnce(&mut User) -> StoreResult<()>,
+    {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT data, password_hash, api_key_hashes_json
+                 FROM users WHERE username = ?1",
+                params![username],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((d, ph, kh)) = row else {
+            return Ok(None);
+        };
+        let mut user = hydrate_user(&d, ph, &kh)?;
+        overlay_api_key_last_used(&tx, &mut user)?;
+        let orig_keys = user.api_keys.clone();
+        mutate(&mut user)?;
+
+        let data = serde_json::to_string(&user)?;
+        let key_hashes: BTreeMap<String, String> = user
+            .api_keys
+            .iter()
+            .map(|(k, rec)| (k.clone(), rec.key_hash.clone()))
+            .collect();
+        let key_hashes_json = serde_json::to_string(&key_hashes)?;
+        let changed = tx.execute(
+            "UPDATE users SET
+                is_admin = ?1,
+                is_active = ?2,
+                classification = ?3,
+                created = ?4,
+                password_hash = ?5,
+                api_key_hashes_json = ?6,
+                data = ?7
+             WHERE username = ?8",
+            params![
+                if user.is_admin { 1i64 } else { 0i64 },
+                if user.is_active { 1i64 } else { 0i64 },
+                user.classification,
+                fmt_dt(user.created),
+                user.password_hash,
+                key_hashes_json,
+                data,
+                username,
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+
+        if user.api_keys != orig_keys {
+            tx.execute(
+                "DELETE FROM api_keys WHERE username = ?1",
+                params![username],
+            )?;
+            for (name, rec) in &user.api_keys {
+                if rec.key_hash.is_empty() || rec.key_hash.starts_with("$argon2") {
+                    continue;
+                }
+                let acl_json = serde_json::to_string(&rec.acl)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO api_keys (
+                        key_hash, username, name, acl_json, created, last_used, expiry_ts
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        rec.key_hash.to_ascii_lowercase(),
+                        username,
+                        name,
+                        acl_json,
+                        fmt_dt(rec.created),
+                        rec.last_used.map(fmt_dt),
+                        rec.expiry_ts.map(fmt_dt),
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(Some(user))
     }
 
     /// Look up an active user by raw API key via O(1) indexed SHA-256 lookup in `api_keys`
@@ -2840,16 +3858,16 @@ impl Datastore {
         Ok(())
     }
 
-    /// Fetch an active (non-expired) session by raw token (stored hashed via SHA-256,
-    /// with seamless fallback for pre-upgrade plaintext tokens). Returns `None` if missing or expired.
+    /// Fetch an active (non-expired) session strictly by SHA-256 hash of the raw bearer token.
+    /// Returns `None` if missing or expired.
     pub fn get_session(&self, token: &str) -> StoreResult<Option<Session>> {
         let conn = self.conn()?;
         let token_hash = hash_api_key(token);
         let row: Option<(String, String, String, String)> = conn
             .query_row(
                 "SELECT token, username, created_at, expires_at
-                 FROM sessions WHERE token = ?1 OR token = ?2",
-                params![&token_hash, token],
+                 FROM sessions WHERE token = ?1",
+                params![&token_hash],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
@@ -2877,8 +3895,8 @@ impl Datastore {
         let conn = self.conn()?;
         let token_hash = hash_api_key(token);
         let deleted = conn.execute(
-            "DELETE FROM sessions WHERE token = ?1 OR token = ?2",
-            params![&token_hash, token],
+            "DELETE FROM sessions WHERE token = ?1",
+            params![&token_hash],
         )?;
         Ok(deleted > 0)
     }
@@ -2905,8 +3923,8 @@ impl Datastore {
             Some(tok) if !tok.trim().is_empty() => {
                 let token_hash = hash_api_key(tok);
                 conn.execute(
-                    "DELETE FROM sessions WHERE username = ?1 AND token != ?2 AND token != ?3",
-                    params![username, &token_hash, tok],
+                    "DELETE FROM sessions WHERE username = ?1 AND token != ?2",
+                    params![username, &token_hash],
                 )?
             }
             _ => conn.execute(
@@ -3528,10 +4546,13 @@ impl Datastore {
 
     pub fn list_external_shares(&self) -> StoreResult<Vec<ExternalShare>> {
         let conn = self.conn()?;
+        let now_s = fmt_dt(Utc::now());
         let mut stmt = conn.prepare(
-            "SELECT token_hash, passphrase_hash, data FROM external_shares ORDER BY created_at DESC LIMIT 200",
+            "SELECT token_hash, passphrase_hash, data FROM external_shares
+             ORDER BY revoked ASC, CASE WHEN expires_at > ?1 THEN 0 ELSE 1 END ASC, created_at DESC
+             LIMIT 200",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(params![&now_s], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -3547,6 +4568,168 @@ impl Datastore {
             out.push(s);
         }
         Ok(out)
+    }
+
+    /// Paginated external share listing with SQL-level owner and active-status filtering.
+    /// Returns `(page_items, total_matching)`.
+    pub fn list_external_shares_page(
+        &self,
+        created_by: Option<&str>,
+        active_only: bool,
+        offset: u64,
+        limit: u64,
+    ) -> StoreResult<(Vec<ExternalShare>, u64)> {
+        let conn = self.conn()?;
+        let mut conds: Vec<&'static str> = Vec::new();
+        let mut binds: Vec<SqlValue> = Vec::new();
+
+        if let Some(owner) = created_by.map(str::trim).filter(|s| !s.is_empty()) {
+            conds.push("created_by = ?");
+            binds.push(SqlValue::Text(owner.to_string()));
+        }
+        if active_only {
+            conds.push("revoked = 0 AND expires_at > ?");
+            binds.push(SqlValue::Text(fmt_dt(Utc::now())));
+        }
+
+        let where_sql = if conds.is_empty() {
+            "1 = 1".to_string()
+        } else {
+            conds.join(" AND ")
+        };
+
+        let count_refs: Vec<&dyn ToSql> = binds.iter().map(|v| v as &dyn ToSql).collect();
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM external_shares WHERE {where_sql}"),
+            count_refs.as_slice(),
+            |r| r.get(0),
+        )?;
+
+        let cap = limit.clamp(1, 500) as i64;
+        let off = offset as i64;
+        let mut data_binds = binds;
+        data_binds.push(SqlValue::Integer(cap));
+        data_binds.push(SqlValue::Integer(off));
+        let data_refs: Vec<&dyn ToSql> = data_binds.iter().map(|v| v as &dyn ToSql).collect();
+
+        let mut stmt = conn.prepare(&format!(
+            "SELECT token_hash, passphrase_hash, data FROM external_shares
+             WHERE {where_sql}
+             ORDER BY created_at DESC
+             LIMIT ? OFFSET ?"
+        ))?;
+        let rows = stmt.query_map(data_refs.as_slice(), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (th, ph, d) = r?;
+            let mut s: ExternalShare = serde_json::from_str(&d)?;
+            s.token_hash = th;
+            s.passphrase_hash = ph;
+            out.push(s);
+        }
+        Ok((out, total.max(0) as u64))
+    }
+
+    /// Count active (non-revoked, non-expired) external shares created by `username`.
+    pub fn count_active_external_shares_by_user(&self, username: &str) -> StoreResult<u64> {
+        let conn = self.conn()?;
+        let now_s = fmt_dt(Utc::now());
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM external_shares
+             WHERE created_by = ?1 AND revoked = 0 AND expires_at > ?2",
+            params![username, now_s],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Atomically revoke all active external shares created by `username`.
+    pub fn revoke_shares_for_creator(&self, username: &str) -> StoreResult<usize> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let revoked = revoke_shares_for_creator_in_tx(&tx, username)?;
+        tx.commit()?;
+        Ok(revoked)
+    }
+
+    /// Atomically revoke all active external shares bound to a quarantined transfer item
+    /// (matching either the quarantine item's `sha256`/`clean_sha256` or an uploaded file's `quarantine_id`).
+    pub fn revoke_shares_for_quarantine(&self, quarantine_id: &str) -> StoreResult<usize> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let q_raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM transfer_quarantine WHERE id = ?1",
+                params![quarantine_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut target_shas: BTreeSet<String> = BTreeSet::new();
+        if let Some(raw) = q_raw {
+            if let Ok(item) = serde_json::from_str::<TransferQuarantineItem>(&raw) {
+                if !item.sha256.trim().is_empty() {
+                    target_shas.insert(item.sha256.trim().to_ascii_lowercase());
+                }
+                if let Some(clean) = item.clean_sha256 {
+                    if !clean.trim().is_empty() {
+                        target_shas.insert(clean.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+
+        let active_shares: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT id, data FROM external_shares WHERE revoked = 0")?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut revoked = 0usize;
+        for (share_id, raw) in active_shares {
+            let Ok(mut share) = serde_json::from_str::<ExternalShare>(&raw) else {
+                continue;
+            };
+            let matches_direct_qid = share.quarantine_id.as_deref() == Some(quarantine_id);
+            let matches_sha = share
+                .file_sha256
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .is_some_and(|s| target_shas.contains(&s));
+            let matches_upload = share
+                .uploaded_files
+                .iter()
+                .any(|u| u.quarantine_id.as_deref() == Some(quarantine_id));
+            if matches_direct_qid || matches_sha || matches_upload {
+                share.revoked = true;
+                let updated_json = serde_json::to_string(&share)?;
+                let changed = tx.execute(
+                    "UPDATE external_shares SET revoked = 1, data = ?1 WHERE id = ?2 AND revoked = 0",
+                    params![updated_json, share_id],
+                )?;
+                revoked += changed;
+            }
+        }
+        tx.commit()?;
+        Ok(revoked)
+    }
+
+    /// Purge expired or revoked external shares older than `older_than`.
+    pub fn purge_stale_external_shares(&self, older_than: DateTime<Utc>) -> StoreResult<u64> {
+        let conn = self.conn()?;
+        let cutoff = fmt_dt(older_than);
+        let deleted = conn.execute(
+            "DELETE FROM external_shares
+             WHERE expires_at <= ?1 OR (revoked = 1 AND created_at <= ?1)",
+            params![&cutoff],
+        )?;
+        Ok(deleted as u64)
     }
 
     pub fn revoke_external_share(&self, id: &str) -> StoreResult<bool> {
@@ -3619,12 +4802,14 @@ impl Datastore {
     }
 
     /// Atomically append an uploaded file record to an external share without overwriting
-    /// concurrent revocation or `use_count` changes.
+    /// concurrent revocation or `use_count` changes. Retains at most the 200 most recent
+    /// upload entries so the share JSON never grows unbounded.
     pub fn append_external_share_upload(
         &self,
         share_id: &str,
         upload: gantry_models::ShareUploadedFile,
     ) -> StoreResult<()> {
+        const MAX_SHARE_UPLOADED_FILES: usize = 200;
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let raw: Option<String> = tx
@@ -3637,6 +4822,10 @@ impl Datastore {
         if let Some(d) = raw {
             let mut share: ExternalShare = serde_json::from_str(&d)?;
             share.uploaded_files.push(upload);
+            if share.uploaded_files.len() > MAX_SHARE_UPLOADED_FILES {
+                let excess = share.uploaded_files.len() - MAX_SHARE_UPLOADED_FILES;
+                share.uploaded_files.drain(..excess);
+            }
             let updated_json = serde_json::to_string(&share)?;
             tx.execute(
                 "UPDATE external_shares SET data = ?1 WHERE id = ?2",
@@ -3738,6 +4927,44 @@ impl Datastore {
         let conn = self.conn()?;
         let deleted = conn.execute("DELETE FROM transfer_connectors WHERE id = ?1", params![id])?;
         Ok(deleted > 0)
+    }
+
+    /// Atomically update runtime counters (`last_run`, `files_processed`, `files_quarantined`)
+    /// on an existing transfer connector without resurrecting a deleted connector or clobbering
+    /// concurrent configuration changes.
+    pub fn update_transfer_connector_stats(
+        &self,
+        id: &str,
+        last_run: DateTime<Utc>,
+        processed_delta: u64,
+        quarantined_delta: u64,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM transfer_connectors WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(d) = raw else {
+            return Ok(false);
+        };
+        let mut connector: TransferConnector = serde_json::from_str(&d)?;
+        connector.last_run = Some(last_run);
+        connector.files_processed = connector.files_processed.saturating_add(processed_delta);
+        connector.files_quarantined = connector
+            .files_quarantined
+            .saturating_add(quarantined_delta);
+        connector.updated_at = last_run;
+        let data = serde_json::to_string(&connector)?;
+        let changed = tx.execute(
+            "UPDATE transfer_connectors SET updated_at = ?1, data = ?2 WHERE id = ?3",
+            params![fmt_dt(last_run), data, id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
     }
 
     // ------------------------------------------------------------------------
@@ -3843,6 +5070,99 @@ impl Datastore {
         Ok(())
     }
 
+    /// Atomically purge any expired row for `key`, inspect if an active record exists, and
+    /// if absent insert an in-progress (`102`) claim with a short TTL — all inside one IMMEDIATE
+    /// transaction.
+    ///
+    /// Returns `Ok(Some(existing))` if a live (completed or in-progress) record already exists,
+    /// or `Ok(None)` if this caller successfully claimed the slot.
+    pub fn claim_or_get_idempotency(
+        &self,
+        key: &str,
+        request_hash: &str,
+        now: DateTime<Utc>,
+        in_progress_ttl_secs: i64,
+    ) -> StoreResult<Option<IdempotencyRecord>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now_str = fmt_dt(now);
+        tx.execute(
+            "DELETE FROM idempotency_keys WHERE key = ?1 AND expires_at <= ?2",
+            params![key, &now_str],
+        )?;
+        let existing: Option<(String, String, i64, String, String, String)> = tx
+            .query_row(
+                "SELECT key, request_hash, status_code, response_json, created_at, expires_at
+                 FROM idempotency_keys WHERE key = ?1",
+                params![key],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((k, req_hash, status, resp, created, expires)) = existing {
+            tx.commit()?;
+            return Ok(Some(IdempotencyRecord {
+                key: k,
+                request_hash: req_hash,
+                status_code: status as u16,
+                response_json: resp,
+                created_at: parse_dt(&created)?,
+                expires_at: parse_dt(&expires)?,
+            }));
+        }
+        let expires = now + ChronoDuration::seconds(in_progress_ttl_secs.max(1));
+        tx.execute(
+            "INSERT INTO idempotency_keys (key, request_hash, status_code, response_json, created_at, expires_at)
+             VALUES (?1, ?2, 102, '', ?3, ?4)",
+            params![key, request_hash, now_str, fmt_dt(expires)],
+        )?;
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// Release an in-progress (`status_code = 102`) idempotency claim only if it belongs to
+    /// `request_hash`, preventing a failing request from deleting another caller's finalized record.
+    pub fn delete_idempotency_if_in_progress(
+        &self,
+        key: &str,
+        request_hash: &str,
+    ) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM idempotency_keys
+             WHERE key = ?1 AND request_hash = ?2 AND status_code = 102",
+            params![key, request_hash],
+        )?;
+        Ok(())
+    }
+
+    /// Atomically finalize an in-progress (`status_code = 102`) idempotency claim matching both
+    /// `rec.key` and `rec.request_hash`. Returns `Ok(true)` if the claim was finalized.
+    pub fn finalize_idempotency_record(&self, rec: &IdempotencyRecord) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE idempotency_keys
+             SET status_code = ?2, response_json = ?3, expires_at = ?4
+             WHERE key = ?1 AND request_hash = ?5 AND status_code = 102",
+            params![
+                rec.key,
+                rec.status_code as i64,
+                rec.response_json,
+                fmt_dt(rec.expires_at),
+                rec.request_hash,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn purge_expired_idempotency_keys(&self) -> StoreResult<u64> {
         let conn = self.conn()?;
         let deleted = conn.execute(
@@ -3915,6 +5235,111 @@ impl Datastore {
         Ok(deleted > 0)
     }
 
+    /// Atomically store a pending (`enabled = 0`) MFA enrollment record inside an IMMEDIATE
+    /// transaction. Returns `Ok(false)` without modifying the table if an enabled MFA row
+    /// already exists for `rec.username`.
+    pub fn put_user_mfa_pending(&self, rec: &UserMfaRecord) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing_enabled: Option<i64> = tx
+            .query_row(
+                "SELECT enabled FROM user_mfa WHERE username = ?1",
+                params![rec.username],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_enabled.is_some_and(|e| e != 0) {
+            return Ok(false);
+        }
+        let hashes_json = serde_json::to_string(&rec.recovery_hashes)?;
+        tx.execute(
+            "INSERT INTO user_mfa (username, secret_b32, enabled, enrolled_at, last_used_step, recovery_hashes_json)
+             VALUES (?1, ?2, 0, ?3, ?4, ?5)
+             ON CONFLICT(username) DO UPDATE SET
+                secret_b32 = excluded.secret_b32,
+                enabled = 0,
+                enrolled_at = excluded.enrolled_at,
+                last_used_step = excluded.last_used_step,
+                recovery_hashes_json = excluded.recovery_hashes_json
+             WHERE user_mfa.enabled = 0",
+            params![
+                rec.username,
+                rec.secret_b32,
+                rec.enrolled_at.map(fmt_dt),
+                rec.last_used_step.map(|v| v as i64),
+                hashes_json,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Atomically transition a pending (`enabled = 0`) MFA record to `enabled = 1` with
+    /// `last_used_step = step` inside an IMMEDIATE transaction. Returns `Ok(None)` if no
+    /// pending record exists or MFA is already enabled.
+    pub fn enable_user_mfa_atomic(
+        &self,
+        username: &str,
+        step: i64,
+    ) -> StoreResult<Option<UserMfaRecord>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        type MfaRow = (String, String, i64, Option<String>, Option<i64>, String);
+        let row: Option<MfaRow> = tx
+            .query_row(
+                "SELECT username, secret_b32, enabled, enrolled_at, last_used_step, recovery_hashes_json
+                 FROM user_mfa WHERE username = ?1",
+                params![username],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((u, secret, enabled, _enrolled, _last_step, hashes_json)) = row else {
+            return Ok(None);
+        };
+        if enabled != 0 {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let changed = tx.execute(
+            "UPDATE user_mfa
+             SET enabled = 1, enrolled_at = ?1, last_used_step = ?2
+             WHERE username = ?3 AND enabled = 0",
+            params![fmt_dt(now), step, username],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        tx.commit()?;
+        let recovery_hashes: Vec<String> = serde_json::from_str(&hashes_json).unwrap_or_default();
+        Ok(Some(UserMfaRecord {
+            username: u,
+            secret_b32: secret,
+            enabled: true,
+            enrolled_at: Some(now),
+            last_used_step: u64::try_from(step).ok(),
+            recovery_hashes,
+        }))
+    }
+
+    /// Delete a pending (disabled) MFA enrollment without affecting an active MFA enrollment.
+    pub fn delete_user_mfa_if_disabled(&self, username: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM user_mfa WHERE username = ?1 AND enabled = 0",
+            params![username],
+        )?;
+        Ok(deleted > 0)
+    }
+
     /// Atomically advance `last_used_step` for an enabled MFA account to prevent concurrent
     /// TOTP replay within the same 30-second window.
     pub fn try_advance_mfa_step(&self, username: &str, step: u64) -> StoreResult<bool> {
@@ -3980,6 +5405,13 @@ impl Datastore {
         Ok(deleted as u64)
     }
 
+    /// Return the current number of rows in `oidc_states` (for bounding state-table DoS).
+    pub fn count_oidc_states(&self) -> StoreResult<usize> {
+        let conn = self.conn()?;
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM oidc_states", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
     pub fn list_sso_providers(&self) -> StoreResult<Vec<SsoProviderConfig>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare("SELECT data FROM sso_providers ORDER BY name ASC")?;
@@ -4004,9 +5436,10 @@ impl Datastore {
     }
 
     pub fn put_sso_provider(&self, provider: &SsoProviderConfig) -> StoreResult<()> {
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let data = serde_json::to_string(provider)?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO sso_providers (id, name, enabled, updated_at, data)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(id) DO UPDATE SET
@@ -4022,54 +5455,190 @@ impl Datastore {
                 data,
             ],
         )?;
+        // Invalidate any in-flight OIDC PKCE states issued under prior provider settings
+        // or before disablement.
+        tx.execute(
+            "DELETE FROM oidc_states WHERE provider_id = ?1",
+            params![provider.id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn delete_sso_provider(&self, id: &str) -> StoreResult<bool> {
-        let conn = self.conn()?;
-        let deleted = conn.execute("DELETE FROM sso_providers WHERE id = ?1", params![id])?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM oidc_states WHERE provider_id = ?1",
+            params![id],
+        )?;
+        let deleted = tx.execute("DELETE FROM sso_providers WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(deleted > 0)
     }
 
     pub fn put_oidc_state(&self, rec: &OidcStateRecord) -> StoreResult<()> {
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO oidc_states (state_token, provider_id, code_verifier, expires_at)
-             VALUES (?1, ?2, ?3, ?4)",
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let provider_updated_at: Option<String> = tx
+            .query_row(
+                "SELECT updated_at FROM sso_providers WHERE id = ?1 AND enabled = 1",
+                params![rec.provider_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "INSERT INTO oidc_states (
+                state_token, provider_id, code_verifier, expires_at,
+                provider_updated_at, browser_binding_hash, nonce, redirect_uri
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL)",
             params![
                 rec.state_token,
                 rec.provider_id,
                 rec.code_verifier,
                 fmt_dt(rec.expires_at),
+                provider_updated_at,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
+    /// Store an OIDC PKCE state along with optional `provider_updated_at`, `browser_binding_hash`,
+    /// `nonce`, and `redirect_uri` fields. If `provider_updated_at` is `None`, snapshots the
+    /// current `sso_providers.updated_at` for an enabled provider.
+    pub fn put_oidc_state_full(&self, rec: &OidcStateFull) -> StoreResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let provider_updated_at = match rec.provider_updated_at {
+            Some(dt) => Some(fmt_dt(dt)),
+            None => tx
+                .query_row(
+                    "SELECT updated_at FROM sso_providers WHERE id = ?1 AND enabled = 1",
+                    params![rec.provider_id],
+                    |r| r.get(0),
+                )
+                .optional()?,
+        };
+        tx.execute(
+            "INSERT INTO oidc_states (
+                state_token, provider_id, code_verifier, expires_at,
+                provider_updated_at, browser_binding_hash, nonce, redirect_uri
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.state_token,
+                rec.provider_id,
+                rec.code_verifier,
+                fmt_dt(rec.expires_at),
+                provider_updated_at,
+                rec.browser_binding_hash,
+                rec.nonce,
+                rec.redirect_uri,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically consume a single-use OIDC PKCE state inside an IMMEDIATE transaction
+    /// (`DELETE ... RETURNING`) and verify the referenced SSO provider still exists, has
+    /// `enabled = 1`, and matches `provider_updated_at`.
     pub fn consume_oidc_state(&self, state_token: &str) -> StoreResult<Option<OidcStateRecord>> {
-        let conn = self.conn()?;
+        Ok(self
+            .consume_oidc_state_full(state_token)?
+            .map(|full| OidcStateRecord {
+                state_token: full.state_token,
+                provider_id: full.provider_id,
+                code_verifier: full.code_verifier,
+                expires_at: full.expires_at,
+            }))
+    }
+
+    /// Atomically consume a single-use OIDC PKCE state (returning full metadata) inside an
+    /// IMMEDIATE transaction and verify the referenced SSO provider still exists, is enabled,
+    /// and matches `provider_updated_at`.
+    pub fn consume_oidc_state_full(&self, state_token: &str) -> StoreResult<Option<OidcStateFull>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now_str = fmt_dt(Utc::now());
-        let row: Option<(String, String, String, String)> = conn
+
+        // Purge expired states first.
+        tx.execute(
+            "DELETE FROM oidc_states WHERE expires_at <= ?1",
+            params![&now_str],
+        )?;
+
+        type OidcRow = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let row: Option<OidcRow> = tx
             .query_row(
-                "SELECT state_token, provider_id, code_verifier, expires_at
-                 FROM oidc_states WHERE state_token = ?1 AND expires_at > ?2",
-                params![state_token, now_str],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                "DELETE FROM oidc_states
+                 WHERE state_token = ?1 AND expires_at > ?2
+                 RETURNING state_token, provider_id, code_verifier, expires_at,
+                           provider_updated_at, browser_binding_hash, nonce, redirect_uri",
+                params![state_token, &now_str],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
             )
             .optional()?;
-        let _ = conn.execute(
-            "DELETE FROM oidc_states WHERE state_token = ?1 OR expires_at <= ?2",
-            params![state_token, now_str],
-        );
-        row.map(|(st, pid, cv, exp)| {
-            Ok(OidcStateRecord {
-                state_token: st,
-                provider_id: pid,
-                code_verifier: cv,
-                expires_at: parse_dt(&exp)?,
-            })
-        })
-        .transpose()
+
+        let Some((st, pid, cv, exp, rec_prov_upd, bbh, nonce, redirect_uri)) = row else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        // Verify the referenced SSO provider still exists, is enabled, and has not been modified
+        // since this state was issued. Commit the deletion either way so stale states are purged.
+        let provider_row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT enabled, updated_at FROM sso_providers WHERE id = ?1",
+                params![&pid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        tx.commit()?;
+
+        let Some((enabled, current_updated_at)) = provider_row else {
+            return Ok(None);
+        };
+        if enabled == 0 {
+            return Ok(None);
+        }
+        let Some(ref recorded_updated_at) = rec_prov_upd else {
+            return Ok(None);
+        };
+        if recorded_updated_at != &current_updated_at {
+            return Ok(None);
+        }
+
+        Ok(Some(OidcStateFull {
+            state_token: st,
+            provider_id: pid,
+            code_verifier: cv,
+            expires_at: parse_dt(&exp)?,
+            provider_updated_at: Some(parse_dt(recorded_updated_at)?),
+            browser_binding_hash: bbh,
+            nonce,
+            redirect_uri,
+        }))
     }
 
     pub fn get_directory_config(&self) -> StoreResult<DirectoryConfig> {
@@ -4389,7 +5958,8 @@ impl Datastore {
         user_classification: Option<&str>,
         markings: Option<&ClassificationEngine>,
     ) -> StoreResult<SearchResult<T>> {
-        let compiled = compile_query(query, schema)?;
+        let ast = parse_query(query)?;
+        let compiled = compile_ast(&ast, schema)?;
         let order_by = compile_sort(sort, schema);
         let conn = self.conn()?;
 
@@ -4397,7 +5967,7 @@ impl Datastore {
             user_classification.is_some() && markings.is_some_and(ClassificationEngine::enforce);
 
         if !enforce_c12n {
-            // Fast SQL-level COUNT + LIMIT/OFFSET path.
+            // Fast SQL-level COUNT + LIMIT/OFFSET path when classification is not enforced.
             let param_refs: Vec<&dyn ToSql> =
                 compiled.params.iter().map(|p| p as &dyn ToSql).collect();
             let count_sql = format!(
@@ -4433,87 +6003,178 @@ impl Datastore {
             });
         }
 
-        // Fast SQL-native classification filtering path when using the standard level-only TLP
-        // definition: pushes `access_lvl <= ?` directly into SQLite `COUNT(*)` and `LIMIT/OFFSET`.
-        if let (Some(user_c), Some(engine)) = (user_classification, markings) {
-            if is_default_tlp_engine(engine) {
-                let Ok(user_parts) = engine.parts_with_options(user_c, true) else {
-                    return Ok(SearchResult {
-                        items: Vec::new(),
-                        total: 0,
-                        offset,
-                        rows,
-                        facets: BTreeMap::new(),
-                    });
-                };
-                let user_lvl = i64::from(user_parts.level);
-                let where_with_acl = format!("({}) AND access_lvl <= ?", compiled.where_sql);
-                let mut count_params = compiled.params.clone();
-                count_params.push(SqlValue::Integer(user_lvl));
-                let count_refs: Vec<&dyn ToSql> =
-                    count_params.iter().map(|p| p as &dyn ToSql).collect();
+        // Always enforce per-row `ClassificationEngine::is_accessible` rather than relying
+        // solely on derived `access_lvl` integers (which cannot represent caveats/groups or
+        // protect against preset drift).
+        let (Some(user_c), Some(engine)) = (user_classification, markings) else {
+            unreachable!("enforce_c12n implies user_classification and markings are Some");
+        };
 
-                let count_sql = format!(
-                    "SELECT COUNT(*) FROM {} WHERE {}",
-                    schema.table, where_with_acl
-                );
-                let total: i64 =
-                    conn.query_row(&count_sql, count_refs.as_slice(), |row| row.get(0))?;
+        let needs_nested_redaction = matches!(schema.index_name, "result" | "badlist" | "safelist");
+        let is_match_all = matches!(ast, QueryAst::MatchAll);
+        let has_not = ast_contains_not(&ast);
 
-                let mut items = Vec::new();
-                if rows > 0 && total > 0 {
-                    let data_sql = format!(
-                        "SELECT data FROM {} WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
-                        schema.table, where_with_acl, order_by
-                    );
-                    let mut data_params = count_params;
-                    data_params.push(SqlValue::Integer(rows as i64));
-                    data_params.push(SqlValue::Integer(offset as i64));
-                    let data_refs: Vec<&dyn ToSql> =
-                        data_params.iter().map(|p| p as &dyn ToSql).collect();
+        if !needs_nested_redaction {
+            let param_refs: Vec<&dyn ToSql> =
+                compiled.params.iter().map(|p| p as &dyn ToSql).collect();
+            let sql = format!(
+                "SELECT classification, data FROM {} WHERE {} ORDER BY {}",
+                schema.table, compiled.where_sql, order_by
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mapped = stmt.query_map(param_refs.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
 
-                    let mut stmt = conn.prepare(&data_sql)?;
-                    let mapped =
-                        stmt.query_map(data_refs.as_slice(), |row| row.get::<_, String>(0))?;
-                    for r in mapped {
-                        items.push(serde_json::from_str(&r?)?);
-                    }
+            let mut total = 0u64;
+            let mut items = Vec::new();
+            let end = offset.saturating_add(rows);
+
+            for r in mapped {
+                let (c12n, data) = r?;
+                if !is_accessible_row(&c12n, user_classification, markings) {
+                    continue;
                 }
-
-                return Ok(SearchResult {
-                    items,
-                    total: total.max(0) as u64,
-                    offset,
-                    rows,
-                    facets: BTreeMap::new(),
-                });
+                if total >= offset && total < end {
+                    items.push(serde_json::from_str(&data)?);
+                }
+                total += 1;
             }
+
+            return Ok(SearchResult {
+                items,
+                total,
+                offset,
+                rows,
+                facets: BTreeMap::new(),
+            });
         }
 
-        // Custom classification YAML (groups/required/custom levels) path: evaluate
-        // `ClassificationEngine::is_accessible` per row so `total`, `offset`, and `rows`
-        // remain 100% exact without leaking inaccessible documents.
-        let param_refs: Vec<&dyn ToSql> = compiled.params.iter().map(|p| p as &dyn ToSql).collect();
-        let sql = format!(
-            "SELECT classification, data FROM {} WHERE {} ORDER BY {}",
-            schema.table, compiled.where_sql, order_by
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mapped = stmt.query_map(param_refs.as_slice(), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
+        // Redacted-document search path (`result`, `badlist`, `safelist`):
+        // 1. Verify top-level row accessibility via `ClassificationEngine`.
+        // 2. Redact inaccessible nested `sections`/`subsections`/`extracted`/`supplementary`
+        //    (for `result`) or `sources` (for `badlist`/`safelist`).
+        // 3. Re-evaluate the compiled query against the redacted JSON so queries cannot match
+        //    (or use `NOT` to probe) text inside redacted sections/sources.
+        let pk_col = if schema.index_name == "result" {
+            "key"
+        } else {
+            "id"
+        };
+        let candidates: Vec<(String, String)> = {
+            let (select_sql, bind_params): (String, Vec<&dyn ToSql>) = if has_not {
+                (
+                    format!(
+                        "SELECT {pk_col}, classification, data FROM {} ORDER BY {}",
+                        schema.table, order_by
+                    ),
+                    Vec::new(),
+                )
+            } else {
+                (
+                    format!(
+                        "SELECT {pk_col}, classification, data FROM {} WHERE {} ORDER BY {}",
+                        schema.table, compiled.where_sql, order_by
+                    ),
+                    compiled.params.iter().map(|p| p as &dyn ToSql).collect(),
+                )
+            };
+            let mut stmt = conn.prepare(&select_sql)?;
+            let mapped = stmt.query_map(bind_params.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in mapped {
+                let (pk, c12n, data) = r?;
+                if is_accessible_row(&c12n, user_classification, markings) {
+                    out.push((pk, data));
+                }
+            }
+            out
+        };
+
+        let verify_sql = if !is_match_all {
+            let projection = match schema.index_name {
+                "result" => {
+                    "SELECT key, sha256, service_name, service_version, score, classification, created, expiry_ts, ? AS data FROM results WHERE key = ?"
+                }
+                "badlist" => {
+                    "SELECT id, entry_type, hash_sha256, hash_sha1, hash_md5, tag_type, tag_value, enabled, classification, updated, expiry_ts, ? AS data FROM badlist WHERE id = ?"
+                }
+                "safelist" => {
+                    "SELECT id, entry_type, hash_sha256, hash_sha1, hash_md5, tag_type, tag_value, sig_name, enabled, classification, updated, expiry_ts, ? AS data FROM safelist WHERE id = ?"
+                }
+                _ => unreachable!(),
+            };
+            Some(format!(
+                "SELECT 1 FROM ({projection}) WHERE ({})",
+                compiled.where_sql
+            ))
+        } else {
+            None
+        };
+        let mut verify_stmt = verify_sql
+            .as_deref()
+            .map(|sql| conn.prepare(sql))
+            .transpose()?;
 
         let mut total = 0u64;
         let mut items = Vec::new();
         let end = offset.saturating_add(rows);
 
-        for r in mapped {
-            let (c12n, data) = r?;
-            if !is_accessible_row(&c12n, user_classification, markings) {
-                continue;
+        for (pk, raw_data) in candidates {
+            let (final_json, was_redacted) = match schema.index_name {
+                "result" => {
+                    let mut res: AnalysisResult = serde_json::from_str(&raw_data)?;
+                    let redacted = redact_analysis_result(&mut res, user_c, engine);
+                    if redacted {
+                        (serde_json::to_string(&res)?, true)
+                    } else {
+                        (raw_data, false)
+                    }
+                }
+                "badlist" => {
+                    let mut entry: BadlistEntry = serde_json::from_str(&raw_data)?;
+                    let redacted = redact_list_sources(&mut entry.sources, user_c, engine);
+                    if redacted {
+                        (serde_json::to_string(&entry)?, true)
+                    } else {
+                        (raw_data, false)
+                    }
+                }
+                "safelist" => {
+                    let mut entry: SafelistEntry = serde_json::from_str(&raw_data)?;
+                    let redacted = redact_list_sources(&mut entry.sources, user_c, engine);
+                    if redacted {
+                        (serde_json::to_string(&entry)?, true)
+                    } else {
+                        (raw_data, false)
+                    }
+                }
+                _ => (raw_data, false),
+            };
+
+            if let Some(ref mut vstmt) = verify_stmt {
+                if was_redacted || has_not {
+                    let mut vparams: Vec<SqlValue> = Vec::with_capacity(2 + compiled.params.len());
+                    vparams.push(SqlValue::Text(final_json.clone()));
+                    vparams.push(SqlValue::Text(pk));
+                    vparams.extend(compiled.params.iter().cloned());
+                    let vrefs: Vec<&dyn ToSql> = vparams.iter().map(|p| p as &dyn ToSql).collect();
+                    let matched: Option<i64> =
+                        vstmt.query_row(vrefs.as_slice(), |r| r.get(0)).optional()?;
+                    if matched.is_none() {
+                        continue;
+                    }
+                }
             }
+
             if total >= offset && total < end {
-                items.push(serde_json::from_str(&data)?);
+                items.push(serde_json::from_str(&final_json)?);
             }
             total += 1;
         }
@@ -4562,7 +6223,7 @@ impl Datastore {
             resolved_sha256s.insert(norm.clone());
         }
 
-        // 2. Badlist entries matching hash or id
+        // 2. Badlist entries matching hash or id (redacting inaccessible sources)
         let mut badlist = Vec::new();
         {
             let mut stmt = conn.prepare(
@@ -4575,12 +6236,18 @@ impl Datastore {
             for r in rows {
                 let (c12n, data) = r?;
                 if is_accessible_row(&c12n, user_classification, markings) {
-                    badlist.push(serde_json::from_str(&data)?);
+                    let mut entry: BadlistEntry = serde_json::from_str(&data)?;
+                    if let (Some(user_c), Some(engine)) = (user_classification, markings) {
+                        if engine.enforce() {
+                            redact_list_sources(&mut entry.sources, user_c, engine);
+                        }
+                    }
+                    badlist.push(entry);
                 }
             }
         }
 
-        // 3. Safelist entries matching hash or id
+        // 3. Safelist entries matching hash or id (redacting inaccessible sources)
         let mut safelist = Vec::new();
         {
             let mut stmt = conn.prepare(
@@ -4593,7 +6260,13 @@ impl Datastore {
             for r in rows {
                 let (c12n, data) = r?;
                 if is_accessible_row(&c12n, user_classification, markings) {
-                    safelist.push(serde_json::from_str(&data)?);
+                    let mut entry: SafelistEntry = serde_json::from_str(&data)?;
+                    if let (Some(user_c), Some(engine)) = (user_classification, markings) {
+                        if engine.enforce() {
+                            redact_list_sources(&mut entry.sources, user_c, engine);
+                        }
+                    }
+                    safelist.push(entry);
                 }
             }
         }
@@ -4692,11 +6365,82 @@ impl Datastore {
         })
     }
 
+    /// Return clearance-filtered row counts across all core tables for non-admin callers.
+    pub fn system_counts_for_clearance(
+        &self,
+        user_c12n: &str,
+        markings: &ClassificationEngine,
+    ) -> StoreResult<SystemCounts> {
+        if !markings.enforce() {
+            return self.system_counts();
+        }
+        let conn = self.conn()?;
+        let count_accessible = |tbl: &str| -> StoreResult<u64> {
+            let mut stmt = conn.prepare(&format!("SELECT classification FROM {tbl}"))?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut count = 0u64;
+            for r in rows {
+                let c12n = r?;
+                if markings.is_accessible(user_c12n, &c12n).unwrap_or(false) {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        };
+        let services: i64 = conn.query_row("SELECT COUNT(*) FROM services", [], |r| r.get(0))?;
+        let sessions = {
+            let mut stmt = conn.prepare(
+                "SELECT u.classification FROM sessions s
+                 INNER JOIN users u ON u.username = s.username",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut count = 0u64;
+            for r in rows {
+                let c12n = r?;
+                if markings.is_accessible(user_c12n, &c12n).unwrap_or(false) {
+                    count += 1;
+                }
+            }
+            count
+        };
+        Ok(SystemCounts {
+            submissions: count_accessible("submissions")?,
+            files: count_accessible("files")?,
+            results: count_accessible("results")?,
+            errors: count_accessible("errors")?,
+            alerts: count_accessible("alerts")?,
+            workflows: count_accessible("workflows")?,
+            services: services.max(0) as u64,
+            heuristics: count_accessible("heuristics")?,
+            signatures: count_accessible("signatures")?,
+            badlist: count_accessible("badlist")?,
+            safelist: count_accessible("safelist")?,
+            users: count_accessible("users")?,
+            sessions,
+            ontologies: count_accessible("ontologies")?,
+        })
+    }
+
+    /// Return `true` if `sha256` is still actively referenced by any non-expired `files` row,
+    /// non-expired active `transfer_quarantine` item (`sha256` or `clean_sha256`), or active
+    /// `external_shares` row (`file_sha256`).
+    pub fn is_blob_referenced(&self, sha256: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let now_s = fmt_dt(Utc::now());
+        is_blob_referenced_on_conn(&conn, sha256, &now_s)
+    }
+
     /// Delete all expired records (`expiry_ts <= now`) across submissions, files, results,
-    /// alerts, badlist, safelist, and expired sessions.
+    /// alerts, badlist, safelist, sessions, idempotency keys, OIDC states, and long-expired/
+    /// revoked external shares (> 30 days).
+    ///
+    /// `expired_file_sha256s` excludes any blob still actively referenced by non-expired
+    /// `transfer_quarantine` items or active `external_shares`, and includes unreferenced blobs
+    /// from expired/rejected quarantine items and expired/revoked shares so `Storage::purge_expired`
+    /// reclaims them cleanly.
     pub fn delete_expired(&self, now: DateTime<Utc>) -> StoreResult<ExpiryReport> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now_s = fmt_dt(now);
 
         // Collect expired submission IDs so we also clean up submission_files & ontologies.
@@ -4716,14 +6460,67 @@ impl Datastore {
             params![&now_s],
         )? as u64;
 
-        // Collect expired file SHA-256s so callers can remove blobs from the filestore too.
-        let expired_file_sha256s: Vec<String> = {
+        // Collect candidate blob hashes from expired files, expired/rejected quarantine items,
+        // and expired/revoked external shares before pruning DB rows.
+        let mut candidate_shas: BTreeSet<String> = BTreeSet::new();
+        {
             let mut stmt = tx.prepare(
                 "SELECT sha256 FROM files WHERE expiry_ts IS NOT NULL AND expiry_ts <= ?1",
             )?;
             let rows = stmt.query_map(params![&now_s], |r| r.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
+            for r in rows {
+                let s = r?.trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    candidate_shas.insert(s);
+                }
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT json_extract(data, '$.sha256'), json_extract(data, '$.clean_sha256')
+                 FROM transfer_quarantine
+                 WHERE status IN ('rejected', 'expired')
+                    OR (expires_at IS NOT NULL AND expires_at <= ?1)",
+            )?;
+            let rows = stmt.query_map(params![&now_s], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            })?;
+            for r in rows {
+                let (sha_opt, clean_opt) = r?;
+                if let Some(s) = sha_opt {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        candidate_shas.insert(norm);
+                    }
+                }
+                if let Some(s) = clean_opt {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        candidate_shas.insert(norm);
+                    }
+                }
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT json_extract(data, '$.file_sha256')
+                 FROM external_shares
+                 WHERE revoked = 1 OR expires_at <= ?1",
+            )?;
+            let rows = stmt.query_map(params![&now_s], |r| r.get::<_, Option<String>>(0))?;
+            for r in rows {
+                if let Some(s) = r? {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        candidate_shas.insert(norm);
+                    }
+                }
+            }
+        }
+
         let files = tx.execute(
             "DELETE FROM files WHERE expiry_ts IS NOT NULL AND expiry_ts <= ?1",
             params![&now_s],
@@ -4753,6 +6550,31 @@ impl Datastore {
             "DELETE FROM sessions WHERE expires_at <= ?1",
             params![&now_s],
         )? as u64;
+
+        // Purge expired idempotency keys, expired OIDC states, and long-expired/revoked shares (> 30d).
+        tx.execute(
+            "DELETE FROM idempotency_keys WHERE expires_at <= ?1",
+            params![&now_s],
+        )?;
+        tx.execute(
+            "DELETE FROM oidc_states WHERE expires_at <= ?1",
+            params![&now_s],
+        )?;
+        let share_purge_cutoff = fmt_dt(now - ChronoDuration::days(30));
+        tx.execute(
+            "DELETE FROM external_shares
+             WHERE expires_at <= ?1 OR (revoked = 1 AND created_at <= ?1)",
+            params![&share_purge_cutoff],
+        )?;
+
+        // Only return blobs that have NO remaining active reference across files,
+        // transfer_quarantine, and external_shares.
+        let mut expired_file_sha256s = Vec::new();
+        for sha in candidate_shas {
+            if !is_blob_referenced_on_conn(&tx, &sha, &now_s)? {
+                expired_file_sha256s.push(sha);
+            }
+        }
 
         tx.commit()?;
 
@@ -4833,27 +6655,257 @@ fn default_pspf_engine() -> &'static ClassificationEngine {
     })
 }
 
+/// Redact inaccessible `sections`, nested `subsections`, `extracted`, and `supplementary`
+/// entries on an `AnalysisResult` according to `user_c12n` and `markings`.
+/// Returns `true` if any item was removed.
+pub fn redact_analysis_result(
+    result: &mut AnalysisResult,
+    user_c12n: &str,
+    markings: &ClassificationEngine,
+) -> bool {
+    if !markings.enforce() {
+        return false;
+    }
+    let mut redacted = redact_sections_recursive(&mut result.sections, user_c12n, markings);
+    let orig_ext = result.extracted.len();
+    result.extracted.retain(|f| {
+        markings
+            .is_accessible(user_c12n, &f.classification)
+            .unwrap_or(false)
+    });
+    if result.extracted.len() != orig_ext {
+        redacted = true;
+    }
+    let orig_supp = result.supplementary.len();
+    result.supplementary.retain(|f| {
+        markings
+            .is_accessible(user_c12n, &f.classification)
+            .unwrap_or(false)
+    });
+    if result.supplementary.len() != orig_supp {
+        redacted = true;
+    }
+    redacted
+}
+
+fn redact_sections_recursive(
+    sections: &mut Vec<ResultSection>,
+    user_c12n: &str,
+    markings: &ClassificationEngine,
+) -> bool {
+    let mut redacted = false;
+    let mut skip_deeper_than: Option<u32> = None;
+    let mut kept = Vec::with_capacity(sections.len());
+    for mut sec in sections.drain(..) {
+        if let Some(d) = skip_deeper_than {
+            if sec.depth > d {
+                redacted = true;
+                continue;
+            }
+            skip_deeper_than = None;
+        }
+        if !markings
+            .is_accessible(user_c12n, &sec.classification)
+            .unwrap_or(false)
+        {
+            redacted = true;
+            skip_deeper_than = Some(sec.depth);
+            continue;
+        }
+        if redact_sections_recursive(&mut sec.subsections, user_c12n, markings) {
+            redacted = true;
+        }
+        kept.push(sec);
+    }
+    *sections = kept;
+    redacted
+}
+
+/// Redact inaccessible `ListSource` provenance entries on a badlist/safelist item.
+/// Returns `true` if any source was removed.
+pub fn redact_list_sources(
+    sources: &mut Vec<ListSource>,
+    user_c12n: &str,
+    markings: &ClassificationEngine,
+) -> bool {
+    if !markings.enforce() {
+        return false;
+    }
+    let orig = sources.len();
+    sources.retain(|src| {
+        markings
+            .is_accessible(user_c12n, &src.classification)
+            .unwrap_or(false)
+    });
+    sources.len() != orig
+}
+
+fn ast_contains_not(ast: &QueryAst) -> bool {
+    match ast {
+        QueryAst::Not(_) => true,
+        QueryAst::And(items) | QueryAst::Or(items) => items.iter().any(ast_contains_not),
+        _ => false,
+    }
+}
+
+fn revoke_shares_for_creator_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    username: &str,
+) -> StoreResult<usize> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, data FROM external_shares WHERE created_by = ?1 AND revoked = 0",
+        )?;
+        let mapped = stmt.query_map(params![username], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        mapped.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut revoked = 0usize;
+    for (share_id, raw) in rows {
+        if let Ok(mut share) = serde_json::from_str::<ExternalShare>(&raw) {
+            share.revoked = true;
+            let updated_json = serde_json::to_string(&share)?;
+            let changed = tx.execute(
+                "UPDATE external_shares SET revoked = 1, data = ?1 WHERE id = ?2 AND revoked = 0",
+                params![updated_json, share_id],
+            )?;
+            revoked += changed;
+        } else {
+            let changed = tx.execute(
+                "UPDATE external_shares SET revoked = 1 WHERE id = ?1 AND revoked = 0",
+                params![share_id],
+            )?;
+            revoked += changed;
+        }
+    }
+    Ok(revoked)
+}
+
+fn is_blob_referenced_on_conn(
+    conn: &rusqlite::Connection,
+    sha256: &str,
+    now_s: &str,
+) -> StoreResult<bool> {
+    let sha_lower = sha256.trim().to_ascii_lowercase();
+    if sha_lower.is_empty() {
+        return Ok(false);
+    }
+    let referenced: bool = conn.query_row(
+        "SELECT (
+            EXISTS (
+                SELECT 1 FROM files
+                WHERE sha256 = ?1 AND (expiry_ts IS NULL OR expiry_ts > ?2)
+            )
+            OR EXISTS (
+                SELECT 1 FROM transfer_quarantine
+                WHERE status NOT IN ('rejected', 'expired')
+                  AND (expires_at IS NULL OR expires_at > ?2)
+                  AND (
+                      LOWER(COALESCE(json_extract(data, '$.sha256'), '')) = ?1
+                      OR LOWER(COALESCE(json_extract(data, '$.clean_sha256'), '')) = ?1
+                  )
+            )
+            OR EXISTS (
+                SELECT 1 FROM external_shares
+                WHERE revoked = 0
+                  AND expires_at > ?2
+                  AND LOWER(COALESCE(json_extract(data, '$.file_sha256'), '')) = ?1
+            )
+        )",
+        params![&sha_lower, now_s],
+        |r| Ok(r.get::<_, i64>(0)? != 0),
+    )?;
+    Ok(referenced)
+}
+
+#[cfg(unix)]
+fn restrict_dir_mode_0700(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if path.exists() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_mode_0700(_path: &Path) {}
+
+#[cfg(unix)]
+fn restrict_file_mode_0600(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if path.exists() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(unix)]
+fn restrict_sqlite_files_0600(db_path: &Path) {
+    restrict_file_mode_0600(db_path);
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    restrict_file_mode_0600(Path::new(&wal));
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    restrict_file_mode_0600(Path::new(&shm));
+}
+
+#[cfg(not(unix))]
+fn restrict_sqlite_files_0600(_db_path: &Path) {}
+
+fn has_any_classified_rows(conn: &rusqlite::Connection) -> StoreResult<bool> {
+    for &table in CLASSIFIED_TABLES
+        .iter()
+        .chain(["transfer_quarantine", "external_shares", "ontologies"].iter())
+    {
+        let exists: i64 = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} LIMIT 1)"),
+            [],
+            |r| r.get(0),
+        )?;
+        if exists != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn default_access_lvl(c12n: &str) -> i64 {
     default_tlp_engine()
         .parts(c12n)
-        .or_else(|_| default_pspf_engine().parts(c12n))
+        .ok()
+        .filter(|p| p.required.is_empty() && p.groups.is_empty() && p.subgroups.is_empty())
         .map(|p| i64::from(p.level))
         .unwrap_or(i64::from(gantry_markings::INVALID_LVL))
 }
 
-fn is_default_tlp_engine(engine: &ClassificationEngine) -> bool {
-    let def = engine.definition();
-    let default_def = default_tlp_engine().definition();
-    def.required.is_empty()
-        && def.groups.is_empty()
-        && def.subgroups.is_empty()
-        && !def.dynamic_groups
-        && def.levels.len() == default_def.levels.len()
-        && def
-            .levels
-            .iter()
-            .zip(default_def.levels.iter())
-            .all(|(a, b)| a.lvl == b.lvl && a.name == b.name)
+fn migrate_oidc_states_columns(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+    let existing_cols: BTreeSet<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(oidc_states)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        cols.collect::<Result<BTreeSet<_>, _>>()?
+    };
+    for col in [
+        "provider_updated_at",
+        "browser_binding_hash",
+        "nonce",
+        "redirect_uri",
+    ] {
+        if !existing_cols.contains(col) {
+            conn.execute(
+                &format!("ALTER TABLE oidc_states ADD COLUMN {col} TEXT"),
+                [],
+            )?;
+        }
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_oidc_states_provider ON oidc_states(provider_id)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_oidc_states_expires ON oidc_states(expires_at)",
+        [],
+    )?;
+    Ok(())
 }
 
 const CLASSIFIED_TABLES: &[&str] = &[
@@ -5495,6 +7547,8 @@ CREATE TABLE IF NOT EXISTS external_shares (
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shares_token_hash ON external_shares(token_hash);
+CREATE INDEX IF NOT EXISTS idx_shares_created_by_active ON external_shares(created_by, revoked, expires_at);
+CREATE INDEX IF NOT EXISTS idx_shares_active_created ON external_shares(revoked, expires_at, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS transfer_connectors (
     id TEXT PRIMARY KEY,
@@ -5535,12 +7589,29 @@ CREATE TABLE IF NOT EXISTS oidc_states (
     state_token TEXT PRIMARY KEY,
     provider_id TEXT NOT NULL,
     code_verifier TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    provider_updated_at TEXT,
+    browser_binding_hash TEXT,
+    nonce TEXT,
+    redirect_uri TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_oidc_states_provider ON oidc_states(provider_id);
+CREATE INDEX IF NOT EXISTS idx_oidc_states_expires ON oidc_states(expires_at);
 
 CREATE TABLE IF NOT EXISTS directory_config (
     id TEXT PRIMARY KEY,
     updated_at TEXT NOT NULL,
     data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS system_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS deleted_usernames (
+    username TEXT PRIMARY KEY,
+    deleted_at TEXT NOT NULL
 );
 "#;

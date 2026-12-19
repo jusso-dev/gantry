@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use gantry_markings::ClassificationEngine;
 use gantry_models::{
     BodyFormat, FileInfo, Heuristic, ListEntryType, ListSource, ResultSection, SectionHeuristic,
     ServiceParam, ServiceParamType, ServiceSpec, ServiceStage, ServiceStats, Signature, Stats,
@@ -37,6 +38,89 @@ impl ListMatch {
             }
         }
         out
+    }
+
+    /// Check whether this match's top-level classification is accessible at `user_c12n`.
+    /// Fails closed (`false`) if either classification string is empty or invalid.
+    pub fn is_accessible(&self, user_c12n: &str, engine: &ClassificationEngine) -> bool {
+        if user_c12n.trim().is_empty() || self.classification.trim().is_empty() {
+            return false;
+        }
+        engine
+            .is_accessible(user_c12n, &self.classification)
+            .unwrap_or(false)
+    }
+
+    /// Return only the `ListSource` provenance entries accessible at `user_c12n`.
+    /// Sources with empty classification inherit `self.classification`; invalid markings fail closed.
+    pub fn filtered_sources(
+        &self,
+        user_c12n: &str,
+        engine: &ClassificationEngine,
+    ) -> Vec<ListSource> {
+        if user_c12n.trim().is_empty() {
+            return Vec::new();
+        }
+        self.sources
+            .iter()
+            .filter(|src| {
+                let src_c12n = if src.classification.trim().is_empty() {
+                    self.classification.as_str()
+                } else {
+                    src.classification.as_str()
+                };
+                !src_c12n.trim().is_empty()
+                    && engine.is_accessible(user_c12n, src_c12n).unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Compute the dominant classification across `self.classification` and every included
+    /// `ListSource.classification`. Fails closed to `engine.restricted()` on error.
+    pub fn effective_classification(&self, engine: &ClassificationEngine) -> String {
+        let mut current = match engine.normalize_classification(&self.classification, false) {
+            Ok(norm) => norm,
+            Err(_) => return engine.restricted().to_string(),
+        };
+        for src in &self.sources {
+            if src.classification.trim().is_empty() {
+                continue;
+            }
+            match engine.max_classification(&current, &src.classification) {
+                Ok(maxed) => current = maxed,
+                Err(_) => return engine.restricted().to_string(),
+            }
+        }
+        current
+    }
+
+    /// Filter this match and its provenance sources against `user_c12n` clearance.
+    /// Returns `None` if the entry itself is inaccessible or if all of its sources exceed clearance.
+    /// On success, the returned match's `classification` is elevated to the max across the entry
+    /// and all retained sources.
+    pub fn filtered_for_clearance(
+        &self,
+        user_c12n: &str,
+        engine: &ClassificationEngine,
+    ) -> Option<Self> {
+        if !self.is_accessible(user_c12n, engine) {
+            return None;
+        }
+        let accessible_sources = self.filtered_sources(user_c12n, engine);
+        if !self.sources.is_empty() && accessible_sources.is_empty() {
+            return None;
+        }
+        let mut filtered = self.clone();
+        filtered.sources = accessible_sources;
+        filtered.classification = filtered.effective_classification(engine);
+        if !engine
+            .is_accessible(user_c12n, &filtered.classification)
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        Some(filtered)
     }
 }
 
@@ -242,6 +326,16 @@ impl ServiceRequest {
     /// Whether extracting child files is still within the submission's `max_depth`.
     pub fn can_extract_more(&self) -> bool {
         self.depth < self.max_depth
+    }
+
+    /// Effective classification clearance of the submission/file being analyzed.
+    pub fn classification(&self) -> &str {
+        let c = self.file_info.classification.trim();
+        if c.is_empty() {
+            DEFAULT_CLASSIFICATION
+        } else {
+            c
+        }
     }
 }
 

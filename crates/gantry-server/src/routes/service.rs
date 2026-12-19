@@ -6,17 +6,125 @@ use gantry_models::{ServiceParam, ServiceSpec, ServiceStage};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{AdminUser, AuthUser};
+use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
+const REDACTED_VALUE: &str = "[REDACTED]";
+
+fn is_sensitive_param_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("credential")
+        || lower.contains("private_key")
+        || lower.contains("auth_header")
+}
+
+/// Redact `ServiceSpec.config` values and hidden/sensitive `submission_params` for non-admin
+/// callers (`F-0ac26612e1`, `F-ecab9c10fb`).
+pub(crate) fn redact_service_spec_for_caller(spec: &mut ServiceSpec, is_admin: bool) {
+    if is_admin {
+        return;
+    }
+    for val in spec.config.values_mut() {
+        *val = Value::String(REDACTED_VALUE.to_string());
+    }
+    spec.submission_params.retain(|p| !p.hide);
+    for p in &mut spec.submission_params {
+        if is_sensitive_param_name(&p.name) {
+            p.value = Value::String(REDACTED_VALUE.to_string());
+            p.default = Value::String(REDACTED_VALUE.to_string());
+            p.list.clear();
+        }
+    }
+}
+
+fn is_url_or_host_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("url")
+        || lower.contains("uri")
+        || lower.contains("endpoint")
+        || lower.contains("webhook")
+        || lower.contains("proxy")
+        || lower == "host"
+        || lower.ends_with("_host")
+        || lower.ends_with(".host")
+}
+
+fn validate_config_value_ssrf(key: &str, val: &Value) -> ApiResult<()> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == REDACTED_VALUE {
+                return Ok(());
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                gantry_core::validate_sink_url(trimmed)?;
+            } else if is_url_or_host_key(key) {
+                if lower.contains("://") {
+                    return Err(ApiError::BadRequest(format!(
+                        "Service config '{key}' must use http:// or https:// scheme"
+                    )));
+                }
+                if trimmed
+                    .bytes()
+                    .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+                    || trimmed.contains('\\')
+                    || trimmed.contains('@')
+                {
+                    return Err(ApiError::BadRequest(format!(
+                        "Service config '{key}' contains forbidden host characters"
+                    )));
+                }
+                let synthetic = if trimmed.contains(':') && !trimmed.starts_with('[') {
+                    // Could be `host:port` or raw IPv6
+                    if trimmed.matches(':').count() == 1 {
+                        format!("http://{trimmed}")
+                    } else {
+                        format!("http://[{trimmed}]")
+                    }
+                } else {
+                    format!("http://{trimmed}")
+                };
+                gantry_core::validate_sink_url(&synthetic)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_config_value_ssrf(key, item)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                validate_config_value_ssrf(k, v)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `GET /api/v4/service/all`
 pub async fn list_services(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<Vec<ServiceSpec>>> {
-    let services = state.engine.registry().list_specs()?;
+    let is_admin = caller.is_effective_admin();
+    let mut services = state.engine.registry().list_specs()?;
+    if !is_admin {
+        for svc in &mut services {
+            redact_service_spec_for_caller(svc, false);
+        }
+    }
     ok(services)
 }
 
@@ -51,14 +159,15 @@ pub async fn service_constants(AuthUser(_user): AuthUser) -> ApiResult<ApiJson<V
 /// `GET /api/v4/service/{name}`
 pub async fn get_service(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    caller: CallerAuth,
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<ServiceSpec>> {
-    let svc = state
+    let mut svc = state
         .engine
         .registry()
         .get_spec(&name)?
         .ok_or_else(|| ApiError::NotFound(format!("Service '{name}' not found")))?;
+    redact_service_spec_for_caller(&mut svc, caller.is_effective_admin());
     ok(svc)
 }
 
@@ -91,7 +200,7 @@ pub struct ServicePatch {
 /// `PUT /api/v4/service/{name}`
 pub async fn update_service(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     Path(name): Path<String>,
     Json(patch): Json<ServicePatch>,
 ) -> ApiResult<ApiJson<Value>> {
@@ -146,12 +255,26 @@ pub async fn update_service(
         spec.stage = stage;
     }
     if let Some(config) = patch.config {
+        for (k, v) in &config {
+            validate_config_value_ssrf(k, v)?;
+        }
         spec.config = config;
     }
     if let Some(params) = patch.submission_params {
+        for p in &params {
+            validate_config_value_ssrf(&p.name, &p.value)?;
+            validate_config_value_ssrf(&p.name, &p.default)?;
+        }
         spec.submission_params = params;
     }
 
     state.engine.registry().update_service_spec(spec)?;
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "service.update",
+        &name,
+        "success",
+        json!({}),
+    );
     ok(json!({ "success": true }))
 }

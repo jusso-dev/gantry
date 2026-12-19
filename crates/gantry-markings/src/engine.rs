@@ -500,6 +500,44 @@ impl ClassificationEngine {
         Ok(true)
     }
 
+    /// Enforce true document-to-document lattice dominance (`dominant >= subordinate`).
+    ///
+    /// Returns `Ok(true)` iff every user permitted to read `dominant` is also permitted to read
+    /// `subordinate` (i.e. `dominant` is at least as restrictive as `subordinate` across level,
+    /// conjunctive required markings, disjunctive groups, and disjunctive subgroups).
+    /// Both classifications are always parsed strictly and never fail open.
+    pub fn document_dominates(
+        &self,
+        dominant: &str,
+        subordinate: &str,
+    ) -> Result<bool, MarkingsError> {
+        let dom = self.parse_parts_inner(dominant, false)?;
+        let sub = self.parse_parts_inner(subordinate, false)?;
+
+        // 1. Hierarchical level dominance: dom.level >= sub.level
+        if dom.level < sub.level {
+            return Ok(false);
+        }
+        // 2. Conjunctive required markings: sub.required subset of dom.required
+        if !sub.required.iter().all(|r| dom.required.contains(r)) {
+            return Ok(false);
+        }
+        // 3. Disjunctive groups: narrower dissemination set dominates broader set
+        if !sub.groups.is_empty()
+            && (dom.groups.is_empty() || !dom.groups.iter().all(|g| sub.groups.contains(g)))
+        {
+            return Ok(false);
+        }
+        // 4. Disjunctive subgroups: narrower subgroup set dominates broader set
+        if !sub.subgroups.is_empty()
+            && (dom.subgroups.is_empty()
+                || !dom.subgroups.iter().all(|s| sub.subgroups.contains(s)))
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Compute the least restrictive (minimum) classification covering both `c1` and `c2` (long format).
     pub fn min_classification(&self, c1: &str, c2: &str) -> Result<String, MarkingsError> {
         self.min_classification_fmt(c1, c2, true)
@@ -588,6 +626,25 @@ impl ClassificationEngine {
 
         let groups = intersect_or_combine_disjunctive(&p1.groups, &p2.groups)?;
         let subgroups = intersect_or_combine_disjunctive(&p1.subgroups, &p2.subgroups)?;
+
+        // Fail closed if any retained subgroup (or auto-selected subgroup) would force
+        // `format_parts` to re-insert a `require_group` outside the intersected `groups` set,
+        // which would widen disjunctive access beyond one of the input operands.
+        if !groups.is_empty() && !subgroups.is_empty() {
+            let mut effective_subgroups: BTreeSet<String> = subgroups.iter().cloned().collect();
+            for s in &self.subgroups_auto_select {
+                effective_subgroups.insert(s.clone());
+            }
+            for sub_short in &effective_subgroups {
+                if let Some(sub_def) = self.subgroups_by_short.get(sub_short) {
+                    if let Some(ref req_grp) = sub_def.require_group {
+                        if !groups.contains(req_grp) {
+                            return Err(MarkingsError::DisjointGroups);
+                        }
+                    }
+                }
+            }
+        }
 
         let combined = ClassificationParts {
             level,
@@ -765,13 +822,20 @@ impl ClassificationEngine {
                     continue;
                 }
 
-                // 2. Check REL TO / REL group list
+                // 2. Check REL TO / REL group list (fail closed on empty clause)
                 if let Some(rel_rest) = strip_rel_prefix(token) {
-                    for g_tok in rel_rest
+                    let group_tokens: Vec<&str> = rel_rest
                         .split(',')
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty())
-                    {
+                        .collect();
+                    if group_tokens.is_empty() {
+                        return Err(MarkingsError::InvalidClassification(format!(
+                            "empty REL group clause '{}' in '{}'",
+                            token, raw
+                        )));
+                    }
+                    for g_tok in group_tokens {
                         self.resolve_group_token(g_tok, &mut group_set)?;
                     }
                     continue;
@@ -797,12 +861,9 @@ impl ClassificationEngine {
                     continue;
                 }
 
-                // 5. Dynamic group fallback when enabled (never accept reserved sentinels)
+                // 5. Dynamic group fallback when enabled (reject reserved sentinels & delimiters)
                 if self.definition.dynamic_groups {
-                    if token == EMPTY_GROUP
-                        || token == INVALID_CLASSIFICATION
-                        || token.chars().any(|c| c.is_control())
-                    {
+                    if !is_valid_dynamic_group_token(token) {
                         return Err(MarkingsError::InvalidClassification(format!(
                             "reserved or invalid dynamic group token '{}' in '{}'",
                             token, raw
@@ -853,11 +914,11 @@ impl ClassificationEngine {
             }
         }
 
-        // Enforce subgroup limited_to_group constraints
+        // Enforce subgroup limited_to_group constraints (empty group_set = unrestricted, not allowed!)
         for sub_short in &subgroup_set {
             if let Some(sub_def) = self.subgroups_by_short.get(sub_short) {
                 if let Some(ref limit_grp) = sub_def.limited_to_group {
-                    if group_set.iter().any(|g| g != limit_grp) {
+                    if group_set.is_empty() || group_set.iter().any(|g| g != limit_grp) {
                         return Err(MarkingsError::InvalidSubgroup(format!(
                             "subgroup {} is limited to group {}, incompatible with {:?}",
                             sub_short, limit_grp, group_set
@@ -889,10 +950,7 @@ impl ClassificationEngine {
             return Ok(());
         }
         if self.definition.dynamic_groups {
-            if token == EMPTY_GROUP
-                || token == INVALID_CLASSIFICATION
-                || token.chars().any(|c| c.is_control())
-            {
+            if !is_valid_dynamic_group_token(token) {
                 return Err(MarkingsError::InvalidGroup(token.to_string()));
             }
             group_set.insert(token.to_string());
@@ -985,7 +1043,7 @@ impl ClassificationEngine {
         for sub_short in &subgroup_set {
             if let Some(sub_def) = self.subgroups_by_short.get(sub_short) {
                 if let Some(ref lg) = sub_def.limited_to_group {
-                    if group_set.iter().any(|g| g != lg) {
+                    if group_set.is_empty() || group_set.iter().any(|g| g != lg) {
                         return Err(MarkingsError::InvalidSubgroup(format!(
                             "subgroup {} is limited to group {}",
                             sub_short, lg
@@ -1094,11 +1152,29 @@ impl ClassificationEngine {
 fn strip_rel_prefix(token: &str) -> Option<&str> {
     if let Some(rest) = token.strip_prefix("REL TO ") {
         Some(rest.trim())
+    } else if token == "REL TO" {
+        Some("")
     } else if let Some(rest) = token.strip_prefix("REL ") {
         Some(rest.trim())
+    } else if token == "REL" {
+        Some("")
     } else {
         None
     }
+}
+
+fn is_valid_dynamic_group_token(token: &str) -> bool {
+    !token.is_empty()
+        && token != EMPTY_GROUP
+        && token != INVALID_CLASSIFICATION
+        && token != INVALID_SHORT_CLASSIFICATION
+        && token != "REL"
+        && token != "REL TO"
+        && !token.starts_with("REL ")
+        && !token.starts_with("REL TO ")
+        && !token.contains(',')
+        && !token.contains('/')
+        && !token.chars().any(|c| c.is_control())
 }
 
 fn intersect_sorted(a: &[String], b: &[String]) -> Vec<String> {
@@ -1523,5 +1599,204 @@ restricted: TLP:CLEAR
         assert!(!strict.is_valid("NONEXISTENT_LEVEL"));
         assert!(!strict.is_valid("TLP:CLEAR//UNKNOWN_GROUP"));
         assert!(strict.parts("BOGUS").is_err());
+    }
+
+    #[test]
+    fn limited_to_group_rejects_unrestricted_empty_groups() {
+        let engine = ClassificationEngine::from_yaml(RICH_YAML).unwrap();
+
+        // FOR has limited_to_group: ALP -> empty groups (unrestricted) MUST be rejected!
+        assert!(matches!(
+            engine.normalize_classification("TLP:GREEN//FOR", true),
+            Err(MarkingsError::InvalidSubgroup(_))
+        ));
+        assert!(matches!(
+            engine.parts("TLP:GREEN//FOR"),
+            Err(MarkingsError::InvalidSubgroup(_))
+        ));
+        // Valid only when exclusively limited to ALP
+        assert_eq!(
+            engine
+                .normalize_classification("TLP:GREEN//ALP/FOR", true)
+                .unwrap(),
+            "TLP:GREEN//ALPHA ONLY/FORENSICS"
+        );
+    }
+
+    #[test]
+    fn empty_rel_clauses_fail_closed() {
+        let engine = ClassificationEngine::from_yaml(RICH_YAML).unwrap();
+        for bad in [
+            "TLP:AMBER//REL",
+            "TLP:AMBER//REL ",
+            "TLP:AMBER//REL TO",
+            "TLP:AMBER//REL TO ",
+            "TLP:AMBER//REL TO ,",
+            "TLP:AMBER//REL TO , , ",
+        ] {
+            assert!(
+                engine.parts(bad).is_err(),
+                "expected empty REL clause '{bad}' to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_group_rejects_commas_and_reserved_tokens() {
+        let dyn_yaml = r#"
+enforce: true
+dynamic_groups: true
+levels:
+  - lvl: 100
+    name: TLP:CLEAR
+    short_name: TLP:C
+unrestricted: TLP:CLEAR
+restricted: TLP:CLEAR
+"#;
+        let engine = ClassificationEngine::from_yaml(dyn_yaml).unwrap();
+
+        for bad in [
+            "TLP:CLEAR//ORG_A, ORG_B",
+            "TLP:CLEAR//,",
+            "TLP:CLEAR//ORG_A, __EMPTY__",
+            "TLP:CLEAR//REL TO ORG_A, __EMPTY__",
+            "TLP:CLEAR//INV",
+            "TLP:CLEAR//REL TO INV",
+            "TLP:CLEAR//INVALID",
+            "TLP:CLEAR//__EMPTY__",
+            "TLP:CLEAR//REL",
+            "TLP:CLEAR//REL TO",
+        ] {
+            assert!(
+                engine.normalize_classification(bad, true).is_err(),
+                "expected dynamic group payload '{bad}' to be rejected"
+            );
+        }
+
+        // Valid dynamic groups remain idempotent across parse/format round-trips
+        let norm = engine
+            .normalize_classification("TLP:CLEAR//ORG_A", true)
+            .unwrap();
+        assert_eq!(norm, "TLP:CLEAR//REL TO ORG_A");
+        assert_eq!(engine.normalize_classification(&norm, true).unwrap(), norm);
+    }
+
+    #[test]
+    fn max_classification_rejects_subgroup_require_group_widening() {
+        let yaml = r#"
+enforce: true
+levels:
+  - lvl: 120
+    name: TLP:AMBER
+    short_name: TLP:A
+groups:
+  - name: GROUP1
+    short_name: G1
+  - name: GROUP2
+    short_name: G2
+subgroups:
+  - name: SUB1
+    short_name: S1
+    require_group: G1
+unrestricted: TLP:AMBER
+restricted: TLP:AMBER
+"#;
+        let engine = ClassificationEngine::from_yaml(yaml).unwrap();
+
+        // Intersecting groups {G2} with {G1, G2} yields {G2}, excluding S1's require_group G1.
+        // max_classification must fail closed with DisjointGroups instead of re-adding G1.
+        let err = engine
+            .max_classification("TLP:AMBER//REL G2", "TLP:AMBER//REL TO G1, G2/S1")
+            .unwrap_err();
+        assert_eq!(err, MarkingsError::DisjointGroups);
+
+        // When G1 IS in the intersection, combining succeeds and preserves dominance.
+        let ok = engine
+            .max_classification("TLP:AMBER//REL G1", "TLP:AMBER//REL TO G1, G2/S1")
+            .unwrap();
+        assert_eq!(ok, "TLP:AMBER//REL TO GROUP1/SUB1");
+        assert!(engine.document_dominates(&ok, "TLP:AMBER//REL G1").unwrap());
+        assert!(engine
+            .document_dominates(&ok, "TLP:AMBER//REL TO G1, G2/S1")
+            .unwrap());
+    }
+
+    #[test]
+    fn document_dominates_enforces_true_lattice_order() {
+        let yaml = r#"
+enforce: true
+levels:
+  - lvl: 100
+    name: TLP:CLEAR
+    short_name: TLP:C
+  - lvl: 120
+    name: TLP:AMBER
+    short_name: TLP:A
+  - lvl: 130
+    name: TLP:RED
+    short_name: TLP:R
+required:
+  - name: COMMERCIAL
+    short_name: CMR
+  - name: LEGAL
+    short_name: LGL
+groups:
+  - name: ALPHA
+    short_name: ALP
+  - name: BRAVO
+    short_name: BRV
+subgroups:
+  - name: CYBER
+    short_name: CYB
+  - name: INTEL
+    short_name: INT
+unrestricted: TLP:CLEAR
+restricted: TLP:RED
+"#;
+        let engine = ClassificationEngine::from_yaml(yaml).unwrap();
+
+        // Level dominance
+        assert!(engine.document_dominates("TLP:RED", "TLP:AMBER").unwrap());
+        assert!(engine.document_dominates("TLP:AMBER", "TLP:AMBER").unwrap());
+        assert!(!engine.document_dominates("TLP:CLEAR", "TLP:AMBER").unwrap());
+
+        // Conjunctive required markings
+        assert!(engine
+            .document_dominates("TLP:RED//CMR/LGL", "TLP:AMBER//CMR")
+            .unwrap());
+        assert!(!engine
+            .document_dominates("TLP:RED//CMR", "TLP:AMBER//CMR/LGL")
+            .unwrap());
+
+        // Disjunctive groups: narrower dissemination dominates broader dissemination
+        assert!(engine
+            .document_dominates("TLP:AMBER//REL ALP", "TLP:AMBER//REL TO ALP, BRV")
+            .unwrap());
+        assert!(!engine
+            .document_dominates("TLP:AMBER//REL TO ALP, BRV", "TLP:AMBER//REL ALP")
+            .unwrap());
+        // Unrestricted groups do NOT dominate group-restricted documents
+        assert!(!engine
+            .document_dominates("TLP:RED", "TLP:AMBER//REL ALP")
+            .unwrap());
+        // Group-restricted dominates unrestricted at >= level
+        assert!(engine
+            .document_dominates("TLP:AMBER//REL ALP", "TLP:CLEAR")
+            .unwrap());
+
+        // Disjunctive subgroups: narrower dominates broader; unrestricted does not dominate restricted
+        assert!(engine
+            .document_dominates("TLP:AMBER//CYB", "TLP:AMBER//CYB/INT")
+            .unwrap());
+        assert!(!engine
+            .document_dominates("TLP:AMBER//CYB/INT", "TLP:AMBER//CYB")
+            .unwrap());
+        assert!(!engine
+            .document_dominates("TLP:RED", "TLP:AMBER//CYB")
+            .unwrap());
+
+        // Strict parse failure (never fails open)
+        assert!(engine.document_dominates("BOGUS", "TLP:CLEAR").is_err());
+        assert!(engine.document_dominates("TLP:RED", "BOGUS").is_err());
     }
 }

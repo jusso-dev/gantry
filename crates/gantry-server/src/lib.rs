@@ -9,15 +9,18 @@ pub mod routes;
 pub mod state;
 pub mod static_files;
 
+use std::time::Duration;
+
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{
     AUTHORIZATION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
-use axum::http::{HeaderName, HeaderValue, Method};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::Router;
+use axum::{Json, Router};
+use gantry_models::ApiEnvelope;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::normalize_path::NormalizePath;
@@ -27,8 +30,10 @@ pub use config::ServerConfig;
 pub use icap::{serve_icap, serve_icap_with_sandbox, IcapMetrics, IcapStatus};
 pub use state::{AppState, IcapRuntimeConfig};
 
-/// Maximum accepted HTTP request body / multipart upload size (100 MiB).
+/// Maximum accepted HTTP request body / multipart upload size (100 MiB) on file-upload routes.
 pub const MAX_BODY_SIZE_BYTES: usize = 100 * 1024 * 1024;
+/// Default global HTTP request body limit (1 MiB) for non-upload API endpoints.
+pub const DEFAULT_API_BODY_LIMIT_BYTES: usize = 1024 * 1024;
 
 /// Check whether an `Origin` header value matches the request's `Host` or the
 /// server's explicit `cors_origins` allowlist.
@@ -58,9 +63,11 @@ pub(crate) fn is_allowed_origin(
 }
 
 /// Security middleware enforcing:
-/// 1. CSRF `Origin` validation for cookie-authenticated state-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`).
-/// 2. Standard HTTP security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`,
-///    `Permissions-Policy`, and `Content-Security-Policy` when not already set by a download route).
+/// 1. Per-peer API rate limiting keyed strictly on peer IP (`ConnectInfo<SocketAddr>`).
+/// 2. CSRF `Origin` validation for cookie-authenticated or `--no-auth` state-changing requests.
+/// 3. Request execution/body timeouts to mitigate slowloris body-drip attacks.
+/// 4. Standard HTTP security headers (`X-Content-Type-Options`, `X-Frame-Options`,
+///    `Referrer-Policy`, `Permissions-Policy`, and `Content-Security-Policy`).
 async fn security_headers_and_csrf(
     State(state): State<AppState>,
     req: Request,
@@ -68,44 +75,20 @@ async fn security_headers_and_csrf(
 ) -> Response {
     let is_mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
 
-    // 0. Per-principal / per-peer API rate limiting (Council H3: never key on unauthenticated X-User!)
-    let path = req.uri().path();
-    let rate_decision = if state.api_rate_limiter.max_rpm() > 0
-        && path.starts_with("/api/")
-        && !path.starts_with("/api/v4/ws/")
-    {
-        use sha2::{Digest, Sha256};
-        let cred_key = req
-            .headers()
-            .get_all(COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .find_map(auth::extract_session_cookie)
-            .map(|tok| {
-                format!(
-                    "sess:{}",
-                    hex::encode(&Sha256::digest(tok.as_bytes())[..12])
-                )
-            })
-            .or_else(|| {
-                req.headers()
-                    .get(AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| format!("auth:{}", hex::encode(&Sha256::digest(v.as_bytes())[..12])))
-            })
-            .or_else(|| {
-                req.headers()
-                    .get("x-apikey")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| format!("key:{}", hex::encode(&Sha256::digest(v.as_bytes())[..12])))
-            })
-            .or_else(|| {
-                req.extensions()
-                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                    .map(|ci| format!("ip:{}", ci.0.ip()))
-            })
+    // 0. Per-peer API rate limiting: derive strictly from peer IP (NEVER trust unverified
+    //    Authorization / X-Apikey / Cookie / X-User header values before authentication!).
+    let path = req.uri().path().to_string();
+    let should_rate_limit = state.api_rate_limiter.max_rpm() > 0
+        && ((path.starts_with("/api/") && !path.starts_with("/api/v4/ws/"))
+            || path == "/metrics"
+            || path == "/readyz");
+    let rate_decision = if should_rate_limit {
+        let peer_key = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| format!("ip:{}", ci.0.ip()))
             .unwrap_or_else(|| "peer:unauthenticated".to_string());
-        let dec = state.api_rate_limiter.check(&cred_key);
+        let dec = state.api_rate_limiter.check(&peer_key);
         if !dec.allowed {
             let mut resp = error::ApiError::TooManyRequests(format!(
                 "API rate limit exceeded ({} req/min); retry after {}s",
@@ -138,12 +121,47 @@ async fn security_headers_and_csrf(
             .iter()
             .filter_map(|v| v.to_str().ok())
             .any(|c| auth::extract_session_cookie(c).is_some());
-        let has_explicit_token = req.headers().contains_key(AUTHORIZATION)
-            || req.headers().contains_key("x-apikey")
-            || req.headers().contains_key("x-service-key");
+        // Strict explicit-token check matching actual AuthUser / WorkerAuth schemes so dummy
+        // headers (e.g. `Authorization: Basic ...` or standalone `X-Apikey`) can never bypass CSRF.
+        let has_bearer_auth = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|raw| {
+                raw.trim().split_once(' ').is_some_and(|(scheme, tok)| {
+                    scheme.eq_ignore_ascii_case("bearer") && !tok.trim().is_empty()
+                })
+            });
+        let has_user_apikey_pair = req
+            .headers()
+            .get("x-user")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| !s.trim().is_empty())
+            && req
+                .headers()
+                .get("x-apikey")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| !s.trim().is_empty());
+        let has_service_key_on_worker = path.starts_with("/api/v1/service/")
+            && req
+                .headers()
+                .get("x-service-key")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| !s.trim().is_empty());
+        let has_explicit_token =
+            has_bearer_auth || has_user_apikey_pair || has_service_key_on_worker;
 
-        if has_session_cookie && !has_explicit_token {
-            if let Some(origin) = req.headers().get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        if (has_session_cookie || state.no_auth) && !has_explicit_token {
+            if let Some(origin_hdr) = req.headers().get(ORIGIN) {
+                let origin = match origin_hdr.to_str() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return error::ApiError::Forbidden(
+                            "Malformed Origin header rejected by CSRF protection".to_string(),
+                        )
+                        .into_response();
+                    }
+                };
                 let host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
                 if !is_allowed_origin(origin, host, &state.cors_origins) {
                     return error::ApiError::Forbidden(
@@ -156,7 +174,30 @@ async fn security_headers_and_csrf(
         }
     }
 
-    let mut resp = next.run(req).await;
+    // Request / body timeout to mitigate slowloris body-drip attacks (skip WebSockets).
+    let timeout_opt = if path.starts_with("/api/v4/ws/") {
+        None
+    } else if path.starts_with("/api/v4/auth/") || path.starts_with("/api/v4/user/") {
+        Some(Duration::from_secs(15))
+    } else if path.starts_with("/api/") {
+        Some(Duration::from_secs(120))
+    } else {
+        None
+    };
+
+    let mut resp = match timeout_opt {
+        Some(budget) => match tokio::time::timeout(budget, next.run(req)).await {
+            Ok(r) => r,
+            Err(_) => {
+                let env = ApiEnvelope::error(
+                    StatusCode::REQUEST_TIMEOUT.as_u16(),
+                    "Request timed out".to_string(),
+                );
+                (StatusCode::REQUEST_TIMEOUT, Json(env)).into_response()
+            }
+        },
+        None => next.run(req).await,
+    };
     let headers = resp.headers_mut();
     if let Some(dec) = rate_decision {
         if let Ok(v) = HeaderValue::from_str(&dec.limit.to_string()) {
@@ -230,7 +271,7 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
 
 /// Build the complete Axum router with all API routes, WebSockets, embedded React SPA
 /// fallback, trailing-slash normalization, explicit CORS, CSRF/security headers, tracing,
-/// gzip compression, and 100 MiB limit.
+/// gzip compression, and a 1 MiB default body limit (with 100 MiB scoped to upload routes).
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.cors_origins);
     let inner = routes::api_router()
@@ -240,7 +281,7 @@ pub fn build_router(state: AppState) -> Router {
             security_headers_and_csrf,
         ))
         .with_state(state)
-        .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES))
+        .layer(DefaultBodyLimit::max(DEFAULT_API_BODY_LIMIT_BYTES))
         .layer(CompressionLayer::new())
         .layer(cors)
         .layer(TraceLayer::new_for_http());

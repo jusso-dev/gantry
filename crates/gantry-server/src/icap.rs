@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy};
+use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem};
 use gantry_store::Storage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -20,6 +21,9 @@ const ICAP_SERVICE: &str = "Gantry CDR ICAP 0.1.0";
 const ICAP_MAX_CONNECTIONS: usize = 100;
 const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_MULTIPART_PARTS: usize = 64;
+const MAX_MULTIPART_PART_HEADER_BYTES: usize = 16 * 1024;
+const MAX_PLAIN_FORM_FIELD_BYTES: usize = 4 * 1024;
 
 /// Atomic runtime counters for the built-in RFC 3507 ICAP server.
 #[derive(Debug, Default)]
@@ -247,10 +251,17 @@ async fn handle_connection(
                     }
                 };
 
-                let explicit_policy = extract_policy_param(&parsed.uri);
-                let (policy_name, is_explicit_policy) = match explicit_policy {
-                    Some(p) => (p, true),
-                    None => (default_policy.to_string(), false),
+                let (policy_name, is_explicit_policy) = match extract_policy_param(&parsed.uri) {
+                    PolicyQueryParam::Explicit(p) => (p, true),
+                    PolicyQueryParam::Absent => (default_policy.to_string(), false),
+                    PolicyQueryParam::InvalidEmpty => {
+                        metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                        write_simple_icap_error(&mut write_half, "404 Service Not Found").await?;
+                        if should_close {
+                            return Ok(());
+                        }
+                        continue;
+                    }
                 };
 
                 tokio::time::timeout(
@@ -298,13 +309,58 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     let allow_204 = parsed.allow_204();
     let target_hdr_tag = if is_respmod { "res-hdr" } else { "req-hdr" };
     let target_body_tag = if is_respmod { "res-body" } else { "req-body" };
-    let target_hdr_bytes = if is_respmod {
-        encapsulated.res_hdr.as_deref()
+
+    // 1. In REQMOD, strip `Range` / `If-Range` headers so upstream servers return complete
+    //    objects rather than byte-range fragments that split active payloads across requests.
+    let (effective_req_hdr, req_range_stripped) = if !is_respmod {
+        if let Some(ref raw_req) = encapsulated.req_hdr {
+            let (stripped, changed) = strip_range_headers(raw_req);
+            (Some(stripped), changed)
+        } else {
+            (None, false)
+        }
     } else {
-        encapsulated.req_hdr.as_deref()
+        (encapsulated.req_hdr.clone(), false)
     };
 
-    // If there is no encapsulated body (null-body) or empty body, pass through as clean.
+    let target_hdr_bytes: Option<&[u8]> = if is_respmod {
+        encapsulated.res_hdr.as_deref()
+    } else {
+        effective_req_hdr.as_deref()
+    };
+
+    // 2. In RESPMOD, fail closed on HTTP 206 Partial Content or Content-Range responses so
+    //    malicious payloads cannot be split across byte-range fragments to evade CDR.
+    if is_respmod {
+        if let Some(res_hdr) = encapsulated.res_hdr.as_deref() {
+            if is_http_partial_content_response(res_hdr) {
+                let (filename, _) = resolve_http_target_metadata(
+                    effective_req_hdr.as_deref(),
+                    encapsulated.res_hdr.as_deref(),
+                    true,
+                );
+                let report = build_icap_disallowed_report(
+                    policy_name,
+                    if policy_name.eq_ignore_ascii_case("default") {
+                        "default"
+                    } else {
+                        "named"
+                    },
+                    &filename,
+                    encapsulated.body.as_deref().unwrap_or_default(),
+                    9011,
+                    "ICAP-PARTIAL-CONTENT",
+                    "HTTP 206 Partial Content / Content-Range responses are disallowed by ICAP CDR policy"
+                        .to_string(),
+                );
+                write_disallowed_response(writer, metrics, &report).await?;
+                return Ok(());
+            }
+        }
+    }
+
+    // 3. If there is no encapsulated body (null-body) or empty body, pass through as clean
+    //    (returning 200 OK if REQMOD stripped Range/If-Range headers).
     let Some(body) = encapsulated.body else {
         metrics.clean_count.fetch_add(1, Ordering::Relaxed);
         let default_src = if policy_name.eq_ignore_ascii_case("default") {
@@ -312,7 +368,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         } else {
             "named"
         };
-        if allow_204 {
+        if allow_204 && !req_range_stripped {
             write_204(writer, "passthrough", policy_name, default_src, 0).await?;
         } else {
             let hdr = target_hdr_bytes.unwrap_or_default();
@@ -343,7 +399,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         } else {
             "named"
         };
-        if allow_204 {
+        if allow_204 && !req_range_stripped {
             write_204(writer, "passthrough", policy_name, default_src, 0).await?;
         } else {
             let hdr = target_hdr_bytes.unwrap_or_default();
@@ -368,9 +424,12 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         return Ok(());
     }
 
+    // 4. Resolve CDR policy fail-closed:
+    //    - Any DB error returns ICAP 500 (never silently downgrades to preset_default).
+    //    - Any missing explicit `?policy=` or non-default `--icap-policy` returns ICAP 404.
     let (policy, policy_source): (CdrPolicy, &'static str) =
-        match storage.db.get_cdr_policy(policy_name).ok().flatten() {
-            Some(found) => {
+        match storage.db.get_cdr_policy(policy_name) {
+            Ok(Some(found)) => {
                 let src = if policy_name.eq_ignore_ascii_case("default") {
                     "default"
                 } else {
@@ -378,25 +437,110 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                 };
                 (found, src)
             }
-            None if is_explicit_policy => {
-                // Fail closed when a caller explicitly specifies an unknown `?policy=` name
-                // so a strict gateway can never be downgraded to `preset_default`.
+            Ok(None) => {
+                if is_explicit_policy || !policy_name.eq_ignore_ascii_case("default") {
+                    metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                    write_simple_icap_error(writer, "404 Service Not Found").await?;
+                    return Ok(());
+                }
+                (CdrPolicy::preset_default(), "fallback")
+            }
+            Err(err) => {
                 metrics.errors_count.fetch_add(1, Ordering::Relaxed);
-                write_simple_icap_error(writer, "404 Service Not Found").await?;
+                warn!(policy = %policy_name, error = %err, "ICAP CDR policy lookup failed");
+                write_simple_icap_error(writer, "500 Internal Server Error").await?;
                 return Ok(());
             }
-            None => (CdrPolicy::preset_default(), "fallback"),
         };
 
-    let filename = infer_filename_from_http(
-        encapsulated.req_hdr.as_deref(),
-        encapsulated.res_hdr.as_deref(),
-    );
+    // 5. Fail closed on compressed HTTP Content-Encoding (gzip/br/deflate/zstd/etc.) so
+    //    compressed payloads cannot evade CDR inspection.
+    if let Some(hdr) = target_hdr_bytes {
+        if let Some(encoding) = find_non_identity_content_encoding(hdr) {
+            let (filename, _) = resolve_http_target_metadata(
+                effective_req_hdr.as_deref(),
+                encapsulated.res_hdr.as_deref(),
+                is_respmod,
+            );
+            let report = build_icap_disallowed_report(
+                &policy.name,
+                policy_source,
+                &filename,
+                &body,
+                9012,
+                "ICAP-COMPRESSED-BODY",
+                format!(
+                    "Compressed HTTP Content-Encoding '{encoding}' cannot be inspected and is disallowed by ICAP CDR policy"
+                ),
+            );
+            write_disallowed_response(writer, metrics, &report).await?;
+            return Ok(());
+        }
+    }
 
-    let ident = gantry_identify::identify_bytes_with_name(&body, Some(&filename));
+    // 6. Enforce policy.sys.max_input_bytes BEFORE any file parsing, multipart unpacking, or
+    //    worker execution so oversized payloads never reach in-process parsers or workers.
+    if body.len() > policy.sys.max_input_bytes {
+        let (filename, _) = resolve_http_target_metadata(
+            effective_req_hdr.as_deref(),
+            encapsulated.res_hdr.as_deref(),
+            is_respmod,
+        );
+        let report = build_icap_disallowed_report(
+            &policy.name,
+            policy_source,
+            &filename,
+            &body,
+            9001,
+            "SYS-TOOLARGE",
+            format!(
+                "Input size ({} bytes) exceeds policy limit ({} bytes)",
+                body.len(),
+                policy.sys.max_input_bytes
+            ),
+        );
+        write_disallowed_response(writer, metrics, &report).await?;
+        return Ok(());
+    }
+
+    // 7. In REQMOD with `Content-Type: multipart/form-data`, parse the MIME boundary,
+    //    run CDR per file part, fail closed if any part is malformed/disallowed/unsupported,
+    //    and reassemble the multipart body when any part is sanitised.
+    if !is_respmod {
+        if let Some(ct_header) =
+            target_hdr_bytes.and_then(|h| extract_http_header(h, "content-type"))
+        {
+            if is_multipart_form_data(&ct_header) {
+                return handle_reqmod_multipart(
+                    writer,
+                    metrics,
+                    &ct_header,
+                    target_hdr_bytes,
+                    body,
+                    &policy,
+                    policy_source,
+                    allow_204 && !req_range_stripped,
+                    cdr_sandbox,
+                )
+                .await;
+            }
+        }
+    }
+
+    // 8. Authoritative Content-Type + RFC 5987 Content-Disposition filename resolution.
+    //    Pass authoritative Content-Type `file_type` when non-generic, or empty string `""`
+    //    to run lightweight identification inside `--cdr-worker` (or `spawn_blocking`) without
+    //    computing unused cryptographic/ssdeep digests on Tokio async worker threads.
+    let (filename, authoritative_ft) = resolve_http_target_metadata(
+        effective_req_hdr.as_deref(),
+        encapsulated.res_hdr.as_deref(),
+        is_respmod,
+    );
+    let file_type_arg = authoritative_ft.unwrap_or("").to_string();
+
     let cdr_res = crate::cdr_sandbox::protect_bytes_with_isolation(
         body.clone(),
-        ident.file_type,
+        file_type_arg,
         filename.clone(),
         policy.clone(),
         cdr_sandbox,
@@ -407,13 +551,282 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         Ok(res) => res,
         Err(err) => {
             metrics.errors_count.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %err, "ICAP CDR worker task panicked");
+            warn!(error = %err, "ICAP CDR worker task failed");
             write_simple_icap_error(writer, "500 Internal Server Error").await?;
             return Ok(());
         }
     };
     report.applied_policy_source = policy_source.to_string();
 
+    write_cdr_mod_response(
+        writer,
+        metrics,
+        &mut report,
+        body,
+        sanitized_opt,
+        target_hdr_bytes,
+        target_hdr_tag,
+        target_body_tag,
+        is_respmod,
+        allow_204 && !req_range_stripped,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    metrics: &Arc<IcapMetrics>,
+    content_type_header: &str,
+    target_hdr_bytes: Option<&[u8]>,
+    body: Vec<u8>,
+    policy: &CdrPolicy,
+    policy_source: &'static str,
+    allow_204: bool,
+    cdr_sandbox: bool,
+) -> anyhow::Result<()> {
+    let Some(boundary) = extract_multipart_boundary(content_type_header) else {
+        let report = build_icap_disallowed_report(
+            &policy.name,
+            policy_source,
+            "multipart-upload",
+            &body,
+            9013,
+            "ICAP-MULTIPART-INVALID",
+            "Malformed multipart/form-data Content-Type missing a valid boundary parameter"
+                .to_string(),
+        );
+        write_disallowed_response(writer, metrics, &report).await?;
+        return Ok(());
+    };
+
+    let mut parts = match parse_multipart_parts(&body, &boundary) {
+        Ok(p) => p,
+        Err(reason) => {
+            let report = build_icap_disallowed_report(
+                &policy.name,
+                policy_source,
+                "multipart-upload",
+                &body,
+                9013,
+                "ICAP-MULTIPART-INVALID",
+                format!("Malformed multipart/form-data body rejected by ICAP CDR: {reason}"),
+            );
+            write_disallowed_response(writer, metrics, &report).await?;
+            return Ok(());
+        }
+    };
+
+    let mut any_sanitised = false;
+    let mut aggregate_sanitisation_items: Vec<CdrReportItem> = Vec::new();
+    let mut last_engine = "multipart-cdr".to_string();
+    let mut last_result_code = 0u16;
+
+    for part in &mut parts {
+        // Reject non-identity Content-Transfer-Encoding inside multipart parts (fail closed).
+        if let Some(cte) = extract_header_from_block(&part.raw_headers, "content-transfer-encoding")
+        {
+            let cte_lower = cte.trim().to_ascii_lowercase();
+            if !cte_lower.is_empty() && !matches!(cte_lower.as_str(), "7bit" | "8bit" | "binary") {
+                let report = build_icap_disallowed_report(
+                    &policy.name,
+                    policy_source,
+                    "multipart-part",
+                    &part.body,
+                    9012,
+                    "ICAP-MULTIPART-ENCODING",
+                    format!(
+                        "Unsupported multipart part Content-Transfer-Encoding '{cte_lower}' disallowed by ICAP CDR"
+                    ),
+                );
+                write_disallowed_response(writer, metrics, &report).await?;
+                return Ok(());
+            }
+        }
+
+        let part_cd_filename = extract_content_disposition_filename_from_block(&part.raw_headers);
+        let part_ct = extract_header_from_block(&part.raw_headers, "content-type");
+        let part_ct_meta = part_ct.as_deref().and_then(classify_content_type);
+
+        // Skip completely empty unselected `<input type="file">` fields or empty form fields.
+        if part.body.is_empty() {
+            continue;
+        }
+
+        // Inspect all parts that carry a filename, carry an explicit Content-Type, or contain
+        // binary / document / markup / large content (ordinary short plain-text form fields pass through).
+        let is_file_or_active_part = part_cd_filename.is_some()
+            || part_ct.is_some()
+            || part.body.len() > MAX_PLAIN_FORM_FIELD_BYTES
+            || part.body.contains(&0u8)
+            || part.body.contains(&b'<')
+            || has_document_or_binary_magic(&part.body);
+
+        if !is_file_or_active_part {
+            continue;
+        }
+
+        if part.body.len() > policy.sys.max_input_bytes {
+            let fname = part_cd_filename.unwrap_or_else(|| "multipart-part.bin".to_string());
+            let report = build_icap_disallowed_report(
+                &policy.name,
+                policy_source,
+                &fname,
+                &part.body,
+                9001,
+                "SYS-TOOLARGE",
+                format!(
+                    "Multipart part '{}' ({} bytes) exceeds policy limit ({} bytes)",
+                    fname,
+                    part.body.len(),
+                    policy.sys.max_input_bytes
+                ),
+            );
+            write_disallowed_response(writer, metrics, &report).await?;
+            return Ok(());
+        }
+
+        let authoritative_ft =
+            part_ct_meta.and_then(|(_, ft)| if ft == "text/plain" { None } else { Some(ft) });
+        let part_filename = part_cd_filename.unwrap_or_else(|| {
+            part_ct_meta
+                .map(|(ext, _)| format!("upload.{ext}"))
+                .unwrap_or_else(|| "upload.bin".to_string())
+        });
+
+        let cdr_res = crate::cdr_sandbox::protect_bytes_with_isolation(
+            part.body.clone(),
+            authoritative_ft.unwrap_or("").to_string(),
+            part_filename.clone(),
+            policy.clone(),
+            cdr_sandbox,
+        )
+        .await;
+
+        let (mut report, sanitized_opt) = match cdr_res {
+            Ok(res) => res,
+            Err(err) => {
+                metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                warn!(error = %err, "ICAP multipart CDR worker task failed");
+                write_simple_icap_error(writer, "500 Internal Server Error").await?;
+                return Ok(());
+            }
+        };
+        report.applied_policy_source = policy_source.to_string();
+
+        match report.outcome {
+            CdrOutcome::Clean => {
+                last_engine = report.engine;
+                last_result_code = report.result_code;
+            }
+            CdrOutcome::Sanitised => {
+                let rebuilt = sanitized_opt.unwrap_or_else(|| part.body.clone());
+                part.body = rebuilt;
+                any_sanitised = true;
+                last_engine = report.engine;
+                last_result_code = report.result_code;
+                aggregate_sanitisation_items.extend(report.sanitisation_items);
+            }
+            CdrOutcome::Disallowed | CdrOutcome::Unsupported => {
+                if report.outcome == CdrOutcome::Unsupported {
+                    convert_unsupported_to_disallowed(&mut report);
+                }
+                write_disallowed_response(writer, metrics, &report).await?;
+                return Ok(());
+            }
+        }
+    }
+
+    if any_sanitised {
+        let reassembled = reassemble_multipart_parts(&parts, &boundary);
+        let mut agg_report = build_icap_clean_or_sanitised_report(
+            CdrOutcome::Sanitised,
+            &policy.name,
+            policy_source,
+            &last_engine,
+            "multipart-upload",
+            body.len(),
+            reassembled.len(),
+            last_result_code.max(48),
+            aggregate_sanitisation_items,
+        );
+        write_cdr_mod_response(
+            writer,
+            metrics,
+            &mut agg_report,
+            body,
+            Some(reassembled),
+            target_hdr_bytes,
+            "req-hdr",
+            "req-body",
+            false,
+            false,
+        )
+        .await
+    } else {
+        let mut agg_report = build_icap_clean_or_sanitised_report(
+            CdrOutcome::Clean,
+            &policy.name,
+            policy_source,
+            &last_engine,
+            "multipart-upload",
+            body.len(),
+            body.len(),
+            last_result_code,
+            Vec::new(),
+        );
+        write_cdr_mod_response(
+            writer,
+            metrics,
+            &mut agg_report,
+            body,
+            None,
+            target_hdr_bytes,
+            "req-hdr",
+            "req-body",
+            false,
+            allow_204,
+        )
+        .await
+    }
+}
+
+fn convert_unsupported_to_disallowed(report: &mut CdrAnalysisReport) {
+    report.outcome = CdrOutcome::Disallowed;
+    report.result_code = 422;
+    report.result_label = "Disallowed".to_string();
+    if report.issue_items.is_empty() {
+        let item = CdrReportItem {
+            item_id: 9010,
+            code: "ICAP-UNSUPPORTED-FORMAT".to_string(),
+            category: "icap.policy".to_string(),
+            location: report.original_filename.clone(),
+            description: format!(
+                "Unsupported file format '{}' blocked by fail-closed ICAP CDR policy",
+                report.file_type
+            ),
+            risk_level: "high".to_string(),
+            action_taken: "disallowed".to_string(),
+            instance_count: 1,
+        };
+        report.content_items.push(item.clone());
+        report.issue_items.push(item);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_cdr_mod_response<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    metrics: &Arc<IcapMetrics>,
+    report: &mut CdrAnalysisReport,
+    original_body: Vec<u8>,
+    sanitized_opt: Option<Vec<u8>>,
+    target_hdr_bytes: Option<&[u8]>,
+    target_hdr_tag: &str,
+    target_body_tag: &str,
+    is_respmod: bool,
+    allow_204: bool,
+) -> anyhow::Result<()> {
     let applied_policy_hdr = format!(
         "{} ({})",
         sanitize_header_value(&report.policy_name),
@@ -421,7 +834,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     );
 
     match report.outcome {
-        CdrOutcome::Clean | CdrOutcome::Unsupported => {
+        CdrOutcome::Clean => {
             metrics.clean_count.fetch_add(1, Ordering::Relaxed);
             if allow_204 {
                 write_204(
@@ -457,13 +870,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                 );
                 writer.write_all(icap_hdr.as_bytes()).await?;
                 writer.write_all(hdr).await?;
-                write_icap_chunked_body(writer, &body).await?;
+                write_icap_chunked_body(writer, &original_body).await?;
                 writer.flush().await?;
             }
         }
         CdrOutcome::Sanitised => {
             metrics.sanitised_count.fetch_add(1, Ordering::Relaxed);
-            let rebuilt = sanitized_opt.unwrap_or(body);
+            let rebuilt = sanitized_opt.unwrap_or(original_body);
             let sanitised_count = report.sanitisation_items.len();
 
             let base_hdr = target_hdr_bytes.unwrap_or_else(|| {
@@ -473,7 +886,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                     b"POST / HTTP/1.1\r\n\r\n".as_slice()
                 }
             });
-            let rewritten_hdr = rewrite_http_headers(base_hdr, rebuilt.len(), &report);
+            let rewritten_hdr = rewrite_http_headers(base_hdr, rebuilt.len(), report);
 
             let icap_hdr = format!(
                 "ICAP/1.0 200 OK\r\n\
@@ -497,84 +910,191 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
             write_icap_chunked_body(writer, &rebuilt).await?;
             writer.flush().await?;
         }
-        CdrOutcome::Disallowed => {
-            metrics.disallowed_count.fetch_add(1, Ordering::Relaxed);
-
-            let reasons: Vec<serde_json::Value> = report
-                .issue_items
-                .iter()
-                .map(|item| {
-                    json!({
-                        "item_id": item.item_id,
-                        "code": item.code,
-                        "category": item.category,
-                        "location": item.location,
-                        "description": item.description,
-                        "risk_level": item.risk_level,
-                        "instance_count": item.instance_count,
-                    })
-                })
-                .collect();
-
-            let block_payload = json!({
-                "blocked": true,
-                "message": format!(
-                    "File '{}' was blocked by Gantry CDR policy '{}'",
-                    report.original_filename, report.policy_name
-                ),
-                "outcome": "disallowed",
-                "result_code": report.result_code,
-                "result_label": report.result_label,
-                "policy": report.policy_name,
-                "applied_policy_source": report.applied_policy_source,
-                "engine": report.engine,
-                "filename": report.original_filename,
-                "issues": reasons,
-            });
-            let block_body =
-                serde_json::to_vec_pretty(&block_payload).unwrap_or_else(|_| b"{}".to_vec());
-
-            let http_403_hdr = format!(
-                "HTTP/1.1 403 Forbidden\r\n\
-                 Content-Type: application/json\r\n\
-                 Content-Length: {}\r\n\
-                 X-Gantry-CDR-Outcome: disallowed\r\n\
-                 X-Gantry-CDR-Engine: {}\r\n\
-                 X-Gantry-CDR-Policy: {}\r\n\
-                 X-Applied-Policy: {applied_policy_hdr}\r\n\
-                 X-Gantry-Result-Code: {}\r\n\
-                 \r\n",
-                block_body.len(),
-                sanitize_header_value(&report.engine),
-                sanitize_header_value(&report.policy_name),
-                report.result_code,
-            );
-
-            let icap_hdr = format!(
-                "ICAP/1.0 200 OK\r\n\
-                 ISTag: {ICAP_ISTAG}\r\n\
-                 X-Infection-Found: Type=0; Resolution=2; Threat=Gantry-Policy-Disallowed;\r\n\
-                 X-Gantry-CDR-Outcome: disallowed\r\n\
-                 X-Gantry-CDR-Engine: {}\r\n\
-                 X-Gantry-CDR-Policy: {}\r\n\
-                 X-Applied-Policy: {applied_policy_hdr}\r\n\
-                 X-Gantry-Result-Code: {}\r\n\
-                 Encapsulated: res-hdr=0, res-body={}\r\n\
-                 \r\n",
-                sanitize_header_value(&report.engine),
-                sanitize_header_value(&report.policy_name),
-                report.result_code,
-                http_403_hdr.len(),
-            );
-
-            writer.write_all(icap_hdr.as_bytes()).await?;
-            writer.write_all(http_403_hdr.as_bytes()).await?;
-            write_icap_chunked_body(writer, &block_body).await?;
-            writer.flush().await?;
+        CdrOutcome::Disallowed | CdrOutcome::Unsupported => {
+            if report.outcome == CdrOutcome::Unsupported {
+                convert_unsupported_to_disallowed(report);
+            }
+            write_disallowed_response(writer, metrics, report).await?;
         }
     }
 
     Ok(())
+}
+
+async fn write_disallowed_response<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    metrics: &Arc<IcapMetrics>,
+    report: &CdrAnalysisReport,
+) -> anyhow::Result<()> {
+    metrics.disallowed_count.fetch_add(1, Ordering::Relaxed);
+
+    let applied_policy_hdr = format!(
+        "{} ({})",
+        sanitize_header_value(&report.policy_name),
+        sanitize_header_value(&report.applied_policy_source)
+    );
+
+    let reasons: Vec<serde_json::Value> = report
+        .issue_items
+        .iter()
+        .map(|item| {
+            json!({
+                "item_id": item.item_id,
+                "code": item.code,
+                "category": item.category,
+                "location": item.location,
+                "description": item.description,
+                "risk_level": item.risk_level,
+                "instance_count": item.instance_count,
+            })
+        })
+        .collect();
+
+    let block_payload = json!({
+        "blocked": true,
+        "message": format!(
+            "File '{}' was blocked by Gantry CDR policy '{}'",
+            report.original_filename, report.policy_name
+        ),
+        "outcome": "disallowed",
+        "result_code": report.result_code,
+        "result_label": report.result_label,
+        "policy": report.policy_name,
+        "applied_policy_source": report.applied_policy_source,
+        "engine": report.engine,
+        "filename": report.original_filename,
+        "issues": reasons,
+    });
+    let block_body = serde_json::to_vec_pretty(&block_payload).unwrap_or_else(|_| b"{}".to_vec());
+
+    let http_403_hdr = format!(
+        "HTTP/1.1 403 Forbidden\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         X-Gantry-CDR-Outcome: disallowed\r\n\
+         X-Gantry-CDR-Engine: {}\r\n\
+         X-Gantry-CDR-Policy: {}\r\n\
+         X-Applied-Policy: {applied_policy_hdr}\r\n\
+         X-Gantry-Result-Code: {}\r\n\
+         \r\n",
+        block_body.len(),
+        sanitize_header_value(&report.engine),
+        sanitize_header_value(&report.policy_name),
+        report.result_code,
+    );
+
+    let icap_hdr = format!(
+        "ICAP/1.0 200 OK\r\n\
+         ISTag: {ICAP_ISTAG}\r\n\
+         X-Infection-Found: Type=0; Resolution=2; Threat=Gantry-Policy-Disallowed;\r\n\
+         X-Gantry-CDR-Outcome: disallowed\r\n\
+         X-Gantry-CDR-Engine: {}\r\n\
+         X-Gantry-CDR-Policy: {}\r\n\
+         X-Applied-Policy: {applied_policy_hdr}\r\n\
+         X-Gantry-Result-Code: {}\r\n\
+         Encapsulated: res-hdr=0, res-body={}\r\n\
+         \r\n",
+        sanitize_header_value(&report.engine),
+        sanitize_header_value(&report.policy_name),
+        report.result_code,
+        http_403_hdr.len(),
+    );
+
+    writer.write_all(icap_hdr.as_bytes()).await?;
+    writer.write_all(http_403_hdr.as_bytes()).await?;
+    write_icap_chunked_body(writer, &block_body).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+fn build_icap_disallowed_report(
+    policy_name: &str,
+    policy_source: &str,
+    filename: &str,
+    body: &[u8],
+    item_id: u32,
+    code: &str,
+    description: String,
+) -> CdrAnalysisReport {
+    let item = CdrReportItem {
+        item_id,
+        code: code.to_string(),
+        category: "icap.policy".to_string(),
+        location: filename.to_string(),
+        description,
+        risk_level: "high".to_string(),
+        action_taken: "disallowed".to_string(),
+        instance_count: 1,
+    };
+    CdrAnalysisReport {
+        outcome: CdrOutcome::Disallowed,
+        policy_name: policy_name.to_string(),
+        engine: "icap-guard".to_string(),
+        file_type: "unknown".to_string(),
+        original_filename: filename.to_string(),
+        sanitized_filename: filename.to_string(),
+        mime: "application/octet-stream".to_string(),
+        original_size: body.len(),
+        sanitized_size: 0,
+        original_sha256: hex::encode(Sha256::digest(body)),
+        sanitized_sha256: String::new(),
+        elapsed_ms: 0,
+        complexity_level: 0.0,
+        file_type_detection_method: "icap-header".to_string(),
+        applied_policy_source: policy_source.to_string(),
+        result_code: 422,
+        result_label: "Disallowed".to_string(),
+        content_items: vec![item.clone()],
+        sanitisation_items: Vec::new(),
+        allowed_items: Vec::new(),
+        remedy_items: Vec::new(),
+        issue_items: vec![item],
+        archive_members: Vec::new(),
+        archive_manifest: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_icap_clean_or_sanitised_report(
+    outcome: CdrOutcome,
+    policy_name: &str,
+    policy_source: &str,
+    engine: &str,
+    filename: &str,
+    original_size: usize,
+    sanitized_size: usize,
+    result_code: u16,
+    sanitisation_items: Vec<CdrReportItem>,
+) -> CdrAnalysisReport {
+    CdrAnalysisReport {
+        outcome,
+        policy_name: policy_name.to_string(),
+        engine: engine.to_string(),
+        file_type: "multipart/form-data".to_string(),
+        original_filename: filename.to_string(),
+        sanitized_filename: filename.to_string(),
+        mime: "multipart/form-data".to_string(),
+        original_size,
+        sanitized_size,
+        original_sha256: String::new(),
+        sanitized_sha256: String::new(),
+        elapsed_ms: 0,
+        complexity_level: 0.0,
+        file_type_detection_method: "multipart".to_string(),
+        applied_policy_source: policy_source.to_string(),
+        result_code,
+        result_label: match outcome {
+            CdrOutcome::Sanitised => "Sanitised".to_string(),
+            _ => "Clean".to_string(),
+        },
+        content_items: sanitisation_items.clone(),
+        sanitisation_items,
+        allowed_items: Vec::new(),
+        remedy_items: Vec::new(),
+        issue_items: Vec::new(),
+        archive_members: Vec::new(),
+        archive_manifest: None,
+    }
 }
 
 async fn write_204<W: AsyncWriteExt + Unpin>(
@@ -633,7 +1153,9 @@ async fn write_icap_chunked_body<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-/// Read lines until `\r\n\r\n` (empty line). Returns `Ok(None)` on clean EOF before any bytes.
+/// Read lines until `\r\n\r\n` (empty line) using strictly bounded streaming reads
+/// (enforcing `MAX_HEADER_BLOCK_BYTES` during reads rather than unbounded `read_until`).
+/// Returns `Ok(None)` on clean EOF before any bytes.
 async fn read_header_block<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
 ) -> anyhow::Result<Option<Vec<u8>>> {
@@ -641,15 +1163,33 @@ async fn read_header_block<R: AsyncBufReadExt + Unpin>(
     let mut line = Vec::new();
     loop {
         line.clear();
-        let n = reader.read_until(b'\n', &mut line).await?;
-        if n == 0 {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            anyhow::bail!("Unexpected EOF while reading ICAP headers");
-        }
-        if buf.len() + n > MAX_HEADER_BLOCK_BYTES {
+        let remaining = MAX_HEADER_BLOCK_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
             anyhow::bail!("ICAP header block exceeds maximum size");
+        }
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if buf.is_empty() && line.is_empty() {
+                    return Ok(None);
+                }
+                anyhow::bail!("Unexpected EOF while reading ICAP headers");
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let take = pos + 1;
+                if line.len() + take > remaining {
+                    anyhow::bail!("ICAP header block exceeds maximum size");
+                }
+                line.extend_from_slice(&available[..take]);
+                reader.consume(take);
+                break;
+            }
+            let len = available.len();
+            if line.len() + len > remaining {
+                anyhow::bail!("ICAP header block exceeds maximum size");
+            }
+            line.extend_from_slice(available);
+            reader.consume(len);
         }
         buf.extend_from_slice(&line);
         if line == b"\r\n" || line == b"\n" {
@@ -875,7 +1415,8 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
         .map_err(|_| anyhow::anyhow!("Invalid UTF-8 in ICAP framing line"))
 }
 
-/// Read an RFC 3507 ICAP chunked body (`<hex>[;ieof]\r\n<bytes>\r\n...0\r\n\r\n`).
+/// Read an RFC 3507 ICAP chunked body (`<hex>[;ieof]\r\n<bytes>\r\n...0\r\n\r\n`) incrementally
+/// in fixed 64 KiB slices (never pre-allocating attacker-declared `chunk_len` upfront).
 /// If the client sent a `Preview` header and the preview terminates with `0\r\n\r\n`
 /// (without `; ieof`), sends `ICAP/1.0 100 Continue\r\n\r\n` and reads the remainder.
 async fn read_icap_chunked_body<R, W>(
@@ -890,6 +1431,7 @@ where
     let mut body = Vec::new();
     let mut continued = false;
     let mut consecutive_empty = 0usize;
+    let mut scratch = [0u8; 64 * 1024];
 
     loop {
         let Some(size_line) = read_bounded_line(reader, MAX_ICAP_LINE_BYTES).await? else {
@@ -942,9 +1484,16 @@ where
             anyhow::bail!("ICAP encapsulated body exceeds maximum allowed size");
         }
 
-        let start = body.len();
-        body.resize(start + chunk_len, 0);
-        reader.read_exact(&mut body[start..]).await?;
+        let mut remaining = chunk_len;
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            let n = reader.read(&mut scratch[..to_read]).await?;
+            if n == 0 {
+                anyhow::bail!("Unexpected EOF while reading ICAP chunk payload");
+            }
+            body.extend_from_slice(&scratch[..n]);
+            remaining -= n;
+        }
 
         // Consume the `\r\n` (or `\n`) trailing the chunk payload.
         let mut crlf = [0u8; 2];
@@ -957,18 +1506,34 @@ where
     Ok(body)
 }
 
-fn extract_policy_param(uri: &str) -> Option<String> {
-    let query = uri.split_once('?')?.1;
+enum PolicyQueryParam {
+    Absent,
+    InvalidEmpty,
+    Explicit(String),
+}
+
+fn extract_policy_param(uri: &str) -> PolicyQueryParam {
+    let Some((_, query_with_frag)) = uri.split_once('?') else {
+        return PolicyQueryParam::Absent;
+    };
+    let query = query_with_frag.split('#').next().unwrap_or(query_with_frag);
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
-        if k.eq_ignore_ascii_case("policy") {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("policy") {
             let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(percent_decode_basic(trimmed));
+            if trimmed.is_empty() {
+                return PolicyQueryParam::InvalidEmpty;
             }
+            let decoded = percent_decode_basic(trimmed);
+            if decoded.trim().is_empty() {
+                return PolicyQueryParam::InvalidEmpty;
+            }
+            return PolicyQueryParam::Explicit(decoded);
         }
     }
-    None
+    PolicyQueryParam::Absent
 }
 
 fn percent_decode_basic(input: &str) -> String {
@@ -991,66 +1556,184 @@ fn percent_decode_basic(input: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn infer_filename_from_http(req_hdr: Option<&[u8]>, res_hdr: Option<&[u8]>) -> String {
-    // 1. Check Content-Disposition in res-hdr or req-hdr
+fn classify_content_type(ct_header: &str) -> Option<(&'static str, &'static str)> {
+    let mime = ct_header
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mime.as_str() {
+        "text/html" | "application/xhtml+xml" => Some(("html", "code/html")),
+        "image/svg+xml" => Some(("svg", "image/svg")),
+        "application/pdf" => Some(("pdf", "document/pdf")),
+        "text/csv" | "application/csv" | "text/x-csv" => Some(("csv", "text/csv")),
+        "text/tab-separated-values" | "text/tsv" => Some(("tsv", "text/tab-separated-values")),
+        "application/rtf" | "text/rtf" => Some(("rtf", "document/rtf")),
+        "message/rfc822" => Some(("eml", "document/email")),
+        "image/png" => Some(("png", "image/png")),
+        "image/jpeg" | "image/jpg" => Some(("jpg", "image/jpeg")),
+        "image/gif" => Some(("gif", "image/gif")),
+        "image/bmp" | "image/x-ms-bmp" => Some(("bmp", "image/bmp")),
+        "image/webp" => Some(("webp", "image/webp")),
+        "application/zip" | "application/x-zip-compressed" => Some(("zip", "archive/zip")),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
+            Some(("docx", "document/office/word"))
+        }
+        "application/vnd.ms-word.document.macroenabled.12" => {
+            Some(("docm", "document/office/word"))
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => {
+            Some(("xlsx", "document/office/excel"))
+        }
+        "application/vnd.ms-excel.sheet.macroenabled.12" => Some(("xlsm", "document/office/excel")),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+            Some(("pptx", "document/office/powerpoint"))
+        }
+        "application/vnd.ms-powerpoint.presentation.macroenabled.12" => {
+            Some(("pptm", "document/office/powerpoint"))
+        }
+        "application/vnd.oasis.opendocument.text" => Some(("odt", "document/odt/text")),
+        "application/vnd.oasis.opendocument.spreadsheet" => {
+            Some(("ods", "document/odt/spreadsheet"))
+        }
+        "application/vnd.oasis.opendocument.presentation" => {
+            Some(("odp", "document/odt/presentation"))
+        }
+        "text/plain" => Some(("txt", "text/plain")),
+        _ => None,
+    }
+}
+
+/// Resolve both display filename and authoritative HTTP `Content-Type`-derived CDR `file_type`.
+///
+/// The target message's `Content-Type` (`res-hdr` in RESPMOD, `req-hdr` in REQMOD) is honored
+/// authoritatively so a benign URL path or `Content-Disposition` extension (e.g. `note.txt`)
+/// can never suppress HTML/SVG/CSV/TSV/PDF/RTF/EML/OOXML/ODF/image CDR.
+fn resolve_http_target_metadata(
+    req_hdr: Option<&[u8]>,
+    res_hdr: Option<&[u8]>,
+    is_respmod: bool,
+) -> (String, Option<&'static str>) {
+    let target_hdr = if is_respmod { res_hdr } else { req_hdr };
+    let ct_meta = target_hdr
+        .and_then(|h| extract_http_header(h, "content-type"))
+        .and_then(|ct| classify_content_type(&ct));
+
+    // Only treat non-generic Content-Type mappings as authoritative file_type overrides.
+    let authoritative_ft =
+        ct_meta.and_then(|(_, ft)| if ft == "text/plain" { None } else { Some(ft) });
+
+    // 1. Check Content-Disposition (RFC 5987 `filename*=` preferred over `filename=`)
+    let mut candidate_name: Option<String> = None;
     for hdr in [res_hdr, req_hdr].into_iter().flatten() {
         if let Some(name) = extract_content_disposition_filename(hdr) {
-            return name;
+            candidate_name = Some(name);
+            break;
         }
     }
 
-    // 2. Check request path in req-hdr (e.g. `GET /docs/report.docm HTTP/1.1`)
-    if let Some(hdr) = req_hdr {
-        let text = String::from_utf8_lossy(hdr);
-        if let Some(first_line) = text.lines().next() {
-            if let Some(target) = first_line.split_whitespace().nth(1) {
-                let path = target.split('?').next().unwrap_or(target);
-                if let Some(seg) = path.rsplit('/').next() {
-                    let clean = seg.trim();
-                    if !clean.is_empty() && clean.contains('.') {
-                        return percent_decode_basic(clean);
+    // 2. Fall back to request path in req-hdr (e.g. `GET /docs/report.docm HTTP/1.1`)
+    if candidate_name.is_none() {
+        if let Some(hdr) = req_hdr {
+            let text = String::from_utf8_lossy(hdr);
+            if let Some(first_line) = text.lines().next() {
+                if let Some(target) = first_line.split_whitespace().nth(1) {
+                    let path = target.split('?').next().unwrap_or(target);
+                    if let Some(seg) = path.rsplit('/').next() {
+                        let clean = seg.trim();
+                        if !clean.is_empty() && clean.contains('.') {
+                            candidate_name = Some(percent_decode_basic(clean));
+                        }
                     }
                 }
             }
         }
     }
 
-    // 3. Infer extension from Content-Type header
-    for hdr in [res_hdr, req_hdr].into_iter().flatten() {
-        if let Some(ct) = extract_http_header(hdr, "content-type") {
-            let mime = ct
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let ext = match mime.as_str() {
-                "text/html" | "application/xhtml+xml" => Some("html"),
-                "image/svg+xml" => Some("svg"),
-                "application/pdf" => Some("pdf"),
-                "image/png" => Some("png"),
-                "image/jpeg" => Some("jpg"),
-                "application/zip" | "application/x-zip-compressed" => Some("zip"),
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
-                    Some("docx")
-                }
-                "application/vnd.ms-word.document.macroenabled.12" => Some("docm"),
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some("xlsx"),
-                "application/vnd.ms-excel.sheet.macroenabled.12" => Some("xlsm"),
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
-                    Some("pptx")
-                }
-                "application/vnd.ms-powerpoint.presentation.macroenabled.12" => Some("pptm"),
-                "text/plain" => Some("txt"),
-                _ => None,
-            };
-            if let Some(e) = ext {
-                return format!("payload.{e}");
+    // 3. Fall back to Content-Type extension
+    let filename = candidate_name
+        .or_else(|| ct_meta.map(|(ext, _)| format!("payload.{ext}")))
+        .unwrap_or_else(|| "payload.bin".to_string());
+
+    (filename, authoritative_ft)
+}
+
+fn is_http_partial_content_response(res_hdr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(res_hdr);
+    let mut lines = text.lines();
+    if let Some(status_line) = lines.next() {
+        if status_line.split_whitespace().nth(1) == Some("206") {
+            return true;
+        }
+    }
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, _)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-range") {
+                return true;
             }
         }
     }
+    false
+}
 
-    "payload.bin".to_string()
+fn strip_range_headers(raw_hdr: &[u8]) -> (Vec<u8>, bool) {
+    let text = String::from_utf8_lossy(raw_hdr);
+    let mut lines = text.lines();
+    let Some(start_line) = lines.next() else {
+        return (raw_hdr.to_vec(), false);
+    };
+    let mut out = String::with_capacity(raw_hdr.len());
+    out.push_str(start_line.trim_end_matches('\r'));
+    out.push_str("\r\n");
+
+    let mut stripped = false;
+    for line in lines {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, _)) = trimmed.split_once(':') {
+            let lower = k.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "range" | "if-range") {
+                stripped = true;
+                continue;
+            }
+        }
+        out.push_str(trimmed);
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    if stripped {
+        (out.into_bytes(), true)
+    } else {
+        (raw_hdr.to_vec(), false)
+    }
+}
+
+fn find_non_identity_content_encoding(raw_hdr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw_hdr);
+    for line in text.lines().skip(1) {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-encoding") {
+                for tok in v.split(',') {
+                    let cleaned = tok.trim().to_ascii_lowercase();
+                    if !cleaned.is_empty() && cleaned != "identity" {
+                        return Some(cleaned);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn extract_http_header(raw_hdr: &[u8], header_name_lower: &str) -> Option<String> {
@@ -1069,24 +1752,218 @@ fn extract_http_header(raw_hdr: &[u8], header_name_lower: &str) -> Option<String
     None
 }
 
-fn extract_content_disposition_filename(raw_hdr: &[u8]) -> Option<String> {
-    let cd = extract_http_header(raw_hdr, "content-disposition")?;
-    for part in cd.split(';') {
-        let trimmed = part.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("filename=") {
-            let val = trimmed[9..].trim().trim_matches('"').trim_matches('\'');
-            if !val.is_empty() {
-                return Some(val.to_string());
+fn extract_header_from_block(raw_headers: &[u8], header_name_lower: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(raw_headers);
+    for line in text.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(header_name_lower) {
+                return Some(v.trim().to_string());
             }
         }
     }
     None
 }
 
+fn parse_content_disposition_filename_value(cd: &str) -> Option<String> {
+    let mut ext_filename: Option<String> = None;
+    let mut basic_filename: Option<String> = None;
+
+    for part in cd.split(';') {
+        let trimmed = part.trim();
+        let Some((k, raw_v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key_lower = k.trim().to_ascii_lowercase();
+        let val = raw_v.trim().trim_matches('"').trim_matches('\'');
+        if key_lower == "filename*" {
+            // RFC 5987 format: charset'language'percent-encoded-value (e.g. UTF-8''report%201.csv)
+            let encoded = if let Some((_, rest)) = val.split_once('\'') {
+                if let Some((_, value_part)) = rest.split_once('\'') {
+                    value_part
+                } else {
+                    rest
+                }
+            } else {
+                val
+            };
+            let decoded = percent_decode_basic(encoded);
+            if !decoded.trim().is_empty() {
+                ext_filename = Some(decoded);
+            }
+        } else if key_lower == "filename" && !val.is_empty() {
+            basic_filename = Some(val.to_string());
+        }
+    }
+
+    ext_filename.or(basic_filename)
+}
+
+fn extract_content_disposition_filename(raw_hdr: &[u8]) -> Option<String> {
+    let cd = extract_http_header(raw_hdr, "content-disposition")?;
+    parse_content_disposition_filename_value(&cd)
+}
+
+fn extract_content_disposition_filename_from_block(raw_headers: &[u8]) -> Option<String> {
+    let cd = extract_header_from_block(raw_headers, "content-disposition")?;
+    parse_content_disposition_filename_value(&cd)
+}
+
+fn has_document_or_binary_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"{\\rtf")
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"\xFF\xD8\xFF")
+        || bytes.starts_with(b"GIF8")
+        || bytes.starts_with(b"BM")
+        || bytes.starts_with(b"RIFF")
+        || bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+}
+
+fn is_multipart_form_data(content_type_header: &str) -> bool {
+    content_type_header
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("multipart/form-data")
+}
+
+fn extract_multipart_boundary(content_type_header: &str) -> Option<String> {
+    for param in content_type_header.split(';').skip(1) {
+        let Some((k, v)) = param.trim().split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("boundary") {
+            let trimmed = v.trim();
+            let unquoted = if let Some(inner) = trimmed.strip_prefix('"') {
+                inner.split('"').next().unwrap_or("")
+            } else {
+                trimmed
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('\'')
+            };
+            if !unquoted.is_empty()
+                && unquoted.len() <= 70
+                && !unquoted.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Some(unquoted.to_string());
+            }
+        }
+    }
+    None
+}
+
+struct MultipartPart {
+    raw_headers: Vec<u8>,
+    body: Vec<u8>,
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPart>, String> {
+    let dash_boundary = format!("--{boundary}");
+    let delim = dash_boundary.as_bytes();
+    let Some(first_pos) = find_subslice(body, delim) else {
+        return Err("missing opening multipart boundary".to_string());
+    };
+
+    let mut cursor = first_pos + delim.len();
+    let mut parts = Vec::new();
+
+    loop {
+        if cursor + 2 <= body.len() && &body[cursor..cursor + 2] == b"--" {
+            // Reached closing `--boundary--`
+            return Ok(parts);
+        }
+
+        // Expect `\r\n` or `\n` immediately after boundary line (tolerate trailing horizontal whitespace)
+        while cursor < body.len() && matches!(body[cursor], b' ' | b'\t') {
+            cursor += 1;
+        }
+        if cursor + 2 <= body.len() && &body[cursor..cursor + 2] == b"\r\n" {
+            cursor += 2;
+        } else if cursor < body.len() && body[cursor] == b'\n' {
+            cursor += 1;
+        } else {
+            return Err("invalid line ending after multipart boundary".to_string());
+        }
+
+        if parts.len() >= MAX_MULTIPART_PARTS {
+            return Err(format!(
+                "multipart upload exceeds maximum of {MAX_MULTIPART_PARTS} parts"
+            ));
+        }
+
+        // Split part headers from part body
+        let rem = &body[cursor..];
+        let (hdr_end, sep_len) = if let Some(p) = find_subslice(rem, b"\r\n\r\n") {
+            (p, 4)
+        } else if let Some(p) = find_subslice(rem, b"\n\n") {
+            (p, 2)
+        } else {
+            return Err("unterminated multipart part header block".to_string());
+        };
+
+        if hdr_end > MAX_MULTIPART_PART_HEADER_BYTES {
+            return Err("multipart part header block exceeds maximum size".to_string());
+        }
+        let raw_headers = rem[..hdr_end].to_vec();
+        let body_start = cursor + hdr_end + sep_len;
+
+        // Locate next boundary (`\r\n--boundary` or `\n--boundary`)
+        let crlf_delim = format!("\r\n--{boundary}");
+        let lf_delim = format!("\n--{boundary}");
+        let after_hdrs = &body[body_start..];
+        let (part_body_len, next_cursor) =
+            if let Some(p) = find_subslice(after_hdrs, crlf_delim.as_bytes()) {
+                (p, body_start + p + crlf_delim.len())
+            } else if let Some(p) = find_subslice(after_hdrs, lf_delim.as_bytes()) {
+                (p, body_start + p + lf_delim.len())
+            } else {
+                return Err("missing closing multipart boundary".to_string());
+            };
+
+        parts.push(MultipartPart {
+            raw_headers,
+            body: after_hdrs[..part_body_len].to_vec(),
+        });
+        cursor = next_cursor;
+    }
+}
+
+fn reassemble_multipart_parts(parts: &[MultipartPart], boundary: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend_from_slice(b"--");
+        out.extend_from_slice(boundary.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&part.raw_headers);
+        out.extend_from_slice(b"\r\n\r\n");
+        out.extend_from_slice(&part.body);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(boundary.as_bytes());
+    out.extend_from_slice(b"--\r\n");
+    out
+}
+
 /// Rewrite encapsulated HTTP headers for a sanitised payload:
 /// - Updates `Content-Length` to `new_len`
-/// - Strips `Transfer-Encoding`
+/// - Strips `Transfer-Encoding`, `Content-Encoding`, `Content-Range`, `Range`, `If-Range`
 /// - Injects `X-Gantry-CDR-Outcome`, `X-Gantry-CDR-Engine`, `X-Gantry-CDR-Policy`, `X-Gantry-CDR-Sanitised-Count`
 fn rewrite_http_headers(raw_hdr: &[u8], new_len: usize, report: &CdrAnalysisReport) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw_hdr);
@@ -1112,6 +1989,10 @@ fn rewrite_http_headers(raw_hdr: &[u8], new_len: usize, report: &CdrAnalysisRepo
                 lower.as_str(),
                 "content-length"
                     | "transfer-encoding"
+                    | "content-encoding"
+                    | "content-range"
+                    | "range"
+                    | "if-range"
                     | "x-gantry-cdr-outcome"
                     | "x-gantry-cdr-engine"
                     | "x-gantry-cdr-policy"

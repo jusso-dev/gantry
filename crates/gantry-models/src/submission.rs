@@ -185,6 +185,8 @@ pub struct Submission {
     #[serde(default)]
     pub max_score: i32,
     #[serde(default)]
+    pub per_file_scores: BTreeMap<String, i32>,
+    #[serde(default)]
     pub verdict: Verdict,
     #[serde(default)]
     pub verdict_votes: SubmissionVerdictVotes,

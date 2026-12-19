@@ -298,7 +298,7 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
         max_files: 100,
         executables: 'disallow',
         unsafe_entry_paths: 'disallow',
-        on_disallowed_member: 'disallow_archive',
+        on_disallowed_member: 'disallow',
         max_uncompressed_bytes: 128 * BYTES_PER_MB,
         max_nested_archives: 8,
         write_manifest: true,
@@ -365,7 +365,7 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
         max_files: 500,
         executables: 'sanitise',
         unsafe_entry_paths: 'sanitise',
-        on_disallowed_member: 'remove',
+        on_disallowed_member: 'sanitise',
         max_uncompressed_bytes: 512 * BYTES_PER_MB,
         max_nested_archives: 32,
         write_manifest: true,
@@ -431,7 +431,7 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
       max_files: 256,
       executables: 'disallow',
       unsafe_entry_paths: 'sanitise',
-      on_disallowed_member: 'remove',
+      on_disallowed_member: 'sanitise',
       max_uncompressed_bytes: 256 * BYTES_PER_MB,
       max_nested_archives: 16,
       write_manifest: true,
@@ -439,6 +439,26 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
     },
     sys: { ...DEFAULT_SYS_LIMITS },
   };
+}
+
+function normalizeOnDisallowedMember(raw: unknown, fallback: ArchiveDisallowedAction): ArchiveDisallowedAction {
+  if (typeof raw !== 'string') return fallback;
+  switch (raw.trim().toLowerCase()) {
+    case 'sanitise':
+    case 'sanitize':
+    case 'remove':
+      return 'sanitise';
+    case 'disallow':
+    case 'disallow_archive':
+    case 'block':
+      return 'disallow';
+    case 'allow':
+    case 'pass_through':
+    case 'passthrough':
+      return 'allow';
+    default:
+      return fallback;
+  }
 }
 
 function normalizePolicy(raw: Partial<CdrPolicy> & { name: string }): CdrPolicy {
@@ -467,6 +487,10 @@ function normalizePolicy(raw: Partial<CdrPolicy> & { name: string }): CdrPolicy 
       ...rawArchive,
       recursive: rawArchive.recursive ?? rawArchive.recursive_cdr ?? base.archive.recursive,
       executables: rawArchive.executables ?? rawArchive.strip_executables ?? base.archive.executables,
+      on_disallowed_member: normalizeOnDisallowedMember(
+        rawArchive.on_disallowed_member,
+        base.archive.on_disallowed_member
+      ),
       unsafe_entry_paths: rawArchive.unsafe_entry_paths ?? base.archive.unsafe_entry_paths,
       max_uncompressed_bytes: rawArchive.max_uncompressed_bytes ?? base.archive.max_uncompressed_bytes,
       max_nested_archives: rawArchive.max_nested_archives ?? base.archive.max_nested_archives,
@@ -1499,9 +1523,9 @@ export function PoliciesPage() {
                     }
                     className="g-input w-auto min-w-[210px] h-8 text-xs shrink-0"
                   >
-                    <option value="remove">Remove disallowed member</option>
-                    <option value="disallow_archive">Disallow entire archive</option>
-                    <option value="pass_through">Pass through unchanged</option>
+                    <option value="sanitise">Remove disallowed member</option>
+                    <option value="disallow">Disallow entire archive</option>
+                    <option value="allow">Pass through unchanged</option>
                   </select>
                 </div>
 

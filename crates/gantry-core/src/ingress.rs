@@ -1,12 +1,19 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use gantry_identify::identify_bytes_with_name;
-use gantry_models::{ResultSection, SubmissionParams, Verdict};
+use gantry_markings::ClassificationEngine;
+use gantry_models::{
+    generate_sid, AnalysisResult, ResultSection, Submission, SubmissionFile, SubmissionParams,
+    SubmissionState, SubmissionTimes, SubmissionVerdictVotes, Verdict,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::dispatcher::{compute_expiry_ts, file_info_from_ident};
 use crate::error::{CoreError, CoreResult};
 use crate::ingester::GantryEngine;
 
@@ -104,14 +111,32 @@ impl GantryEngine {
     /// Execute a synchronous low-latency triage scan suitable for inline email gateways,
     /// ICAP proxies, and Zeek/Suricata network taps, returning a flat `StrelkaScanEvent`.
     ///
-    /// Respects `opts.timeout_secs` and cleans up temporary submission records when
-    /// `opts.persist == PersistMode::Never` or (`opts.persist == PersistMode::MaliciousOnly`
-    /// and `score < self.config().alert_threshold`).
+    /// - `PersistMode::Never` and pre-verdict `PersistMode::MaliciousOnly` execute through
+    ///   a pure in-memory ephemeral dispatch path that writes NOTHING to SQLite (`files`,
+    ///   `results`, `errors`, `submissions`, `alerts`), `filestore`, or `EventHub`/SIEM sinks
+    ///   unless persistence is explicitly confirmed (`PersistMode::MaliciousOnly` with
+    ///   `score >= alert_threshold`).
+    /// - Resolves the caller's actual clearance from `db.get_user(username)` (failing closed
+    ///   to `unrestricted()` for non-user system actors) and enforces BOTH `is_accessible` and
+    ///   `document_dominates` recursively across results, sections, and nested subsections.
     pub async fn scan_ingress(
         &self,
         bytes: Vec<u8>,
         opts: IngressOptions,
         username: &str,
+    ) -> CoreResult<StrelkaScanEvent> {
+        self.scan_ingress_for_user(bytes, opts, username, None)
+            .await
+    }
+
+    /// Execute a synchronous low-latency triage scan with an explicit optional `caller_clearance`
+    /// override (e.g. from an authenticated HTTP caller's `user.classification`).
+    pub async fn scan_ingress_for_user(
+        &self,
+        bytes: Vec<u8>,
+        opts: IngressOptions,
+        username: &str,
+        caller_clearance: Option<&str>,
     ) -> CoreResult<StrelkaScanEvent> {
         let started = Instant::now();
         let size = bytes.len() as u64;
@@ -121,6 +146,9 @@ impl GantryEngine {
                 max_size: self.config().max_file_size,
             });
         }
+
+        let effective_caller_c12n =
+            self.resolve_ingress_caller_clearance(username, caller_clearance)?;
 
         let filename = if opts.filename.trim().is_empty() {
             "unnamed.bin".to_string()
@@ -133,11 +161,11 @@ impl GantryEngine {
             name: filename.clone(),
             size: ident.size,
             sha256: ident.sha256.to_ascii_lowercase(),
-            sha1: ident.sha1,
-            md5: ident.md5,
-            ssdeep: ident.ssdeep,
-            file_type: ident.file_type,
-            mime: ident.mime,
+            sha1: ident.sha1.clone(),
+            md5: ident.md5.clone(),
+            ssdeep: ident.ssdeep.clone(),
+            file_type: ident.file_type.clone(),
+            mime: ident.mime.clone(),
             entropy: ident.entropy,
         };
 
@@ -150,84 +178,185 @@ impl GantryEngine {
             }
         }
 
-        let classification = opts
+        let raw_c12n = opts
             .classification
-            .clone()
-            .filter(|c| !c.trim().is_empty())
-            .unwrap_or_else(|| self.markings().unrestricted().to_string());
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .unwrap_or("");
+        let normalized_c12n = self.normalize_submission_classification(raw_c12n)?;
 
         let description = match opts.source.as_deref().filter(|s| !s.trim().is_empty()) {
             Some(src) => format!("Ingress scan ({src}): {filename}"),
             None => format!("Ingress scan: {filename}"),
         };
 
-        let params = SubmissionParams {
-            classification,
+        let mut params = SubmissionParams {
+            classification: normalized_c12n.clone(),
             description,
             submission_type: "INGRESS".to_string(),
             generate_alert: false,
             ..Default::default()
         };
-
-        let (sub, _rx) = self
-            .submit_files_with_metadata_and_stream(
-                vec![(filename, bytes)],
-                params,
-                metadata.clone(),
-                username,
-            )
-            .await?;
+        if !username.trim().is_empty() {
+            params.submitter = username.to_string();
+        }
 
         let timeout = Duration::from_secs(opts.timeout_secs.max(1));
-        let completed = match self.wait_for_submission(&sub.sid, timeout).await {
-            Ok(s) => s,
-            Err(err) => {
-                if opts.persist == PersistMode::Never {
-                    let _ = self.db().delete_submission(&sub.sid);
-                    let _ = self.db().delete_alert(&sub.sid);
-                }
-                return Err(err);
+        let alert_threshold = self.config().alert_threshold;
+
+        let (completed, results_map, edges, submission_id, alert_created) = match opts.persist {
+            PersistMode::Never | PersistMode::MaliciousOnly => {
+                // Reserve a bounded submission slot so ephemeral scans respect global backlog limits.
+                let _slot_guard = self.try_reserve_submission_slot()?;
+
+                let now = Utc::now();
+                let expiry_ts =
+                    compute_expiry_ts(params.ttl, self.config().default_submission_ttl_days, now);
+                let sha256 = ident.sha256.to_ascii_lowercase();
+                let file_info =
+                    file_info_from_ident(ident, &normalized_c12n, expiry_ts, false, now);
+
+                let sid = generate_sid();
+                let sub = Submission {
+                    sid: sid.clone(),
+                    classification: normalized_c12n.clone(),
+                    state: SubmissionState::Submitted,
+                    file_count: 1,
+                    files: vec![SubmissionFile {
+                        name: filename.clone(),
+                        sha256: sha256.clone(),
+                        size,
+                    }],
+                    max_score: 0,
+                    per_file_scores: BTreeMap::new(),
+                    verdict: Verdict::Info,
+                    verdict_votes: SubmissionVerdictVotes::default(),
+                    error_count: 0,
+                    errors: Vec::new(),
+                    results: Vec::new(),
+                    metadata: metadata.clone(),
+                    params,
+                    times: SubmissionTimes {
+                        submitted: now,
+                        completed: None,
+                    },
+                    expiry_ts,
+                    archived: false,
+                };
+
+                let mut root_files = HashMap::with_capacity(1);
+                root_files.insert(sha256, (file_info, Arc::new(bytes)));
+
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let sem = self.submission_semaphore().clone();
+                let dispatcher = self.dispatcher().clone();
+                let caller_override = effective_caller_c12n.clone();
+                let cancel_for_task = cancel_flag.clone();
+
+                let dispatch_fut = async move {
+                    let _permit = sem.acquire_owned().await.map_err(|_| {
+                        CoreError::Service("submission semaphore closed".to_string())
+                    })?;
+                    dispatcher
+                        .dispatch_ephemeral(sub, root_files, Some(caller_override), cancel_for_task)
+                        .await
+                };
+
+                let ephemeral = match tokio::time::timeout(timeout, dispatch_fut).await {
+                    Ok(res) => res?,
+                    Err(_) => {
+                        // Signal cooperative cancellation; because ephemeral dispatch wrote
+                        // nothing to SQLite or filestore, zero artifacts are left behind.
+                        cancel_flag.store(true, Ordering::Release);
+                        return Err(CoreError::Timeout);
+                    }
+                };
+
+                let should_persist = opts.persist == PersistMode::MaliciousOnly
+                    && ephemeral.submission.max_score >= alert_threshold;
+
+                let (sub_id, has_alert) = if should_persist {
+                    let created_alert = self
+                        .dispatcher()
+                        .persist_ephemeral_result(&ephemeral)
+                        .await?;
+                    (Some(ephemeral.submission.sid.clone()), created_alert)
+                } else {
+                    (None, false)
+                };
+
+                (
+                    ephemeral.submission,
+                    ephemeral.results,
+                    ephemeral.edges,
+                    sub_id,
+                    has_alert,
+                )
+            }
+            PersistMode::Always => {
+                let (sub, _rx) = self
+                    .submit_files_with_metadata_and_stream(
+                        vec![(filename, bytes)],
+                        params,
+                        metadata.clone(),
+                        username,
+                    )
+                    .await?;
+
+                let completed = match self.wait_for_submission(&sub.sid, timeout).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.cancel_submission(&sub.sid);
+                        return Err(err);
+                    }
+                };
+
+                let results_map = self.db().get_results_batch(&completed.results)?;
+                let edges = self.db().get_submission_tree_edges(&completed.sid)?;
+                let has_alert = self.db().get_alert(&completed.sid)?.is_some();
+                let sid_opt = Some(completed.sid.clone());
+                (completed, results_map, edges, sid_opt, has_alert)
             }
         };
 
-        // Aggregate per-service results, heuristics, signatures, ATT&CK IDs, and tags.
-        let results_map = self.db().get_results_batch(&completed.results)?;
-        let edges = self.db().get_submission_tree_edges(&completed.sid)?;
-
+        // Aggregate per-service results, heuristics, signatures, ATT&CK IDs, and tags,
+        // enforcing BOTH caller clearance (`is_accessible`) AND document-to-document lattice
+        // dominance (`document_dominates`) recursively across results, sections, and subsections.
+        let markings = self.markings();
         let mut services_set = BTreeSet::new();
         let mut heuristics_set = BTreeSet::new();
         let mut signatures_set = BTreeSet::new();
         let mut attack_ids_set = BTreeSet::new();
         let mut tags_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut any_filtered = false;
+        let mut visible_per_file_scores: BTreeMap<String, i32> = BTreeMap::new();
 
         for res in results_map.values() {
-            if !self
-                .storage()
-                .markings
-                .is_accessible(&completed.classification, &res.classification)
-                .unwrap_or(false)
-            {
+            if !is_ingress_item_visible(
+                markings,
+                &effective_caller_c12n,
+                &completed.classification,
+                &res.classification,
+            ) {
+                any_filtered = true;
                 continue;
             }
             services_set.insert(res.service_name.clone());
-            for sec in &res.sections {
-                if !sec.classification.is_empty()
-                    && !self
-                        .storage()
-                        .markings
-                        .is_accessible(&completed.classification, &sec.classification)
-                        .unwrap_or(false)
-                {
-                    continue;
-                }
-                collect_section_summary(
-                    sec,
-                    &mut heuristics_set,
-                    &mut signatures_set,
-                    &mut attack_ids_set,
-                    &mut tags_sets,
-                );
-            }
+            let res_visible_score = collect_result_visible_summary(
+                markings,
+                &effective_caller_c12n,
+                &completed.classification,
+                res,
+                &mut any_filtered,
+                &mut heuristics_set,
+                &mut signatures_set,
+                &mut attack_ids_set,
+                &mut tags_sets,
+            );
+            let sha = res.sha256.to_ascii_lowercase();
+            let entry = visible_per_file_scores.entry(sha).or_insert(0);
+            *entry = entry.saturating_add(res_visible_score);
         }
 
         let extracted_count = edges
@@ -235,25 +364,13 @@ impl GantryEngine {
             .filter(|e| e.depth > 0 && !e.is_supplementary)
             .count() as u32;
 
-        let score = completed.max_score;
-        let verdict = completed.verdict;
-        let alert_threshold = self.config().alert_threshold;
-        let malicious = score >= alert_threshold;
-
-        let should_persist = match opts.persist {
-            PersistMode::Always => true,
-            PersistMode::MaliciousOnly => score >= alert_threshold,
-            PersistMode::Never => false,
-        };
-
-        let (submission_id, alert_created) = if should_persist {
-            let has_alert = self.db().get_alert(&completed.sid)?.is_some();
-            (Some(completed.sid.clone()), has_alert)
+        let score = if any_filtered {
+            visible_per_file_scores.values().copied().max().unwrap_or(0)
         } else {
-            let _ = self.db().delete_submission(&completed.sid);
-            let _ = self.db().delete_alert(&completed.sid);
-            (None, false)
+            completed.max_score
         };
+        let verdict = Verdict::from_score(score);
+        let malicious = score >= alert_threshold;
 
         let tags: BTreeMap<String, Vec<String>> = tags_sets
             .into_iter()
@@ -285,16 +402,99 @@ impl GantryEngine {
             metadata,
         })
     }
+
+    fn resolve_ingress_caller_clearance(
+        &self,
+        username: &str,
+        caller_clearance: Option<&str>,
+    ) -> CoreResult<String> {
+        if let Some(raw) = caller_clearance.map(str::trim).filter(|c| !c.is_empty()) {
+            return Ok(self.markings().normalize_classification(raw, true)?);
+        }
+        let trimmed = username.trim();
+        if !trimmed.is_empty() {
+            if let Some(user) = self.db().get_user(trimmed)? {
+                if !user.is_active {
+                    return Err(CoreError::ClassificationDenied(format!(
+                        "user '{trimmed}' is inactive"
+                    )));
+                }
+                if !user.classification.trim().is_empty() {
+                    return Ok(user.classification);
+                }
+            }
+        }
+        Ok(self.markings().unrestricted().to_string())
+    }
 }
 
-fn collect_section_summary(
-    sec: &ResultSection,
+fn is_ingress_item_visible(
+    markings: &ClassificationEngine,
+    caller_c12n: &str,
+    doc_c12n: &str,
+    item_c12n: &str,
+) -> bool {
+    if !markings.enforce() {
+        return true;
+    }
+    let eff = if item_c12n.trim().is_empty() {
+        markings.unrestricted()
+    } else {
+        item_c12n
+    };
+    markings.is_accessible(caller_c12n, eff).unwrap_or(false)
+        && markings.document_dominates(doc_c12n, eff).unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_result_visible_summary(
+    markings: &ClassificationEngine,
+    caller_c12n: &str,
+    doc_c12n: &str,
+    res: &AnalysisResult,
+    any_filtered: &mut bool,
     heuristics: &mut BTreeSet<String>,
     signatures: &mut BTreeSet<String>,
     attack_ids: &mut BTreeSet<String>,
     tags: &mut BTreeMap<String, BTreeSet<String>>,
-) {
+) -> i32 {
+    let mut visible_score = 0i32;
+    for sec in &res.sections {
+        visible_score = visible_score.saturating_add(collect_section_summary(
+            markings,
+            caller_c12n,
+            doc_c12n,
+            sec,
+            any_filtered,
+            heuristics,
+            signatures,
+            attack_ids,
+            tags,
+        ));
+    }
+    visible_score
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_section_summary(
+    markings: &ClassificationEngine,
+    caller_c12n: &str,
+    doc_c12n: &str,
+    sec: &ResultSection,
+    any_filtered: &mut bool,
+    heuristics: &mut BTreeSet<String>,
+    signatures: &mut BTreeSet<String>,
+    attack_ids: &mut BTreeSet<String>,
+    tags: &mut BTreeMap<String, BTreeSet<String>>,
+) -> i32 {
+    if !is_ingress_item_visible(markings, caller_c12n, doc_c12n, &sec.classification) {
+        *any_filtered = true;
+        return 0;
+    }
+
+    let mut score = 0i32;
     if let Some(ref heur) = sec.heuristic {
+        score = score.saturating_add(heur.score);
         if !heur.heur_id.is_empty() {
             heuristics.insert(heur.heur_id.clone());
         } else if !heur.name.is_empty() {
@@ -326,6 +526,18 @@ fn collect_section_summary(
     }
 
     for sub in &sec.subsections {
-        collect_section_summary(sub, heuristics, signatures, attack_ids, tags);
+        score = score.saturating_add(collect_section_summary(
+            markings,
+            caller_c12n,
+            doc_c12n,
+            sub,
+            any_filtered,
+            heuristics,
+            signatures,
+            attack_ids,
+            tags,
+        ));
     }
+
+    score
 }

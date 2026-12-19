@@ -70,15 +70,17 @@ pub fn evaluate_directional_transfer(
     let source_level = source_parts.level;
     let target_level = target_parts.level;
 
-    // Council C1: Decide direction by full security-lattice dominance (level + required markings +
-    // dissemination groups), NOT numeric level alone. Dropping a required marking (e.g.
-    // PROTECTED//CABINET -> PROTECTED) or switching incomparable caveats (e.g. SECRET//AUSTEO ->
+    // Council C1 & F-0dcac7538a: Decide direction by true document-to-document security-lattice
+    // dominance (level + conjunctive required markings + disjunctive groups + disjunctive
+    // subgroups), NOT user-clearance `is_accessible`. Expanding releasability (e.g.
+    // SECRET//AUSTEO -> SECRET//REL TO AUSTEO, REL FVEY), dropping a required marking (e.g.
+    // PROTECTED//CABINET -> PROTECTED), or switching incomparable caveats (e.g. SECRET//AUSTEO ->
     // SECRET//REL FVEY) is a downgrade / cross-caveat release and MUST be governed as HighToLow.
     let src_dominates_dst = engine
-        .is_accessible(source_classification, target_classification)
+        .document_dominates(source_classification, target_classification)
         .unwrap_or(false);
     let dst_dominates_src = engine
-        .is_accessible(target_classification, source_classification)
+        .document_dominates(target_classification, source_classification)
         .unwrap_or(false);
 
     let mut reasons = Vec::new();
@@ -122,20 +124,18 @@ pub fn evaluate_directional_transfer(
         _ => {}
     }
 
-    // Council M4: Fail closed if max_target_classification is configured but unparseable.
+    // Council M4, F-730e550347 & X-f78980594d: Enforce unconditional document-to-document
+    // dominance of `max_target_classification` over `target_classification` across level,
+    // conjunctive required caveats, disjunctive dissemination groups, and subgroups.
+    // Fail closed if `max_target_classification` is configured but unparseable.
     let max_cls = policy.max_target_classification.trim();
     if !max_cls.is_empty() {
         match engine.parts(max_cls) {
             Ok(max_parts) => {
-                let has_caveat_cap = !max_parts.required.is_empty() || !max_parts.groups.is_empty();
-                let within_caveats = if has_caveat_cap {
-                    engine
-                        .is_accessible(max_cls, target_classification)
-                        .unwrap_or(false)
-                } else {
-                    true
-                };
-                if target_level > max_parts.level || !within_caveats {
+                let within_ceiling = engine
+                    .document_dominates(max_cls, target_classification)
+                    .unwrap_or(false);
+                if !within_ceiling {
                     allowed = false;
                     reasons.push(format!(
                         "Target classification '{target_classification}' (level {target_level}) exceeds policy maximum '{}' (level {})",
@@ -200,11 +200,14 @@ pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
     gantry_models::transfer::hmac_sha256_hex(secret, message)
 }
 
-/// Returns `true` if `ip` is a loopback, private, link-local, ULA, multicast, unspecified,
-/// documentation, or IPv4-mapped non-global address forbidden for outbound callbacks (Council C2).
+/// Returns `true` if `ip` is NOT a globally routable public unicast IP (blocks the full RFC 6890
+/// non-global IPv4/IPv6 special-purpose ranges: loopback, private, link-local, cloud metadata,
+/// CGNAT, ULA, IPv4-mapped/compatible/translated IPv6, NAT64, 6to4, Teredo, site-local, discard,
+/// benchmarking, documentation, multicast, unspecified, broadcast, and reserved ranges).
 pub fn is_forbidden_callback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let [a, b, c, _d] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -212,47 +215,101 @@ pub fn is_forbidden_callback_ip(ip: IpAddr) -> bool {
                 || v4.is_documentation()
                 || v4.is_multicast()
                 || v4.is_unspecified()
-                // Carrier-grade NAT 100.64.0.0/10
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+                // 0.0.0.0/8 ("This host on this network")
+                || a == 0
+                // Carrier-grade NAT 100.64.0.0/10 (includes Alibaba metadata 100.100.100.200)
+                || (a == 100 && (b & 0b1100_0000) == 64)
+                // 192.0.0.0/24 (IETF Protocol Assignments), 192.88.99.0/24 (6to4 Relay Anycast)
+                || (a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
+                // 198.18.0.0/15 (Benchmarking)
+                || (a == 198 && (b == 18 || b == 19))
+                // 240.0.0.0/4 (Reserved for Future Use)
+                || a >= 240
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_forbidden_callback_ip(IpAddr::V4(v4));
+            // Always reject IPv4-mapped (::ffff:0:0/96) and deprecated IPv4-compatible (::/96)
+            if v6.to_ipv4_mapped().is_some() || v6.to_ipv4().is_some() {
+                return true;
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                // Unique local fc00::/7
-                || (seg0 & 0xfe00) == 0xfc00
+                // IPv4-translated ::ffff:0:0:0/96
+                || (segs[0..5] == [0, 0, 0, 0, 0xffff] && segs[5] == 0)
+                // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+                || (segs[0] == 0x0064
+                    && segs[1] == 0xff9b
+                    && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0]))
+                // Discard-only 100::/64
+                || (segs[0] == 0x0100 && segs[1..4] == [0, 0, 0])
+                // Teredo 2001::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32
+                || (segs[0] == 0x2001
+                    && (segs[1] == 0x0000
+                        || segs[1] == 0x0db8
+                        || (segs[1] == 0x0002 && segs[2] == 0)))
+                // 6to4 2002::/16
+                || segs[0] == 0x2002
+                // Unique local fc00::/7 (includes AWS IPv6 metadata fd00:ec2::254)
+                || (segs[0] & 0xfe00) == 0xfc00
                 // Link-local fe80::/10
-                || (seg0 & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfe80
+                // Deprecated site-local fec0::/10
+                || (segs[0] & 0xffc0) == 0xfec0
         }
     }
 }
 
-/// Validate a transfer callback URL against strict HTTPS-only, SSRF, and optional
-/// `GANTRY_CALLBACK_ALLOWED_HOSTS` allowlist rules (Council C2).
+fn redact_callback_url(parsed: &reqwest::Url) -> String {
+    let mut clean = parsed.clone();
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    let had_query = clean.query().is_some();
+    clean.set_query(None);
+    clean.set_fragment(None);
+    if had_query {
+        format!("{clean}?<redacted>")
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Validate a transfer callback URL against strict HTTPS-only, SSRF, trailing-dot rejection,
+/// and mandatory `GANTRY_CALLBACK_ALLOWED_HOSTS` allowlist rules (Council C2 & F-0ae7ec4120).
 pub fn validate_callback_url(callback_url: &str) -> Result<(reqwest::Url, String, u16)> {
-    validate_sink_url(callback_url)?;
-    let parsed = reqwest::Url::parse(callback_url.trim())
-        .map_err(|e| anyhow!("invalid callback URL: {e}"))?;
+    let trimmed = callback_url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        bail!("invalid callback URL: must not be empty or contain control/whitespace characters");
+    }
+    validate_sink_url(trimmed)?;
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| anyhow!("invalid callback URL: {e}"))?;
     if parsed.scheme() != "https" {
         bail!("transfer callback URL must use https://");
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         bail!("transfer callback URL must not embed credentials");
     }
-    let host = parsed
+    let raw_host = parsed
         .host_str()
-        .ok_or_else(|| anyhow!("transfer callback URL missing host"))?
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+        .ok_or_else(|| anyhow!("transfer callback URL missing host"))?;
+    // Reject trailing dots so reqwest's host lookup key always matches our DNS-pinned host.
+    if raw_host.ends_with('.') {
+        bail!("transfer callback host '{raw_host}' must not have a trailing dot");
+    }
+    let host = raw_host.to_ascii_lowercase();
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".internal")
+        || host == "metadata"
+        || host == "metadata.goog"
+        || host.ends_with(".metadata.goog")
+        || host == "instance-data"
     {
         bail!("transfer callback host '{host}' is forbidden");
     }
@@ -282,22 +339,28 @@ pub fn validate_callback_url(callback_url: &str) -> Result<(reqwest::Url, String
 }
 
 /// Deliver a transfer status webhook callback with strict SSRF + DNS-pinning validation,
-/// no redirects, timestamped RFC 2104 HMAC-SHA256 signing (`X-Gantry-Timestamp` +
+/// `.no_proxy()`, no redirects, timestamped RFC 2104 HMAC-SHA256 signing (`X-Gantry-Timestamp` +
 /// `X-Gantry-Signature-256` over `{timestamp}.{body}`), non-2xx failure detection, and
-/// bounded exponential-backoff retries (Council C2 & M6).
+/// bounded exponential-backoff retries (Council C2, M6, F-0ae7ec4120).
 pub async fn deliver_status_callback(
     callback_url: &str,
     signing_secret: Option<&str>,
     payload: &serde_json::Value,
 ) -> Result<u16> {
     let (parsed, host, port) = validate_callback_url(callback_url)?;
+    let safe_url = redact_callback_url(&parsed);
 
-    // Resolve DNS once, verify every returned IP is globally routable, and pin the verified IP
-    // in reqwest so DNS rebinding cannot pivot to an internal address between check and connect.
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .with_context(|| format!("failed resolving callback host '{host}'"))?
-        .collect();
+    // Resolve DNS once with a bounded timeout, verify every returned IP is globally routable,
+    // and pin all validated addresses in reqwest with `.no_proxy()` so neither DNS rebinding nor
+    // ambient proxy env vars can pivot to an internal/non-global endpoint.
+    let resolved: Vec<SocketAddr> = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| anyhow!("DNS lookup timed out for callback host '{host}'"))?
+    .with_context(|| format!("failed resolving callback host '{host}'"))?
+    .collect();
     if resolved.is_empty() {
         bail!("callback host '{host}' resolved to no IP addresses");
     }
@@ -309,15 +372,15 @@ pub async fn deliver_status_callback(
             );
         }
     }
-    let pinned_addr = resolved[0];
 
     let body =
         serde_json::to_vec(payload).context("failed to serialize status callback payload")?;
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(CALLBACK_TIMEOUT_SECS))
+        .no_proxy()
         .redirect(RedirectPolicy::none())
-        .resolve(&host, pinned_addr)
+        .resolve_to_addrs(&host, &resolved)
         .build()
         .context("failed to construct callback HTTP client")?;
 
@@ -344,7 +407,7 @@ pub async fn deliver_status_callback(
                 let status = response.status();
                 if status.is_success() {
                     debug!(
-                        callback_url = %parsed,
+                        callback_url = %safe_url,
                         status = status.as_u16(),
                         attempt,
                         "delivered transfer status callback"
@@ -352,13 +415,14 @@ pub async fn deliver_status_callback(
                     return Ok(status.as_u16());
                 }
                 last_err = Some(anyhow!(
-                    "callback endpoint '{parsed}' returned non-2xx HTTP status {}",
+                    "callback endpoint '{safe_url}' returned non-2xx HTTP status {}",
                     status.as_u16()
                 ));
             }
             Err(err) => {
                 last_err = Some(anyhow!(
-                    "failed to deliver transfer status callback to '{parsed}': {err}"
+                    "failed to deliver transfer status callback to '{safe_url}': {}",
+                    err.without_url()
                 ));
             }
         }
@@ -366,7 +430,7 @@ pub async fn deliver_status_callback(
         if attempt < CALLBACK_MAX_ATTEMPTS {
             let backoff_ms = 250u64 * (1u64 << (attempt - 1));
             warn!(
-                callback_url = %parsed,
+                callback_url = %safe_url,
                 attempt,
                 backoff_ms,
                 "retrying transfer status callback delivery"
@@ -635,8 +699,9 @@ mod tests {
         assert_eq!(austeo_to_fvey.direction, TransferDirection::HighToLow);
         assert!(!austeo_to_fvey.allowed);
 
-        // Adding CABINET (PROTECTED -> PROTECTED//CABINET) is strictly LowToHigh
-        let cab_add = evaluate_directional_transfer(
+        // Adding CABINET (PROTECTED -> PROTECTED//CABINET) is strictly LowToHigh,
+        // and MUST be blocked if max_target_classification does not permit CABINET.
+        let cab_add_capped = evaluate_directional_transfer(
             &pspf,
             &one_way,
             "PROTECTED",
@@ -644,8 +709,115 @@ mod tests {
             true,
             false,
         );
+        assert_eq!(cab_add_capped.direction, TransferDirection::LowToHigh);
+        assert!(
+            !cab_add_capped.allowed,
+            "PROTECTED//CABINET must be rejected when max_target_classification='TOP SECRET' lacks CABINET"
+        );
+
+        let mut one_way_cab = one_way.clone();
+        one_way_cab.max_target_classification = "TOP SECRET//CABINET".to_string();
+        let cab_add = evaluate_directional_transfer(
+            &pspf,
+            &one_way_cab,
+            "PROTECTED",
+            "PROTECTED//CABINET",
+            true,
+            false,
+        );
         assert_eq!(cab_add.direction, TransferDirection::LowToHigh);
         assert!(cab_add.allowed);
+
+        // F-0dcac7538a: Expanding disjunctive releasability (SECRET//AUSTEO -> SECRET//REL TO AUSTEO, REL FVEY)
+        // is a declassification (HighToLow), NOT Lateral!
+        let expand_ow = evaluate_directional_transfer(
+            &pspf,
+            &one_way,
+            "SECRET//AUSTEO",
+            "SECRET//REL TO AUSTEO, REL FVEY",
+            true,
+            false,
+        );
+        assert_eq!(expand_ow.direction, TransferDirection::HighToLow);
+        assert!(!expand_ow.allowed);
+
+        let mut bidir_fvey = bidir.clone();
+        bidir_fvey.max_target_classification = "TOP SECRET//AUSTEO".to_string();
+        let expand_bi = evaluate_directional_transfer(
+            &pspf,
+            &bidir_fvey,
+            "SECRET//AUSTEO",
+            "SECRET//REL TO AUSTEO, REL FVEY",
+            true,
+            false,
+        );
+        assert_eq!(expand_bi.direction, TransferDirection::HighToLow);
+        assert!(expand_bi.requires_human_approval);
+
+        // F-730e550347 & X-f78980594d: max_target_classification ceiling enforces required caveats
+        // and strictly narrower disjunctive groups via document_dominates.
+        let mut cap_prot = bidir.clone();
+        cap_prot.max_target_classification = "PROTECTED".to_string();
+        let over_req = evaluate_directional_transfer(
+            &pspf,
+            &cap_prot,
+            "PROTECTED//CABINET",
+            "PROTECTED//CABINET",
+            true,
+            false,
+        );
+        assert!(!over_req.allowed);
+        let over_grp = evaluate_directional_transfer(
+            &pspf,
+            &cap_prot,
+            "PROTECTED//AUSTEO",
+            "PROTECTED//AUSTEO",
+            true,
+            false,
+        );
+        assert!(!over_grp.allowed);
+
+        let mut cap_multi_grp = bidir.clone();
+        cap_multi_grp.max_target_classification = "SECRET//REL TO AUSTEO, REL FVEY".to_string();
+        let narrower_grp = evaluate_directional_transfer(
+            &pspf,
+            &cap_multi_grp,
+            "SECRET//AUSTEO",
+            "SECRET//AUSTEO",
+            true,
+            false,
+        );
+        assert!(!narrower_grp.allowed);
+
+        // F-aa1608eed3: Expanded RFC 6890 non-global IP blocklist
+        for forbidden_ip in [
+            "0.0.0.1",
+            "100.100.100.200",
+            "192.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::169.254.169.254",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "2002:a9fe:a9fe::1",
+            "2001::1",
+            "2001:db8::1",
+            "fec0::1",
+            "100::1",
+        ] {
+            let ip: IpAddr = forbidden_ip.parse().unwrap();
+            assert!(
+                is_forbidden_callback_ip(ip),
+                "expected IP {forbidden_ip} to be forbidden"
+            );
+        }
+        assert!(!is_forbidden_callback_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_forbidden_callback_ip(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
+
+        // F-0ae7ec4120: Trailing dot host rejected
+        assert!(validate_callback_url("https://allowed.example./hook").is_err());
 
         // Council M4: Unparseable max_target_classification fails closed
         let mut bad_max = bidir.clone();

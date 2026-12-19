@@ -5,41 +5,53 @@ use axum::Json;
 use chrono::Utc;
 use gantry_models::{
     list_entry_id, AlertEvent, AlertPriority, AlertStatus, BadlistEntry, ListEntryType, ListHashes,
-    ListSource, LiveEvent, SafelistEntry, SignatureEntry, SubmissionParams, TagEntry, User,
+    ListSource, LiveEvent, SafelistEntry, SignatureEntry, SubmissionParams, TagEntry,
     API_SERVER_VERSION,
 };
-use gantry_store::BlobStore;
-use serde::Deserialize;
+use gantry_store::{redact_analysis_result, redact_list_sources, BlobStore, StoreError};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::auth::AuthUser;
+use crate::auth::CallerAuth;
 use crate::state::AppState;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_MCP_LIST_SOURCES: usize = 64;
+
+/// Scalar JSON-RPC 2.0 request ID (string, integer, or null) — rejects nested object/array DOMs
+/// to prevent JSON amplification OOM (`X-73dec3a8d3`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum JsonRpcId {
+    String(String),
+    Int(i64),
+    Uint(u64),
+    Null,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
     #[serde(default)]
     pub jsonrpc: Option<String>,
     #[serde(default)]
-    pub id: Option<Value>,
+    pub id: Option<JsonRpcId>,
     pub method: String,
     #[serde(default)]
     pub params: Option<Value>,
 }
 
-fn rpc_result(id: Option<Value>, result: Value) -> Json<Value> {
+fn rpc_result(id: Option<JsonRpcId>, result: Value) -> Json<Value> {
     Json(json!({
         "jsonrpc": "2.0",
-        "id": id.unwrap_or(Value::Null),
+        "id": id.unwrap_or(JsonRpcId::Null),
         "result": result,
     }))
 }
 
-fn rpc_error(id: Option<Value>, code: i64, message: impl Into<String>) -> Json<Value> {
+fn rpc_error(id: Option<JsonRpcId>, code: i64, message: impl Into<String>) -> Json<Value> {
     Json(json!({
         "jsonrpc": "2.0",
-        "id": id.unwrap_or(Value::Null),
+        "id": id.unwrap_or(JsonRpcId::Null),
         "error": {
             "code": code,
             "message": message.into(),
@@ -65,7 +77,7 @@ fn tool_err(message: impl Into<String>) -> Value {
 /// `POST /api/v4/mcp` — Built-in Model Context Protocol (MCP) JSON-RPC 2.0 endpoint.
 pub async fn handle_mcp(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
     Json(req): Json<JsonRpcRequest>,
 ) -> Json<Value> {
     if let Some(ref v) = req.jsonrpc {
@@ -93,18 +105,16 @@ pub async fn handle_mcp(
         "notifications/initialized" | "ping" => rpc_result(req.id, json!({})),
         "tools/list" => rpc_result(req.id, json!({ "tools": mcp_tool_definitions() })),
         "tools/call" => {
-            let Some(params) = req.params else {
-                return rpc_error(req.id, -32602, "Missing params for tools/call");
+            let Some(Value::Object(mut params_map)) = req.params else {
+                return rpc_error(req.id, -32602, "Missing params object for tools/call");
             };
-            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+            let Some(Value::String(tool_name)) = params_map.remove("name") else {
                 return rpc_error(req.id, -32602, "Missing 'name' in tools/call params");
             };
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            // Move `arguments` out of `params_map` without cloning the JSON DOM (`X-73dec3a8d3`).
+            let arguments = params_map.remove("arguments").unwrap_or_else(|| json!({}));
 
-            match dispatch_tool(&state, &user, tool_name, arguments).await {
+            match dispatch_tool(&state, &caller, &tool_name, arguments).await {
                 Ok(val) => rpc_result(req.id, tool_ok(val)),
                 Err(msg) => rpc_result(req.id, tool_err(msg)),
             }
@@ -384,12 +394,63 @@ fn mcp_tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// Enforce per-tool API key ACLs and admin privileges (`X-fd710c82f0`, `F-86add9e331`, `X-b2471ab8dd`).
+fn enforce_mcp_tool_acl(caller: &CallerAuth, tool_name: &str) -> Result<(), String> {
+    match tool_name {
+        "list_sinks" | "add_badlist" | "add_safelist" => {
+            if !caller.is_effective_admin() {
+                return Err(format!(
+                    "Administrator privileges (and 'E' API key ACL) required for MCP tool '{tool_name}'"
+                ));
+            }
+            Ok(())
+        }
+        "submit_content" | "triage_alert" => {
+            if !caller.allows_acl("W") {
+                return Err(format!(
+                    "API key lacks required 'W' ACL for MCP tool '{tool_name}'"
+                ));
+            }
+            Ok(())
+        }
+        "search_submissions"
+        | "search_alerts"
+        | "get_submission"
+        | "get_submission_summary"
+        | "get_file_info"
+        | "hash_lookup"
+        | "list_services"
+        | "search_signatures"
+        | "disarm_file"
+        | "list_cdr_policies"
+        | "get_cdr_catalogue"
+        | "protect_file"
+        | "list_gatekeeper_profiles"
+        | "scan_dlp"
+        | "assess_sbom"
+        | "enrich_ioc"
+        | "list_directional_policies"
+        | "list_quarantine" => {
+            if !caller.allows_acl("R") {
+                return Err(format!(
+                    "API key lacks required 'R' ACL for MCP tool '{tool_name}'"
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!("Unknown MCP tool: '{other}'")),
+    }
+}
+
 async fn dispatch_tool(
     state: &AppState,
-    user: &User,
+    caller: &CallerAuth,
     tool_name: &str,
     args: Value,
 ) -> Result<Value, String> {
+    enforce_mcp_tool_acl(caller, tool_name)?;
+    let user = &caller.user;
+
     match tool_name {
         "search_submissions" => {
             let q = args.get("query").and_then(Value::as_str).unwrap_or("*");
@@ -447,7 +508,7 @@ async fn dispatch_tool(
                 .ok_or_else(|| format!("Submission '{sid}' not found"))?;
             state
                 .ensure_accessible(user, &sub.classification)
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| format!("Submission '{sid}' not found"))?;
             let full = state
                 .engine
                 .build_submission_full(sid, Some(&user.classification))
@@ -467,7 +528,7 @@ async fn dispatch_tool(
                 .ok_or_else(|| format!("Submission '{sid}' not found"))?;
             state
                 .ensure_accessible(user, &sub.classification)
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| format!("Submission '{sid}' not found"))?;
             let summary = state
                 .engine
                 .build_submission_summary(sid, Some(&user.classification))
@@ -479,20 +540,34 @@ async fn dispatch_tool(
                 .get("sha256")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Missing required argument 'sha256'".to_string())?;
+            let sha_norm = sha.trim().to_ascii_lowercase();
             let file = state
                 .db()
-                .get_file(sha)
+                .get_file(&sha_norm)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("File '{sha}' not found"))?;
+                .ok_or_else(|| format!("File '{sha_norm}' not found"))?;
             state
                 .ensure_accessible(user, &file.classification)
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| format!("File '{sha_norm}' not found"))?;
+            if state.is_restricted_classification(&file.classification) {
+                let _ = state.db().append_audit_log(
+                    &user.username,
+                    "mcp.get_file_info.restricted",
+                    &sha_norm,
+                    "success",
+                    json!({ "classification": file.classification }),
+                );
+            }
             let results: Vec<_> = state
                 .db()
-                .get_results_for_sha256(sha)
+                .get_results_for_sha256(&sha_norm)
                 .map_err(|e| e.to_string())?
                 .into_iter()
                 .filter(|r| state.ensure_accessible(user, &r.classification).is_ok())
+                .map(|mut r| {
+                    redact_analysis_result(&mut r, &user.classification, state.markings());
+                    r
+                })
                 .collect();
             Ok(json!({
                 "file_info": file,
@@ -504,10 +579,16 @@ async fn dispatch_tool(
                 .get("hash")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Missing required argument 'hash'".to_string())?;
-            let res = state
+            let mut res = state
                 .db()
                 .hash_search(hash, Some(&user.classification), Some(state.markings()))
                 .map_err(|e| e.to_string())?;
+            for b in &mut res.badlist {
+                redact_list_sources(&mut b.sources, &user.classification, state.markings());
+            }
+            for s in &mut res.safelist {
+                redact_list_sources(&mut s.sources, &user.classification, state.markings());
+            }
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "submit_content" => {
@@ -567,7 +648,7 @@ async fn dispatch_tool(
                 .ok_or_else(|| format!("Alert '{alert_id}' not found"))?;
             state
                 .ensure_accessible(user, &alert.classification)
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| format!("Alert '{alert_id}' not found"))?;
 
             let mut event = AlertEvent {
                 entity_type: "user".to_string(),
@@ -635,11 +716,17 @@ async fn dispatch_tool(
             serde_json::to_value(alert).map_err(|e| e.to_string())
         }
         "list_services" => {
-            let specs = state
+            let is_admin = caller.is_effective_admin();
+            let mut specs = state
                 .engine
                 .registry()
                 .list_specs()
                 .map_err(|e| e.to_string())?;
+            if !is_admin {
+                for spec in &mut specs {
+                    crate::routes::service::redact_service_spec_for_caller(spec, false);
+                }
+            }
             serde_json::to_value(specs).map_err(|e| e.to_string())
         }
         "search_signatures" => {
@@ -663,8 +750,8 @@ async fn dispatch_tool(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
-        "add_badlist" => add_list_entry_mcp(state, user, args, true),
-        "add_safelist" => add_list_entry_mcp(state, user, args, false),
+        "add_badlist" => add_list_entry_mcp(state, caller, args, true),
+        "add_safelist" => add_list_entry_mcp(state, caller, args, false),
         "disarm_file" => {
             let sha = args
                 .get("sha256")
@@ -676,13 +763,15 @@ async fn dispatch_tool(
                 .and_then(Value::as_str);
             let report = crate::routes::file::run_file_cdr(state, user, sha, filename)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| match e {
+                    crate::error::ApiError::Forbidden(_) => {
+                        format!("File '{}' not found", sha.trim().to_ascii_lowercase())
+                    }
+                    other => other.to_string(),
+                })?;
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "list_sinks" => {
-            if !user.is_admin {
-                return Err("Administrator privileges required to inspect SIEM sinks".to_string());
-            }
             let sinks = state.engine.sinks().status();
             serde_json::to_value(sinks).map_err(|e| e.to_string())
         }
@@ -705,7 +794,8 @@ async fn dispatch_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("default");
+                .unwrap_or("default")
+                .to_ascii_lowercase();
             let filename_hint = args
                 .get("filename")
                 .or_else(|| args.get("name"))
@@ -716,7 +806,7 @@ async fn dispatch_tool(
 
             let policy = state
                 .db()
-                .get_cdr_policy(policy_name)
+                .get_cdr_policy(&policy_name)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("CDR policy '{policy_name}' not found"))?;
 
@@ -727,14 +817,24 @@ async fn dispatch_tool(
                 .ok_or_else(|| format!("File '{sha_lower}' not found"))?;
             state
                 .ensure_accessible(user, &file_info.classification)
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| format!("File '{sha_lower}' not found"))?;
+
+            if state.is_restricted_classification(&file_info.classification) {
+                let _ = state.db().append_audit_log(
+                    &user.username,
+                    "mcp.protect_file.restricted",
+                    &sha_lower,
+                    "success",
+                    json!({ "classification": file_info.classification, "policy": policy_name }),
+                );
+            }
 
             let bytes = state
                 .filestore()
                 .get(&sha_lower)
                 .await
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("File blob '{sha_lower}' not found"))?;
+                .ok_or_else(|| format!("File '{sha_lower}' not found"))?;
 
             let filename = filename_hint.unwrap_or_else(|| {
                 let ext = match file_info.file_type.as_str() {
@@ -754,16 +854,20 @@ async fn dispatch_tool(
                     None => sha_lower.clone(),
                 }
             });
-            let file_type = file_info.file_type.clone();
-
-            let (report, _sanitized) = tokio::task::spawn_blocking(move || {
-                let effective_type = if file_type.is_empty() || file_type == "unknown" {
+            let effective_type =
+                if file_info.file_type.is_empty() || file_info.file_type == "unknown" {
                     gantry_identify::identify_bytes_with_name(&bytes, Some(&filename)).file_type
                 } else {
-                    file_type
+                    file_info.file_type.clone()
                 };
-                gantry_services::cdr::protect_bytes(&bytes, &effective_type, &filename, &policy)
-            })
+
+            let (report, _sanitized) = crate::cdr_sandbox::protect_bytes_with_isolation(
+                bytes,
+                effective_type,
+                filename,
+                policy,
+                state.cdr_sandbox,
+            )
             .await
             .map_err(|e| format!("CDR protect task failed: {e}"))?;
 
@@ -783,14 +887,17 @@ async fn dispatch_tool(
             let policy_name = args
                 .get("policy")
                 .and_then(Value::as_str)
-                .unwrap_or("default");
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_ascii_lowercase();
             let policy = state
                 .db()
-                .get_dlp_policy_json(policy_name)
+                .get_dlp_policy_json(&policy_name)
                 .ok()
                 .flatten()
                 .and_then(|v| serde_json::from_value::<gantry_services::dlp::DlpPolicy>(v).ok())
-                .unwrap_or_else(|| gantry_services::dlp::DlpPolicy::from_mode(policy_name));
+                .unwrap_or_else(|| gantry_services::dlp::DlpPolicy::from_mode(&policy_name));
 
             let (bytes, ftype, fname) =
                 if let Some(sha) = args.get("sha256").and_then(Value::as_str) {
@@ -802,13 +909,22 @@ async fn dispatch_tool(
                         .ok_or_else(|| format!("File '{sha_norm}' not found"))?;
                     state
                         .ensure_accessible(user, &info.classification)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|_| format!("File '{sha_norm}' not found"))?;
+                    if state.is_restricted_classification(&info.classification) {
+                        let _ = state.db().append_audit_log(
+                            &user.username,
+                            "mcp.scan_dlp.restricted",
+                            &sha_norm,
+                            "success",
+                            json!({ "classification": info.classification, "policy": policy_name }),
+                        );
+                    }
                     let raw = state
                         .filestore()
                         .get(&sha_norm)
                         .await
                         .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("Blob '{sha_norm}' not found"))?;
+                        .ok_or_else(|| format!("File '{sha_norm}' not found"))?;
                     let fname = args
                         .get("filename")
                         .and_then(Value::as_str)
@@ -848,13 +964,22 @@ async fn dispatch_tool(
                 .ok_or_else(|| format!("File '{sha}' not found"))?;
             state
                 .ensure_accessible(user, &info.classification)
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| format!("File '{sha}' not found"))?;
+            if state.is_restricted_classification(&info.classification) {
+                let _ = state.db().append_audit_log(
+                    &user.username,
+                    "mcp.assess_sbom.restricted",
+                    &sha,
+                    "success",
+                    json!({ "classification": info.classification }),
+                );
+            }
             let raw = state
                 .filestore()
                 .get(&sha)
                 .await
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Blob '{sha}' not found"))?;
+                .ok_or_else(|| format!("File '{sha}' not found"))?;
             let fname = args
                 .get("filename")
                 .and_then(Value::as_str)
@@ -899,12 +1024,12 @@ async fn dispatch_tool(
                 classification.as_deref(),
             )
             .await
-            .map_err(|e| format!("{e:?}"))?;
+            .map_err(|e| e.to_string())?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "list_directional_policies" => {
             let policies = crate::routes::transfers::merged_directional_policies(state)
-                .map_err(|e| format!("Failed listing directional policies: {e:?}"))?;
+                .map_err(|e| format!("Failed listing directional policies: {e}"))?;
             serde_json::to_value(policies).map_err(|e| e.to_string())
         }
         "list_quarantine" => {
@@ -924,6 +1049,10 @@ async fn dispatch_tool(
                 .into_iter()
                 .filter(|item| {
                     state.ensure_accessible(user, &item.classification).is_ok()
+                        && (item.target_classification.trim().is_empty()
+                            || state
+                                .ensure_accessible(user, &item.target_classification)
+                                .is_ok())
                         && (can_see_all || item.submitter.eq_ignore_ascii_case(&user.username))
                 })
                 .collect();
@@ -935,10 +1064,18 @@ async fn dispatch_tool(
 
 fn add_list_entry_mcp(
     state: &AppState,
-    user: &User,
+    caller: &CallerAuth,
     args: Value,
     is_badlist: bool,
 ) -> Result<Value, String> {
+    if !caller.is_effective_admin() {
+        return Err(
+            "Administrator privileges (and 'E' API key ACL) required to modify badlist/safelist"
+                .to_string(),
+        );
+    }
+    let user = &caller.user;
+
     let sha256 = args
         .get("sha256")
         .and_then(Value::as_str)
@@ -978,6 +1115,8 @@ fn add_list_entry_mcp(
     let reason = args
         .get("reason")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("Added via MCP")
         .to_string();
 
@@ -1026,56 +1165,147 @@ fn add_list_entry_mcp(
         signature.as_ref().map(|s| s.name.as_str()),
     );
     let now = Utc::now();
-    let classification = state.markings().unrestricted().to_string();
-    let sources = vec![ListSource {
+    let incoming_c12n = state
+        .normalize_and_check_classification(
+            user,
+            args.get("classification").and_then(Value::as_str),
+        )
+        .map_err(|e| e.to_string())?;
+    let new_source = ListSource {
         name: user.username.clone(),
         source_type: "user".to_string(),
         reason: vec![reason],
-        classification: classification.clone(),
-    }];
+        classification: incoming_c12n.clone(),
+    };
 
+    // Atomically merge into existing entries preserving classification (elevating via max),
+    // added timestamp, expiry_ts, and existing sources (`X-b2471ab8dd`, `F-22a3a0dab9`).
     if is_badlist {
-        if let Some(existing) = state.db().get_badlist(&id).map_err(|e| e.to_string())? {
-            state
-                .ensure_accessible(user, &existing.classification)
-                .map_err(|e| e.to_string())?;
-        }
-        let entry = BadlistEntry {
-            id: id.clone(),
-            entry_type,
-            hashes,
-            tag,
-            signature,
-            file: None,
-            classification,
-            enabled: true,
-            added: now,
-            updated: now,
-            expiry_ts: None,
-            sources,
-        };
-        state.db().put_badlist(&entry).map_err(|e| e.to_string())?;
+        let saved = state
+            .db()
+            .upsert_badlist_atomic(&id, |existing_opt| {
+                if let Some(mut existing) = existing_opt {
+                    if state
+                        .ensure_accessible(user, &existing.classification)
+                        .is_err()
+                    {
+                        return Err(StoreError::NotFound(format!(
+                            "Badlist entry '{id}' not found"
+                        )));
+                    }
+                    if existing.entry_type != entry_type {
+                        return Err(StoreError::InvalidQuery(
+                            "Cannot merge badlist entry with mismatched entry_type".to_string(),
+                        ));
+                    }
+                    if !existing.sources.contains(&new_source)
+                        && existing.sources.len() < MAX_MCP_LIST_SOURCES
+                    {
+                        existing.sources.push(new_source);
+                    }
+                    let combined = state
+                        .markings()
+                        .max_classification(&existing.classification, &incoming_c12n)
+                        .map_err(|e| {
+                            StoreError::InvalidQuery(format!("Incompatible classification: {e}"))
+                        })?;
+                    if state.ensure_accessible(user, &combined).is_err() {
+                        return Err(StoreError::NotFound(format!(
+                            "Badlist entry '{id}' not found"
+                        )));
+                    }
+                    existing.classification = combined;
+                    existing.enabled = true;
+                    existing.updated = now;
+                    Ok(existing)
+                } else {
+                    Ok(BadlistEntry {
+                        id: id.clone(),
+                        entry_type,
+                        hashes,
+                        tag,
+                        signature,
+                        file: None,
+                        classification: incoming_c12n,
+                        enabled: true,
+                        added: now,
+                        updated: now,
+                        expiry_ts: None,
+                        sources: vec![new_source],
+                    })
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let _ = state.db().append_audit_log(
+            &user.username,
+            "mcp.badlist.upsert",
+            &id,
+            "success",
+            json!({ "classification": saved.classification }),
+        );
     } else {
-        if let Some(existing) = state.db().get_safelist(&id).map_err(|e| e.to_string())? {
-            state
-                .ensure_accessible(user, &existing.classification)
-                .map_err(|e| e.to_string())?;
-        }
-        let entry = SafelistEntry {
-            id: id.clone(),
-            entry_type,
-            hashes,
-            tag,
-            signature,
-            file: None,
-            classification,
-            enabled: true,
-            added: now,
-            updated: now,
-            expiry_ts: None,
-            sources,
-        };
-        state.db().put_safelist(&entry).map_err(|e| e.to_string())?;
+        let saved = state
+            .db()
+            .upsert_safelist_atomic(&id, |existing_opt| {
+                if let Some(mut existing) = existing_opt {
+                    if state
+                        .ensure_accessible(user, &existing.classification)
+                        .is_err()
+                    {
+                        return Err(StoreError::NotFound(format!(
+                            "Safelist entry '{id}' not found"
+                        )));
+                    }
+                    if existing.entry_type != entry_type {
+                        return Err(StoreError::InvalidQuery(
+                            "Cannot merge safelist entry with mismatched entry_type".to_string(),
+                        ));
+                    }
+                    if !existing.sources.contains(&new_source)
+                        && existing.sources.len() < MAX_MCP_LIST_SOURCES
+                    {
+                        existing.sources.push(new_source);
+                    }
+                    let combined = state
+                        .markings()
+                        .max_classification(&existing.classification, &incoming_c12n)
+                        .map_err(|e| {
+                            StoreError::InvalidQuery(format!("Incompatible classification: {e}"))
+                        })?;
+                    if state.ensure_accessible(user, &combined).is_err() {
+                        return Err(StoreError::NotFound(format!(
+                            "Safelist entry '{id}' not found"
+                        )));
+                    }
+                    existing.classification = combined;
+                    existing.enabled = true;
+                    existing.updated = now;
+                    Ok(existing)
+                } else {
+                    Ok(SafelistEntry {
+                        id: id.clone(),
+                        entry_type,
+                        hashes,
+                        tag,
+                        signature,
+                        file: None,
+                        classification: incoming_c12n,
+                        enabled: true,
+                        added: now,
+                        updated: now,
+                        expiry_ts: None,
+                        sources: vec![new_source],
+                    })
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let _ = state.db().append_audit_log(
+            &user.username,
+            "mcp.safelist.upsert",
+            &id,
+            "success",
+            json!({ "classification": saved.classification }),
+        );
     }
 
     Ok(json!({

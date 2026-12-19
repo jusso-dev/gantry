@@ -97,6 +97,19 @@ fn expected_type_prefixes_for_ext(ext: &str) -> Option<&'static [&'static str]> 
     }
 }
 
+fn contains_bidi_control(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+        )
+    })
+}
+
 fn detect_masquerading(file_name: &str, detected_type: &str) -> Vec<String> {
     let mut findings = Vec::new();
     let trimmed = file_name.trim();
@@ -104,16 +117,22 @@ fn detect_masquerading(file_name: &str, detected_type: &str) -> Vec<String> {
         return findings;
     }
 
-    // Unicode Right-to-Left Override spoofing (U+202E)
-    if trimmed.contains('\u{202E}') {
+    // Unicode BiDi override / embedding / isolate spoofing (e.g. U+202E RLO, U+2066..U+2069)
+    if contains_bidi_control(trimmed) {
         findings.push(format!(
-            "Filename contains Unicode Right-to-Left Override (U+202E): {trimmed}"
+            "Filename contains Unicode BiDi control character(s) used for extension spoofing: {trimmed}"
         ));
     }
 
-    // Deceptive double extension (e.g., invoice.pdf.exe)
-    let lower = trimmed.to_ascii_lowercase();
-    let parts: Vec<&str> = lower.split('.').collect();
+    // Normalize trailing dots and whitespace (Windows silently strips trailing dots/spaces)
+    let normalized = trimmed.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if normalized.is_empty() {
+        return findings;
+    }
+
+    // Deceptive double extension (e.g., invoice.pdf.exe or invoice.pdf.exe.)
+    let lower = normalized.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('.').filter(|p| !p.is_empty()).collect();
     if parts.len() >= 3 {
         let last = parts[parts.len() - 1];
         let prev = parts[parts.len() - 2];
@@ -307,5 +326,34 @@ impl GantryService for CharacterizeService {
         }
 
         Ok(out.build())
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn detect_masquerading_catches_trailing_dots_and_bidi_controls() {
+        let trailing_dot = detect_masquerading("invoice.pdf.", "executable/windows/pe32");
+        assert!(
+            !trailing_dot.is_empty(),
+            "trailing dot must not bypass extension mismatch"
+        );
+
+        let double_ext_dot = detect_masquerading("invoice.pdf.exe...", "executable/windows/pe32");
+        assert!(
+            !double_ext_dot.is_empty(),
+            "trailing dots must not bypass double-extension check"
+        );
+
+        let bidi_lri = detect_masquerading("report\u{2066}fdp.exe", "executable/windows/pe32");
+        assert!(
+            bidi_lri.iter().any(|m| m.contains("BiDi")),
+            "Unicode BiDi isolate controls must be flagged"
+        );
+
+        let legit = detect_masquerading("invoice.pdf", "document/pdf");
+        assert!(legit.is_empty());
     }
 }

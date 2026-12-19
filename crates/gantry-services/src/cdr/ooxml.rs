@@ -2,20 +2,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use std::time::Instant;
 
+use gantry_identify::open_zip_validated;
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
-use quick_xml::events::{BytesStart, BytesText, Event};
+use quick_xml::events::{BytesRef, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipWriter};
 
+use super::html_svg::{looks_like_html, looks_like_svg, protect_html_svg};
 use super::image::{detect_image_format, protect_image};
 use super::{
-    default_mime_for_type, is_timed_out, is_zip_slip_path, looks_like_zip, make_item, sha256_hex,
-    ReportCollector,
+    canonicalize_zip_rel_path, default_mime_for_type, is_timed_out, is_zip_slip_path,
+    looks_like_zip, make_item, sha256_hex, zip_has_trailing_after_eocd, ReportCollector,
+    MIN_ZIP_EXPANSION_FLOOR_BYTES,
 };
 
 const MAX_OOXML_ENTRIES: usize = 2_048;
 const MAX_OOXML_EMBED_DEPTH: u32 = 9;
+const MAX_OOXML_NESTED_PACKAGES: usize = 32;
 
 /// Exact docProps/core.xml metadata fields scrubbed under `ooxml.metadata = Sanitise`.
 const CORE_METADATA_FIELDS: &[&str] = &[
@@ -162,16 +166,68 @@ fn extract_unescaped_attrs(e: &BytesStart<'_>) -> Result<Vec<(String, String, St
     Ok(out)
 }
 
+fn resolve_xml_general_ref(r: &BytesRef<'_>) -> Result<String, String> {
+    match r.resolve_char_ref() {
+        Ok(Some(ch)) => return Ok(ch.to_string()),
+        Err(err) => return Err(format!("invalid XML character reference: {err}")),
+        Ok(None) => {}
+    }
+    let name = r.xml_content(quick_xml::XmlVersion::default());
+    match name.as_ref() {
+        "amp" => Ok("&".to_string()),
+        "lt" => Ok("<".to_string()),
+        "gt" => Ok(">".to_string()),
+        "quot" => Ok("\"".to_string()),
+        "apos" => Ok("'".to_string()),
+        other => Err(format!("unresolved XML entity reference '&{other};'")),
+    }
+}
+
+fn check_xml_budget(
+    path: &str,
+    elem_count: usize,
+    policy: &CdrPolicy,
+    started: Instant,
+    collector: &mut ReportCollector,
+) -> bool {
+    if is_timed_out(started, policy) {
+        collector.record_issue(
+            9005,
+            "SYS-TIMEOUT",
+            "sys.limits",
+            path,
+            format!("OOXML CDR exceeded {}s timeout", policy.sys.timeout_secs),
+            "high",
+            ProcessingResultCode::TimeoutExceeded,
+        );
+        return false;
+    }
+    if collector.object_count.saturating_add(elem_count) > policy.sys.max_object_count {
+        collector.record_issue(
+            9004,
+            "OOXML-ZIPBOMB",
+            "ooxml.structure",
+            path,
+            format!(
+                "OOXML XML object count exceeds policy limit ({})",
+                policy.sys.max_object_count
+            ),
+            "high",
+            ProcessingResultCode::StructuralLimitExceeded,
+        );
+        return false;
+    }
+    true
+}
+
 pub(crate) fn zip_contains_content_types(bytes: &[u8]) -> bool {
-    let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
+    let Ok(mut archive) = open_zip_validated(bytes) else {
         return false;
     };
-    let check_len = archive.len().min(MAX_OOXML_ENTRIES);
-    for i in 0..check_len {
+    for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index_raw(i) {
             if let Ok(raw_name) = entry.name() {
-                let norm = raw_name.replace('\\', "/");
-                if norm.eq_ignore_ascii_case("[Content_Types].xml") {
+                if canonicalize_zip_rel_path(&raw_name) == "[content_types].xml" {
                     return true;
                 }
             }
@@ -418,6 +474,7 @@ fn scrub_ooxml_metadata_xml(
     xml: &str,
     target_fields: &[&str],
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> (Vec<u8>, bool) {
     let mut reader = Reader::from_str(xml);
@@ -426,10 +483,17 @@ fn scrub_ooxml_metadata_xml(
     let mut skip_depth: usize = 0;
     let mut matched_fields: Vec<String> = Vec::new();
     let mut changed = false;
+    let mut elem_count: usize = 0;
 
     loop {
+        if elem_count.is_multiple_of(1024)
+            && !check_xml_budget(path, elem_count, policy, started, collector)
+        {
+            return (Vec::new(), false);
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                elem_count += 1;
                 if skip_depth > 0 {
                     skip_depth += 1;
                     continue;
@@ -449,6 +513,7 @@ fn scrub_ooxml_metadata_xml(
                 }
             }
             Ok(Event::Empty(e)) => {
+                elem_count += 1;
                 if skip_depth > 0 {
                     continue;
                 }
@@ -475,6 +540,20 @@ fn scrub_ooxml_metadata_xml(
                     return (Vec::new(), false);
                 }
             }
+            Ok(Event::GeneralRef(r)) => {
+                if let Err(err) = resolve_xml_general_ref(&r) {
+                    record_malformed_xml(path, err, collector);
+                    return (Vec::new(), false);
+                }
+                if skip_depth == 0
+                    && writer
+                        .write_event(Event::GeneralRef(r.into_owned()))
+                        .is_err()
+                {
+                    record_malformed_xml(path, "XML writer failure", collector);
+                    return (Vec::new(), false);
+                }
+            }
             Ok(Event::DocType(_)) => {
                 if handle_xml_doctype(path, policy, collector) {
                     changed = true;
@@ -493,6 +572,8 @@ fn scrub_ooxml_metadata_xml(
             }
         }
     }
+
+    collector.object_count = collector.object_count.saturating_add(elem_count);
 
     if !matched_fields.is_empty() {
         let count = matched_fields.len() as u32;
@@ -520,9 +601,14 @@ type WordFieldClassification = (OoxmlRuleKind, &'static str, &'static str);
 type WordFieldSpanMap = BTreeMap<usize, Option<WordFieldClassification>>;
 
 /// Pre-scan `<w:fldChar begin..end>` spans in a Word XML part so split `<w:instrText>`
-/// fragments (e.g. `<w:instrText>DD</w:instrText><w:instrText>EAUTO ...</w:instrText>`)
-/// are accumulated across the full field span and classified as a whole.
-fn prescan_word_field_spans(xml: &str) -> Result<WordFieldSpanMap, String> {
+/// fragments (e.g. `<w:instrText>DD</w:instrText><w:instrText>EAUTO ...</w:instrText>`,
+/// including CDATA sections and character/entity references) are accumulated across the
+/// full field span and classified as a whole.
+fn prescan_word_field_spans(
+    xml: &str,
+    policy: &CdrPolicy,
+    started: Instant,
+) -> Result<WordFieldSpanMap, String> {
     let mut results = BTreeMap::new();
     let lower_hint = xml.to_ascii_lowercase();
     if !lower_hint.contains("instrtext") && !lower_hint.contains("fldchar") {
@@ -534,8 +620,21 @@ fn prescan_word_field_spans(xml: &str) -> Result<WordFieldSpanMap, String> {
     let mut next_span_id: usize = 0;
     let mut span_stack: Vec<(usize, String)> = Vec::new();
     let mut in_instr = false;
+    let mut events: usize = 0;
 
     loop {
+        events += 1;
+        if events.is_multiple_of(1024) {
+            if is_timed_out(started, policy) {
+                return Err(format!(
+                    "OOXML field prescan exceeded {}s timeout",
+                    policy.sys.timeout_secs
+                ));
+            }
+            if events > policy.sys.max_object_count.saturating_mul(8).max(65_536) {
+                return Err("OOXML field prescan event limit exceeded".to_string());
+            }
+        }
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let local = local_name_lower(e.name().as_ref());
@@ -596,6 +695,22 @@ fn prescan_word_field_spans(xml: &str) -> Result<WordFieldSpanMap, String> {
                     }
                 }
             }
+            Ok(Event::CData(ref c)) => {
+                if in_instr {
+                    let text = c.xml_content(quick_xml::XmlVersion::default());
+                    if let Some((_, accum)) = span_stack.last_mut() {
+                        accum.push_str(&text);
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(ref r)) => {
+                let resolved = resolve_xml_general_ref(r)?;
+                if in_instr {
+                    if let Some((_, accum)) = span_stack.last_mut() {
+                        accum.push_str(&resolved);
+                    }
+                }
+            }
             Ok(Event::Eof) => {
                 while let Some((sid, accum)) = span_stack.pop() {
                     let cls = classify_word_field_instr(&accum.to_ascii_uppercase());
@@ -610,26 +725,50 @@ fn prescan_word_field_spans(xml: &str) -> Result<WordFieldSpanMap, String> {
     Ok(results)
 }
 
-/// Streaming `quick-xml` rewriter for Word, Excel, and PowerPoint XML parts.
+/// Streaming `quick-xml` rewriter for Word, Excel, PowerPoint, and VML XML parts.
 /// Handles tracked changes (`2009`), hidden data (`2010`), review comment markers (`2008`),
 /// internal hyperlinks (`2005`), field codes (`2012`), DDE (`2006`), external links (`2004`),
 /// ActiveX controls (`2002`), and OLE references (`2003`) while preserving legitimate text.
 fn rewrite_ooxml_xml_part(
     path: &str,
     xml: &str,
+    content_type: Option<&str>,
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> (Vec<u8>, bool) {
     let path_lower = path.to_ascii_lowercase();
-    let is_worksheet = path_lower.contains("xl/worksheets/");
-    let is_workbook = path_lower == "xl/workbook.xml";
-    let is_slide = path_lower.starts_with("ppt/slides/slide") && path_lower.ends_with(".xml");
-    let is_word_settings = path_lower == "word/settings.xml";
+    let ct_lower = content_type.unwrap_or("").to_ascii_lowercase();
+    let mut is_worksheet = path_lower.contains("xl/worksheets/")
+        || ct_lower.contains("worksheet+xml")
+        || ct_lower.contains("macrosheet+xml")
+        || ct_lower.contains("dialogsheet+xml");
+    let mut is_workbook = path_lower == "xl/workbook.xml"
+        || ct_lower.contains("spreadsheetml.sheet.main+xml")
+        || ct_lower.contains("spreadsheetml.template.main+xml")
+        || ct_lower.contains("excel.sheet.macroenabled")
+        || ct_lower.contains("excel.template.macroenabled");
+    let mut is_slide = (path_lower.starts_with("ppt/slides/slide") && path_lower.ends_with(".xml"))
+        || ct_lower.contains("presentationml.slide+xml");
+    let mut is_word_settings =
+        path_lower == "word/settings.xml" || ct_lower.contains("wordprocessingml.settings+xml");
 
-    let fld_span_classes = match prescan_word_field_spans(xml) {
+    let fld_span_classes = match prescan_word_field_spans(xml, policy, started) {
         Ok(m) => m,
         Err(err) => {
-            record_malformed_xml(path, err, collector);
+            if is_timed_out(started, policy) {
+                collector.record_issue(
+                    9005,
+                    "SYS-TIMEOUT",
+                    "sys.limits",
+                    path,
+                    err,
+                    "high",
+                    ProcessingResultCode::TimeoutExceeded,
+                );
+            } else {
+                record_malformed_xml(path, err, collector);
+            }
             return (Vec::new(), false);
         }
     };
@@ -655,8 +794,14 @@ fn rewrite_ooxml_xml_part(
     let mut defined_name_buf = String::new();
     let mut changed = false;
     let mut elem_count = 0usize;
+    let mut saw_root = false;
 
     loop {
+        if elem_count.is_multiple_of(1024)
+            && !check_xml_budget(path, elem_count, policy, started, collector)
+        {
+            return (Vec::new(), false);
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 elem_count += 1;
@@ -666,6 +811,17 @@ fn rewrite_ooxml_xml_part(
                 }
                 let qname_str = e.name().as_ref().to_string();
                 let local = local_name_lower(&qname_str);
+
+                if !saw_root {
+                    saw_root = true;
+                    match local.as_str() {
+                        "worksheet" | "macrosheet" | "dialogsheet" => is_worksheet = true,
+                        "workbook" => is_workbook = true,
+                        "sld" => is_slide = true,
+                        "settings" => is_word_settings = true,
+                        _ => {}
+                    }
+                }
 
                 // 1. DDE / ExternalLink / AttachedTemplate / OLE / ActiveX elements
                 if local == "ddelink" {
@@ -1422,6 +1578,59 @@ fn rewrite_ooxml_xml_part(
                     return (Vec::new(), false);
                 }
             }
+            Ok(Event::CData(c)) => {
+                if skip_depth > 0 {
+                    continue;
+                }
+                let text = c.xml_content(quick_xml::XmlVersion::default());
+                if in_instr_text {
+                    instr_buf.push_str(&text);
+                    continue;
+                }
+                if in_excel_formula {
+                    formula_buf.push_str(&text);
+                    continue;
+                }
+                if in_defined_name {
+                    defined_name_buf.push_str(&text);
+                    continue;
+                }
+                if writer.write_event(Event::CData(c.into_owned())).is_err() {
+                    record_malformed_xml(path, "XML writer failure", collector);
+                    return (Vec::new(), false);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let resolved = match resolve_xml_general_ref(&r) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        record_malformed_xml(path, err, collector);
+                        return (Vec::new(), false);
+                    }
+                };
+                if skip_depth > 0 {
+                    continue;
+                }
+                if in_instr_text {
+                    instr_buf.push_str(&resolved);
+                    continue;
+                }
+                if in_excel_formula {
+                    formula_buf.push_str(&resolved);
+                    continue;
+                }
+                if in_defined_name {
+                    defined_name_buf.push_str(&resolved);
+                    continue;
+                }
+                if writer
+                    .write_event(Event::GeneralRef(r.into_owned()))
+                    .is_err()
+                {
+                    record_malformed_xml(path, "XML writer failure", collector);
+                    return (Vec::new(), false);
+                }
+            }
             Ok(Event::DocType(_)) => {
                 if handle_xml_doctype(path, policy, collector) {
                     changed = true;
@@ -1464,10 +1673,27 @@ fn contains_excel_func(upper: &str, func: &str) -> bool {
     let mut start = 0;
     while let Some(rel) = upper[start..].find(func) {
         let idx = start + rel;
-        let prev_ok = idx == 0
-            || (!bytes[idx - 1].is_ascii_alphanumeric()
-                && bytes[idx - 1] != b'_'
-                && bytes[idx - 1] != b'.');
+        let prev_ok = if idx == 0 {
+            true
+        } else {
+            // Strip any chained OOXML `_XLFN.` / `_XLWS.` prefixes before validating boundary.
+            let mut prefix = &upper[..idx];
+            loop {
+                if let Some(rest) = prefix.strip_suffix("_XLFN.") {
+                    prefix = rest;
+                } else if let Some(rest) = prefix.strip_suffix("_XLWS.") {
+                    prefix = rest;
+                } else {
+                    break;
+                }
+            }
+            if prefix.is_empty() {
+                true
+            } else {
+                let prev = prefix.as_bytes()[prefix.len() - 1];
+                !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'.'
+            }
+        };
         if prev_ok {
             let mut after = idx + fbytes.len();
             while after < bytes.len() && (bytes[after].is_ascii_whitespace() || bytes[after] < 0x20)
@@ -1652,14 +1878,16 @@ fn should_strip_relationship(
     }
 
     if !target_raw.is_empty() {
-        let t_norm = target_raw
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .trim_start_matches("../")
-            .to_ascii_lowercase();
-        let target_removed = removed_parts_lower
-            .iter()
-            .any(|r| r == &t_norm || r.ends_with(&format!("/{t_norm}")));
+        let raw_trimmed = target_raw.replace('\\', "/");
+        let mut t_slice = raw_trimmed.as_str().trim_start_matches('/');
+        while let Some(rest) = t_slice.strip_prefix("../") {
+            t_slice = rest;
+        }
+        let t_norm = canonicalize_zip_rel_path(t_slice);
+        let target_removed = !t_norm.is_empty()
+            && removed_parts_lower
+                .iter()
+                .any(|r| r == &t_norm || r.ends_with(&format!("/{t_norm}")));
         if target_removed {
             collector.record_remedy(
                 2015,
@@ -1686,12 +1914,20 @@ fn should_strip_relationship(
         || combined.contains("xldialogsheet")
     {
         Some((OoxmlRuleKind::Macros, "OOXML-VBA"))
-    } else if combined.contains("activex") || rel_type.contains("/relationships/control") {
+    } else if combined.contains("activex")
+        || rel_type.contains("/relationships/control")
+        || rel_type.contains("webextension")
+    {
         Some((OoxmlRuleKind::ActiveX, "OOXML-ACTIVEX"))
-    } else if combined.contains("oleobject") || rel_type.contains("/relationships/package") {
+    } else if combined.contains("oleobject")
+        || rel_type.contains("/relationships/package")
+        || rel_type.contains("/relationships/afchunk")
+    {
         Some((OoxmlRuleKind::EmbeddedFiles, "OOXML-OLE"))
     } else if rel_type.contains("/relationships/externallink")
         || rel_type.contains("/relationships/querytable")
+        || rel_type.contains("/relationships/subdocument")
+        || rel_type.contains("/relationships/frame")
     {
         Some((OoxmlRuleKind::ExternalLinks, "OOXML-EXTLINK"))
     } else if rel_type.contains("/relationships/connections") {
@@ -1737,6 +1973,7 @@ fn rewrite_ooxml_rels(
     xml: &str,
     removed_parts_lower: &BTreeSet<String>,
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> (Vec<u8>, bool) {
     let mut reader = Reader::from_str(xml);
@@ -1744,10 +1981,17 @@ fn rewrite_ooxml_rels(
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     let mut skip_depth: usize = 0;
     let mut changed = false;
+    let mut elem_count: usize = 0;
 
     loop {
+        if elem_count.is_multiple_of(1024)
+            && !check_xml_budget(path, elem_count, policy, started, collector)
+        {
+            return (Vec::new(), false);
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                elem_count += 1;
                 if skip_depth > 0 {
                     skip_depth += 1;
                     continue;
@@ -1778,6 +2022,7 @@ fn rewrite_ooxml_rels(
                 }
             }
             Ok(Event::Empty(e)) => {
+                elem_count += 1;
                 if skip_depth > 0 {
                     continue;
                 }
@@ -1815,6 +2060,20 @@ fn rewrite_ooxml_rels(
                     return (Vec::new(), false);
                 }
             }
+            Ok(Event::GeneralRef(r)) => {
+                if let Err(err) = resolve_xml_general_ref(&r) {
+                    record_malformed_xml(path, err, collector);
+                    return (Vec::new(), false);
+                }
+                if skip_depth == 0
+                    && writer
+                        .write_event(Event::GeneralRef(r.into_owned()))
+                        .is_err()
+                {
+                    record_malformed_xml(path, "XML writer failure", collector);
+                    return (Vec::new(), false);
+                }
+            }
             Ok(Event::DocType(_)) => {
                 if handle_xml_doctype(path, policy, collector) {
                     changed = true;
@@ -1833,6 +2092,8 @@ fn rewrite_ooxml_rels(
             }
         }
     }
+
+    collector.object_count = collector.object_count.saturating_add(elem_count);
 
     if changed {
         (writer.into_inner().into_inner(), true)
@@ -1872,22 +2133,156 @@ const MACRO_CONTENT_TYPE_DOWNGRADES: &[(&str, &str)] = &[
     ),
 ];
 
-fn is_bad_content_type_sanitise(ct_lower: &str, policy: &CdrPolicy) -> bool {
-    (policy.ooxml.macros == PolicyAction::Sanitise
-        && (ct_lower.contains("vbaproject")
-            || ct_lower.contains("vbadata")
-            || ct_lower.contains("macrosheet")
-            || ct_lower.contains("dialogsheet")))
-        || (policy.ooxml.activex == PolicyAction::Sanitise && ct_lower.contains("activex"))
-        || (policy.ooxml.embedded_files == PolicyAction::Sanitise && ct_lower.contains("oleobject"))
-        || (policy.ooxml.external_links == PolicyAction::Sanitise
-            && ct_lower.contains("externallink"))
-        || (policy.ooxml.dde_connections == PolicyAction::Sanitise
-            && ct_lower.contains("connections+xml"))
-        || (policy.ooxml.review_comments == PolicyAction::Sanitise
-            && ct_lower.contains("comments+xml"))
-        || (policy.ooxml.digital_signatures == PolicyAction::Sanitise
-            && ct_lower.contains("digital-signature"))
+fn classify_bad_content_type(
+    ct_lower: &str,
+) -> Option<(OoxmlRuleKind, &'static str, &'static str)> {
+    if ct_lower.contains("vbaproject")
+        || ct_lower.contains("vbadata")
+        || ct_lower.contains("macrosheet")
+        || ct_lower.contains("dialogsheet")
+    {
+        Some((OoxmlRuleKind::Macros, "OOXML-VBA", "high"))
+    } else if ct_lower.contains("activex") || ct_lower.contains("webextension") {
+        Some((OoxmlRuleKind::ActiveX, "OOXML-ACTIVEX", "high"))
+    } else if ct_lower.contains("oleobject") {
+        Some((OoxmlRuleKind::EmbeddedFiles, "OOXML-OLE", "high"))
+    } else if ct_lower.contains("externallink") || ct_lower.contains("querytable") {
+        Some((OoxmlRuleKind::ExternalLinks, "OOXML-EXTLINK", "medium"))
+    } else if ct_lower.contains("connections+xml") {
+        Some((OoxmlRuleKind::DdeConnections, "OOXML-DDE", "high"))
+    } else if ct_lower.contains("comments+xml") || ct_lower.contains("threadedcomments+xml") {
+        Some((OoxmlRuleKind::ReviewComments, "OOXML-COMMENTS", "medium"))
+    } else if ct_lower.contains("digital-signature") {
+        Some((OoxmlRuleKind::DigitalSignatures, "OOXML-SIG", "low"))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Default)]
+struct ContentTypeMap {
+    defaults: BTreeMap<String, String>,
+    overrides: BTreeMap<String, String>,
+}
+
+impl ContentTypeMap {
+    fn resolve(&self, path_lower: &str) -> Option<&str> {
+        if let Some(ct) = self.overrides.get(path_lower) {
+            return Some(ct.as_str());
+        }
+        let fname = path_lower.rsplit('/').next().unwrap_or(path_lower);
+        let ext = fname.rsplit_once('.').map(|(_, e)| e)?;
+        self.defaults.get(ext).map(|s| s.as_str())
+    }
+}
+
+fn parse_content_types_map(xml: &str) -> Result<ContentTypeMap, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut map = ContentTypeMap::default();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                let local = local_name_lower(e.name().as_ref());
+                if local == "override" {
+                    let attrs = extract_unescaped_attrs(e)?;
+                    let part_name = attrs
+                        .iter()
+                        .find(|(_, k, _)| k == "partname")
+                        .map(|(_, _, v)| canonicalize_zip_rel_path(v.trim()))
+                        .unwrap_or_default();
+                    let ct = attrs
+                        .iter()
+                        .find(|(_, k, _)| k == "contenttype")
+                        .map(|(_, _, v)| v.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !part_name.is_empty() && !ct.is_empty() {
+                        map.overrides.insert(part_name, ct);
+                    }
+                } else if local == "default" {
+                    let attrs = extract_unescaped_attrs(e)?;
+                    let ext = attrs
+                        .iter()
+                        .find(|(_, k, _)| k == "extension")
+                        .map(|(_, _, v)| v.trim().trim_start_matches('.').to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let ct = attrs
+                        .iter()
+                        .find(|(_, k, _)| k == "contenttype")
+                        .map(|(_, _, v)| v.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if !ext.is_empty() && !ct.is_empty() {
+                        map.defaults.insert(ext, ct);
+                    }
+                }
+            }
+            Ok(Event::GeneralRef(ref r)) => {
+                let _ = resolve_xml_general_ref(r)?;
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(map)
+}
+
+fn is_xml_like_ooxml_part(path_lower: &str, ct_lower: Option<&str>, data: &[u8]) -> bool {
+    if path_lower.ends_with(".xml") || path_lower.ends_with(".vml") {
+        return true;
+    }
+    if let Some(ct) = ct_lower {
+        if ct.ends_with("+xml")
+            || ct == "application/xml"
+            || ct == "text/xml"
+            || ct.contains("vmldrawing")
+        {
+            return true;
+        }
+    }
+    let (decoded, _) = decode_xml_bytes(&data[..data.len().min(256)]);
+    let trimmed = decoded.trim_start();
+    trimmed.starts_with("<?xml")
+}
+
+fn is_altchunk_or_active_foreign_part(path_lower: &str, ct_lower: Option<&str>) -> bool {
+    let fname = path_lower.rsplit('/').next().unwrap_or(path_lower);
+    if fname.starts_with("afchunk")
+        || path_lower.ends_with(".htm")
+        || path_lower.ends_with(".html")
+        || path_lower.ends_with(".mht")
+        || path_lower.ends_with(".mhtml")
+        || path_lower.ends_with(".rtf")
+    {
+        return true;
+    }
+    if let Some(ct) = ct_lower {
+        if ct.contains("afchunk")
+            || ct.contains("text/html")
+            || ct.contains("application/xhtml")
+            || ct.contains("message/rfc822")
+            || ct.contains("multipart/related")
+            || ct.contains("application/rtf")
+            || ct.contains("text/rtf")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_macro_or_activex_path(path_lower: &str) -> bool {
+    let fname = path_lower.rsplit('/').next().unwrap_or(path_lower);
+    fname == "vbaproject.bin"
+        || fname == "vbadata.xml"
+        || fname == "vbaprojectsignature.bin"
+        || path_lower.contains("/vbaproject")
+        || path_lower.contains("/activex/")
+        || path_lower.starts_with("activex/")
+        || path_lower.starts_with("xl/macrosheets/")
+        || path_lower.contains("/macrosheets/")
+        || path_lower.starts_with("xl/dialogsheets/")
+        || path_lower.contains("/dialogsheets/")
 }
 
 enum ContentTypeAction {
@@ -1917,12 +2312,9 @@ fn evaluate_content_type_elem(
             .find(|(_, k, _)| k == "partname")
             .map(|(_, _, v)| v.trim().to_string())
             .unwrap_or_default();
-        let part_norm = part_name
-            .replace('\\', "/")
-            .trim_start_matches('/')
-            .to_ascii_lowercase();
+        let part_norm = canonicalize_zip_rel_path(&part_name);
         let part_removed = !part_norm.is_empty() && removed_parts_lower.contains(&part_norm);
-        if part_removed || is_bad_content_type_sanitise(&ct_lower, policy) {
+        if part_removed {
             collector.record_remedy(
                 2015,
                 "OOXML-CONTENTTYPE",
@@ -1940,21 +2332,84 @@ fn evaluate_content_type_elem(
             );
             return Ok(ContentTypeAction::Drop);
         }
-    } else if local == "default" && is_bad_content_type_sanitise(&ct_lower, policy) {
-        let ext = attrs
-            .iter()
-            .find(|(_, k, _)| k == "extension")
-            .map(|(_, _, v)| v.trim().to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        collector.record_remedy(
-            2015,
-            "OOXML-CONTENTTYPE",
-            "ooxml.structure",
-            "[Content_Types].xml",
-            format!("Dropped Content_Types default for active extension '{ext}'"),
-            "low",
-        );
-        return Ok(ContentTypeAction::Drop);
+        if let Some((rule, code, sev)) = classify_bad_content_type(&ct_lower) {
+            match rule.action(policy) {
+                PolicyAction::Sanitise => {
+                    collector.record_remedy(
+                        2015,
+                        "OOXML-CONTENTTYPE",
+                        "ooxml.structure",
+                        "[Content_Types].xml",
+                        format!(
+                            "Dropped Content_Types override for active part {} ({content_type})",
+                            if part_name.is_empty() {
+                                "unknown"
+                            } else {
+                                &part_name
+                            }
+                        ),
+                        "low",
+                    );
+                    return Ok(ContentTypeAction::Drop);
+                }
+                PolicyAction::Disallow => {
+                    collector.record_issue(
+                        rule.item_id(),
+                        code,
+                        rule.category(),
+                        "[Content_Types].xml",
+                        format!(
+                            "Disallowed Content_Types override '{content_type}' for part {}",
+                            if part_name.is_empty() {
+                                "unknown"
+                            } else {
+                                &part_name
+                            }
+                        ),
+                        sev,
+                        ProcessingResultCode::BlockedByCdr,
+                    );
+                    return Ok(ContentTypeAction::Keep);
+                }
+                PolicyAction::Allow => {}
+            }
+        }
+    } else if local == "default" {
+        if let Some((rule, code, sev)) = classify_bad_content_type(&ct_lower) {
+            let ext = attrs
+                .iter()
+                .find(|(_, k, _)| k == "extension")
+                .map(|(_, _, v)| v.trim().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            match rule.action(policy) {
+                PolicyAction::Sanitise => {
+                    collector.record_remedy(
+                        2015,
+                        "OOXML-CONTENTTYPE",
+                        "ooxml.structure",
+                        "[Content_Types].xml",
+                        format!("Dropped Content_Types default for active extension '{ext}'"),
+                        "low",
+                    );
+                    return Ok(ContentTypeAction::Drop);
+                }
+                PolicyAction::Disallow => {
+                    collector.record_issue(
+                        rule.item_id(),
+                        code,
+                        rule.category(),
+                        "[Content_Types].xml",
+                        format!(
+                            "Disallowed Content_Types default '{content_type}' for extension '{ext}'"
+                        ),
+                        sev,
+                        ProcessingResultCode::BlockedByCdr,
+                    );
+                    return Ok(ContentTypeAction::Keep);
+                }
+                PolicyAction::Allow => {}
+            }
+        }
     }
 
     for &(from, to) in MACRO_CONTENT_TYPE_DOWNGRADES {
@@ -2002,8 +2457,8 @@ fn evaluate_content_type_elem(
                         "allowed",
                         1,
                     );
-                    collector.allowed_items.push(item.clone());
-                    collector.content_items.push(item);
+                    collector.push_allowed_item(item.clone());
+                    collector.push_content_item(item);
                 }
             }
             break;
@@ -2019,6 +2474,7 @@ fn rewrite_ooxml_content_types(
     xml: &str,
     removed_parts_lower: &BTreeSet<String>,
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> (Vec<u8>, bool) {
     const CT_PATH: &str = "[Content_Types].xml";
@@ -2027,10 +2483,17 @@ fn rewrite_ooxml_content_types(
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     let mut skip_depth: usize = 0;
     let mut changed = false;
+    let mut elem_count: usize = 0;
 
     loop {
+        if elem_count.is_multiple_of(1024)
+            && !check_xml_budget(CT_PATH, elem_count, policy, started, collector)
+        {
+            return (Vec::new(), false);
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                elem_count += 1;
                 if skip_depth > 0 {
                     skip_depth += 1;
                     continue;
@@ -2070,6 +2533,7 @@ fn rewrite_ooxml_content_types(
                 }
             }
             Ok(Event::Empty(e)) => {
+                elem_count += 1;
                 if skip_depth > 0 {
                     continue;
                 }
@@ -2116,6 +2580,20 @@ fn rewrite_ooxml_content_types(
                     return (Vec::new(), false);
                 }
             }
+            Ok(Event::GeneralRef(r)) => {
+                if let Err(err) = resolve_xml_general_ref(&r) {
+                    record_malformed_xml(CT_PATH, err, collector);
+                    return (Vec::new(), false);
+                }
+                if skip_depth == 0
+                    && writer
+                        .write_event(Event::GeneralRef(r.into_owned()))
+                        .is_err()
+                {
+                    record_malformed_xml(CT_PATH, "XML writer failure", collector);
+                    return (Vec::new(), false);
+                }
+            }
             Ok(Event::DocType(_)) => {
                 if handle_xml_doctype(CT_PATH, policy, collector) {
                     changed = true;
@@ -2134,6 +2612,8 @@ fn rewrite_ooxml_content_types(
             }
         }
     }
+
+    collector.object_count = collector.object_count.saturating_add(elem_count);
 
     if changed {
         (writer.into_inner().into_inner(), true)
@@ -2205,6 +2685,7 @@ fn clean_ooxml_filename_and_mime(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn protect_ooxml(
     bytes: &[u8],
     file_type: &str,
@@ -2215,28 +2696,69 @@ pub(crate) fn protect_ooxml(
     ooxml_depth: u32,
     started: Instant,
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
-    let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
-        let collector = ReportCollector::new();
-        return (
-            collector.into_report(
-                CdrOutcome::Unsupported,
-                policy,
-                "passthrough",
-                file_type,
-                original_filename,
-                safe_name.to_string(),
-                "application/octet-stream".to_string(),
-                bytes.len(),
-                bytes.len(),
-                original_sha256,
-                original_sha256.to_string(),
-                "unrecognised",
-                started,
-                Vec::new(),
+    let mut nested_packages = 0usize;
+    let mut shared_uncompressed = 0u64;
+    protect_ooxml_with_budget(
+        bytes,
+        file_type,
+        original_filename,
+        safe_name,
+        original_sha256,
+        policy,
+        ooxml_depth,
+        &mut nested_packages,
+        &mut shared_uncompressed,
+        started,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn protect_ooxml_with_budget(
+    bytes: &[u8],
+    file_type: &str,
+    original_filename: &str,
+    safe_name: &str,
+    original_sha256: &str,
+    policy: &CdrPolicy,
+    ooxml_depth: u32,
+    nested_packages: &mut usize,
+    shared_uncompressed: &mut u64,
+    started: Instant,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    let mut archive = match open_zip_validated(bytes) {
+        Ok(a) => a,
+        Err(reason) => {
+            let mut collector = ReportCollector::new();
+            collector.record_issue(
+                2015,
+                "OOXML-CORRUPT",
+                "ooxml.structure",
+                safe_name,
+                format!("Rejected malformed or inconsistent OOXML ZIP container: {reason}"),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "ooxml-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    default_mime_for_type(file_type, safe_name),
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
                 None,
-            ),
-            Some(bytes.to_vec()),
-        );
+            );
+        }
     };
 
     let max_entries = policy.sys.max_object_count.min(MAX_OOXML_ENTRIES);
@@ -2289,10 +2811,22 @@ pub(crate) fn protect_ooxml(
             "high",
         );
     }
+    if !archive.comment().is_empty() || zip_has_trailing_after_eocd(bytes) {
+        collector.record_remedy(
+            2015,
+            "OOXML-POLYGLOT",
+            "ooxml.structure",
+            safe_name,
+            "Stripped ZIP archive comment or trailing polyglot bytes from OOXML package",
+            "high",
+        );
+    }
     let mut removed_parts_lower: BTreeSet<String> = BTreeSet::new();
+    let mut allowed_parts_lower: BTreeSet<String> = BTreeSet::new();
     let mut seen_names_lower: BTreeSet<String> = BTreeSet::new();
     let mut kept_entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut total_uncompressed: u64 = 0;
+    let mut total_this_archive: u64 = 0;
+    let mut total_rebuilt_bytes: u64 = 0;
     let mut has_word = false;
     let mut has_xl = false;
     let mut has_ppt = false;
@@ -2492,19 +3026,53 @@ pub(crate) fn protect_ooxml(
             continue;
         }
 
-        if is_dir {
-            continue;
-        }
-
+        // Validate Zip Slip / non-canonical paths BEFORE skipping directory entries
         if is_zip_slip_path(&raw_name) {
+            if policy.archive.unsafe_entry_paths == PolicyAction::Disallow {
+                collector.record_issue(
+                    2015,
+                    "OOXML-ZIPSLIP",
+                    "ooxml.structure",
+                    &raw_name,
+                    format!("Disallowed unsafe OOXML ZIP entry path '{raw_name}'"),
+                    "high",
+                    ProcessingResultCode::BlockedByCdr,
+                );
+                return (
+                    collector.into_report(
+                        CdrOutcome::Disallowed,
+                        policy,
+                        "ooxml-cdr",
+                        file_type,
+                        original_filename,
+                        safe_name.to_string(),
+                        default_mime_for_type(file_type, safe_name),
+                        bytes.len(),
+                        0,
+                        original_sha256,
+                        String::new(),
+                        "signature match",
+                        started,
+                        Vec::new(),
+                        None,
+                    ),
+                    None,
+                );
+            }
             collector.record_remedy(
                 2015,
                 "OOXML-ZIPSLIP",
                 "ooxml.structure",
                 &raw_name,
-                "Stripped OOXML ZIP entry with path traversal or absolute path",
+                "Stripped OOXML ZIP entry with path traversal, non-canonical, or absolute path",
                 "high",
             );
+            removed_parts_lower.insert(canonicalize_zip_rel_path(&raw_name));
+            continue;
+        }
+
+        if is_dir {
+            collector.modified = true;
             continue;
         }
 
@@ -2585,7 +3153,7 @@ pub(crate) fn protect_ooxml(
                 None,
             );
         }
-        if declared_size > 1_048_576
+        if declared_size > MIN_ZIP_EXPANSION_FLOOR_BYTES
             && (declared_size as f64 / compressed_size.max(1) as f64) > max_ratio
         {
             collector.record_issue(
@@ -2596,6 +3164,37 @@ pub(crate) fn protect_ooxml(
                 "Aborted OOXML reconstruction: decompression expansion ratio exceeded",
                 "high",
                 ProcessingResultCode::ExceededArchiveExpansionFactor,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "ooxml-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    default_mime_for_type(file_type, safe_name),
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
+        if shared_uncompressed.saturating_add(declared_size) > max_total_bytes {
+            collector.record_issue(
+                9003,
+                "OOXML-ZIPBOMB",
+                "ooxml.structure",
+                &name,
+                "Aborted OOXML reconstruction: cumulative uncompressed byte limit exceeded",
+                "high",
+                ProcessingResultCode::ExceededArchiveSize,
             );
             return (
                 collector.into_report(
@@ -2655,7 +3254,7 @@ pub(crate) fn protect_ooxml(
         };
 
         let mut buf = Vec::new();
-        let remaining_total = max_total_bytes.saturating_sub(total_uncompressed);
+        let remaining_total = max_total_bytes.saturating_sub(*shared_uncompressed);
         let effective_cap = max_stream_bytes.min(remaining_total);
         let read_limit = effective_cap.saturating_add(1);
         if let Err(err) = entry.by_ref().take(read_limit).read_to_end(&mut buf) {
@@ -2691,7 +3290,7 @@ pub(crate) fn protect_ooxml(
         }
         let actual_size = buf.len() as u64;
         if actual_size > max_stream_bytes
-            || total_uncompressed.saturating_add(actual_size) > max_total_bytes
+            || shared_uncompressed.saturating_add(actual_size) > max_total_bytes
         {
             let rc = if actual_size > max_stream_bytes {
                 ProcessingResultCode::StructuralLimitExceeded
@@ -2728,7 +3327,7 @@ pub(crate) fn protect_ooxml(
                 None,
             );
         }
-        if actual_size > 1_048_576
+        if actual_size > MIN_ZIP_EXPANSION_FLOOR_BYTES
             && (actual_size as f64 / compressed_size.max(1) as f64) > max_ratio
         {
             collector.record_issue(
@@ -2761,7 +3360,41 @@ pub(crate) fn protect_ooxml(
                 None,
             );
         }
-        total_uncompressed = total_uncompressed.saturating_add(actual_size);
+        *shared_uncompressed = shared_uncompressed.saturating_add(actual_size);
+        total_this_archive = total_this_archive.saturating_add(actual_size);
+        if total_this_archive > MIN_ZIP_EXPANSION_FLOOR_BYTES
+            && (total_this_archive as f64 / bytes.len().max(1) as f64) > max_ratio
+        {
+            collector.record_issue(
+                9003,
+                "OOXML-ZIPBOMB",
+                "ooxml.structure",
+                &name,
+                "Aborted OOXML reconstruction: aggregate archive decompression ratio exceeded",
+                "high",
+                ProcessingResultCode::ExceededArchiveExpansionFactor,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "ooxml-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    default_mime_for_type(file_type, safe_name),
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
 
         if name_lower.starts_with("word/") {
             has_word = true;
@@ -2769,6 +3402,208 @@ pub(crate) fn protect_ooxml(
             has_xl = true;
         } else if name_lower.starts_with("ppt/") {
             has_ppt = true;
+        }
+
+        // Classify macro / ActiveX parts BEFORE media handling so active parts cannot hide under `*/media/`
+        let mut already_classified = false;
+        if is_macro_or_activex_path(&name_lower) {
+            if let Some((rule, code, sev, desc)) = classify_ooxml_part(&name_lower, &buf) {
+                already_classified = true;
+                if collector.apply(
+                    rule.action(policy),
+                    rule.item_id(),
+                    code,
+                    rule.category(),
+                    &name,
+                    desc,
+                    sev,
+                ) {
+                    removed_parts_lower.insert(name_lower);
+                    continue;
+                }
+                if rule.action(policy) == PolicyAction::Allow {
+                    allowed_parts_lower.insert(name_lower.clone());
+                }
+            }
+        }
+
+        // Embedded files / OLE objects (`2003`, with OOXML recursion up to depth 9 -> `2016`/`2017`)
+        let fname = name_lower.rsplit('/').next().unwrap_or(&name_lower);
+        if name_lower.contains("/embeddings/")
+            || name_lower.starts_with("embeddings/")
+            || fname.starts_with("oleobject")
+        {
+            let is_embedded_ooxml = looks_like_zip(&buf) && zip_contains_content_types(&buf);
+            if is_embedded_ooxml {
+                if policy.ooxml.embedded_files == PolicyAction::Disallow {
+                    collector.apply(
+                        PolicyAction::Disallow,
+                        2003,
+                        "OOXML-OLE",
+                        OoxmlRuleKind::EmbeddedFiles.category(),
+                        &name,
+                        "Embedded OOXML package disallowed by policy",
+                        "high",
+                    );
+                    continue;
+                }
+                *nested_packages = nested_packages.saturating_add(1);
+                if ooxml_depth >= MAX_OOXML_EMBED_DEPTH
+                    || *nested_packages > MAX_OOXML_NESTED_PACKAGES
+                {
+                    collector.record_issue(
+                        2017,
+                        "OOXML-MAXDEPTH",
+                        "ooxml.structure",
+                        &name,
+                        format!(
+                            "Embedded OOXML recursion depth or package count exceeded limit (depth={ooxml_depth}, count={})",
+                            *nested_packages
+                        ),
+                        "high",
+                        ProcessingResultCode::ExceededArchiveDepth,
+                    );
+                    continue;
+                }
+                let child_sha = sha256_hex(&buf);
+                let (child_rep, child_bytes) = protect_ooxml_with_budget(
+                    &buf,
+                    "document/office/unknown",
+                    &name,
+                    fname,
+                    &child_sha,
+                    policy,
+                    ooxml_depth + 1,
+                    nested_packages,
+                    shared_uncompressed,
+                    started,
+                );
+                match child_rep.outcome {
+                    CdrOutcome::Disallowed => {
+                        collector.disallowed = true;
+                        if collector.result_code_override.is_none() {
+                            collector.result_code_override =
+                                Some(ProcessingResultCode::BlockedByCdr);
+                        }
+                        for mut it in child_rep.issue_items {
+                            it.location = format!("{name}::{}", it.location);
+                            collector.push_issue_item(it);
+                        }
+                        continue;
+                    }
+                    CdrOutcome::Sanitised => {
+                        collector.modified = true;
+                        collector.push_sanitisation_item(make_item(
+                            2016,
+                            "OOXML-EMBED-RECURSE",
+                            OoxmlRuleKind::EmbeddedFiles.category(),
+                            &name,
+                            format!(
+                                "Recursively sanitised embedded OOXML package at depth {}",
+                                ooxml_depth + 1
+                            ),
+                            "medium",
+                            "sanitised",
+                            1,
+                        ));
+                        for mut it in child_rep.sanitisation_items {
+                            it.location = format!("{name}::{}", it.location);
+                            collector.push_sanitisation_item(it);
+                        }
+                        for mut it in child_rep.remedy_items {
+                            it.location = format!("{name}::{}", it.location);
+                            collector.push_remedy_item(it);
+                        }
+                        let out_child = child_bytes.unwrap_or(buf);
+                        total_rebuilt_bytes =
+                            total_rebuilt_bytes.saturating_add(out_child.len() as u64);
+                        if total_rebuilt_bytes > max_total_bytes {
+                            collector.record_issue(
+                                9003,
+                                "OOXML-ZIPBOMB",
+                                "ooxml.structure",
+                                &name,
+                                "Aborted OOXML reconstruction: rebuilt output byte budget exceeded",
+                                "high",
+                                ProcessingResultCode::ExceededArchiveSize,
+                            );
+                            break;
+                        }
+                        kept_entries.push((name, out_child));
+                        continue;
+                    }
+                    CdrOutcome::Clean => {
+                        if policy.ooxml.embedded_files == PolicyAction::Allow {
+                            collector.apply(
+                                PolicyAction::Allow,
+                                2016,
+                                "OOXML-EMBED-RECURSE",
+                                OoxmlRuleKind::EmbeddedFiles.category(),
+                                &name,
+                                "Allowed clean embedded OOXML package",
+                                "low",
+                            );
+                        }
+                        let out_child = child_bytes.unwrap_or(buf);
+                        total_rebuilt_bytes =
+                            total_rebuilt_bytes.saturating_add(out_child.len() as u64);
+                        if total_rebuilt_bytes > max_total_bytes {
+                            collector.record_issue(
+                                9003,
+                                "OOXML-ZIPBOMB",
+                                "ooxml.structure",
+                                &name,
+                                "Aborted OOXML reconstruction: rebuilt output byte budget exceeded",
+                                "high",
+                                ProcessingResultCode::ExceededArchiveSize,
+                            );
+                            break;
+                        }
+                        kept_entries.push((name, out_child));
+                        continue;
+                    }
+                    CdrOutcome::Unsupported => {
+                        collector.record_remedy(
+                            2003,
+                            "OOXML-OLE",
+                            OoxmlRuleKind::EmbeddedFiles.category(),
+                            &name,
+                            "Stripped unsupported embedded OOXML package",
+                            "high",
+                        );
+                        removed_parts_lower.insert(name_lower);
+                        continue;
+                    }
+                }
+            } else {
+                if collector.apply(
+                    policy.ooxml.embedded_files,
+                    2003,
+                    "OOXML-OLE",
+                    OoxmlRuleKind::EmbeddedFiles.category(),
+                    &name,
+                    "Embedded OLE object / package",
+                    "high",
+                ) {
+                    removed_parts_lower.insert(name_lower);
+                    continue;
+                }
+                total_rebuilt_bytes = total_rebuilt_bytes.saturating_add(buf.len() as u64);
+                if total_rebuilt_bytes > max_total_bytes {
+                    collector.record_issue(
+                        9003,
+                        "OOXML-ZIPBOMB",
+                        "ooxml.structure",
+                        &name,
+                        "Aborted OOXML reconstruction: rebuilt output byte budget exceeded",
+                        "high",
+                        ProcessingResultCode::ExceededArchiveSize,
+                    );
+                    break;
+                }
+                kept_entries.push((name, buf));
+                continue;
+            }
         }
 
         // Embedded media images (`2014`)
@@ -2826,7 +3661,7 @@ pub(crate) fn protect_ooxml(
                                 );
                                 for mut it in img_rep.issue_items {
                                     it.location = format!("{name}::{}", it.location);
-                                    collector.issue_items.push(it);
+                                    collector.push_issue_item(it);
                                 }
                                 continue;
                             }
@@ -2834,11 +3669,11 @@ pub(crate) fn protect_ooxml(
                                 collector.modified = true;
                                 for mut it in img_rep.sanitisation_items {
                                     it.location = format!("{name}::{}", it.location);
-                                    collector.sanitisation_items.push(it);
+                                    collector.push_sanitisation_item(it);
                                 }
                                 for mut it in img_rep.remedy_items {
                                     it.location = format!("{name}::{}", it.location);
-                                    collector.remedy_items.push(it);
+                                    collector.push_remedy_item(it);
                                 }
                                 collector.apply(
                                     PolicyAction::Allow,
@@ -2849,10 +3684,25 @@ pub(crate) fn protect_ooxml(
                                     "Allowed embedded OOXML image (cleanly re-encoded via image-cdr)",
                                     "medium",
                                 );
-                                kept_entries.push((name, img_out.unwrap_or(buf)));
+                                let out_img = img_out.unwrap_or(buf);
+                                total_rebuilt_bytes =
+                                    total_rebuilt_bytes.saturating_add(out_img.len() as u64);
+                                if total_rebuilt_bytes > max_total_bytes {
+                                    collector.record_issue(
+                                        9003,
+                                        "OOXML-ZIPBOMB",
+                                        "ooxml.structure",
+                                        &name,
+                                        "Aborted OOXML reconstruction: rebuilt image output exceeded byte budget",
+                                        "high",
+                                        ProcessingResultCode::ExceededArchiveSize,
+                                    );
+                                    break;
+                                }
+                                kept_entries.push((name, out_img));
                                 continue;
                             }
-                            CdrOutcome::Clean | CdrOutcome::Unsupported => {
+                            CdrOutcome::Clean => {
                                 collector.apply(
                                     PolicyAction::Allow,
                                     2014,
@@ -2862,195 +3712,436 @@ pub(crate) fn protect_ooxml(
                                     "Allowed clean embedded OOXML image",
                                     "low",
                                 );
-                                kept_entries.push((name, buf));
+                                let out_img = img_out.unwrap_or(buf);
+                                total_rebuilt_bytes =
+                                    total_rebuilt_bytes.saturating_add(out_img.len() as u64);
+                                if total_rebuilt_bytes > max_total_bytes {
+                                    collector.record_issue(
+                                        9003,
+                                        "OOXML-ZIPBOMB",
+                                        "ooxml.structure",
+                                        &name,
+                                        "Aborted OOXML reconstruction: rebuilt image output exceeded byte budget",
+                                        "high",
+                                        ProcessingResultCode::ExceededArchiveSize,
+                                    );
+                                    break;
+                                }
+                                kept_entries.push((name, out_img));
+                                continue;
+                            }
+                            CdrOutcome::Unsupported => {
+                                collector.record_remedy(
+                                    2014,
+                                    "OOXML-IMAGE",
+                                    OoxmlRuleKind::EmbeddedImages.category(),
+                                    &name,
+                                    format!("Stripped unsupported embedded image '{name}'"),
+                                    "medium",
+                                );
+                                removed_parts_lower.insert(name_lower);
+                                continue;
+                            }
+                        }
+                    } else if name_lower.ends_with(".svg")
+                        || looks_like_svg(&buf)
+                        || name_lower.ends_with(".html")
+                        || name_lower.ends_with(".htm")
+                        || looks_like_html(&buf)
+                    {
+                        let is_svg = name_lower.ends_with(".svg") || looks_like_svg(&buf);
+                        let media_ft = if is_svg { "image/svg" } else { "code/html" };
+                        let media_sha = sha256_hex(&buf);
+                        let (svg_rep, svg_out) = protect_html_svg(
+                            &buf,
+                            media_ft,
+                            &name,
+                            &name,
+                            &media_sha,
+                            is_svg,
+                            "content heuristic",
+                            policy,
+                            started,
+                        );
+                        match svg_rep.outcome {
+                            CdrOutcome::Disallowed => {
+                                collector.record_issue(
+                                    2014,
+                                    "OOXML-IMAGE",
+                                    OoxmlRuleKind::EmbeddedImages.category(),
+                                    &name,
+                                    format!(
+                                        "Embedded SVG/HTML media part '{name}' disallowed by policy"
+                                    ),
+                                    "high",
+                                    ProcessingResultCode::BlockedByCdr,
+                                );
+                                for mut it in svg_rep.issue_items {
+                                    it.location = format!("{name}::{}", it.location);
+                                    collector.push_issue_item(it);
+                                }
+                                continue;
+                            }
+                            CdrOutcome::Sanitised => {
+                                collector.modified = true;
+                                for mut it in svg_rep.sanitisation_items {
+                                    it.location = format!("{name}::{}", it.location);
+                                    collector.push_sanitisation_item(it);
+                                }
+                                for mut it in svg_rep.remedy_items {
+                                    it.location = format!("{name}::{}", it.location);
+                                    collector.push_remedy_item(it);
+                                }
+                                let out_svg = svg_out.unwrap_or(buf);
+                                total_rebuilt_bytes =
+                                    total_rebuilt_bytes.saturating_add(out_svg.len() as u64);
+                                if total_rebuilt_bytes > max_total_bytes {
+                                    collector.record_issue(
+                                        9003,
+                                        "OOXML-ZIPBOMB",
+                                        "ooxml.structure",
+                                        &name,
+                                        "Aborted OOXML reconstruction: rebuilt output byte budget exceeded",
+                                        "high",
+                                        ProcessingResultCode::ExceededArchiveSize,
+                                    );
+                                    break;
+                                }
+                                kept_entries.push((name, out_svg));
+                                continue;
+                            }
+                            CdrOutcome::Clean => {
+                                let out_svg = svg_out.unwrap_or(buf);
+                                total_rebuilt_bytes =
+                                    total_rebuilt_bytes.saturating_add(out_svg.len() as u64);
+                                kept_entries.push((name, out_svg));
+                                continue;
+                            }
+                            CdrOutcome::Unsupported => {
+                                collector.record_remedy(
+                                    2014,
+                                    "OOXML-IMAGE",
+                                    OoxmlRuleKind::EmbeddedImages.category(),
+                                    &name,
+                                    format!("Stripped unsupported media part '{name}'"),
+                                    "medium",
+                                );
+                                removed_parts_lower.insert(name_lower);
                                 continue;
                             }
                         }
                     } else {
-                        collector.apply(
-                            PolicyAction::Allow,
+                        // Never pass unrecognized non-raster/non-SVG binaries in `*/media/` through raw
+                        if policy.ooxml.embedded_files == PolicyAction::Disallow {
+                            collector.record_issue(
+                                2014,
+                                "OOXML-IMAGE",
+                                OoxmlRuleKind::EmbeddedImages.category(),
+                                &name,
+                                format!(
+                                    "Disallowed unrecognized non-raster OOXML media part '{name}'"
+                                ),
+                                "high",
+                                ProcessingResultCode::BlockedByCdr,
+                            );
+                            continue;
+                        }
+                        collector.record_remedy(
                             2014,
                             "OOXML-IMAGE",
                             OoxmlRuleKind::EmbeddedImages.category(),
                             &name,
-                            "Allowed embedded OOXML media part",
-                            "low",
+                            format!("Stripped unrecognized non-raster OOXML media part '{name}'"),
+                            "high",
                         );
-                        kept_entries.push((name, buf));
+                        removed_parts_lower.insert(name_lower);
                         continue;
                     }
                 }
             }
         }
 
-        // Embedded files / OLE objects (`2003`, with OOXML recursion up to depth 9 -> `2016`/`2017`)
-        let fname = name_lower.rsplit('/').next().unwrap_or(&name_lower);
-        if name_lower.contains("/embeddings/")
-            || name_lower.starts_with("embeddings/")
-            || fname.starts_with("oleobject")
-        {
-            let is_embedded_ooxml = looks_like_zip(&buf) && zip_contains_content_types(&buf);
-            if is_embedded_ooxml {
-                if policy.ooxml.embedded_files == PolicyAction::Disallow {
-                    collector.apply(
-                        PolicyAction::Disallow,
-                        2003,
-                        "OOXML-OLE",
-                        OoxmlRuleKind::EmbeddedFiles.category(),
-                        &name,
-                        "Embedded OOXML package disallowed by policy",
-                        "high",
-                    );
-                    continue;
-                }
-                if ooxml_depth >= MAX_OOXML_EMBED_DEPTH {
-                    collector.record_issue(
-                        2017,
-                        "OOXML-MAXDEPTH",
-                        "ooxml.structure",
-                        &name,
-                        format!(
-                            "Embedded OOXML recursion depth exceeded maximum ({MAX_OOXML_EMBED_DEPTH})"
-                        ),
-                        "high",
-                        ProcessingResultCode::ExceededArchiveDepth,
-                    );
-                    continue;
-                }
-                let child_sha = sha256_hex(&buf);
-                let (child_rep, child_bytes) = protect_ooxml(
-                    &buf,
-                    "document/office/unknown",
+        if !already_classified {
+            if let Some((rule, code, sev, desc)) = classify_ooxml_part(&name_lower, &buf) {
+                if collector.apply(
+                    rule.action(policy),
+                    rule.item_id(),
+                    code,
+                    rule.category(),
                     &name,
-                    fname,
-                    &child_sha,
-                    policy,
-                    ooxml_depth + 1,
-                    started,
-                );
-                match child_rep.outcome {
-                    CdrOutcome::Disallowed => {
-                        collector.disallowed = true;
-                        if collector.result_code_override.is_none() {
-                            collector.result_code_override =
-                                Some(ProcessingResultCode::BlockedByCdr);
-                        }
-                        for mut it in child_rep.issue_items {
-                            it.location = format!("{name}::{}", it.location);
-                            collector.issue_items.push(it);
-                        }
-                        continue;
-                    }
-                    CdrOutcome::Sanitised => {
-                        collector.modified = true;
-                        collector.sanitisation_items.push(make_item(
-                            2016,
-                            "OOXML-EMBED-RECURSE",
-                            OoxmlRuleKind::EmbeddedFiles.category(),
-                            &name,
-                            format!(
-                                "Recursively sanitised embedded OOXML package at depth {}",
-                                ooxml_depth + 1
-                            ),
-                            "medium",
-                            "sanitised",
-                            1,
-                        ));
-                        for mut it in child_rep.sanitisation_items {
-                            it.location = format!("{name}::{}", it.location);
-                            collector.sanitisation_items.push(it);
-                        }
-                        for mut it in child_rep.remedy_items {
-                            it.location = format!("{name}::{}", it.location);
-                            collector.remedy_items.push(it);
-                        }
-                        kept_entries.push((name, child_bytes.unwrap_or(buf)));
-                        continue;
-                    }
-                    CdrOutcome::Clean | CdrOutcome::Unsupported => {
-                        if policy.ooxml.embedded_files == PolicyAction::Allow {
-                            collector.apply(
-                                PolicyAction::Allow,
-                                2016,
-                                "OOXML-EMBED-RECURSE",
-                                OoxmlRuleKind::EmbeddedFiles.category(),
-                                &name,
-                                "Allowed clean embedded OOXML package",
-                                "low",
-                            );
-                        }
-                        kept_entries.push((name, buf));
-                        continue;
+                    desc,
+                    sev,
+                ) {
+                    removed_parts_lower.insert(name_lower);
+                    continue;
+                }
+                if rule.action(policy) == PolicyAction::Allow {
+                    allowed_parts_lower.insert(name_lower.clone());
+                }
+            }
+        }
+
+        total_rebuilt_bytes = total_rebuilt_bytes.saturating_add(buf.len() as u64);
+        if total_rebuilt_bytes > max_total_bytes {
+            collector.record_issue(
+                9003,
+                "OOXML-ZIPBOMB",
+                "ooxml.structure",
+                &name,
+                "Aborted OOXML reconstruction: rebuilt output byte budget exceeded",
+                "high",
+                ProcessingResultCode::ExceededArchiveSize,
+            );
+            break;
+        }
+        kept_entries.push((name, buf));
+    }
+
+    // Parse `[Content_Types].xml` BEFORE Pass 2 so every part is classified by canonicalized OPC
+    // path AND media type (defeating `.dat`/`.vml`/altChunk extension bypasses).
+    let ct_map = if !collector.disallowed {
+        let ct_bytes = kept_entries
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("[Content_Types].xml"))
+            .map(|(_, d)| d.as_slice());
+        match ct_bytes {
+            Some(raw_ct) => {
+                let (ct_text, _) = decode_xml_bytes(raw_ct);
+                match parse_content_types_map(&ct_text) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        record_malformed_xml("[Content_Types].xml", err, &mut collector);
+                        ContentTypeMap::default()
                     }
                 }
-            } else {
+            }
+            None => {
+                collector.record_issue(
+                    2015,
+                    "OOXML-CORRUPT",
+                    "ooxml.structure",
+                    safe_name,
+                    "Missing required [Content_Types].xml part in OOXML package",
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                ContentTypeMap::default()
+            }
+        }
+    } else {
+        ContentTypeMap::default()
+    };
+
+    // Pre-Pass-2 filter: enforce Content_Types classification, altChunk stripping, and drop
+    // unrecognized non-XML binary parts outside media/embeddings/fonts BEFORE rewriting `.rels`
+    // and `[Content_Types].xml` so all dangling references are cleanly pruned.
+    let mut filtered_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(kept_entries.len());
+    if !collector.disallowed {
+        for (name, data) in kept_entries {
+            if collector.disallowed {
+                break;
+            }
+            if is_timed_out(started, policy) {
+                collector.record_issue(
+                    9005,
+                    "SYS-TIMEOUT",
+                    "sys.limits",
+                    &name,
+                    format!("OOXML CDR exceeded {}s timeout", policy.sys.timeout_secs),
+                    "high",
+                    ProcessingResultCode::TimeoutExceeded,
+                );
+                break;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower == "[content_types].xml" || lower.ends_with(".rels") {
+                filtered_entries.push((name, data));
+                continue;
+            }
+
+            let resolved_ct = ct_map.resolve(&lower);
+            if !allowed_parts_lower.contains(&lower) {
+                if let Some(ct) = resolved_ct {
+                    if let Some((rule, code, sev)) = classify_bad_content_type(ct) {
+                        if collector.apply(
+                            rule.action(policy),
+                            rule.item_id(),
+                            code,
+                            rule.category(),
+                            &name,
+                            format!("OOXML part '{name}' classified by Content_Types ({ct})"),
+                            sev,
+                        ) {
+                            removed_parts_lower.insert(lower);
+                            continue;
+                        }
+                        if collector.disallowed {
+                            break;
+                        }
+                        if rule.action(policy) == PolicyAction::Allow {
+                            allowed_parts_lower.insert(lower.clone());
+                        }
+                    }
+                }
+            }
+
+            // Strip or disallow Word altChunk / HTML / MHTML / RTF embedded document payloads
+            if is_altchunk_or_active_foreign_part(&lower, resolved_ct) {
                 if collector.apply(
                     policy.ooxml.embedded_files,
                     2003,
                     "OOXML-OLE",
                     OoxmlRuleKind::EmbeddedFiles.category(),
                     &name,
-                    "Embedded OLE object / package",
+                    format!("Embedded altChunk/foreign active OOXML part '{name}'"),
                     "high",
                 ) {
-                    removed_parts_lower.insert(name_lower);
+                    removed_parts_lower.insert(lower);
                     continue;
                 }
-                kept_entries.push((name, buf));
+                if collector.disallowed {
+                    break;
+                }
+                // Even if `embedded_files == Allow`, sanitize HTML/SVG altChunks rather than passing raw
+                if lower.ends_with(".htm")
+                    || lower.ends_with(".html")
+                    || looks_like_html(&data)
+                    || looks_like_svg(&data)
+                {
+                    let is_svg = looks_like_svg(&data);
+                    let f_sha = sha256_hex(&data);
+                    let (h_rep, h_out) = protect_html_svg(
+                        &data,
+                        if is_svg { "image/svg" } else { "code/html" },
+                        &name,
+                        &name,
+                        &f_sha,
+                        is_svg,
+                        "content heuristic",
+                        policy,
+                        started,
+                    );
+                    if h_rep.outcome == CdrOutcome::Disallowed {
+                        collector.record_issue(
+                            2003,
+                            "OOXML-OLE",
+                            OoxmlRuleKind::EmbeddedFiles.category(),
+                            &name,
+                            format!("Embedded HTML/SVG altChunk '{name}' disallowed by policy"),
+                            "high",
+                            ProcessingResultCode::BlockedByCdr,
+                        );
+                        break;
+                    }
+                    if h_rep.outcome == CdrOutcome::Sanitised {
+                        collector.modified = true;
+                        filtered_entries.push((name, h_out.unwrap_or(data)));
+                        continue;
+                    }
+                }
+                filtered_entries.push((name, data));
                 continue;
             }
-        }
 
-        if let Some((rule, code, sev, desc)) = classify_ooxml_part(&name_lower, &buf) {
-            if collector.apply(
-                rule.action(policy),
-                rule.item_id(),
-                code,
-                rule.category(),
-                &name,
-                desc,
-                sev,
-            ) {
-                removed_parts_lower.insert(name_lower);
+            let is_media = lower.contains("/media/") || lower.starts_with("media/");
+            let is_embed = lower.contains("/embeddings/")
+                || lower.starts_with("embeddings/")
+                || lower
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&lower)
+                    .starts_with("oleobject");
+            let is_font = lower.contains("/fonts/")
+                || lower.starts_with("fonts/")
+                || lower.ends_with(".odttf")
+                || lower.ends_with(".ttf")
+                || lower.ends_with(".otf")
+                || lower.ends_with(".woff");
+            let is_xml = is_xml_like_ooxml_part(&lower, resolved_ct, &data);
+
+            // Drop unrecognized non-XML binary parts (e.g. `.dat`, `.bin`, `.exe`) not handled above
+            if !is_xml
+                && !is_media
+                && !is_embed
+                && !is_font
+                && !allowed_parts_lower.contains(&lower)
+            {
+                collector.record_remedy(
+                    2015,
+                    "OOXML-NONSPEC",
+                    "ooxml.structure",
+                    &name,
+                    format!("Dropped unrecognized non-XML OOXML part '{name}'"),
+                    "medium",
+                );
+                removed_parts_lower.insert(lower);
                 continue;
             }
-        }
 
-        kept_entries.push((name, buf));
+            filtered_entries.push((name, data));
+        }
     }
 
-    // Second pass: rewrite *.rels, [Content_Types].xml, docProps/{core,app}.xml, and Office XML parts
-    let mut final_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(kept_entries.len());
-    for (name, data) in kept_entries {
+    // Second pass: rewrite Office XML / VML / metadata parts, *.rels, and [Content_Types].xml
+    let mut final_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(filtered_entries.len());
+    for (name, data) in filtered_entries {
         if collector.disallowed {
             break;
         }
+        if is_timed_out(started, policy) {
+            collector.record_issue(
+                9005,
+                "SYS-TIMEOUT",
+                "sys.limits",
+                &name,
+                format!("OOXML CDR exceeded {}s timeout", policy.sys.timeout_secs),
+                "high",
+                ProcessingResultCode::TimeoutExceeded,
+            );
+            break;
+        }
         let lower = name.to_ascii_lowercase();
+        let resolved_ct = ct_map.resolve(&lower);
+        let ct_is_core = resolved_ct.is_some_and(|c| c.contains("core-properties+xml"));
+        let ct_is_app = resolved_ct.is_some_and(|c| c.contains("extended-properties+xml"));
+        let ct_is_rels = resolved_ct.is_some_and(|c| c.contains("relationships+xml"));
+
         if lower == "[content_types].xml" {
             let (text, was_utf16) = decode_xml_bytes(&data);
             if was_utf16 {
                 collector.modified = true;
             }
-            let (rewritten, changed) =
-                rewrite_ooxml_content_types(&text, &removed_parts_lower, policy, &mut collector);
+            let (rewritten, changed) = rewrite_ooxml_content_types(
+                &text,
+                &removed_parts_lower,
+                policy,
+                started,
+                &mut collector,
+            );
             if changed || was_utf16 {
                 final_entries.push((name, rewritten));
             } else {
                 final_entries.push((name, data));
             }
-        } else if lower.ends_with(".rels") {
+        } else if lower.ends_with(".rels") || ct_is_rels {
             let (text, was_utf16) = decode_xml_bytes(&data);
             if was_utf16 {
                 collector.modified = true;
             }
-            let (rewritten, changed) =
-                rewrite_ooxml_rels(&name, &text, &removed_parts_lower, policy, &mut collector);
+            let (rewritten, changed) = rewrite_ooxml_rels(
+                &name,
+                &text,
+                &removed_parts_lower,
+                policy,
+                started,
+                &mut collector,
+            );
             if changed || was_utf16 {
                 final_entries.push((name, rewritten));
             } else {
                 final_entries.push((name, data));
             }
-        } else if lower == "docprops/core.xml" {
+        } else if lower == "docprops/core.xml" || ct_is_core {
             let (text, was_utf16) = decode_xml_bytes(&data);
             if was_utf16 {
                 collector.modified = true;
@@ -3060,6 +4151,7 @@ pub(crate) fn protect_ooxml(
                 &text,
                 CORE_METADATA_FIELDS,
                 policy,
+                started,
                 &mut collector,
             );
             if changed || was_utf16 {
@@ -3067,24 +4159,31 @@ pub(crate) fn protect_ooxml(
             } else {
                 final_entries.push((name, data));
             }
-        } else if lower == "docprops/app.xml" {
+        } else if lower == "docprops/app.xml" || ct_is_app {
             let (text, was_utf16) = decode_xml_bytes(&data);
             if was_utf16 {
                 collector.modified = true;
             }
-            let (rewritten, changed) =
-                scrub_ooxml_metadata_xml(&name, &text, APP_METADATA_FIELDS, policy, &mut collector);
+            let (rewritten, changed) = scrub_ooxml_metadata_xml(
+                &name,
+                &text,
+                APP_METADATA_FIELDS,
+                policy,
+                started,
+                &mut collector,
+            );
             if changed || was_utf16 {
                 final_entries.push((name, rewritten));
             } else {
                 final_entries.push((name, data));
             }
-        } else if lower.ends_with(".xml") {
+        } else if is_xml_like_ooxml_part(&lower, resolved_ct, &data) {
             let (text, was_utf16) = decode_xml_bytes(&data);
             if was_utf16 {
                 collector.modified = true;
             }
-            let (rewritten, changed) = rewrite_ooxml_xml_part(&name, &text, policy, &mut collector);
+            let (rewritten, changed) =
+                rewrite_ooxml_xml_part(&name, &text, resolved_ct, policy, started, &mut collector);
             if changed || was_utf16 {
                 final_entries.push((name, rewritten));
             } else {
@@ -3095,7 +4194,7 @@ pub(crate) fn protect_ooxml(
         }
     }
 
-    collector.content_items.push(make_item(
+    collector.push_content_item(make_item(
         2015,
         "OOXML-PARTS",
         "ooxml.structure",
@@ -3140,45 +4239,119 @@ pub(crate) fn protect_ooxml(
         );
     }
 
-    if !collector.modified {
-        return (
-            collector.into_report(
-                CdrOutcome::Clean,
-                policy,
-                "ooxml-cdr",
-                file_type,
-                original_filename,
-                sanitized_filename,
-                mime,
-                bytes.len(),
-                bytes.len(),
-                original_sha256,
-                original_sha256.to_string(),
-                "signature match",
-                started,
-                Vec::new(),
-                None,
-            ),
-            Some(bytes.to_vec()),
-        );
-    }
-
+    // Always canonically rebuild the OOXML ZIP container via `ZipWriter` — never return raw input
+    // bytes verbatim (eliminates hidden comments, trailing polyglots, and inter-entry gaps).
     let mut out_cursor = Cursor::new(Vec::new());
     {
         let mut zw = ZipWriter::new(&mut out_cursor);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for (name, data) in &final_entries {
-            if zw.start_file(name, opts).is_ok() {
-                let _ = zw.write_all(data);
+            if zw.start_file(name, opts).is_err() || zw.write_all(data).is_err() {
+                collector.record_issue(
+                    2015,
+                    "OOXML-CORRUPT",
+                    "ooxml.structure",
+                    name,
+                    format!("Failed to write rebuilt OOXML entry '{name}'"),
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                return (
+                    collector.into_report(
+                        CdrOutcome::Disallowed,
+                        policy,
+                        "ooxml-cdr",
+                        file_type,
+                        original_filename,
+                        safe_name.to_string(),
+                        mime,
+                        bytes.len(),
+                        0,
+                        original_sha256,
+                        String::new(),
+                        "signature match",
+                        started,
+                        Vec::new(),
+                        None,
+                    ),
+                    None,
+                );
             }
         }
-        let _ = zw.finish();
+        if zw.finish().is_err() {
+            collector.record_issue(
+                2015,
+                "OOXML-CORRUPT",
+                "ooxml.structure",
+                safe_name,
+                "Failed to finalize rebuilt OOXML ZIP container",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "ooxml-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
     }
     let out_bytes = out_cursor.into_inner();
+    if out_bytes.len() as u64 > max_total_bytes {
+        collector.record_issue(
+            9003,
+            "OOXML-ZIPBOMB",
+            "ooxml.structure",
+            safe_name,
+            "Rebuilt OOXML package exceeded maximum uncompressed byte budget",
+            "high",
+            ProcessingResultCode::ExceededArchiveSize,
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "ooxml-cdr",
+                file_type,
+                original_filename,
+                safe_name.to_string(),
+                mime,
+                bytes.len(),
+                0,
+                original_sha256,
+                String::new(),
+                "signature match",
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
+
     let sanitized_sha256 = sha256_hex(&out_bytes);
+    let outcome = if collector.modified {
+        CdrOutcome::Sanitised
+    } else {
+        CdrOutcome::Clean
+    };
 
     let report = collector.into_report(
-        CdrOutcome::Sanitised,
+        outcome,
         policy,
         "ooxml-cdr",
         file_type,

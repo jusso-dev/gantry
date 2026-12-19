@@ -48,7 +48,9 @@ impl TestHarness {
         );
         engine.bootstrap().expect("bootstrap engine");
 
-        let state = AppState::new(engine, no_auth, None, 500);
+        // Disable out-of-process CDR worker spawning in the integration test harness because
+        // `std::env::current_exe()` is the Cargo test binary rather than `gantry` (`--cdr-worker`).
+        let state = AppState::new(engine, no_auth, None, 500).with_runtime_flags(false, false);
         let app = build_router(state.clone());
         Self {
             app,
@@ -751,7 +753,7 @@ async fn multipart_eicar_and_zip_powershell_submission_file_endpoints_and_alerts
     assert_eq!(st, StatusCode::OK);
     assert!(stats["api_response"]["total"].as_u64().unwrap() >= 1);
 
-    // Workflow create + retroactive run
+    // Workflow create + retroactive run (scoped to TLP:RED to match admin's TLP:RED EICAR alert)
     let (st, _, wf_created) = h
         .json_req(
             Method::POST,
@@ -760,6 +762,7 @@ async fn multipart_eicar_and_zip_powershell_submission_file_endpoints_and_alerts
             Some(json!({
                 "name": "Escalate EICAR Alerts",
                 "query": "score:>=500",
+                "classification": "TLP:RED",
                 "labels": ["AUTO_ESCALATED"],
                 "priority": "CRITICAL",
                 "status": "MALICIOUS",
@@ -1276,7 +1279,7 @@ async fn classification_enforcement_json_submit_batch_alerts_and_mcp_tools() {
         .await
         .expect("wait clear sub");
 
-    // TLP:CLEAR analyst is blocked (403) from reading TLP:RED submission directly
+    // TLP:CLEAR analyst receives uniform 404 (anti-oracle) on TLP:RED submission lookup
     let (st, _, _) = h
         .json_req(
             Method::GET,
@@ -1285,7 +1288,7 @@ async fn classification_enforcement_json_submit_batch_alerts_and_mcp_tools() {
             None,
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::NOT_FOUND);
 
     // TLP:CLEAR analyst only sees the TLP:CLEAR submission in listing
     let (st, _, list_clear) = h
@@ -1611,7 +1614,7 @@ async fn cdr_disarm_strelka_ingest_siem_sinks_and_new_mcp_tools() {
             None,
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::NOT_FOUND);
 
     let red_dl = Request::builder()
         .method(Method::GET)
@@ -1620,7 +1623,7 @@ async fn cdr_disarm_strelka_ingest_siem_sinks_and_new_mcp_tools() {
         .body(Body::empty())
         .unwrap();
     let (st, _, _) = h.send(red_dl).await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::NOT_FOUND);
 
     // =========================================================================
     // 2. Strelka-Inspired Fast-Path Ingress (`POST /api/v4/ingest/`)
@@ -2958,10 +2961,13 @@ async fn cdr_policies_sync_protect_openapi_mcp_and_live_icap_server() {
     assert!(opt_resp.contains("Allow: 204"));
     assert!(opt_resp.contains("Encapsulated: null-body=0"));
 
-    // 5b. RESPMOD with clean text + Allow: 204 -> 204 No Modifications Needed
-    let clean_http_hdr =
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\n";
-    let clean_body = b"Hello world";
+    // 5b. RESPMOD with clean supported HTML + Allow: 204 -> 204 No Modifications Needed
+    // (Unsupported formats like text/plain intentionally fail closed in ICAP CDR.)
+    let clean_body = b"<html><body><p>Hello world</p></body></html>";
+    let clean_http_hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n",
+        clean_body.len()
+    );
     let respmod_clean = format!(
         "RESPMOD icap://{icap_addr}/respmod ICAP/1.0\r\n\
          Host: {icap_addr}\r\n\
@@ -3291,7 +3297,7 @@ async fn security_threat_model_regressions() {
         Some("default-src 'none'; sandbox")
     );
 
-    // 4. TLP:RED classification bypass & downgrade via submit_hash is blocked
+    // 4. TLP:RED classification bypass & downgrade via submit_hash is blocked (uniform 404 anti-oracle)
     let (st, _, _) = h
         .json_req(
             Method::POST,
@@ -3303,7 +3309,7 @@ async fn security_threat_model_regressions() {
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::NOT_FOUND);
     let file_after = h.state.db().get_file(&svg_sha).unwrap().unwrap();
     assert!(
         file_after.classification.contains("RED"),
@@ -3311,7 +3317,7 @@ async fn security_threat_model_regressions() {
         file_after.classification
     );
 
-    // 5. External Worker API blocks non-admin analysts & rejects native service collisions
+    // 5. External Worker API rejects browser session cookies (401, stops CSRF) & native service collisions
     let (st, _, _) = h
         .json_req(
             Method::GET,
@@ -3320,8 +3326,9 @@ async fn security_threat_model_regressions() {
             None,
         )
         .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
 
+    // Even an admin session cookie must be rejected on worker endpoints (stops CSRF)
     let (st, _, _) = h
         .json_req(
             Method::PUT,
@@ -3336,7 +3343,42 @@ async fn security_threat_model_regressions() {
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // An explicit admin E-ACL API key authenticates to WorkerAuth and still blocks native collisions
+    let (st, _, worker_key_resp) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/auth/apikey/",
+            Some(&admin_cookie),
+            Some(json!({ "name": "worker-e", "acl": ["R", "W", "E"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let worker_key = worker_key_resp["api_response"]["apikey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let req_native_collision = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/service/register/")
+        .header(AUTHORIZATION, format!("Bearer {worker_key}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "name": "YaraScanner",
+                "version": "9.9.9",
+                "stage": "CORE",
+                "category": "Antivirus",
+                "accepts": "^$"
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        h.send(req_native_collision).await.0,
+        StatusCode::BAD_REQUEST
+    );
 
     // 6. API Key ACL enforcement (read-only key cannot mutate or hit AdminUser) & Pass-the-Hash blocked
     let (st, _, ro_key_resp) = h
@@ -4205,7 +4247,7 @@ async fn government_tender_pillars_cross_domain_sod_mfa_shares_idempotency_and_c
             Method::POST,
             "/api/v4/auth/mfa/enroll",
             Some(&bob_cookie),
-            None,
+            Some(json!({ "current_password": "reviewer-password-123" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK, "mfa enroll failed: {mfa_enroll}");
@@ -4346,7 +4388,7 @@ async fn council_security_and_contract_regressions_e2e() {
             Method::POST,
             "/api/v4/auth/mfa/enroll",
             Some(&bob_cookie),
-            None,
+            Some(json!({ "current_password": "bob-password-123" })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -4366,7 +4408,7 @@ async fn council_security_and_contract_regressions_e2e() {
     let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
     let totp = gantry_server::enterprise_auth::totp_code_at(&secret, now_unix).unwrap();
 
-    let (st, _, _) = h
+    let (st, verify_hdrs, _) = h
         .json_req(
             Method::POST,
             "/api/v4/auth/mfa/verify",
@@ -4375,6 +4417,13 @@ async fn council_security_and_contract_regressions_e2e() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+    // X-e20c444521: MFA activation rotates the session cookie and invalidates pre-MFA sessions.
+    let bob_cookie = verify_hdrs
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(';').next())
+        .map(str::to_string)
+        .expect("mfa verify must issue rotated Set-Cookie");
 
     // Council H1: Re-enrolling while enabled MUST fail with 409 Conflict
     let (st, _, _) = h
@@ -4382,7 +4431,7 @@ async fn council_security_and_contract_regressions_e2e() {
             Method::POST,
             "/api/v4/auth/mfa/enroll",
             Some(&bob_cookie),
-            None,
+            Some(json!({ "current_password": "bob-password-123" })),
         )
         .await;
     assert_eq!(st, StatusCode::CONFLICT);
@@ -4405,7 +4454,7 @@ async fn council_security_and_contract_regressions_e2e() {
             Method::POST,
             "/api/v4/auth/mfa/disable",
             Some(&bob_cookie),
-            Some(json!({ "totp_code": totp })),
+            Some(json!({ "current_password": "bob-password-123", "totp_code": totp })),
         )
         .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
@@ -4416,7 +4465,7 @@ async fn council_security_and_contract_regressions_e2e() {
             Method::POST,
             "/api/v4/auth/mfa/disable",
             Some(&bob_cookie),
-            Some(json!({ "recovery_code": rec_code })),
+            Some(json!({ "current_password": "bob-password-123", "recovery_code": rec_code })),
         )
         .await;
     assert_eq!(st, StatusCode::OK);

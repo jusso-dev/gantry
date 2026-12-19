@@ -1,14 +1,22 @@
-use std::collections::BTreeSet;
-use std::io::Cursor;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Read};
 use std::time::Instant;
 
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
+use super::image::{protect_image, SupportedImageFormat};
 use super::{is_timed_out, make_item, sha256_hex, ReportCollector};
 
 const MAX_PDF_DICT_OR_ARRAY_LEN: usize = 50_000;
 const MAX_PDF_DEPTH: usize = 64;
+const MAX_PDF_LOC_LEN: usize = 256;
+const MAX_PDF_REPORT_ITEMS: usize = 512;
+const MAX_PDF_FILTER_CHAIN: usize = 4;
+const MIN_PDF_STREAM_EXPANSION_FLOOR: u64 = 256 * 1024;
+const MAX_PDF_RAW_IMAGE_DIM: i64 = 16_384;
+const MAX_PDF_RAW_IMAGE_PIXELS: i64 = 16_000_000;
 
 pub(crate) fn find_pdf_header(bytes: &[u8]) -> Option<usize> {
     let limit = bytes.len().min(1024);
@@ -33,40 +41,276 @@ fn count_pdf_eof(bytes: &[u8]) -> usize {
     bytes.windows(5).filter(|w| *w == b"%%EOF").count()
 }
 
+fn is_pdf_whitespace(b: u8) -> bool {
+    matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
+}
+
+fn is_pdf_delimiter(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_pdf_name_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'#' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2])) {
+                let ch = (hi << 4) | lo;
+                if (0x21..=0x7E).contains(&ch) && !is_pdf_delimiter(ch) {
+                    out.push(ch);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+fn skip_pdf_literal_string(data: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while i < data.len() && depth > 0 {
+        match data[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    i.min(data.len())
+}
+
+fn skip_pdf_hex_string(data: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < data.len() && data[i] != b'>' {
+        i += 1;
+    }
+    (i + 1).min(data.len())
+}
+
+/// Pre-parse scan for `/Encrypt` name tokens outside PDF comments, literal strings, hex strings,
+/// and genuine `>> stream ... endstream` bodies so encrypted PDFs consistently report
+/// `PasswordProtectedDocument (15)` / item `1011` even if `lopdf` fails to load them.
 fn raw_contains_encrypt_token(bytes: &[u8]) -> bool {
-    for (is_stream, seg) in split_pdf_segments(bytes) {
-        if is_stream {
+    let mut i = 0usize;
+    let mut last_non_ws_was_dict_end = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
             continue;
         }
-        let mut i = 0;
-        while i < seg.len() {
-            if seg[i] == b'%' {
-                while i < seg.len() && seg[i] != b'\n' && seg[i] != b'\r' {
-                    i += 1;
-                }
-                continue;
-            }
-            if seg[i] == b'(' {
-                i = skip_pdf_literal_string(seg, i);
-                continue;
-            }
-            if seg[i] == b'/' {
-                let start = i + 1;
-                let mut j = start;
-                while j < seg.len() && !is_pdf_whitespace(seg[j]) && !is_pdf_delimiter(seg[j]) {
-                    j += 1;
-                }
-                let (decoded, _) = decode_pdf_name_bytes(&seg[start..j]);
-                if decoded == b"Encrypt" {
-                    return true;
-                }
-                i = j;
-                continue;
-            }
-            i += 1;
+        if b == b'(' {
+            i = skip_pdf_literal_string(bytes, i);
+            last_non_ws_was_dict_end = false;
+            continue;
         }
+        if b == b'<' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+                i += 2;
+            } else {
+                // Properly skip `<...>` hex strings so `<3e3e stream\n>` cannot spoof stream starts
+                i = skip_pdf_hex_string(bytes, i);
+            }
+            last_non_ws_was_dict_end = false;
+            continue;
+        }
+        if b == b'>' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            last_non_ws_was_dict_end = true;
+            i += 2;
+            continue;
+        }
+        if is_pdf_whitespace(b) {
+            i += 1;
+            continue;
+        }
+        if last_non_ws_was_dict_end && i + 6 <= bytes.len() && &bytes[i..i + 6] == b"stream" {
+            let after = i + 6;
+            let eol_len = if after + 1 < bytes.len() && &bytes[after..after + 2] == b"\r\n" {
+                Some(2)
+            } else if after < bytes.len() && bytes[after] == b'\n' {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(el) = eol_len {
+                let body_start = after + el;
+                if let Some(rel) = bytes[body_start..]
+                    .windows(9)
+                    .position(|w| w == b"endstream")
+                {
+                    i = body_start + rel + 9;
+                    last_non_ws_was_dict_end = false;
+                    continue;
+                }
+            }
+        }
+        if b == b'/' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && !is_pdf_whitespace(bytes[j]) && !is_pdf_delimiter(bytes[j]) {
+                j += 1;
+            }
+            let decoded = decode_pdf_name_bytes(&bytes[start..j]);
+            if decoded == b"Encrypt" {
+                return true;
+            }
+            i = j;
+            last_non_ws_was_dict_end = false;
+            continue;
+        }
+        last_non_ws_was_dict_end = false;
+        i += 1;
     }
     false
+}
+
+/// Join a child key onto a PDF diagnostic location path while enforcing a strict byte ceiling
+/// (`MAX_PDF_LOC_LEN`), preventing quadratic `O(N^2)` memory amplification on deep dicts.
+fn join_pdf_loc(parent: &str, key: &[u8]) -> String {
+    if parent.len() >= MAX_PDF_LOC_LEN {
+        return parent.to_string();
+    }
+    let key_str = String::from_utf8_lossy(key);
+    let remaining = MAX_PDF_LOC_LEN.saturating_sub(parent.len() + 1);
+    if key_str.len() <= remaining {
+        format!("{parent}/{key_str}")
+    } else {
+        let mut trunc_end = remaining.saturating_sub(3);
+        while trunc_end > 0 && !key_str.is_char_boundary(trunc_end) {
+            trunc_end -= 1;
+        }
+        format!("{parent}/{}...", &key_str[..trunc_end])
+    }
+}
+
+/// Bounded wrapper around `ReportCollector::apply` that caps retained per-item vectors at
+/// `MAX_PDF_REPORT_ITEMS` by aggregating overflow into `instance_count`, preventing heap OOM
+/// on PDFs containing tens of thousands of repeated findings.
+#[allow(clippy::too_many_arguments)]
+fn pdf_apply(
+    collector: &mut ReportCollector,
+    action: PolicyAction,
+    item_id: u32,
+    code: &str,
+    category: &str,
+    location: String,
+    description: impl Into<String>,
+    risk_level: &str,
+) -> bool {
+    match action {
+        PolicyAction::Sanitise => {
+            if collector.sanitisation_items.len() >= MAX_PDF_REPORT_ITEMS {
+                collector.modified = true;
+                if let Some(existing) = collector
+                    .sanitisation_items
+                    .iter_mut()
+                    .rev()
+                    .find(|i| i.item_id == item_id && i.code == code)
+                {
+                    existing.instance_count = existing.instance_count.saturating_add(1);
+                } else if let Some(last) = collector.sanitisation_items.last_mut() {
+                    last.instance_count = last.instance_count.saturating_add(1);
+                }
+                return true;
+            }
+            collector.apply(
+                action,
+                item_id,
+                code,
+                category,
+                location,
+                description,
+                risk_level,
+            )
+        }
+        PolicyAction::Allow => {
+            if collector.allowed_items.len() >= MAX_PDF_REPORT_ITEMS {
+                if let Some(existing) = collector
+                    .allowed_items
+                    .iter_mut()
+                    .rev()
+                    .find(|i| i.item_id == item_id && i.code == code)
+                {
+                    existing.instance_count = existing.instance_count.saturating_add(1);
+                }
+                return false;
+            }
+            collector.apply(
+                action,
+                item_id,
+                code,
+                category,
+                location,
+                description,
+                risk_level,
+            )
+        }
+        PolicyAction::Disallow => collector.apply(
+            action,
+            item_id,
+            code,
+            category,
+            location,
+            description,
+            risk_level,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn disallowed_pdf_result(
+    collector: ReportCollector,
+    policy: &CdrPolicy,
+    file_type: &str,
+    original_filename: &str,
+    safe_name: &str,
+    original_size: usize,
+    original_sha256: &str,
+    detection_method: &str,
+    started: Instant,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    (
+        collector.into_report(
+            CdrOutcome::Disallowed,
+            policy,
+            "pdf-cdr",
+            file_type,
+            original_filename,
+            safe_name.to_string(),
+            "application/pdf".to_string(),
+            original_size,
+            0,
+            original_sha256,
+            String::new(),
+            detection_method,
+            started,
+            Vec::new(),
+            None,
+        ),
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -82,20 +326,40 @@ pub(crate) fn protect_pdf(
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
     let mut collector = ReportCollector::new();
 
-    let mut working = if let Some(offset) = find_pdf_header(bytes) {
-        if offset > 0 {
-            collector.record_remedy(
-                1012,
-                "PDF-POLYGLOT",
-                "pdf.structure",
-                "pdf/header",
-                format!("Stripped {offset} leading polyglot bytes before %PDF- header"),
-                "medium",
-            );
-            &bytes[offset..]
-        } else {
-            bytes
-        }
+    // Fail closed if input has no `%PDF-` header within the first 1024 bytes
+    let Some(header_offset) = find_pdf_header(bytes) else {
+        collector.record_issue(
+            1012,
+            "PDF-MALFORMED",
+            "pdf.structure",
+            "pdf/header",
+            "Rejected non-PDF or malformed input missing %PDF- header",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return disallowed_pdf_result(
+            collector,
+            policy,
+            file_type,
+            original_filename,
+            safe_name,
+            bytes.len(),
+            original_sha256,
+            detection_method,
+            started,
+        );
+    };
+
+    let mut working = if header_offset > 0 {
+        collector.record_remedy(
+            1012,
+            "PDF-POLYGLOT",
+            "pdf.structure",
+            "pdf/header",
+            format!("Stripped {header_offset} leading polyglot bytes before %PDF- header"),
+            "medium",
+        );
+        &bytes[header_offset..]
     } else {
         bytes
     };
@@ -112,24 +376,22 @@ pub(crate) fn protect_pdf(
         working = &working[..eof_end];
     }
 
-    if working.starts_with(b"%PDF-") {
-        let ver_end = working
-            .iter()
-            .take(16)
-            .position(|&b| b == b'\r' || b == b'\n')
-            .unwrap_or_else(|| working.len().min(8));
-        let header_line = String::from_utf8_lossy(&working[..ver_end]);
-        collector.content_items.push(make_item(
-            1010,
-            "PDF-HEADER",
-            "pdf.structure",
-            "pdf/header",
-            format!("Detected PDF document header '{header_line}'"),
-            "low",
-            "inspected",
-            1,
-        ));
-    }
+    let ver_end = working
+        .iter()
+        .take(16)
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or_else(|| working.len().min(8));
+    let header_line = String::from_utf8_lossy(&working[..ver_end]);
+    collector.content_items.push(make_item(
+        1010,
+        "PDF-HEADER",
+        "pdf.structure",
+        "pdf/header",
+        format!("Detected PDF document header '{header_line}'"),
+        "low",
+        "inspected",
+        1,
+    ));
 
     // Encrypted PDF check (`1011`) before object loading
     if raw_contains_encrypt_token(working) {
@@ -142,47 +404,49 @@ pub(crate) fn protect_pdf(
             "high",
             ProcessingResultCode::PasswordProtectedDocument,
         );
-        return (
-            collector.into_report(
-                CdrOutcome::Disallowed,
-                policy,
-                "pdf-cdr",
-                file_type,
-                original_filename,
-                safe_name.to_string(),
-                "application/pdf".to_string(),
-                bytes.len(),
-                0,
-                original_sha256,
-                String::new(),
-                detection_method,
-                started,
-                Vec::new(),
-                None,
-            ),
-            None,
-        );
-    }
-
-    // Primary path: True PDF object-graph rebuilder via `lopdf`
-    if let Ok(mut doc) = Document::load_mem(working) {
-        return protect_pdf_lopdf(
-            &mut doc,
-            working,
-            bytes,
+        return disallowed_pdf_result(
+            collector,
+            policy,
             file_type,
             original_filename,
             safe_name,
+            bytes.len(),
             original_sha256,
             detection_method,
-            policy,
             started,
-            collector,
         );
     }
 
-    // Malformed PDF fallback: lexical structural sanitizer (`1012`)
-    protect_pdf_lexical_fallback(
+    // Strict PDF object-graph parsing via `lopdf` — fail closed on any parse failure
+    // (never fall back to a lossy lexical scanner that preserves uninspected streams).
+    let mut doc = match Document::load_mem(working) {
+        Ok(d) => d,
+        Err(err) => {
+            collector.record_issue(
+                1012,
+                "PDF-MALFORMED",
+                "pdf.structure",
+                safe_name,
+                format!("Failed to parse PDF object graph (fail-closed): {err}"),
+                "high",
+                ProcessingResultCode::BlockedByCdr,
+            );
+            return disallowed_pdf_result(
+                collector,
+                policy,
+                file_type,
+                original_filename,
+                safe_name,
+                bytes.len(),
+                original_sha256,
+                detection_method,
+                started,
+            );
+        }
+    };
+
+    protect_pdf_lopdf(
+        &mut doc,
         working,
         bytes,
         file_type,
@@ -194,6 +458,245 @@ pub(crate) fn protect_pdf(
         started,
         collector,
     )
+}
+
+/// Lightweight read-only resolver for indirect PDF objects (names, references, small name arrays,
+/// and object existence) built without cloning stream payloads.
+struct PdfRefResolver {
+    all_ids: BTreeSet<ObjectId>,
+    names: BTreeMap<ObjectId, Vec<u8>>,
+    refs: BTreeMap<ObjectId, ObjectId>,
+    name_arrays: BTreeMap<ObjectId, Vec<Object>>,
+}
+
+enum ResolvedName<'a> {
+    Name(&'a [u8]),
+    NotAName,
+    CyclicOrTooDeep,
+    Dangling,
+}
+
+impl PdfRefResolver {
+    fn from_doc(doc: &Document) -> Self {
+        let mut all_ids = BTreeSet::new();
+        let mut names = BTreeMap::new();
+        let mut refs = BTreeMap::new();
+        let mut name_arrays = BTreeMap::new();
+
+        for (&id, obj) in &doc.objects {
+            all_ids.insert(id);
+            match obj {
+                Object::Name(n) => {
+                    names.insert(id, n.clone());
+                }
+                Object::Reference(target) => {
+                    refs.insert(id, *target);
+                }
+                Object::Array(arr)
+                    if arr.len() <= MAX_PDF_FILTER_CHAIN * 2
+                        && arr
+                            .iter()
+                            .all(|o| matches!(o, Object::Name(_) | Object::Reference(_))) =>
+                {
+                    name_arrays.insert(id, arr.clone());
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            all_ids,
+            names,
+            refs,
+            name_arrays,
+        }
+    }
+
+    fn resolve_ref_target(&self, mut id: ObjectId) -> Result<ObjectId, &'static str> {
+        let mut visited: BTreeSet<ObjectId> = BTreeSet::new();
+        for _ in 0..MAX_PDF_DEPTH {
+            if !visited.insert(id) {
+                return Err("cyclic indirect PDF object reference");
+            }
+            if let Some(&next) = self.refs.get(&id) {
+                id = next;
+            } else if self.all_ids.contains(&id) {
+                return Ok(id);
+            } else {
+                return Err("dangling indirect PDF object reference");
+            }
+        }
+        Err("indirect PDF reference chain exceeded maximum depth")
+    }
+
+    fn resolve_name<'a>(&'a self, obj: Option<&'a Object>) -> ResolvedName<'a> {
+        match obj {
+            None => ResolvedName::NotAName,
+            Some(Object::Name(n)) => ResolvedName::Name(n.as_slice()),
+            Some(Object::Reference(start_id)) => {
+                let mut cur = *start_id;
+                let mut visited: BTreeSet<ObjectId> = BTreeSet::new();
+                for _ in 0..MAX_PDF_DEPTH {
+                    if !visited.insert(cur) {
+                        return ResolvedName::CyclicOrTooDeep;
+                    }
+                    if let Some(name) = self.names.get(&cur) {
+                        return ResolvedName::Name(name.as_slice());
+                    }
+                    if let Some(&next) = self.refs.get(&cur) {
+                        cur = next;
+                        continue;
+                    }
+                    if !self.all_ids.contains(&cur) {
+                        return ResolvedName::Dangling;
+                    }
+                    return ResolvedName::NotAName;
+                }
+                ResolvedName::CyclicOrTooDeep
+            }
+            Some(_) => ResolvedName::NotAName,
+        }
+    }
+
+    /// Resolve a stream's `/Filter` value (single Name, indirect Name, or Array of Names/References).
+    fn resolve_filter_names(&self, obj: Option<&Object>) -> Result<Vec<Vec<u8>>, &'static str> {
+        let Some(val) = obj else {
+            return Ok(Vec::new());
+        };
+        match val {
+            Object::Name(n) => Ok(vec![n.clone()]),
+            Object::Reference(id) => {
+                let target = self.resolve_ref_target(*id)?;
+                if let Some(n) = self.names.get(&target) {
+                    return Ok(vec![n.clone()]);
+                }
+                if let Some(arr) = self.name_arrays.get(&target) {
+                    return self.resolve_filter_array(arr);
+                }
+                Err("indirect /Filter does not resolve to a Name or Array of Names")
+            }
+            Object::Array(arr) => self.resolve_filter_array(arr),
+            _ => Err("invalid PDF /Filter type"),
+        }
+    }
+
+    fn resolve_filter_array(&self, arr: &[Object]) -> Result<Vec<Vec<u8>>, &'static str> {
+        if arr.len() > MAX_PDF_FILTER_CHAIN {
+            return Err("PDF stream /Filter chain exceeds safety limit");
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            match self.resolve_name(Some(item)) {
+                ResolvedName::Name(n) => out.push(n.to_vec()),
+                ResolvedName::CyclicOrTooDeep => {
+                    return Err("cyclic or overly deep indirect /Filter reference");
+                }
+                ResolvedName::Dangling => {
+                    return Err("dangling indirect /Filter reference");
+                }
+                ResolvedName::NotAName => {
+                    return Err("non-Name entry inside PDF /Filter array");
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Bounded decompression check for FlateDecode PDF streams against `policy.sys.max_stream_bytes`
+/// and `policy.sys.max_expansion_ratio`. Returns `Ok(Some(bytes))` only when `capture_output` is
+/// true (used for `[/FlateDecode /DCTDecode]` image re-encoding), or `Ok(None)` when verifying size.
+fn verify_flate_stream_bounded(
+    raw: &[u8],
+    policy: &CdrPolicy,
+    started: Instant,
+    capture_output: bool,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    let ratio = policy.sys.max_expansion_ratio.max(1.0);
+    let ratio_cap_f = (raw.len().max(1) as f64) * ratio;
+    let ratio_cap = if ratio_cap_f.is_finite() && ratio_cap_f >= 0.0 {
+        (ratio_cap_f.ceil() as u64).max(MIN_PDF_STREAM_EXPANSION_FLOOR)
+    } else {
+        policy.sys.max_stream_bytes
+    };
+    let hard_cap = policy.sys.max_stream_bytes.min(ratio_cap);
+
+    // Attempt standard zlib wrapper first, falling back to raw deflate if header differs
+    if let Some(res) = read_bounded_flate(
+        ZlibDecoder::new(raw),
+        hard_cap,
+        policy,
+        started,
+        capture_output,
+    ) {
+        return res;
+    }
+    if let Some(res) = read_bounded_flate(
+        DeflateDecoder::new(raw),
+        hard_cap,
+        policy,
+        started,
+        capture_output,
+    ) {
+        return res;
+    }
+    // Non-standard or corrupted Flate stream: fail closed if it cannot be verified
+    Err("malformed or undecodable FlateDecode PDF stream")
+}
+
+fn read_bounded_flate<R: Read>(
+    mut reader: R,
+    hard_cap: u64,
+    policy: &CdrPolicy,
+    started: Instant,
+    capture_output: bool,
+) -> Option<Result<Option<Vec<u8>>, &'static str>> {
+    let mut total = 0u64;
+    let mut chunk = [0u8; 16_384];
+    let mut captured = Vec::new();
+    let mut iters = 0usize;
+
+    loop {
+        iters = iters.saturating_add(1);
+        if iters.is_multiple_of(64) && is_timed_out(started, policy) {
+            return Some(Err("timeout while decompressing PDF stream"));
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                return Some(Ok(if capture_output { Some(captured) } else { None }));
+            }
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > hard_cap {
+                    return Some(Err(
+                        "decompressed PDF stream exceeds max_stream_bytes or max_expansion_ratio",
+                    ));
+                }
+                if capture_output {
+                    captured.extend_from_slice(&chunk[..n]);
+                }
+            }
+            Err(_) => {
+                // Signal caller to try fallback decoder if zero bytes decoded
+                if total == 0 {
+                    return None;
+                }
+                return Some(Err("corrupt FlateDecode stream payload"));
+            }
+        }
+    }
+}
+
+/// Resolve an integer property on a PDF dictionary (handling direct Integer or indirect Integer).
+fn resolve_int_prop(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<i64> {
+    match dict.get(key).ok()? {
+        Object::Integer(v) => Some(*v),
+        Object::Reference(id) => match doc.get_object(*id).ok()? {
+            Object::Integer(v) => Some(*v),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -220,25 +723,16 @@ fn protect_pdf_lopdf(
             "high",
             ProcessingResultCode::PasswordProtectedDocument,
         );
-        return (
-            collector.into_report(
-                CdrOutcome::Disallowed,
-                policy,
-                "pdf-cdr",
-                file_type,
-                original_filename,
-                safe_name.to_string(),
-                "application/pdf".to_string(),
-                original_bytes.len(),
-                0,
-                original_sha256,
-                String::new(),
-                detection_method,
-                started,
-                Vec::new(),
-                None,
-            ),
-            None,
+        return disallowed_pdf_result(
+            collector,
+            policy,
+            file_type,
+            original_filename,
+            safe_name,
+            original_bytes.len(),
+            original_sha256,
+            detection_method,
+            started,
         );
     }
 
@@ -257,36 +751,79 @@ fn protect_pdf_lopdf(
             "high",
             ProcessingResultCode::StructuralLimitExceeded,
         );
-        return (
-            collector.into_report(
-                CdrOutcome::Disallowed,
-                policy,
-                "pdf-cdr",
-                file_type,
-                original_filename,
-                safe_name.to_string(),
-                "application/pdf".to_string(),
-                original_bytes.len(),
-                0,
-                original_sha256,
-                String::new(),
-                detection_method,
-                started,
-                Vec::new(),
-                None,
-            ),
-            None,
+        return disallowed_pdf_result(
+            collector,
+            policy,
+            file_type,
+            original_filename,
+            safe_name,
+            original_bytes.len(),
+            original_sha256,
+            detection_method,
+            started,
         );
     }
 
-    // 1. Trailer /Info (`1007`)
+    // 0. Validate trailer `/Root` MUST be an indirect `Object::Reference` to a valid Dictionary
+    //    (prevents inline `/Root` catalog bypasses in F-7d5c7c5419).
+    match doc.trailer.get(b"Root") {
+        Ok(Object::Reference(root_id)) => {
+            if !matches!(doc.objects.get(root_id), Some(Object::Dictionary(_))) {
+                collector.record_issue(
+                    1012,
+                    "PDF-MALFORMED",
+                    "pdf.structure",
+                    "pdf/trailer/Root",
+                    "PDF trailer /Root reference does not point to a valid Catalog dictionary",
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                return disallowed_pdf_result(
+                    collector,
+                    policy,
+                    file_type,
+                    original_filename,
+                    safe_name,
+                    original_bytes.len(),
+                    original_sha256,
+                    detection_method,
+                    started,
+                );
+            }
+        }
+        _ => {
+            collector.record_issue(
+                1012,
+                "PDF-MALFORMED",
+                "pdf.structure",
+                "pdf/trailer/Root",
+                "PDF trailer /Root must be an indirect object reference (inline /Root rejected)",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return disallowed_pdf_result(
+                collector,
+                policy,
+                file_type,
+                original_filename,
+                safe_name,
+                original_bytes.len(),
+                original_sha256,
+                detection_method,
+                started,
+            );
+        }
+    }
+
+    // 1. Trailer `/Info` (`1007`) and trailer allowlist/sanitization
     if doc.trailer.has(b"Info")
-        && collector.apply(
+        && pdf_apply(
+            &mut collector,
             policy.pdf.metadata,
             1007,
             "PDF-META",
             "pdf.metadata",
-            "pdf/trailer/Info",
+            "pdf/trailer/Info".to_string(),
             "PDF document information metadata dictionary (/Info)",
             "medium",
         )
@@ -294,19 +831,52 @@ fn protect_pdf_lopdf(
         doc.trailer.remove(b"Info");
     }
 
-    // Pre-scan for image XObject IDs and FileAttachment annotation IDs so we can clean references cleanly
+    // Build lightweight indirect-reference resolver BEFORE mutating objects
+    let resolver = PdfRefResolver::from_doc(doc);
+
+    // Pre-scan all objects for:
+    // - Stream size & bounded FlateDecode decompression bomb checks (`F-fd314dabf2`)
+    // - Image XObject IDs (including indirect `/Subtype 10 0 R`) (`F-43cf609043`, `X-59969f0193`)
+    // - Stripped annotation IDs (including indirect `/Subtype`)
+    // - Indirect `/XObject` dict IDs, `/Annots` array IDs, and `/Names` dict IDs
     let mut image_obj_ids: BTreeSet<ObjectId> = BTreeSet::new();
     let mut stripped_annot_ids: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut indirect_xobject_dict_ids: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut indirect_annots_array_ids: BTreeSet<ObjectId> = BTreeSet::new();
     let mut stream_count = 0usize;
 
     let obj_ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
     for id in &obj_ids {
+        if is_timed_out(started, policy) {
+            collector.record_issue(
+                9005,
+                "SYS-TIMEOUT",
+                "sys.limits",
+                safe_name,
+                format!("PDF CDR exceeded {}s timeout", policy.sys.timeout_secs),
+                "high",
+                ProcessingResultCode::TimeoutExceeded,
+            );
+            return disallowed_pdf_result(
+                collector,
+                policy,
+                file_type,
+                original_filename,
+                safe_name,
+                original_bytes.len(),
+                original_sha256,
+                detection_method,
+                started,
+            );
+        }
+
         if let Some(obj) = doc.objects.get(id) {
             if let Object::Stream(stream) = obj {
                 stream_count += 1;
                 let stream_len = stream.content.len() as u64;
                 if stream_len > policy.sys.max_stream_bytes {
-                    let _ = collector.apply(
+                    let act_san = pdf_apply(
+                        &mut collector,
                         policy.pdf.value_outside_reasonable_limits,
                         1013,
                         "PDF-LIMIT",
@@ -316,30 +886,188 @@ fn protect_pdf_lopdf(
                             "PDF stream size ({stream_len} bytes) exceeds limit ({})",
                             policy.sys.max_stream_bytes
                         ),
-                        "medium",
+                        "high",
                     );
+                    if act_san || collector.disallowed {
+                        // Fail closed when value_outside_reasonable_limits triggers Sanitise or Disallow
+                        collector.record_issue(
+                            1013,
+                            "PDF-LIMIT",
+                            "pdf.value_outside_reasonable_limits",
+                            format!("pdf/obj/{}_{}", id.0, id.1),
+                            format!(
+                                "Blocked PDF stream ({stream_len} bytes) exceeding max_stream_bytes ({})",
+                                policy.sys.max_stream_bytes
+                            ),
+                            "high",
+                            ProcessingResultCode::StructuralLimitExceeded,
+                        );
+                        return disallowed_pdf_result(
+                            collector,
+                            policy,
+                            file_type,
+                            original_filename,
+                            safe_name,
+                            original_bytes.len(),
+                            original_sha256,
+                            detection_method,
+                            started,
+                        );
+                    }
                 }
-                if is_name_eq(stream.dict.get(b"Subtype").ok(), b"Image") {
-                    image_obj_ids.insert(*id);
+
+                // Resolve `/Filter` (including indirect references) and verify FlateDecode decompression bounds
+                let filters = match resolver.resolve_filter_names(stream.dict.get(b"Filter").ok()) {
+                    Ok(f) => f,
+                    Err(reason) => {
+                        collector.record_issue(
+                            9003,
+                            "SYS-STREAMBOMB",
+                            "sys.limits",
+                            format!("pdf/obj/{}_{}/Filter", id.0, id.1),
+                            format!("Rejected invalid PDF stream /Filter: {reason}"),
+                            "high",
+                            ProcessingResultCode::StructuralLimitExceeded,
+                        );
+                        return disallowed_pdf_result(
+                            collector,
+                            policy,
+                            file_type,
+                            original_filename,
+                            safe_name,
+                            original_bytes.len(),
+                            original_sha256,
+                            detection_method,
+                            started,
+                        );
+                    }
+                };
+                // Enforce bounded multi-stage FlateDecode decompression check when leading filter(s) are FlateDecode
+                let leading_flate_stages = filters
+                    .iter()
+                    .take_while(|f| f.as_slice() == b"FlateDecode" || f.as_slice() == b"Fl")
+                    .count();
+                if leading_flate_stages > 0 {
+                    let mut stage_buf: Option<Vec<u8>> = None;
+                    for stage in 0..leading_flate_stages {
+                        let input_slice: &[u8] = stage_buf.as_deref().unwrap_or(&stream.content);
+                        let need_capture = stage + 1 < leading_flate_stages;
+                        match verify_flate_stream_bounded(
+                            input_slice,
+                            policy,
+                            started,
+                            need_capture,
+                        ) {
+                            Ok(next_bytes) => {
+                                stage_buf = next_bytes;
+                            }
+                            Err(reason) => {
+                                let rc = if reason.contains("timeout") {
+                                    ProcessingResultCode::TimeoutExceeded
+                                } else {
+                                    ProcessingResultCode::ExceededArchiveExpansionFactor
+                                };
+                                collector.record_issue(
+                                    9003,
+                                    "SYS-STREAMBOMB",
+                                    "sys.limits",
+                                    format!("pdf/obj/{}_{}", id.0, id.1),
+                                    format!("Blocked PDF FlateDecode stream: {reason}"),
+                                    "high",
+                                    rc,
+                                );
+                                return disallowed_pdf_result(
+                                    collector,
+                                    policy,
+                                    file_type,
+                                    original_filename,
+                                    safe_name,
+                                    original_bytes.len(),
+                                    original_sha256,
+                                    detection_method,
+                                    started,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Resolve `/Subtype` (including indirect object references)
+                match resolver.resolve_name(stream.dict.get(b"Subtype").ok()) {
+                    ResolvedName::Name(b"Image") => {
+                        image_obj_ids.insert(*id);
+                    }
+                    ResolvedName::CyclicOrTooDeep | ResolvedName::Dangling => {
+                        collector.record_issue(
+                            1012,
+                            "PDF-MALFORMED",
+                            "pdf.structure",
+                            format!("pdf/obj/{}_{}/Subtype", id.0, id.1),
+                            "Cyclic or dangling indirect /Subtype reference on PDF stream",
+                            "high",
+                            ProcessingResultCode::Rejected,
+                        );
+                        return disallowed_pdf_result(
+                            collector,
+                            policy,
+                            file_type,
+                            original_filename,
+                            safe_name,
+                            original_bytes.len(),
+                            original_sha256,
+                            detection_method,
+                            started,
+                        );
+                    }
+                    _ => {}
                 }
             }
+
             if let Some(dict) = object_dict(obj) {
-                if is_name_eq(dict.get(b"Subtype").ok(), b"FileAttachment")
-                    && policy.pdf.embedded_files == PolicyAction::Sanitise
-                {
-                    stripped_annot_ids.insert(*id);
+                match resolver.resolve_name(dict.get(b"Subtype").ok()) {
+                    ResolvedName::Name(b"FileAttachment")
+                        if policy.pdf.embedded_files == PolicyAction::Sanitise =>
+                    {
+                        stripped_annot_ids.insert(*id);
+                    }
+                    ResolvedName::Name(b"RichMedia" | b"Screen" | b"Movie" | b"Sound" | b"3D")
+                        if policy.pdf.actions == PolicyAction::Sanitise =>
+                    {
+                        stripped_annot_ids.insert(*id);
+                    }
+                    ResolvedName::CyclicOrTooDeep | ResolvedName::Dangling => {
+                        collector.record_issue(
+                            1012,
+                            "PDF-MALFORMED",
+                            "pdf.structure",
+                            format!("pdf/obj/{}_{}/Subtype", id.0, id.1),
+                            "Cyclic or dangling indirect /Subtype reference on PDF dictionary",
+                            "high",
+                            ProcessingResultCode::Rejected,
+                        );
+                        return disallowed_pdf_result(
+                            collector,
+                            policy,
+                            file_type,
+                            original_filename,
+                            safe_name,
+                            original_bytes.len(),
+                            original_sha256,
+                            detection_method,
+                            started,
+                        );
+                    }
+                    _ => {}
                 }
-                if matches!(
-                    dict.get(b"Subtype").ok(),
-                    Some(Object::Name(n))
-                        if matches!(
-                            n.as_slice(),
-                            b"RichMedia" | b"Screen" | b"Movie" | b"Sound" | b"3D"
-                        )
-                ) && policy.pdf.actions == PolicyAction::Sanitise
-                {
-                    stripped_annot_ids.insert(*id);
-                }
+
+                // Collect indirect `/XObject` dicts and indirect `/Annots` arrays (recursively in nested dicts like `/Resources`)
+                collect_indirect_resource_targets(
+                    dict,
+                    &resolver,
+                    &mut indirect_xobject_dict_ids,
+                    &mut indirect_annots_array_ids,
+                    0,
+                );
             }
         }
     }
@@ -357,24 +1085,9 @@ fn protect_pdf_lopdf(
         ));
     }
 
-    // Evaluate embedded images (`1009`)
+    // Evaluate and sanitize/re-encode embedded image XObjects (`1009`, fixes X-59969f0193)
     let mut strip_images = false;
-    for img_id in &image_obj_ids {
-        if collector.apply(
-            policy.pdf.embedded_images,
-            1009,
-            "PDF-IMAGE",
-            "pdf.embedded_images",
-            format!("pdf/obj/{}_{}", img_id.0, img_id.1),
-            "Embedded PDF image XObject (/Subtype /Image)",
-            "medium",
-        ) {
-            strip_images = true;
-        }
-    }
-
-    // 2. Walk every PDF object dictionary & array and enforce all switches
-    for id in obj_ids {
+    for &img_id in &image_obj_ids {
         if is_timed_out(started, policy) {
             collector.record_issue(
                 9005,
@@ -385,26 +1098,343 @@ fn protect_pdf_lopdf(
                 "high",
                 ProcessingResultCode::TimeoutExceeded,
             );
-            return (
-                collector.into_report(
-                    CdrOutcome::Disallowed,
+            return disallowed_pdf_result(
+                collector,
+                policy,
+                file_type,
+                original_filename,
+                safe_name,
+                original_bytes.len(),
+                original_sha256,
+                detection_method,
+                started,
+            );
+        }
+
+        let action = policy.pdf.embedded_images;
+        if action == PolicyAction::Disallow {
+            let _ = pdf_apply(
+                &mut collector,
+                action,
+                1009,
+                "PDF-IMAGE",
+                "pdf.embedded_images",
+                format!("pdf/obj/{}_{}", img_id.0, img_id.1),
+                "Embedded PDF image XObject (/Subtype /Image)",
+                "medium",
+            );
+            break;
+        } else if action == PolicyAction::Sanitise {
+            if pdf_apply(
+                &mut collector,
+                action,
+                1009,
+                "PDF-IMAGE",
+                "pdf.embedded_images",
+                format!("pdf/obj/{}_{}", img_id.0, img_id.1),
+                "Embedded PDF image XObject (/Subtype /Image)",
+                "medium",
+            ) {
+                strip_images = true;
+            }
+        } else {
+            // PolicyAction::Allow -> validate filters and cleanly pixel-re-encode embedded images!
+            let img_loc = format!("pdf/obj/{}_{}", img_id.0, img_id.1);
+            let (filters, width_opt, height_opt, raw_content) = match doc.objects.get(&img_id) {
+                Some(Object::Stream(stream)) => {
+                    let filters = resolver
+                        .resolve_filter_names(stream.dict.get(b"Filter").ok())
+                        .unwrap_or_default();
+                    let w = resolve_int_prop(doc, &stream.dict, b"Width");
+                    let h = resolve_int_prop(doc, &stream.dict, b"Height");
+                    (filters, w, h, stream.content.clone())
+                }
+                _ => continue,
+            };
+
+            // Reject high-risk / undecodable PDF image filters (JBIG2Decode, JPXDecode, Crypt)
+            if filters
+                .iter()
+                .any(|f| matches!(f.as_slice(), b"JBIG2Decode" | b"JPXDecode" | b"Crypt"))
+            {
+                collector.record_issue(
+                    1009,
+                    "PDF-IMAGE",
+                    "pdf.embedded_images",
+                    img_loc,
+                    "Blocked high-risk embedded PDF image XObject filter (JBIG2Decode/JPXDecode/Crypt)",
+                    "high",
+                    ProcessingResultCode::BlockedByCdr,
+                );
+                return disallowed_pdf_result(
+                    collector,
                     policy,
-                    "pdf-cdr",
                     file_type,
                     original_filename,
-                    safe_name.to_string(),
-                    "application/pdf".to_string(),
+                    safe_name,
                     original_bytes.len(),
-                    0,
                     original_sha256,
-                    String::new(),
                     detection_method,
                     started,
-                    Vec::new(),
-                    None,
+                );
+            }
+
+            // Enforce pixel dimension limits on image XObject dictionary
+            if let (Some(w), Some(h)) = (width_opt, height_opt) {
+                if w <= 0
+                    || h <= 0
+                    || w > MAX_PDF_RAW_IMAGE_DIM
+                    || h > MAX_PDF_RAW_IMAGE_DIM
+                    || w.saturating_mul(h) > MAX_PDF_RAW_IMAGE_PIXELS
+                {
+                    collector.record_issue(
+                        4004,
+                        "IMG-DIMLIMIT",
+                        "image.structure",
+                        img_loc,
+                        format!("Embedded PDF image dimensions {w}x{h} exceed safety limits"),
+                        "high",
+                        ProcessingResultCode::StructuralLimitExceeded,
+                    );
+                    return disallowed_pdf_result(
+                        collector,
+                        policy,
+                        file_type,
+                        original_filename,
+                        safe_name,
+                        original_bytes.len(),
+                        original_sha256,
+                        detection_method,
+                        started,
+                    );
+                }
+            }
+
+            // Re-encode DCTDecode (JPEG) streams through `image-cdr`
+            let is_dct = filters.iter().any(|f| f == b"DCTDecode" || f == b"DCT");
+            if is_dct {
+                let jpeg_bytes = if filters.len() == 1 {
+                    raw_content
+                } else if filters.len() == 2
+                    && (filters[0] == b"FlateDecode" || filters[0] == b"Fl")
+                    && (filters[1] == b"DCTDecode" || filters[1] == b"DCT")
+                {
+                    match verify_flate_stream_bounded(&raw_content, policy, started, true) {
+                        Ok(Some(b)) => b,
+                        _ => {
+                            collector.record_issue(
+                                1009,
+                                "PDF-IMAGE",
+                                "pdf.embedded_images",
+                                img_loc,
+                                "Failed to decode FlateDecode+DCTDecode embedded PDF image",
+                                "high",
+                                ProcessingResultCode::BlockedByCdr,
+                            );
+                            return disallowed_pdf_result(
+                                collector,
+                                policy,
+                                file_type,
+                                original_filename,
+                                safe_name,
+                                original_bytes.len(),
+                                original_sha256,
+                                detection_method,
+                                started,
+                            );
+                        }
+                    }
+                } else {
+                    collector.record_issue(
+                        1009,
+                        "PDF-IMAGE",
+                        "pdf.embedded_images",
+                        img_loc,
+                        "Unsupported chained filter on embedded PDF DCTDecode image",
+                        "high",
+                        ProcessingResultCode::BlockedByCdr,
+                    );
+                    return disallowed_pdf_result(
+                        collector,
+                        policy,
+                        file_type,
+                        original_filename,
+                        safe_name,
+                        original_bytes.len(),
+                        original_sha256,
+                        detection_method,
+                        started,
+                    );
+                };
+
+                let img_sha = sha256_hex(&jpeg_bytes);
+                let (img_rep, img_out) = protect_image(
+                    &jpeg_bytes,
+                    SupportedImageFormat::Jpeg,
+                    "pdf image xobject",
+                    "image/jpeg",
+                    "pdf_image.jpg",
+                    "pdf_image.jpg",
+                    &img_sha,
+                    policy,
+                    started,
+                );
+                if img_rep.outcome == CdrOutcome::Disallowed || img_out.is_none() {
+                    collector.record_issue(
+                        1009,
+                        "PDF-IMAGE",
+                        "pdf.embedded_images",
+                        img_loc,
+                        "Corrupt or disallowed embedded JPEG XObject blocked by image-cdr",
+                        "high",
+                        ProcessingResultCode::BlockedByCdr,
+                    );
+                    return disallowed_pdf_result(
+                        collector,
+                        policy,
+                        file_type,
+                        original_filename,
+                        safe_name,
+                        original_bytes.len(),
+                        original_sha256,
+                        detection_method,
+                        started,
+                    );
+                }
+
+                let clean_jpeg = img_out.unwrap();
+                if let Some(Object::Stream(stream)) = doc.objects.get_mut(&img_id) {
+                    stream
+                        .dict
+                        .set("Filter", Object::Name(b"DCTDecode".to_vec()));
+                    stream
+                        .dict
+                        .set("Length", Object::Integer(clean_jpeg.len() as i64));
+                    stream.content = clean_jpeg;
+                }
+
+                if img_rep.outcome == CdrOutcome::Sanitised {
+                    collector.record_remedy(
+                        1009,
+                        "PDF-IMAGE",
+                        "pdf.embedded_images",
+                        img_loc,
+                        "Re-encoded embedded PDF JPEG XObject via image-cdr (stripped metadata/trailing payload)",
+                        "medium",
+                    );
+                } else {
+                    let _ = pdf_apply(
+                        &mut collector,
+                        PolicyAction::Allow,
+                        1009,
+                        "PDF-IMAGE",
+                        "pdf.embedded_images",
+                        img_loc,
+                        "Embedded PDF JPEG XObject cleanly pixel-re-encoded",
+                        "medium",
+                    );
+                }
+            } else {
+                let _ = pdf_apply(
+                    &mut collector,
+                    PolicyAction::Allow,
+                    1009,
+                    "PDF-IMAGE",
+                    "pdf.embedded_images",
+                    img_loc,
+                    "Embedded PDF image XObject (/Subtype /Image)",
+                    "medium",
+                );
+            }
+        }
+    }
+
+    if collector.disallowed {
+        return disallowed_pdf_result(
+            collector,
+            policy,
+            file_type,
+            original_filename,
+            safe_name,
+            original_bytes.len(),
+            original_sha256,
+            detection_method,
+            started,
+        );
+    }
+
+    // 2. Sanitize `doc.trailer` itself and drop any unexpected non-standard trailer keys
+    let mut step_counter = 0usize;
+    sanitize_lopdf_dict(
+        &mut doc.trailer,
+        "pdf/trailer",
+        policy,
+        &resolver,
+        &image_obj_ids,
+        strip_images,
+        &stripped_annot_ids,
+        0,
+        started,
+        &mut step_counter,
+        &mut collector,
+    );
+    if !collector.disallowed {
+        let is_xref_stream_trailer = matches!(
+            doc.trailer.get(b"Type"),
+            Ok(Object::Name(n)) if n.as_slice() == b"XRef"
+        );
+        let extra_trailer_keys: Vec<Vec<u8>> = doc
+            .trailer
+            .iter()
+            .filter_map(|(k, _)| {
+                let allowed_standard = matches!(
+                    k.as_slice(),
+                    b"Root" | b"Size" | b"ID" | b"Info" | b"Prev" | b"XRefStm"
+                );
+                let allowed_xref_stream = is_xref_stream_trailer
+                    && matches!(
+                        k.as_slice(),
+                        b"Type" | b"W" | b"Index" | b"Filter" | b"Length" | b"DecodeParms"
+                    );
+                if allowed_standard || allowed_xref_stream {
+                    None
+                } else {
+                    Some(k.clone())
+                }
+            })
+            .collect();
+        for k in extra_trailer_keys {
+            doc.trailer.remove(&k);
+            collector.record_remedy(
+                1010,
+                "PDF-TRAILER",
+                "pdf.structure",
+                join_pdf_loc("pdf/trailer", &k),
+                format!(
+                    "Removed non-standard PDF trailer key /{}",
+                    String::from_utf8_lossy(&k)
                 ),
-                None,
+                "medium",
             );
+        }
+    }
+
+    // 3. Walk every PDF object dictionary & array and enforce all switches
+    for id in obj_ids {
+        if collector.disallowed {
+            break;
+        }
+        if is_timed_out(started, policy) {
+            collector.record_issue(
+                9005,
+                "SYS-TIMEOUT",
+                "sys.limits",
+                safe_name,
+                format!("PDF CDR exceeded {}s timeout", policy.sys.timeout_secs),
+                "high",
+                ProcessingResultCode::TimeoutExceeded,
+            );
+            break;
         }
 
         if let Some(mut obj) = doc.objects.remove(&id) {
@@ -413,10 +1443,13 @@ fn protect_pdf_lopdf(
                 &mut obj,
                 &loc,
                 policy,
+                &resolver,
                 &image_obj_ids,
                 strip_images,
                 &stripped_annot_ids,
                 0,
+                started,
+                &mut step_counter,
                 &mut collector,
             );
             doc.objects.insert(id, obj);
@@ -427,29 +1460,66 @@ fn protect_pdf_lopdf(
     }
 
     if collector.disallowed {
-        return (
-            collector.into_report(
-                CdrOutcome::Disallowed,
-                policy,
-                "pdf-cdr",
-                file_type,
-                original_filename,
-                safe_name.to_string(),
-                "application/pdf".to_string(),
-                original_bytes.len(),
-                0,
-                original_sha256,
-                String::new(),
-                detection_method,
-                started,
-                Vec::new(),
-                None,
-            ),
-            None,
+        return disallowed_pdf_result(
+            collector,
+            policy,
+            file_type,
+            original_filename,
+            safe_name,
+            original_bytes.len(),
+            original_sha256,
+            detection_method,
+            started,
         );
     }
 
-    // 3. Prune unreachable objects (transitive reachability from trailer), strip unpacked /ObjStm,
+    // 4. Clean indirect `/XObject` dictionaries and explicitly remove stripped image objects (`F-43cf609043`)
+    if strip_images {
+        for xobj_dict_id in &indirect_xobject_dict_ids {
+            if let Some(Object::Dictionary(xobjs)) = doc.objects.get_mut(xobj_dict_id) {
+                let rm_keys: Vec<Vec<u8>> = xobjs
+                    .iter()
+                    .filter_map(|(k, v)| match v {
+                        Object::Reference(rid) => {
+                            let resolved = resolver.resolve_ref_target(*rid).unwrap_or(*rid);
+                            if image_obj_ids.contains(rid) || image_obj_ids.contains(&resolved) {
+                                Some(k.clone())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for k in rm_keys {
+                    xobjs.remove(&k);
+                }
+            }
+        }
+        for img_id in &image_obj_ids {
+            doc.objects.remove(img_id);
+        }
+    }
+
+    // Clean indirect `/Annots` arrays and explicitly remove stripped annotation objects (`F-43cf609043`)
+    if !stripped_annot_ids.is_empty() {
+        for annots_arr_id in &indirect_annots_array_ids {
+            if let Some(Object::Array(annots)) = doc.objects.get_mut(annots_arr_id) {
+                annots.retain(|item| match item {
+                    Object::Reference(rid) => {
+                        let resolved = resolver.resolve_ref_target(*rid).unwrap_or(*rid);
+                        !stripped_annot_ids.contains(rid) && !stripped_annot_ids.contains(&resolved)
+                    }
+                    _ => true,
+                });
+            }
+        }
+        for annot_id in &stripped_annot_ids {
+            doc.objects.remove(annot_id);
+        }
+    }
+
+    // 5. Prune unreachable objects (transitive reachability from trailer), strip unpacked /ObjStm,
     //    and strip incremental updates (`1010`)
     let has_incremental = count_pdf_eof(working) > 1 || doc.trailer.has(b"Prev");
     let (pruned, ref_depth_overflow) = prune_unreachable_objects(doc);
@@ -463,25 +1533,16 @@ fn protect_pdf_lopdf(
             "high",
             ProcessingResultCode::StructuralLimitExceeded,
         );
-        return (
-            collector.into_report(
-                CdrOutcome::Disallowed,
-                policy,
-                "pdf-cdr",
-                file_type,
-                original_filename,
-                safe_name.to_string(),
-                "application/pdf".to_string(),
-                original_bytes.len(),
-                0,
-                original_sha256,
-                String::new(),
-                detection_method,
-                started,
-                Vec::new(),
-                None,
-            ),
-            None,
+        return disallowed_pdf_result(
+            collector,
+            policy,
+            file_type,
+            original_filename,
+            safe_name,
+            original_bytes.len(),
+            original_sha256,
+            detection_method,
+            started,
         );
     }
     if !pruned.is_empty() || has_incremental {
@@ -503,55 +1564,45 @@ fn protect_pdf_lopdf(
         );
     }
 
-    if !collector.modified {
-        return (
-            collector.into_report(
-                CdrOutcome::Clean,
-                policy,
-                "pdf-cdr",
-                file_type,
-                original_filename,
-                safe_name.to_string(),
-                "application/pdf".to_string(),
-                original_bytes.len(),
-                original_bytes.len(),
-                original_sha256,
-                original_sha256.to_string(),
-                detection_method,
-                started,
-                Vec::new(),
-                None,
-            ),
-            Some(original_bytes.to_vec()),
-        );
-    }
-
-    // Clean stale incremental trailer keys before writing fresh single-xref PDF
+    // 6. ALWAYS rebuild, renumber, and cleanly re-serialize via `doc.save_to()` (fixes F-5312d7002e
+    //    and F-03122b8c66: never return raw unmodified `original_bytes`, and fail closed on save error).
     doc.trailer.remove(b"Prev");
     doc.trailer.remove(b"XRefStm");
     doc.renumber_objects();
 
     let mut out_cursor = Cursor::new(Vec::new());
-    if doc.save_to(&mut out_cursor).is_err() {
-        // Fallback if lopdf serialization fails on an unusual stream
-        return protect_pdf_lexical_fallback(
-            working,
-            original_bytes,
+    if let Err(err) = doc.save_to(&mut out_cursor) {
+        collector.record_issue(
+            1012,
+            "PDF-MALFORMED",
+            "pdf.structure",
+            safe_name,
+            format!("Failed to rebuild/serialize sanitized PDF (fail-closed): {err}"),
+            "high",
+            ProcessingResultCode::BlockedByCdr,
+        );
+        return disallowed_pdf_result(
+            collector,
+            policy,
             file_type,
             original_filename,
             safe_name,
+            original_bytes.len(),
             original_sha256,
             detection_method,
-            policy,
             started,
-            collector,
         );
     }
 
     let out_bytes = out_cursor.into_inner();
+    let outcome = if collector.modified {
+        CdrOutcome::Sanitised
+    } else {
+        CdrOutcome::Clean
+    };
     let sanitized_sha256 = sha256_hex(&out_bytes);
     let report = collector.into_report(
-        CdrOutcome::Sanitised,
+        outcome,
         policy,
         "pdf-cdr",
         file_type,
@@ -568,6 +1619,39 @@ fn protect_pdf_lopdf(
         None,
     );
     (report, Some(out_bytes))
+}
+
+fn collect_indirect_resource_targets(
+    dict: &Dictionary,
+    resolver: &PdfRefResolver,
+    xobject_dict_ids: &mut BTreeSet<ObjectId>,
+    annots_array_ids: &mut BTreeSet<ObjectId>,
+    depth: usize,
+) {
+    if depth > MAX_PDF_DEPTH {
+        return;
+    }
+    if let Ok(Object::Reference(rid)) = dict.get(b"XObject") {
+        if let Ok(target) = resolver.resolve_ref_target(*rid) {
+            xobject_dict_ids.insert(target);
+        }
+    }
+    if let Ok(Object::Reference(rid)) = dict.get(b"Annots") {
+        if let Ok(target) = resolver.resolve_ref_target(*rid) {
+            annots_array_ids.insert(target);
+        }
+    }
+    for (_, val) in dict.iter() {
+        if let Object::Dictionary(sub) = val {
+            collect_indirect_resource_targets(
+                sub,
+                resolver,
+                xobject_dict_ids,
+                annots_array_ids,
+                depth + 1,
+            );
+        }
+    }
 }
 
 fn object_dict(obj: &Object) -> Option<&Dictionary> {
@@ -663,21 +1747,34 @@ fn prune_unreachable_objects(doc: &mut Document) -> (Vec<ObjectId>, bool) {
     (to_remove, overflow)
 }
 
-fn is_name_eq(obj: Option<&Object>, expected: &[u8]) -> bool {
-    matches!(obj, Some(Object::Name(n)) if n.as_slice() == expected)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn sanitize_lopdf_object(
     obj: &mut Object,
     loc: &str,
     policy: &CdrPolicy,
+    resolver: &PdfRefResolver,
     image_obj_ids: &BTreeSet<ObjectId>,
     strip_images: bool,
     stripped_annot_ids: &BTreeSet<ObjectId>,
     depth: usize,
+    started: Instant,
+    step_counter: &mut usize,
     collector: &mut ReportCollector,
 ) {
+    *step_counter = step_counter.saturating_add(1);
+    if (*step_counter).is_multiple_of(1024) && is_timed_out(started, policy) {
+        collector.record_issue(
+            9005,
+            "SYS-TIMEOUT",
+            "sys.limits",
+            loc,
+            format!("PDF CDR exceeded {}s timeout", policy.sys.timeout_secs),
+            "high",
+            ProcessingResultCode::TimeoutExceeded,
+        );
+        return;
+    }
+
     if depth > MAX_PDF_DEPTH {
         collector.record_issue(
             1013,
@@ -696,10 +1793,13 @@ fn sanitize_lopdf_object(
                 dict,
                 loc,
                 policy,
+                resolver,
                 image_obj_ids,
                 strip_images,
                 stripped_annot_ids,
                 depth + 1,
+                started,
+                step_counter,
                 collector,
             );
         }
@@ -711,12 +1811,13 @@ fn sanitize_lopdf_object(
                 b"FDecodeParms".as_slice(),
             ] {
                 if stream.dict.has(key)
-                    && collector.apply(
+                    && pdf_apply(
+                        collector,
                         policy.pdf.embedded_files,
                         1004,
                         "PDF-EXTSTREAM",
                         "pdf.embedded_files",
-                        format!("{loc}/{}", String::from_utf8_lossy(key)),
+                        join_pdf_loc(loc, key),
                         format!(
                             "External PDF stream reference (/{})",
                             String::from_utf8_lossy(key)
@@ -731,34 +1832,56 @@ fn sanitize_lopdf_object(
                 &mut stream.dict,
                 loc,
                 policy,
+                resolver,
                 image_obj_ids,
                 strip_images,
                 stripped_annot_ids,
                 depth + 1,
+                started,
+                step_counter,
                 collector,
             );
         }
         Object::Array(arr) => {
             if arr.len() > MAX_PDF_DICT_OR_ARRAY_LEN {
-                let _ = collector.apply(
+                let act_san = pdf_apply(
+                    collector,
                     policy.pdf.value_outside_reasonable_limits,
                     1013,
                     "PDF-LIMIT",
                     "pdf.value_outside_reasonable_limits",
-                    loc,
+                    loc.to_string(),
                     format!("PDF array length ({}) exceeds safety limit", arr.len()),
-                    "medium",
+                    "high",
                 );
+                if act_san || collector.disallowed {
+                    collector.record_issue(
+                        1013,
+                        "PDF-LIMIT",
+                        "pdf.value_outside_reasonable_limits",
+                        loc,
+                        format!(
+                            "Blocked oversized PDF array ({} entries > {MAX_PDF_DICT_OR_ARRAY_LEN})",
+                            arr.len()
+                        ),
+                        "high",
+                        ProcessingResultCode::StructuralLimitExceeded,
+                    );
+                    return;
+                }
             }
             for item in arr.iter_mut() {
                 sanitize_lopdf_object(
                     item,
                     loc,
                     policy,
+                    resolver,
                     image_obj_ids,
                     strip_images,
                     stripped_annot_ids,
                     depth + 1,
+                    started,
+                    step_counter,
                     collector,
                 );
                 if collector.disallowed {
@@ -775,12 +1898,29 @@ fn sanitize_lopdf_dict(
     dict: &mut Dictionary,
     loc: &str,
     policy: &CdrPolicy,
+    resolver: &PdfRefResolver,
     image_obj_ids: &BTreeSet<ObjectId>,
     strip_images: bool,
     stripped_annot_ids: &BTreeSet<ObjectId>,
     depth: usize,
+    started: Instant,
+    step_counter: &mut usize,
     collector: &mut ReportCollector,
 ) {
+    *step_counter = step_counter.saturating_add(1);
+    if (*step_counter).is_multiple_of(1024) && is_timed_out(started, policy) {
+        collector.record_issue(
+            9005,
+            "SYS-TIMEOUT",
+            "sys.limits",
+            loc,
+            format!("PDF CDR exceeded {}s timeout", policy.sys.timeout_secs),
+            "high",
+            ProcessingResultCode::TimeoutExceeded,
+        );
+        return;
+    }
+
     if depth > MAX_PDF_DEPTH {
         collector.record_issue(
             1013,
@@ -794,31 +1934,49 @@ fn sanitize_lopdf_dict(
         return;
     }
     if dict.len() > MAX_PDF_DICT_OR_ARRAY_LEN {
-        let _ = collector.apply(
+        let act_san = pdf_apply(
+            collector,
             policy.pdf.value_outside_reasonable_limits,
             1013,
             "PDF-LIMIT",
             "pdf.value_outside_reasonable_limits",
-            loc,
+            loc.to_string(),
             format!("PDF dictionary size ({}) exceeds safety limit", dict.len()),
-            "medium",
+            "high",
         );
+        if act_san || collector.disallowed {
+            collector.record_issue(
+                1013,
+                "PDF-LIMIT",
+                "pdf.value_outside_reasonable_limits",
+                loc,
+                format!(
+                    "Blocked oversized PDF dictionary ({} keys > {MAX_PDF_DICT_OR_ARRAY_LEN})",
+                    dict.len()
+                ),
+                "high",
+                ProcessingResultCode::StructuralLimitExceeded,
+            );
+            return;
+        }
     }
 
-    // First recurse into all child values so nested constructs (e.g. /OpenAction << /S /JavaScript /JS ... >>)
-    // are ALWAYS inspected against their specific policies before any parent key is dropped!
+    // First recurse into all child values using bounded `join_pdf_loc` (fixes F-c724f1e522)
     let keys: Vec<Vec<u8>> = dict.iter().map(|(k, _)| k.clone()).collect();
     for k in &keys {
         if let Ok(val) = dict.get_mut(k) {
-            let child_loc = format!("{loc}/{}", String::from_utf8_lossy(k));
+            let child_loc = join_pdf_loc(loc, k);
             sanitize_lopdf_object(
                 val,
                 &child_loc,
                 policy,
+                resolver,
                 image_obj_ids,
                 strip_images,
                 stripped_annot_ids,
                 depth + 1,
+                started,
+                step_counter,
                 collector,
             );
             if collector.disallowed {
@@ -827,91 +1985,132 @@ fn sanitize_lopdf_dict(
         }
     }
 
+    // Helper: fail closed on cyclic/dangling indirect references on security-relevant keys
+    let resolved_type = match resolver.resolve_name(dict.get(b"Type").ok()) {
+        ResolvedName::Name(n) => Some(n.to_vec()),
+        ResolvedName::NotAName => None,
+        ResolvedName::CyclicOrTooDeep | ResolvedName::Dangling => {
+            collector.record_issue(
+                1012,
+                "PDF-MALFORMED",
+                "pdf.structure",
+                join_pdf_loc(loc, b"Type"),
+                "Cyclic or dangling indirect /Type reference in PDF dictionary",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return;
+        }
+    };
+    let resolved_ft = match resolver.resolve_name(dict.get(b"FT").ok()) {
+        ResolvedName::Name(n) => Some(n.to_vec()),
+        ResolvedName::NotAName => None,
+        ResolvedName::CyclicOrTooDeep | ResolvedName::Dangling => {
+            collector.record_issue(
+                1012,
+                "PDF-MALFORMED",
+                "pdf.structure",
+                join_pdf_loc(loc, b"FT"),
+                "Cyclic or dangling indirect /FT reference in PDF dictionary",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return;
+        }
+    };
+
     // Check if this dictionary is a Digital Signature object or signature field (`1008`)
-    let is_sig_dict = is_name_eq(dict.get(b"Type").ok(), b"Sig")
-        || is_name_eq(dict.get(b"FT").ok(), b"Sig")
+    let is_sig_dict = resolved_type.as_deref() == Some(b"Sig")
+        || resolved_ft.as_deref() == Some(b"Sig")
         || dict.has(b"ByteRange");
-    if is_sig_dict {
-        // Honor AcroForm + Signature matrix:
-        // - If digital_signatures == Disallow -> Disallow
-        // - If digital_signatures == Sanitise -> strip crypto fields (/ByteRange, /Contents, /Cert, /V, /FT, /SubFilter)
-        //   while keeping visual appearance (/AP) flattened on page!
-        // - If digital_signatures == Allow -> keep signature bytes (logged in allowed_items)
-        if collector.apply(
+    if is_sig_dict
+        && pdf_apply(
+            collector,
             policy.pdf.digital_signatures,
             1008,
             "PDF-SIG",
             "pdf.digital_signatures",
-            loc,
+            loc.to_string(),
             "PDF digital signature (/Sig or /ByteRange)",
             "low",
-        ) {
-            dict.remove(b"ByteRange");
-            dict.remove(b"Contents");
-            dict.remove(b"Cert");
-            dict.remove(b"SubFilter");
-            dict.remove(b"Filter");
-            if is_name_eq(dict.get(b"FT").ok(), b"Sig") {
-                dict.remove(b"FT");
-                dict.remove(b"V");
-            }
-            if is_name_eq(dict.get(b"Type").ok(), b"Sig") {
-                dict.remove(b"Type");
-            }
+        )
+    {
+        dict.remove(b"ByteRange");
+        dict.remove(b"Contents");
+        dict.remove(b"Cert");
+        dict.remove(b"SubFilter");
+        dict.remove(b"Filter");
+        if resolved_ft.as_deref() == Some(b"Sig") {
+            dict.remove(b"FT");
+            dict.remove(b"V");
+        }
+        if resolved_type.as_deref() == Some(b"Sig") {
+            dict.remove(b"Type");
         }
     }
 
-    // Check /S action subtype on this dictionary
-    let action_subtype = match dict.get(b"S") {
-        Ok(Object::Name(n)) => Some(n.clone()),
-        _ => None,
+    // Check /S action subtype on this dictionary (dereferencing indirect references — fixes F-43cf609043)
+    let action_subtype = match resolver.resolve_name(dict.get(b"S").ok()) {
+        ResolvedName::Name(n) => Some(n.to_vec()),
+        ResolvedName::NotAName => None,
+        ResolvedName::CyclicOrTooDeep | ResolvedName::Dangling => {
+            collector.record_issue(
+                1012,
+                "PDF-MALFORMED",
+                "pdf.structure",
+                join_pdf_loc(loc, b"S"),
+                "Cyclic or dangling indirect /S action reference in PDF dictionary",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return;
+        }
     };
-    let mut neutralized_action_dict = false;
     if let Some(ref s) = action_subtype {
         match s.as_slice() {
             b"JavaScript" => {
-                if collector.apply(
+                if pdf_apply(
+                    collector,
                     policy.pdf.javascript,
                     1001,
                     "PDF-JS",
                     "pdf.javascript",
-                    format!("{loc}/JavaScript"),
+                    join_pdf_loc(loc, b"JavaScript"),
                     "PDF JavaScript action (/S /JavaScript)",
                     "high",
                 ) {
                     dict.remove(b"S");
                     dict.remove(b"JS");
-                    neutralized_action_dict = true;
                 }
             }
             b"URI" => {
-                if collector.apply(
+                if pdf_apply(
+                    collector,
                     policy.pdf.external_links,
                     1005,
                     "PDF-URI",
                     "pdf.external_links",
-                    format!("{loc}/URI"),
+                    join_pdf_loc(loc, b"URI"),
                     "PDF external URI action (/S /URI)",
                     "medium",
                 ) {
                     dict.remove(b"S");
                     dict.remove(b"URI");
-                    neutralized_action_dict = true;
                 }
             }
             b"GoTo" => {
-                if collector.apply(
+                if pdf_apply(
+                    collector,
                     policy.pdf.internal_hyperlinks,
                     1006,
                     "PDF-GOTO",
                     "pdf.internal_hyperlinks",
-                    format!("{loc}/GoTo"),
+                    join_pdf_loc(loc, b"GoTo"),
                     "PDF internal GoTo hyperlink action (/S /GoTo)",
                     "medium",
                 ) {
                     dict.remove(b"S");
                     dict.remove(b"D");
-                    neutralized_action_dict = true;
                 }
             }
             b"Launch" | b"SubmitForm" | b"ImportData" | b"GoToR" | b"GoToE" | b"RichMedia"
@@ -925,12 +2124,13 @@ fn sanitize_lopdf_dict(
                 } else {
                     "PDF-ACTION"
                 };
-                if collector.apply(
+                if pdf_apply(
+                    collector,
                     policy.pdf.actions,
                     1002,
                     code,
                     "pdf.actions",
-                    format!("{loc}/{s_name}"),
+                    join_pdf_loc(loc, s),
                     format!("PDF active action (/S /{s_name})"),
                     "high",
                 ) {
@@ -941,63 +2141,79 @@ fn sanitize_lopdf_dict(
                     dict.remove(b"Mac");
                     dict.remove(b"TA");
                     dict.remove(b"CMD");
-                    neutralized_action_dict = true;
+                    dict.remove(b"D");
+                    dict.remove(b"N");
+                    dict.remove(b"T");
+                    dict.remove(b"R");
                 }
             }
             _ => {}
         }
     }
 
-    // Dangerous annotation / media subtypes (/Subtype /RichMedia, /Screen, /Movie, /Sound, /3D)
-    let dangerous_subtype = match dict.get(b"Subtype") {
-        Ok(Object::Name(n))
-            if matches!(
-                n.as_slice(),
-                b"RichMedia" | b"Screen" | b"Movie" | b"Sound" | b"3D"
-            ) =>
-        {
-            Some(n.clone())
+    // Resolve /Subtype (including indirect object references — fixes F-43cf609043)
+    let resolved_subtype = match resolver.resolve_name(dict.get(b"Subtype").ok()) {
+        ResolvedName::Name(n) => Some(n.to_vec()),
+        ResolvedName::NotAName => None,
+        ResolvedName::CyclicOrTooDeep | ResolvedName::Dangling => {
+            collector.record_issue(
+                1012,
+                "PDF-MALFORMED",
+                "pdf.structure",
+                join_pdf_loc(loc, b"Subtype"),
+                "Cyclic or dangling indirect /Subtype reference in PDF dictionary",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return;
         }
-        _ => None,
     };
-    if let Some(sub) = dangerous_subtype {
-        let sub_name = String::from_utf8_lossy(&sub);
-        let code = if matches!(sub.as_slice(), b"RichMedia" | b"3D") {
-            "PDF-RICHMEDIA"
-        } else {
-            "PDF-ACTION"
-        };
-        if collector.apply(
-            policy.pdf.actions,
-            1002,
-            code,
-            "pdf.actions",
-            format!("{loc}/Subtype/{sub_name}"),
-            format!("PDF active multimedia/3D annotation (/Subtype /{sub_name})"),
-            "high",
+
+    if let Some(ref sub) = resolved_subtype {
+        if matches!(
+            sub.as_slice(),
+            b"RichMedia" | b"Screen" | b"Movie" | b"Sound" | b"3D"
         ) {
-            dict.remove(b"Subtype");
-            dict.remove(b"RichMediaContent");
-            dict.remove(b"RichMediaSettings");
-            dict.remove(b"OnInstantiate");
-            dict.remove(b"3DD");
-            dict.remove(b"3DA");
-            dict.remove(b"A");
-            dict.remove(b"Rendition");
-            dict.remove(b"Movie");
-            dict.remove(b"Sound");
-            dict.remove(b"F");
+            let sub_name = String::from_utf8_lossy(sub);
+            let code = if matches!(sub.as_slice(), b"RichMedia" | b"3D") {
+                "PDF-RICHMEDIA"
+            } else {
+                "PDF-ACTION"
+            };
+            if pdf_apply(
+                collector,
+                policy.pdf.actions,
+                1002,
+                code,
+                "pdf.actions",
+                join_pdf_loc(loc, sub),
+                format!("PDF active multimedia/3D annotation (/Subtype /{sub_name})"),
+                "high",
+            ) {
+                dict.remove(b"Subtype");
+                dict.remove(b"RichMediaContent");
+                dict.remove(b"RichMediaSettings");
+                dict.remove(b"OnInstantiate");
+                dict.remove(b"3DD");
+                dict.remove(b"3DA");
+                dict.remove(b"A");
+                dict.remove(b"Rendition");
+                dict.remove(b"Movie");
+                dict.remove(b"Sound");
+                dict.remove(b"F");
+            }
         }
     }
 
     // If /JS or /JavaScript still present as keys (e.g. /Names << /JavaScript ... >>)
     if dict.has(b"JS")
-        && collector.apply(
+        && pdf_apply(
+            collector,
             policy.pdf.javascript,
             1001,
             "PDF-JS",
             "pdf.javascript",
-            format!("{loc}/JS"),
+            join_pdf_loc(loc, b"JS"),
             "Embedded PDF /JS script payload",
             "high",
         )
@@ -1005,12 +2221,13 @@ fn sanitize_lopdf_dict(
         dict.remove(b"JS");
     }
     if dict.has(b"JavaScript")
-        && collector.apply(
+        && pdf_apply(
+            collector,
             policy.pdf.javascript,
             1001,
             "PDF-JS",
             "pdf.javascript",
-            format!("{loc}/JavaScript"),
+            join_pdf_loc(loc, b"JavaScript"),
             "PDF /JavaScript name tree or action dictionary",
             "high",
         )
@@ -1092,12 +2309,13 @@ fn sanitize_lopdf_dict(
         (b"GoToE".as_slice(), "PDF-ACTION", "Embedded /GoToE action"),
     ] {
         if dict.has(key)
-            && collector.apply(
+            && pdf_apply(
+                collector,
                 policy.pdf.actions,
                 1002,
                 code,
                 "pdf.actions",
-                format!("{loc}/{}", String::from_utf8_lossy(key)),
+                join_pdf_loc(loc, key),
                 desc,
                 "high",
             )
@@ -1115,12 +2333,13 @@ fn sanitize_lopdf_dict(
 
     // AcroForm & XFA (`1003`)
     if dict.has(b"XFA")
-        && collector.apply(
+        && pdf_apply(
+            collector,
             policy.pdf.acroform,
             1003,
             "PDF-XFA",
             "pdf.acroform",
-            format!("{loc}/XFA"),
+            join_pdf_loc(loc, b"XFA"),
             "Dynamic /XFA XML form payload",
             "high",
         )
@@ -1128,12 +2347,13 @@ fn sanitize_lopdf_dict(
         dict.remove(b"XFA");
     }
     if dict.has(b"AcroForm")
-        && collector.apply(
+        && pdf_apply(
+            collector,
             policy.pdf.acroform,
             1003,
             "PDF-ACROFORM",
             "pdf.acroform",
-            format!("{loc}/AcroForm"),
+            join_pdf_loc(loc, b"AcroForm"),
             "Interactive /AcroForm dictionary",
             "high",
         )
@@ -1152,7 +2372,8 @@ fn sanitize_lopdf_dict(
         b"FDecodeParms".as_slice(),
     ] {
         if dict.has(key)
-            && collector.apply(
+            && pdf_apply(
+                collector,
                 policy.pdf.embedded_files,
                 1004,
                 if matches!(key, b"FFilter" | b"FDecodeParms") {
@@ -1161,7 +2382,7 @@ fn sanitize_lopdf_dict(
                     "PDF-EMBEDDED"
                 },
                 "pdf.embedded_files",
-                format!("{loc}/{}", String::from_utf8_lossy(key)),
+                join_pdf_loc(loc, key),
                 format!(
                     "PDF embedded file / external stream structure (/{})",
                     String::from_utf8_lossy(key)
@@ -1172,13 +2393,14 @@ fn sanitize_lopdf_dict(
             dict.remove(key);
         }
     }
-    if is_name_eq(dict.get(b"Subtype").ok(), b"FileAttachment")
-        && collector.apply(
+    if resolved_subtype.as_deref() == Some(b"FileAttachment")
+        && pdf_apply(
+            collector,
             policy.pdf.embedded_files,
             1004,
             "PDF-EMBEDDED",
             "pdf.embedded_files",
-            format!("{loc}/FileAttachment"),
+            join_pdf_loc(loc, b"FileAttachment"),
             "PDF /FileAttachment annotation",
             "high",
         )
@@ -1189,12 +2411,13 @@ fn sanitize_lopdf_dict(
 
     // External URI key (`1005`) if still present without /S
     if dict.has(b"URI")
-        && collector.apply(
+        && pdf_apply(
+            collector,
             policy.pdf.external_links,
             1005,
             "PDF-URI",
             "pdf.external_links",
-            format!("{loc}/URI"),
+            join_pdf_loc(loc, b"URI"),
             "PDF external /URI entry",
             "medium",
         )
@@ -1203,14 +2426,15 @@ fn sanitize_lopdf_dict(
     }
 
     // Internal Link /Dest (`1006`)
-    if is_name_eq(dict.get(b"Subtype").ok(), b"Link")
+    if resolved_subtype.as_deref() == Some(b"Link")
         && dict.has(b"Dest")
-        && collector.apply(
+        && pdf_apply(
+            collector,
             policy.pdf.internal_hyperlinks,
             1006,
             "PDF-GOTO",
             "pdf.internal_hyperlinks",
-            format!("{loc}/Dest"),
+            join_pdf_loc(loc, b"Dest"),
             "PDF internal Link /Dest hyperlink",
             "medium",
         )
@@ -1220,12 +2444,13 @@ fn sanitize_lopdf_dict(
 
     // XMP /Metadata stream (`1007`)
     if dict.has(b"Metadata")
-        && collector.apply(
+        && pdf_apply(
+            collector,
             policy.pdf.metadata,
             1007,
             "PDF-META",
             "pdf.metadata",
-            format!("{loc}/Metadata"),
+            join_pdf_loc(loc, b"Metadata"),
             "PDF XMP /Metadata stream reference",
             "medium",
         )
@@ -1233,13 +2458,20 @@ fn sanitize_lopdf_dict(
         dict.remove(b"Metadata");
     }
 
-    // Strip /XObject references to image streams when `embedded_images == Sanitise`
+    // Strip inline /XObject references to image streams when `embedded_images == Sanitise`
     if strip_images {
         if let Ok(Object::Dictionary(xobjs)) = dict.get_mut(b"XObject") {
             let rm_keys: Vec<Vec<u8>> = xobjs
                 .iter()
                 .filter_map(|(k, v)| match v {
-                    Object::Reference(rid) if image_obj_ids.contains(rid) => Some(k.clone()),
+                    Object::Reference(rid) => {
+                        let resolved = resolver.resolve_ref_target(*rid).unwrap_or(*rid);
+                        if image_obj_ids.contains(rid) || image_obj_ids.contains(&resolved) {
+                            Some(k.clone())
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1249,11 +2481,14 @@ fn sanitize_lopdf_dict(
         }
     }
 
-    // Clean references to stripped FileAttachment annotations from /Annots array
+    // Clean inline references to stripped FileAttachment / RichMedia annotations from /Annots array
     if !stripped_annot_ids.is_empty() {
         if let Ok(Object::Array(annots)) = dict.get_mut(b"Annots") {
             annots.retain(|item| match item {
-                Object::Reference(rid) => !stripped_annot_ids.contains(rid),
+                Object::Reference(rid) => {
+                    let resolved = resolver.resolve_ref_target(*rid).unwrap_or(*rid);
+                    !stripped_annot_ids.contains(rid) && !stripped_annot_ids.contains(&resolved)
+                }
                 _ => true,
             });
         }
@@ -1265,961 +2500,4 @@ fn sanitize_lopdf_dict(
             dict.remove(b"Names");
         }
     }
-
-    let _ = neutralized_action_dict;
-}
-
-// ============================================================================
-// Malformed PDF Lexical Structural Fallback (`1012` when `lopdf` cannot parse)
-// ============================================================================
-
-#[derive(Debug, Clone, Copy)]
-enum PdfRuleKind {
-    JavaScript,
-    Actions,
-    AcroForm,
-    EmbeddedFiles,
-    ExternalLinks,
-    InternalHyperlinks,
-    Metadata,
-    DigitalSignatures,
-}
-
-impl PdfRuleKind {
-    fn action(self, policy: &CdrPolicy) -> PolicyAction {
-        match self {
-            Self::JavaScript => policy.pdf.javascript,
-            Self::Actions => policy.pdf.actions,
-            Self::AcroForm => policy.pdf.acroform,
-            Self::EmbeddedFiles => policy.pdf.embedded_files,
-            Self::ExternalLinks => policy.pdf.external_links,
-            Self::InternalHyperlinks => policy.pdf.internal_hyperlinks,
-            Self::Metadata => policy.pdf.metadata,
-            Self::DigitalSignatures => policy.pdf.digital_signatures,
-        }
-    }
-
-    const fn item_id(self) -> u32 {
-        match self {
-            Self::JavaScript => 1001,
-            Self::Actions => 1002,
-            Self::AcroForm => 1003,
-            Self::EmbeddedFiles => 1004,
-            Self::ExternalLinks => 1005,
-            Self::InternalHyperlinks => 1006,
-            Self::Metadata => 1007,
-            Self::DigitalSignatures => 1008,
-        }
-    }
-
-    const fn category(self) -> &'static str {
-        match self {
-            Self::JavaScript => "pdf.javascript",
-            Self::Actions => "pdf.actions",
-            Self::AcroForm => "pdf.acroform",
-            Self::EmbeddedFiles => "pdf.embedded_files",
-            Self::ExternalLinks => "pdf.external_links",
-            Self::InternalHyperlinks => "pdf.internal_hyperlinks",
-            Self::Metadata => "pdf.metadata",
-            Self::DigitalSignatures => "pdf.digital_signatures",
-        }
-    }
-
-    const fn risk_level(self) -> &'static str {
-        match self {
-            Self::JavaScript | Self::Actions | Self::EmbeddedFiles => "high",
-            Self::AcroForm | Self::ExternalLinks | Self::InternalHyperlinks | Self::Metadata => {
-                "medium"
-            }
-            Self::DigitalSignatures => "low",
-        }
-    }
-}
-
-struct PdfTokenDef {
-    name: &'static str,
-    code: &'static str,
-    description: &'static str,
-    rule: PdfRuleKind,
-}
-
-const TRACKED_PDF_NAMES: &[PdfTokenDef] = &[
-    PdfTokenDef {
-        name: "JavaScript",
-        code: "PDF-JS",
-        description: "JavaScript action or dictionary",
-        rule: PdfRuleKind::JavaScript,
-    },
-    PdfTokenDef {
-        name: "JS",
-        code: "PDF-JS",
-        description: "Embedded JavaScript payload",
-        rule: PdfRuleKind::JavaScript,
-    },
-    PdfTokenDef {
-        name: "OpenAction",
-        code: "PDF-OPENACTION",
-        description: "Automatic OpenAction trigger",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "AA",
-        code: "PDF-AA",
-        description: "Additional-Actions automatic trigger",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "Launch",
-        code: "PDF-LAUNCH",
-        description: "External command / application Launch action",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "SubmitForm",
-        code: "PDF-ACTION",
-        description: "Remote SubmitForm exfiltration action",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "GoToR",
-        code: "PDF-ACTION",
-        description: "Remote GoToR cross-document action",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "GoToE",
-        code: "PDF-ACTION",
-        description: "Embedded GoToE target action",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "ImportData",
-        code: "PDF-ACTION",
-        description: "External ImportData action",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "AcroForm",
-        code: "PDF-ACROFORM",
-        description: "Interactive AcroForm dictionary",
-        rule: PdfRuleKind::AcroForm,
-    },
-    PdfTokenDef {
-        name: "XFA",
-        code: "PDF-XFA",
-        description: "Dynamic XFA XML form script",
-        rule: PdfRuleKind::AcroForm,
-    },
-    PdfTokenDef {
-        name: "RichMedia",
-        code: "PDF-RICHMEDIA",
-        description: "RichMedia / Flash embedded annotation",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "RichMediaContent",
-        code: "PDF-RICHMEDIA",
-        description: "RichMediaContent embedded payload",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "RichMediaSettings",
-        code: "PDF-RICHMEDIA",
-        description: "RichMediaSettings configuration",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "OnInstantiate",
-        code: "PDF-RICHMEDIA",
-        description: "OnInstantiate 3D/RichMedia trigger",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "RichMediaExecute",
-        code: "PDF-RICHMEDIA",
-        description: "RichMediaExecute action",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "Screen",
-        code: "PDF-ACTION",
-        description: "Screen multimedia annotation",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "Movie",
-        code: "PDF-ACTION",
-        description: "Movie multimedia annotation",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "Sound",
-        code: "PDF-ACTION",
-        description: "Sound multimedia annotation",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "3D",
-        code: "PDF-RICHMEDIA",
-        description: "3D annotation subtype",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "3DD",
-        code: "PDF-RICHMEDIA",
-        description: "3DD embedded 3D stream",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "3DA",
-        code: "PDF-RICHMEDIA",
-        description: "3DA 3D activation dictionary",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "Hide",
-        code: "PDF-ACTION",
-        description: "PDF Hide action",
-        rule: PdfRuleKind::Actions,
-    },
-    PdfTokenDef {
-        name: "EmbeddedFile",
-        code: "PDF-EMBEDDED",
-        description: "Embedded file stream",
-        rule: PdfRuleKind::EmbeddedFiles,
-    },
-    PdfTokenDef {
-        name: "EmbeddedFiles",
-        code: "PDF-EMBEDDED",
-        description: "Embedded files name tree",
-        rule: PdfRuleKind::EmbeddedFiles,
-    },
-    PdfTokenDef {
-        name: "Collection",
-        code: "PDF-EMBEDDED",
-        description: "PDF Portfolio / Collection embedded container",
-        rule: PdfRuleKind::EmbeddedFiles,
-    },
-    PdfTokenDef {
-        name: "AF",
-        code: "PDF-EMBEDDED",
-        description: "PDF 2.0 Associated Files array",
-        rule: PdfRuleKind::EmbeddedFiles,
-    },
-    PdfTokenDef {
-        name: "FFilter",
-        code: "PDF-EXTSTREAM",
-        description: "External stream /FFilter specification",
-        rule: PdfRuleKind::EmbeddedFiles,
-    },
-    PdfTokenDef {
-        name: "FDecodeParms",
-        code: "PDF-EXTSTREAM",
-        description: "External stream /FDecodeParms specification",
-        rule: PdfRuleKind::EmbeddedFiles,
-    },
-    PdfTokenDef {
-        name: "URI",
-        code: "PDF-URI",
-        description: "External URI hyperlink action",
-        rule: PdfRuleKind::ExternalLinks,
-    },
-    PdfTokenDef {
-        name: "GoTo",
-        code: "PDF-GOTO",
-        description: "Internal GoTo hyperlink action",
-        rule: PdfRuleKind::InternalHyperlinks,
-    },
-    PdfTokenDef {
-        name: "Info",
-        code: "PDF-META",
-        description: "PDF document information metadata dictionary",
-        rule: PdfRuleKind::Metadata,
-    },
-    PdfTokenDef {
-        name: "Metadata",
-        code: "PDF-META",
-        description: "PDF XMP metadata stream reference",
-        rule: PdfRuleKind::Metadata,
-    },
-    PdfTokenDef {
-        name: "ByteRange",
-        code: "PDF-SIG",
-        description: "PDF digital signature ByteRange",
-        rule: PdfRuleKind::DigitalSignatures,
-    },
-];
-
-fn is_pdf_whitespace(b: u8) -> bool {
-    matches!(b, 0x00 | 0x09 | 0x0A | 0x0C | 0x0D | 0x20)
-}
-
-fn is_pdf_delimiter(b: u8) -> bool {
-    matches!(
-        b,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn decode_pdf_name_bytes(raw: &[u8]) -> (Vec<u8>, bool) {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut decoded_any = false;
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] == b'#' && i + 2 < raw.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2])) {
-                let ch = (hi << 4) | lo;
-                if (0x21..=0x7E).contains(&ch) && !is_pdf_delimiter(ch) {
-                    out.push(ch);
-                    decoded_any = true;
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(raw[i]);
-        i += 1;
-    }
-    (out, decoded_any)
-}
-
-fn match_tracked_pdf_name(decoded: &[u8]) -> Option<&'static PdfTokenDef> {
-    TRACKED_PDF_NAMES
-        .iter()
-        .find(|&def| decoded == def.name.as_bytes())
-}
-
-fn split_pdf_segments(data: &[u8]) -> Vec<(bool, &[u8])> {
-    let mut segments = Vec::new();
-    let mut pos = 0usize;
-
-    while pos < data.len() {
-        let mut found_stream = None;
-        let mut scan = pos;
-        let mut last_non_ws_was_dict_end = false;
-
-        while scan < data.len() {
-            let b = data[scan];
-            // Skip PDF comments (`%...\n`) so `% stream\n` cannot spoof a binary stream start
-            if b == b'%' {
-                while scan < data.len() && data[scan] != b'\n' && data[scan] != b'\r' {
-                    scan += 1;
-                }
-                continue;
-            }
-            // Skip PDF literal strings (`(...)`) so `(stream\n)` cannot spoof a binary stream start
-            if b == b'(' {
-                scan = skip_pdf_literal_string(data, scan);
-                last_non_ws_was_dict_end = false;
-                continue;
-            }
-            if is_pdf_whitespace(b) {
-                scan += 1;
-                continue;
-            }
-            if scan + 1 < data.len() && &data[scan..scan + 2] == b">>" {
-                last_non_ws_was_dict_end = true;
-                scan += 2;
-                continue;
-            }
-            if last_non_ws_was_dict_end
-                && scan + 6 <= data.len()
-                && &data[scan..scan + 6] == b"stream"
-            {
-                let after = scan + 6;
-                let eol_len = if after + 1 < data.len() && &data[after..after + 2] == b"\r\n" {
-                    Some(2)
-                } else if after < data.len() && data[after] == b'\n' {
-                    Some(1)
-                } else {
-                    None
-                };
-                if let Some(el) = eol_len {
-                    found_stream = Some((scan, after + el));
-                    break;
-                }
-            }
-            last_non_ws_was_dict_end = false;
-            scan += 1;
-        }
-
-        let Some((_kw_start, stream_body_start)) = found_stream else {
-            segments.push((false, &data[pos..]));
-            break;
-        };
-
-        let endstream_rel = data[stream_body_start..]
-            .windows(9)
-            .position(|w| w == b"endstream");
-
-        let Some(rel) = endstream_rel else {
-            segments.push((false, &data[pos..]));
-            break;
-        };
-
-        let stream_end = stream_body_start + rel;
-        segments.push((false, &data[pos..stream_body_start]));
-        segments.push((true, &data[stream_body_start..stream_end]));
-        pos = stream_end;
-    }
-
-    segments
-}
-
-fn normalize_pdf_hex_names(seg: &[u8], collector: &mut ReportCollector) -> (Vec<u8>, bool) {
-    let mut out = Vec::with_capacity(seg.len());
-    let mut modified = false;
-    let mut i = 0;
-
-    while i < seg.len() {
-        if seg[i] == b'%' {
-            while i < seg.len() && seg[i] != b'\n' && seg[i] != b'\r' {
-                out.push(seg[i]);
-                i += 1;
-            }
-            continue;
-        }
-        if seg[i] == b'(' {
-            let end = skip_pdf_literal_string(seg, i);
-            out.extend_from_slice(&seg[i..end]);
-            i = end;
-            continue;
-        }
-        if seg[i] == b'/' {
-            let name_start = i + 1;
-            let mut j = name_start;
-            while j < seg.len() && !is_pdf_whitespace(seg[j]) && !is_pdf_delimiter(seg[j]) {
-                j += 1;
-            }
-            let raw_name = &seg[name_start..j];
-            let (decoded, had_hex) = decode_pdf_name_bytes(raw_name);
-            if had_hex && match_tracked_pdf_name(&decoded).is_some() {
-                modified = true;
-                let raw_s = String::from_utf8_lossy(raw_name);
-                let dec_s = String::from_utf8_lossy(&decoded);
-                collector.record_remedy(
-                    1012,
-                    "PDF-HEXNAME",
-                    "pdf.obfuscation",
-                    "pdf/name",
-                    format!("Normalized hex-obfuscated PDF name /{raw_s} -> /{dec_s}"),
-                    "high",
-                );
-                out.push(b'/');
-                out.extend_from_slice(&decoded);
-            } else {
-                out.extend_from_slice(&seg[i..j]);
-            }
-            i = j;
-            continue;
-        }
-        out.push(seg[i]);
-        i += 1;
-    }
-
-    (out, modified)
-}
-
-fn skip_pdf_literal_string(data: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    let mut depth = 1usize;
-    while i < data.len() && depth > 0 {
-        match data[i] {
-            b'\\' => {
-                i += 2;
-                continue;
-            }
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    i.min(data.len())
-}
-
-fn skip_pdf_ws_and_comments(data: &[u8], mut i: usize) -> usize {
-    while i < data.len() {
-        if is_pdf_whitespace(data[i]) {
-            i += 1;
-        } else if data[i] == b'%' {
-            while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
-                i += 1;
-            }
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-fn skip_pdf_value(data: &[u8], start: usize) -> usize {
-    let i = skip_pdf_ws_and_comments(data, start);
-    if i >= data.len() {
-        return i;
-    }
-
-    if (i + 1 < data.len() && &data[i..i + 2] == b">>") || data[i] == b']' {
-        return start;
-    }
-
-    if i + 1 < data.len() && &data[i..i + 2] == b"<<" {
-        let mut p = i + 2;
-        let mut depth = 1usize;
-        while p < data.len() && depth > 0 {
-            if data[p] == b'(' {
-                p = skip_pdf_literal_string(data, p);
-            } else if p + 1 < data.len() && &data[p..p + 2] == b"<<" {
-                depth += 1;
-                p += 2;
-            } else if p + 1 < data.len() && &data[p..p + 2] == b">>" {
-                depth -= 1;
-                p += 2;
-            } else {
-                p += 1;
-            }
-        }
-        return p;
-    }
-
-    if data[i] == b'<' {
-        let mut p = i + 1;
-        while p < data.len() && data[p] != b'>' {
-            p += 1;
-        }
-        return (p + 1).min(data.len());
-    }
-
-    if data[i] == b'(' {
-        return skip_pdf_literal_string(data, i);
-    }
-
-    if data[i] == b'[' {
-        let mut p = i + 1;
-        let mut depth = 1usize;
-        while p < data.len() && depth > 0 {
-            match data[p] {
-                b'(' => p = skip_pdf_literal_string(data, p),
-                b'[' => {
-                    depth += 1;
-                    p += 1;
-                }
-                b']' => {
-                    depth -= 1;
-                    p += 1;
-                }
-                _ => p += 1,
-            }
-        }
-        return p;
-    }
-
-    if data[i] == b'/' {
-        let mut p = i + 1;
-        while p < data.len() && !is_pdf_whitespace(data[p]) && !is_pdf_delimiter(data[p]) {
-            p += 1;
-        }
-        return p;
-    }
-
-    let mut p1 = i;
-    while p1 < data.len() && !is_pdf_whitespace(data[p1]) && !is_pdf_delimiter(data[p1]) {
-        p1 += 1;
-    }
-    let tok1 = &data[i..p1];
-    if tok1.iter().all(|b| b.is_ascii_digit()) && !tok1.is_empty() {
-        let s2 = skip_pdf_ws_and_comments(data, p1);
-        let mut p2 = s2;
-        while p2 < data.len() && !is_pdf_whitespace(data[p2]) && !is_pdf_delimiter(data[p2]) {
-            p2 += 1;
-        }
-        let tok2 = &data[s2..p2];
-        if tok2.iter().all(|b| b.is_ascii_digit()) && !tok2.is_empty() {
-            let s3 = skip_pdf_ws_and_comments(data, p2);
-            if s3 < data.len()
-                && data[s3] == b'R'
-                && (s3 + 1 == data.len()
-                    || is_pdf_whitespace(data[s3 + 1])
-                    || is_pdf_delimiter(data[s3 + 1]))
-            {
-                return s3 + 1;
-            }
-        }
-    }
-
-    p1
-}
-
-const EXT_STREAM_F_DEF: PdfTokenDef = PdfTokenDef {
-    name: "F",
-    code: "PDF-EXTSTREAM",
-    description: "External file /F stream specification",
-    rule: PdfRuleKind::EmbeddedFiles,
-};
-
-fn is_external_stream_f_key(seg: &[u8], after_name: usize) -> bool {
-    let next = skip_pdf_ws_and_comments(seg, after_name);
-    if next >= seg.len() {
-        return false;
-    }
-    matches!(seg[next], b'(' | b'<')
-}
-
-fn match_tracked_pdf_name_in_context(
-    decoded: &[u8],
-    seg: &[u8],
-    after_name: usize,
-) -> Option<&'static PdfTokenDef> {
-    if let Some(def) = match_tracked_pdf_name(decoded) {
-        return Some(def);
-    }
-    if decoded == b"F" && is_external_stream_f_key(seg, after_name) {
-        return Some(&EXT_STREAM_F_DEF);
-    }
-    None
-}
-
-fn scan_pdf_disallowed_tokens(seg: &[u8], policy: &CdrPolicy, collector: &mut ReportCollector) {
-    let mut i = 0usize;
-    while i < seg.len() {
-        if seg[i] == b'%' {
-            while i < seg.len() && seg[i] != b'\n' && seg[i] != b'\r' {
-                i += 1;
-            }
-            continue;
-        }
-        if seg[i] == b'(' {
-            i = skip_pdf_literal_string(seg, i);
-            continue;
-        }
-        if seg[i] == b'/' {
-            let start = i + 1;
-            let mut j = start;
-            while j < seg.len() && !is_pdf_whitespace(seg[j]) && !is_pdf_delimiter(seg[j]) {
-                j += 1;
-            }
-            let (decoded, _) = decode_pdf_name_bytes(&seg[start..j]);
-            if let Some(def) = match_tracked_pdf_name_in_context(&decoded, seg, j) {
-                if def.rule.action(policy) == PolicyAction::Disallow {
-                    collector.record_issue(
-                        def.rule.item_id(),
-                        def.code,
-                        def.rule.category(),
-                        format!("pdf/{}", def.name),
-                        format!("Disallowed /{} ({}) per policy", def.name, def.description),
-                        def.rule.risk_level(),
-                        ProcessingResultCode::BlockedByCdr,
-                    );
-                }
-            }
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
-}
-
-fn sanitize_pdf_segment(
-    seg: &[u8],
-    policy: &CdrPolicy,
-    record_non_sanitise: bool,
-    collector: &mut ReportCollector,
-) -> (Vec<u8>, bool) {
-    let mut out = Vec::with_capacity(seg.len());
-    let mut modified = false;
-    let mut i = 0usize;
-    let mut prev_name: Option<Vec<u8>> = None;
-
-    while i < seg.len() {
-        if seg[i] == b'%' {
-            while i < seg.len() && seg[i] != b'\n' && seg[i] != b'\r' {
-                out.push(seg[i]);
-                i += 1;
-            }
-            continue;
-        }
-
-        if seg[i] == b'(' {
-            let end = skip_pdf_literal_string(seg, i);
-            out.extend_from_slice(&seg[i..end]);
-            prev_name = None;
-            i = end;
-            continue;
-        }
-
-        if seg[i] == b'/' {
-            let name_start = i + 1;
-            let mut j = name_start;
-            while j < seg.len() && !is_pdf_whitespace(seg[j]) && !is_pdf_delimiter(seg[j]) {
-                j += 1;
-            }
-            let raw_name = &seg[name_start..j];
-            let (decoded, _) = decode_pdf_name_bytes(raw_name);
-
-            if let Some(def) = match_tracked_pdf_name_in_context(&decoded, seg, j) {
-                let action = def.rule.action(policy);
-                let is_action_value =
-                    matches!(prev_name.as_deref(), Some(b"S" | b"Subtype" | b"Type"));
-
-                match action {
-                    PolicyAction::Sanitise => {
-                        modified = true;
-                        collector.modified = true;
-                        if is_action_value {
-                            out.extend_from_slice(b"/Disarmed");
-                            collector.sanitisation_items.push(make_item(
-                                def.rule.item_id(),
-                                def.code,
-                                def.rule.category(),
-                                format!("pdf/action/{}", def.name),
-                                format!(
-                                    "Neutralized /{} action target ({})",
-                                    def.name, def.description
-                                ),
-                                def.rule.risk_level(),
-                                "sanitised",
-                                1,
-                            ));
-                            prev_name = Some(b"Disarmed".to_vec());
-                            i = j;
-                        } else {
-                            let val_end = skip_pdf_value(seg, j);
-                            collector.sanitisation_items.push(make_item(
-                                def.rule.item_id(),
-                                def.code,
-                                def.rule.category(),
-                                format!("pdf/key/{}", def.name),
-                                format!("Removed /{} entry ({})", def.name, def.description),
-                                def.rule.risk_level(),
-                                "sanitised",
-                                1,
-                            ));
-                            if !out.last().copied().map(is_pdf_whitespace).unwrap_or(true) {
-                                out.push(b' ');
-                            }
-                            prev_name = None;
-                            i = val_end;
-                        }
-                        continue;
-                    }
-                    PolicyAction::Allow => {
-                        if record_non_sanitise {
-                            let item = make_item(
-                                def.rule.item_id(),
-                                def.code,
-                                def.rule.category(),
-                                format!("pdf/{}", def.name),
-                                format!("Allowed /{} ({}) per policy", def.name, def.description),
-                                def.rule.risk_level(),
-                                "allowed",
-                                1,
-                            );
-                            collector.allowed_items.push(item.clone());
-                            collector.content_items.push(item);
-                        }
-                    }
-                    PolicyAction::Disallow => {}
-                }
-            }
-
-            out.extend_from_slice(&seg[i..j]);
-            prev_name = Some(decoded);
-            i = j;
-            continue;
-        }
-
-        if !is_pdf_whitespace(seg[i]) {
-            if is_pdf_delimiter(seg[i]) {
-                prev_name = None;
-                out.push(seg[i]);
-                i += 1;
-            } else {
-                let start = i;
-                while i < seg.len() && !is_pdf_whitespace(seg[i]) && !is_pdf_delimiter(seg[i]) {
-                    i += 1;
-                }
-                out.extend_from_slice(&seg[start..i]);
-                prev_name = None;
-            }
-            continue;
-        }
-
-        out.push(seg[i]);
-        i += 1;
-    }
-
-    (out, modified)
-}
-
-fn find_remaining_sanitised_pdf_tokens(data: &[u8], policy: &CdrPolicy) -> Vec<String> {
-    let mut found = Vec::new();
-    for (is_stream, seg) in split_pdf_segments(data) {
-        if is_stream {
-            continue;
-        }
-        let mut i = 0;
-        while i < seg.len() {
-            if seg[i] == b'%' {
-                while i < seg.len() && seg[i] != b'\n' && seg[i] != b'\r' {
-                    i += 1;
-                }
-                continue;
-            }
-            if seg[i] == b'(' {
-                i = skip_pdf_literal_string(seg, i);
-                continue;
-            }
-            if seg[i] == b'/' {
-                let start = i + 1;
-                let mut j = start;
-                while j < seg.len() && !is_pdf_whitespace(seg[j]) && !is_pdf_delimiter(seg[j]) {
-                    j += 1;
-                }
-                let (decoded, _) = decode_pdf_name_bytes(&seg[start..j]);
-                if let Some(def) = match_tracked_pdf_name_in_context(&decoded, seg, j) {
-                    if def.rule.action(policy) == PolicyAction::Sanitise {
-                        found.push(format!("/{}", def.name));
-                    }
-                }
-                i = j;
-                continue;
-            }
-            i += 1;
-        }
-    }
-    found
-}
-
-#[allow(clippy::too_many_arguments)]
-fn protect_pdf_lexical_fallback(
-    working: &[u8],
-    original_bytes: &[u8],
-    file_type: &str,
-    original_filename: &str,
-    safe_name: &str,
-    original_sha256: &str,
-    detection_method: &str,
-    policy: &CdrPolicy,
-    started: Instant,
-    mut collector: ReportCollector,
-) -> (CdrAnalysisReport, Option<Vec<u8>>) {
-    let obj_count = working.windows(6).filter(|w| *w == b"endobj").count();
-    collector.object_count = obj_count.max(1);
-
-    let mut rebuilt = Vec::with_capacity(working.len());
-    let mut stream_count = 0usize;
-    for (is_stream, seg) in split_pdf_segments(working) {
-        if is_stream {
-            stream_count += 1;
-            rebuilt.extend_from_slice(seg);
-        } else {
-            let (norm, _) = normalize_pdf_hex_names(seg, &mut collector);
-            scan_pdf_disallowed_tokens(&norm, policy, &mut collector);
-            let (clean, _) = sanitize_pdf_segment(&norm, policy, true, &mut collector);
-            rebuilt.extend_from_slice(&clean);
-        }
-    }
-
-    if stream_count > 0 {
-        collector.content_items.push(make_item(
-            1010,
-            "PDF-STREAMS",
-            "pdf.structure",
-            "pdf/streams",
-            format!("Preserved {stream_count} binary content stream(s)"),
-            "low",
-            "inspected",
-            stream_count as u32,
-        ));
-    }
-
-    if collector.disallowed {
-        return (
-            collector.into_report(
-                CdrOutcome::Disallowed,
-                policy,
-                "pdf-cdr",
-                file_type,
-                original_filename,
-                safe_name.to_string(),
-                "application/pdf".to_string(),
-                original_bytes.len(),
-                0,
-                original_sha256,
-                String::new(),
-                detection_method,
-                started,
-                Vec::new(),
-                None,
-            ),
-            None,
-        );
-    }
-
-    for _ in 0..3 {
-        let remaining = find_remaining_sanitised_pdf_tokens(&rebuilt, policy);
-        if remaining.is_empty() {
-            break;
-        }
-        let mut next = Vec::with_capacity(rebuilt.len());
-        for (is_stream, seg) in split_pdf_segments(&rebuilt) {
-            if is_stream {
-                next.extend_from_slice(seg);
-            } else {
-                let (clean, _) = sanitize_pdf_segment(seg, policy, false, &mut collector);
-                next.extend_from_slice(&clean);
-            }
-        }
-        rebuilt = next;
-    }
-
-    if collector.modified {
-        collector.record_remedy(
-            1012,
-            "PDF-REPAIR",
-            "pdf.structure",
-            "pdf/fallback",
-            "Malformed PDF repaired via lexical structural fallback",
-            "medium",
-        );
-    }
-
-    let (outcome, out_bytes, sanitized_sha256) = if collector.modified {
-        let sha = sha256_hex(&rebuilt);
-        (CdrOutcome::Sanitised, rebuilt, sha)
-    } else {
-        (
-            CdrOutcome::Clean,
-            original_bytes.to_vec(),
-            original_sha256.to_string(),
-        )
-    };
-
-    let report = collector.into_report(
-        outcome,
-        policy,
-        "pdf-cdr",
-        file_type,
-        original_filename,
-        safe_name.to_string(),
-        "application/pdf".to_string(),
-        original_bytes.len(),
-        out_bytes.len(),
-        original_sha256,
-        sanitized_sha256,
-        detection_method,
-        started,
-        Vec::new(),
-        None,
-    );
-    (report, Some(out_bytes))
 }

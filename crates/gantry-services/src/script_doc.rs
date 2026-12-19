@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use gantry_identify::open_zip_validated;
 use gantry_models::{ServiceSpec, ServiceStage};
 use regex::Regex;
 use serde::Serialize;
@@ -15,6 +16,21 @@ use crate::sdk::{
 const SERVICE_NAME: &str = "ScriptDocAnalyzer";
 const SERVICE_VERSION: &str = "0.1.0";
 
+/// Maximum unique URIs, external scripts, or external relationships collected per file.
+const MAX_EXTRACTED_ITEMS: usize = 200;
+/// Maximum byte length of a single captured URI/link sample.
+const MAX_ITEM_LEN: usize = 512;
+/// Maximum number of ZIP central directory entries whose names are inspected in `analyze_office`.
+const MAX_OFFICE_SCAN_ENTRIES: usize = 4096;
+/// Maximum number of interesting archive entries decompressed in `analyze_office`.
+const MAX_OFFICE_DECOMPRESSED_ENTRIES: usize = 100;
+/// Maximum bytes read from a single archive entry in `analyze_office` (2 MiB).
+const MAX_OFFICE_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum aggregate decompressed bytes read across all entries in `analyze_office` (8 MiB).
+const MAX_OFFICE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum raw input bytes scanned as text in a single pass (16 MiB).
+const MAX_RAW_TEXT_SCAN_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Serialize)]
 struct IndicatorRow {
     indicator: String,
@@ -23,8 +39,8 @@ struct IndicatorRow {
     sample: String,
 }
 
-/// Core static analysis service inspecting PDFs, HTML/JavaScript, PowerShell/Batch/Shell/Python
-/// scripts, and OLE/OOXML/RTF Office documents for active content, obfuscation, and macros.
+/// Core static analysis service inspecting PDFs, HTML/JavaScript/SVG, PowerShell/Batch/Shell/Python
+/// scripts, and OLE/OOXML/ODF/RTF Office documents for active content, obfuscation, and macros.
 #[derive(Debug, Default, Clone)]
 pub struct ScriptDocAnalyzerService;
 
@@ -43,6 +59,7 @@ struct DocPatterns {
     nc_exec: Regex,
     python_exec: Regex,
     ooxml_ext_rel: Regex,
+    odf_ext_href: Regex,
 }
 
 fn doc_patterns() -> &'static DocPatterns {
@@ -62,7 +79,19 @@ fn doc_patterns() -> &'static DocPatterns {
         )
         .unwrap(),
         ooxml_ext_rel: Regex::new(r#"(?i)TargetMode\s*=\s*["']External["'][^>]*Target\s*=\s*["']([^"']+)["']|Target\s*=\s*["']([^"']+)["'][^>]*TargetMode\s*=\s*["']External["']"#).unwrap(),
+        odf_ext_href: Regex::new(r#"(?i)xlink:href\s*=\s*["'](https?://[^"']+|file://[^"']+|smb://[^"']+)["']"#).unwrap(),
     })
+}
+
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
 }
 
 fn count_case_sensitive(haystack: &str, needle: &str) -> usize {
@@ -73,14 +102,13 @@ fn count_case_insensitive(haystack_lower: &str, needle_lower: &str) -> usize {
     haystack_lower.matches(needle_lower).count()
 }
 
-fn snippet_around(haystack: &str, needle_lower: &str) -> String {
-    let lower = haystack.to_ascii_lowercase();
-    let Some(idx) = lower.find(needle_lower) else {
+fn snippet_around_lower(haystack: &str, haystack_lower: &str, needle_lower: &str) -> String {
+    let Some(idx) = haystack_lower.find(needle_lower) else {
         return String::new();
     };
     let start = idx.saturating_sub(24);
     let end = (idx + needle_lower.len() + 64).min(haystack.len());
-    // Ensure valid UTF-8 char boundaries
+    // Ensure valid UTF-8 char boundaries (`to_ascii_lowercase` preserves byte offsets)
     let mut s = start;
     while s > 0 && !haystack.is_char_boundary(s) {
         s -= 1;
@@ -96,7 +124,9 @@ fn snippet_around(haystack: &str, needle_lower: &str) -> String {
 }
 
 fn analyze_pdf(data: &[u8], out: &mut ResultBuilder) {
-    let text = String::from_utf8_lossy(data);
+    let bounded = &data[..data.len().min(MAX_RAW_TEXT_SCAN_BYTES)];
+    let text = String::from_utf8_lossy(bounded);
+    let lower = text.to_ascii_lowercase();
     let keywords: &[(&str, bool, &str)] = &[
         ("/JavaScript", true, "active_script"),
         ("/JS", true, "active_script"),
@@ -125,15 +155,19 @@ fn analyze_pdf(data: &[u8], out: &mut ResultBuilder) {
                 indicator: kw.to_string(),
                 count,
                 category: cat.to_string(),
-                sample: snippet_around(&text, &kw.to_ascii_lowercase()),
+                sample: snippet_around_lower(&text, &lower, &kw.to_ascii_lowercase()),
             });
         }
     }
 
     let mut uris = Vec::new();
+    let mut seen_uris: HashSet<String> = HashSet::new();
     for cap in doc_patterns().pdf_uri.captures_iter(&text) {
-        let u = cap.get(1).unwrap().as_str().to_string();
-        if !uris.contains(&u) {
+        if uris.len() >= MAX_EXTRACTED_ITEMS {
+            break;
+        }
+        let u = truncate_str(cap.get(1).unwrap().as_str(), MAX_ITEM_LEN);
+        if seen_uris.insert(u.clone()) {
             uris.push(u);
         }
     }
@@ -174,6 +208,7 @@ fn analyze_html_js(text: &str, out: &mut ResultBuilder) {
     let mut rows = Vec::new();
     let mut sigs = BTreeMap::new();
     let mut external_scripts = Vec::new();
+    let mut seen_scripts: HashSet<String> = HashSet::new();
 
     let js_checks: &[(&str, &str, &str)] = &[
         ("eval(", "eval(", "js_obfuscation"),
@@ -198,34 +233,53 @@ fn analyze_html_js(text: &str, out: &mut ResultBuilder) {
                 indicator: label.to_string(),
                 count: cnt,
                 category: cat.to_string(),
-                sample: snippet_around(text, needle),
+                sample: snippet_around_lower(text, &lower, needle),
             });
         }
     }
 
-    let iframe_hits: Vec<_> = patterns.hidden_iframe.find_iter(text).collect();
-    if !iframe_hits.is_empty() {
-        sigs.insert("hidden_iframe".to_string(), iframe_hits.len() as u32);
+    let mut iframe_count = 0usize;
+    let mut iframe_sample = String::new();
+    for m in patterns.hidden_iframe.find_iter(text) {
+        if iframe_count == 0 {
+            iframe_sample = m.as_str().chars().take(100).collect();
+        }
+        iframe_count += 1;
+        if iframe_count >= 10_000 {
+            break;
+        }
+    }
+    if iframe_count > 0 {
+        sigs.insert("hidden_iframe".to_string(), iframe_count as u32);
         rows.push(IndicatorRow {
             indicator: "hidden <iframe>".to_string(),
-            count: iframe_hits.len(),
+            count: iframe_count,
             category: "html_evasion".to_string(),
-            sample: iframe_hits[0].as_str().chars().take(100).collect(),
+            sample: iframe_sample,
         });
     }
 
     for cap in patterns.script_src.captures_iter(text) {
-        let src = cap.get(1).unwrap().as_str().to_string();
-        if !external_scripts.contains(&src) {
+        if external_scripts.len() >= MAX_EXTRACTED_ITEMS {
+            break;
+        }
+        let src = truncate_str(cap.get(1).unwrap().as_str(), MAX_ITEM_LEN);
+        if seen_scripts.insert(src.clone()) {
             external_scripts.push(src);
         }
     }
     if !external_scripts.is_empty() {
+        let sample_joined = external_scripts
+            .iter()
+            .take(5)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
         rows.push(IndicatorRow {
             indicator: "<script src=...>".to_string(),
             count: external_scripts.len(),
             category: "external_script".to_string(),
-            sample: external_scripts.join(", "),
+            sample: truncate_str(&sample_joined, 512),
         });
     }
 
@@ -277,7 +331,7 @@ fn analyze_scripts(text: &str, out: &mut ResultBuilder) {
         ps_tags.push("EncodedCommand".to_string());
         rows.push(IndicatorRow {
             indicator: "-EncodedCommand / -enc".to_string(),
-            count: patterns.ps_enc.find_iter(text).count(),
+            count: patterns.ps_enc.find_iter(text).take(10_000).count(),
             category: "powershell_obfuscation".to_string(),
             sample: m.as_str().chars().take(100).collect(),
         });
@@ -351,13 +405,13 @@ fn analyze_scripts(text: &str, out: &mut ResultBuilder) {
                 indicator: label.to_string(),
                 count: cnt,
                 category: cat.to_string(),
-                sample: snippet_around(text, needle),
+                sample: snippet_around_lower(text, &lower, needle),
             });
         }
     }
 
     if let Some(m) = patterns.curl_bash.find(text) {
-        let cnt = patterns.curl_bash.find_iter(text).count();
+        let cnt = patterns.curl_bash.find_iter(text).take(10_000).count();
         sigs.insert("curl_pipe_shell".to_string(), cnt as u32);
         rows.push(IndicatorRow {
             indicator: "curl/wget | sh/bash".to_string(),
@@ -368,7 +422,7 @@ fn analyze_scripts(text: &str, out: &mut ResultBuilder) {
     }
 
     if let Some(m) = patterns.nc_exec.find(text) {
-        let cnt = patterns.nc_exec.find_iter(text).count();
+        let cnt = patterns.nc_exec.find_iter(text).take(10_000).count();
         sigs.insert("netcat_exec".to_string(), cnt as u32);
         rows.push(IndicatorRow {
             indicator: "nc -e".to_string(),
@@ -379,7 +433,7 @@ fn analyze_scripts(text: &str, out: &mut ResultBuilder) {
     }
 
     if let Some(m) = patterns.python_exec.find(text) {
-        let cnt = patterns.python_exec.find_iter(text).count();
+        let cnt = patterns.python_exec.find_iter(text).take(10_000).count();
         sigs.insert("python_suspicious_exec".to_string(), cnt as u32);
         rows.push(IndicatorRow {
             indicator: "Python os.system / subprocess / exec(base64)".to_string(),
@@ -414,64 +468,39 @@ fn analyze_scripts(text: &str, out: &mut ResultBuilder) {
     out.add_section(sec);
 }
 
-fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
-    let mut scan_blobs: Vec<(String, String)> = Vec::new();
-    let mut external_links = Vec::new();
-    let mut has_vba_project = false;
-
-    // If OOXML (ZIP, including prepended SFX/polyglot stubs), inspect archive entries for vbaProject.bin, activeX, external rels
-    if crate::cdr::looks_like_zip(data) {
-        if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) {
-            let n = archive.len().min(100);
-            for i in 0..n {
-                let Ok(mut entry) = archive.by_index(i) else {
-                    continue;
-                };
-                let Ok(raw_name) = entry.name() else {
-                    continue;
-                };
-                let name = raw_name.into_owned();
-                let lower_name = name.to_ascii_lowercase();
-                if lower_name.contains("vbaproject.bin") {
-                    has_vba_project = true;
-                }
-                let interesting = lower_name.ends_with(".rels")
-                    || lower_name.ends_with(".xml")
-                    || lower_name.contains("vbaproject.bin");
-                if !interesting {
-                    continue;
-                }
-                let mut buf = Vec::new();
-                if entry
-                    .by_ref()
-                    .take(2 * 1024 * 1024)
-                    .read_to_end(&mut buf)
-                    .is_ok()
-                {
-                    let text = String::from_utf8_lossy(&buf).into_owned();
-                    if lower_name.ends_with(".rels") {
-                        for cap in doc_patterns().ooxml_ext_rel.captures_iter(&text) {
-                            if let Some(target) = cap.get(1).or_else(|| cap.get(2)) {
-                                let t = target.as_str().to_string();
-                                if !external_links.contains(&t) {
-                                    external_links.push(t);
-                                }
-                            }
-                        }
-                    }
-                    scan_blobs.push((name, text));
-                }
-            }
+fn scan_office_text(
+    text: &str,
+    office_checks: &[(&'static str, &'static str, &'static str)],
+    seen_labels: &mut HashSet<&'static str>,
+    ordered_labels: &mut Vec<&'static str>,
+    sigs: &mut BTreeMap<String, u32>,
+    rows: &mut Vec<IndicatorRow>,
+) {
+    if seen_labels.len() >= office_checks.len() {
+        return;
+    }
+    let lower = text.to_ascii_lowercase();
+    for &(label, needle, cat) in office_checks {
+        if seen_labels.contains(label) {
+            continue;
+        }
+        let cnt = count_case_insensitive(&lower, needle);
+        if cnt > 0 {
+            seen_labels.insert(label);
+            ordered_labels.push(label);
+            sigs.insert(label.to_string(), cnt as u32);
+            rows.push(IndicatorRow {
+                indicator: label.to_string(),
+                count: cnt,
+                category: cat.to_string(),
+                sample: snippet_around_lower(text, &lower, needle),
+            });
         }
     }
+}
 
-    // Always also inspect raw bytes (for OLE2, RTF, or flat macro test buffers)
-    scan_blobs.push((
-        "raw_document".to_string(),
-        String::from_utf8_lossy(data).into_owned(),
-    ));
-
-    let office_checks: &[(&str, &str, &str)] = &[
+fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
+    const OFFICE_CHECKS: &[(&str, &str, &str)] = &[
         ("VBA", "vba", "vba_macro"),
         ("AutoOpen", "autoopen", "macro_autoexec"),
         ("Auto_Open", "auto_open", "macro_autoexec"),
@@ -485,11 +514,154 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
         ("WScript.Shell", "wscript.shell", "macro_exec"),
         ("DDEAUTO", "ddeauto", "dde_exec"),
         ("\\objdata", "\\objdata", "rtf_embedded_object"),
+        (
+            "script:event-listener",
+            "script:event-listener",
+            "odf_macro",
+        ),
+        ("office:scripts", "office:scripts", "odf_macro"),
+        ("vnd.sun.star.script:", "vnd.sun.star.script:", "odf_macro"),
     ];
 
     let mut rows = Vec::new();
     let mut sigs = BTreeMap::new();
-    let mut seen_labels = Vec::new();
+    let mut seen_labels: HashSet<&'static str> = HashSet::new();
+    let mut ordered_labels: Vec<&'static str> = Vec::new();
+    let mut external_links: Vec<String> = Vec::new();
+    let mut seen_links: HashSet<String> = HashSet::new();
+    let mut has_vba_project = false;
+    let mut has_odf_scripts_dir = false;
+    let mut invalid_utf8_names = 0usize;
+
+    // If OOXML/ODF/ZIP (including prepended SFX/polyglot stubs), validate structure and inspect
+    // archive entries incrementally under a strict aggregate decompressed-byte cap (8 MiB).
+    if crate::cdr::looks_like_zip(data) {
+        match open_zip_validated(data) {
+            Ok(mut archive) => {
+                let total_entries = archive.len();
+                let n = total_entries.min(MAX_OFFICE_SCAN_ENTRIES);
+                let mut decompressed_entries = 0usize;
+                let mut total_decompressed_bytes = 0usize;
+
+                for i in 0..n {
+                    let Ok(mut entry) = archive.by_index(i) else {
+                        continue;
+                    };
+                    let (name, invalid_name) = match entry.name() {
+                        Ok(raw) => (raw.into_owned(), false),
+                        Err(_) => (String::from_utf8_lossy(entry.name_raw()).into_owned(), true),
+                    };
+                    if invalid_name {
+                        invalid_utf8_names += 1;
+                    }
+                    let lower_name = name.to_ascii_lowercase().replace('\\', "/");
+                    if lower_name.contains("vbaproject.bin") {
+                        has_vba_project = true;
+                    }
+                    if lower_name.starts_with("basic/")
+                        || lower_name.starts_with("scripts/")
+                        || lower_name.contains("/basic/")
+                        || lower_name.contains("/scripts/")
+                    {
+                        has_odf_scripts_dir = true;
+                    }
+                    let interesting = lower_name.ends_with(".rels")
+                        || lower_name.ends_with(".xml")
+                        || lower_name.contains("vbaproject.bin")
+                        || lower_name.ends_with(".bas")
+                        || lower_name.ends_with(".xba")
+                        || lower_name.ends_with(".py")
+                        || lower_name.ends_with(".js");
+                    if !interesting {
+                        continue;
+                    }
+                    if decompressed_entries >= MAX_OFFICE_DECOMPRESSED_ENTRIES
+                        || total_decompressed_bytes >= MAX_OFFICE_TOTAL_BYTES
+                    {
+                        continue;
+                    }
+                    let remaining = MAX_OFFICE_TOTAL_BYTES.saturating_sub(total_decompressed_bytes);
+                    let entry_limit = MAX_OFFICE_ENTRY_BYTES.min(remaining);
+                    if entry_limit == 0 {
+                        continue;
+                    }
+
+                    let mut buf = Vec::new();
+                    if entry
+                        .by_ref()
+                        .take(entry_limit as u64)
+                        .read_to_end(&mut buf)
+                        .is_ok()
+                    {
+                        decompressed_entries += 1;
+                        total_decompressed_bytes =
+                            total_decompressed_bytes.saturating_add(buf.len());
+                        let text = String::from_utf8_lossy(&buf);
+
+                        if lower_name.ends_with(".rels")
+                            && external_links.len() < MAX_EXTRACTED_ITEMS
+                        {
+                            for cap in doc_patterns().ooxml_ext_rel.captures_iter(&text) {
+                                if external_links.len() >= MAX_EXTRACTED_ITEMS {
+                                    break;
+                                }
+                                if let Some(target) = cap.get(1).or_else(|| cap.get(2)) {
+                                    let t = truncate_str(target.as_str(), MAX_ITEM_LEN);
+                                    if seen_links.insert(t.clone()) {
+                                        external_links.push(t);
+                                    }
+                                }
+                            }
+                        } else if lower_name.ends_with(".xml")
+                            && external_links.len() < MAX_EXTRACTED_ITEMS
+                            && text.contains("xlink:href")
+                        {
+                            for cap in doc_patterns().odf_ext_href.captures_iter(&text) {
+                                if external_links.len() >= MAX_EXTRACTED_ITEMS {
+                                    break;
+                                }
+                                if let Some(target) = cap.get(1) {
+                                    let t = truncate_str(target.as_str(), MAX_ITEM_LEN);
+                                    if seen_links.insert(t.clone()) {
+                                        external_links.push(t);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Scan immediately and drop `text`/`buf` on loop iteration end (no scan_blobs retention)
+                        scan_office_text(
+                            &text,
+                            OFFICE_CHECKS,
+                            &mut seen_labels,
+                            &mut ordered_labels,
+                            &mut sigs,
+                            &mut rows,
+                        );
+                    }
+                }
+            }
+            Err(reason) => {
+                sigs.insert("malformed_or_evasive_zip".to_string(), 1);
+                rows.push(IndicatorRow {
+                    indicator: "Malformed / Evasive ZIP Structure".to_string(),
+                    count: 1,
+                    category: "archive_evasion".to_string(),
+                    sample: truncate_str(&reason, 256),
+                });
+            }
+        }
+    }
+
+    if invalid_utf8_names > 0 {
+        sigs.insert("non_utf8_zip_entry".to_string(), invalid_utf8_names as u32);
+        rows.push(IndicatorRow {
+            indicator: "Non-UTF-8 ZIP Entry Name".to_string(),
+            count: invalid_utf8_names,
+            category: "archive_evasion".to_string(),
+            sample: format!("{invalid_utf8_names} archive entry name(s) required lossy decoding"),
+        });
+    }
 
     if has_vba_project {
         sigs.insert("vbaProject.bin".to_string(), 1);
@@ -501,35 +673,39 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
         });
     }
 
-    for link in &external_links {
-        sigs.insert("external_template".to_string(), external_links.len() as u32);
+    if has_odf_scripts_dir {
+        sigs.insert("odf_embedded_scripts".to_string(), 1);
         rows.push(IndicatorRow {
-            indicator: "External OOXML Relationship".to_string(),
+            indicator: "ODF Basic/Scripts Directory".to_string(),
             count: 1,
-            category: "template_injection".to_string(),
-            sample: link.clone(),
+            category: "odf_macro".to_string(),
+            sample: "Embedded OpenDocument script/macro container".to_string(),
         });
     }
 
-    for (_src, text) in &scan_blobs {
-        let lower = text.to_ascii_lowercase();
-        for &(label, needle, cat) in office_checks {
-            if seen_labels.contains(&label) {
-                continue;
-            }
-            let cnt = count_case_insensitive(&lower, needle);
-            if cnt > 0 {
-                seen_labels.push(label);
-                sigs.insert(label.to_string(), cnt as u32);
-                rows.push(IndicatorRow {
-                    indicator: label.to_string(),
-                    count: cnt,
-                    category: cat.to_string(),
-                    sample: snippet_around(text, needle),
-                });
-            }
+    if !external_links.is_empty() {
+        sigs.insert("external_template".to_string(), external_links.len() as u32);
+        for link in external_links.iter().take(50) {
+            rows.push(IndicatorRow {
+                indicator: "External Document Relationship".to_string(),
+                count: 1,
+                category: "template_injection".to_string(),
+                sample: link.clone(),
+            });
         }
     }
+
+    // Also inspect bounded raw bytes (for OLE2, RTF, or flat macro test buffers)
+    let raw_slice = &data[..data.len().min(MAX_OFFICE_TOTAL_BYTES)];
+    let raw_text = String::from_utf8_lossy(raw_slice);
+    scan_office_text(
+        &raw_text,
+        OFFICE_CHECKS,
+        &mut seen_labels,
+        &mut ordered_labels,
+        &mut sigs,
+        &mut rows,
+    );
 
     if sigs.is_empty() {
         return;
@@ -546,11 +722,11 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
         500,
         &["T1566.001"],
         sigs,
-        "Office document contains VBA macros, auto-execution triggers, WScript.Shell invocation, DDE, or external template links.",
+        "Office document contains VBA/ODF macros, auto-execution triggers, WScript.Shell invocation, DDE, external template links, or evasive archive structure.",
     ))
     .tag("file.behavior", "office_macro_or_dde");
 
-    for label in &seen_labels {
+    for label in &ordered_labels {
         sec = sec.tag("file.ole.macro.suspicious_string", (*label).to_string());
     }
     for link in &external_links {
@@ -566,10 +742,10 @@ impl GantryService for ScriptDocAnalyzerService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Inspects PDFs, HTML/JavaScript, PowerShell/Batch/Shell/Python scripts, and Office OLE/OOXML documents for active content, obfuscation, and macro/DDE indicators.",
+            "Inspects PDFs, HTML/JavaScript/SVG, PowerShell/Batch/Shell/Python scripts, and Office OLE/OOXML/ODF documents for active content, obfuscation, and macro/DDE indicators.",
             "Static Analysis",
             ServiceStage::Core,
-            "code/.*|document/pdf|document/office/.*|text/.*|archive/apk|archive/jar",
+            "code/.*|document/pdf|document/office/.*|document/odt/.*|image/svg|text/.*|archive/apk|archive/jar|archive/zip",
             Some("empty|metadata/.*"),
             45,
             false,
@@ -589,7 +765,7 @@ impl GantryService for ScriptDocAnalyzerService {
                     SERVICE_NAME,
                     "SCR-2",
                     "Obfuscated JavaScript / HTML",
-                    "HTML/JS uses eval, unescape, String.fromCharCode, atob, document.write, or hidden iframes.",
+                    "HTML/JS/SVG uses eval, unescape, String.fromCharCode, atob, document.write, or hidden iframes.",
                     "code/.*",
                     350,
                     Some(350),
@@ -609,8 +785,8 @@ impl GantryService for ScriptDocAnalyzerService {
                     SERVICE_NAME,
                     "SCR-4",
                     "Office Macro / DDE Indicators",
-                    "Office document contains VBA macros, auto-execution hooks, WScript.Shell, DDEAUTO, or external templates.",
-                    "document/office/.*",
+                    "Office document contains VBA/ODF macros, auto-execution hooks, WScript.Shell, DDEAUTO, or external templates.",
+                    "document/office/.*|document/odt/.*",
                     500,
                     Some(500),
                     &["T1566.001"],
@@ -620,35 +796,48 @@ impl GantryService for ScriptDocAnalyzerService {
     }
 
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
-        let data = req.file_bytes.as_slice();
-        if data.is_empty() {
+        if req.file_bytes.is_empty() {
             return Ok(ServiceOutput::default());
         }
 
-        let mut out = ResultBuilder::new();
-        let ftype = req.file_info.file_type.as_str();
+        let file_bytes = Arc::clone(&req.file_bytes);
+        let ftype = req.file_info.file_type.clone();
 
-        if ftype == "document/pdf" || data.starts_with(b"%PDF-") {
-            analyze_pdf(data, &mut out);
-        } else if ftype.starts_with("document/office/")
-            || ftype == "archive/apk"
-            || ftype == "archive/jar"
-            || data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
-            || crate::cdr::looks_like_zip(data)
-        {
-            analyze_office(data, &mut out);
-        } else {
-            let text = String::from_utf8_lossy(data);
-            let is_html_js = ftype == "code/html"
-                || ftype == "code/javascript"
-                || text.to_ascii_lowercase().contains("<script")
-                || text.to_ascii_lowercase().contains("<iframe");
-            if is_html_js {
-                analyze_html_js(&text, &mut out);
-            }
-            analyze_scripts(&text, &mut out);
-        }
-
-        Ok(out.build())
+        tokio::task::spawn_blocking(move || run_script_doc_blocking(&file_bytes, &ftype))
+            .await
+            .map_err(|e| anyhow::anyhow!("ScriptDocAnalyzer worker task failed: {e}"))
     }
+}
+
+fn run_script_doc_blocking(data: &[u8], ftype: &str) -> ServiceOutput {
+    let mut out = ResultBuilder::new();
+
+    if ftype == "document/pdf" || data.starts_with(b"%PDF-") {
+        analyze_pdf(data, &mut out);
+    } else if ftype.starts_with("document/office/")
+        || ftype.starts_with("document/odt/")
+        || ftype == "archive/apk"
+        || ftype == "archive/jar"
+        || ftype == "archive/zip"
+        || data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+        || crate::cdr::looks_like_zip(data)
+    {
+        analyze_office(data, &mut out);
+    } else {
+        let bounded = &data[..data.len().min(MAX_RAW_TEXT_SCAN_BYTES)];
+        let text = String::from_utf8_lossy(bounded);
+        let lower_preview = text.to_ascii_lowercase();
+        let is_html_js = ftype == "code/html"
+            || ftype == "code/javascript"
+            || ftype == "image/svg"
+            || lower_preview.contains("<script")
+            || lower_preview.contains("<iframe")
+            || lower_preview.contains("<svg");
+        if is_html_js {
+            analyze_html_js(&text, &mut out);
+        }
+        analyze_scripts(&text, &mut out);
+    }
+
+    out.build()
 }

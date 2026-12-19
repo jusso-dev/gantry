@@ -11,12 +11,12 @@ use chrono::{DateTime, Utc};
 use gantry_markings::ClassificationEngine;
 
 pub use datastore::{
-    all_schemas, hash_api_key, hash_password, schema_for_index, search_fields_metadata,
-    verify_password, AlertStatistics, AuditLogEntry, Datastore, ExpiryReport, HashSearchResult,
-    IdempotencyRecord, LabelCount, OidcStateRecord, Session, SiemSinkRow, SubmissionFileEdge,
-    SystemCounts, UserMfaRecord, ALERTS_SCHEMA, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA,
-    HEURISTICS_SCHEMA, RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA,
-    WORKFLOWS_SCHEMA,
+    all_schemas, hash_api_key, hash_password, redact_analysis_result, redact_list_sources,
+    schema_for_index, search_fields_metadata, verify_password, AlertStatistics, AuditLogEntry,
+    Datastore, ExpiryReport, HashSearchResult, IdempotencyRecord, LabelCount, OidcStateFull,
+    OidcStateRecord, Session, SiemSinkRow, SubmissionFileEdge, SystemCounts, UserMfaRecord,
+    ALERTS_SCHEMA, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA, RESULTS_SCHEMA,
+    SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
 };
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;
@@ -43,6 +43,11 @@ impl Storage {
     pub fn open(data_dir: impl AsRef<Path>, markings: ClassificationEngine) -> StoreResult<Self> {
         let root = data_dir.as_ref();
         std::fs::create_dir_all(root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+        }
         let db = Arc::new(Datastore::open(root.join("gantry.db"))?);
         let filestore = Arc::new(LocalFileStore::new(root.join("filestore"))?);
         let events = Arc::new(EventHub::new());
@@ -138,6 +143,7 @@ mod tests {
             }],
             file_count: 1,
             max_score: score,
+            per_file_scores: BTreeMap::new(),
             verdict: Verdict::from_score(score),
             verdict_votes: Default::default(),
             error_count: 0,
@@ -323,7 +329,13 @@ mod tests {
         let file2 = sample_file(&sha_root, "executable/windows/pe64", "TLP:CLEAR");
         let freshened = db.save_or_freshen_file(&file2, Some(&markings)).unwrap();
         assert_eq!(freshened.seen_count, 2);
-        assert_eq!(freshened.classification, "TLP:CLEAR");
+        // High-water mark: lower-classification submission must never downgrade files.classification
+        assert_eq!(freshened.classification, "TLP:AMBER");
+
+        let file3 = sample_file(&sha_root, "executable/windows/pe64", "TLP:RED");
+        let upgraded = db.save_or_freshen_file(&file3, Some(&markings)).unwrap();
+        assert_eq!(upgraded.seen_count, 3);
+        assert_eq!(upgraded.classification, "TLP:RED");
 
         // Submission tree edges
         db.upsert_submission_file_edge(&SubmissionFileEdge {
@@ -1200,9 +1212,11 @@ mod tests {
         let fetched = db.get_session(&session.token).unwrap().unwrap();
         assert_eq!(fetched.username, "alice");
         assert_eq!(fetched.token, session.token);
-        // Searching with the SHA-256 hash itself must NOT match a valid raw token (double-hashed)
+        // Searching with the SHA-256 hash itself must NOT match a valid raw token (no Pass-the-Hash)
         let hashed = hash_api_key(&session.token);
         assert_ne!(hashed, session.token);
+        assert!(db.get_session(&hashed).unwrap().is_none());
+        assert!(!db.delete_session(&hashed).unwrap());
         assert!(db.delete_session(&session.token).unwrap());
         assert!(db.get_session(&session.token).unwrap().is_none());
 

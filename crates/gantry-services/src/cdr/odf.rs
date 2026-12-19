@@ -2,37 +2,45 @@ use std::collections::BTreeSet;
 use std::io::{Cursor, Read, Write};
 use std::time::Instant;
 
+use gantry_identify::open_zip_validated;
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesRef, BytesStart, Event};
 use quick_xml::{Reader, Writer};
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipWriter};
 
 use super::html_svg::{looks_like_svg, protect_html_svg};
 use super::image::{detect_image_format, protect_image};
 use super::ooxml::decode_xml_bytes;
-use super::{is_timed_out, is_zip_slip_path, make_item, sha256_hex, ReportCollector};
+use super::{
+    canonicalize_zip_rel_path, is_timed_out, is_zip_slip_path, make_item, sha256_hex,
+    zip_has_trailing_after_eocd, ReportCollector, MIN_ZIP_EXPANSION_FLOOR_BYTES,
+};
 
 const MAX_ODF_ENTRIES: usize = 2_048;
 const MAX_MIMETYPE_BYTES: u64 = 256;
 const ODF_MIMETYPE_PREFIX: &str = "application/vnd.oasis.opendocument.";
 
-/// ODF XML elements containing scripts, event handlers, applets, plugins, or OLE objects (`6008`).
-const ODF_SCRIPT_ELEMENTS: &[(&str, &str)] = &[
-    ("office", "scripts"),
-    ("script", "event-listener"),
-    ("office", "event-listeners"),
-    ("draw", "applet"),
-    ("draw", "plugin"),
-    ("draw", "object-ole"),
+/// ODF XML local element names containing scripts, event handlers, applets, plugins, or OLE objects (`6008`).
+/// Matched namespace-agnostically so custom prefixes (e.g. `xmlns:o`, `presentation:event-listener`,
+/// `text:script`, `office:script`, `draw:object`) cannot bypass stripping.
+const ODF_SCRIPT_LOCAL_NAMES: &[&str] = &[
+    "scripts",
+    "script",
+    "event-listener",
+    "event-listeners",
+    "applet",
+    "plugin",
+    "object-ole",
+    "object",
 ];
 
-/// ODF XML elements containing DDE dynamic external data links (`6009`).
-const ODF_DDE_ELEMENTS: &[(&str, &str)] = &[
-    ("table", "dde-source"),
-    ("text", "dde-connection-decls"),
-    ("text", "dde-connection-decl"),
-    ("text", "dde-connection"),
+/// ODF XML local element names containing DDE dynamic external data links (`6009`).
+const ODF_DDE_LOCAL_NAMES: &[&str] = &[
+    "dde-source",
+    "dde-connection-decls",
+    "dde-connection-decl",
+    "dde-connection",
 ];
 
 /// ODF `meta.xml` metadata element local names scrubbed under `policy.ooxml.metadata` (`6010`).
@@ -59,20 +67,20 @@ const ODF_META_FIELDS: &[&str] = &[
 ];
 
 /// Check whether a ZIP container contains an ODF `mimetype` entry beginning with
-/// `application/vnd.oasis.opendocument.`.
+/// `application/vnd.oasis.opendocument.` (scanning all entries without silent truncation).
+#[allow(dead_code)]
 pub(crate) fn zip_contains_odf_mimetype(bytes: &[u8]) -> bool {
-    let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
+    let Ok(mut archive) = open_zip_validated(bytes) else {
         return false;
     };
-    let check_len = archive.len().min(MAX_ODF_ENTRIES);
-    for i in 0..check_len {
+    for i in 0..archive.len() {
         let is_mimetype = match archive.by_index_raw(i) {
             Ok(raw) => {
                 raw.size() <= MAX_MIMETYPE_BYTES
                     && !raw.encrypted()
                     && raw
                         .name()
-                        .map(|n| n.as_ref() == "mimetype")
+                        .map(|n| canonicalize_zip_rel_path(n.as_ref()) == "mimetype")
                         .unwrap_or(false)
             }
             Err(_) => false,
@@ -86,7 +94,8 @@ pub(crate) fn zip_contains_odf_mimetype(bytes: &[u8]) -> bool {
                     .read_to_end(&mut buf)
                     .is_ok()
                 {
-                    return buf.starts_with(ODF_MIMETYPE_PREFIX.as_bytes());
+                    return buf.len() as u64 <= MAX_MIMETYPE_BYTES
+                        && buf.starts_with(ODF_MIMETYPE_PREFIX.as_bytes());
                 }
             }
             return false;
@@ -107,6 +116,29 @@ fn is_stripped_odf_part_path(path_lower: &str) -> bool {
         || path_lower.starts_with("object ")
 }
 
+/// ODF 1.2/1.3 package part allow-list. Parts outside this allow-list (arbitrary binaries,
+/// OLE blobs not prefixed `Object `, non-Pictures SVGs, HTML payloads, executables) are dropped.
+fn is_odf_allowlisted_part(path_lower: &str) -> bool {
+    matches!(
+        path_lower,
+        "mimetype"
+            | "content.xml"
+            | "styles.xml"
+            | "meta.xml"
+            | "settings.xml"
+            | "manifest.rdf"
+            | "meta-inf/manifest.xml"
+    ) || path_lower.starts_with("pictures/")
+        || path_lower.starts_with("thumbnails/")
+        || path_lower.starts_with("fonts/")
+        || (path_lower.ends_with(".rdf") && !path_lower.contains('/'))
+        || (path_lower.starts_with("meta-inf/") && path_lower.ends_with(".rdf"))
+}
+
+fn is_odf_signature_part(path_lower: &str) -> bool {
+    path_lower.starts_with("meta-inf/") && path_lower.contains("signature")
+}
+
 fn split_qname_lower(qname: &str) -> (String, String) {
     match qname.rfind(':') {
         Some(idx) => (
@@ -117,9 +149,59 @@ fn split_qname_lower(qname: &str) -> (String, String) {
     }
 }
 
-fn matches_qname_list(prefix_lower: &str, local_lower: &str, list: &[(&str, &str)]) -> bool {
-    list.iter()
-        .any(|&(p, l)| local_lower == l && (prefix_lower == p || prefix_lower.is_empty()))
+fn matches_local_name_list(local_lower: &str, list: &[&str]) -> bool {
+    list.contains(&local_lower)
+}
+
+fn resolve_odf_general_ref(r: &BytesRef<'_>) -> Result<String, String> {
+    match r.resolve_char_ref() {
+        Ok(Some(ch)) => return Ok(ch.to_string()),
+        Err(err) => return Err(format!("invalid XML character reference: {err}")),
+        Ok(None) => {}
+    }
+    let name = r.xml_content(quick_xml::XmlVersion::default());
+    match name.as_ref() {
+        "amp" => Ok("&".to_string()),
+        "lt" => Ok("<".to_string()),
+        "gt" => Ok(">".to_string()),
+        "quot" => Ok("\"".to_string()),
+        "apos" => Ok("'".to_string()),
+        other => Err(format!("unresolved XML entity reference '&{other};'")),
+    }
+}
+
+fn check_odf_xml_budget(
+    path: &str,
+    elem_count: usize,
+    policy: &CdrPolicy,
+    started: Instant,
+    collector: &mut ReportCollector,
+) -> bool {
+    if is_timed_out(started, policy) {
+        collector.record_issue(
+            9005,
+            "SYS-TIMEOUT",
+            "sys.limits",
+            path,
+            format!("ODF CDR exceeded {}s timeout", policy.sys.timeout_secs),
+            "high",
+            ProcessingResultCode::TimeoutExceeded,
+        );
+        return false;
+    }
+    if collector.object_count.saturating_add(elem_count) > policy.sys.max_object_count {
+        record_odf_malformed(
+            path,
+            format!(
+                "OpenDocument XML object count exceeds policy limit ({})",
+                policy.sys.max_object_count
+            ),
+            ProcessingResultCode::StructuralLimitExceeded,
+            collector,
+        );
+        return false;
+    }
+    true
 }
 
 fn extract_xml_attrs(e: &BytesStart<'_>) -> Result<Vec<(String, String, String)>, String> {
@@ -161,6 +243,10 @@ enum HrefClass {
     ExternalLink,
 }
 
+/// Classify an ODF `xlink:href` / `href` attribute using a strict RFC 3986 scheme allowlist:
+/// only scheme-less relative internal package references (no `:` before `/`, `?`, or `#`) are
+/// `SafeInternal`. LibreOffice script/command/macro schemes and active `data:` URIs are
+/// `DangerousScript`, and all other URI schemes or UNC/protocol-relative paths are `ExternalLink`.
 fn classify_odf_href(raw: &str) -> HrefClass {
     let norm: String = raw
         .chars()
@@ -171,29 +257,138 @@ fn classify_odf_href(raw: &str) -> HrefClass {
     if norm.starts_with("javascript:")
         || norm.starts_with("vbscript:")
         || norm.starts_with("livescript:")
-        || norm.starts_with("data:text/html")
-        || norm.starts_with("data:image/svg+xml")
-        || norm.starts_with("data:application/xhtml+xml")
+        || norm.starts_with("vnd.sun.star.script:")
+        || norm.starts_with("macro:")
+        || norm.starts_with(".uno:")
+        || norm.starts_with("service:")
+        || norm.starts_with("starbasic:")
     {
         return HrefClass::DangerousScript;
     }
 
-    if norm.starts_with("http://")
-        || norm.starts_with("https://")
-        || norm.starts_with("file:")
-        || norm.starts_with("smb:")
-        || norm.starts_with("ftp://")
-        || norm.starts_with("ms-msdt:")
-        || norm.starts_with("\\\\")
-        || norm.starts_with("//")
-    {
+    if norm.starts_with("data:") {
+        let safe_raster_data = norm.starts_with("data:image/png;")
+            || norm.starts_with("data:image/jpeg;")
+            || norm.starts_with("data:image/gif;")
+            || norm.starts_with("data:image/webp;");
+        return if safe_raster_data {
+            HrefClass::ExternalLink
+        } else {
+            HrefClass::DangerousScript
+        };
+    }
+
+    if norm.starts_with("\\\\") || norm.starts_with("//") {
         return HrefClass::ExternalLink;
+    }
+
+    // Any RFC 3986 scheme prefix (`:` before `/`, `?`, or `#`) is an external/handler URI.
+    if let Some(colon_pos) = norm.find(':') {
+        let before_colon = &norm[..colon_pos];
+        if !before_colon.is_empty()
+            && !before_colon.contains('/')
+            && !before_colon.contains('?')
+            && !before_colon.contains('#')
+        {
+            return HrefClass::ExternalLink;
+        }
     }
 
     HrefClass::SafeInternal
 }
 
-/// Filter `xlink:href` attributes on a Start or Empty tag in ODF content/styles XML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OdfFormulaThreat {
+    Dde,
+    ExternalLink,
+}
+
+fn contains_odf_formula_func(upper: &str, func: &str) -> bool {
+    let bytes = upper.as_bytes();
+    let fbytes = func.as_bytes();
+    if fbytes.is_empty() || bytes.len() < fbytes.len() + 1 {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = upper[start..].find(func) {
+        let idx = start + rel;
+        let prev_ok = if idx == 0 {
+            true
+        } else {
+            let mut prefix = &upper[..idx];
+            loop {
+                if let Some(rest) = prefix.strip_suffix("_XLFN.") {
+                    prefix = rest;
+                } else if let Some(rest) = prefix.strip_suffix("_XLWS.") {
+                    prefix = rest;
+                } else if let Some(rest) = prefix.strip_suffix("COM.MICROSOFT.") {
+                    prefix = rest;
+                } else {
+                    break;
+                }
+            }
+            if prefix.is_empty() {
+                true
+            } else {
+                let prev = prefix.as_bytes()[prefix.len() - 1];
+                !prev.is_ascii_alphanumeric() && prev != b'_'
+            }
+        };
+        if prev_ok {
+            let mut after = idx + fbytes.len();
+            while after < bytes.len() && (bytes[after].is_ascii_whitespace() || bytes[after] < 0x20)
+            {
+                after += 1;
+            }
+            if after < bytes.len() && bytes[after] == b'(' {
+                return true;
+            }
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn classify_odf_formula(raw: &str) -> Option<OdfFormulaThreat> {
+    let upper = raw.to_ascii_uppercase();
+    if upper.contains('|')
+        || upper.contains("CMD.EXE")
+        || upper.contains("POWERSHELL")
+        || [
+            "DDE",
+            "CALL",
+            "REGISTER",
+            "REGISTER.ID",
+            "EXEC",
+            "RUN",
+            "FORMULA",
+            "FOPEN",
+        ]
+        .iter()
+        .any(|f| contains_odf_formula_func(&upper, f))
+    {
+        return Some(OdfFormulaThreat::Dde);
+    }
+    if ["WEBSERVICE", "FILTERXML", "HYPERLINK", "RTD"]
+        .iter()
+        .any(|f| contains_odf_formula_func(&upper, f))
+        || upper.contains("HTTP://")
+        || upper.contains("HTTPS://")
+        || upper.contains("FTP://")
+        || upper.contains("FILE://")
+        || upper.contains("SMB://")
+        || upper.contains("\\\\")
+        || upper.contains("VND.SUN.STAR.SCRIPT:")
+        || upper.contains("MACRO:")
+        || upper.contains(".UNO:")
+    {
+        return Some(OdfFormulaThreat::ExternalLink);
+    }
+    None
+}
+
+/// Filter `xlink:href`/`href` and ODS `table:formula`/`table:expression` attributes on a Start
+/// or Empty tag in ODF XML in strictly `O(N)` time.
 fn filter_odf_tag_attrs(
     e: &BytesStart<'_>,
     path: &str,
@@ -201,65 +396,117 @@ fn filter_odf_tag_attrs(
     collector: &mut ReportCollector,
 ) -> Result<Option<BytesStart<'static>>, String> {
     let attrs = extract_xml_attrs(e)?;
-    let mut drop_indices: Vec<usize> = Vec::new();
+    let mut drop_mask = vec![false; attrs.len()];
+    let mut any_dropped = false;
 
     for (idx, (raw_k, local_k, val)) in attrs.iter().enumerate() {
         let is_href = raw_k.eq_ignore_ascii_case("xlink:href") || local_k == "href";
-        if !is_href {
-            continue;
-        }
-        match classify_odf_href(val) {
-            HrefClass::SafeInternal => {}
-            HrefClass::DangerousScript => {
-                if collector.apply(
-                    policy.html_svg.external_uris,
-                    6008,
-                    "ODF-SCRIPT",
-                    "odf.scripts",
-                    path,
-                    format!("Dangerous executable xlink:href URI in ODF part '{path}'"),
-                    "high",
-                ) {
-                    drop_indices.push(idx);
+        if is_href {
+            match classify_odf_href(val) {
+                HrefClass::SafeInternal => {}
+                HrefClass::DangerousScript => {
+                    if collector.apply(
+                        policy.html_svg.external_uris,
+                        6008,
+                        "ODF-SCRIPT",
+                        "odf.scripts",
+                        path,
+                        format!("Dangerous executable xlink:href URI in ODF part '{path}'"),
+                        "high",
+                    ) {
+                        drop_mask[idx] = true;
+                        any_dropped = true;
+                    }
+                    if collector.disallowed {
+                        return Ok(None);
+                    }
+                }
+                HrefClass::ExternalLink => {
+                    if policy.ooxml.external_links != PolicyAction::Allow
+                        && collector.apply(
+                            policy.ooxml.external_links,
+                            6009,
+                            "ODF-EXTLINK",
+                            "odf.external_links",
+                            path,
+                            format!("External xlink:href link ({val}) in ODF part '{path}'"),
+                            "medium",
+                        )
+                    {
+                        drop_mask[idx] = true;
+                        any_dropped = true;
+                    }
+                    if collector.disallowed {
+                        return Ok(None);
+                    }
                 }
             }
-            HrefClass::ExternalLink => {
-                if policy.ooxml.external_links != PolicyAction::Allow
-                    && collector.apply(
+            continue;
+        }
+
+        if local_k == "formula" || local_k == "expression" {
+            match classify_odf_formula(val) {
+                Some(OdfFormulaThreat::Dde) => {
+                    if collector.apply(
+                        policy.ooxml.dde_connections,
+                        6009,
+                        "ODF-EXTLINK",
+                        "odf.external_links",
+                        path,
+                        format!(
+                            "Dangerous ODS DDE/command formula attribute '{raw_k}' in '{path}'"
+                        ),
+                        "high",
+                    ) {
+                        drop_mask[idx] = true;
+                        any_dropped = true;
+                    }
+                    if collector.disallowed {
+                        return Ok(None);
+                    }
+                }
+                Some(OdfFormulaThreat::ExternalLink) => {
+                    if collector.apply(
                         policy.ooxml.external_links,
                         6009,
                         "ODF-EXTLINK",
                         "odf.external_links",
                         path,
-                        format!("External xlink:href link ({val}) in ODF part '{path}'"),
-                        "medium",
-                    )
-                {
-                    drop_indices.push(idx);
+                        format!("External ODS formula attribute '{raw_k}' in '{path}'"),
+                        "high",
+                    ) {
+                        drop_mask[idx] = true;
+                        any_dropped = true;
+                    }
+                    if collector.disallowed {
+                        return Ok(None);
+                    }
                 }
+                None => {}
             }
         }
     }
 
-    if drop_indices.is_empty() {
+    if !any_dropped {
         return Ok(None);
     }
 
     let name_str = e.name().as_ref().to_string();
     let mut rebuilt = BytesStart::new(name_str);
     for (idx, (raw_k, _, val)) in attrs.iter().enumerate() {
-        if !drop_indices.contains(&idx) {
+        if !drop_mask[idx] {
             rebuilt.push_attribute((raw_k.as_str(), val.as_str()));
         }
     }
     Ok(Some(rebuilt.into_owned()))
 }
 
-/// Streaming `quick-xml` rewriter for ODF `content.xml`, `styles.xml`, and auxiliary XML parts.
+/// Streaming `quick-xml` rewriter for ODF `content.xml`, `styles.xml`, `.rdf`, and auxiliary XML parts.
 fn rewrite_odf_content_xml(
     path: &str,
     xml: &str,
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> (Vec<u8>, bool) {
     let mut reader = Reader::from_str(xml);
@@ -270,6 +517,11 @@ fn rewrite_odf_content_xml(
     let mut elem_count = 0usize;
 
     loop {
+        if elem_count.is_multiple_of(1024)
+            && !check_odf_xml_budget(path, elem_count, policy, started, collector)
+        {
+            return (Vec::new(), false);
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 elem_count += 1;
@@ -278,9 +530,9 @@ fn rewrite_odf_content_xml(
                     continue;
                 }
                 let qname = e.name().as_ref().to_string();
-                let (prefix, local) = split_qname_lower(&qname);
+                let (_, local) = split_qname_lower(&qname);
 
-                if matches_qname_list(&prefix, &local, ODF_SCRIPT_ELEMENTS) {
+                if matches_local_name_list(&local, ODF_SCRIPT_LOCAL_NAMES) {
                     if collector.apply(
                         policy.ooxml.macros,
                         6008,
@@ -297,7 +549,7 @@ fn rewrite_odf_content_xml(
                     if collector.disallowed {
                         return (Vec::new(), false);
                     }
-                } else if matches_qname_list(&prefix, &local, ODF_DDE_ELEMENTS) {
+                } else if matches_local_name_list(&local, ODF_DDE_LOCAL_NAMES) {
                     if collector.apply(
                         policy.ooxml.dde_connections,
                         6009,
@@ -360,9 +612,9 @@ fn rewrite_odf_content_xml(
                     continue;
                 }
                 let qname = e.name().as_ref().to_string();
-                let (prefix, local) = split_qname_lower(&qname);
+                let (_, local) = split_qname_lower(&qname);
 
-                if matches_qname_list(&prefix, &local, ODF_SCRIPT_ELEMENTS) {
+                if matches_local_name_list(&local, ODF_SCRIPT_LOCAL_NAMES) {
                     if collector.apply(
                         policy.ooxml.macros,
                         6008,
@@ -378,7 +630,7 @@ fn rewrite_odf_content_xml(
                     if collector.disallowed {
                         return (Vec::new(), false);
                     }
-                } else if matches_qname_list(&prefix, &local, ODF_DDE_ELEMENTS) {
+                } else if matches_local_name_list(&local, ODF_DDE_LOCAL_NAMES) {
                     if collector.apply(
                         policy.ooxml.dde_connections,
                         6009,
@@ -449,6 +701,30 @@ fn rewrite_odf_content_xml(
                     return (Vec::new(), false);
                 }
             }
+            Ok(Event::GeneralRef(r)) => {
+                if let Err(err) = resolve_odf_general_ref(&r) {
+                    record_odf_malformed(
+                        path,
+                        format!("Malformed XML entity in ODF part '{path}': {err}"),
+                        ProcessingResultCode::Rejected,
+                        collector,
+                    );
+                    return (Vec::new(), false);
+                }
+                if skip_depth == 0
+                    && writer
+                        .write_event(Event::GeneralRef(r.into_owned()))
+                        .is_err()
+                {
+                    record_odf_malformed(
+                        path,
+                        format!("XML writer failure in ODF part '{path}'"),
+                        ProcessingResultCode::Rejected,
+                        collector,
+                    );
+                    return (Vec::new(), false);
+                }
+            }
             Ok(Event::DocType(_)) => {
                 if collector.apply(
                     policy.html_svg.xml_entities,
@@ -497,12 +773,14 @@ fn rewrite_odf_content_xml(
     }
 }
 
-/// Scrub author/creator/editing stats from ODF `meta.xml` (`6010` `ODF-META`).
-/// Strictly idempotent: Pass 2 finds zero matching metadata elements once scrubbed.
+/// Scrub author/creator/editing stats from ODF `meta.xml` (`6010` `ODF-META`), while STILL
+/// applying active-element (script/DDE) and URI/formula attribute filtering to all kept tags
+/// regardless of `policy.ooxml.metadata`.
 fn scrub_odf_meta_xml(
     path: &str,
     xml: &str,
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> (Vec<u8>, bool) {
     let mut reader = Reader::from_str(xml);
@@ -511,16 +789,60 @@ fn scrub_odf_meta_xml(
     let mut skip_depth: usize = 0;
     let mut matched_fields: Vec<String> = Vec::new();
     let mut changed = false;
+    let mut elem_count: usize = 0;
 
     loop {
+        if elem_count.is_multiple_of(1024)
+            && !check_odf_xml_budget(path, elem_count, policy, started, collector)
+        {
+            return (Vec::new(), false);
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                elem_count += 1;
                 if skip_depth > 0 {
                     skip_depth += 1;
                     continue;
                 }
                 let qname = e.name().as_ref().to_string();
                 let (_, local) = split_qname_lower(&qname);
+
+                if matches_local_name_list(&local, ODF_SCRIPT_LOCAL_NAMES) {
+                    if collector.apply(
+                        policy.ooxml.macros,
+                        6008,
+                        "ODF-SCRIPT",
+                        "odf.scripts",
+                        path,
+                        format!("OpenDocument active/script element <{qname}> in {path}"),
+                        "high",
+                    ) {
+                        skip_depth = 1;
+                        changed = true;
+                        continue;
+                    }
+                    if collector.disallowed {
+                        return (Vec::new(), false);
+                    }
+                } else if matches_local_name_list(&local, ODF_DDE_LOCAL_NAMES) {
+                    if collector.apply(
+                        policy.ooxml.dde_connections,
+                        6009,
+                        "ODF-EXTLINK",
+                        "odf.external_links",
+                        path,
+                        format!("OpenDocument DDE external link element <{qname}> in {path}"),
+                        "medium",
+                    ) {
+                        skip_depth = 1;
+                        changed = true;
+                        continue;
+                    }
+                    if collector.disallowed {
+                        return (Vec::new(), false);
+                    }
+                }
+
                 if ODF_META_FIELDS.contains(&local.as_str()) {
                     if policy.ooxml.metadata != PolicyAction::Allow {
                         matched_fields.push(qname);
@@ -531,22 +853,87 @@ fn scrub_odf_meta_xml(
                         continue;
                     }
                 }
-                if writer.write_event(Event::Start(e.into_owned())).is_err() {
-                    record_odf_malformed(
-                        path,
-                        format!("XML writer failure in ODF part '{path}'"),
-                        ProcessingResultCode::Rejected,
-                        collector,
-                    );
-                    return (Vec::new(), false);
+
+                match filter_odf_tag_attrs(&e, path, policy, collector) {
+                    Ok(Some(updated)) => {
+                        changed = true;
+                        if writer.write_event(Event::Start(updated)).is_err() {
+                            record_odf_malformed(
+                                path,
+                                format!("XML writer failure in ODF part '{path}'"),
+                                ProcessingResultCode::Rejected,
+                                collector,
+                            );
+                            return (Vec::new(), false);
+                        }
+                    }
+                    Ok(None) => {
+                        if collector.disallowed {
+                            return (Vec::new(), false);
+                        }
+                        if writer.write_event(Event::Start(e.into_owned())).is_err() {
+                            record_odf_malformed(
+                                path,
+                                format!("XML writer failure in ODF part '{path}'"),
+                                ProcessingResultCode::Rejected,
+                                collector,
+                            );
+                            return (Vec::new(), false);
+                        }
+                    }
+                    Err(err) => {
+                        record_odf_malformed(
+                            path,
+                            format!("Malformed XML attribute in ODF part '{path}': {err}"),
+                            ProcessingResultCode::Rejected,
+                            collector,
+                        );
+                        return (Vec::new(), false);
+                    }
                 }
             }
             Ok(Event::Empty(e)) => {
+                elem_count += 1;
                 if skip_depth > 0 {
                     continue;
                 }
                 let qname = e.name().as_ref().to_string();
                 let (_, local) = split_qname_lower(&qname);
+
+                if matches_local_name_list(&local, ODF_SCRIPT_LOCAL_NAMES) {
+                    if collector.apply(
+                        policy.ooxml.macros,
+                        6008,
+                        "ODF-SCRIPT",
+                        "odf.scripts",
+                        path,
+                        format!("OpenDocument active/script element <{qname}/> in {path}"),
+                        "high",
+                    ) {
+                        changed = true;
+                        continue;
+                    }
+                    if collector.disallowed {
+                        return (Vec::new(), false);
+                    }
+                } else if matches_local_name_list(&local, ODF_DDE_LOCAL_NAMES) {
+                    if collector.apply(
+                        policy.ooxml.dde_connections,
+                        6009,
+                        "ODF-EXTLINK",
+                        "odf.external_links",
+                        path,
+                        format!("OpenDocument DDE external link element <{qname}/> in {path}"),
+                        "medium",
+                    ) {
+                        changed = true;
+                        continue;
+                    }
+                    if collector.disallowed {
+                        return (Vec::new(), false);
+                    }
+                }
+
                 if ODF_META_FIELDS.contains(&local.as_str()) {
                     if policy.ooxml.metadata != PolicyAction::Allow {
                         matched_fields.push(qname);
@@ -556,7 +943,51 @@ fn scrub_odf_meta_xml(
                         continue;
                     }
                 }
-                if writer.write_event(Event::Empty(e.into_owned())).is_err() {
+
+                match filter_odf_tag_attrs(&e, path, policy, collector) {
+                    Ok(Some(updated)) => {
+                        changed = true;
+                        if writer.write_event(Event::Empty(updated)).is_err() {
+                            record_odf_malformed(
+                                path,
+                                format!("XML writer failure in ODF part '{path}'"),
+                                ProcessingResultCode::Rejected,
+                                collector,
+                            );
+                            return (Vec::new(), false);
+                        }
+                    }
+                    Ok(None) => {
+                        if collector.disallowed {
+                            return (Vec::new(), false);
+                        }
+                        if writer.write_event(Event::Empty(e.into_owned())).is_err() {
+                            record_odf_malformed(
+                                path,
+                                format!("XML writer failure in ODF part '{path}'"),
+                                ProcessingResultCode::Rejected,
+                                collector,
+                            );
+                            return (Vec::new(), false);
+                        }
+                    }
+                    Err(err) => {
+                        record_odf_malformed(
+                            path,
+                            format!("Malformed XML attribute in ODF part '{path}': {err}"),
+                            ProcessingResultCode::Rejected,
+                            collector,
+                        );
+                        return (Vec::new(), false);
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                    continue;
+                }
+                if writer.write_event(Event::End(e.into_owned())).is_err() {
                     record_odf_malformed(
                         path,
                         format!("XML writer failure in ODF part '{path}'"),
@@ -566,12 +997,21 @@ fn scrub_odf_meta_xml(
                     return (Vec::new(), false);
                 }
             }
-            Ok(Event::End(e)) => {
-                if skip_depth > 0 {
-                    skip_depth -= 1;
-                    continue;
+            Ok(Event::GeneralRef(r)) => {
+                if let Err(err) = resolve_odf_general_ref(&r) {
+                    record_odf_malformed(
+                        path,
+                        format!("Malformed XML entity in ODF part '{path}': {err}"),
+                        ProcessingResultCode::Rejected,
+                        collector,
+                    );
+                    return (Vec::new(), false);
                 }
-                if writer.write_event(Event::End(e.into_owned())).is_err() {
+                if skip_depth == 0
+                    && writer
+                        .write_event(Event::GeneralRef(r.into_owned()))
+                        .is_err()
+                {
                     record_odf_malformed(
                         path,
                         format!("XML writer failure in ODF part '{path}'"),
@@ -621,6 +1061,8 @@ fn scrub_odf_meta_xml(
         }
     }
 
+    collector.object_count = collector.object_count.saturating_add(elem_count);
+
     if !matched_fields.is_empty() && policy.ooxml.metadata != PolicyAction::Allow {
         let count = matched_fields.len() as u32;
         let summary = matched_fields.join(", ");
@@ -650,6 +1092,7 @@ fn rewrite_odf_manifest_xml(
     xml: &str,
     removed_parts_lower: &BTreeSet<String>,
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> (Vec<u8>, bool) {
     let mut reader = Reader::from_str(xml);
@@ -657,17 +1100,14 @@ fn rewrite_odf_manifest_xml(
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     let mut skip_depth: usize = 0;
     let mut changed = false;
+    let mut elem_count: usize = 0;
 
     let should_prune_entry = |e: &BytesStart<'_>| -> Result<bool, String> {
         let attrs = extract_xml_attrs(e)?;
         let full_path = attrs
             .iter()
             .find(|(rk, lk, _)| rk.eq_ignore_ascii_case("manifest:full-path") || lk == "full-path")
-            .map(|(_, _, v)| {
-                v.replace('\\', "/")
-                    .trim_start_matches('/')
-                    .to_ascii_lowercase()
-            })
+            .map(|(_, _, v)| canonicalize_zip_rel_path(v.trim()))
             .unwrap_or_default();
         if full_path.is_empty() {
             return Ok(false);
@@ -682,8 +1122,14 @@ fn rewrite_odf_manifest_xml(
     };
 
     loop {
+        if elem_count.is_multiple_of(1024)
+            && !check_odf_xml_budget(path, elem_count, policy, started, collector)
+        {
+            return (Vec::new(), false);
+        }
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                elem_count += 1;
                 if skip_depth > 0 {
                     skip_depth += 1;
                     continue;
@@ -719,6 +1165,7 @@ fn rewrite_odf_manifest_xml(
                 }
             }
             Ok(Event::Empty(e)) => {
+                elem_count += 1;
                 if skip_depth > 0 {
                     continue;
                 }
@@ -757,6 +1204,30 @@ fn rewrite_odf_manifest_xml(
                     continue;
                 }
                 if writer.write_event(Event::End(e.into_owned())).is_err() {
+                    record_odf_malformed(
+                        path,
+                        format!("XML writer failure in {path}"),
+                        ProcessingResultCode::Rejected,
+                        collector,
+                    );
+                    return (Vec::new(), false);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if let Err(err) = resolve_odf_general_ref(&r) {
+                    record_odf_malformed(
+                        path,
+                        format!("Malformed XML entity in {path}: {err}"),
+                        ProcessingResultCode::Rejected,
+                        collector,
+                    );
+                    return (Vec::new(), false);
+                }
+                if skip_depth == 0
+                    && writer
+                        .write_event(Event::GeneralRef(r.into_owned()))
+                        .is_err()
+                {
                     record_odf_malformed(
                         path,
                         format!("XML writer failure in {path}"),
@@ -806,6 +1277,8 @@ fn rewrite_odf_manifest_xml(
         }
     }
 
+    collector.object_count = collector.object_count.saturating_add(elem_count);
+
     if changed {
         collector.modified = true;
         (writer.into_inner().into_inner(), true)
@@ -822,6 +1295,7 @@ fn rewrite_odf_manifest_xml(
 /// (`6010`), pixel-re-encodes dirty embedded images under `Pictures/` (`6011`), prunes
 /// `META-INF/manifest.xml`, and rebuilds the ZIP with `mimetype` stored first uncompressed.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn protect_odf(
     bytes: &[u8],
     file_type: &str,
@@ -831,36 +1305,63 @@ pub(crate) fn protect_odf(
     policy: &CdrPolicy,
     started: Instant,
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    let mut shared_uncompressed = 0u64;
+    protect_odf_with_budget(
+        bytes,
+        file_type,
+        filename,
+        safe_name,
+        original_sha256,
+        policy,
+        &mut shared_uncompressed,
+        started,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn protect_odf_with_budget(
+    bytes: &[u8],
+    file_type: &str,
+    filename: &str,
+    safe_name: &str,
+    original_sha256: &str,
+    policy: &CdrPolicy,
+    shared_uncompressed: &mut u64,
+    started: Instant,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
     let mut collector = ReportCollector::new();
     let default_mime = "application/vnd.oasis.opendocument.text".to_string();
 
-    let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
-        record_odf_malformed(
-            safe_name,
-            "Unable to parse OpenDocument ZIP archive",
-            ProcessingResultCode::Rejected,
-            &mut collector,
-        );
-        return (
-            collector.into_report(
-                CdrOutcome::Disallowed,
-                policy,
-                "odf-cdr",
-                file_type,
-                filename,
-                safe_name.to_string(),
-                default_mime,
-                bytes.len(),
-                0,
-                original_sha256,
-                String::new(),
-                "signature match",
-                started,
-                Vec::new(),
+    let mut archive = match open_zip_validated(bytes) {
+        Ok(a) => a,
+        Err(reason) => {
+            record_odf_malformed(
+                safe_name,
+                format!("Unable to parse OpenDocument ZIP archive: {reason}"),
+                ProcessingResultCode::Rejected,
+                &mut collector,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "odf-cdr",
+                    file_type,
+                    filename,
+                    safe_name.to_string(),
+                    default_mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
                 None,
-            ),
-            None,
-        );
+            );
+        }
     };
 
     let max_entries = policy.sys.max_object_count.min(MAX_ODF_ENTRIES);
@@ -898,12 +1399,33 @@ pub(crate) fn protect_odf(
     }
 
     collector.object_count = archive.len().max(1);
+    if !bytes.starts_with(b"PK\x03\x04") {
+        collector.record_remedy(
+            6012,
+            "ODF-POLYGLOT",
+            "odf.structure",
+            safe_name,
+            "Stripped leading polyglot/SFX stub before OpenDocument archive",
+            "high",
+        );
+    }
+    if !archive.comment().is_empty() || zip_has_trailing_after_eocd(bytes) {
+        collector.record_remedy(
+            6012,
+            "ODF-POLYGLOT",
+            "odf.structure",
+            safe_name,
+            "Stripped ZIP archive comment or trailing polyglot bytes from OpenDocument archive",
+            "high",
+        );
+    }
 
     let max_stream_bytes = policy.sys.max_stream_bytes;
     let max_total_bytes = policy.archive.max_uncompressed_bytes;
     let max_ratio = policy.sys.max_expansion_ratio;
 
-    let mut total_uncompressed: u64 = 0;
+    let mut total_this_archive: u64 = 0;
+    let mut total_rebuilt_bytes: u64 = 0;
     let mut seen_names_lower: BTreeSet<String> = BTreeSet::new();
     let mut removed_parts_lower: BTreeSet<String> = BTreeSet::new();
     let mut mimetype_bytes: Option<Vec<u8>> = None;
@@ -926,7 +1448,7 @@ pub(crate) fn protect_odf(
             break;
         }
 
-        let (raw_name, is_dir, encrypted, unix_mode, declared_size, compressed_size) = {
+        let (raw_name, is_dir, encrypted, unix_mode, declared_size, compressed_size, compression) = {
             match archive.by_index_raw(i) {
                 Ok(raw) => match raw.name() {
                     Ok(n) => (
@@ -936,6 +1458,7 @@ pub(crate) fn protect_odf(
                         raw.unix_mode(),
                         raw.size(),
                         raw.compressed_size(),
+                        raw.compression(),
                     ),
                     Err(err) => {
                         record_odf_malformed(
@@ -990,6 +1513,7 @@ pub(crate) fn protect_odf(
         }
 
         if is_dir {
+            collector.modified = true;
             continue;
         }
 
@@ -1004,7 +1528,7 @@ pub(crate) fn protect_odf(
             );
             break;
         }
-        if declared_size > 1_048_576
+        if declared_size > MIN_ZIP_EXPANSION_FLOOR_BYTES
             && (declared_size as f64 / compressed_size.max(1) as f64) > max_ratio
         {
             record_odf_malformed(
@@ -1017,7 +1541,7 @@ pub(crate) fn protect_odf(
             );
             break;
         }
-        if total_uncompressed.saturating_add(declared_size) > max_total_bytes {
+        if shared_uncompressed.saturating_add(declared_size) > max_total_bytes {
             record_odf_malformed(
                 &raw_name,
                 "OpenDocument archive exceeds total uncompressed size limit",
@@ -1027,7 +1551,20 @@ pub(crate) fn protect_odf(
             break;
         }
 
-        let name = raw_name.replace('\\', "/");
+        let name = if raw_name.contains('\\') {
+            let norm = raw_name.replace('\\', "/");
+            collector.record_remedy(
+                6012,
+                "ODF-NORM-PATH",
+                "odf.structure",
+                &raw_name,
+                format!("Normalized internal backslash OpenDocument path '{raw_name}' -> '{norm}'"),
+                "high",
+            );
+            norm
+        } else {
+            raw_name
+        };
         let name_lower = name.to_ascii_lowercase();
         if !seen_names_lower.insert(name_lower.clone()) {
             record_odf_malformed(
@@ -1053,7 +1590,7 @@ pub(crate) fn protect_odf(
         };
 
         let mut buf = Vec::new();
-        let remaining_total = max_total_bytes.saturating_sub(total_uncompressed);
+        let remaining_total = max_total_bytes.saturating_sub(*shared_uncompressed);
         let read_limit = max_stream_bytes.min(remaining_total).saturating_add(1);
         if let Err(err) = entry.by_ref().take(read_limit).read_to_end(&mut buf) {
             record_odf_malformed(
@@ -1067,7 +1604,7 @@ pub(crate) fn protect_odf(
 
         let actual_size = buf.len() as u64;
         if actual_size > max_stream_bytes
-            || total_uncompressed.saturating_add(actual_size) > max_total_bytes
+            || shared_uncompressed.saturating_add(actual_size) > max_total_bytes
         {
             let rc = if actual_size > max_stream_bytes {
                 ProcessingResultCode::StructuralLimitExceeded
@@ -1082,7 +1619,7 @@ pub(crate) fn protect_odf(
             );
             break;
         }
-        if actual_size > 1_048_576
+        if actual_size > MIN_ZIP_EXPANSION_FLOOR_BYTES
             && (actual_size as f64 / compressed_size.max(1) as f64) > max_ratio
         {
             record_odf_malformed(
@@ -1093,9 +1630,21 @@ pub(crate) fn protect_odf(
             );
             break;
         }
-        total_uncompressed = total_uncompressed.saturating_add(actual_size);
+        *shared_uncompressed = shared_uncompressed.saturating_add(actual_size);
+        total_this_archive = total_this_archive.saturating_add(actual_size);
+        if total_this_archive > MIN_ZIP_EXPANSION_FLOOR_BYTES
+            && (total_this_archive as f64 / bytes.len().max(1) as f64) > max_ratio
+        {
+            record_odf_malformed(
+                &name,
+                "OpenDocument archive aggregate decompression ratio exceeded limit",
+                ProcessingResultCode::ExceededArchiveExpansionFactor,
+                &mut collector,
+            );
+            break;
+        }
 
-        // Capture required ODF `mimetype` entry
+        // Capture required ODF `mimetype` entry (canonical ODF 1.2 requires index 0 + Stored)
         if name == "mimetype" {
             if buf.len() as u64 > MAX_MIMETYPE_BYTES
                 || !buf.starts_with(ODF_MIMETYPE_PREFIX.as_bytes())
@@ -1107,6 +1656,16 @@ pub(crate) fn protect_odf(
                     &mut collector,
                 );
                 break;
+            }
+            if i != 0 || compression != CompressionMethod::Stored {
+                collector.record_remedy(
+                    6012,
+                    "ODF-MIMETYPE-NORM",
+                    "odf.structure",
+                    "mimetype",
+                    "Normalized non-canonical OpenDocument mimetype placement/compression",
+                    "medium",
+                );
             }
             mimetype_bytes = Some(buf);
             continue;
@@ -1129,123 +1688,311 @@ pub(crate) fn protect_odf(
             if collector.disallowed {
                 break;
             }
+            kept_entries.push((name, buf));
+            continue;
         }
 
-        // Re-encode embedded raster images under `Pictures/` (and sanitize embedded SVG)
-        if name_lower.starts_with("pictures/") {
-            if let Some((img_fmt, det)) = detect_image_format(&buf, "") {
-                let img_sha = sha256_hex(&buf);
-                let (img_rep, img_out) = protect_image(
-                    &buf,
-                    img_fmt,
-                    det,
-                    img_fmt.mime(),
+        // Handle ODF digital signature parts (`META-INF/*signatures*.xml`)
+        if is_odf_signature_part(&name_lower) {
+            if collector.apply(
+                policy.ooxml.digital_signatures,
+                6012,
+                "ODF-SIG",
+                "odf.digital_signatures",
+                &name,
+                format!("OpenDocument digital signature part '{name}'"),
+                "low",
+            ) {
+                removed_parts_lower.insert(name_lower);
+                continue;
+            }
+            if collector.disallowed {
+                break;
+            }
+            kept_entries.push((name, buf));
+            continue;
+        }
+
+        // Enforce ODF 1.2/1.3 package part allow-list
+        if !is_odf_allowlisted_part(&name_lower) {
+            collector.record_remedy(
+                6012,
+                "ODF-NONSPEC",
+                "odf.structure",
+                &name,
+                format!("Dropped non-standard unrecognised OpenDocument part '{name}'"),
+                "medium",
+            );
+            removed_parts_lower.insert(name_lower);
+            continue;
+        }
+
+        // Handle embedded fonts (`Fonts/*`)
+        if name_lower.starts_with("fonts/") {
+            if collector.apply(
+                policy.ooxml.embedded_fonts,
+                6012,
+                "ODF-FONT",
+                "odf.embedded_fonts",
+                &name,
+                format!("OpenDocument embedded font part '{name}'"),
+                "low",
+            ) {
+                removed_parts_lower.insert(name_lower);
+                continue;
+            }
+            if collector.disallowed {
+                break;
+            }
+            total_rebuilt_bytes = total_rebuilt_bytes.saturating_add(buf.len() as u64);
+            if total_rebuilt_bytes > max_total_bytes {
+                record_odf_malformed(
                     &name,
-                    &name,
-                    &img_sha,
-                    policy,
-                    started,
+                    "OpenDocument rebuilt output byte budget exceeded",
+                    ProcessingResultCode::ExceededArchiveSize,
+                    &mut collector,
                 );
-                match img_rep.outcome {
-                    CdrOutcome::Disallowed => {
-                        collector.record_issue(
-                            6011,
-                            "ODF-IMAGE",
-                            "odf.embedded_images",
-                            &name,
-                            format!(
-                                "Embedded OpenDocument image '{name}' failed image CDR validation"
-                            ),
-                            "high",
-                            ProcessingResultCode::BlockedByCdr,
-                        );
-                        for mut it in img_rep.issue_items {
-                            it.location = format!("{name}::{}", it.location);
-                            collector.issue_items.push(it);
-                        }
-                        break;
-                    }
-                    CdrOutcome::Sanitised => {
-                        collector.modified = true;
-                        collector.sanitisation_items.push(make_item(
-                            6011,
-                            "ODF-IMAGE",
-                            "odf.embedded_images",
-                            &name,
-                            format!(
-                                "Pixel-re-encoded OpenDocument embedded image '{name}' via image-cdr"
-                            ),
-                            "medium",
-                            "sanitised",
-                            1,
-                        ));
-                        for mut it in img_rep.sanitisation_items {
-                            it.location = format!("{name}::{}", it.location);
-                            collector.sanitisation_items.push(it);
-                        }
-                        for mut it in img_rep.remedy_items {
-                            it.location = format!("{name}::{}", it.location);
-                            collector.remedy_items.push(it);
-                        }
-                        kept_entries.push((name, img_out.unwrap_or(buf)));
-                        continue;
-                    }
-                    CdrOutcome::Clean | CdrOutcome::Unsupported => {
-                        kept_entries.push((name, buf));
-                        continue;
-                    }
+                break;
+            }
+            kept_entries.push((name, buf));
+            continue;
+        }
+
+        // Handle embedded images/SVGs under BOTH `Pictures/` and `Thumbnails/`, honoring `policy.ooxml.embedded_images`
+        if name_lower.starts_with("pictures/") || name_lower.starts_with("thumbnails/") {
+            match policy.ooxml.embedded_images {
+                PolicyAction::Disallow => {
+                    collector.apply(
+                        PolicyAction::Disallow,
+                        6011,
+                        "ODF-IMAGE",
+                        "odf.embedded_images",
+                        &name,
+                        format!("Embedded OpenDocument image '{name}' disallowed by policy"),
+                        "medium",
+                    );
+                    break;
                 }
-            } else if name_lower.ends_with(".svg") || looks_like_svg(&buf) {
-                let svg_sha = sha256_hex(&buf);
-                let (svg_rep, svg_out) = protect_html_svg(
-                    &buf,
-                    "image/svg",
-                    &name,
-                    &name,
-                    &svg_sha,
-                    true,
-                    "content heuristic",
-                    policy,
-                    started,
-                );
-                match svg_rep.outcome {
-                    CdrOutcome::Disallowed => {
-                        collector.record_issue(
-                            6008,
-                            "ODF-SCRIPT",
-                            "odf.scripts",
+                PolicyAction::Sanitise => {
+                    collector.apply(
+                        PolicyAction::Sanitise,
+                        6011,
+                        "ODF-IMAGE",
+                        "odf.embedded_images",
+                        &name,
+                        format!("Stripped embedded OpenDocument image '{name}'"),
+                        "medium",
+                    );
+                    removed_parts_lower.insert(name_lower);
+                    continue;
+                }
+                PolicyAction::Allow => {
+                    if let Some((img_fmt, det)) = detect_image_format(&buf, "") {
+                        let img_sha = sha256_hex(&buf);
+                        let (img_rep, img_out) = protect_image(
+                            &buf,
+                            img_fmt,
+                            det,
+                            img_fmt.mime(),
+                            &name,
+                            &name,
+                            &img_sha,
+                            policy,
+                            started,
+                        );
+                        match img_rep.outcome {
+                            CdrOutcome::Disallowed => {
+                                collector.record_issue(
+                                    6011,
+                                    "ODF-IMAGE",
+                                    "odf.embedded_images",
+                                    &name,
+                                    format!(
+                                        "Embedded OpenDocument image '{name}' failed image CDR validation"
+                                    ),
+                                    "high",
+                                    ProcessingResultCode::BlockedByCdr,
+                                );
+                                for mut it in img_rep.issue_items {
+                                    it.location = format!("{name}::{}", it.location);
+                                    collector.push_issue_item(it);
+                                }
+                                break;
+                            }
+                            CdrOutcome::Sanitised => {
+                                collector.modified = true;
+                                collector.push_sanitisation_item(make_item(
+                                    6011,
+                                    "ODF-IMAGE",
+                                    "odf.embedded_images",
+                                    &name,
+                                    format!(
+                                        "Pixel-re-encoded OpenDocument embedded image '{name}' via image-cdr"
+                                    ),
+                                    "medium",
+                                    "sanitised",
+                                    1,
+                                ));
+                                for mut it in img_rep.sanitisation_items {
+                                    it.location = format!("{name}::{}", it.location);
+                                    collector.push_sanitisation_item(it);
+                                }
+                                for mut it in img_rep.remedy_items {
+                                    it.location = format!("{name}::{}", it.location);
+                                    collector.push_remedy_item(it);
+                                }
+                                let out_img = img_out.unwrap_or(buf);
+                                total_rebuilt_bytes =
+                                    total_rebuilt_bytes.saturating_add(out_img.len() as u64);
+                                if total_rebuilt_bytes > max_total_bytes {
+                                    record_odf_malformed(
+                                        &name,
+                                        "OpenDocument rebuilt image output exceeded byte budget",
+                                        ProcessingResultCode::ExceededArchiveSize,
+                                        &mut collector,
+                                    );
+                                    break;
+                                }
+                                kept_entries.push((name, out_img));
+                                continue;
+                            }
+                            CdrOutcome::Clean => {
+                                let out_img = img_out.unwrap_or(buf);
+                                total_rebuilt_bytes =
+                                    total_rebuilt_bytes.saturating_add(out_img.len() as u64);
+                                if total_rebuilt_bytes > max_total_bytes {
+                                    record_odf_malformed(
+                                        &name,
+                                        "OpenDocument rebuilt image output exceeded byte budget",
+                                        ProcessingResultCode::ExceededArchiveSize,
+                                        &mut collector,
+                                    );
+                                    break;
+                                }
+                                kept_entries.push((name, out_img));
+                                continue;
+                            }
+                            CdrOutcome::Unsupported => {
+                                collector.record_remedy(
+                                    6011,
+                                    "ODF-IMAGE",
+                                    "odf.embedded_images",
+                                    &name,
+                                    format!(
+                                        "Stripped unsupported embedded OpenDocument image '{name}'"
+                                    ),
+                                    "medium",
+                                );
+                                removed_parts_lower.insert(name_lower);
+                                continue;
+                            }
+                        }
+                    } else if name_lower.ends_with(".svg") || looks_like_svg(&buf) {
+                        let svg_sha = sha256_hex(&buf);
+                        let (svg_rep, svg_out) = protect_html_svg(
+                            &buf,
+                            "image/svg",
+                            &name,
+                            &name,
+                            &svg_sha,
+                            true,
+                            "content heuristic",
+                            policy,
+                            started,
+                        );
+                        match svg_rep.outcome {
+                            CdrOutcome::Disallowed => {
+                                collector.record_issue(
+                                    6008,
+                                    "ODF-SCRIPT",
+                                    "odf.scripts",
+                                    &name,
+                                    format!(
+                                        "Embedded OpenDocument SVG '{name}' disallowed by HTML/SVG policy"
+                                    ),
+                                    "high",
+                                    ProcessingResultCode::BlockedByCdr,
+                                );
+                                break;
+                            }
+                            CdrOutcome::Sanitised => {
+                                collector.modified = true;
+                                collector.push_sanitisation_item(make_item(
+                                    6008,
+                                    "ODF-SCRIPT",
+                                    "odf.scripts",
+                                    &name,
+                                    format!(
+                                        "Sanitized active content in embedded ODF SVG '{name}'"
+                                    ),
+                                    "high",
+                                    "sanitised",
+                                    1,
+                                ));
+                                let out_svg = svg_out.unwrap_or(buf);
+                                total_rebuilt_bytes =
+                                    total_rebuilt_bytes.saturating_add(out_svg.len() as u64);
+                                if total_rebuilt_bytes > max_total_bytes {
+                                    record_odf_malformed(
+                                        &name,
+                                        "OpenDocument rebuilt SVG output exceeded byte budget",
+                                        ProcessingResultCode::ExceededArchiveSize,
+                                        &mut collector,
+                                    );
+                                    break;
+                                }
+                                kept_entries.push((name, out_svg));
+                                continue;
+                            }
+                            CdrOutcome::Clean => {
+                                let out_svg = svg_out.unwrap_or(buf);
+                                total_rebuilt_bytes =
+                                    total_rebuilt_bytes.saturating_add(out_svg.len() as u64);
+                                kept_entries.push((name, out_svg));
+                                continue;
+                            }
+                            CdrOutcome::Unsupported => {
+                                collector.record_remedy(
+                                    6008,
+                                    "ODF-SCRIPT",
+                                    "odf.scripts",
+                                    &name,
+                                    format!("Stripped unsupported embedded SVG '{name}'"),
+                                    "medium",
+                                );
+                                removed_parts_lower.insert(name_lower);
+                                continue;
+                            }
+                        }
+                    } else {
+                        // Drop unrecognized non-image/non-SVG files smuggled into Pictures/ or Thumbnails/
+                        collector.record_remedy(
+                            6012,
+                            "ODF-NONSPEC",
+                            "odf.structure",
                             &name,
                             format!(
-                                "Embedded OpenDocument SVG '{name}' disallowed by HTML/SVG policy"
+                                "Dropped unrecognized non-image file '{name}' from OpenDocument media directory"
                             ),
                             "high",
-                            ProcessingResultCode::BlockedByCdr,
                         );
-                        break;
-                    }
-                    CdrOutcome::Sanitised => {
-                        collector.modified = true;
-                        collector.sanitisation_items.push(make_item(
-                            6008,
-                            "ODF-SCRIPT",
-                            "odf.scripts",
-                            &name,
-                            format!("Sanitized active content in embedded ODF SVG '{name}'"),
-                            "high",
-                            "sanitised",
-                            1,
-                        ));
-                        kept_entries.push((name, svg_out.unwrap_or(buf)));
-                        continue;
-                    }
-                    CdrOutcome::Clean | CdrOutcome::Unsupported => {
-                        kept_entries.push((name, buf));
+                        removed_parts_lower.insert(name_lower);
                         continue;
                     }
                 }
             }
         }
 
+        total_rebuilt_bytes = total_rebuilt_bytes.saturating_add(buf.len() as u64);
+        if total_rebuilt_bytes > max_total_bytes {
+            record_odf_malformed(
+                &name,
+                "OpenDocument rebuilt output byte budget exceeded",
+                ProcessingResultCode::ExceededArchiveSize,
+                &mut collector,
+            );
+            break;
+        }
         kept_entries.push((name, buf));
     }
 
@@ -1265,11 +2012,23 @@ pub(crate) fn protect_odf(
         );
     }
 
-    // Second pass: rewrite content.xml, styles.xml, meta.xml, and META-INF/manifest.xml
+    // Second pass: rewrite content.xml, styles.xml, settings.xml, meta.xml, *.rdf, and META-INF/manifest.xml
     let mut final_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(kept_entries.len());
     if !collector.disallowed {
         for (name, data) in kept_entries {
             if collector.disallowed {
+                break;
+            }
+            if is_timed_out(started, policy) {
+                collector.record_issue(
+                    9005,
+                    "SYS-TIMEOUT",
+                    "sys.limits",
+                    &name,
+                    format!("ODF CDR exceeded {}s timeout", policy.sys.timeout_secs),
+                    "high",
+                    ProcessingResultCode::TimeoutExceeded,
+                );
                 break;
             }
             let lower = name.to_ascii_lowercase();
@@ -1278,7 +2037,8 @@ pub(crate) fn protect_odf(
                 if was_utf16 {
                     collector.modified = true;
                 }
-                let (rewritten, changed) = scrub_odf_meta_xml(&name, &text, policy, &mut collector);
+                let (rewritten, changed) =
+                    scrub_odf_meta_xml(&name, &text, policy, started, &mut collector);
                 if changed || was_utf16 {
                     final_entries.push((name, rewritten));
                 } else {
@@ -1294,6 +2054,7 @@ pub(crate) fn protect_odf(
                     &text,
                     &removed_parts_lower,
                     policy,
+                    started,
                     &mut collector,
                 );
                 if changed || was_utf16 {
@@ -1301,13 +2062,18 @@ pub(crate) fn protect_odf(
                 } else {
                     final_entries.push((name, data));
                 }
-            } else if lower == "content.xml" || lower == "styles.xml" || lower.ends_with(".xml") {
+            } else if lower == "content.xml"
+                || lower == "styles.xml"
+                || lower == "settings.xml"
+                || lower.ends_with(".xml")
+                || lower.ends_with(".rdf")
+            {
                 let (text, was_utf16) = decode_xml_bytes(&data);
                 if was_utf16 {
                     collector.modified = true;
                 }
                 let (rewritten, changed) =
-                    rewrite_odf_content_xml(&name, &text, policy, &mut collector);
+                    rewrite_odf_content_xml(&name, &text, policy, started, &mut collector);
                 if changed || was_utf16 {
                     final_entries.push((name, rewritten));
                 } else {
@@ -1342,7 +2108,7 @@ pub(crate) fn protect_odf(
         );
     }
 
-    collector.content_items.push(make_item(
+    collector.push_content_item(make_item(
         6012,
         "ODF-PARTS",
         "odf.structure",
@@ -1357,30 +2123,8 @@ pub(crate) fn protect_odf(
         (final_entries.len() + 1) as u32,
     ));
 
-    if !collector.modified {
-        return (
-            collector.into_report(
-                CdrOutcome::Clean,
-                policy,
-                "odf-cdr",
-                file_type,
-                filename,
-                safe_name.to_string(),
-                resolved_mime,
-                bytes.len(),
-                bytes.len(),
-                original_sha256,
-                original_sha256.to_string(),
-                "signature match",
-                started,
-                Vec::new(),
-                None,
-            ),
-            Some(bytes.to_vec()),
-        );
-    }
-
-    // Rebuild ZIP with `mimetype` written FIRST using `CompressionMethod::Stored` (ODF 1.2 spec)
+    // Always rebuild ZIP canonically with `mimetype` written FIRST using `CompressionMethod::Stored`
+    // (ODF 1.2 spec) — never return raw input bytes verbatim.
     let mut out_cursor = Cursor::new(Vec::new());
     {
         let mut zw = ZipWriter::new(&mut out_cursor);
@@ -1481,9 +2225,43 @@ pub(crate) fn protect_odf(
     }
 
     let out_bytes = out_cursor.into_inner();
+    if out_bytes.len() as u64 > max_total_bytes {
+        record_odf_malformed(
+            safe_name,
+            "Rebuilt OpenDocument archive exceeded maximum byte budget",
+            ProcessingResultCode::ExceededArchiveSize,
+            &mut collector,
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "odf-cdr",
+                file_type,
+                filename,
+                safe_name.to_string(),
+                resolved_mime,
+                bytes.len(),
+                0,
+                original_sha256,
+                String::new(),
+                "signature match",
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
+
     let sanitized_sha256 = sha256_hex(&out_bytes);
+    let outcome = if collector.modified {
+        CdrOutcome::Sanitised
+    } else {
+        CdrOutcome::Clean
+    };
     let report = collector.into_report(
-        CdrOutcome::Sanitised,
+        outcome,
         policy,
         "odf-cdr",
         file_type,
@@ -1505,6 +2283,7 @@ pub(crate) fn protect_odf(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zip::ZipArchive;
 
     fn build_zip(entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::new());

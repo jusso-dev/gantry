@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
@@ -8,12 +9,14 @@ use axum::Json;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::Utc;
-use gantry_core::{evaluate_gatekeeper, IngressOptions, PersistMode};
+use gantry_core::gatekeeper::evaluate_gatekeeper_with_cdr;
+use gantry_core::{IngressOptions, PersistMode};
 use gantry_identify::identify_bytes_with_name;
 use gantry_models::{
     BadlistEntry, CdrPolicy, CveSeverityGate, DlpGateMode, EncryptedArchiveAction,
-    GatekeeperAction, GatekeeperProfile, IocReputationResult, MetaDefenderQuotaBucket,
-    MetaDefenderStatusSnapshot, ThreatFeedKind, ThreatFeedSyncSummary,
+    GatekeeperAction, GatekeeperProfile, IocReputationResult, ListEntryType,
+    MetaDefenderQuotaBucket, MetaDefenderStatusSnapshot, Signature, ThreatFeedKind,
+    ThreatFeedSyncSummary, User,
 };
 use gantry_services::dlp::{redact_bytes_dlp, scan_bytes_dlp, DlpAction, DlpPolicy};
 use gantry_services::external_intel::is_tlp_red;
@@ -22,10 +25,12 @@ use gantry_services::threat_feeds::{
     fetch_metadefender_status, lookup_metadefender_ioc, parse_malwarebazaar_sha256_feed,
     parse_threatfox_json_feed, parse_yara_bundle,
 };
+use gantry_store::redact_list_sources;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{AdminUser, AuthUser};
+use crate::auth::{AdminUser, AuthUser, CallerAuth};
+use crate::enterprise_auth::ApiRateLimiter;
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
@@ -40,8 +45,15 @@ const MAX_IOC_VALUE_LEN: usize = 2048;
 const METADEFENDER_DEFAULT_BASE_URL: &str = "https://api.metadefender.com";
 const METADEFENDER_STATUS_CACHE_KEY: &str = "metadefender:status";
 const METADEFENDER_STATUS_TTL_SECS: i64 = 60;
+const METADEFENDER_STATUS_ERROR_TTL_SECS: i64 = 15;
+const METADEFENDER_IOC_USER_RPM: u32 = 30;
 const IOC_CACHE_TTL_KNOWN_SECS: i64 = 3_600;
 const IOC_CACHE_TTL_UNKNOWN_SECS: i64 = 300;
+
+fn metadefender_user_rate_limiter() -> &'static ApiRateLimiter {
+    static LIMITER: OnceLock<ApiRateLimiter> = OnceLock::new();
+    LIMITER.get_or_init(|| ApiRateLimiter::new(METADEFENDER_IOC_USER_RPM))
+}
 
 fn is_builtin_profile_name(name: &str) -> bool {
     BUILTIN_PROFILE_NAMES
@@ -59,15 +71,6 @@ fn builtin_profile_preset(name: &str) -> Option<GatekeeperProfile> {
     }
 }
 
-fn builtin_cdr_preset(name: &str) -> Option<CdrPolicy> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "default" => Some(CdrPolicy::preset_default()),
-        "strict" => Some(CdrPolicy::preset_strict()),
-        "permissive" => Some(CdrPolicy::preset_permissive()),
-        _ => None,
-    }
-}
-
 fn is_builtin_dlp_policy_name(name: &str) -> bool {
     BUILTIN_DLP_POLICY_NAMES
         .iter()
@@ -75,7 +78,7 @@ fn is_builtin_dlp_policy_name(name: &str) -> bool {
 }
 
 fn validate_identifier_name(raw: &str, label: &str) -> ApiResult<String> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed.len() > 64
         || !trimmed
@@ -86,7 +89,7 @@ fn validate_identifier_name(raw: &str, label: &str) -> ApiResult<String> {
             "{label} name must be 1-64 characters and contain only ASCII alphanumeric, '-', or '_' characters"
         )));
     }
-    Ok(trimmed.to_string())
+    Ok(trimmed)
 }
 
 fn non_empty(opt: Option<String>) -> Option<String> {
@@ -155,19 +158,43 @@ fn decode_json_bytes(
     }
 }
 
-fn resolve_dlp_policy(state: &AppState, policy_name: &str) -> ApiResult<DlpPolicy> {
-    let trimmed = policy_name.trim();
-    let effective_name = if trimmed.is_empty() {
+fn resolve_cdr_policy_strict(state: &AppState, policy_name: &str) -> ApiResult<CdrPolicy> {
+    let norm = policy_name.trim().to_ascii_lowercase();
+    let effective_name = if norm.is_empty() {
         "default"
     } else {
-        trimmed
+        norm.as_str()
+    };
+    if let Some(found) = state.db().get_cdr_policy(effective_name)? {
+        return Ok(found);
+    }
+    if effective_name == "default" {
+        return Ok(CdrPolicy::preset_default());
+    }
+    Err(ApiError::NotFound(format!(
+        "CDR policy '{effective_name}' not found"
+    )))
+}
+
+fn resolve_dlp_policy(state: &AppState, policy_name: &str) -> ApiResult<DlpPolicy> {
+    let norm = policy_name.trim().to_ascii_lowercase();
+    let effective_name = if norm.is_empty() {
+        "default"
+    } else {
+        norm.as_str()
     };
     if let Some(val) = state.db().get_dlp_policy_json(effective_name)? {
-        if let Ok(parsed) = serde_json::from_value::<DlpPolicy>(val) {
-            return Ok(parsed);
-        }
+        let parsed = serde_json::from_value::<DlpPolicy>(val).map_err(|e| {
+            ApiError::Internal(format!("Corrupted DLP policy '{effective_name}': {e}"))
+        })?;
+        return Ok(parsed);
     }
-    Ok(DlpPolicy::from_mode(effective_name))
+    if is_builtin_dlp_policy_name(effective_name) {
+        return Ok(DlpPolicy::from_mode(effective_name));
+    }
+    Err(ApiError::NotFound(format!(
+        "DLP policy '{effective_name}' not found"
+    )))
 }
 
 fn policy_has_enforce_action(policy: &DlpPolicy) -> bool {
@@ -296,11 +323,13 @@ pub async fn get_profile(
     AuthUser(_user): AuthUser,
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<GatekeeperProfile>> {
-    let trimmed = name.trim();
+    let normalized = name.trim().to_ascii_lowercase();
     let profile = state
         .db()
-        .get_gatekeeper_profile(trimmed)?
-        .ok_or_else(|| ApiError::NotFound(format!("Gatekeeper profile '{trimmed}' not found")))?;
+        .get_gatekeeper_profile(&normalized)?
+        .ok_or_else(|| {
+            ApiError::NotFound(format!("Gatekeeper profile '{normalized}' not found"))
+        })?;
     ok(profile)
 }
 
@@ -344,9 +373,13 @@ pub async fn put_profile(
             .unwrap_or(base.block_on_type_mismatch),
         max_threat_score,
         dlp_mode: input.dlp_mode.unwrap_or(base.dlp_mode),
-        dlp_policy_name: non_empty(input.dlp_policy_name).unwrap_or(base.dlp_policy_name),
+        dlp_policy_name: non_empty(input.dlp_policy_name)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| base.dlp_policy_name.to_ascii_lowercase()),
         cdr_enabled: input.cdr_enabled.unwrap_or(base.cdr_enabled),
-        cdr_policy_name: non_empty(input.cdr_policy_name).unwrap_or(base.cdr_policy_name),
+        cdr_policy_name: non_empty(input.cdr_policy_name)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| base.cdr_policy_name.to_ascii_lowercase()),
         cdr_watermark: input.cdr_watermark.unwrap_or(base.cdr_watermark),
         cve_gate: input.cve_gate.unwrap_or(base.cve_gate),
         encrypted_archive_action: input
@@ -376,18 +409,18 @@ pub async fn delete_profile(
     AdminUser(admin): AdminUser,
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    let trimmed = name.trim();
-    let deleted = state.db().delete_gatekeeper_profile(trimmed)?;
+    let normalized = name.trim().to_ascii_lowercase();
+    let deleted = state.db().delete_gatekeeper_profile(&normalized)?;
     let _ = state.db().append_audit_log(
         &admin.username,
         "gatekeeper_profile.delete",
-        trimmed,
+        &normalized,
         "success",
         json!({ "deleted": deleted }),
     );
     ok(json!({
         "deleted": deleted,
-        "name": trimmed,
+        "name": normalized,
     }))
 }
 
@@ -494,15 +527,14 @@ pub async fn evaluate(
     let final_filename = filename.unwrap_or_else(|| "upload.bin".to_string());
 
     let profile = if let Some(requested_name) = profile_name {
-        if let Some(found) = state.db().get_gatekeeper_profile(&requested_name)? {
-            found
-        } else if let Some(preset) = builtin_profile_preset(&requested_name) {
-            preset
-        } else {
-            return Err(ApiError::NotFound(format!(
-                "Gatekeeper profile '{requested_name}' not found"
-            )));
-        }
+        let norm_name = requested_name.trim().to_ascii_lowercase();
+        // Fail closed on missing or deleted built-in/custom profiles (X-cd712e564b, X-781c088d03).
+        state
+            .db()
+            .get_gatekeeper_profile(&norm_name)?
+            .ok_or_else(|| {
+                ApiError::NotFound(format!("Gatekeeper profile '{norm_name}' not found"))
+            })?
     } else {
         state
             .db()
@@ -510,18 +542,27 @@ pub async fn evaluate(
             .unwrap_or_else(GatekeeperProfile::preset_default)
     };
 
-    let cdr_policy = state
-        .db()
-        .get_cdr_policy(&profile.cdr_policy_name)?
-        .or_else(|| builtin_cdr_preset(&profile.cdr_policy_name))
-        .unwrap_or_else(CdrPolicy::preset_default);
-
+    let cdr_policy = resolve_cdr_policy_strict(&state, &profile.cdr_policy_name)?;
     let dlp_policy = resolve_dlp_policy(&state, &profile.dlp_policy_name)?;
 
     let classification =
         state.normalize_and_check_classification(&user, classification_raw.as_deref())?;
 
-    let should_scan = run_scan.unwrap_or(bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES);
+    // Fail closed when payload > 10 MiB and run_scan is omitted so attackers cannot pad files
+    // past the inline limit to silently skip malware scanning (X-73c94dd098 / F-929ba0c5f9).
+    let should_scan = match run_scan {
+        Some(explicit) => explicit,
+        None => {
+            if bytes.len() > DEFAULT_INLINE_SCAN_LIMIT_BYTES {
+                return Err(ApiError::PayloadTooLarge(format!(
+                    "Payload size {} bytes exceeds default inline Gatekeeper scan limit ({DEFAULT_INLINE_SCAN_LIMIT_BYTES} bytes); pass run_scan=true to scan larger payloads",
+                    bytes.len()
+                )));
+            }
+            true
+        }
+    };
+
     let threat_score = if should_scan {
         let opts = IngressOptions {
             filename: final_filename.clone(),
@@ -533,26 +574,43 @@ pub async fn evaluate(
         };
         let scan_event = state
             .engine
-            .scan_ingress(bytes.clone(), opts, &user.username)
+            .scan_ingress_for_user(
+                bytes.clone(),
+                opts,
+                &user.username,
+                Some(&user.classification),
+            )
             .await?;
         scan_event.scan.score
     } else {
         0
     };
 
-    let eval = tokio::task::spawn_blocking(move || {
-        evaluate_gatekeeper(
-            &bytes,
-            &final_filename,
-            threat_score,
-            &classification,
-            &profile,
-            &cdr_policy,
-            &dlp_policy,
-        )
-    })
-    .await
-    .map_err(|e| ApiError::Internal(format!("Gatekeeper evaluation task failed: {e}")))?;
+    // Route Stage 4 Deep CDR through the isolated CDR sandbox worker whenever --cdr-sandbox is
+    // enabled (F-07a8ad98fa, F-fac5fd8c1e).
+    let sandbox = state.cdr_sandbox;
+    let mut eval = evaluate_gatekeeper_with_cdr(
+        &bytes,
+        &final_filename,
+        threat_score,
+        &classification,
+        &profile,
+        &cdr_policy,
+        &dlp_policy,
+        move |b, ft, fnm, pol| async move {
+            crate::cdr_sandbox::protect_bytes_with_isolation(b, ft, fnm, pol, sandbox).await
+        },
+    )
+    .await;
+
+    if !should_scan {
+        for stage in &mut eval.decision.stages {
+            if stage.stage == "malware_scan" {
+                stage.status = "skipped".to_string();
+                stage.detail = "Malware scan skipped by explicit caller request".to_string();
+            }
+        }
+    }
 
     ok(json!({
         "decision": eval.decision,
@@ -664,18 +722,39 @@ pub async fn delete_dlp_policy(
     AdminUser(admin): AdminUser,
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    let trimmed = name.trim();
-    let deleted = state.db().delete_dlp_policy(trimmed)?;
+    let normalized = name.trim().to_ascii_lowercase();
+    if is_builtin_dlp_policy_name(&normalized) {
+        return Err(ApiError::BadRequest(format!(
+            "Cannot delete built-in DLP policy '{normalized}'"
+        )));
+    }
+
+    // Prevent deleting a custom DLP policy still referenced by any Gatekeeper profile (X-b721ebec49).
+    let referencing_profiles: Vec<String> = state
+        .db()
+        .list_gatekeeper_profiles()?
+        .into_iter()
+        .filter(|p| p.dlp_policy_name.trim().eq_ignore_ascii_case(&normalized))
+        .map(|p| p.name)
+        .collect();
+    if !referencing_profiles.is_empty() {
+        return Err(ApiError::Conflict(format!(
+            "Cannot delete DLP policy '{normalized}': still referenced by Gatekeeper profile(s): {}",
+            referencing_profiles.join(", ")
+        )));
+    }
+
+    let deleted = state.db().delete_dlp_policy(&normalized)?;
     let _ = state.db().append_audit_log(
         &admin.username,
         "dlp_policy.delete",
-        trimmed,
+        &normalized,
         "success",
         json!({ "deleted": deleted }),
     );
     ok(json!({
         "deleted": deleted,
-        "name": trimmed,
+        "name": normalized,
     }))
 }
 
@@ -953,6 +1032,71 @@ pub struct FeedImportRequest {
     pub max_entries: Option<usize>,
 }
 
+/// Merge an incoming threat-feed badlist entry with any existing row so feed syncs never
+/// re-enable disabled false positives, downgrade classifications, clear expiries, or wipe
+/// existing provenance sources (X-b539b287d9).
+fn merge_imported_badlist_entry(
+    state: &AppState,
+    admin: &User,
+    incoming: &BadlistEntry,
+) -> ApiResult<BadlistEntry> {
+    let Some(mut existing) = state.db().get_badlist(&incoming.id)? else {
+        return Ok(incoming.clone());
+    };
+    state.ensure_accessible(admin, &existing.classification)?;
+
+    // Preserve higher classification (fail closed to restricted on incompatible markings).
+    existing.classification = state
+        .markings()
+        .max_classification(&existing.classification, &incoming.classification)
+        .unwrap_or_else(|_| state.markings().restricted().to_string());
+
+    // Preserve existing `enabled`, `expiry_ts`, and `added`; merge provenance `sources`.
+    for inc_src in &incoming.sources {
+        if let Some(cur) = existing
+            .sources
+            .iter_mut()
+            .find(|s| s.name == inc_src.name && s.source_type == inc_src.source_type)
+        {
+            for r in &inc_src.reason {
+                if !cur.reason.contains(r) {
+                    cur.reason.push(r.clone());
+                }
+            }
+            cur.classification = state
+                .markings()
+                .max_classification(&cur.classification, &inc_src.classification)
+                .unwrap_or_else(|_| state.markings().restricted().to_string());
+        } else {
+            existing.sources.push(inc_src.clone());
+        }
+    }
+    existing.updated = Utc::now();
+    Ok(existing)
+}
+
+/// Merge an incoming YARA feed signature with any existing row so re-imports preserve
+/// DISABLED/NOISY status, elevated classifications, and hit statistics (X-8b95241068).
+fn merge_imported_signature(
+    state: &AppState,
+    admin: &User,
+    incoming: &Signature,
+) -> ApiResult<Signature> {
+    let Some(existing) = state.db().get_signature(&incoming.id)? else {
+        return Ok(incoming.clone());
+    };
+    state.ensure_accessible(admin, &existing.classification)?;
+
+    let mut merged = incoming.clone();
+    merged.status = existing.status;
+    merged.stats = existing.stats;
+    merged.classification = state
+        .markings()
+        .max_classification(&existing.classification, &incoming.classification)
+        .unwrap_or_else(|_| state.markings().restricted().to_string());
+    Ok(merged)
+}
+
 /// `POST /api/v4/intel/feeds/import` — Import open-source MalwareBazaar, ThreatFox,
 /// YARA ruleset, or OSV advisory bundles directly into local Gantry stores (Admin only).
 pub async fn import_feed(
@@ -990,7 +1134,9 @@ pub async fn import_feed(
                 parse_malwarebazaar_sha256_feed(&body.data, &source, max_entries);
             skipped = parsed_skipped;
             for entry in &entries {
-                match state.db().put_badlist(entry) {
+                match merge_imported_badlist_entry(&state, &admin, entry)
+                    .and_then(|merged| state.db().put_badlist(&merged).map_err(ApiError::from))
+                {
                     Ok(()) => imported += 1,
                     Err(err) => {
                         skipped += 1;
@@ -1008,7 +1154,9 @@ pub async fn import_feed(
                 parse_threatfox_json_feed(&body.data, &source, max_entries);
             skipped = parsed_skipped;
             for entry in &entries {
-                match state.db().put_badlist(entry) {
+                match merge_imported_badlist_entry(&state, &admin, entry)
+                    .and_then(|merged| state.db().put_badlist(&merged).map_err(ApiError::from))
+                {
                     Ok(()) => imported += 1,
                     Err(err) => {
                         skipped += 1;
@@ -1026,7 +1174,9 @@ pub async fn import_feed(
                 parse_yara_bundle(&body.data, &source, max_entries);
             skipped = parsed_skipped;
             for sig in &sigs {
-                match state.db().put_signature(sig) {
+                match merge_imported_signature(&state, &admin, sig)
+                    .and_then(|merged| state.db().put_signature(&merged).map_err(ApiError::from))
+                {
                     Ok(()) => imported += 1,
                     Err(err) => {
                         skipped += 1;
@@ -1149,19 +1299,22 @@ fn lookup_local_badlist_ioc(
     ioc_type: &str,
     value: &str,
 ) -> ApiResult<Option<BadlistEntry>> {
+    let now = Utc::now();
     let found = match ioc_type {
         "hash" => {
+            // Only query active, non-expired file-hash badlist entries (never fall back to
+            // unvalidated `get_badlist(value)` which could match expired or non-File rows — X-217347c22b).
             let by_hash = match value.len() {
                 64 => state.db().find_badlist_by_hash(Some(value), None, None)?,
                 40 => state.db().find_badlist_by_hash(None, Some(value), None)?,
                 32 => state.db().find_badlist_by_hash(None, None, Some(value))?,
                 _ => None,
             };
-            if by_hash.is_some() {
-                by_hash
-            } else {
-                state.db().get_badlist(value)?.filter(|entry| entry.enabled)
-            }
+            by_hash.filter(|entry| {
+                entry.enabled
+                    && entry.entry_type == ListEntryType::File
+                    && entry.expiry_ts.is_none_or(|ts| ts > now)
+            })
         }
         "ip" => state.db().find_badlist_by_tag("network.static.ip", value)?,
         "domain" => state
@@ -1179,7 +1332,7 @@ fn lookup_local_badlist_ioc(
 /// & quota telemetry (cached 60s; zero network traffic when unconfigured).
 pub async fn metadefender_status(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<MetaDefenderStatusSnapshot>> {
     let Some(api_key) = resolve_metadefender_api_key() else {
         return ok(MetaDefenderStatusSnapshot {
@@ -1201,9 +1354,33 @@ pub async fn metadefender_status(
     };
 
     if let Some(cached_val) = state.db().get_intel_cache(METADEFENDER_STATUS_CACHE_KEY)? {
-        if let Ok(snapshot) = serde_json::from_value::<MetaDefenderStatusSnapshot>(cached_val) {
+        if let Ok(mut snapshot) = serde_json::from_value::<MetaDefenderStatusSnapshot>(cached_val) {
+            if !caller.is_effective_admin() && snapshot.error.is_some() {
+                snapshot.error = Some("MetaDefender status check failed".to_string());
+            }
             return ok(snapshot);
         }
+    }
+
+    // Only effective administrators may trigger uncached live MetaDefender status probes
+    // so non-admins cannot exhaust external API quota or probe backend reachability (F-5dcb936ef1).
+    if !caller.is_effective_admin() {
+        return ok(MetaDefenderStatusSnapshot {
+            configured: true,
+            reachable: false,
+            license_type: "unknown".to_string(),
+            paid_user: false,
+            enforce_private_scan: false,
+            time_interval: "daily".to_string(),
+            max_upload_file_size_mb: 0,
+            reputation: MetaDefenderQuotaBucket::default(),
+            prevention: MetaDefenderQuotaBucket::default(),
+            sandbox: MetaDefenderQuotaBucket::default(),
+            feed: MetaDefenderQuotaBucket::default(),
+            threat_intel_search: MetaDefenderQuotaBucket::default(),
+            error: None,
+            checked_at: Utc::now(),
+        });
     }
 
     let base_url = resolve_metadefender_base_url();
@@ -1219,25 +1396,55 @@ pub async fn metadefender_status(
             }
             snap
         }
-        Err(err) => MetaDefenderStatusSnapshot {
-            configured: true,
-            reachable: false,
-            license_type: "unknown".to_string(),
-            paid_user: false,
-            enforce_private_scan: false,
-            time_interval: "daily".to_string(),
-            max_upload_file_size_mb: 0,
-            reputation: MetaDefenderQuotaBucket::default(),
-            prevention: MetaDefenderQuotaBucket::default(),
-            sandbox: MetaDefenderQuotaBucket::default(),
-            feed: MetaDefenderQuotaBucket::default(),
-            threat_intel_search: MetaDefenderQuotaBucket::default(),
-            error: Some(format!("MetaDefender status check failed: {err}")),
-            checked_at: Utc::now(),
-        },
+        Err(err) => {
+            tracing::warn!(error = %err, "MetaDefender status check failed");
+            let snap = MetaDefenderStatusSnapshot {
+                configured: true,
+                reachable: false,
+                license_type: "unknown".to_string(),
+                paid_user: false,
+                enforce_private_scan: false,
+                time_interval: "daily".to_string(),
+                max_upload_file_size_mb: 0,
+                reputation: MetaDefenderQuotaBucket::default(),
+                prevention: MetaDefenderQuotaBucket::default(),
+                sandbox: MetaDefenderQuotaBucket::default(),
+                feed: MetaDefenderQuotaBucket::default(),
+                threat_intel_search: MetaDefenderQuotaBucket::default(),
+                error: Some("MetaDefender status check failed".to_string()),
+                checked_at: Utc::now(),
+            };
+            // Cache transient failure briefly to prevent repeated uncached outbound retries.
+            if let Ok(val) = serde_json::to_value(&snap) {
+                let _ = state.db().put_intel_cache(
+                    METADEFENDER_STATUS_CACHE_KEY,
+                    "metadefender",
+                    METADEFENDER_STATUS_ERROR_TTL_SECS,
+                    &val,
+                );
+            }
+            snap
+        }
     };
 
     ok(snapshot)
+}
+
+fn offline_unknown_ioc_result(ioc_type: String, value: String) -> IocReputationResult {
+    IocReputationResult {
+        ioc_type,
+        value,
+        provider: "local_badlist".to_string(),
+        detected_by: 0,
+        total_sources: 1,
+        verdict: "unknown".to_string(),
+        categories: Vec::new(),
+        cached: false,
+        raw_summary: json!({
+            "local_badlist_match": false,
+            "metadefender_configured": false,
+        }),
+    }
 }
 
 /// Shared IOC lookup helper used by both `POST /api/v4/intel/ioc` and MCP `enrich_ioc`.
@@ -1253,14 +1460,15 @@ pub(crate) async fn lookup_ioc_inner(
     let raw_classification = classification_opt
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("TLP:CLEAR");
+        .unwrap_or_else(|| state.markings().unrestricted());
     let classification = state
         .markings()
         .normalize_classification(raw_classification, true)
-        .unwrap_or_else(|_| raw_classification.to_string());
+        .unwrap_or_else(|_| state.markings().restricted().to_string());
 
-    // Enforce TLP:RED / TLP:AMBER+STRICT guardrail immediately with zero network traffic.
-    if is_tlp_red(&classification) {
+    // Enforce caller-supplied TLP:RED / TLP:AMBER+STRICT / PSPF restricted guardrail immediately
+    // with zero network traffic.
+    if state.is_restricted_classification(&classification) || is_tlp_red(&classification) {
         return Ok(IocReputationResult {
             ioc_type,
             value,
@@ -1278,18 +1486,32 @@ pub(crate) async fn lookup_ioc_inner(
         });
     }
 
-    // 1. Check local TTL intel cache first (protects external API quota).
-    let cache_key = format!("ioc:{ioc_type}:{value}");
-    if let Some(cached_val) = state.db().get_intel_cache(&cache_key)? {
-        if let Ok(mut cached_res) = serde_json::from_value::<IocReputationResult>(cached_val) {
-            cached_res.cached = true;
-            return Ok(cached_res);
+    // 1. Check authoritative local Badlist FIRST (before intel_cache so stale cache entries
+    //    cannot mask newly added local badlist indicators — F-8a2938397a), while lifting an
+    //    internal outbound egress classification across any matched local badlist row (even if
+    //    inaccessible to the caller) and any matching `files` record for hash IOCs (X-74a2fd8308).
+    let mut egress_classification = classification.clone();
+    let local_badlist = lookup_local_badlist_ioc(state, &ioc_type, &value)?;
+    if let Some(ref entry) = local_badlist {
+        egress_classification = state
+            .markings()
+            .max_classification(&egress_classification, &entry.classification)
+            .unwrap_or_else(|_| state.markings().restricted().to_string());
+    }
+    if ioc_type == "hash" {
+        let matched_files = state.db().hash_search(&value, None, None)?.files;
+        for file_rec in &matched_files {
+            egress_classification = state
+                .markings()
+                .max_classification(&egress_classification, &file_rec.classification)
+                .unwrap_or_else(|_| state.markings().restricted().to_string());
         }
     }
 
-    // 2. Check local Badlist so IOC lookups work fully offline (e.g. after MalwareBazaar/ThreatFox import).
-    if let Some(entry) = lookup_local_badlist_ioc(state, &ioc_type, &value)? {
+    if let Some(mut entry) = local_badlist {
         if state.ensure_accessible(user, &entry.classification).is_ok() {
+            // Redact per-source provenance entries above the caller's clearance (X-5a1f2b930d, X-d1593b875a).
+            redact_list_sources(&mut entry.sources, &user.classification, state.markings());
             let source_count = entry.sources.len().max(1) as u64;
             let categories: Vec<String> = entry
                 .sources
@@ -1316,13 +1538,48 @@ pub(crate) async fn lookup_ioc_inner(
         }
     }
 
-    // 3. Query MetaDefender Cloud v4 if an API key is configured.
+    // If any matched local badlist or stored file record lifts the effective outbound egress
+    // classification to restricted/TLP:RED, suppress external egress and cache reads/writes
+    // without disclosing that a higher-classified local record exists (X-74a2fd8308).
+    if state.is_restricted_classification(&egress_classification)
+        || is_tlp_red(&egress_classification)
+    {
+        return Ok(offline_unknown_ioc_result(ioc_type, value));
+    }
+
+    // 2. Check local TTL intel cache (protects external API quota without exposing cross-user
+    //    cache-hit activity — F-8a2938397a).
+    let cache_key = format!("ioc:{ioc_type}:{value}");
+    if let Some(cached_val) = state.db().get_intel_cache(&cache_key)? {
+        if let Ok(mut cached_res) = serde_json::from_value::<IocReputationResult>(cached_val) {
+            cached_res.cached = false;
+            return Ok(cached_res);
+        }
+    }
+
+    // 3. Query MetaDefender Cloud v4 if an API key is configured, subject to per-user rate
+    //    limiting and sanitized error handling (F-5dcb936ef1).
     if let Some(api_key) = resolve_metadefender_api_key() {
+        let rl = metadefender_user_rate_limiter().check(&user.username);
+        if !rl.allowed {
+            return Err(ApiError::TooManyRequests(
+                "External threat intelligence lookup rate limit exceeded; retry later".to_string(),
+            ));
+        }
+
         let base_url = resolve_metadefender_base_url();
-        let result =
-            lookup_metadefender_ioc(&api_key, &base_url, &ioc_type, &value, &classification)
-                .await
-                .map_err(|e| ApiError::Internal(format!("MetaDefender IOC lookup failed: {e}")))?;
+        let result = lookup_metadefender_ioc(
+            &api_key,
+            &base_url,
+            &ioc_type,
+            &value,
+            &egress_classification,
+        )
+        .await
+        .map_err(|err| {
+            tracing::warn!(error = %err, ioc_type = %ioc_type, "MetaDefender IOC lookup failed");
+            ApiError::Internal("MetaDefender IOC lookup failed".to_string())
+        })?;
 
         if result.verdict != "blocked_tlp" {
             let ttl_secs = if result.verdict == "unknown" {
@@ -1330,6 +1587,7 @@ pub(crate) async fn lookup_ioc_inner(
             } else {
                 IOC_CACHE_TTL_KNOWN_SECS
             };
+            let _ = state.db().purge_expired_intel_cache();
             if let Ok(val) = serde_json::to_value(&result) {
                 let _ = state
                     .db()
@@ -1341,20 +1599,7 @@ pub(crate) async fn lookup_ioc_inner(
     }
 
     // 4. Offline fallback when neither local Badlist nor MetaDefender matched.
-    Ok(IocReputationResult {
-        ioc_type,
-        value,
-        provider: "local_badlist".to_string(),
-        detected_by: 0,
-        total_sources: 1,
-        verdict: "unknown".to_string(),
-        categories: Vec::new(),
-        cached: false,
-        raw_summary: json!({
-            "local_badlist_match": false,
-            "metadefender_configured": false,
-        }),
-    })
+    Ok(offline_unknown_ioc_result(ioc_type, value))
 }
 
 /// `POST /api/v4/intel/ioc` — Cached IOC reputation lookup across local Badlist

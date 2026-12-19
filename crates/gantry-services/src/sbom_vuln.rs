@@ -1,17 +1,19 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::{Cursor, Read};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Context};
 use async_trait::async_trait;
 use chrono::Utc;
 use flate2::read::GzDecoder;
+use gantry_identify::open_zip_validated;
 use gantry_models::{ServiceSpec, ServiceStage};
 use goblin::pe::PE;
-use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::events::{BytesRef, Event};
+use quick_xml::{Reader, XmlVersion};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -24,14 +26,30 @@ use crate::sdk::{
 const SERVICE_NAME: &str = "VulnSbom";
 const SERVICE_VERSION: &str = "0.1.0";
 
-/// Maximum number of archive entries inspected per ZIP/JAR/TAR container.
-const MAX_ARCHIVE_ENTRIES: usize = 256;
+/// Maximum number of archive central-directory / TAR headers scanned by filename (no decompression).
+const MAX_ARCHIVE_METADATA_ENTRIES: usize = 16_384;
+/// Maximum number of manifest entries decompressed and parsed per container.
+const MAX_MANIFEST_ENTRIES_EXTRACTED: usize = 256;
 /// Maximum uncompressed bytes read from any single manifest entry (2 MiB).
 const MAX_MANIFEST_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum aggregate uncompressed bytes extracted from a container (16 MiB).
 const MAX_TOTAL_EXTRACTED_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total software components extracted per file/archive.
+const MAX_COMPONENTS: usize = 4096;
+/// Maximum byte length for individual SBOM component fields (`name`, `version`, `supplier`, `source_path`).
+const MAX_COMPONENT_FIELD_BYTES: usize = 256;
+/// Maximum advisories accepted from an offline OSV bundle.
+const MAX_ADVISORIES_PER_BUNDLE: usize = 100_000;
+/// Maximum vulnerability findings returned per scan.
+const MAX_VULN_FINDINGS: usize = 2048;
+/// Maximum table rows and tags emitted in VulnSbom ResultSections.
+const MAX_SECTION_ITEMS: usize = 500;
+/// Maximum serialized byte size of the supplementary `sbom.cdx.json` artifact (2 MiB).
+const MAX_CYCLONEDX_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum bytes scanned inside a PE binary when searching for `VS_VERSION_INFO` strings (4 MiB).
 const MAX_PE_SCAN_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum `.rsrc` sections scanned per PE file.
+const MAX_PE_RSRC_SECTIONS: usize = 4;
 /// Maximum size for a local OSV JSON bundle file loaded via `GANTRY_OSV_BUNDLE_PATH` (32 MiB).
 const MAX_OSV_BUNDLE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum HTTP response body size from OSV.dev (10 MiB).
@@ -154,6 +172,10 @@ pub struct SbomVulnReport {
     pub vulnerabilities: Vec<VulnFinding>,
     pub highest_severity: Option<CveSeverity>,
     pub cyclonedx_json: Value,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 // ============================================================================
@@ -216,6 +238,18 @@ pub fn build_purl(ecosystem: &str, name: &str, version: &str) -> String {
     }
 }
 
+fn truncate_field(s: &str, max_bytes: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_string()
+}
+
 fn make_component(
     ecosystem: &str,
     name: impl Into<String>,
@@ -223,17 +257,21 @@ fn make_component(
     source_path: impl Into<String>,
     supplier: Option<String>,
 ) -> SbomComponent {
-    let name = name.into().trim().to_string();
-    let version = version.into().trim().to_string();
+    let name_raw = name.into();
+    let version_raw = version.into();
+    let source_raw = source_path.into();
+    let name = truncate_field(&name_raw, MAX_COMPONENT_FIELD_BYTES);
+    let version = truncate_field(&version_raw, MAX_COMPONENT_FIELD_BYTES);
+    let source_path = truncate_field(&source_raw, MAX_COMPONENT_FIELD_BYTES);
     let purl = build_purl(ecosystem, &name, &version);
     SbomComponent {
         name,
         version,
         ecosystem: ecosystem.to_string(),
         purl,
-        source_path: source_path.into(),
+        source_path,
         supplier: supplier
-            .map(|s| s.trim().to_string())
+            .map(|s| truncate_field(&s, MAX_COMPONENT_FIELD_BYTES))
             .filter(|s| !s.is_empty()),
     }
 }
@@ -288,20 +326,42 @@ fn classify_manifest_path(path: &str) -> Option<ManifestKind> {
     }
 }
 
-fn parse_manifest(kind: ManifestKind, bytes: &[u8], source_path: &str) -> Vec<SbomComponent> {
+fn parse_manifest(
+    kind: ManifestKind,
+    bytes: &[u8],
+    source_path: &str,
+    limit: usize,
+    truncated: &mut bool,
+) -> Vec<SbomComponent> {
+    if bytes.len() > MAX_MANIFEST_ENTRY_BYTES {
+        *truncated = true;
+    }
     let capped = &bytes[..bytes.len().min(MAX_MANIFEST_ENTRY_BYTES)];
     let text = String::from_utf8_lossy(capped);
-    match kind {
-        ManifestKind::CargoLock => parse_cargo_lock(&text, source_path),
-        ManifestKind::PackageLockJson => parse_package_lock_json(&text, source_path),
-        ManifestKind::PackageJson => parse_package_json(&text, source_path),
-        ManifestKind::RequirementsTxt => parse_requirements_txt(&text, source_path),
-        ManifestKind::GoMod => parse_go_mod(&text, source_path),
-        ManifestKind::PomXml => parse_pom_xml(&text, source_path),
+    let mut parsed = match kind {
+        ManifestKind::CargoLock => parse_cargo_lock(&text, source_path, limit.saturating_add(1)),
+        ManifestKind::PackageLockJson => {
+            parse_package_lock_json(&text, source_path, limit.saturating_add(1))
+        }
+        ManifestKind::PackageJson => {
+            parse_package_json(&text, source_path, limit.saturating_add(1))
+        }
+        ManifestKind::RequirementsTxt => {
+            parse_requirements_txt(&text, source_path, limit.saturating_add(1))
+        }
+        ManifestKind::GoMod => parse_go_mod(&text, source_path, limit.saturating_add(1)),
+        ManifestKind::PomXml => parse_pom_xml(&text, source_path, limit.saturating_add(1)),
         ManifestKind::PomProperties => parse_pom_properties(&text, source_path),
         ManifestKind::ManifestMf => parse_manifest_mf(&text, source_path),
-        ManifestKind::ComposerLock => parse_composer_lock(&text, source_path),
+        ManifestKind::ComposerLock => {
+            parse_composer_lock(&text, source_path, limit.saturating_add(1))
+        }
+    };
+    if parsed.len() > limit {
+        *truncated = true;
+        parsed.truncate(limit);
     }
+    parsed
 }
 
 fn strip_toml_quotes(val: &str) -> Option<String> {
@@ -316,7 +376,7 @@ fn strip_toml_quotes(val: &str) -> Option<String> {
     }
 }
 
-fn parse_cargo_lock(text: &str, source_path: &str) -> Vec<SbomComponent> {
+fn parse_cargo_lock(text: &str, source_path: &str, limit: usize) -> Vec<SbomComponent> {
     let mut out = Vec::new();
     let mut in_package = false;
     let mut cur_name: Option<String> = None;
@@ -324,6 +384,11 @@ fn parse_cargo_lock(text: &str, source_path: &str) -> Vec<SbomComponent> {
 
     let flush =
         |name: &mut Option<String>, version: &mut Option<String>, out: &mut Vec<SbomComponent>| {
+            if out.len() >= limit {
+                *name = None;
+                *version = None;
+                return;
+            }
             if let (Some(n), Some(v)) = (name.take(), version.take()) {
                 if !n.is_empty() && !v.is_empty() {
                     out.push(make_component("cargo", n, v, source_path, None));
@@ -332,6 +397,9 @@ fn parse_cargo_lock(text: &str, source_path: &str) -> Vec<SbomComponent> {
         };
 
     for raw_line in text.lines() {
+        if out.len() >= limit {
+            break;
+        }
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -368,12 +436,16 @@ fn collect_npm_v1_deps(
     deps: &serde_json::Map<String, Value>,
     source_path: &str,
     depth: usize,
+    limit: usize,
     out: &mut Vec<SbomComponent>,
 ) {
-    if depth > 16 {
+    if depth > 16 || out.len() >= limit {
         return;
     }
     for (name, entry) in deps {
+        if out.len() >= limit {
+            break;
+        }
         if let Some(obj) = entry.as_object() {
             if let Some(ver) = obj.get("version").and_then(Value::as_str) {
                 let ver_clean = ver.trim();
@@ -381,14 +453,16 @@ fn collect_npm_v1_deps(
                     out.push(make_component("npm", name, ver_clean, source_path, None));
                 }
             }
-            if let Some(nested) = obj.get("dependencies").and_then(Value::as_object) {
-                collect_npm_v1_deps(nested, source_path, depth + 1, out);
+            if out.len() < limit {
+                if let Some(nested) = obj.get("dependencies").and_then(Value::as_object) {
+                    collect_npm_v1_deps(nested, source_path, depth + 1, limit, out);
+                }
             }
         }
     }
 }
 
-fn parse_package_lock_json(text: &str, source_path: &str) -> Vec<SbomComponent> {
+fn parse_package_lock_json(text: &str, source_path: &str, limit: usize) -> Vec<SbomComponent> {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
@@ -400,6 +474,9 @@ fn parse_package_lock_json(text: &str, source_path: &str) -> Vec<SbomComponent> 
     // lockfileVersion 2 / 3: "packages" map keyed by "node_modules/<pkg>"
     if let Some(packages) = root.get("packages").and_then(Value::as_object) {
         for (pkg_path, entry) in packages {
+            if out.len() >= limit {
+                break;
+            }
             if pkg_path.is_empty() {
                 continue;
             }
@@ -429,8 +506,10 @@ fn parse_package_lock_json(text: &str, source_path: &str) -> Vec<SbomComponent> 
     }
 
     // lockfileVersion 1 (or fallback alongside v2): "dependencies" tree
-    if let Some(deps) = root.get("dependencies").and_then(Value::as_object) {
-        collect_npm_v1_deps(deps, source_path, 0, &mut out);
+    if out.len() < limit {
+        if let Some(deps) = root.get("dependencies").and_then(Value::as_object) {
+            collect_npm_v1_deps(deps, source_path, 0, limit, &mut out);
+        }
     }
 
     out
@@ -468,7 +547,7 @@ fn clean_npm_spec_version(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_package_json(text: &str, source_path: &str) -> Vec<SbomComponent> {
+fn parse_package_json(text: &str, source_path: &str, limit: usize) -> Vec<SbomComponent> {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
@@ -478,8 +557,14 @@ fn parse_package_json(text: &str, source_path: &str) -> Vec<SbomComponent> {
     let mut out = Vec::new();
 
     for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+        if out.len() >= limit {
+            break;
+        }
         if let Some(map) = root.get(section).and_then(Value::as_object) {
             for (name, ver_val) in map {
+                if out.len() >= limit {
+                    break;
+                }
                 if let Some(raw_ver) = ver_val.as_str() {
                     if let Some(ver) = clean_npm_spec_version(raw_ver) {
                         out.push(make_component("npm", name, ver, source_path, None));
@@ -491,9 +576,12 @@ fn parse_package_json(text: &str, source_path: &str) -> Vec<SbomComponent> {
     out
 }
 
-fn parse_requirements_txt(text: &str, source_path: &str) -> Vec<SbomComponent> {
+fn parse_requirements_txt(text: &str, source_path: &str, limit: usize) -> Vec<SbomComponent> {
     let mut out = Vec::new();
     for raw_line in text.lines() {
+        if out.len() >= limit {
+            break;
+        }
         let without_comment = raw_line.split('#').next().unwrap_or("").trim();
         if without_comment.is_empty() || without_comment.starts_with('-') {
             continue;
@@ -531,11 +619,14 @@ fn parse_requirements_txt(text: &str, source_path: &str) -> Vec<SbomComponent> {
     out
 }
 
-fn parse_go_mod(text: &str, source_path: &str) -> Vec<SbomComponent> {
+fn parse_go_mod(text: &str, source_path: &str, limit: usize) -> Vec<SbomComponent> {
     let mut out = Vec::new();
     let mut in_require_block = false;
 
     for raw_line in text.lines() {
+        if out.len() >= limit {
+            break;
+        }
         let line = raw_line.split("//").next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -602,9 +693,40 @@ fn resolve_pom_placeholder(raw: &str, props: &HashMap<String, String>) -> String
     trimmed.to_string()
 }
 
-fn parse_pom_xml(text: &str, source_path: &str) -> Vec<SbomComponent> {
+fn resolve_xml_general_ref(r: &BytesRef<'_>) -> Option<String> {
+    if let Ok(Some(ch)) = r.resolve_char_ref() {
+        return Some(ch.to_string());
+    }
+    let name = r.xml_content(XmlVersion::default());
+    match name.as_ref() {
+        "amp" => Some("&".to_string()),
+        "lt" => Some("<".to_string()),
+        "gt" => Some(">".to_string()),
+        "quot" => Some("\"".to_string()),
+        "apos" => Some("'".to_string()),
+        _ => None,
+    }
+}
+
+fn append_bounded_xml_text(buf: &mut String, chunk: &str) {
+    const MAX_ELEM_TEXT: usize = MAX_COMPONENT_FIELD_BYTES * 2;
+    if buf.len() >= MAX_ELEM_TEXT {
+        return;
+    }
+    let remaining = MAX_ELEM_TEXT - buf.len();
+    if chunk.len() <= remaining {
+        buf.push_str(chunk);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&chunk[..end]);
+    }
+}
+
+fn parse_pom_xml(text: &str, source_path: &str, limit: usize) -> Vec<SbomComponent> {
     let mut reader = Reader::from_str(text);
-    reader.config_mut().trim_text(true);
 
     let mut stack: Vec<String> = Vec::new();
     let mut properties: HashMap<String, String> = HashMap::new();
@@ -619,10 +741,13 @@ fn parse_pom_xml(text: &str, source_path: &str) -> Vec<SbomComponent> {
     let mut project_artifact = String::new();
     let mut project_version = String::new();
 
+    let mut current_text = String::new();
+
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref e)) => {
                 let local = xml_local_name_lower(e.name().as_ref());
+                current_text.clear();
                 if local == "dependency" {
                     in_dependency = true;
                     dep_group.clear();
@@ -631,10 +756,55 @@ fn parse_pom_xml(text: &str, source_path: &str) -> Vec<SbomComponent> {
                 }
                 stack.push(local);
             }
+            Ok(Event::Text(ref e)) => {
+                let raw = e.xml_content(XmlVersion::default());
+                let decoded = quick_xml::escape::unescape(&raw)
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|_| raw.to_string());
+                append_bounded_xml_text(&mut current_text, &decoded);
+            }
+            Ok(Event::CData(ref c)) => {
+                let raw = c.xml_content(XmlVersion::default());
+                append_bounded_xml_text(&mut current_text, &raw);
+            }
+            Ok(Event::GeneralRef(ref r)) => {
+                if let Some(resolved) = resolve_xml_general_ref(r) {
+                    append_bounded_xml_text(&mut current_text, &resolved);
+                }
+            }
             Ok(Event::End(ref e)) => {
                 let local = xml_local_name_lower(e.name().as_ref());
+                let cur = stack.last().map(String::as_str).unwrap_or("");
+                let parent = if stack.len() >= 2 {
+                    stack[stack.len() - 2].as_str()
+                } else {
+                    ""
+                };
+                let val = current_text.trim();
+                if !val.is_empty() {
+                    if in_dependency && parent == "dependency" {
+                        match cur {
+                            "groupid" => dep_group = val.to_string(),
+                            "artifactid" => dep_artifact = val.to_string(),
+                            "version" => dep_version = val.to_string(),
+                            _ => {}
+                        }
+                    } else if parent == "properties" && !cur.is_empty() && properties.len() < 1024 {
+                        properties.insert(cur.to_string(), val.to_string());
+                    } else if parent == "project" {
+                        match cur {
+                            "groupid" => project_group = val.to_string(),
+                            "artifactid" => project_artifact = val.to_string(),
+                            "version" => project_version = val.to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+                current_text.clear();
+
                 if local == "dependency" && in_dependency {
-                    if !dep_artifact.is_empty() && !dep_version.is_empty() {
+                    if !dep_artifact.is_empty() && !dep_version.is_empty() && raw_deps.len() < limit
+                    {
                         raw_deps.push((
                             dep_group.clone(),
                             dep_artifact.clone(),
@@ -644,41 +814,6 @@ fn parse_pom_xml(text: &str, source_path: &str) -> Vec<SbomComponent> {
                     in_dependency = false;
                 }
                 stack.pop();
-            }
-            Ok(Event::Text(ref e)) => {
-                let raw = e.xml_content(quick_xml::XmlVersion::default());
-                let decoded = quick_xml::escape::unescape(&raw)
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|_| raw.to_string());
-                let val = decoded.trim();
-                if val.is_empty() {
-                    continue;
-                }
-
-                let cur = stack.last().map(String::as_str).unwrap_or("");
-                let parent = if stack.len() >= 2 {
-                    stack[stack.len() - 2].as_str()
-                } else {
-                    ""
-                };
-
-                if in_dependency && parent == "dependency" {
-                    match cur {
-                        "groupid" => dep_group = val.to_string(),
-                        "artifactid" => dep_artifact = val.to_string(),
-                        "version" => dep_version = val.to_string(),
-                        _ => {}
-                    }
-                } else if parent == "properties" && !cur.is_empty() {
-                    properties.insert(cur.to_string(), val.to_string());
-                } else if parent == "project" {
-                    match cur {
-                        "groupid" => project_group = val.to_string(),
-                        "artifactid" => project_artifact = val.to_string(),
-                        "version" => project_version = val.to_string(),
-                        _ => {}
-                    }
-                }
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
@@ -702,6 +837,9 @@ fn parse_pom_xml(text: &str, source_path: &str) -> Vec<SbomComponent> {
 
     let mut out = Vec::new();
     for (g, a, v) in raw_deps {
+        if out.len() >= limit {
+            break;
+        }
         let group = resolve_pom_placeholder(&g, &properties);
         let artifact = resolve_pom_placeholder(&a, &properties);
         let version = resolve_pom_placeholder(&v, &properties);
@@ -723,7 +861,11 @@ fn parse_pom_xml(text: &str, source_path: &str) -> Vec<SbomComponent> {
     }
 
     // If a JAR embeds its own pom.xml with no <dependencies>, record the project coordinates
-    if out.is_empty() && !project_artifact.is_empty() && !project_version.is_empty() {
+    if out.is_empty()
+        && out.len() < limit
+        && !project_artifact.is_empty()
+        && !project_version.is_empty()
+    {
         let version = resolve_pom_placeholder(&project_version, &properties);
         if !version.contains("${") {
             let pkg_name = if project_group.is_empty() {
@@ -831,7 +973,7 @@ fn parse_manifest_mf(text: &str, source_path: &str) -> Vec<SbomComponent> {
     }
 }
 
-fn parse_composer_lock(text: &str, source_path: &str) -> Vec<SbomComponent> {
+fn parse_composer_lock(text: &str, source_path: &str, limit: usize) -> Vec<SbomComponent> {
     let Ok(val) = serde_json::from_str::<Value>(text) else {
         return Vec::new();
     };
@@ -841,8 +983,14 @@ fn parse_composer_lock(text: &str, source_path: &str) -> Vec<SbomComponent> {
     let mut out = Vec::new();
 
     for key in ["packages", "packages-dev"] {
+        if out.len() >= limit {
+            break;
+        }
         if let Some(arr) = root.get(key).and_then(Value::as_array) {
             for item in arr {
+                if out.len() >= limit {
+                    break;
+                }
                 let Some(obj) = item.as_object() else {
                     continue;
                 };
@@ -933,23 +1081,72 @@ fn format_embedded_source_path(container: &str, member: &str) -> String {
     }
 }
 
-fn extract_from_zip(bytes: &[u8], container_name: &str, out: &mut Vec<SbomComponent>) {
-    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
-        return;
+#[derive(Default)]
+struct ExtractionState {
+    components: Vec<SbomComponent>,
+    truncated: bool,
+    warnings: Vec<String>,
+}
+
+impl ExtractionState {
+    fn warn(&mut self, msg: impl Into<String>) {
+        if self.warnings.len() < 32 {
+            self.warnings.push(msg.into());
+        }
+    }
+
+    fn mark_truncated(&mut self, msg: impl Into<String>) {
+        self.truncated = true;
+        self.warn(msg);
+    }
+
+    fn remaining_component_capacity(&self) -> usize {
+        MAX_COMPONENTS.saturating_sub(self.components.len())
+    }
+}
+
+fn extract_from_zip(bytes: &[u8], container_name: &str, state: &mut ExtractionState) {
+    let mut archive = match open_zip_validated(bytes) {
+        Ok(a) => a,
+        Err(reason) => {
+            state.mark_truncated(format!(
+                "ZIP archive failed structural validation ({reason}); SBOM inspection incomplete"
+            ));
+            return;
+        }
     };
-    let count = archive.len().min(MAX_ARCHIVE_ENTRIES);
+
+    let total_entries = archive.len();
+    if total_entries > MAX_ARCHIVE_METADATA_ENTRIES {
+        state.mark_truncated(format!(
+            "ZIP contains {total_entries} entries exceeding metadata scan cap ({MAX_ARCHIVE_METADATA_ENTRIES})"
+        ));
+    }
+    let count = total_entries.min(MAX_ARCHIVE_METADATA_ENTRIES);
     let mut total_extracted: usize = 0;
+    let mut manifests_extracted: usize = 0;
+    let mut invalid_utf8_names: usize = 0;
 
     for i in 0..count {
-        let (entry_name, is_dir, encrypted, declared_size, unix_mode) = {
+        if state.remaining_component_capacity() == 0 {
+            state.mark_truncated(format!(
+                "SBOM component limit ({MAX_COMPONENTS}) reached while scanning ZIP archive"
+            ));
+            break;
+        }
+
+        let (entry_name, invalid_name, is_dir, encrypted, declared_size, unix_mode) = {
             let Ok(raw) = archive.by_index_raw(i) else {
+                state.mark_truncated(format!("ZIP entry #{i} header could not be read"));
                 continue;
             };
-            let Ok(name) = raw.name() else {
-                continue;
+            let (name, invalid) = match raw.name() {
+                Ok(n) => (n.into_owned(), false),
+                Err(_) => (String::from_utf8_lossy(raw.name_raw()).into_owned(), true),
             };
             (
-                name.into_owned(),
+                name,
+                invalid,
                 raw.is_dir(),
                 raw.encrypted(),
                 raw.size() as usize,
@@ -957,12 +1154,12 @@ fn extract_from_zip(bytes: &[u8], container_name: &str, out: &mut Vec<SbomCompon
             )
         };
 
-        // Skip directories, symlinks, encrypted entries, and oversized declared entries
-        if is_dir
-            || encrypted
-            || (unix_mode.unwrap_or(0) & 0o170000) == 0o120000
-            || declared_size > MAX_MANIFEST_ENTRY_BYTES
-        {
+        if invalid_name {
+            invalid_utf8_names += 1;
+        }
+
+        // Skip directories and symlinks
+        if is_dir || (unix_mode.unwrap_or(0) & 0o170000) == 0o120000 {
             continue;
         }
 
@@ -970,49 +1167,111 @@ fn extract_from_zip(bytes: &[u8], container_name: &str, out: &mut Vec<SbomCompon
             continue;
         };
 
+        if encrypted {
+            state.mark_truncated(format!(
+                "Encrypted manifest '{entry_name}' in ZIP could not be inspected"
+            ));
+            continue;
+        }
+
+        if declared_size > MAX_MANIFEST_ENTRY_BYTES {
+            state.mark_truncated(format!(
+                "Manifest '{entry_name}' declared size ({declared_size} bytes) exceeds {} MiB limit",
+                MAX_MANIFEST_ENTRY_BYTES / (1024 * 1024)
+            ));
+            continue;
+        }
+
+        if manifests_extracted >= MAX_MANIFEST_ENTRIES_EXTRACTED {
+            state.mark_truncated(format!(
+                "ZIP archive exceeded manifest extraction cap ({MAX_MANIFEST_ENTRIES_EXTRACTED})"
+            ));
+            break;
+        }
+
         let remaining = MAX_TOTAL_EXTRACTED_BYTES.saturating_sub(total_extracted);
         if remaining == 0 {
+            state.mark_truncated(format!(
+                "ZIP archive exceeded aggregate extraction budget ({} MiB)",
+                MAX_TOTAL_EXTRACTED_BYTES / (1024 * 1024)
+            ));
             break;
         }
         let read_cap = remaining.min(MAX_MANIFEST_ENTRY_BYTES);
 
         let Ok(mut file) = archive.by_index(i) else {
+            state.mark_truncated(format!("Failed to open ZIP manifest entry '{entry_name}'"));
             continue;
         };
         let Ok((data, truncated)) = read_bounded(&mut file, read_cap) else {
+            state.mark_truncated(format!(
+                "Failed to decompress ZIP manifest entry '{entry_name}'"
+            ));
             continue;
         };
+        // Account for ALL decompressed bytes BEFORE checking truncation to prevent budget bypass.
+        total_extracted = total_extracted.saturating_add(data.len());
+        manifests_extracted += 1;
         if truncated {
+            state.mark_truncated(format!(
+                "Manifest '{entry_name}' in ZIP exceeded decompression budget and was truncated"
+            ));
+            if total_extracted >= MAX_TOTAL_EXTRACTED_BYTES {
+                break;
+            }
             continue;
         }
-        total_extracted = total_extracted.saturating_add(data.len());
+
         let src = format_embedded_source_path(container_name, &entry_name);
-        out.extend(parse_manifest(kind, &data, &src));
+        let cap = state.remaining_component_capacity();
+        let mut manifest_truncated = false;
+        let parsed = parse_manifest(kind, &data, &src, cap, &mut manifest_truncated);
+        state.components.extend(parsed);
+        if manifest_truncated {
+            state.mark_truncated(format!(
+                "Component cap ({MAX_COMPONENTS}) reached while parsing '{entry_name}'"
+            ));
+            break;
+        }
+    }
+
+    if invalid_utf8_names > 0 {
+        state.warn(format!(
+            "ZIP contained {invalid_utf8_names} entry name(s) with non-UTF-8 bytes (decoded lossily)"
+        ));
     }
 }
 
-fn extract_from_tar(bytes: &[u8], container_name: &str, out: &mut Vec<SbomComponent>) {
+fn extract_from_tar(bytes: &[u8], container_name: &str, state: &mut ExtractionState) {
     let mut archive = tar::Archive::new(Cursor::new(bytes));
     let Ok(entries) = archive.entries() else {
+        state.mark_truncated("TAR archive could not be parsed; SBOM inspection incomplete");
         return;
     };
 
     let mut total_extracted: usize = 0;
+    let mut manifests_extracted: usize = 0;
 
     for (inspected, entry_res) in entries.enumerate() {
-        if inspected >= MAX_ARCHIVE_ENTRIES {
+        if inspected >= MAX_ARCHIVE_METADATA_ENTRIES {
+            state.mark_truncated(format!(
+                "TAR archive exceeded metadata scan cap ({MAX_ARCHIVE_METADATA_ENTRIES} entries)"
+            ));
+            break;
+        }
+        if state.remaining_component_capacity() == 0 {
+            state.mark_truncated(format!(
+                "SBOM component limit ({MAX_COMPONENTS}) reached while scanning TAR archive"
+            ));
             break;
         }
 
         let Ok(mut entry) = entry_res else {
+            state.mark_truncated("TAR archive stream ended with parse error");
             break;
         };
         let entry_type = entry.header().entry_type();
         if entry_type.is_symlink() || entry_type.is_hard_link() || !entry_type.is_file() {
-            continue;
-        }
-        let declared_size = entry.header().size().unwrap_or(0) as usize;
-        if declared_size > MAX_MANIFEST_ENTRY_BYTES {
             continue;
         }
         let entry_name = entry
@@ -1023,21 +1282,58 @@ fn extract_from_tar(bytes: &[u8], container_name: &str, out: &mut Vec<SbomCompon
         let Some(kind) = classify_manifest_path(&entry_name) else {
             continue;
         };
+        let declared_size = entry.header().size().unwrap_or(0) as usize;
+        if declared_size > MAX_MANIFEST_ENTRY_BYTES {
+            state.mark_truncated(format!(
+                "TAR manifest '{entry_name}' size ({declared_size} bytes) exceeds {} MiB limit",
+                MAX_MANIFEST_ENTRY_BYTES / (1024 * 1024)
+            ));
+            continue;
+        }
+        if manifests_extracted >= MAX_MANIFEST_ENTRIES_EXTRACTED {
+            state.mark_truncated(format!(
+                "TAR archive exceeded manifest extraction cap ({MAX_MANIFEST_ENTRIES_EXTRACTED})"
+            ));
+            break;
+        }
 
         let remaining = MAX_TOTAL_EXTRACTED_BYTES.saturating_sub(total_extracted);
         if remaining == 0 {
+            state.mark_truncated(format!(
+                "TAR archive exceeded aggregate extraction budget ({} MiB)",
+                MAX_TOTAL_EXTRACTED_BYTES / (1024 * 1024)
+            ));
             break;
         }
         let read_cap = remaining.min(MAX_MANIFEST_ENTRY_BYTES);
         let Ok((data, truncated)) = read_bounded(&mut entry, read_cap) else {
+            state.mark_truncated(format!("Failed reading TAR manifest entry '{entry_name}'"));
             continue;
         };
+        // Account for ALL read bytes BEFORE checking truncation.
+        total_extracted = total_extracted.saturating_add(data.len());
+        manifests_extracted += 1;
         if truncated {
+            state.mark_truncated(format!(
+                "Manifest '{entry_name}' in TAR exceeded read budget and was truncated"
+            ));
+            if total_extracted >= MAX_TOTAL_EXTRACTED_BYTES {
+                break;
+            }
             continue;
         }
-        total_extracted = total_extracted.saturating_add(data.len());
+
         let src = format_embedded_source_path(container_name, &entry_name);
-        out.extend(parse_manifest(kind, &data, &src));
+        let cap = state.remaining_component_capacity();
+        let mut manifest_truncated = false;
+        let parsed = parse_manifest(kind, &data, &src, cap, &mut manifest_truncated);
+        state.components.extend(parsed);
+        if manifest_truncated {
+            state.mark_truncated(format!(
+                "Component cap ({MAX_COMPONENTS}) reached while parsing '{entry_name}'"
+            ));
+            break;
+        }
     }
 }
 
@@ -1190,16 +1486,31 @@ fn extract_from_pe(bytes: &[u8], filename: &str) -> Vec<SbomComponent> {
 
     let mut kv = HashMap::new();
 
-    // Try `.rsrc` section via goblin first (safe on malformed PE)
+    // Try `.rsrc` sections via goblin first (safe on malformed PE), bounded by both section count
+    // and aggregate scanned bytes so duplicate/overlapping `.rsrc` headers cannot cause CPU DoS.
     if let Ok(pe) = PE::parse(bytes) {
+        let mut rsrc_scanned = 0usize;
+        let mut remaining_budget = MAX_PE_SCAN_BYTES;
+        let mut seen_spans: HashSet<(usize, usize)> = HashSet::new();
+
         for sec in &pe.sections {
+            if rsrc_scanned >= MAX_PE_RSRC_SECTIONS || remaining_budget == 0 {
+                break;
+            }
             let sec_name = String::from_utf8_lossy(&sec.name);
             let clean_name = sec_name.trim_end_matches('\0');
             if clean_name.eq_ignore_ascii_case(".rsrc") {
                 let off = sec.pointer_to_raw_data as usize;
                 let sz = sec.size_of_raw_data as usize;
                 if off < bytes.len() && sz > 0 {
-                    let end = off.saturating_add(sz).min(bytes.len());
+                    let end = off
+                        .saturating_add(sz.min(remaining_budget))
+                        .min(bytes.len());
+                    if end <= off || !seen_spans.insert((off, end)) {
+                        continue;
+                    }
+                    rsrc_scanned += 1;
+                    remaining_budget = remaining_budget.saturating_sub(end - off);
                     kv = extract_pe_kv_from_slice(&bytes[off..end]);
                     if !kv.is_empty() {
                         break;
@@ -1253,10 +1564,12 @@ fn extract_from_pe(bytes: &[u8], filename: &str) -> Vec<SbomComponent> {
     }
 }
 
-/// Extract deduplicated software components from direct manifests, archives (ZIP/JAR/WAR/WHL/APK/TAR/TAR.GZ),
-/// and PE `VS_VERSION_INFO` metadata blocks.
-pub fn extract_components(bytes: &[u8], file_type: &str, filename: &str) -> Vec<SbomComponent> {
-    let mut raw_components = Vec::new();
+fn extract_components_with_status(
+    bytes: &[u8],
+    file_type: &str,
+    filename: &str,
+) -> ExtractionState {
+    let mut state = ExtractionState::default();
 
     // 1. Direct standalone manifest by filename
     if let Some(kind) = classify_manifest_path(filename) {
@@ -1265,17 +1578,34 @@ pub fn extract_components(bytes: &[u8], file_type: &str, filename: &str) -> Vec<
         } else {
             filename.to_string()
         };
-        raw_components.extend(parse_manifest(kind, bytes, &src));
+        let mut manifest_truncated = false;
+        let parsed = parse_manifest(kind, bytes, &src, MAX_COMPONENTS, &mut manifest_truncated);
+        state.components.extend(parsed);
+        if manifest_truncated {
+            state.mark_truncated(format!(
+                "Manifest '{src}' exceeded size ({} MiB) or component ({MAX_COMPONENTS}) limit",
+                MAX_MANIFEST_ENTRY_BYTES / (1024 * 1024)
+            ));
+        }
     } else if is_zip_like(bytes, file_type, filename) {
         // 2a. ZIP / JAR / WAR / WHL / APK container
-        extract_from_zip(bytes, filename, &mut raw_components);
+        extract_from_zip(bytes, filename, &mut state);
     } else if is_gzip_like(bytes, file_type, filename) {
         // 2b. GZIP / TAR.GZ container
         let mut decoder = GzDecoder::new(Cursor::new(bytes));
-        if let Ok((decompressed, truncated)) = read_bounded(&mut decoder, MAX_TOTAL_EXTRACTED_BYTES)
-        {
-            if !truncated && is_tar_buffer(&decompressed) {
-                extract_from_tar(&decompressed, filename, &mut raw_components);
+        match read_bounded(&mut decoder, MAX_TOTAL_EXTRACTED_BYTES) {
+            Ok((decompressed, truncated)) => {
+                if truncated {
+                    state.mark_truncated(format!(
+                        "GZIP stream exceeded {} MiB extraction limit",
+                        MAX_TOTAL_EXTRACTED_BYTES / (1024 * 1024)
+                    ));
+                } else if is_tar_buffer(&decompressed) {
+                    extract_from_tar(&decompressed, filename, &mut state);
+                }
+            }
+            Err(_) => {
+                state.mark_truncated("GZIP stream could not be decompressed");
             }
         }
     } else if is_tar_buffer(bytes)
@@ -1283,14 +1613,14 @@ pub fn extract_components(bytes: &[u8], file_type: &str, filename: &str) -> Vec<
         || filename.to_ascii_lowercase().ends_with(".tar")
     {
         // 2c. Uncompressed TAR container
-        extract_from_tar(bytes, filename, &mut raw_components);
+        extract_from_tar(bytes, filename, &mut state);
     } else if bytes.starts_with(b"MZ")
         || file_type
             .to_ascii_lowercase()
             .starts_with("executable/windows")
     {
         // 3. PE binary `VS_VERSION_INFO`
-        raw_components.extend(extract_from_pe(bytes, filename));
+        state.components.extend(extract_from_pe(bytes, filename));
     } else {
         // Content sniff fallback for XML POMs submitted under generic filenames
         let ft = file_type.to_ascii_lowercase();
@@ -1304,15 +1634,27 @@ pub fn extract_components(bytes: &[u8], file_type: &str, filename: &str) -> Vec<
                 } else {
                     filename.to_string()
                 };
-                raw_components.extend(parse_pom_xml(&text, &src));
+                let mut parsed = parse_pom_xml(&text, &src, MAX_COMPONENTS.saturating_add(1));
+                if parsed.len() > MAX_COMPONENTS {
+                    parsed.truncate(MAX_COMPONENTS);
+                    state.mark_truncated(format!(
+                        "POM '{src}' exceeded component limit ({MAX_COMPONENTS})"
+                    ));
+                }
+                state.components.extend(parsed);
             }
         }
     }
 
-    // Deduplicate by (ecosystem, name, version) preserving discovery order
+    // Deduplicate by (ecosystem, name, version) preserving discovery order, bounded by MAX_COMPONENTS
     let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
-    let mut deduped = Vec::with_capacity(raw_components.len());
+    let raw_components = std::mem::take(&mut state.components);
+    let mut deduped = Vec::with_capacity(raw_components.len().min(MAX_COMPONENTS));
     for comp in raw_components {
+        if deduped.len() >= MAX_COMPONENTS {
+            state.mark_truncated(format!("SBOM component cap ({MAX_COMPONENTS}) exceeded"));
+            break;
+        }
         let key = (
             comp.ecosystem.to_ascii_lowercase(),
             comp.name.to_ascii_lowercase(),
@@ -1322,7 +1664,14 @@ pub fn extract_components(bytes: &[u8], file_type: &str, filename: &str) -> Vec<
             deduped.push(comp);
         }
     }
-    deduped
+    state.components = deduped;
+    state
+}
+
+/// Extract deduplicated software components from direct manifests, archives (ZIP/JAR/WAR/WHL/APK/TAR/TAR.GZ),
+/// and PE `VS_VERSION_INFO` metadata blocks.
+pub fn extract_components(bytes: &[u8], file_type: &str, filename: &str) -> Vec<SbomComponent> {
+    extract_components_with_status(bytes, file_type, filename).components
 }
 
 // ============================================================================
@@ -1544,10 +1893,48 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct VulnIndex {
+    by_eco_pkg: HashMap<(String, String), Vec<usize>>,
+    maven_by_artifact: HashMap<String, Vec<usize>>,
+}
+
+impl VulnIndex {
+    fn from_advisories(advisories: &[VulnAdvisory]) -> Self {
+        let mut idx = Self::default();
+        for (i, advisory) in advisories.iter().enumerate() {
+            idx.insert(i, advisory);
+        }
+        idx
+    }
+
+    fn insert(&mut self, i: usize, advisory: &VulnAdvisory) {
+        let eco = advisory.ecosystem.to_ascii_lowercase();
+        let pkg = normalize_package_name(&eco, &advisory.package);
+        if eco == "maven" {
+            if let Some(artifact) = pkg.rsplit('/').next() {
+                self.maven_by_artifact
+                    .entry(artifact.to_string())
+                    .or_default()
+                    .push(i);
+            }
+        }
+        self.by_eco_pkg.entry((eco, pkg)).or_default().push(i);
+    }
+}
+
+struct CachedEnvBundle {
+    path: String,
+    modified: Option<SystemTime>,
+    len: u64,
+    db: Option<OfflineVulnDb>,
+}
+
 /// Offline vulnerability advisory database with built-in high-impact CVEs and OSV JSON bundle support.
 #[derive(Debug, Clone, Default)]
 pub struct OfflineVulnDb {
-    advisories: Vec<VulnAdvisory>,
+    advisories: Arc<Vec<VulnAdvisory>>,
+    index: Arc<VulnIndex>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1646,14 +2033,16 @@ fn parse_osv_severity(obj: &serde_json::Map<String, Value>) -> (CveSeverity, Opt
 }
 
 fn parse_osv_object(val: &Value) -> Vec<VulnAdvisory> {
-    // First check if this object is already in Gantry's `VulnAdvisory` schema
-    if let Ok(direct) = serde_json::from_value::<VulnAdvisory>(val.clone()) {
-        return vec![direct];
-    }
-
     let Some(obj) = val.as_object() else {
         return Vec::new();
     };
+    // Only attempt direct `VulnAdvisory` deserialization if the object carries Gantry's
+    // top-level `ecosystem` + `package` fields (avoiding deep-cloning every standard OSV object).
+    if obj.contains_key("ecosystem") && obj.contains_key("package") {
+        if let Ok(direct) = serde_json::from_value::<VulnAdvisory>(val.clone()) {
+            return vec![direct];
+        }
+    }
     let Some(id) = obj.get("id").and_then(Value::as_str) else {
         return Vec::new();
     };
@@ -1767,22 +2156,41 @@ fn parse_osv_object(val: &Value) -> Vec<VulnAdvisory> {
 }
 
 impl OfflineVulnDb {
-    pub fn new(advisories: Vec<VulnAdvisory>) -> Self {
-        Self { advisories }
+    pub fn new(mut advisories: Vec<VulnAdvisory>) -> Self {
+        if advisories.len() > MAX_ADVISORIES_PER_BUNDLE {
+            advisories.truncate(MAX_ADVISORIES_PER_BUNDLE);
+        }
+        let index = VulnIndex::from_advisories(&advisories);
+        Self {
+            advisories: Arc::new(advisories),
+            index: Arc::new(index),
+        }
     }
 
     pub fn advisories(&self) -> &[VulnAdvisory] {
-        &self.advisories
+        self.advisories.as_slice()
     }
 
     pub fn extend(&mut self, more: Vec<VulnAdvisory>) {
-        self.advisories.extend(more);
+        let advs = Arc::make_mut(&mut self.advisories);
+        let idx = Arc::make_mut(&mut self.index);
+        for item in more {
+            if advs.len() >= MAX_ADVISORIES_PER_BUNDLE {
+                break;
+            }
+            let pos = advs.len();
+            idx.insert(pos, &item);
+            advs.push(item);
+        }
     }
 
     /// Pre-seeded offline advisory database covering 20+ well-known real-world CVEs across ecosystems.
+    /// Cached once in a `OnceLock` so callers clone only cheap `Arc` handles.
     pub fn builtin() -> Self {
-        Self {
-            advisories: vec![
+        static BUILTIN: OnceLock<OfflineVulnDb> = OnceLock::new();
+        BUILTIN
+            .get_or_init(|| {
+                Self::new(vec![
                 // Maven / Java
                 adv(
                     "CVE-2021-44228",
@@ -2063,8 +2471,9 @@ impl OfflineVulnDb {
                     "Composer command injection via crafted git/hg branch names",
                     "https://nvd.nist.gov/vuln/detail/CVE-2022-24823",
                 ),
-            ],
-        }
+                ])
+            })
+            .clone()
     }
 
     /// Parse an offline JSON vulnerability bundle containing either:
@@ -2075,16 +2484,19 @@ impl OfflineVulnDb {
         let parsed: Value = serde_json::from_str(raw)
             .with_context(|| "failed to parse offline OSV/advisory JSON bundle")?;
 
-        // Fast-path: exact array of `VulnAdvisory`
-        if let Ok(direct) = serde_json::from_value::<Vec<VulnAdvisory>>(parsed.clone()) {
-            return Ok(direct);
-        }
-
         let mut out = Vec::new();
         match parsed {
             Value::Array(items) => {
                 for item in &items {
-                    out.extend(parse_osv_object(item));
+                    if out.len() >= MAX_ADVISORIES_PER_BUNDLE {
+                        break;
+                    }
+                    for adv in parse_osv_object(item) {
+                        if out.len() >= MAX_ADVISORIES_PER_BUNDLE {
+                            break;
+                        }
+                        out.push(adv);
+                    }
                 }
             }
             Value::Object(ref map) => {
@@ -2094,7 +2506,15 @@ impl OfflineVulnDb {
                     .and_then(Value::as_array)
                 {
                     for item in arr {
-                        out.extend(parse_osv_object(item));
+                        if out.len() >= MAX_ADVISORIES_PER_BUNDLE {
+                            break;
+                        }
+                        for adv in parse_osv_object(item) {
+                            if out.len() >= MAX_ADVISORIES_PER_BUNDLE {
+                                break;
+                            }
+                            out.push(adv);
+                        }
                     }
                 } else {
                     out.extend(parse_osv_object(&parsed));
@@ -2110,38 +2530,120 @@ impl OfflineVulnDb {
     }
 
     /// Load an optional air-gapped OSV JSON bundle from `GANTRY_OSV_BUNDLE_PATH`.
+    /// Cached across calls by `(path, mtime, size)` so repeated file assessments do not re-read
+    /// or re-parse a multi-megabyte JSON bundle from disk.
     pub fn load_from_env_bundle() -> Option<Self> {
+        static CACHE: OnceLock<RwLock<Option<CachedEnvBundle>>> = OnceLock::new();
+
         let path = std::env::var("GANTRY_OSV_BUNDLE_PATH").ok()?;
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return None;
         }
         let meta = std::fs::metadata(trimmed).ok()?;
-        if meta.len() > MAX_OSV_BUNDLE_BYTES {
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if len > MAX_OSV_BUNDLE_BYTES {
             tracing::warn!(
                 path = trimmed,
-                size = meta.len(),
+                size = len,
                 limit = MAX_OSV_BUNDLE_BYTES,
                 "GANTRY_OSV_BUNDLE_PATH exceeds maximum allowed bundle size"
             );
             return None;
         }
+
+        let lock = CACHE.get_or_init(|| RwLock::new(None));
+        {
+            let guard = lock.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cached) = *guard {
+                if cached.path == trimmed && cached.len == len && cached.modified == modified {
+                    return cached.db.clone();
+                }
+            }
+        }
+
         let content = std::fs::read_to_string(trimmed).ok()?;
-        match Self::load_osv_json_str(&content) {
+        let loaded = match Self::load_osv_json_str(&content) {
             Ok(advisories) => Some(Self::new(advisories)),
             Err(err) => {
                 tracing::warn!(path = trimmed, error = %err, "Failed to parse GANTRY_OSV_BUNDLE_PATH");
                 None
             }
+        };
+
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedEnvBundle {
+            path: trimmed.to_string(),
+            modified,
+            len,
+            db: loaded.clone(),
+        });
+        loaded
+    }
+
+    fn eval_advisory(
+        advisory: &VulnAdvisory,
+        comp: &SbomComponent,
+        ver: &str,
+        seen: &mut BTreeSet<(String, String, String, String)>,
+        findings: &mut Vec<VulnFinding>,
+    ) {
+        if findings.len() >= MAX_VULN_FINDINGS {
+            return;
+        }
+        let version_matches = if !advisory.exact_versions.is_empty() {
+            advisory.exact_versions.iter().any(|ev| {
+                ev.eq_ignore_ascii_case(ver) || compare_versions(ver, ev) == Ordering::Equal
+            })
+        } else if advisory.affected_lt.is_some() || advisory.affected_gte.is_some() {
+            let gte_ok = advisory
+                .affected_gte
+                .as_deref()
+                .map(|lo| compare_versions(ver, lo) != Ordering::Less)
+                .unwrap_or(true);
+            let lt_ok = advisory
+                .affected_lt
+                .as_deref()
+                .map(|hi| compare_versions(ver, hi) == Ordering::Less)
+                .unwrap_or(true);
+            gte_ok && lt_ok
+        } else {
+            false
+        };
+
+        if version_matches {
+            let key = (
+                advisory.id.clone(),
+                comp.name.clone(),
+                ver.to_string(),
+                comp.source_path.clone(),
+            );
+            if seen.insert(key) {
+                findings.push(VulnFinding {
+                    advisory_id: advisory.id.clone(),
+                    package: comp.name.clone(),
+                    ecosystem: comp.ecosystem.clone(),
+                    installed_version: ver.to_string(),
+                    fixed_version: advisory.fixed_version.clone(),
+                    severity: advisory.severity,
+                    summary: advisory.summary.clone(),
+                    source_path: comp.source_path.clone(),
+                    purl: comp.purl.clone(),
+                });
+            }
         }
     }
 
-    /// Match a list of extracted SBOM components against all advisories in this database.
+    /// Match a list of extracted SBOM components against indexed advisories in this database.
     pub fn match_components(&self, components: &[SbomComponent]) -> Vec<VulnFinding> {
         let mut findings = Vec::new();
         let mut seen: BTreeSet<(String, String, String, String)> = BTreeSet::new();
 
         for comp in components {
+            if findings.len() >= MAX_VULN_FINDINGS {
+                break;
+            }
             let ver = comp.version.trim();
             if ver.is_empty() || ver.eq_ignore_ascii_case("unknown") {
                 continue;
@@ -2149,66 +2651,40 @@ impl OfflineVulnDb {
             let comp_eco = comp.ecosystem.to_ascii_lowercase();
             let comp_pkg = normalize_package_name(&comp_eco, &comp.name);
 
-            for advisory in &self.advisories {
-                let adv_eco = advisory.ecosystem.to_ascii_lowercase();
-                let eco_matches = adv_eco == comp_eco
-                    || (adv_eco == "generic" && (comp_eco == "pe-binary" || comp_eco == "generic"));
-                if !eco_matches {
-                    continue;
+            if let Some(indices) = self
+                .index
+                .by_eco_pkg
+                .get(&(comp_eco.clone(), comp_pkg.clone()))
+            {
+                for &idx in indices {
+                    if let Some(advisory) = self.advisories.get(idx) {
+                        Self::eval_advisory(advisory, comp, ver, &mut seen, &mut findings);
+                    }
                 }
+            }
 
-                let adv_pkg = normalize_package_name(&adv_eco, &advisory.package);
-                let pkg_matches = if adv_pkg == comp_pkg {
-                    true
-                } else if adv_eco == "maven" && !comp_pkg.contains('/') {
-                    // Allow MANIFEST.MF artifactId-only matches (e.g. "log4j-core")
-                    adv_pkg.rsplit('/').next() == Some(comp_pkg.as_str())
-                } else {
-                    false
-                };
-                if !pkg_matches {
-                    continue;
+            // PE binaries also match `generic` native library advisories (e.g. openssl, curl, libwebp)
+            if comp_eco == "pe-binary" {
+                if let Some(indices) = self
+                    .index
+                    .by_eco_pkg
+                    .get(&("generic".to_string(), comp_pkg.clone()))
+                {
+                    for &idx in indices {
+                        if let Some(advisory) = self.advisories.get(idx) {
+                            Self::eval_advisory(advisory, comp, ver, &mut seen, &mut findings);
+                        }
+                    }
                 }
+            }
 
-                let version_matches = if !advisory.exact_versions.is_empty() {
-                    advisory.exact_versions.iter().any(|ev| {
-                        ev.eq_ignore_ascii_case(ver) || compare_versions(ver, ev) == Ordering::Equal
-                    })
-                } else if advisory.affected_lt.is_some() || advisory.affected_gte.is_some() {
-                    let gte_ok = advisory
-                        .affected_gte
-                        .as_deref()
-                        .map(|lo| compare_versions(ver, lo) != Ordering::Less)
-                        .unwrap_or(true);
-                    let lt_ok = advisory
-                        .affected_lt
-                        .as_deref()
-                        .map(|hi| compare_versions(ver, hi) == Ordering::Less)
-                        .unwrap_or(true);
-                    gte_ok && lt_ok
-                } else {
-                    false
-                };
-
-                if version_matches {
-                    let key = (
-                        advisory.id.clone(),
-                        comp.name.clone(),
-                        ver.to_string(),
-                        comp.source_path.clone(),
-                    );
-                    if seen.insert(key) {
-                        findings.push(VulnFinding {
-                            advisory_id: advisory.id.clone(),
-                            package: comp.name.clone(),
-                            ecosystem: comp.ecosystem.clone(),
-                            installed_version: ver.to_string(),
-                            fixed_version: advisory.fixed_version.clone(),
-                            severity: advisory.severity,
-                            summary: advisory.summary.clone(),
-                            source_path: comp.source_path.clone(),
-                            purl: comp.purl.clone(),
-                        });
+            // Allow MANIFEST.MF artifactId-only matches (e.g. "log4j-core") for Maven components
+            if comp_eco == "maven" && !comp_pkg.contains('/') {
+                if let Some(indices) = self.index.maven_by_artifact.get(&comp_pkg) {
+                    for &idx in indices {
+                        if let Some(advisory) = self.advisories.get(idx) {
+                            Self::eval_advisory(advisory, comp, ver, &mut seen, &mut findings);
+                        }
                     }
                 }
             }
@@ -2263,7 +2739,8 @@ pub fn assess_bytes_sbom_vuln(
     sha256: &str,
     extra_db: Option<&OfflineVulnDb>,
 ) -> SbomVulnReport {
-    let components = extract_components(bytes, file_type, filename);
+    let extracted = extract_components_with_status(bytes, file_type, filename);
+    let components = extracted.components;
     let builtin_db = OfflineVulnDb::builtin();
     let mut vulnerabilities = builtin_db.match_components(&components);
 
@@ -2280,6 +2757,8 @@ pub fn assess_bytes_sbom_vuln(
         vulnerabilities,
         highest_severity,
         cyclonedx_json,
+        truncated: extracted.truncated,
+        warnings: extracted.warnings,
     }
 }
 
@@ -2510,19 +2989,32 @@ impl GantryService for VulnSbomService {
     }
 
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
-        let extra_db = OfflineVulnDb::load_from_env_bundle();
-        let mut report = assess_bytes_sbom_vuln(
-            &req.file_bytes,
-            &req.file_info.file_type,
-            &req.file_name,
-            &req.sha256,
-            extra_db.as_ref(),
-        );
+        let file_bytes = Arc::clone(&req.file_bytes);
+        let file_type = req.file_info.file_type.clone();
+        let file_name = req.file_name.clone();
+        let sha256 = req.sha256.clone();
+
+        let mut report = tokio::task::spawn_blocking(move || {
+            let extra_db = OfflineVulnDb::load_from_env_bundle();
+            assess_bytes_sbom_vuln(
+                &file_bytes,
+                &file_type,
+                &file_name,
+                &sha256,
+                extra_db.as_ref(),
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("VulnSbom worker task failed: {e}"))?;
 
         // Optional online OSV enrichment (strictly opt-in & TLP:RED blocked)
         let online_hits = query_osv_online(&report.components, &req.file_info.classification).await;
         if !online_hits.is_empty() {
             merge_findings(&mut report.vulnerabilities, online_hits);
+            if report.vulnerabilities.len() > MAX_VULN_FINDINGS {
+                report.vulnerabilities.truncate(MAX_VULN_FINDINGS);
+                report.truncated = true;
+            }
             report.highest_severity = report.vulnerabilities.iter().map(|v| v.severity).max();
         }
 
@@ -2533,6 +3025,7 @@ impl GantryService for VulnSbomService {
             let rows: Vec<VulnTableRow> = report
                 .vulnerabilities
                 .iter()
+                .take(MAX_SECTION_ITEMS)
                 .map(|v| VulnTableRow {
                     advisory_id: v.advisory_id.clone(),
                     severity: v.severity.as_str().to_ascii_uppercase(),
@@ -2550,12 +3043,18 @@ impl GantryService for VulnSbomService {
 
             let mut sig_counts: BTreeMap<String, u32> = BTreeMap::new();
             let mut cve_tags: Vec<String> = Vec::new();
+            let mut seen_cve_tags: HashSet<String> = HashSet::new();
             let mut has_crit_high = false;
             let mut has_med_low = false;
 
             for v in &report.vulnerabilities {
-                *sig_counts.entry(v.advisory_id.clone()).or_insert(0) += 1;
-                cve_tags.push(v.advisory_id.clone());
+                if sig_counts.len() < MAX_SECTION_ITEMS || sig_counts.contains_key(&v.advisory_id) {
+                    *sig_counts.entry(v.advisory_id.clone()).or_insert(0) += 1;
+                }
+                if cve_tags.len() < MAX_SECTION_ITEMS && seen_cve_tags.insert(v.advisory_id.clone())
+                {
+                    cve_tags.push(v.advisory_id.clone());
+                }
                 match v.severity {
                     CveSeverity::Critical | CveSeverity::High => has_crit_high = true,
                     CveSeverity::Medium | CveSeverity::Low => has_med_low = true,
@@ -2603,11 +3102,12 @@ impl GantryService for VulnSbomService {
             out.add_section(vuln_sec);
         }
 
-        // 2. SBOM components section + supplementary CycloneDX 1.5 artifact
+        // 2. SBOM components section + bounded supplementary CycloneDX 1.5 artifact
         if !report.components.is_empty() {
             let comp_rows: Vec<ComponentTableRow> = report
                 .components
                 .iter()
+                .take(MAX_SECTION_ITEMS)
                 .map(|c| ComponentTableRow {
                     ecosystem: c.ecosystem.clone(),
                     name: c.name.clone(),
@@ -2618,7 +3118,12 @@ impl GantryService for VulnSbomService {
                 })
                 .collect();
 
-            let comp_tags: Vec<String> = report.components.iter().map(|c| c.purl.clone()).collect();
+            let comp_tags: Vec<String> = report
+                .components
+                .iter()
+                .take(MAX_SECTION_ITEMS)
+                .map(|c| c.purl.clone())
+                .collect();
 
             let sbom_sec = SectionBuilder::new(format!(
                 "Software Bill of Materials ({} components)",
@@ -2640,16 +3145,38 @@ impl GantryService for VulnSbomService {
 
             out.add_section(sbom_sec);
 
-            if let Ok(cdx_bytes) = serde_json::to_vec_pretty(&report.cyclonedx_json) {
+            let cdx_bytes = serde_json::to_vec_pretty(&report.cyclonedx_json)
+                .ok()
+                .filter(|b| b.len() <= MAX_CYCLONEDX_BYTES)
+                .or_else(|| {
+                    serde_json::to_vec(&report.cyclonedx_json)
+                        .ok()
+                        .filter(|b| b.len() <= MAX_CYCLONEDX_BYTES)
+                });
+            if let Some(bytes) = cdx_bytes {
                 out.add_supplementary(
                     "sbom.cdx.json",
-                    cdx_bytes,
+                    bytes,
                     format!(
                         "CycloneDX 1.5 SBOM ({} component(s))",
                         report.components.len()
                     ),
                 );
             }
+        }
+
+        // 3. Surface truncation / malformed-archive warnings explicitly
+        if report.truncated || !report.warnings.is_empty() {
+            let body = if report.warnings.is_empty() {
+                "SBOM inspection was truncated due to safety limits.".to_string()
+            } else {
+                report.warnings.join("\n")
+            };
+            out.add_section(
+                SectionBuilder::new("SBOM Inspection Truncated / Warnings")
+                    .text(body)
+                    .tag("file.behavior", "sbom_inspection_incomplete"),
+            );
         }
 
         Ok(out.build())

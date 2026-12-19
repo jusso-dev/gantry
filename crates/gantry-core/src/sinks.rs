@@ -1,15 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures::future::join_all;
-use gantry_models::{Alert, FileInfo, LiveEvent, Submission};
+use gantry_markings::ClassificationEngine;
+use gantry_models::{Alert, AlertStatus, FileInfo, LiveEvent, ResultSection, Submission, Verdict};
+use gantry_services::external_intel::{is_restricted_for_egress, is_tlp_red};
 use gantry_store::{Datastore, EventHub, SiemSinkRow};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -21,19 +23,24 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::directional::is_forbidden_callback_ip;
 use crate::error::{CoreError, CoreResult};
 use crate::ingress::StrelkaScanEvent;
 
 const REDACTED_SECRET: &str = "[REDACTED]";
 const DEFAULT_ELASTIC_INDEX: &str = "logs-gantry.triage-default";
 const DEFAULT_SINK_HTTP_TIMEOUT_SECS: u64 = 15;
+const SINK_DNS_LOOKUP_TIMEOUT_SECS: u64 = 5;
 const MAX_UDP_DATAGRAM_BYTES: usize = 60 * 1024;
+const MAX_SINK_ERROR_BODY_BYTES: usize = 4 * 1024;
+const MAX_MDE_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const SINK_QUEUE_CAPACITY: usize = 256;
 const DEFAULT_MDE_API_URL: &str = "https://au.api.security.microsoft.com";
 const DEFAULT_MDE_SCOPE: &str = "https://api.securitycenter.microsoft.com/.default";
 const DEFAULT_MDE_CLIENT_SECRET_ENV: &str = "GANTRY_MDE_CLIENT_SECRET";
 const DEFAULT_MDE_EXPIRATION_DAYS: u32 = 90;
 const DEFAULT_MDE_MIN_SCORE: i32 = 500;
+const ALERT_STATUS_META_KEY: &str = "gantry_alert_status";
 
 fn default_true() -> bool {
     true
@@ -293,7 +300,8 @@ impl SinkKind {
         }
     }
 
-    /// Clone with any sensitive credentials (`bearer_token`, `api_key`, `secret_header`, `client_secret`) redacted.
+    /// Clone with any sensitive credentials (`bearer_token`, `api_key`, `secret_header`,
+    /// `client_secret`) AND URL userinfo/query secrets redacted (`F-a68c378bf4`).
     pub fn redacted(&self) -> Self {
         match self {
             SinkKind::CefSyslog { .. } => self.clone(),
@@ -302,7 +310,7 @@ impl SinkKind {
                 bearer_token,
                 min_score,
             } => SinkKind::SentinelWebhook {
-                url: url.clone(),
+                url: strip_url_query_for_display(url),
                 bearer_token: redact_opt(bearer_token.as_ref()),
                 min_score: *min_score,
             },
@@ -313,7 +321,7 @@ impl SinkKind {
                 api_key,
                 min_score,
             } => SinkKind::ElasticEcs {
-                url: url.clone(),
+                url: url.as_deref().map(strip_url_query_for_display),
                 index: index.clone(),
                 ndjson_path: ndjson_path.clone(),
                 api_key: redact_opt(api_key.as_ref()),
@@ -324,7 +332,7 @@ impl SinkKind {
                 secret_header,
                 min_score,
             } => SinkKind::GenericWebhook {
-                url: url.clone(),
+                url: strip_url_query_for_display(url),
                 secret_header: redact_opt(secret_header.as_ref()),
                 min_score: *min_score,
             },
@@ -343,8 +351,8 @@ impl SinkKind {
                 client_id: client_id.clone(),
                 client_secret_env: client_secret_env.clone(),
                 client_secret: redact_opt(client_secret.as_ref()),
-                api_url: api_url.clone(),
-                token_url: token_url.clone(),
+                api_url: strip_url_query_for_display(api_url),
+                token_url: token_url.as_deref().map(strip_url_query_for_display),
                 action: *action,
                 expiration_days: *expiration_days,
                 min_score: *min_score,
@@ -459,6 +467,14 @@ impl SinkEvent {
             }
         }
 
+        let mut metadata = alert.metadata.clone();
+        if alert.status == Some(AlertStatus::NonMalicious) {
+            metadata.insert(
+                ALERT_STATUS_META_KEY.to_string(),
+                "NON-MALICIOUS".to_string(),
+            );
+        }
+
         Self {
             event_id: alert.alert_id.clone(),
             event_type: event_type.into(),
@@ -486,11 +502,14 @@ impl SinkEvent {
             attack_categories: alert.attack_categories.clone(),
             labels: alert.labels.clone(),
             source_host: default_source_host(),
-            metadata: alert.metadata.clone(),
+            metadata,
         }
     }
 
     /// Build a `SinkEvent` from a completed `Submission` (optionally enriched with root `FileInfo`).
+    ///
+    /// Uses `submission.per_file_scores` so multi-file submissions attribute scores ONLY to the
+    /// specific file SHA-256 that earned them (`X-c29be6c25a`).
     pub fn from_submission(submission: &Submission, root_file_info: Option<&FileInfo>) -> Self {
         let root = submission.files.first();
         let file_name = root
@@ -508,14 +527,17 @@ impl SinkEvent {
         let sha1 = root_file_info.map(|f| f.sha1.clone()).unwrap_or_default();
         let md5 = root_file_info.map(|f| f.md5.clone()).unwrap_or_default();
 
+        let direct_score = direct_score_for_submission_file(submission, &sha256);
+        let verdict = Verdict::from_score(direct_score).as_str().to_string();
+
         Self {
             event_id: submission.sid.clone(),
             event_type: "submission_completed".to_string(),
             timestamp: submission.times.completed.unwrap_or_else(Utc::now),
             submission_id: submission.sid.clone(),
             alert_id: None,
-            verdict: submission.verdict.as_str().to_string(),
-            score: submission.max_score,
+            verdict,
+            score: direct_score,
             classification: submission.classification.clone(),
             priority: None,
             file_name,
@@ -607,20 +629,198 @@ impl SinkEvent {
         }
     }
 
-    /// Convert an `EventHub` `LiveEvent` into a `SinkEvent` if applicable.
+    /// Convert an `EventHub` `LiveEvent` into a single `SinkEvent` if applicable.
     pub fn from_live_event(live: &LiveEvent, db: Option<&Datastore>) -> Option<Self> {
+        Self::from_live_event_all(live, db, None).into_iter().next()
+    }
+
+    /// Convert an `EventHub` `LiveEvent` into one or more per-file `SinkEvent`s, enforcing:
+    /// - Per-file score attribution via `submission.per_file_scores` so multi-file submissions
+    ///   never pair a benign `files[0]` hash with a sibling file's malicious score (`X-c29be6c25a`).
+    /// - Effective maximum classification across the submission and all of its analysis results /
+    ///   sections so restricted (`TLP:RED` / `PROTECTED+`) detections never leak via a lower-marked
+    ///   `submission_completed` or alert event.
+    pub fn from_live_event_all(
+        live: &LiveEvent,
+        db: Option<&Datastore>,
+        markings: Option<&ClassificationEngine>,
+    ) -> Vec<Self> {
         match live {
-            LiveEvent::AlertCreated(alert) => Some(Self::from_alert(alert, "alert_created")),
-            LiveEvent::AlertUpdated(alert) => Some(Self::from_alert(alert, "alert_updated")),
-            LiveEvent::SubmissionCompleted(sub) => {
-                let root_info = sub
-                    .files
-                    .first()
-                    .and_then(|f| db.and_then(|d| d.get_file(&f.sha256).ok().flatten()));
-                Some(Self::from_submission(sub, root_info.as_ref()))
+            LiveEvent::AlertCreated(alert) => {
+                Self::events_for_alert(alert, "alert_created", db, markings)
             }
-            LiveEvent::SubmissionCreated(_) | LiveEvent::Heartbeat(_) => None,
+            LiveEvent::AlertUpdated(alert) => {
+                Self::events_for_alert(alert, "alert_updated", db, markings)
+            }
+            LiveEvent::SubmissionCompleted(sub) => Self::events_for_submission(sub, db, markings),
+            LiveEvent::SubmissionCreated(_) | LiveEvent::Heartbeat(_) => Vec::new(),
         }
+    }
+
+    fn events_for_alert(
+        alert: &Alert,
+        event_type: &str,
+        db: Option<&Datastore>,
+        markings: Option<&ClassificationEngine>,
+    ) -> Vec<Self> {
+        let mut base = Self::from_alert(alert, event_type);
+        let Some(db) = db else {
+            return vec![base];
+        };
+        let Ok(Some(sub)) = db.get_submission(&alert.sid) else {
+            return vec![base];
+        };
+
+        let eff_cls = effective_submission_classification(&sub, Some(db), markings);
+        if is_restricted_for_siem_export(&eff_cls, markings) {
+            base.classification = eff_cls;
+        } else if let Some(engine) = markings {
+            if let Ok(lifted) = engine.max_classification(&base.classification, &eff_cls) {
+                base.classification = lifted;
+            }
+        }
+
+        // Verify direct score for `alert.file.sha256` on multi-file submissions or when
+        // `per_file_scores` is populated so benign files[0] cannot inherit a sibling's score.
+        let per_file = resolve_per_file_scores(&sub, Some(db));
+        if !per_file.is_empty() {
+            let alert_sha_lower = alert.file.sha256.trim().to_ascii_lowercase();
+            let direct_score = per_file.get(&alert_sha_lower).copied().unwrap_or(0);
+            if sub.files.len() > 1 || direct_score < base.score {
+                base.score = direct_score;
+                base.verdict = Verdict::from_score(direct_score).as_str().to_string();
+            }
+        } else if sub.files.len() > 1 {
+            base.score = 0;
+            base.verdict = Verdict::from_score(0).as_str().to_string();
+        }
+
+        vec![base]
+    }
+
+    fn events_for_submission(
+        sub: &Submission,
+        db: Option<&Datastore>,
+        markings: Option<&ClassificationEngine>,
+    ) -> Vec<Self> {
+        let eff_cls = effective_submission_classification(sub, db, markings);
+        let per_file = resolve_per_file_scores(sub, db);
+
+        if sub.files.is_empty() {
+            let mut ev = Self::from_submission(sub, None);
+            ev.classification = eff_cls;
+            return vec![ev];
+        }
+
+        let mut events = Vec::new();
+        let mut seen_shas = std::collections::HashSet::new();
+
+        for (idx, file) in sub.files.iter().enumerate() {
+            let sha_lower = file.sha256.trim().to_ascii_lowercase();
+            seen_shas.insert(sha_lower.clone());
+            let file_info = db.and_then(|d| d.get_file(&sha_lower).ok().flatten());
+            let direct_score = if !per_file.is_empty() {
+                per_file.get(&sha_lower).copied().unwrap_or(0)
+            } else if sub.files.len() == 1 {
+                sub.max_score
+            } else {
+                0
+            };
+            let event_id = if sub.files.len() == 1 && idx == 0 {
+                sub.sid.clone()
+            } else {
+                let short = &sha_lower[..sha_lower.len().min(12)];
+                format!("{}:{short}", sub.sid)
+            };
+            events.push(Self {
+                event_id,
+                event_type: "submission_completed".to_string(),
+                timestamp: sub.times.completed.unwrap_or_else(Utc::now),
+                submission_id: sub.sid.clone(),
+                alert_id: None,
+                verdict: Verdict::from_score(direct_score).as_str().to_string(),
+                score: direct_score,
+                classification: eff_cls.clone(),
+                priority: None,
+                file_name: file.name.clone(),
+                file_size: file_info.as_ref().map(|f| f.size).unwrap_or(file.size),
+                file_type: file_info
+                    .as_ref()
+                    .map(|f| f.file_type.clone())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                mime_type: file_info.as_ref().and_then(|f| f.mime.clone()),
+                sha256: file.sha256.clone(),
+                sha1: file_info
+                    .as_ref()
+                    .map(|f| f.sha1.clone())
+                    .unwrap_or_default(),
+                md5: file_info
+                    .as_ref()
+                    .map(|f| f.md5.clone())
+                    .unwrap_or_default(),
+                signatures: Vec::new(),
+                heuristics: Vec::new(),
+                indicators: Vec::new(),
+                ips: Vec::new(),
+                domains: Vec::new(),
+                uris: Vec::new(),
+                mitre_attack: Vec::new(),
+                attack_categories: Vec::new(),
+                labels: Vec::new(),
+                source_host: default_source_host(),
+                metadata: sub.metadata.clone(),
+            });
+        }
+
+        // Emit separate per-file events for any scored extracted child files so their scores are
+        // attributed exclusively to their own SHA-256 hashes (never to an innocuous parent/sibling).
+        for (child_sha, child_score) in &per_file {
+            if *child_score <= 0 || seen_shas.contains(child_sha) {
+                continue;
+            }
+            let file_info = db.and_then(|d| d.get_file(child_sha).ok().flatten());
+            let short = &child_sha[..child_sha.len().min(12)];
+            events.push(Self {
+                event_id: format!("{}:{short}", sub.sid),
+                event_type: "submission_completed".to_string(),
+                timestamp: sub.times.completed.unwrap_or_else(Utc::now),
+                submission_id: sub.sid.clone(),
+                alert_id: None,
+                verdict: Verdict::from_score(*child_score).as_str().to_string(),
+                score: *child_score,
+                classification: eff_cls.clone(),
+                priority: None,
+                file_name: format!("extracted-{short}"),
+                file_size: file_info.as_ref().map(|f| f.size).unwrap_or(0),
+                file_type: file_info
+                    .as_ref()
+                    .map(|f| f.file_type.clone())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                mime_type: file_info.as_ref().and_then(|f| f.mime.clone()),
+                sha256: child_sha.clone(),
+                sha1: file_info
+                    .as_ref()
+                    .map(|f| f.sha1.clone())
+                    .unwrap_or_default(),
+                md5: file_info
+                    .as_ref()
+                    .map(|f| f.md5.clone())
+                    .unwrap_or_default(),
+                signatures: Vec::new(),
+                heuristics: Vec::new(),
+                indicators: Vec::new(),
+                ips: Vec::new(),
+                domains: Vec::new(),
+                uris: Vec::new(),
+                mitre_attack: Vec::new(),
+                attack_categories: Vec::new(),
+                labels: Vec::new(),
+                source_host: default_source_host(),
+                metadata: sub.metadata.clone(),
+            });
+        }
+
+        events
     }
 
     /// Construct a deterministic synthetic test event for on-demand sink testing.
@@ -1088,9 +1288,11 @@ struct SinkEntry {
     sent_count: AtomicU64,
     error_count: AtomicU64,
     dropped_count: AtomicU64,
+    cancelled: AtomicBool,
     last_sent: Mutex<Option<DateTime<Utc>>>,
     last_error: Mutex<Option<String>>,
     worker_tx: Mutex<Option<mpsc::Sender<SinkEvent>>>,
+    worker_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SinkEntry {
@@ -1100,9 +1302,26 @@ impl SinkEntry {
             sent_count: AtomicU64::new(0),
             error_count: AtomicU64::new(0),
             dropped_count: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
             last_sent: Mutex::new(None),
             last_error: Mutex::new(None),
             worker_tx: Mutex::new(None),
+            worker_handle: Mutex::new(None),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// X-77ee55f3da: Immediately cancel queued deliveries, close the channel, and abort the
+    /// background worker task so deleted, disabled, or replaced sinks stop delivering events
+    /// and never leak tasks or credentials.
+    fn cancel_and_stop(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        *self.worker_tx.lock() = None;
+        if let Some(handle) = self.worker_handle.lock().take() {
+            handle.abort();
         }
     }
 
@@ -1137,8 +1356,17 @@ impl SinkEntry {
         self.dropped_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn ensure_worker(self: &Arc<Self>, http: &reqwest::Client) -> Option<mpsc::Sender<SinkEvent>> {
+    fn ensure_worker(
+        self: &Arc<Self>,
+        allow_mde_test_loopback: bool,
+    ) -> Option<mpsc::Sender<SinkEvent>> {
+        if self.is_cancelled() || !self.config.enabled {
+            return None;
+        }
         let mut slot = self.worker_tx.lock();
+        if self.is_cancelled() || !self.config.enabled {
+            return None;
+        }
         if let Some(ref tx) = *slot {
             if !tx.is_closed() {
                 return Some(tx.clone());
@@ -1146,11 +1374,20 @@ impl SinkEntry {
         }
         let handle = tokio::runtime::Handle::try_current().ok()?;
         let (tx, mut rx) = mpsc::channel::<SinkEvent>(SINK_QUEUE_CAPACITY);
-        let entry = Arc::clone(self);
-        let http = http.clone();
-        handle.spawn(async move {
+        // X-77ee55f3da: Hold only a `Weak<SinkEntry>` inside the worker task to break the
+        // `Arc<SinkEntry> <-> worker_tx` reference cycle.
+        let weak_entry: Weak<SinkEntry> = Arc::downgrade(self);
+        let worker_join = handle.spawn(async move {
             while let Some(event) = rx.recv().await {
-                match deliver_to_sink(&http, &entry.config, &event).await {
+                let Some(entry) = weak_entry.upgrade() else {
+                    break;
+                };
+                if entry.is_cancelled() || !entry.config.enabled {
+                    break;
+                }
+                match deliver_to_sink_with_opts(&entry.config, &event, allow_mde_test_loopback)
+                    .await
+                {
                     Ok(()) => {
                         entry.record_success();
                         debug!(
@@ -1171,10 +1408,21 @@ impl SinkEntry {
                         );
                     }
                 }
+                // Drop strong `entry` reference before awaiting next channel item.
+                drop(entry);
             }
         });
+        if let Some(prev) = self.worker_handle.lock().replace(worker_join) {
+            prev.abort();
+        }
         *slot = Some(tx.clone());
         Some(tx)
+    }
+}
+
+impl Drop for SinkEntry {
+    fn drop(&mut self) {
+        self.cancel_and_stop();
     }
 }
 
@@ -1212,13 +1460,21 @@ impl Drop for SinkHandle {
 /// dispatches live events concurrently, tracks per-sink metrics, and redacts secrets.
 pub struct SinkManager {
     sinks: RwLock<Vec<Arc<SinkEntry>>>,
-    http: reqwest::Client,
     db: Option<Arc<Datastore>>,
+    markings: RwLock<Option<Arc<ClassificationEngine>>>,
+    #[cfg(test)]
+    allow_insecure_mde_loopback: bool,
 }
 
 impl Default for SinkManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for SinkManager {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -1231,19 +1487,52 @@ impl SinkManager {
     /// Construct a `SinkManager` with optional `Datastore` enrichment and SQLite persistence,
     /// automatically reloading any persisted sinks from `siem_sinks`.
     pub fn with_datastore(db: Option<Arc<Datastore>>) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_SINK_HTTP_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("Gantry/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::with_datastore_and_markings(db, None)
+    }
+
+    /// Construct a `SinkManager` with optional `Datastore` and active `ClassificationEngine`
+    /// (`X-d75fa8dad5`).
+    pub fn with_datastore_and_markings(
+        db: Option<Arc<Datastore>>,
+        markings: Option<Arc<ClassificationEngine>>,
+    ) -> Self {
         let mgr = Self {
             sinks: RwLock::new(Vec::new()),
-            http,
             db,
+            markings: RwLock::new(markings),
+            #[cfg(test)]
+            allow_insecure_mde_loopback: false,
         };
         mgr.load_persisted_sinks();
         mgr
+    }
+
+    /// Attach or update the active `ClassificationEngine` used for SIEM egress guardrails.
+    pub fn set_markings(&self, markings: Arc<ClassificationEngine>) {
+        *self.markings.write() = Some(markings);
+    }
+
+    fn active_markings(&self) -> Option<Arc<ClassificationEngine>> {
+        self.markings.read().clone()
+    }
+
+    fn allow_mde_test_loopback(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.allow_insecure_mde_loopback
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// Cancel and stop all per-sink background worker tasks (`X-77ee55f3da`).
+    pub fn shutdown(&self) {
+        let entries: Vec<Arc<SinkEntry>> = self.sinks.read().clone();
+        for entry in entries {
+            entry.cancel_and_stop();
+        }
     }
 
     fn load_persisted_sinks(&self) {
@@ -1283,11 +1572,18 @@ impl SinkManager {
         let entry = Arc::new(SinkEntry::new(config));
         let status = entry.status();
 
-        let mut guard = self.sinks.write();
-        if let Some(existing) = guard.iter_mut().find(|e| e.config.id == entry.config.id) {
-            *existing = entry;
-        } else {
-            guard.push(entry);
+        let replaced = {
+            let mut guard = self.sinks.write();
+            if let Some(existing) = guard.iter_mut().find(|e| e.config.id == entry.config.id) {
+                Some(std::mem::replace(existing, entry))
+            } else {
+                guard.push(entry);
+                None
+            }
+        };
+        // X-77ee55f3da: Immediately cancel/abort the replaced sink's worker task & channel.
+        if let Some(old) = replaced {
+            old.cancel_and_stop();
         }
         status
     }
@@ -1527,14 +1823,27 @@ impl SinkManager {
         self.register_sink_in_memory(config)
     }
 
-    /// Remove a sink by `id` (from memory and persisted SQLite `siem_sinks`).
+    /// Remove a sink by `id` (from memory and persisted SQLite `siem_sinks`), immediately
+    /// cancelling and aborting any queued worker task (`X-77ee55f3da`).
     /// Returns `true` if a sink was removed.
     pub fn remove_sink(&self, id: &str) -> bool {
-        let mut guard = self.sinks.write();
-        let before = guard.len();
-        guard.retain(|e| e.config.id != id);
-        let removed_mem = guard.len() < before;
-        drop(guard);
+        let removed_entries: Vec<Arc<SinkEntry>> = {
+            let mut guard = self.sinks.write();
+            let mut removed = Vec::new();
+            guard.retain(|e| {
+                if e.config.id == id {
+                    removed.push(Arc::clone(e));
+                    false
+                } else {
+                    true
+                }
+            });
+            removed
+        };
+        let removed_mem = !removed_entries.is_empty();
+        for old in removed_entries {
+            old.cancel_and_stop();
+        }
 
         let removed_db = self
             .db
@@ -1558,12 +1867,95 @@ impl SinkManager {
             .map(|e| e.status())
     }
 
+    /// Verify per-sink eligibility for `event`, enforcing `min_score`, MDE `NonMalicious` alert
+    /// filtering, safelist suppression, and direct per-file score verification (`X-c29be6c25a`).
+    fn should_deliver_to_sink(&self, config: &SinkConfig, event: &SinkEvent) -> bool {
+        if !config.enabled || event.score < config.kind.min_score() {
+            return false;
+        }
+        if let SinkKind::MdeIndicators { min_score, .. } = &config.kind {
+            if is_connectivity_test_event(event) {
+                return true;
+            }
+            // Ignore AlertUpdated events whose status is NonMalicious.
+            if event.event_type == "alert_updated" {
+                if event
+                    .metadata
+                    .get(ALERT_STATUS_META_KEY)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("NON-MALICIOUS"))
+                {
+                    return false;
+                }
+                if let (Some(ref db), Some(ref alert_id)) = (&self.db, &event.alert_id) {
+                    if let Ok(Some(alert)) = db.get_alert(alert_id) {
+                        if alert.status == Some(AlertStatus::NonMalicious) {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref db) = self.db {
+                // Never push a safelisted file hash to MDE Block/BlockAndRemediate.
+                let sha256_opt = non_empty_str(&event.sha256);
+                let sha1_opt = non_empty_str(&event.sha1);
+                let md5_opt = non_empty_str(&event.md5);
+                if (sha256_opt.is_some() || sha1_opt.is_some() || md5_opt.is_some())
+                    && db
+                        .find_safelist_by_hash(sha256_opt, sha1_opt, md5_opt)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    debug!(
+                        sink_id = %config.id,
+                        sha256 = %event.sha256,
+                        "skipping MDE indicator push: file hash is safelisted"
+                    );
+                    return false;
+                }
+
+                // Verify the specific SHA-256 directly scored >= min_score (never inheriting a
+                // sibling root file's or extracted child's score).
+                if let Ok(Some(sub)) = db.get_submission(&event.submission_id) {
+                    let markings = self.active_markings();
+                    let eff_cls =
+                        effective_submission_classification(&sub, Some(db), markings.as_deref());
+                    if is_restricted_for_siem_export(&eff_cls, markings.as_deref()) {
+                        return false;
+                    }
+                    let per_file = resolve_per_file_scores(&sub, Some(db));
+                    if !per_file.is_empty() {
+                        let sha_lower = event.sha256.trim().to_ascii_lowercase();
+                        let direct_score = per_file.get(&sha_lower).copied().unwrap_or(0);
+                        if direct_score < *min_score {
+                            debug!(
+                                sink_id = %config.id,
+                                sha256 = %event.sha256,
+                                direct_score,
+                                min_score,
+                                "skipping MDE indicator push: file direct score below min_score"
+                            );
+                            return false;
+                        }
+                    } else if sub.files.len() > 1 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Dispatch a `SinkEvent` concurrently to every enabled sink whose `min_score` threshold is met.
     ///
-    /// Enforces an outbound TLP guardrail: `TLP:RED` and `TLP:AMBER+STRICT` events are never
-    /// transmitted to external SIEM sinks unless `GANTRY_SIEM_ALLOW_RESTRICTED=true` is explicitly set.
+    /// Enforces the outbound classification guardrail using the active `ClassificationEngine`
+    /// (`X-6fb7048b4d`, `X-d75fa8dad5`): empty/unparseable markings, `TLP:RED`/`TLP:AMBER+STRICT`
+    /// under TLP, and `PROTECTED+` (including unnormalized `TLP:AMBER`) under AU PSPF/ISM are
+    /// never transmitted to external SIEM sinks unless `GANTRY_SIEM_ALLOW_RESTRICTED=true`.
     pub async fn dispatch_event(&self, event: &SinkEvent) {
-        if is_restricted_for_siem_export(&event.classification) {
+        let markings = self.active_markings();
+        if is_restricted_for_siem_export(&event.classification, markings.as_deref()) {
             debug!(
                 event_id = %event.event_id,
                 classification = %event.classification,
@@ -1575,7 +1967,7 @@ impl SinkManager {
             .sinks
             .read()
             .iter()
-            .filter(|e| e.config.enabled && event.score >= e.config.kind.min_score())
+            .filter(|e| !e.is_cancelled() && self.should_deliver_to_sink(&e.config, event))
             .cloned()
             .collect();
 
@@ -1583,29 +1975,30 @@ impl SinkManager {
             return;
         }
 
-        let futs = snapshot.into_iter().map(|entry| {
-            let http = self.http.clone();
-            async move {
-                match deliver_to_sink(&http, &entry.config, event).await {
-                    Ok(()) => {
-                        entry.record_success();
-                        debug!(
-                            sink_id = %entry.config.id,
-                            sink_kind = %entry.config.kind.kind_str(),
-                            event_id = %event.event_id,
-                            "delivered SIEM sink event"
-                        );
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        entry.record_error(msg.clone());
-                        warn!(
-                            sink_id = %entry.config.id,
-                            sink_kind = %entry.config.kind.kind_str(),
-                            error = %msg,
-                            "failed to deliver SIEM sink event"
-                        );
-                    }
+        let allow_loopback = self.allow_mde_test_loopback();
+        let futs = snapshot.into_iter().map(|entry| async move {
+            if entry.is_cancelled() || !entry.config.enabled {
+                return;
+            }
+            match deliver_to_sink_with_opts(&entry.config, event, allow_loopback).await {
+                Ok(()) => {
+                    entry.record_success();
+                    debug!(
+                        sink_id = %entry.config.id,
+                        sink_kind = %entry.config.kind.kind_str(),
+                        event_id = %event.event_id,
+                        "delivered SIEM sink event"
+                    );
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    entry.record_error(msg.clone());
+                    warn!(
+                        sink_id = %entry.config.id,
+                        sink_kind = %entry.config.kind.kind_str(),
+                        error = %msg,
+                        "failed to deliver SIEM sink event"
+                    );
                 }
             }
         });
@@ -1617,7 +2010,7 @@ impl SinkManager {
     /// (bypassing `min_score`).
     pub async fn test_sink(&self, config: &SinkConfig) -> CoreResult<()> {
         let event = SinkEvent::synthetic_test();
-        deliver_to_sink(&self.http, config, &event).await
+        deliver_to_sink_with_opts(config, &event, self.allow_mde_test_loopback()).await
     }
 
     /// Deliver a synthetic connectivity test event to an already-registered sink by `id`,
@@ -1632,7 +2025,8 @@ impl SinkManager {
             .ok_or_else(|| CoreError::NotFound(format!("sink '{id}' not found")))?;
 
         let event = SinkEvent::synthetic_test();
-        match deliver_to_sink(&self.http, &entry.config, &event).await {
+        match deliver_to_sink_with_opts(&entry.config, &event, self.allow_mde_test_loopback()).await
+        {
             Ok(()) => {
                 entry.record_success();
                 Ok(format!(
@@ -1652,7 +2046,8 @@ impl SinkManager {
     /// worker queue (`mpsc::channel(256)`). Slow or unreachable sinks cannot stall other sinks
     /// or the `EventHub` listener; full queues increment `dropped_count`.
     pub fn enqueue_event(&self, event: &SinkEvent) {
-        if is_restricted_for_siem_export(&event.classification) {
+        let markings = self.active_markings();
+        if is_restricted_for_siem_export(&event.classification, markings.as_deref()) {
             debug!(
                 event_id = %event.event_id,
                 classification = %event.classification,
@@ -1664,12 +2059,13 @@ impl SinkManager {
             .sinks
             .read()
             .iter()
-            .filter(|e| e.config.enabled && event.score >= e.config.kind.min_score())
+            .filter(|e| !e.is_cancelled() && self.should_deliver_to_sink(&e.config, event))
             .cloned()
             .collect();
 
+        let allow_loopback = self.allow_mde_test_loopback();
         for entry in snapshot {
-            if let Some(tx) = entry.ensure_worker(&self.http) {
+            if let Some(tx) = entry.ensure_worker(allow_loopback) {
                 if let Err(err) = tx.try_send(event.clone()) {
                     entry.record_dropped();
                     warn!(
@@ -1697,13 +2093,20 @@ impl SinkManager {
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
                             debug!("SIEM sink listener shutting down");
+                            manager.shutdown();
                             break;
                         }
                     }
                     recv = live_rx.recv() => {
                         match recv {
                             Ok(live_ev) => {
-                                if let Some(sink_ev) = SinkEvent::from_live_event(&live_ev, manager.db.as_deref()) {
+                                let markings = manager.active_markings();
+                                let sink_events = SinkEvent::from_live_event_all(
+                                    &live_ev,
+                                    manager.db.as_deref(),
+                                    markings.as_deref(),
+                                );
+                                for sink_ev in sink_events {
                                     manager.enqueue_event(&sink_ev);
                                 }
                             }
@@ -1712,6 +2115,7 @@ impl SinkManager {
                             }
                             Err(broadcast::error::RecvError::Closed) => {
                                 debug!("EventHub closed; SIEM sink listener exiting");
+                                manager.shutdown();
                                 break;
                             }
                         }
@@ -1728,13 +2132,184 @@ impl SinkManager {
 }
 
 // =============================================================================
-// Internal Delivery Transports
+// Internal Delivery Transports & Security Guardrails
 // =============================================================================
 
-async fn deliver_to_sink(
-    http: &reqwest::Client,
+fn non_empty_str(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+fn is_connectivity_test_event(event: &SinkEvent) -> bool {
+    event.event_type == "sink_test"
+        || event.submission_id == "gantry-sink-test"
+        || event.submission_id == "test-sink-connectivity"
+}
+
+fn direct_score_for_submission_file(submission: &Submission, sha256: &str) -> i32 {
+    if !submission.per_file_scores.is_empty() {
+        let sha_lower = sha256.trim().to_ascii_lowercase();
+        if let Some(score) = submission
+            .per_file_scores
+            .get(&sha_lower)
+            .or_else(|| submission.per_file_scores.get(sha256))
+        {
+            return *score;
+        }
+        return 0;
+    }
+    if submission.files.len() <= 1 {
+        submission.max_score
+    } else {
+        0
+    }
+}
+
+fn resolve_per_file_scores(sub: &Submission, db: Option<&Datastore>) -> HashMap<String, i32> {
+    let mut map: HashMap<String, i32> = HashMap::new();
+    if !sub.per_file_scores.is_empty() {
+        for (sha, score) in &sub.per_file_scores {
+            let key = sha.trim().to_ascii_lowercase();
+            let entry = map.entry(key).or_insert(0);
+            *entry = (*entry).max(*score);
+        }
+        return map;
+    }
+    if let Some(db) = db {
+        if !sub.results.is_empty() {
+            if let Ok(results) = db.get_results_batch(&sub.results) {
+                for res in results.values() {
+                    let key = res.sha256.trim().to_ascii_lowercase();
+                    let entry = map.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(res.score);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn section_tree_has_restricted_classification(
+    sections: &[ResultSection],
+    markings: Option<&ClassificationEngine>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 32 {
+        return None;
+    }
+    for sec in sections {
+        let cls = sec.classification.trim();
+        if !cls.is_empty() && is_restricted_for_siem_export(cls, markings) {
+            return Some(cls.to_string());
+        }
+        if let Some(found) =
+            section_tree_has_restricted_classification(&sec.subsections, markings, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Compute the effective classification across a submission and all of its persisted analysis
+/// results and result sections so a restricted detection (`TLP:RED` / `PROTECTED+`) can never
+/// leak through a lower-marked `submission_completed` or alert event (`X-c29be6c25a`).
+fn effective_submission_classification(
+    sub: &Submission,
+    db: Option<&Datastore>,
+    markings: Option<&ClassificationEngine>,
+) -> String {
+    let mut effective = sub.classification.clone();
+    if is_restricted_for_siem_export(&effective, markings) {
+        return effective;
+    }
+    let Some(db) = db else {
+        return effective;
+    };
+    if sub.results.is_empty() {
+        return effective;
+    }
+    let results = match db.get_results_batch(&sub.results) {
+        Ok(r) => r,
+        Err(_) => return "TLP:RED".to_string(),
+    };
+    for res in results.values() {
+        let r_cls = res.classification.trim();
+        if !r_cls.is_empty() {
+            if is_restricted_for_siem_export(r_cls, markings) {
+                return r_cls.to_string();
+            }
+            if let Some(engine) = markings {
+                if let Ok(lifted) = engine.max_classification(&effective, r_cls) {
+                    effective = lifted;
+                }
+            }
+        }
+        if let Some(sec_restricted) =
+            section_tree_has_restricted_classification(&res.sections, markings, 0)
+        {
+            return sec_restricted;
+        }
+    }
+    effective
+}
+
+/// Read an HTTP response body with a strict byte cap (`F-f2562c9767`).
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> CoreResult<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(CoreError::Internal(format!(
+                "remote sink response exceeded maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        CoreError::Internal(format!(
+            "failed reading sink response body: {}",
+            e.without_url()
+        ))
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CoreError::Internal(format!(
+                "remote sink response exceeded maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+/// Stream up to `MAX_SINK_ERROR_BODY_BYTES` from a non-2xx HTTP error response and truncate safely
+/// for display (`F-f2562c9767`).
+async fn read_error_body_bounded(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_SINK_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_SINK_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    truncate_err_body(&text)
+}
+
+async fn deliver_to_sink_with_opts(
     config: &SinkConfig,
     event: &SinkEvent,
+    allow_mde_test_loopback: bool,
 ) -> CoreResult<()> {
     match &config.kind {
         SinkKind::CefSyslog {
@@ -1759,22 +2334,20 @@ async fn deliver_to_sink(
                     "sentinel_webhook sink requires non-empty url".to_string(),
                 ));
             }
-            validate_sink_url(url)?;
+            let (client, parsed) = build_pinned_sink_http_client(url, false).await?;
             let payload = serde_json::Value::Array(vec![format_sentinel_record(event)]);
-            let mut req = http.post(url.trim()).json(&payload);
+            let mut req = client.post(parsed.as_str()).json(&payload);
             if let Some(tok) = bearer_token.as_deref().filter(|s| !s.is_empty()) {
                 req = req.bearer_auth(tok);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| CoreError::Internal(format!("sentinel webhook POST failed: {e}")))?;
+            let resp = req.send().await.map_err(|e| {
+                CoreError::Internal(format!("sentinel webhook POST failed: {}", e.without_url()))
+            })?;
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_error_body_bounded(resp).await;
                 return Err(CoreError::Internal(format!(
-                    "sentinel webhook returned HTTP {status}: {}",
-                    truncate_err_body(&body)
+                    "sentinel webhook returned HTTP {status}: {body}"
                 )));
             }
             Ok(())
@@ -1803,7 +2376,8 @@ async fn deliver_to_sink(
             }
 
             if let Some(base_url) = url.as_deref().filter(|u| !u.trim().is_empty()) {
-                validate_sink_url(base_url)?;
+                let endpoint = format!("{}/_bulk", base_url.trim().trim_end_matches('/'));
+                let (client, parsed) = build_pinned_sink_http_client(&endpoint, false).await?;
                 let idx = if index.trim().is_empty() {
                     DEFAULT_ELASTIC_INDEX
                 } else {
@@ -1811,24 +2385,21 @@ async fn deliver_to_sink(
                 };
                 let action = serde_json::json!({ "create": { "_index": idx } });
                 let bulk_body = format!("{action}\n{compact}\n");
-                let endpoint = format!("{}/_bulk", base_url.trim_end_matches('/'));
-                let mut req = http
-                    .post(&endpoint)
+                let mut req = client
+                    .post(parsed.as_str())
                     .header("Content-Type", "application/x-ndjson")
                     .body(bulk_body);
                 if let Some(key) = api_key.as_deref().filter(|s| !s.is_empty()) {
                     req = req.header("Authorization", format!("ApiKey {key}"));
                 }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| CoreError::Internal(format!("elastic _bulk POST failed: {e}")))?;
+                let resp = req.send().await.map_err(|e| {
+                    CoreError::Internal(format!("elastic _bulk POST failed: {}", e.without_url()))
+                })?;
                 if !resp.status().is_success() {
                     let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = read_error_body_bounded(resp).await;
                     return Err(CoreError::Internal(format!(
-                        "elastic _bulk returned HTTP {status}: {}",
-                        truncate_err_body(&body)
+                        "elastic _bulk returned HTTP {status}: {body}"
                     )));
                 }
             }
@@ -1842,8 +2413,8 @@ async fn deliver_to_sink(
                     "generic_webhook sink requires non-empty url".to_string(),
                 ));
             }
-            validate_sink_url(url)?;
-            let mut req = http.post(url.trim()).json(event);
+            let (client, parsed) = build_pinned_sink_http_client(url, false).await?;
+            let mut req = client.post(parsed.as_str()).json(event);
             if let Some(secret) = secret_header.as_deref().filter(|s| !s.is_empty()) {
                 if let Some((raw_name, raw_val)) = secret.split_once(':') {
                     let name = HeaderName::from_bytes(raw_name.trim().as_bytes()).map_err(|e| {
@@ -1860,16 +2431,14 @@ async fn deliver_to_sink(
                     req = req.header("X-Gantry-Secret", val);
                 }
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| CoreError::Internal(format!("generic webhook POST failed: {e}")))?;
+            let resp = req.send().await.map_err(|e| {
+                CoreError::Internal(format!("generic webhook POST failed: {}", e.without_url()))
+            })?;
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_error_body_bounded(resp).await;
                 return Err(CoreError::Internal(format!(
-                    "generic webhook returned HTTP {status}: {}",
-                    truncate_err_body(&body)
+                    "generic webhook returned HTTP {status}: {body}"
                 )));
             }
             Ok(())
@@ -1885,9 +2454,7 @@ async fn deliver_to_sink(
             expiration_days,
             ..
         } => {
-            let is_connectivity_test = event.event_type == "sink_test"
-                || event.submission_id == "gantry-sink-test"
-                || event.submission_id == "test-sink-connectivity";
+            let is_connectivity_test = is_connectivity_test_event(event);
 
             if !is_connectivity_test && !is_valid_sha256(&event.sha256) {
                 debug!(
@@ -1907,12 +2474,24 @@ async fn deliver_to_sink(
                     "mde_indicators sink requires non-empty tenant_id and client_id".to_string(),
                 ));
             }
+            if tenant.contains('/')
+                || tenant.contains('\\')
+                || tenant.contains('?')
+                || tenant.contains('#')
+                || tenant.contains('@')
+                || tenant.contains("..")
+                || tenant.chars().any(char::is_whitespace)
+            {
+                return Err(CoreError::InvalidInput(
+                    "mde_indicators tenant_id contains forbidden URL characters".to_string(),
+                ));
+            }
             if api_base.is_empty() {
                 return Err(CoreError::InvalidInput(
                     "mde_indicators sink requires non-empty api_url".to_string(),
                 ));
             }
-            validate_sink_url(api_base)?;
+            validate_mde_api_url(api_base, allow_mde_test_loopback)?;
 
             let effective_token_url = token_url
                 .as_deref()
@@ -1922,16 +2501,24 @@ async fn deliver_to_sink(
                 .unwrap_or_else(|| {
                     format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
                 });
-            validate_sink_url(&effective_token_url)?;
+            validate_mde_token_url(&effective_token_url, allow_mde_test_loopback)?;
 
             let secret =
                 resolve_mde_client_secret(client_secret.as_deref(), client_secret_env.as_deref())?;
-            let bearer =
-                acquire_mde_token(&effective_token_url, client_id_trimmed, &secret).await?;
-            let api_client = build_sink_http_client(api_base)?;
+            let require_public = !allow_mde_test_loopback;
+            let bearer = acquire_mde_token(
+                &effective_token_url,
+                client_id_trimmed,
+                &secret,
+                require_public,
+            )
+            .await?;
+            let (api_client, parsed_api) =
+                build_pinned_sink_http_client(api_base, require_public).await?;
+            let clean_api_base = parsed_api.as_str().trim_end_matches('/');
 
             if is_connectivity_test {
-                let endpoint = format!("{api_base}/api/indicators?$top=1");
+                let endpoint = format!("{clean_api_base}/api/indicators?$top=1");
                 let resp = api_client
                     .get(&endpoint)
                     .bearer_auth(&bearer)
@@ -1939,35 +2526,36 @@ async fn deliver_to_sink(
                     .await
                     .map_err(|e| {
                         CoreError::Internal(format!(
-                            "MDE indicators connectivity check GET failed: {e}"
+                            "MDE indicators connectivity check GET failed: {}",
+                            e.without_url()
                         ))
                     })?;
                 if !resp.status().is_success() {
                     let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = read_error_body_bounded(resp).await;
                     return Err(CoreError::Internal(format!(
-                        "MDE indicators connectivity check returned HTTP {status}: {}",
-                        truncate_err_body(&body)
+                        "MDE indicators connectivity check returned HTTP {status}: {body}"
                     )));
                 }
                 return Ok(());
             }
 
             let payload = build_mde_indicator_payload(event, *action, *expiration_days);
-            let endpoint = format!("{api_base}/api/indicators");
+            let endpoint = format!("{clean_api_base}/api/indicators");
             let resp = api_client
                 .post(&endpoint)
                 .bearer_auth(&bearer)
                 .json(&payload)
                 .send()
                 .await
-                .map_err(|e| CoreError::Internal(format!("MDE indicators POST failed: {e}")))?;
+                .map_err(|e| {
+                    CoreError::Internal(format!("MDE indicators POST failed: {}", e.without_url()))
+                })?;
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
+                let body = read_error_body_bounded(resp).await;
                 return Err(CoreError::Internal(format!(
-                    "MDE indicators API returned HTTP {status}: {}",
-                    truncate_err_body(&body)
+                    "MDE indicators API returned HTTP {status}: {body}"
                 )));
             }
             Ok(())
@@ -1975,43 +2563,307 @@ async fn deliver_to_sink(
     }
 }
 
-fn extract_sink_url_host(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or("");
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        host_port
-            .trim_start_matches('[')
-            .split(']')
-            .next()
-            .unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    host.trim().to_ascii_lowercase()
+fn is_blocked_metadata_hostname(host_clean: &str) -> bool {
+    matches!(
+        host_clean,
+        "metadata"
+            | "instance-data"
+            | "169.254.169.254"
+            | "169.254.170.2"
+            | "100.100.100.200"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "fd00:ec2::254"
+    ) || host_clean.ends_with(".metadata.google.internal")
+        || host_clean.ends_with(".metadata.goog")
 }
 
-/// Build an outbound HTTP client for a validated sink URL with redirect blocking, timeout,
-/// and `no_proxy()` for loopback hosts.
-fn build_sink_http_client(target_url: &str) -> CoreResult<reqwest::Client> {
+/// Returns `true` if `ip` belongs to cloud metadata, link-local, CGNAT, ULA, IPv4-mapped/compatible/
+/// translated IPv6, NAT64, 6to4, Teredo, site-local, discard, benchmarking, documentation,
+/// multicast, unspecified, broadcast, or reserved RFC 6890 special-purpose ranges (`F-a8ad450e8b`).
+fn is_blocked_sink_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _d] = v4.octets();
+            // 0.0.0.0/8 ("This host on this network")
+            if a == 0 {
+                return true;
+            }
+            // 100.64.0.0/10 (CGNAT / Shared Address Space, includes Alibaba metadata 100.100.100.200)
+            if a == 100 && (b & 0xC0) == 64 {
+                return true;
+            }
+            // 169.254.0.0/16 (Link-local, includes AWS/GCP/Azure metadata 169.254.169.254)
+            if v4.is_link_local() {
+                return true;
+            }
+            // 192.0.0.0/24, 192.0.2.0/24 (TEST-NET-1), 192.88.99.0/24 (6to4 relay)
+            if a == 192 && ((b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99)) {
+                return true;
+            }
+            // 198.18.0.0/15 (Benchmarking), 198.51.100.0/24 (TEST-NET-2)
+            if a == 198 && ((b == 18 || b == 19) || (b == 51 && c == 100)) {
+                return true;
+            }
+            // 203.0.113.0/24 (TEST-NET-3)
+            if a == 203 && b == 0 && c == 113 {
+                return true;
+            }
+            // 224.0.0.0/4 (Multicast), 240.0.0.0/4 (Reserved), 255.255.255.255 (Broadcast)
+            if a >= 224 || v4.is_broadcast() || v4.is_multicast() {
+                return true;
+            }
+            false
+        }
+        IpAddr::V6(v6) => {
+            // Unspecified ::
+            if v6.is_unspecified() {
+                return true;
+            }
+            // Always block IPv4-mapped ::ffff:0:0/96
+            if v6.to_ipv4_mapped().is_some() {
+                return true;
+            }
+            // Deprecated IPv4-compatible ::/96 (excluding ::1 loopback)
+            if !v6.is_loopback() && v6.to_ipv4().is_some() {
+                return true;
+            }
+            let segs = v6.segments();
+            // IPv4-translated ::ffff:0:0:0/96
+            if segs[0..5] == [0, 0, 0, 0, 0xffff] && segs[5] == 0 {
+                return true;
+            }
+            // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0])
+            {
+                return true;
+            }
+            // Discard-only 100::/64
+            if segs[0] == 0x0100 && segs[1..4] == [0, 0, 0] {
+                return true;
+            }
+            // Teredo 2001::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32
+            if segs[0] == 0x2001
+                && (segs[1] == 0x0000 || segs[1] == 0x0db8 || (segs[1] == 0x0002 && segs[2] == 0))
+            {
+                return true;
+            }
+            // 6to4 2002::/16
+            if segs[0] == 0x2002 {
+                return true;
+            }
+            // Unique Local Address fc00::/7 (includes AWS IPv6 metadata fd00:ec2::254)
+            if (segs[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            // Link-local fe80::/10
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // Deprecated site-local fec0::/10
+            if (segs[0] & 0xffc0) == 0xfec0 {
+                return true;
+            }
+            // Multicast ff00::/8
+            if v6.is_multicast() || (segs[0] & 0xff00) == 0xff00 {
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn is_official_entra_login_host(host: &str) -> bool {
+    matches!(
+        host,
+        "login.microsoftonline.com"
+            | "login.microsoftonline.us"
+            | "login.chinacloudapi.cn"
+            | "login.microsoftonline.de"
+    )
+}
+
+fn is_official_mde_api_host(host: &str) -> bool {
+    host == "api.security.microsoft.com"
+        || host.ends_with(".api.security.microsoft.com")
+        || host == "api.securitycenter.microsoft.com"
+        || host.ends_with(".api.securitycenter.microsoft.com")
+        || host == "api.security.microsoft.us"
+        || host.ends_with(".security.microsoft.us")
+        || host == "api.securitycenter.microsoft.us"
+        || host.ends_with(".securitycenter.microsoft.us")
+        || host == "api.security.microsoft.scloud"
+}
+
+#[cfg(test)]
+fn is_test_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_mde_token_url(raw: &str, allow_test_loopback: bool) -> CoreResult<()> {
+    validate_sink_url(raw)?;
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| CoreError::InvalidInput(format!("invalid MDE token_url: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::InvalidInput(
+            "MDE token_url must not embed credentials".to_string(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(CoreError::InvalidInput(
+            "MDE token_url must not contain a URL fragment".to_string(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| CoreError::InvalidInput("MDE token_url missing host".to_string()))?
+        .to_ascii_lowercase();
+    #[cfg(test)]
+    if allow_test_loopback && is_test_loopback_host(&host) {
+        return Ok(());
+    }
+    let _ = allow_test_loopback;
+    if parsed.scheme() != "https" {
+        return Err(CoreError::InvalidInput(
+            "MDE token_url must use https:// scheme".to_string(),
+        ));
+    }
+    if !is_official_entra_login_host(&host) {
+        return Err(CoreError::InvalidInput(format!(
+            "MDE token_url host '{host}' is blocked; must be an official Microsoft Entra ID login host"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_mde_api_url(raw: &str, allow_test_loopback: bool) -> CoreResult<()> {
+    validate_sink_url(raw)?;
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|e| CoreError::InvalidInput(format!("invalid MDE api_url: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::InvalidInput(
+            "MDE api_url must not embed credentials".to_string(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(CoreError::InvalidInput(
+            "MDE api_url base must not contain query parameters or fragments".to_string(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| CoreError::InvalidInput("MDE api_url missing host".to_string()))?
+        .to_ascii_lowercase();
+    #[cfg(test)]
+    if allow_test_loopback && is_test_loopback_host(&host) {
+        return Ok(());
+    }
+    let _ = allow_test_loopback;
+    if parsed.scheme() != "https" {
+        return Err(CoreError::InvalidInput(
+            "MDE api_url must use https:// scheme".to_string(),
+        ));
+    }
+    if !is_official_mde_api_host(&host) {
+        return Err(CoreError::InvalidInput(format!(
+            "MDE api_url host '{host}' is blocked; must be an official Microsoft Defender for Endpoint host"
+        )));
+    }
+    Ok(())
+}
+
+/// Build an SSRF-hardened, DNS-pinned outbound HTTP client for a validated sink URL with
+/// `.no_proxy()`, disabled redirects, full RFC 6890 IP filtering, and `resolve_to_addrs`
+/// (`F-a8ad450e8b`).
+async fn build_pinned_sink_http_client(
+    target_url: &str,
+    require_public: bool,
+) -> CoreResult<(reqwest::Client, reqwest::Url)> {
     validate_sink_url(target_url)?;
+    let parsed = reqwest::Url::parse(target_url.trim())
+        .map_err(|e| CoreError::InvalidInput(format!("invalid SIEM sink URL: {e}")))?;
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| CoreError::InvalidInput("SIEM sink URL missing host".to_string()))?;
+    let host_lower = raw_host.to_ascii_lowercase();
+    let bare_host = host_lower.trim_start_matches('[').trim_end_matches(']');
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(DEFAULT_SINK_HTTP_TIMEOUT_SECS))
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("Gantry/{}", env!("CARGO_PKG_VERSION")));
-    let host = extract_sink_url_host(target_url);
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false);
-    if is_loopback {
-        builder = builder.no_proxy();
+
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        if (require_public && is_forbidden_callback_ip(ip)) || is_blocked_sink_ip(ip) {
+            return Err(CoreError::InvalidInput(format!(
+                "SIEM sink IP '{ip}' is blocked (non-global / special-purpose address)"
+            )));
+        }
+    } else {
+        let resolved: Vec<SocketAddr> = tokio::time::timeout(
+            Duration::from_secs(SINK_DNS_LOOKUP_TIMEOUT_SECS),
+            tokio::net::lookup_host((host_lower.as_str(), port)),
+        )
+        .await
+        .map_err(|_| {
+            CoreError::Internal(format!(
+                "DNS lookup timed out for SIEM sink host '{host_lower}'"
+            ))
+        })?
+        .map_err(|e| {
+            CoreError::Internal(format!(
+                "failed resolving SIEM sink host '{host_lower}': {e}"
+            ))
+        })?
+        .collect();
+        if resolved.is_empty() {
+            return Err(CoreError::Internal(format!(
+                "SIEM sink host '{host_lower}' resolved to no IP addresses"
+            )));
+        }
+        for addr in &resolved {
+            let ip = addr.ip();
+            if (require_public && is_forbidden_callback_ip(ip))
+                || is_blocked_sink_ip(ip)
+                || (!host_lower.eq_ignore_ascii_case("localhost") && ip.is_loopback())
+            {
+                return Err(CoreError::InvalidInput(format!(
+                    "SIEM sink host '{host_lower}' resolved to blocked IP '{ip}'"
+                )));
+            }
+        }
+        builder = builder.resolve_to_addrs(&host_lower, &resolved);
     }
-    builder
+
+    let client = builder
         .build()
-        .map_err(|e| CoreError::Internal(format!("failed to build sink HTTP client: {e}")))
+        .map_err(|e| CoreError::Internal(format!("failed to build sink HTTP client: {e}")))?;
+    Ok((client, parsed))
+}
+
+fn validate_mde_secret_env_name(raw: &str) -> CoreResult<&str> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Ok(DEFAULT_MDE_CLIENT_SECRET_ENV);
+    }
+    if !name.starts_with("GANTRY_MDE_")
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "mde_indicators client_secret_env '{name}' is not allowed; must be prefixed with 'GANTRY_MDE_'"
+        )));
+    }
+    Ok(name)
 }
 
 fn resolve_mde_client_secret(
@@ -2021,10 +2873,10 @@ fn resolve_mde_client_secret(
     if let Some(inline) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(inline.to_string());
     }
-    let env_name = client_secret_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_MDE_CLIENT_SECRET_ENV);
+    let env_name = match client_secret_env {
+        Some(raw) => validate_mde_secret_env_name(raw)?,
+        None => DEFAULT_MDE_CLIENT_SECRET_ENV,
+    };
     std::env::var(env_name)
         .ok()
         .map(|s| s.trim().to_string())
@@ -2040,10 +2892,11 @@ async fn acquire_mde_token(
     token_url: &str,
     client_id: &str,
     client_secret: &str,
+    require_public: bool,
 ) -> CoreResult<String> {
-    let client = build_sink_http_client(token_url)?;
+    let (client, parsed) = build_pinned_sink_http_client(token_url, require_public).await?;
     let resp = client
-        .post(token_url)
+        .post(parsed.as_str())
         .form(&[
             ("grant_type", "client_credentials"),
             ("client_id", client_id),
@@ -2053,17 +2906,20 @@ async fn acquire_mde_token(
         .send()
         .await
         .map_err(|e| {
-            CoreError::Internal(format!("MDE Entra ID OAuth2 token request failed: {e}"))
+            CoreError::Internal(format!(
+                "MDE Entra ID OAuth2 token request failed: {}",
+                e.without_url()
+            ))
         })?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_body_bounded(resp).await;
         return Err(CoreError::Internal(format!(
-            "MDE Entra ID token endpoint returned HTTP {status}: {}",
-            truncate_err_body(&body)
+            "MDE Entra ID token endpoint returned HTTP {status}: {body}"
         )));
     }
-    let body: serde_json::Value = resp.json().await.map_err(|e| {
+    let raw = read_response_bytes_bounded(resp, MAX_MDE_TOKEN_RESPONSE_BYTES).await?;
+    let body: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
         CoreError::Internal(format!("MDE Entra ID token response invalid JSON: {e}"))
     })?;
     body.get("access_token")
@@ -2084,6 +2940,24 @@ async fn send_cef_syslog(
     protocol: SyslogProtocol,
     line: &str,
 ) -> CoreResult<()> {
+    let host_clean = host
+        .trim()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host_clean.is_empty() || is_blocked_metadata_hostname(&host_clean) {
+        return Err(CoreError::InvalidInput(format!(
+            "cef_syslog host '{host}' is blocked"
+        )));
+    }
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        if is_blocked_sink_ip(ip) {
+            return Err(CoreError::InvalidInput(format!(
+                "cef_syslog IP '{ip}' is blocked (special-purpose / metadata address)"
+            )));
+        }
+    }
     let target = format!("{host}:{port}");
     match protocol {
         SyslogProtocol::Udp => {
@@ -2190,61 +3064,134 @@ fn parse_syslog_addr(raw: &str) -> Option<(SyslogProtocol, String, u16)> {
     Some((proto, host.to_string(), port))
 }
 
+/// Redact URL userinfo credentials (`user:pass@`), query string parameters (`?sig=...`), and
+/// URL fragments (`#...`) for safe display, status reporting, and `SinkKind::redacted` (`F-a68c378bf4`).
 fn strip_url_query_for_display(raw: &str) -> String {
     let trimmed = raw.trim();
-    match trimmed.split_once('?') {
-        Some((base, _)) => format!("{base}?<redacted>"),
-        None => trimmed.to_string(),
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        let had_query = parsed.query().is_some();
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let mut base = parsed.to_string();
+        // Preserve compact root display without synthetic trailing '/' when the input omitted it
+        // (e.g. `https://au.api.security.microsoft.com?foo=bar` -> `https://au.api.security.microsoft.com?<redacted>`).
+        let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or("");
+        let before_q = after_scheme.split(['?', '#']).next().unwrap_or("");
+        if base.ends_with('/') && !before_q.contains('/') {
+            base.pop();
+        }
+        return if had_query {
+            format!("{base}?<redacted>")
+        } else {
+            base
+        };
+    }
+    // Fallback for malformed URL strings: strip userinfo and query/fragment defensively.
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (base_part, had_query) = match without_frag.split_once('?') {
+        Some((b, _)) => (b, true),
+        None => (without_frag, false),
+    };
+    let sanitized = if let Some((scheme, rest)) = base_part.split_once("://") {
+        if let Some((auth, tail)) = rest.split_once('/') {
+            let host_only = auth.rsplit('@').next().unwrap_or(auth);
+            format!("{scheme}://{host_only}/{tail}")
+        } else {
+            let host_only = rest.rsplit('@').next().unwrap_or(rest);
+            format!("{scheme}://{host_only}")
+        }
+    } else {
+        base_part.to_string()
+    };
+    if had_query {
+        format!("{sanitized}?<redacted>")
+    } else {
+        sanitized
     }
 }
 
-/// Validate an outbound SIEM sink URL against SSRF to cloud metadata services and non-HTTP schemes.
+/// Validate an outbound SIEM sink URL against SSRF to cloud metadata services, non-HTTP schemes,
+/// URL parser differentials (control chars, whitespace, backslashes in authority, trailing dots),
+/// alternate IP encodings, and full RFC 6890 special-purpose IP ranges (`F-a8ad450e8b`).
 pub fn validate_sink_url(raw: &str) -> CoreResult<()> {
     let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(CoreError::InvalidInput(
+            "SIEM sink URL must not be empty or contain control/whitespace characters".to_string(),
+        ));
+    }
     let lower = trimmed.to_ascii_lowercase();
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return Err(CoreError::InvalidInput(
             "SIEM sink URL must use 'https://' or 'http://' scheme".to_string(),
         ));
     }
+    // Reject backslashes in authority before WHATWG URL parsing to block `169.254.169.254\@host`.
     let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or("");
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        host_port
-            .trim_start_matches('[')
-            .split(']')
-            .next()
-            .unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    let host_lower = host.trim().to_ascii_lowercase();
-    if host_lower.is_empty() {
+    let raw_authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if raw_authority.contains('\\') {
+        return Err(CoreError::InvalidInput(
+            "SIEM sink URL authority must not contain backslashes".to_string(),
+        ));
+    }
+
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| CoreError::InvalidInput(format!("invalid SIEM sink URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::InvalidInput(
+            "SIEM sink URL must use 'https://' or 'http://' scheme".to_string(),
+        ));
+    }
+    let raw_host = parsed.host_str().ok_or_else(|| {
+        CoreError::InvalidInput("SIEM sink URL is missing a valid host".to_string())
+    })?;
+    if raw_host.ends_with('.') {
+        return Err(CoreError::InvalidInput(format!(
+            "SIEM sink host '{raw_host}' is blocked (trailing dot not permitted)"
+        )));
+    }
+    let host_clean = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host_clean.is_empty() {
         return Err(CoreError::InvalidInput(
             "SIEM sink URL is missing a valid host".to_string(),
         ));
     }
-    // Always block cloud metadata hosts & link-local addresses (169.254.0.0/16, fe80::/10, fd00:ec2::254).
-    if matches!(
-        host_lower.as_str(),
-        "169.254.169.254"
-            | "169.254.170.2"
-            | "100.100.100.200"
-            | "metadata.google.internal"
-            | "metadata"
-            | "fd00:ec2::254"
-    ) || host_lower.starts_with("169.254.")
-        || host_lower.starts_with("fe80:")
-    {
+    if is_blocked_metadata_hostname(&host_clean) {
         return Err(CoreError::InvalidInput(format!(
-            "SIEM sink host '{host}' is blocked (cloud metadata / link-local address)"
+            "SIEM sink host '{raw_host}' is blocked (cloud metadata / link-local address)"
         )));
+    }
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        if is_blocked_sink_ip(ip) {
+            return Err(CoreError::InvalidInput(format!(
+                "SIEM sink host '{raw_host}' is blocked (cloud metadata / non-global special-purpose IP)"
+            )));
+        }
     }
     Ok(())
 }
 
-fn is_restricted_for_siem_export(classification: &str) -> bool {
+/// Evaluate whether `classification` is restricted from outbound SIEM export (`X-6fb7048b4d`,
+/// `X-d75fa8dad5`).
+///
+/// - Fails closed (`true`) on empty or unparseable markings.
+/// - When an active `ClassificationEngine` is supplied (or `GANTRY_CLASSIFICATION_PRESET`
+///   selects AU PSPF/ISM), evaluates against the active engine/preset first so unnormalized
+///   `TLP:AMBER` is blocked as `PROTECTED` (`>= 120`) under AU PSPF/ISM while `TLP:RED` and
+///   `TLP:AMBER+STRICT` (`>= 125`) are blocked under FIRST TLP 2.0.
+fn is_restricted_for_siem_export(
+    classification: &str,
+    markings: Option<&ClassificationEngine>,
+) -> bool {
     if std::env::var("GANTRY_SIEM_ALLOW_RESTRICTED")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
@@ -2253,23 +3200,14 @@ fn is_restricted_for_siem_export(classification: &str) -> bool {
     }
     let trimmed = classification.trim();
     if trimmed.is_empty() {
-        return false;
+        return true;
     }
-    let tlp_engine = gantry_markings::ClassificationEngine::default();
-    if let Ok(def) = tlp_engine.level_info(trimmed) {
-        // Block TLP:AMBER+STRICT (125) and TLP:RED (150) by default.
-        return def.lvl >= 125;
-    }
-    if let Ok(pspf_engine) =
-        gantry_markings::ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
-    {
-        if let Ok(parts) = pspf_engine.parts(trimmed) {
-            // Under AU PSPF/ISM, block PROTECTED (120) and above, or any caveat/group markings.
-            return parts.level >= 120 || !parts.required.is_empty() || !parts.groups.is_empty();
+    if let Some(engine) = markings {
+        if engine.parts(trimmed).is_ok() {
+            return is_restricted_for_egress(trimmed, engine);
         }
     }
-    // Fail closed on unrecognized classifications.
-    true
+    is_tlp_red(trimmed)
 }
 
 fn truncate_err_body(body: &str) -> String {
@@ -2583,7 +3521,8 @@ mod tests {
     async fn mde_indicators_oauth2_push_test_connectivity_and_classification_guardrail() {
         let (base_url, state, server_handle) = spawn_mock_mde_server().await;
 
-        let manager = SinkManager::new();
+        let mut manager = SinkManager::new();
+        manager.allow_insecure_mde_loopback = true;
         manager.add_sink(SinkConfig {
             id: "mde-1".to_string(),
             name: "MDE AU Indicators".to_string(),
@@ -2715,5 +3654,112 @@ mod tests {
         assert!(err.to_string().contains("blocked"));
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn sink_security_guardrails_ssrf_redaction_mde_allowlists_and_siem_egress() {
+        // F-a8ad450e8b: alternate IP encodings, IPv4-mapped IPv6, ULA, link-local, backslashes,
+        // embedded whitespace, and trailing-dot metadata hosts must all be rejected
+        for bad_url in [
+            "http://2852039166/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[fd00:0ec2::254]/",
+            "http://[febf::1]/",
+            "http://169.254.169.254\\@example.com/",
+            "http://169.\t254.169.254/",
+            "http://metadata.google.internal./",
+            "http://metadata.goog/computeMetadata/v1/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://100.100.100.200/latest/",
+        ] {
+            assert!(
+                validate_sink_url(bad_url).is_err(),
+                "expected SSRF URL to be rejected: {bad_url}"
+            );
+        }
+
+        // F-a68c378bf4: userinfo and query secrets stripped in display and SinkKind::redacted
+        let secret_sink = SinkKind::GenericWebhook {
+            url: "https://user:s3cr3t@hooks.example.com/notify?sig=topsecret".to_string(),
+            secret_header: Some("X-Auth: header-secret".to_string()),
+            min_score: 0,
+        };
+        let disp = secret_sink.target_display();
+        assert!(!disp.contains("s3cr3t") && !disp.contains("topsecret"));
+        let red = secret_sink.redacted();
+        let red_json = serde_json::to_string(&red).unwrap();
+        assert!(!red_json.contains("s3cr3t"));
+        assert!(!red_json.contains("topsecret"));
+        assert!(!red_json.contains("header-secret"));
+
+        // F-d00bc67712: MDE client_secret_env restricted to GANTRY_MDE_* and hosts restricted to MS
+        assert!(validate_mde_secret_env_name("GANTRY_MDE_CLIENT_SECRET").is_ok());
+        assert!(validate_mde_secret_env_name("GANTRY_MDE_PROD_SECRET").is_ok());
+        assert!(validate_mde_secret_env_name("GANTRY_SERVICE_API_KEY").is_err());
+        assert!(validate_mde_secret_env_name("AWS_SECRET_ACCESS_KEY").is_err());
+        assert!(validate_mde_token_url("https://evil.example/oauth2/token", false).is_err());
+        assert!(validate_mde_api_url("https://evil.example", false).is_err());
+        assert!(validate_mde_api_url("http://au.api.security.microsoft.com", false).is_err());
+        assert!(validate_mde_api_url("https://au.api.security.microsoft.com#frag", false).is_err());
+        assert!(validate_mde_api_url("https://au.api.security.microsoft.com", false).is_ok());
+        assert!(validate_mde_token_url(
+            "https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
+            false
+        )
+        .is_ok());
+
+        // X-6fb7048b4d & X-d75fa8dad5: empty fails closed; PSPF blocks TLP:AMBER as PROTECTED
+        let pspf = ClassificationEngine::new(gantry_markings::au_pspf_ism_config()).unwrap();
+        assert!(is_restricted_for_siem_export("", None));
+        assert!(is_restricted_for_siem_export("   ", Some(&pspf)));
+        assert!(is_restricted_for_siem_export("TLP:AMBER", Some(&pspf)));
+        assert!(!is_restricted_for_siem_export("OFFICIAL", Some(&pspf)));
+
+        // X-c29be6c25a: multi-file submission attributes score only to the malicious file
+        let mut per_file_scores = BTreeMap::new();
+        let benign_sha = "1".repeat(64);
+        let mal_sha = "2".repeat(64);
+        per_file_scores.insert(benign_sha.clone(), 0);
+        per_file_scores.insert(mal_sha.clone(), 900);
+        let sub = Submission {
+            sid: "sid-multi".to_string(),
+            classification: "TLP:CLEAR".to_string(),
+            state: gantry_models::SubmissionState::Completed,
+            files: vec![
+                gantry_models::SubmissionFile {
+                    name: "explorer.exe".to_string(),
+                    sha256: benign_sha.clone(),
+                    size: 1024,
+                },
+                gantry_models::SubmissionFile {
+                    name: "mimikatz.exe".to_string(),
+                    sha256: mal_sha.clone(),
+                    size: 512,
+                },
+            ],
+            file_count: 2,
+            max_score: 900,
+            per_file_scores,
+            verdict: Verdict::Malicious,
+            verdict_votes: Default::default(),
+            error_count: 0,
+            errors: Vec::new(),
+            results: Vec::new(),
+            metadata: BTreeMap::new(),
+            params: Default::default(),
+            times: Default::default(),
+            expiry_ts: None,
+            archived: false,
+        };
+        let events = SinkEvent::from_live_event_all(
+            &LiveEvent::SubmissionCompleted(Box::new(sub)),
+            None,
+            None,
+        );
+        assert_eq!(events.len(), 2);
+        let ev_benign = events.iter().find(|e| e.sha256 == benign_sha).unwrap();
+        let ev_mal = events.iter().find(|e| e.sha256 == mal_sha).unwrap();
+        assert_eq!(ev_benign.score, 0);
+        assert_eq!(ev_mal.score, 900);
     }
 }

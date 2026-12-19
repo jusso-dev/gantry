@@ -50,6 +50,7 @@ COPY --from=rust-builder /app/target/release/gantry /usr/local/bin/gantry
 
 ENV GANTRY_BIND=0.0.0.0:8080 \
     GANTRY_DATA_DIR=/data \
+    GANTRY_CDR_SANDBOX=true \
     RUST_LOG=info,gantry=info
 
 USER gantry

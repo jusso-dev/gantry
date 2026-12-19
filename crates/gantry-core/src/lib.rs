@@ -21,7 +21,7 @@ pub use directional::{
 };
 pub use dispatcher::Dispatcher;
 pub use error::{CoreError, CoreResult};
-pub use gatekeeper::{evaluate_gatekeeper, GatekeeperEvalOutput};
+pub use gatekeeper::{evaluate_gatekeeper, evaluate_gatekeeper_with_cdr, GatekeeperEvalOutput};
 pub use housekeeping::{
     publish_heartbeat, run_housekeeping_once, spawn_housekeeping, HousekeepingHandle,
 };

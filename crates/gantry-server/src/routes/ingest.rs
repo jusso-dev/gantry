@@ -5,12 +5,12 @@ use axum::extract::{FromRequest, Multipart, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::Json;
 use base64::Engine as _;
-use gantry_core::{evaluate_gatekeeper, IngressOptions, PersistMode, StrelkaScanEvent};
-use gantry_models::{CdrPolicy, GatekeeperDecision};
-use gantry_services::cdr::{disarm_bytes, CdrReport};
+use gantry_core::gatekeeper::evaluate_gatekeeper_with_cdr;
+use gantry_core::{IngressOptions, PersistMode, StrelkaScanEvent};
+use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, GatekeeperDecision};
+use gantry_services::cdr::{CdrReport, DisarmedElement};
 use gantry_services::dlp::DlpPolicy;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
@@ -19,6 +19,157 @@ use crate::state::AppState;
 
 const DEFAULT_INGEST_TIMEOUT_SECS: u64 = 30;
 const MAX_INGEST_TIMEOUT_SECS: u64 = 300;
+const MAX_INGEST_METADATA_BYTES: usize = 64 * 1024;
+const MAX_INGEST_METADATA_ENTRIES: usize = 256;
+const MAX_INGEST_METADATA_VALUE_BYTES: usize = 4 * 1024;
+const MAX_INGEST_FIELD_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ScalarMetadataValue {
+    String(String),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Bool(bool),
+}
+
+impl ScalarMetadataValue {
+    fn into_string(self) -> String {
+        match self {
+            Self::String(s) => s,
+            Self::Int(n) => n.to_string(),
+            Self::Uint(n) => n.to_string(),
+            Self::Float(n) => n.to_string(),
+            Self::Bool(b) => b.to_string(),
+        }
+    }
+}
+
+async fn read_bounded_multipart_text(
+    mut field: axum::extract::multipart::Field<'_>,
+    max_bytes: usize,
+    label: &str,
+) -> ApiResult<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("Failed reading {label} field: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ApiError::PayloadTooLarge(format!(
+                "Multipart '{label}' field exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid UTF-8 in '{label}' field: {e}")))
+}
+
+fn insert_bounded_metadata(
+    target: &mut BTreeMap<String, String>,
+    key: String,
+    val: String,
+) -> ApiResult<()> {
+    if key.len() > 256 || val.len() > MAX_INGEST_METADATA_VALUE_BYTES {
+        return Err(ApiError::BadRequest(
+            "Metadata key or value exceeds maximum allowed length".to_string(),
+        ));
+    }
+    if !target.contains_key(&key) && target.len() >= MAX_INGEST_METADATA_ENTRIES {
+        return Err(ApiError::BadRequest(format!(
+            "Metadata exceeds maximum allowed entry count ({MAX_INGEST_METADATA_ENTRIES})"
+        )));
+    }
+    target.insert(key, val);
+    Ok(())
+}
+
+fn cdr_report_from_analysis(
+    analysis: CdrAnalysisReport,
+    sanitized_opt: Option<Vec<u8>>,
+) -> CdrReport {
+    let mut disarmed_items = Vec::with_capacity(
+        analysis.sanitisation_items.len()
+            + analysis.remedy_items.len()
+            + analysis.issue_items.len(),
+    );
+    for item in analysis
+        .sanitisation_items
+        .iter()
+        .chain(analysis.remedy_items.iter())
+        .chain(analysis.issue_items.iter())
+    {
+        disarmed_items.push(DisarmedElement {
+            code: item.code.clone(),
+            location: item.location.clone(),
+            description: item.description.clone(),
+            severity: item.risk_level.clone(),
+        });
+    }
+
+    let is_disallowed = analysis.outcome == CdrOutcome::Disallowed;
+    let is_supported = analysis.outcome != CdrOutcome::Unsupported;
+    let sanitized_bytes = if is_disallowed || !is_supported {
+        Vec::new()
+    } else {
+        sanitized_opt.unwrap_or_default()
+    };
+    let sanitized_size = sanitized_bytes.len();
+
+    CdrReport {
+        supported: is_supported,
+        modified: analysis.outcome == CdrOutcome::Sanitised,
+        disallowed: is_disallowed,
+        engine: analysis.engine,
+        sanitized_filename: analysis.sanitized_filename,
+        mime: analysis.mime,
+        original_size: analysis.original_size,
+        sanitized_size,
+        disarmed_items,
+        sanitized_bytes,
+    }
+}
+
+fn resolve_cdr_policy_strict(state: &AppState, raw_name: &str) -> ApiResult<CdrPolicy> {
+    let norm = raw_name.trim().to_ascii_lowercase();
+    let effective = if norm.is_empty() {
+        "default"
+    } else {
+        norm.as_str()
+    };
+    if let Some(pol) = state.db().get_cdr_policy(effective)? {
+        return Ok(pol);
+    }
+    if effective == "default" {
+        return Ok(CdrPolicy::preset_default());
+    }
+    Err(ApiError::NotFound(format!(
+        "CDR policy '{effective}' not found"
+    )))
+}
+
+fn resolve_dlp_policy_strict(state: &AppState, raw_name: &str) -> ApiResult<DlpPolicy> {
+    let norm = raw_name.trim().to_ascii_lowercase();
+    let effective = if norm.is_empty() {
+        "default"
+    } else {
+        norm.as_str()
+    };
+    if let Some(val) = state.db().get_dlp_policy_json(effective)? {
+        let parsed = serde_json::from_value::<DlpPolicy>(val)
+            .map_err(|e| ApiError::Internal(format!("Corrupted DLP policy '{effective}': {e}")))?;
+        return Ok(parsed);
+    }
+    if matches!(effective, "default" | "strict" | "redact") {
+        return Ok(DlpPolicy::from_mode(effective));
+    }
+    Err(ApiError::NotFound(format!(
+        "DLP policy '{effective}' not found"
+    )))
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct IngestQuery {
@@ -163,9 +314,9 @@ pub async fn ingest(
                     uploaded = Some((part_filename, data.to_vec()));
                 }
             } else if field_name == "json" || field_name == "params" {
-                let text = field.text().await.map_err(|e| {
-                    ApiError::BadRequest(format!("Failed reading multipart json field: {e}"))
-                })?;
+                let text =
+                    read_bounded_multipart_text(field, MAX_INGEST_METADATA_BYTES, &field_name)
+                        .await?;
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     let patch: JsonIngestRequest = serde_json::from_str(trimmed)?;
@@ -190,25 +341,29 @@ pub async fn ingest(
                     if let Some(pr) = non_empty(patch.profile) {
                         profile_name = Some(pr);
                     }
-                    metadata.extend(patch.metadata);
+                    for (k, v) in patch.metadata {
+                        insert_bounded_metadata(&mut metadata, k, v)?;
+                    }
                 }
             } else if field_name == "metadata" {
-                let text = field.text().await.map_err(|e| {
-                    ApiError::BadRequest(format!("Failed reading metadata field: {e}"))
-                })?;
+                let text =
+                    read_bounded_multipart_text(field, MAX_INGEST_METADATA_BYTES, "metadata")
+                        .await?;
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
-                    let map: BTreeMap<String, Value> = serde_json::from_str(trimmed)?;
+                    let map: BTreeMap<String, ScalarMetadataValue> = serde_json::from_str(trimmed)
+                        .map_err(|e| {
+                            ApiError::BadRequest(format!(
+                                "Invalid metadata JSON (expected flat key->scalar object): {e}"
+                            ))
+                        })?;
                     for (k, v) in map {
-                        let s = match v {
-                            Value::String(st) => st,
-                            other => other.to_string(),
-                        };
-                        metadata.insert(k, s);
+                        insert_bounded_metadata(&mut metadata, k, v.into_string())?;
                     }
                 }
             } else {
-                let text = field.text().await.unwrap_or_default();
+                let text =
+                    read_bounded_multipart_text(field, MAX_INGEST_FIELD_BYTES, &field_name).await?;
                 let trimmed = text.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -228,6 +383,7 @@ pub async fn ingest(
                     }
                     "name" => filename = Some(trimmed.to_string()),
                     "classification" => classification_raw = Some(trimmed.to_string()),
+                    "profile" => profile_name = Some(trimmed.to_string()),
                     _ => {}
                 }
             }
@@ -284,7 +440,9 @@ pub async fn ingest(
         if let Some(pr) = non_empty(payload.profile) {
             profile_name = Some(pr);
         }
-        metadata.extend(payload.metadata);
+        for (k, v) in payload.metadata {
+            insert_bounded_metadata(&mut metadata, k, v)?;
+        }
         decoded
     } else {
         let raw = Bytes::from_request(req, &state)
@@ -328,77 +486,82 @@ pub async fn ingest(
 
     let event = state
         .engine
-        .scan_ingress(bytes, opts, &user.username)
+        .scan_ingress_for_user(bytes, opts, &user.username, Some(&user.classification))
         .await?;
 
-    let (cdr, mut sanitized_base64) = if run_cdr {
-        if let Some(raw_bytes) = post_bytes.clone() {
-            let ftype = event.file.file_type.clone();
-            let fname = event.file.name.clone();
-            let report =
-                tokio::task::spawn_blocking(move || disarm_bytes(&raw_bytes, &ftype, &fname))
-                    .await
-                    .map_err(|e| {
-                        ApiError::Internal(format!("CDR sanitization task failed: {e}"))
-                    })?;
-            let encoded = if report.supported
-                && report.original_size > 0
-                && report.sanitized_bytes.is_empty()
-            {
-                None
-            } else {
-                Some(base64::engine::general_purpose::STANDARD.encode(&report.sanitized_bytes))
-            };
-            (Some(report), encoded)
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
-
-    let gatekeeper = if let Some(prof_name) = profile_name {
+    let (cdr, sanitized_base64, gatekeeper) = if let Some(prof_name) = profile_name {
+        // When a Gatekeeper profile is specified, it strictly governs CDR/DLP/sanitized output
+        // so standalone `cdr=true` can never override or leak blocked/unredacted bytes (F-929ba0c5f9).
+        let prof_norm = prof_name.trim().to_ascii_lowercase();
         let profile = state
             .db()
-            .get_gatekeeper_profile(&prof_name)?
+            .get_gatekeeper_profile(&prof_norm)?
             .ok_or_else(|| {
-                ApiError::NotFound(format!("Gatekeeper profile '{prof_name}' not found"))
+                ApiError::NotFound(format!("Gatekeeper profile '{prof_norm}' not found"))
             })?;
-        let cdr_policy = state
-            .db()
-            .get_cdr_policy(&profile.cdr_policy_name)?
-            .unwrap_or_else(CdrPolicy::preset_default);
-        let dlp_policy = state
-            .db()
-            .get_dlp_policy_json(&profile.dlp_policy_name)?
-            .and_then(|v| serde_json::from_value::<DlpPolicy>(v).ok())
-            .unwrap_or_else(|| DlpPolicy::from_mode(&profile.dlp_policy_name));
+        let cdr_policy = resolve_cdr_policy_strict(&state, &profile.cdr_policy_name)?;
+        let dlp_policy = resolve_dlp_policy_strict(&state, &profile.dlp_policy_name)?;
         let gk_bytes = post_bytes.unwrap_or_default();
         let fname = event.file.name.clone();
         let score = event.scan.score;
         let cls = normalized_classification;
-        let eval = tokio::task::spawn_blocking(move || {
-            evaluate_gatekeeper(
-                &gk_bytes,
-                &fname,
-                score,
-                &cls,
-                &profile,
-                &cdr_policy,
-                &dlp_policy,
-            )
-        })
-        .await
-        .map_err(|e| ApiError::Internal(format!("Gatekeeper evaluation failed: {e}")))?;
-        if sanitized_base64.is_none() {
-            sanitized_base64 = eval
-                .output_bytes
+        let sandbox = state.cdr_sandbox;
+        let eval = evaluate_gatekeeper_with_cdr(
+            &gk_bytes,
+            &fname,
+            score,
+            &cls,
+            &profile,
+            &cdr_policy,
+            &dlp_policy,
+            move |b, ft, fnm, pol| async move {
+                crate::cdr_sandbox::protect_bytes_with_isolation(b, ft, fnm, pol, sandbox).await
+            },
+        )
+        .await;
+
+        let sanitized_b64 = if eval.decision.allowed {
+            eval.output_bytes
                 .as_ref()
-                .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+                .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
+        } else {
+            None
+        };
+        let cdr_rep = if run_cdr {
+            eval.cdr_report
+                .map(|analysis| cdr_report_from_analysis(analysis, None))
+        } else {
+            None
+        };
+        (cdr_rep, sanitized_b64, Some(eval.decision))
+    } else if run_cdr {
+        if let Some(raw_bytes) = post_bytes {
+            let default_policy = resolve_cdr_policy_strict(&state, "default")?;
+            let ftype = event.file.file_type.clone();
+            let fname = event.file.name.clone();
+            let (analysis, sanitized_opt) = crate::cdr_sandbox::protect_bytes_with_isolation(
+                raw_bytes,
+                ftype,
+                fname,
+                default_policy,
+                state.cdr_sandbox,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(format!("CDR sanitization task failed: {e}")))?;
+            let report = cdr_report_from_analysis(analysis, sanitized_opt);
+            // Fail closed on Disallowed or Unsupported: never return raw unsanitized bytes (X-a7271c4ff6).
+            let encoded =
+                if !report.supported || report.disallowed || report.sanitized_bytes.is_empty() {
+                    None
+                } else {
+                    Some(base64::engine::general_purpose::STANDARD.encode(&report.sanitized_bytes))
+                };
+            (Some(report), encoded, None)
+        } else {
+            (None, None, None)
         }
-        Some(eval.decision)
     } else {
-        None
+        (None, None, None)
     };
 
     ok(IngestResponse {

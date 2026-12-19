@@ -11,12 +11,17 @@ pub mod watermark;
 pub use watermark::{apply_image_watermark, apply_pdf_watermark};
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::fmt;
+use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use gantry_identify::open_zip_validated;
 use gantry_models::{
     compute_complexity_level, ArchiveManifest, ArchiveMemberReport, CdrAnalysisReport, CdrOutcome,
     CdrPolicy, CdrReportItem, PolicyAction, ProcessingResultCode, ServiceSpec, ServiceStage,
@@ -31,6 +36,11 @@ use crate::sdk::{
 
 const SERVICE_NAME: &str = "CdrSanitizer";
 const SERVICE_VERSION: &str = "0.3.0";
+/// Maximum retained `CdrReportItem` entries per report bucket to prevent memory exhaustion.
+pub(crate) const MAX_REPORT_ITEMS: usize = 512;
+/// Minimum uncompressed size threshold (256 KiB) before enforcing per-entry and aggregate
+/// decompression expansion ratios (matching `image-cdr` and `pdf-cdr`).
+pub(crate) const MIN_ZIP_EXPANSION_FLOOR_BYTES: u64 = 256 * 1024;
 
 /// Single threat element stripped or neutralized during Content Disarm & Reconstruction (CDR).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +168,47 @@ impl ReportCollector {
         )
     }
 
+    fn push_capped(bucket: &mut Vec<CdrReportItem>, item: CdrReportItem) {
+        if bucket.len() < MAX_REPORT_ITEMS {
+            bucket.push(item);
+        } else if let Some(existing) = bucket.iter_mut().rev().find(|it| it.code == item.code) {
+            existing.instance_count = existing.instance_count.saturating_add(item.instance_count);
+        } else if let Some(last) = bucket.last_mut() {
+            last.instance_count = last.instance_count.saturating_add(item.instance_count);
+        }
+    }
+
+    fn compact_bucket(mut bucket: Vec<CdrReportItem>) -> Vec<CdrReportItem> {
+        if bucket.len() <= MAX_REPORT_ITEMS {
+            return bucket;
+        }
+        let overflow = bucket.split_off(MAX_REPORT_ITEMS);
+        for item in overflow {
+            Self::push_capped(&mut bucket, item);
+        }
+        bucket
+    }
+
+    pub(crate) fn push_content_item(&mut self, item: CdrReportItem) {
+        Self::push_capped(&mut self.content_items, item);
+    }
+
+    pub(crate) fn push_sanitisation_item(&mut self, item: CdrReportItem) {
+        Self::push_capped(&mut self.sanitisation_items, item);
+    }
+
+    pub(crate) fn push_allowed_item(&mut self, item: CdrReportItem) {
+        Self::push_capped(&mut self.allowed_items, item);
+    }
+
+    pub(crate) fn push_remedy_item(&mut self, item: CdrReportItem) {
+        Self::push_capped(&mut self.remedy_items, item);
+    }
+
+    pub(crate) fn push_issue_item(&mut self, item: CdrReportItem) {
+        Self::push_capped(&mut self.issue_items, item);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_count(
         &mut self,
@@ -175,16 +226,19 @@ impl ReportCollector {
         match action {
             PolicyAction::Sanitise => {
                 self.modified = true;
-                self.sanitisation_items.push(make_item(
-                    item_id,
-                    code,
-                    category,
-                    loc,
-                    desc,
-                    risk_level,
-                    "sanitised",
-                    instance_count,
-                ));
+                Self::push_capped(
+                    &mut self.sanitisation_items,
+                    make_item(
+                        item_id,
+                        code,
+                        category,
+                        loc,
+                        desc,
+                        risk_level,
+                        "sanitised",
+                        instance_count,
+                    ),
+                );
                 true
             }
             PolicyAction::Allow => {
@@ -198,8 +252,8 @@ impl ReportCollector {
                     "allowed",
                     instance_count,
                 );
-                self.allowed_items.push(item.clone());
-                self.content_items.push(item);
+                Self::push_capped(&mut self.allowed_items, item.clone());
+                Self::push_capped(&mut self.content_items, item);
                 false
             }
             PolicyAction::Disallow => {
@@ -207,16 +261,19 @@ impl ReportCollector {
                 if self.result_code_override.is_none() {
                     self.result_code_override = Some(ProcessingResultCode::BlockedByCdr);
                 }
-                self.issue_items.push(make_item(
-                    item_id,
-                    code,
-                    category,
-                    loc,
-                    desc,
-                    risk_level,
-                    "disallowed",
-                    instance_count,
-                ));
+                Self::push_capped(
+                    &mut self.issue_items,
+                    make_item(
+                        item_id,
+                        code,
+                        category,
+                        loc,
+                        desc,
+                        risk_level,
+                        "disallowed",
+                        instance_count,
+                    ),
+                );
                 false
             }
         }
@@ -232,16 +289,19 @@ impl ReportCollector {
         risk_level: &str,
     ) {
         self.modified = true;
-        self.remedy_items.push(make_item(
-            item_id,
-            code,
-            category,
-            location,
-            description,
-            risk_level,
-            "remedied",
-            1,
-        ));
+        Self::push_capped(
+            &mut self.remedy_items,
+            make_item(
+                item_id,
+                code,
+                category,
+                location,
+                description,
+                risk_level,
+                "remedied",
+                1,
+            ),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -257,16 +317,19 @@ impl ReportCollector {
     ) {
         self.disallowed = true;
         self.result_code_override = Some(result_code);
-        self.issue_items.push(make_item(
-            item_id,
-            code,
-            category,
-            location,
-            description,
-            risk_level,
-            "disallowed",
-            1,
-        ));
+        Self::push_capped(
+            &mut self.issue_items,
+            make_item(
+                item_id,
+                code,
+                category,
+                location,
+                description,
+                risk_level,
+                "disallowed",
+                1,
+            ),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -314,11 +377,11 @@ impl ReportCollector {
             applied_policy_source: applied_policy_source(policy).to_string(),
             result_code: rc.code(),
             result_label: rc.label().to_string(),
-            content_items: self.content_items,
-            sanitisation_items: self.sanitisation_items,
-            allowed_items: self.allowed_items,
-            remedy_items: self.remedy_items,
-            issue_items: self.issue_items,
+            content_items: Self::compact_bucket(self.content_items),
+            sanitisation_items: Self::compact_bucket(self.sanitisation_items),
+            allowed_items: Self::compact_bucket(self.allowed_items),
+            remedy_items: Self::compact_bucket(self.remedy_items),
+            issue_items: Self::compact_bucket(self.issue_items),
             archive_members,
             archive_manifest,
         }
@@ -502,54 +565,267 @@ pub(crate) fn default_mime_for_type(file_type: &str, filename: &str) -> String {
     if lower_name.ends_with(".csv") || file_type == "text/csv" {
         return "text/csv".to_string();
     }
-    if lower_name.ends_with(".rtf") || file_type == "document/rtf" {
+    if lower_name.ends_with(".rtf") || matches!(file_type, "document/rtf" | "document/office/rtf") {
         return "application/rtf".to_string();
     }
-    if lower_name.ends_with(".odt") || file_type == "document/office/odt" {
+    if lower_name.ends_with(".odt")
+        || matches!(file_type, "document/odt/text" | "document/office/odt")
+    {
         return "application/vnd.oasis.opendocument.text".to_string();
     }
-    if lower_name.ends_with(".ods") || file_type == "document/office/ods" {
+    if lower_name.ends_with(".ods")
+        || matches!(
+            file_type,
+            "document/odt/spreadsheet" | "document/office/ods"
+        )
+    {
         return "application/vnd.oasis.opendocument.spreadsheet".to_string();
     }
-    if lower_name.ends_with(".odp") || file_type == "document/office/odp" {
+    if lower_name.ends_with(".odp")
+        || matches!(
+            file_type,
+            "document/odt/presentation" | "document/office/odp"
+        )
+    {
         return "application/vnd.oasis.opendocument.presentation".to_string();
     }
     "application/octet-stream".to_string()
 }
 
-/// Detect ZIP containers including those with prepended SFX/polyglot stubs before `PK\x03\x04`
-/// by probing for the ZIP End of Central Directory (`PK\x05\x06`) signature in the tail.
+/// Detect ZIP containers including those with prepended SFX/polyglot stubs or trailing padding
+/// without swallowing parse errors (malformed/padded ZIP candidates must route to ZIP/OOXML/ODF
+/// CDR engines and fail closed as `CdrOutcome::Disallowed`).
 pub(crate) fn looks_like_zip(bytes: &[u8]) -> bool {
-    if bytes.starts_with(b"PK\x03\x04") {
+    if bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+    {
         return true;
     }
-    // ZIP EOCD is at least 22 bytes and comment length is at most 65,535 bytes.
-    const MAX_EOCD_TAIL: usize = 65_557;
     if bytes.len() < 22 {
         return false;
     }
+    // ZIP EOCD is at least 22 bytes and comment length is at most 65,535 bytes.
+    const MAX_EOCD_TAIL: usize = 65_558;
     let tail_start = bytes.len().saturating_sub(MAX_EOCD_TAIL);
-    let tail = &bytes[tail_start..];
-    if tail.windows(4).any(|w| w == b"PK\x05\x06") {
-        return zip::ZipArchive::new(Cursor::new(bytes)).is_ok();
+    if bytes[tail_start..].windows(4).any(|w| w == b"PK\x05\x06") {
+        return true;
+    }
+    // Catch SFX/polyglot ZIPs where >64 KiB of trailing padding pushed PK\x05\x06 outside tail.
+    if let Some(lfh_pos) = bytes.windows(4).position(|w| w == b"PK\x03\x04") {
+        if bytes[lfh_pos + 4..].windows(4).any(|w| w == b"PK\x05\x06") {
+            return true;
+        }
     }
     false
 }
 
+/// Check whether a validated ZIP buffer has trailing bytes after the EOCD comment end.
+pub(crate) fn zip_has_trailing_after_eocd(bytes: &[u8]) -> bool {
+    if bytes.len() < 22 {
+        return false;
+    }
+    const MAX_EOCD_TAIL: usize = 65_558;
+    let tail_start = bytes.len().saturating_sub(MAX_EOCD_TAIL);
+    let tail = &bytes[tail_start..];
+    if let Some(rel) = tail.windows(4).rposition(|w| w == b"PK\x05\x06") {
+        let eocd_pos = tail_start + rel;
+        if eocd_pos + 22 <= bytes.len() {
+            let comment_len =
+                u16::from_le_bytes([bytes[eocd_pos + 20], bytes[eocd_pos + 21]]) as usize;
+            return eocd_pos + 22 + comment_len < bytes.len();
+        }
+    }
+    false
+}
+
+/// Canonicalize a relative ZIP/OPC/ODF path for format detection and reference matching
+/// (normalizes `\`, strips leading `/`, collapses `.` and empty `//` segments, lowercases).
+pub(crate) fn canonicalize_zip_rel_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/").to_ascii_lowercase()
+}
+
+/// Detect unsafe ZIP entry paths (Zip Slip): rejects empty names, leading `/` or `\`,
+/// ASCII control characters / NUL bytes, Windows drive prefixes anywhere (`C:`, `/C:/`, `a/C:`),
+/// traversal (`..`), current-dir (`.`), and empty (`//`) segments.
+///
+/// Permits a single trailing `/` on standard ZIP directory entries (e.g. `word/`), while
+/// rejecting double slashes (`word//`) and backslash directory separators (`word\`).
 pub(crate) fn is_zip_slip_path(name: &str) -> bool {
     if name.is_empty()
         || name.starts_with('/')
         || name.starts_with('\\')
-        || name.contains('\0')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7F)
         || name.contains(":\\")
         || name.contains(":/")
-        || (name.len() >= 2
-            && name.as_bytes()[0].is_ascii_alphabetic()
-            && name.as_bytes()[1] == b':')
     {
         return true;
     }
-    name.split(['/', '\\']).any(|seg| seg == "..")
+    let check_path = name.strip_suffix('/').unwrap_or(name);
+    if check_path.is_empty() {
+        return true;
+    }
+    check_path.split(['/', '\\']).any(|seg| {
+        seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || (seg.len() >= 2
+                && seg.as_bytes()[0].is_ascii_alphabetic()
+                && seg.as_bytes()[1] == b':')
+    })
+}
+
+fn matches_any_ext(lower_name: &str, exts: &[&str]) -> bool {
+    exts.iter().any(|ext| lower_name.ends_with(ext))
+}
+
+fn bytes_contain_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+fn has_embedded_html_or_svg_sig(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(65_536)];
+    bytes_contain_ascii_ci(prefix, b"<!doctype html")
+        || bytes_contain_ascii_ci(prefix, b"<html")
+        || bytes_contain_ascii_ci(prefix, b"<script")
+        || bytes_contain_ascii_ci(prefix, b"<svg")
+        || bytes_contain_ascii_ci(prefix, b"<iframe")
+}
+
+fn is_active_non_image_ext(lower_name: &str) -> bool {
+    matches_any_ext(
+        lower_name,
+        &[
+            ".pdf", ".html", ".htm", ".svg", ".svgz", ".xhtml", ".xml", ".rtf", ".eml", ".csv",
+            ".tsv", ".zip", ".apk", ".jar", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm",
+            ".dotx", ".dotm", ".xltx", ".xltm", ".ppsx", ".ppsm", ".odt", ".ods", ".odp", ".ott",
+            ".ots", ".otp",
+        ],
+    )
+}
+
+fn is_active_non_zip_ext(lower_name: &str) -> bool {
+    matches_any_ext(
+        lower_name,
+        &[
+            ".pdf", ".html", ".htm", ".svg", ".svgz", ".xhtml", ".rtf", ".eml", ".csv", ".tsv",
+        ],
+    )
+}
+
+fn is_raster_image_ext(lower_name: &str) -> bool {
+    matches_any_ext(
+        lower_name,
+        &[".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"],
+    )
+}
+
+fn is_explicit_csv_or_tsv(file_type: &str, lower_name: &str) -> bool {
+    matches!(
+        file_type,
+        "text/csv" | "document/csv" | "text/tab-separated-values"
+    ) || lower_name.ends_with(".csv")
+        || lower_name.ends_with(".tsv")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reject_polyglot(
+    bytes: &[u8],
+    file_type: &str,
+    filename: &str,
+    safe_name: &str,
+    original_sha256: &str,
+    policy: &CdrPolicy,
+    started: Instant,
+    reason: &str,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    let mut collector = ReportCollector::new();
+    collector.record_issue(
+        9006,
+        "SYS-POLYGLOT",
+        "sys.structure",
+        safe_name,
+        reason,
+        "high",
+        ProcessingResultCode::BlockedByCdr,
+    );
+    (
+        collector.into_report(
+            CdrOutcome::Disallowed,
+            policy,
+            "cdr-guard",
+            file_type,
+            filename,
+            safe_name.to_string(),
+            default_mime_for_type(file_type, filename),
+            bytes.len(),
+            0,
+            original_sha256,
+            String::new(),
+            "polyglot guard",
+            started,
+            Vec::new(),
+            None,
+        ),
+        None,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZipKindProbe {
+    Ooxml,
+    Odf,
+    GenericArchive,
+    TooManyEntries(usize),
+    Invalid,
+}
+
+fn probe_zip_container_kind(bytes: &[u8], max_entries: usize) -> ZipKindProbe {
+    let Ok(mut archive) = open_zip_validated(bytes) else {
+        return ZipKindProbe::Invalid;
+    };
+    if archive.len() > max_entries {
+        return ZipKindProbe::TooManyEntries(archive.len());
+    }
+    let mut mimetype_index: Option<usize> = None;
+    for i in 0..archive.len() {
+        if let Ok(raw) = archive.by_index_raw(i) {
+            if let Ok(raw_name) = raw.name() {
+                let norm = canonicalize_zip_rel_path(&raw_name);
+                if norm == "[content_types].xml" {
+                    return ZipKindProbe::Ooxml;
+                }
+                if norm == "mimetype" && mimetype_index.is_none() && !raw.encrypted() {
+                    mimetype_index = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(idx) = mimetype_index {
+        if let Ok(mut entry) = archive.by_index(idx) {
+            let mut buf = Vec::new();
+            if entry.by_ref().take(257).read_to_end(&mut buf).is_ok()
+                && buf.len() <= 256
+                && buf.starts_with(b"application/vnd.oasis.opendocument.")
+            {
+                return ZipKindProbe::Odf;
+            }
+        }
+    }
+    ZipKindProbe::GenericArchive
 }
 
 /// Enterprise policy-driven Content Disarm & Reconstruction entrypoint.
@@ -570,13 +846,15 @@ pub fn protect_bytes(
     policy: &CdrPolicy,
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
     let mut nested_archives = 0usize;
-    protect_bytes_with_depth(
+    let mut shared_uncompressed = 0u64;
+    protect_bytes_with_budget(
         bytes,
         file_type,
         filename,
         policy,
         0,
         &mut nested_archives,
+        &mut shared_uncompressed,
         Instant::now(),
     )
 }
@@ -588,6 +866,30 @@ pub(crate) fn protect_bytes_with_depth(
     policy: &CdrPolicy,
     depth: u32,
     nested_archives: &mut usize,
+    started: Instant,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    let mut shared_uncompressed = 0u64;
+    protect_bytes_with_budget(
+        bytes,
+        file_type,
+        filename,
+        policy,
+        depth,
+        nested_archives,
+        &mut shared_uncompressed,
+        started,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn protect_bytes_with_budget(
+    bytes: &[u8],
+    file_type: &str,
+    filename: &str,
+    policy: &CdrPolicy,
+    depth: u32,
+    nested_archives: &mut usize,
+    shared_uncompressed: &mut u64,
     started: Instant,
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
     let safe_name = sanitize_filename_component(filename);
@@ -701,49 +1003,213 @@ pub(crate) fn protect_bytes_with_depth(
         );
     }
 
-    let is_zip =
-        looks_like_zip(bytes) || matches!(file_type, "archive/zip" | "archive/apk" | "archive/jar");
-
-    if is_zip && ooxml::zip_contains_content_types(bytes) {
-        return ooxml::protect_ooxml(
-            bytes,
+    let ext_is_ooxml = matches_any_ext(
+        &lower_name,
+        &[
+            ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".dotx", ".dotm", ".xltx",
+            ".xltm", ".ppsx", ".ppsm",
+        ],
+    );
+    let ext_is_odf = matches_any_ext(
+        &lower_name,
+        &[".odt", ".ods", ".odp", ".ott", ".ots", ".otp"],
+    );
+    let ext_is_zip = matches_any_ext(&lower_name, &[".zip", ".apk", ".jar"]);
+    let is_ole2_magic =
+        bytes.len() >= 8 && bytes[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    let ft_is_ooxml = file_type.starts_with("document/office/")
+        && !matches!(
             file_type,
-            filename,
-            &safe_name,
-            &original_sha256,
-            policy,
-            0,
-            started,
-        );
-    }
-
-    if is_zip && odf::zip_contains_odf_mimetype(bytes) {
-        return odf::protect_odf(
-            bytes,
+            "document/office/rtf"
+                | "document/office/ole"
+                | "document/office/passwordprotected"
+                | "document/office/odt"
+                | "document/office/ods"
+                | "document/office/odp"
+        )
+        && !is_ole2_magic;
+    let ft_is_odf = file_type.starts_with("document/odt/")
+        || matches!(
             file_type,
-            filename,
-            &safe_name,
-            &original_sha256,
-            policy,
-            started,
+            "document/office/odt" | "document/office/ods" | "document/office/odp"
         );
-    }
+    let ft_is_zip = matches!(file_type, "archive/zip" | "archive/apk" | "archive/jar");
+    let has_zip_sig = looks_like_zip(bytes);
+    let is_zip_candidate = has_zip_sig
+        || ext_is_ooxml
+        || ext_is_odf
+        || ext_is_zip
+        || ft_is_ooxml
+        || ft_is_odf
+        || ft_is_zip;
 
-    if is_zip {
-        return archive::protect_archive(
-            bytes,
-            file_type,
-            filename,
-            &safe_name,
-            &original_sha256,
-            policy,
-            depth,
-            nested_archives,
-            started,
-        );
+    if is_zip_candidate {
+        // Fail closed on cross-format polyglots (e.g. ZIP/ODT/OOXML masquerading as PDF/HTML/SVG/image)
+        if is_active_non_zip_ext(&lower_name) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: ZIP container signature with conflicting active filename extension",
+            );
+        }
+        if image::detect_image_format(bytes, "").is_some()
+            && (file_type.starts_with("image/") || is_raster_image_ext(&lower_name))
+        {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: raster image header combined with embedded ZIP container",
+            );
+        }
+
+        let probe_limit = policy.sys.max_object_count;
+        match probe_zip_container_kind(bytes, probe_limit) {
+            ZipKindProbe::Ooxml => {
+                let mut nested_ooxml = 0usize;
+                return ooxml::protect_ooxml_with_budget(
+                    bytes,
+                    file_type,
+                    filename,
+                    &safe_name,
+                    &original_sha256,
+                    policy,
+                    0,
+                    &mut nested_ooxml,
+                    shared_uncompressed,
+                    started,
+                );
+            }
+            ZipKindProbe::Odf => {
+                return odf::protect_odf_with_budget(
+                    bytes,
+                    file_type,
+                    filename,
+                    &safe_name,
+                    &original_sha256,
+                    policy,
+                    shared_uncompressed,
+                    started,
+                );
+            }
+            ZipKindProbe::TooManyEntries(count) => {
+                let mut collector = ReportCollector::new();
+                collector.object_count = count;
+                collector.record_issue(
+                    9004,
+                    "SYS-ZIP-LIMIT",
+                    "sys.limits",
+                    &safe_name,
+                    format!(
+                        "ZIP container entry count ({count}) exceeds policy safety limit ({probe_limit})"
+                    ),
+                    "high",
+                    ProcessingResultCode::StructuralLimitExceeded,
+                );
+                return (
+                    collector.into_report(
+                        CdrOutcome::Disallowed,
+                        policy,
+                        "cdr-guard",
+                        file_type,
+                        filename,
+                        safe_name,
+                        default_mime_for_type(file_type, filename),
+                        bytes.len(),
+                        0,
+                        &original_sha256,
+                        String::new(),
+                        "signature match",
+                        started,
+                        Vec::new(),
+                        None,
+                    ),
+                    None,
+                );
+            }
+            ZipKindProbe::Invalid | ZipKindProbe::GenericArchive => {
+                if ext_is_ooxml || ft_is_ooxml {
+                    let mut nested_ooxml = 0usize;
+                    return ooxml::protect_ooxml_with_budget(
+                        bytes,
+                        file_type,
+                        filename,
+                        &safe_name,
+                        &original_sha256,
+                        policy,
+                        0,
+                        &mut nested_ooxml,
+                        shared_uncompressed,
+                        started,
+                    );
+                }
+                if ext_is_odf || ft_is_odf {
+                    return odf::protect_odf_with_budget(
+                        bytes,
+                        file_type,
+                        filename,
+                        &safe_name,
+                        &original_sha256,
+                        policy,
+                        shared_uncompressed,
+                        started,
+                    );
+                }
+                return archive::protect_archive(
+                    bytes,
+                    file_type,
+                    filename,
+                    &safe_name,
+                    &original_sha256,
+                    policy,
+                    depth,
+                    nested_archives,
+                    shared_uncompressed,
+                    started,
+                );
+            }
+        }
     }
 
     if let Some((img_fmt, det_method)) = image::detect_image_format(bytes, file_type) {
+        let conflicting_ft = matches!(
+            file_type,
+            "document/pdf"
+                | "code/html"
+                | "document/email"
+                | "document/rtf"
+                | "document/office/rtf"
+                | "text/csv"
+                | "document/csv"
+                | "text/tab-separated-values"
+        ) || file_type.starts_with("image/svg")
+            || file_type.starts_with("document/office/")
+            || file_type.starts_with("document/odt/");
+        if is_active_non_image_ext(&lower_name)
+            || conflicting_ft
+            || pdf::find_pdf_header(bytes).is_some()
+            || has_embedded_html_or_svg_sig(bytes)
+        {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: raster image header with conflicting extension, type, or embedded PDF/HTML/SVG signature",
+            );
+        }
         return image::protect_image(
             bytes,
             img_fmt,
@@ -761,6 +1227,34 @@ pub(crate) fn protect_bytes_with_depth(
     let is_pdf = file_type == "document/pdf" || lower_name.ends_with(".pdf") || pdf_header_found;
 
     if is_pdf {
+        let pdf_conflicts_ext = matches_any_ext(
+            &lower_name,
+            &[
+                ".html", ".htm", ".svg", ".svgz", ".csv", ".tsv", ".rtf", ".eml",
+            ],
+        );
+        let pdf_conflicts_ft = matches!(
+            file_type,
+            "code/html"
+                | "text/csv"
+                | "document/csv"
+                | "text/tab-separated-values"
+                | "document/email"
+                | "document/rtf"
+                | "document/office/rtf"
+        ) || file_type.starts_with("image/svg");
+        if pdf_header_found && (pdf_conflicts_ext || pdf_conflicts_ft) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: embedded %PDF- header conflicts with declared document/markup type or extension",
+            );
+        }
         let det_method = if pdf_header_found {
             "signature match"
         } else {
@@ -778,7 +1272,9 @@ pub(crate) fn protect_bytes_with_depth(
         );
     }
 
-    if csv_rtf::looks_like_rtf(bytes) || file_type == "document/rtf" || lower_name.ends_with(".rtf")
+    if csv_rtf::looks_like_rtf(bytes)
+        || matches!(file_type, "document/rtf" | "document/office/rtf")
+        || lower_name.ends_with(".rtf")
     {
         return csv_rtf::protect_rtf(
             bytes,
@@ -804,6 +1300,34 @@ pub(crate) fn protect_bytes_with_depth(
             nested_archives,
             started,
         );
+    }
+
+    // Check explicit CSV/TSV types BEFORE loose HTML/SVG content heuristics so an attacker
+    // cannot bypass CSV formula neutralization by embedding `<html>` or `<svg>` inside a cell.
+    if is_explicit_csv_or_tsv(file_type, &lower_name) {
+        if html_svg::looks_like_html(bytes) || html_svg::looks_like_svg(bytes) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: explicit CSV/TSV input contains active HTML/SVG markup",
+            );
+        }
+        if csv_rtf::looks_like_csv(bytes, file_type, &lower_name) {
+            return csv_rtf::protect_csv(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+            );
+        }
     }
 
     let is_svg_content = html_svg::looks_like_svg(bytes);
@@ -876,15 +1400,15 @@ pub(crate) fn protect_bytes_with_depth(
         safe_name,
         default_mime_for_type(file_type, filename),
         bytes.len(),
-        bytes.len(),
+        0,
         &original_sha256,
-        original_sha256.clone(),
+        String::new(),
         "unrecognised",
         started,
         Vec::new(),
         None,
     );
-    (report, Some(bytes.to_vec()))
+    (report, None)
 }
 
 /// Disarm active content in supported document, image, web, and archive formats using pure-Rust
@@ -933,10 +1457,10 @@ pub fn disarm_bytes(bytes: &[u8], file_type: &str, filename: &str) -> CdrReport 
     }
 
     let is_disallowed = analysis.outcome == CdrOutcome::Disallowed;
-    let sanitized_bytes = if is_disallowed {
+    let sanitized_bytes = if is_disallowed || analysis.outcome == CdrOutcome::Unsupported {
         Vec::new()
     } else {
-        out_bytes.unwrap_or_else(|| bytes.to_vec())
+        out_bytes.unwrap_or_default()
     };
     let sanitized_size = sanitized_bytes.len();
 
@@ -958,13 +1482,55 @@ pub fn disarm_bytes(bytes: &[u8], file_type: &str, filename: &str) -> CdrReport 
 // CdrSanitizerService (GantryService impl)
 // ============================================================================
 
+/// Async CDR execution callback hook allowing callers (e.g. `gantry-server`) to route
+/// `CdrSanitizerService` execution through the out-of-process `--cdr-sandbox` worker.
+pub type CdrExecutionFuture =
+    Pin<Box<dyn Future<Output = anyhow::Result<(CdrAnalysisReport, Option<Vec<u8>>)>> + Send>>;
+pub type CdrExecutionRunner =
+    Arc<dyn Fn(Vec<u8>, String, String, CdrPolicy) -> CdrExecutionFuture + Send + Sync>;
+
 /// Post-stage Content Disarm & Reconstruction (CDR) service.
-#[derive(Debug, Default, Clone)]
-pub struct CdrSanitizerService;
+#[derive(Clone)]
+pub struct CdrSanitizerService {
+    policy: CdrPolicy,
+    runner: Option<CdrExecutionRunner>,
+}
+
+impl fmt::Debug for CdrSanitizerService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CdrSanitizerService")
+            .field("policy", &self.policy.name)
+            .field("sandbox_runner", &self.runner.is_some())
+            .finish()
+    }
+}
+
+impl Default for CdrSanitizerService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl CdrSanitizerService {
     pub fn new() -> Self {
-        Self
+        Self {
+            policy: CdrPolicy::preset_default(),
+            runner: None,
+        }
+    }
+
+    pub fn with_policy(policy: CdrPolicy) -> Self {
+        Self {
+            policy,
+            runner: None,
+        }
+    }
+
+    pub fn with_runner(policy: CdrPolicy, runner: CdrExecutionRunner) -> Self {
+        Self {
+            policy,
+            runner: Some(runner),
+        }
     }
 }
 
@@ -983,10 +1549,10 @@ impl GantryService for CdrSanitizerService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Pure-Rust Content Disarm & Reconstruction (CDR) sanitizer for OOXML, PDF, HTML, SVG, JPEG/PNG/GIF/BMP/WebP images, and recursive ZIP archives.",
+            "Pure-Rust Content Disarm & Reconstruction (CDR) sanitizer for OOXML, ODF, PDF, RTF, Email, CSV, HTML, SVG, JPEG/PNG/GIF/BMP/WebP images, and recursive ZIP archives.",
             "Sanitization",
             ServiceStage::Post,
-            "document/office/.*|document/pdf|code/html|image/svg.*|image/jpeg|image/png|image/gif|image/bmp|image/webp|archive/zip|archive/apk|archive/jar",
+            "document/office/.*|document/odt/.*|document/pdf|document/rtf|document/email|text/csv|code/html|image/svg.*|image/jpeg|image/png|image/gif|image/bmp|image/webp|archive/zip|archive/apk|archive/jar",
             Some("empty|metadata/.*"),
             60,
             false,
@@ -1031,24 +1597,22 @@ impl GantryService for CdrSanitizerService {
             return Ok(ServiceOutput::default());
         }
 
-        let policy = match req
-            .service_params
-            .get("policy")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("strict") => CdrPolicy::preset_strict(),
-            Some("permissive") => CdrPolicy::preset_permissive(),
-            _ => CdrPolicy::preset_default(),
-        };
+        // Never honor untrusted per-submission `service_params["policy"]` overrides;
+        // always enforce the server-configured CDR policy.
+        let policy = self.policy.clone();
+        let bytes = req.file_bytes.clone();
+        let file_type = req.file_info.file_type.clone();
+        let file_name = req.file_name.clone();
 
-        let (analysis, out_bytes) = protect_bytes(
-            &req.file_bytes,
-            &req.file_info.file_type,
-            &req.file_name,
-            &policy,
-        );
+        let (analysis, out_bytes) = if let Some(ref runner) = self.runner {
+            runner(bytes.as_ref().clone(), file_type, file_name, policy).await?
+        } else {
+            tokio::task::spawn_blocking(move || {
+                protect_bytes(&bytes, &file_type, &file_name, &policy)
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("CDR blocking task panicked: {err}"))?
+        };
 
         if matches!(
             analysis.outcome,

@@ -4,7 +4,8 @@ use std::io::{Cursor, Write};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
-    CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -12,10 +13,11 @@ use axum::Json;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use gantry_models::{
-    AnalysisError, AnalysisResult, ApiEnvelope, FileInfo, OntologyRecord, ResultSection, User,
+    AnalysisError, AnalysisResult, ApiEnvelope, CdrAnalysisReport, CdrOutcome, CdrPolicy, FileInfo,
+    OntologyRecord, ResultSection, User,
 };
-use gantry_services::cdr::{disarm_bytes, CdrReport};
-use gantry_store::BlobStore;
+use gantry_services::cdr::{CdrReport, DisarmedElement};
+use gantry_store::{redact_analysis_result, BlobStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zip::unstable::write::FileOptionsExt;
@@ -27,17 +29,21 @@ use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
+const MAX_STRINGS_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EXTRACTED_STRING_LEN: usize = 4096;
+
 /// `GET /api/v4/file/info/{sha256}`
 pub async fn get_file_info(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(sha256): Path<String>,
 ) -> ApiResult<ApiJson<FileInfo>> {
+    let resource = format!("File '{sha256}'");
     let file = state
         .db()
         .get_file(&sha256)?
-        .ok_or_else(|| ApiError::NotFound(format!("File '{sha256}' not found")))?;
-    state.ensure_accessible(&user, &file.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &file.classification, &resource)?;
     ok(file)
 }
 
@@ -47,17 +53,24 @@ pub async fn get_file_result(
     AuthUser(user): AuthUser,
     Path(sha256): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
+    let resource = format!("File '{sha256}'");
     let file_info = state
         .db()
         .get_file(&sha256)?
-        .ok_or_else(|| ApiError::NotFound(format!("File '{sha256}' not found")))?;
-    state.ensure_accessible(&user, &file_info.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &file_info.classification, &resource)?;
 
+    // Redact inaccessible sections, subsections, extracted, and supplementary records before
+    // aggregating intel or returning results (F-6323a37179).
     let results: Vec<AnalysisResult> = state
         .db()
         .get_results_for_sha256(&sha256)?
         .into_iter()
         .filter(|r| state.ensure_accessible(&user, &r.classification).is_ok())
+        .map(|mut r| {
+            redact_analysis_result(&mut r, &user.classification, state.markings());
+            r
+        })
         .collect();
 
     let errors: Vec<AnalysisError> = state
@@ -164,6 +177,11 @@ fn attach_download_security_headers(headers: &mut axum::http::HeaderMap) {
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'; sandbox"),
     );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
 }
 
 /// `GET /api/v4/file/hex/{sha256}`
@@ -174,11 +192,12 @@ pub async fn get_file_hex(
     Query(query): Query<HexQuery>,
 ) -> ApiResult<ApiJson<Value>> {
     let sha_lower = validate_sha256_path(&sha256)?;
+    let resource = format!("File '{sha_lower}'");
     let file_info = state
         .db()
         .get_file(&sha_lower)?
-        .ok_or_else(|| ApiError::NotFound(format!("File '{sha_lower}' not found")))?;
-    state.ensure_accessible(&user, &file_info.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &file_info.classification, &resource)?;
 
     let length = query.length.unwrap_or(4096).min(65_536);
     let Some((bytes, total_size)) = state
@@ -190,6 +209,20 @@ pub async fn get_file_hex(
             "File blob '{sha_lower}' not found"
         )));
     };
+
+    if state.is_restricted_classification(&file_info.classification) {
+        let _ = state.db().append_audit_log(
+            &user.username,
+            "file.hex.restricted",
+            &sha_lower,
+            "success",
+            json!({
+                "classification": file_info.classification,
+                "offset": query.offset,
+                "length": bytes.len(),
+            }),
+        );
+    }
 
     let mut hex_lines = Vec::new();
     for (idx, chunk) in bytes.chunks(16).enumerate() {
@@ -248,25 +281,53 @@ pub async fn get_file_strings(
     Query(query): Query<StringsQuery>,
 ) -> ApiResult<ApiJson<Value>> {
     let sha_lower = validate_sha256_path(&sha256)?;
+    let resource = format!("File '{sha_lower}'");
     let file_info = state
         .db()
         .get_file(&sha_lower)?
-        .ok_or_else(|| ApiError::NotFound(format!("File '{sha_lower}' not found")))?;
-    state.ensure_accessible(&user, &file_info.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &file_info.classification, &resource)?;
 
-    let Some(bytes) = state.filestore().get(&sha_lower).await? else {
+    // Bound read size via get_range and offload CPU-bound string extraction to spawn_blocking
+    // so large files cannot exhaust RAM or starve Tokio async workers (F-3aa0676ee4).
+    let Some((bytes, total_size)) = state
+        .filestore()
+        .get_range(&sha_lower, 0, MAX_STRINGS_SCAN_BYTES)
+        .await?
+    else {
         return Err(ApiError::NotFound(format!(
             "File blob '{sha_lower}' not found"
         )));
     };
 
+    let scanned_bytes = bytes.len();
+    if state.is_restricted_classification(&file_info.classification) {
+        let _ = state.db().append_audit_log(
+            &user.username,
+            "file.strings.restricted",
+            &sha_lower,
+            "success",
+            json!({
+                "classification": file_info.classification,
+                "scanned_bytes": scanned_bytes,
+                "total_size": total_size,
+            }),
+        );
+    }
+
     let min_len = query.min_len.unwrap_or(4).clamp(2, 128);
     let limit = query.limit.unwrap_or(500).clamp(1, 5000);
-    let strings = extract_printable_strings(&bytes, min_len, limit);
+    let strings =
+        tokio::task::spawn_blocking(move || extract_printable_strings(&bytes, min_len, limit))
+            .await
+            .map_err(|e| ApiError::Internal(format!("String extraction task failed: {e}")))?;
 
     ok(json!({
         "sha256": sha_lower,
         "strings": strings,
+        "scanned_bytes": scanned_bytes,
+        "total_size": total_size,
+        "truncated": total_size > scanned_bytes as u64,
     }))
 }
 
@@ -277,7 +338,7 @@ fn extract_printable_strings(
 ) -> Vec<ExtractedStringItem> {
     let mut out = Vec::new();
 
-    // 1. ASCII printable strings
+    // 1. ASCII printable strings (each capped to MAX_EXTRACTED_STRING_LEN bytes)
     let mut start: Option<usize> = None;
     for (i, &b) in data.iter().enumerate() {
         let printable = (0x20..=0x7E).contains(&b) || b == b'\t';
@@ -290,10 +351,11 @@ fn extract_printable_strings(
                 if let Ok(val) = std::str::from_utf8(&data[s..i]) {
                     let trimmed = val.trim();
                     if trimmed.len() >= min_len {
+                        let capped = &trimmed[..trimmed.len().min(MAX_EXTRACTED_STRING_LEN)];
                         out.push(ExtractedStringItem {
                             offset: s,
                             encoding: "ascii",
-                            value: trimmed.to_string(),
+                            value: capped.to_string(),
                         });
                         if out.len() >= limit {
                             return out;
@@ -308,17 +370,18 @@ fn extract_printable_strings(
             if let Ok(val) = std::str::from_utf8(&data[s..]) {
                 let trimmed = val.trim();
                 if trimmed.len() >= min_len {
+                    let capped = &trimmed[..trimmed.len().min(MAX_EXTRACTED_STRING_LEN)];
                     out.push(ExtractedStringItem {
                         offset: s,
                         encoding: "ascii",
-                        value: trimmed.to_string(),
+                        value: capped.to_string(),
                     });
                 }
             }
         }
     }
 
-    // 2. UTF-16LE printable strings (if room remains)
+    // 2. UTF-16LE printable strings (if room remains, capped to MAX_EXTRACTED_STRING_LEN bytes)
     if out.len() < limit && data.len() >= min_len * 2 {
         let mut i = 0usize;
         while i + 1 < data.len() && out.len() < limit {
@@ -328,7 +391,9 @@ fn extract_printable_strings(
                 let start_off = i;
                 let mut buf = Vec::new();
                 while i + 1 < data.len() && (0x20..=0x7E).contains(&data[i]) && data[i + 1] == 0 {
-                    buf.push(data[i]);
+                    if buf.len() < MAX_EXTRACTED_STRING_LEN {
+                        buf.push(data[i]);
+                    }
                     i += 2;
                 }
                 if buf.len() >= min_len {
@@ -367,11 +432,12 @@ pub async fn download_file(
     Query(query): Query<DownloadQuery>,
 ) -> ApiResult<Response> {
     let sha_lower = validate_sha256_path(&sha256)?;
+    let resource = format!("File '{sha_lower}'");
     let file_info = state
         .db()
         .get_file(&sha_lower)?
-        .ok_or_else(|| ApiError::NotFound(format!("File '{sha_lower}' not found")))?;
-    state.ensure_accessible(&user, &file_info.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &file_info.classification, &resource)?;
 
     let Some(bytes) = state.filestore().get(&sha_lower).await? else {
         return Err(ApiError::NotFound(format!(
@@ -386,11 +452,7 @@ pub async fn download_file(
         .trim()
         .to_ascii_lowercase();
 
-    if file_info
-        .classification
-        .to_ascii_uppercase()
-        .starts_with("TLP:RED")
-    {
+    if state.is_restricted_classification(&file_info.classification) {
         let _ = state.db().append_audit_log(
             &user.username,
             "file.download.restricted",
@@ -412,8 +474,23 @@ pub async fn download_file(
         } else {
             format!("{safe_name}.cart")
         };
-        let cart_bytes = pack_cart_v1(&bytes)
-            .map_err(|e| ApiError::Internal(format!("Failed packing CaRT container: {e}")))?;
+        // Gate heavy compression/encryption behind packing_semaphore and offload off Tokio async
+        // workers (dropping the raw buffer as soon as packing completes — X-dc8cff77e5).
+        let _permit = state
+            .packing_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::Internal("Packing concurrency limiter closed".to_string()))?;
+        let cart_bytes = tokio::task::spawn_blocking(move || {
+            let packed = pack_cart_v1(&bytes);
+            drop(bytes);
+            packed
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("CaRT packing task failed: {e}")))?
+        .map_err(|e| ApiError::Internal(format!("Failed packing CaRT container: {e}")))?;
+
         let mut resp = Response::new(Body::from(cart_bytes));
         *resp.status_mut() = StatusCode::OK;
         resp.headers_mut().insert(
@@ -440,23 +517,35 @@ pub async fn download_file(
             format!("{safe_name}.zip")
         };
 
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut zw = ZipWriter::new(&mut cursor);
-            let opts = SimpleFileOptions::default()
-                .with_deprecated_encryption(b"infected")
-                .map_err(|e| {
-                    ApiError::Internal(format!("Failed configuring ZIP encryption: {e}"))
+        let _permit = state
+            .packing_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::Internal("Packing concurrency limiter closed".to_string()))?;
+        let zip_bytes = tokio::task::spawn_blocking(move || -> ApiResult<Vec<u8>> {
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zw = ZipWriter::new(&mut cursor);
+                let opts = SimpleFileOptions::default()
+                    .with_deprecated_encryption(b"infected")
+                    .map_err(|e| {
+                        ApiError::Internal(format!("Failed configuring ZIP encryption: {e}"))
+                    })?;
+                zw.start_file(inner_name, opts)
+                    .map_err(|e| ApiError::Internal(format!("Failed creating ZIP entry: {e}")))?;
+                zw.write_all(&bytes)
+                    .map_err(|e| ApiError::Internal(format!("Failed writing ZIP bytes: {e}")))?;
+                zw.finish().map_err(|e| {
+                    ApiError::Internal(format!("Failed finalizing ZIP archive: {e}"))
                 })?;
-            zw.start_file(inner_name, opts)
-                .map_err(|e| ApiError::Internal(format!("Failed creating ZIP entry: {e}")))?;
-            zw.write_all(&bytes)
-                .map_err(|e| ApiError::Internal(format!("Failed writing ZIP bytes: {e}")))?;
-            zw.finish()
-                .map_err(|e| ApiError::Internal(format!("Failed finalizing ZIP archive: {e}")))?;
-        }
+            }
+            drop(bytes);
+            Ok(cursor.into_inner())
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("ZIP packing task failed: {e}")))??;
 
-        let zip_bytes = cursor.into_inner();
         let mut resp = Response::new(Body::from(zip_bytes));
         *resp.status_mut() = StatusCode::OK;
         resp.headers_mut()
@@ -586,6 +675,52 @@ fn default_disarm_filename(sha256: &str, file_type: &str) -> String {
     }
 }
 
+fn cdr_report_from_analysis(
+    analysis: CdrAnalysisReport,
+    sanitized_opt: Option<Vec<u8>>,
+) -> CdrReport {
+    let mut disarmed_items = Vec::with_capacity(
+        analysis.sanitisation_items.len()
+            + analysis.remedy_items.len()
+            + analysis.issue_items.len(),
+    );
+    for item in analysis
+        .sanitisation_items
+        .iter()
+        .chain(analysis.remedy_items.iter())
+        .chain(analysis.issue_items.iter())
+    {
+        disarmed_items.push(DisarmedElement {
+            code: item.code.clone(),
+            location: item.location.clone(),
+            description: item.description.clone(),
+            severity: item.risk_level.clone(),
+        });
+    }
+
+    let is_disallowed = analysis.outcome == CdrOutcome::Disallowed;
+    let is_supported = analysis.outcome != CdrOutcome::Unsupported;
+    let sanitized_bytes = if is_disallowed || !is_supported {
+        Vec::new()
+    } else {
+        sanitized_opt.unwrap_or_default()
+    };
+    let sanitized_size = sanitized_bytes.len();
+
+    CdrReport {
+        supported: is_supported,
+        modified: analysis.outcome == CdrOutcome::Sanitised,
+        disallowed: is_disallowed,
+        engine: analysis.engine,
+        sanitized_filename: analysis.sanitized_filename,
+        mime: analysis.mime,
+        original_size: analysis.original_size,
+        sanitized_size,
+        disarmed_items,
+        sanitized_bytes,
+    }
+}
+
 pub(crate) async fn run_file_cdr(
     state: &AppState,
     user: &User,
@@ -593,17 +728,14 @@ pub(crate) async fn run_file_cdr(
     name_hint: Option<&str>,
 ) -> ApiResult<CdrReport> {
     let sha_lower = sha256.trim().to_ascii_lowercase();
+    let resource = format!("File '{sha_lower}'");
     let file_info = state
         .db()
         .get_file(&sha_lower)?
-        .ok_or_else(|| ApiError::NotFound(format!("File '{sha_lower}' not found")))?;
-    state.ensure_accessible(user, &file_info.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(user, &file_info.classification, &resource)?;
 
-    if file_info
-        .classification
-        .to_ascii_uppercase()
-        .starts_with("TLP:RED")
-    {
+    if state.is_restricted_classification(&file_info.classification) {
         let _ = state.db().append_audit_log(
             &user.username,
             "file.disarm.restricted",
@@ -626,9 +758,24 @@ pub(crate) async fn run_file_cdr(
         .unwrap_or_else(|| default_disarm_filename(&sha_lower, &file_info.file_type));
     let file_type = file_info.file_type.clone();
 
-    tokio::task::spawn_blocking(move || disarm_bytes(&bytes, &file_type, &filename))
-        .await
-        .map_err(|e| ApiError::Internal(format!("CDR sanitization task failed: {e}")))
+    // Load active DB default CDR policy and execute through the isolated CDR sandbox worker
+    // when --cdr-sandbox is enabled (F-8ae33af6f4).
+    let policy = state
+        .db()
+        .get_cdr_policy("default")?
+        .unwrap_or_else(CdrPolicy::preset_default);
+
+    let (analysis, sanitized_opt) = crate::cdr_sandbox::protect_bytes_with_isolation(
+        bytes,
+        file_type,
+        filename,
+        policy,
+        state.cdr_sandbox,
+    )
+    .await
+    .map_err(|e| ApiError::Internal(format!("CDR sanitization task failed: {e}")))?;
+
+    Ok(cdr_report_from_analysis(analysis, sanitized_opt))
 }
 
 /// `GET /api/v4/file/disarm/{sha256}/info`
@@ -650,18 +797,39 @@ pub async fn disarm_file(
     Query(query): Query<DisarmQuery>,
 ) -> ApiResult<Response> {
     let report = run_file_cdr(&state, &user, &sha256, query.name.as_deref()).await?;
+    let cdr_outcome = if report.disallowed {
+        "disallowed"
+    } else if !report.supported {
+        "unsupported"
+    } else if report.modified {
+        "sanitised"
+    } else {
+        "clean"
+    };
 
-    // Fail closed: never serve original unsanitized bytes when CDR disallowed the file.
-    if report.supported && report.original_size > 0 && report.sanitized_bytes.is_empty() {
-        let envelope = ApiEnvelope::with_status(
-            StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
-            &report,
+    // Fail closed: never serve original unsanitized bytes when CDR disallowed the file,
+    // encountered an unsupported format, or produced empty sanitized output (X-a7271c4ff6).
+    if !report.supported || report.disallowed || report.sanitized_bytes.is_empty() {
+        let message = if !report.supported {
+            format!(
+                "File '{}' has an unsupported format for CDR and cannot be downloaded as disarmed",
+                report.sanitized_filename
+            )
+        } else {
             format!(
                 "File '{}' was disallowed by CDR policy and cannot be downloaded",
                 report.sanitized_filename
-            ),
+            )
+        };
+        let envelope =
+            ApiEnvelope::with_status(StatusCode::UNPROCESSABLE_ENTITY.as_u16(), &report, message);
+        let mut resp = (StatusCode::UNPROCESSABLE_ENTITY, Json(envelope)).into_response();
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-gantry-cdr-outcome"),
+            HeaderValue::from_static(cdr_outcome),
         );
-        return Ok((StatusCode::UNPROCESSABLE_ENTITY, Json(envelope)).into_response());
+        attach_download_security_headers(resp.headers_mut());
+        return Ok(resp);
     }
 
     let safe_filename = sanitize_download_name(&report.sanitized_filename);
@@ -683,6 +851,10 @@ pub async fn disarm_file(
     if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_filename}\"")) {
         resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
     }
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-gantry-cdr-outcome"),
+        HeaderValue::from_static(cdr_outcome),
+    );
     if let Ok(val) = HeaderValue::from_str(&engine_header) {
         resp.headers_mut()
             .insert(HeaderName::from_static("x-gantry-cdr-engine"), val);
@@ -702,11 +874,13 @@ pub async fn get_result(
     AuthUser(user): AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<ApiJson<AnalysisResult>> {
-    let res = state
+    let resource = format!("Result '{key}'");
+    let mut res = state
         .db()
         .get_result(&key)?
-        .ok_or_else(|| ApiError::NotFound(format!("Result '{key}' not found")))?;
-    state.ensure_accessible(&user, &res.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &res.classification, &resource)?;
+    redact_analysis_result(&mut res, &user.classification, state.markings());
     ok(res)
 }
 
@@ -716,11 +890,12 @@ pub async fn get_error(
     AuthUser(user): AuthUser,
     Path(key): Path<String>,
 ) -> ApiResult<ApiJson<AnalysisError>> {
+    let resource = format!("Error '{key}'");
     let err = state
         .db()
         .get_error(&key)?
-        .ok_or_else(|| ApiError::NotFound(format!("Error '{key}' not found")))?;
-    state.ensure_accessible(&user, &err.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &err.classification, &resource)?;
     ok(err)
 }
 
@@ -749,11 +924,12 @@ pub async fn get_submission_ontology(
     AuthUser(user): AuthUser,
     Path(sid): Path<String>,
 ) -> ApiResult<ApiJson<Vec<OntologyRecord>>> {
+    let resource = format!("Submission '{sid}'");
     let sub = state
         .db()
         .get_submission(&sid)?
-        .ok_or_else(|| ApiError::NotFound(format!("Submission '{sid}' not found")))?;
-    state.ensure_accessible(&user, &sub.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &sub.classification, &resource)?;
 
     let records: Vec<OntologyRecord> = state
         .db()

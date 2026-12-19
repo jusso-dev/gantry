@@ -379,6 +379,8 @@ pub struct TransferQuarantineItem {
     pub approvals: Vec<ApprovalDecision>,
     #[serde(default)]
     pub gatekeeper_summary: serde_json::Value,
+    #[serde(default)]
+    pub quarantine_file_rel: Option<String>,
 }
 
 // =============================================================================
@@ -539,6 +541,8 @@ pub struct ExternalShare {
     pub last_accessed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub uploaded_files: Vec<ShareUploadedFile>,
+    #[serde(default)]
+    pub quarantine_id: Option<String>,
 }
 
 // =============================================================================
@@ -846,6 +850,7 @@ mod tests {
             created_at: Utc::now(),
             last_accessed_at: None,
             uploaded_files: vec![],
+            quarantine_id: None,
         };
 
         let json = serde_json::to_string(&share).unwrap();

@@ -1,6 +1,9 @@
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
-use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA,
+    X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -14,12 +17,13 @@ use gantry_models::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{AdminUser, AuthUser};
+use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
 const BUILTIN_POLICY_NAMES: [&str; 3] = ["default", "strict", "permissive"];
+const MAX_DYNAMIC_POLICY_BYTES: usize = 64 * 1024;
 
 fn is_builtin_policy_name(name: &str) -> bool {
     BUILTIN_POLICY_NAMES
@@ -479,11 +483,11 @@ pub async fn get_policy(
     AuthUser(_user): AuthUser,
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    let trimmed = name.trim();
+    let normalized = name.trim().to_ascii_lowercase();
     let policy = state
         .db()
-        .get_cdr_policy(trimmed)?
-        .ok_or_else(|| ApiError::NotFound(format!("CDR policy '{trimmed}' not found")))?;
+        .get_cdr_policy(&normalized)?
+        .ok_or_else(|| ApiError::NotFound(format!("CDR policy '{normalized}' not found")))?;
     ok(policy_to_json(&policy))
 }
 
@@ -494,7 +498,7 @@ pub async fn put_policy(
     Path(name): Path<String>,
     Json(input): Json<CdrPolicyInput>,
 ) -> ApiResult<ApiJson<Value>> {
-    let normalized_name = name.trim().to_string();
+    let normalized_name = name.trim().to_ascii_lowercase();
     if normalized_name.is_empty()
         || !normalized_name
             .chars()
@@ -534,23 +538,38 @@ pub async fn delete_policy(
     AdminUser(admin): AdminUser,
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    let trimmed = name.trim();
-    if is_builtin_policy_name(trimmed) {
+    let normalized = name.trim().to_ascii_lowercase();
+    if is_builtin_policy_name(&normalized) {
         return Err(ApiError::BadRequest(format!(
-            "Cannot delete built-in CDR policy '{trimmed}'"
+            "Cannot delete built-in CDR policy '{normalized}'"
         )));
     }
 
-    let deleted = state.db().delete_cdr_policy(trimmed)?;
+    // Prevent deleting a custom CDR policy that is still referenced by a Gatekeeper profile (X-b721ebec49).
+    let referencing_profiles: Vec<String> = state
+        .db()
+        .list_gatekeeper_profiles()?
+        .into_iter()
+        .filter(|p| p.cdr_policy_name.trim().eq_ignore_ascii_case(&normalized))
+        .map(|p| p.name)
+        .collect();
+    if !referencing_profiles.is_empty() {
+        return Err(ApiError::Conflict(format!(
+            "Cannot delete CDR policy '{normalized}': still referenced by Gatekeeper profile(s): {}",
+            referencing_profiles.join(", ")
+        )));
+    }
+
+    let deleted = state.db().delete_cdr_policy(&normalized)?;
     if !deleted {
         return Err(ApiError::NotFound(format!(
-            "CDR policy '{trimmed}' not found"
+            "CDR policy '{normalized}' not found"
         )));
     }
     let _ = state.db().append_audit_log(
         &admin.username,
         "cdr.policy.delete",
-        trimmed,
+        &normalized,
         "success",
         json!({}),
     );
@@ -563,10 +582,10 @@ pub async fn reset_policy(
     AdminUser(admin): AdminUser,
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    let trimmed = name.trim();
-    let preset = builtin_preset(trimmed).ok_or_else(|| {
+    let normalized = name.trim().to_ascii_lowercase();
+    let preset = builtin_preset(&normalized).ok_or_else(|| {
         ApiError::BadRequest(format!(
-            "Only built-in CDR policies ('default', 'strict', 'permissive') can be reset; got '{trimmed}'"
+            "Only built-in CDR policies ('default', 'strict', 'permissive') can be reset; got '{normalized}'"
         ))
     })?;
 
@@ -626,6 +645,11 @@ fn inject_cdr_headers(headers: &mut axum::http::HeaderMap, report: &CdrAnalysisR
 
 fn parse_dynamic_policy_json(raw: &str) -> ApiResult<CdrPolicyInput> {
     let trimmed = raw.trim();
+    if trimmed.len() > MAX_DYNAMIC_POLICY_BYTES {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "Dynamic CDR policy JSON exceeds maximum size ({MAX_DYNAMIC_POLICY_BYTES} bytes)"
+        )));
+    }
     if trimmed.starts_with('{') {
         return serde_json::from_str::<CdrPolicyInput>(trimmed)
             .map_err(|e| ApiError::BadRequest(format!("Invalid dynamic CDR policy JSON: {e}")));
@@ -638,8 +662,26 @@ fn parse_dynamic_policy_json(raw: &str) -> ApiResult<CdrPolicyInput> {
                 "Invalid dynamic CDR policy payload (expected JSON or base64 JSON): {e}"
             ))
         })?;
+    if decoded.len() > MAX_DYNAMIC_POLICY_BYTES {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "Decoded dynamic CDR policy JSON exceeds maximum size ({MAX_DYNAMIC_POLICY_BYTES} bytes)"
+        )));
+    }
     serde_json::from_slice::<CdrPolicyInput>(&decoded)
         .map_err(|e| ApiError::BadRequest(format!("Invalid decoded dynamic CDR policy JSON: {e}")))
+}
+
+fn attach_binary_cdr_security_headers(headers: &mut axum::http::HeaderMap) {
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
 }
 
 /// `POST /api/v4/cdr/protect` — Synchronous policy-driven Content Disarm & Reconstruction.
@@ -655,7 +697,7 @@ fn parse_dynamic_policy_json(raw: &str) -> ApiResult<CdrPolicyInput> {
 /// 4. Engine built-in fallback (`CdrPolicy::preset_default()`)
 pub async fn protect(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
     Query(query): Query<ProtectQuery>,
     req: Request,
 ) -> ApiResult<Response> {
@@ -749,10 +791,12 @@ pub async fn protect(
         ));
     }
 
+    let normalized_policy_name = policy_name.map(|s| s.to_ascii_lowercase());
+
     let (policy, applied_source): (CdrPolicy, &'static str) =
         if let Some(raw_dyn) = dynamic_policy_raw {
             let dyn_input = parse_dynamic_policy_json(&raw_dyn)?;
-            let base = if let Some(ref base_name) = policy_name {
+            let base = if let Some(ref base_name) = normalized_policy_name {
                 state.db().get_cdr_policy(base_name)?.ok_or_else(|| {
                     ApiError::NotFound(format!("CDR policy '{base_name}' not found"))
                 })?
@@ -770,8 +814,9 @@ pub async fn protect(
             let base_sys = base.sys.clone();
             let base_archive = base.archive.clone();
             let mut merged = merge_policy_input(base, dyn_input, target_name, false)?;
-            // Prevent non-admin per-request dynamic policies from loosening resource limits above base ceilings.
-            if !user.is_admin {
+            // Prevent non-effective-admin per-request dynamic policies from loosening resource
+            // limits above base ceilings (X-461bf9dc8e, X-be5ff4dbee).
+            if !caller.is_effective_admin() {
                 merged.sys.max_input_bytes =
                     merged.sys.max_input_bytes.min(base_sys.max_input_bytes);
                 merged.sys.max_stream_bytes =
@@ -795,11 +840,11 @@ pub async fn protect(
                     .min(base_archive.max_nested_archives);
             }
             (merged, "dynamic")
-        } else if let Some(requested_name) = policy_name {
+        } else if let Some(requested_name) = normalized_policy_name {
             let found = state.db().get_cdr_policy(&requested_name)?.ok_or_else(|| {
                 ApiError::NotFound(format!("CDR policy '{requested_name}' not found"))
             })?;
-            let src = if requested_name.eq_ignore_ascii_case("default") {
+            let src = if requested_name == "default" {
                 "default"
             } else {
                 "named"
@@ -824,7 +869,7 @@ pub async fn protect(
     let ident = gantry_identify::identify_bytes_with_name(&bytes, Some(&final_filename));
 
     let (mut report, sanitized_opt) = crate::cdr_sandbox::protect_bytes_with_isolation(
-        bytes.clone(),
+        bytes,
         ident.file_type,
         final_filename.clone(),
         policy.clone(),
@@ -836,44 +881,61 @@ pub async fn protect(
 
     match resolved_format.as_str() {
         "binary" => {
-            if report.outcome == CdrOutcome::Disallowed {
+            // Fail closed on Disallowed, Unsupported, or missing sanitized bytes (never fall back
+            // to raw unsanitized input bytes — X-a7271c4ff6).
+            let out_bytes = if matches!(
+                report.outcome,
+                CdrOutcome::Disallowed | CdrOutcome::Unsupported
+            ) {
+                None
+            } else {
+                sanitized_opt
+            };
+            let Some(out_bytes) = out_bytes else {
                 let xml_report = report.to_xml();
                 let payload = json!({
                     "report": report_to_json(&report),
                     "sanitized_base64": Value::Null,
                     "xml_report": xml_report,
                 });
-                let envelope = ApiEnvelope::with_status(
-                    StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
-                    payload,
+                let message = if report.outcome == CdrOutcome::Unsupported {
+                    format!(
+                        "File '{}' has an unsupported format for CDR policy '{}' and cannot be returned as binary",
+                        report.original_filename, report.policy_name
+                    )
+                } else {
                     format!(
                         "File '{}' was disallowed by CDR policy '{}'",
                         report.original_filename, report.policy_name
-                    ),
+                    )
+                };
+                let envelope = ApiEnvelope::with_status(
+                    StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+                    payload,
+                    message,
                 );
                 let mut resp = (StatusCode::UNPROCESSABLE_ENTITY, Json(envelope)).into_response();
                 inject_cdr_headers(resp.headers_mut(), &report);
+                attach_binary_cdr_security_headers(resp.headers_mut());
                 return Ok(resp);
-            }
+            };
 
-            let out_bytes = sanitized_opt.unwrap_or(bytes);
             let safe_name = sanitize_download_name(&report.sanitized_filename);
             let mut resp = Response::new(Body::from(out_bytes));
             *resp.status_mut() = StatusCode::OK;
 
-            if let Ok(ct) = HeaderValue::from_str(&report.mime) {
-                resp.headers_mut().insert(CONTENT_TYPE, ct);
-            } else {
-                resp.headers_mut().insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_static("application/octet-stream"),
-                );
-            }
+            // Always serve binary CDR output as application/octet-stream with sandbox CSP and
+            // no-store cache headers to prevent active-MIME execution or cache replay (X-df9c941e36).
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
             if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
             {
                 resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
             }
             inject_cdr_headers(resp.headers_mut(), &report);
+            attach_binary_cdr_security_headers(resp.headers_mut());
             Ok(resp)
         }
         "xml" => {
@@ -889,7 +951,10 @@ pub async fn protect(
         }
         _ => {
             let xml_report = report.to_xml();
-            let sanitized_base64 = if report.outcome == CdrOutcome::Disallowed {
+            let sanitized_base64 = if matches!(
+                report.outcome,
+                CdrOutcome::Disallowed | CdrOutcome::Unsupported
+            ) {
                 None
             } else {
                 sanitized_opt

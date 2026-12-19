@@ -1,19 +1,53 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use clap::Parser;
 use gantry_core::{EngineConfig, GantryEngine};
 use gantry_markings::ClassificationEngine;
-use gantry_models::API_SERVER_VERSION;
+use gantry_models::{CdrPolicy, API_SERVER_VERSION};
 use gantry_server::{
     build_router, cdr_sandbox, serve_icap_with_sandbox, AppState, IcapMetrics, IcapRuntimeConfig,
     ServerConfig,
 };
+use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
 use gantry_store::Storage;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+fn bind_addr_is_loopback(bind: &str) -> bool {
+    if let Ok(addr) = bind.parse::<SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    let lower = bind.trim().to_ascii_lowercase();
+    lower.starts_with("localhost:") || lower.starts_with("127.") || lower.starts_with("[::1]:")
+}
+
+fn write_bootstrap_password_file(path: &std::path::Path, password: &str) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        writeln!(f, "{password}")?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, format!("{password}\n"))?;
+    }
+    Ok(())
+}
 
 fn main() -> anyhow::Result<()> {
     let cfg = ServerConfig::parse();
@@ -59,25 +93,80 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     let storage = Storage::open(&cfg.data_dir, markings)
         .with_context(|| format!("failed to open Gantry storage at {:?}", cfg.data_dir))?;
 
-    let seeded_admin = storage
+    storage
         .db
-        .seed_default_admin(&cfg.admin_password, storage.markings.restricted())
-        .context("failed to seed default admin account")?;
+        .verify_or_store_classification_preset(&cfg.classification_preset)
+        .context("failed to verify classification preset compatibility with datastore")?;
 
-    if seeded_admin {
-        let is_default_pw = cfg.admin_password == "gantry-admin";
-        if is_default_pw {
-            warn!(
-                username = "admin",
-                clearance = %storage.markings.restricted(),
-                "seeded default administrator account using factory dev password; change immediately or set GANTRY_ADMIN_PASSWORD in production"
-            );
-        } else {
-            info!(
-                username = "admin",
-                clearance = %storage.markings.restricted(),
-                "seeded administrator account from GANTRY_ADMIN_PASSWORD"
-            );
+    let is_loopback_bind = bind_addr_is_loopback(&cfg.bind);
+    if storage
+        .db
+        .get_user("admin")
+        .context("failed to check administrator account")?
+        .is_none()
+    {
+        let configured_pw = cfg
+            .admin_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (bootstrap_pw, was_generated) = match configured_pw {
+            Some(pw) => {
+                if !is_loopback_bind && pw == "gantry-admin" {
+                    anyhow::bail!(
+                        "Refusing to initialize administrator account with factory default password on non-loopback bind address '{}'; set a strong GANTRY_ADMIN_PASSWORD",
+                        cfg.bind
+                    );
+                }
+                (pw.to_string(), false)
+            }
+            None => {
+                if !is_loopback_bind && !cfg.no_auth {
+                    anyhow::bail!(
+                        "GANTRY_ADMIN_PASSWORD must be set when initializing a new datastore on non-loopback bind address '{}'",
+                        cfg.bind
+                    );
+                }
+                let mut entropy = [0u8; 24];
+                OsRng.fill_bytes(&mut entropy);
+                (URL_SAFE_NO_PAD.encode(entropy), true)
+            }
+        };
+
+        let seeded_admin = storage
+            .db
+            .seed_default_admin(&bootstrap_pw, storage.markings.restricted())
+            .context("failed to seed default admin account")?;
+
+        if seeded_admin {
+            if was_generated {
+                let pw_file = cfg.data_dir.join("bootstrap-admin-password.txt");
+                write_bootstrap_password_file(&pw_file, &bootstrap_pw).with_context(|| {
+                    format!(
+                        "failed to write one-time bootstrap password file at {}",
+                        pw_file.display()
+                    )
+                })?;
+                warn!(
+                    username = "admin",
+                    clearance = %storage.markings.restricted(),
+                    password_file = %pw_file.display(),
+                    "generated one-time random administrator bootstrap password; read from 0600 file, rotate immediately, and delete the file"
+                );
+            } else if bootstrap_pw == "gantry-admin" {
+                warn!(
+                    username = "admin",
+                    clearance = %storage.markings.restricted(),
+                    "seeded default administrator account using factory dev password on loopback; change immediately or set a strong GANTRY_ADMIN_PASSWORD"
+                );
+            } else {
+                info!(
+                    username = "admin",
+                    clearance = %storage.markings.restricted(),
+                    "seeded administrator account from GANTRY_ADMIN_PASSWORD"
+                );
+            }
         }
     }
 
@@ -88,6 +177,21 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         ..EngineConfig::default()
     };
     let engine = GantryEngine::new(storage, engine_cfg);
+    engine.sinks().set_markings(engine.markings().clone());
+    if cfg.cdr_sandbox {
+        let runner: CdrExecutionRunner = Arc::new(|bytes, file_type, filename, policy| {
+            Box::pin(async move {
+                cdr_sandbox::protect_bytes_with_isolation(bytes, file_type, filename, policy, true)
+                    .await
+            })
+        });
+        engine
+            .registry()
+            .register_native(Arc::new(CdrSanitizerService::with_runner(
+                CdrPolicy::preset_default(),
+                runner,
+            )));
+    }
     engine
         .bootstrap()
         .context("failed to bootstrap Gantry services, heuristics, and signatures")?;
@@ -104,6 +208,22 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         .map(str::to_string);
 
     let (icap_config, icap_handle) = if let Some(bind_addr) = icap_bind_trimmed {
+        let icap_policy_exists = storage_for_icap
+            .db
+            .get_cdr_policy(&cfg.icap_policy)
+            .with_context(|| {
+                format!(
+                    "failed to look up configured --icap-policy '{}'",
+                    cfg.icap_policy
+                )
+            })?
+            .is_some();
+        if !icap_policy_exists {
+            anyhow::bail!(
+                "configured --icap-policy '{}' does not exist in datastore; refusing to start ICAP server with fallback policy",
+                cfg.icap_policy
+            );
+        }
         let icap_listener = TcpListener::bind(&bind_addr)
             .await
             .with_context(|| format!("failed to bind ICAP TCP listener on {bind_addr}"))?;

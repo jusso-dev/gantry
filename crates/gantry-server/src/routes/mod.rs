@@ -20,10 +20,12 @@ pub mod worker;
 pub mod workflow;
 pub mod ws;
 
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 
 use crate::state::AppState;
+use crate::MAX_BODY_SIZE_BYTES;
 
 /// Mount all Gantry REST v4, external worker v1, MCP, health, and WebSocket routes.
 ///
@@ -46,7 +48,10 @@ pub fn api_router() -> Router<AppState> {
                 .delete(cdr::delete_policy),
         )
         .route("/api/v4/cdr/policy/{name}/reset", post(cdr::reset_policy))
-        .route("/api/v4/cdr/protect", post(cdr::protect))
+        .route(
+            "/api/v4/cdr/protect",
+            post(cdr::protect).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
         // Unified Gatekeeper Profiles, Proactive DLP, SBOM/CVE, Open Threat Feeds & Intel
         .route("/api/v4/gatekeeper/profile", get(gatekeeper::list_profiles))
         .route(
@@ -55,15 +60,27 @@ pub fn api_router() -> Router<AppState> {
                 .put(gatekeeper::put_profile)
                 .delete(gatekeeper::delete_profile),
         )
-        .route("/api/v4/gatekeeper/evaluate", post(gatekeeper::evaluate))
+        .route(
+            "/api/v4/gatekeeper/evaluate",
+            post(gatekeeper::evaluate).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
         .route("/api/v4/dlp/policy", get(gatekeeper::list_dlp_policies))
         .route(
             "/api/v4/dlp/policy/{name}",
             put(gatekeeper::put_dlp_policy).delete(gatekeeper::delete_dlp_policy),
         )
-        .route("/api/v4/dlp/scan", post(gatekeeper::scan_dlp))
-        .route("/api/v4/sbom/assess", post(gatekeeper::assess_sbom))
-        .route("/api/v4/feeds/import", post(gatekeeper::import_feed))
+        .route(
+            "/api/v4/dlp/scan",
+            post(gatekeeper::scan_dlp).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
+        .route(
+            "/api/v4/sbom/assess",
+            post(gatekeeper::assess_sbom).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
+        .route(
+            "/api/v4/feeds/import",
+            post(gatekeeper::import_feed).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
         .route(
             "/api/v4/intel/metadefender/status",
             get(gatekeeper::metadefender_status),
@@ -78,7 +95,10 @@ pub fn api_router() -> Router<AppState> {
             "/api/v4/transfer/policy/{name}",
             put(transfers::put_directional_policy).delete(transfers::delete_directional_policy),
         )
-        .route("/api/v4/transfer/submit", post(transfers::submit_transfer))
+        .route(
+            "/api/v4/transfer/submit",
+            post(transfers::submit_transfer).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
         .route(
             "/api/v4/transfer/quarantine",
             get(transfers::list_quarantine),
@@ -120,7 +140,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/api/v4/public/share/{token}/upload",
-            post(transfers::public_share_upload),
+            post(transfers::public_share_upload).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
         )
         .route(
             "/api/v4/public/share/{token}/download",
@@ -149,13 +169,22 @@ pub fn api_router() -> Router<AppState> {
         )
         // Auth & Session
         .route("/api/v4/user/whoami", get(auth::whoami))
-        .route("/api/v4/auth/login", post(auth::login))
+        .route(
+            "/api/v4/auth/login",
+            post(auth::login).layer(DefaultBodyLimit::max(8 * 1024)),
+        )
         .route("/api/v4/auth/logout", post(auth::logout))
         .route("/api/v4/auth/apikey", post(auth::create_apikey))
         .route("/api/v4/auth/apikey/{name}", delete(auth::delete_apikey))
         // Submit, Fast-Path Ingress & Submissions
-        .route("/api/v4/submit", post(submit::submit))
-        .route("/api/v4/ingest", post(ingest::ingest))
+        .route(
+            "/api/v4/submit",
+            post(submit::submit).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
+        .route(
+            "/api/v4/ingest",
+            post(ingest::ingest).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
         .route("/api/v4/submission", get(submission::list_submissions))
         .route(
             "/api/v4/submission/full/{sid}",
@@ -284,6 +313,7 @@ pub fn api_router() -> Router<AppState> {
             "/api/v4/user/settings/{username}",
             get(user::get_user_settings).post(user::save_user_settings),
         )
+        .route("/api/v4/user/{username}/mfa", delete(user::reset_user_mfa))
         .route(
             "/api/v4/user/{username}",
             get(user::get_user)
@@ -315,9 +345,12 @@ pub fn api_router() -> Router<AppState> {
             "/api/v1/service/task",
             get(worker::poll_task).post(worker::complete_task),
         )
+        .route("/api/v1/service/task/poll", post(worker::poll_task))
         .route(
             "/api/v1/service/file/{sha256}",
-            get(worker::get_worker_file).put(worker::put_worker_file),
+            get(worker::get_worker_file)
+                .put(worker::put_worker_file)
+                .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
         )
         // Built-in MCP JSON-RPC 2.0 Server
         .route("/api/v4/mcp", post(mcp::handle_mcp))

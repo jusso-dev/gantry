@@ -16,17 +16,42 @@ export function UsersPage() {
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const defaultClassification =
+    currentUser?.classification_definition?.unrestricted &&
+    (TLP_OPTIONS as readonly string[]).includes(currentUser.classification_definition.unrestricted)
+      ? currentUser.classification_definition.unrestricted
+      : 'TLP:CLEAR';
+
   // Create user modal
   const [modalOpen, setModalOpen] = useState(false);
   const [username, setUsername] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [classification, setClassification] = useState<string>('TLP:RED');
+  const [classification, setClassification] = useState<string>(defaultClassification);
   const [isAdmin, setIsAdmin] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  const resetCreateForm = useCallback(() => {
+    setUsername('');
+    setName('');
+    setEmail('');
+    setPassword('');
+    setClassification(defaultClassification);
+    setIsAdmin(false);
+  }, [defaultClassification]);
+
+  const openCreateModal = () => {
+    resetCreateForm();
+    setModalOpen(true);
+  };
+
+  const closeCreateModal = () => {
+    setModalOpen(false);
+    resetCreateForm();
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -62,12 +87,7 @@ export function UsersPage() {
         roles: isAdmin ? ['admin', 'user'] : ['user'],
       });
       toast.success(`Created user ${username.trim()}`);
-      setModalOpen(false);
-      setUsername('');
-      setName('');
-      setEmail('');
-      setPassword('');
-      setIsAdmin(false);
+      closeCreateModal();
       void load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to create user');
@@ -121,7 +141,7 @@ export function UsersPage() {
           </button>
           <button
             type="button"
-            onClick={() => setModalOpen(true)}
+            onClick={openCreateModal}
             className="g-btn-primary"
           >
             <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -224,13 +244,13 @@ export function UsersPage() {
 
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={closeCreateModal}
         title="Create Operator Account"
         footer={
           <>
             <button
               type="button"
-              onClick={() => setModalOpen(false)}
+              onClick={closeCreateModal}
               className="g-btn-secondary"
             >
               Cancel

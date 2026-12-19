@@ -1,9 +1,208 @@
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 use goblin::elf::header::{ELFCLASS32, ELFCLASS64, ET_DYN, ET_EXEC, ET_REL};
 use goblin::mach::Mach;
 use goblin::Object;
 use zip::ZipArchive;
+
+/// Minimum byte size of a ZIP End of Central Directory (EOCD) record.
+const ZIP_EOCD_MIN_SIZE: usize = 22;
+/// Trailing search window covering the maximum 64 KiB ZIP EOCD comment plus fixed EOCD header.
+const ZIP_EOCD_SEARCH_WINDOW: usize = 65_558;
+/// Maximum allowed ZIP Central Directory size (16 MiB).
+pub const MAX_ZIP_CENTRAL_DIRECTORY_SIZE: u64 = 16 * 1024 * 1024;
+/// Maximum allowed ZIP64 EOCD extensible data sector size (64 KiB).
+pub const MAX_ZIP64_EXTENSIBLE_DATA_SIZE: u64 = 64 * 1024;
+/// Fixed size of a ZIP64 EOCD Locator record.
+const ZIP64_LOCATOR_SIZE: usize = 20;
+/// Fixed header size of a ZIP64 EOCD record (4-byte sig + 8-byte size + 44-byte fixed fields).
+const ZIP64_EOCD_FIXED_SIZE: usize = 56;
+/// Fixed body size stored in ZIP64 EOCD `size_of_record` field when extensible data is empty.
+const ZIP64_EOCD_MIN_RECORD_SIZE: u64 = 44;
+
+/// Pre-validate raw ZIP bytes before handing them to `zip::ZipArchive::new`.
+///
+/// Guards against multi-EOCD backtracking DoS (scanning the trailing window to reject multiple
+/// `PK\x05\x06` EOCD signatures), bounds central directory size (`<= 16 MiB`), bounds ZIP64
+/// extensible data sectors (`<= 64 KiB`), and rejects truncated or malformed ZIP64 locators.
+pub fn validate_zip_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < ZIP_EOCD_MIN_SIZE {
+        return Err("ZIP archive is too small to contain an EOCD record".to_string());
+    }
+
+    let tail_len = bytes.len().min(ZIP_EOCD_SEARCH_WINDOW);
+    let tail_start = bytes.len() - tail_len;
+    let tail = &bytes[tail_start..];
+
+    let mut eocd_rel_pos: Option<usize> = None;
+    let mut eocd_count: usize = 0;
+    for (idx, w) in tail.windows(4).enumerate() {
+        if w == b"PK\x05\x06" {
+            eocd_count += 1;
+            if eocd_count > 1 {
+                return Err(
+                    "multiple ZIP EOCD signatures in trailing window (potential backtracking/cloaking archive)"
+                        .to_string(),
+                );
+            }
+            eocd_rel_pos = Some(idx);
+        }
+    }
+
+    let eocd_pos = match eocd_rel_pos {
+        Some(rel) => tail_start + rel,
+        None => return Err("missing ZIP EOCD signature".to_string()),
+    };
+
+    if eocd_pos + ZIP_EOCD_MIN_SIZE > bytes.len() {
+        return Err("truncated ZIP EOCD record".to_string());
+    }
+
+    let eocd = &bytes[eocd_pos..eocd_pos + ZIP_EOCD_MIN_SIZE];
+    let disk_num = u16::from_le_bytes([eocd[4], eocd[5]]);
+    let cd_disk = u16::from_le_bytes([eocd[6], eocd[7]]);
+    let entries_disk = u16::from_le_bytes([eocd[8], eocd[9]]);
+    let entries_total = u16::from_le_bytes([eocd[10], eocd[11]]);
+    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]);
+    let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
+    let comment_len = u16::from_le_bytes([eocd[20], eocd[21]]) as usize;
+
+    if eocd_pos + ZIP_EOCD_MIN_SIZE + comment_len > bytes.len() {
+        return Err("truncated ZIP EOCD comment".to_string());
+    }
+
+    let has_zip64_sentinel = disk_num == u16::MAX
+        || cd_disk == u16::MAX
+        || entries_disk == u16::MAX
+        || entries_total == u16::MAX
+        || cd_size == u32::MAX
+        || cd_offset == u32::MAX;
+    let has_zip64_locator_sig = eocd_pos >= ZIP64_LOCATOR_SIZE
+        && &bytes[eocd_pos - ZIP64_LOCATOR_SIZE..eocd_pos - ZIP64_LOCATOR_SIZE + 4]
+            == b"PK\x06\x07";
+
+    if has_zip64_sentinel || has_zip64_locator_sig {
+        if eocd_pos < ZIP64_LOCATOR_SIZE {
+            return Err("truncated ZIP64 EOCD locator".to_string());
+        }
+        let loc_pos = eocd_pos - ZIP64_LOCATOR_SIZE;
+        let loc = &bytes[loc_pos..eocd_pos];
+        if &loc[0..4] != b"PK\x06\x07" {
+            return Err("missing or malformed ZIP64 EOCD locator signature".to_string());
+        }
+        let loc_cd_disk = u32::from_le_bytes([loc[4], loc[5], loc[6], loc[7]]);
+        let eocd64_offset = u64::from_le_bytes([
+            loc[8], loc[9], loc[10], loc[11], loc[12], loc[13], loc[14], loc[15],
+        ]);
+        let total_disks = u32::from_le_bytes([loc[16], loc[17], loc[18], loc[19]]);
+
+        if loc_cd_disk != 0 || total_disks > 1 {
+            return Err("multi-disk ZIP64 archives are not supported".to_string());
+        }
+        if eocd64_offset >= loc_pos as u64 {
+            return Err("invalid ZIP64 EOCD offset in locator".to_string());
+        }
+        let eocd64_pos =
+            usize::try_from(eocd64_offset).map_err(|_| "ZIP64 EOCD offset overflow".to_string())?;
+        if eocd64_pos + ZIP64_EOCD_FIXED_SIZE > loc_pos {
+            return Err("truncated ZIP64 EOCD record".to_string());
+        }
+
+        let e64 = &bytes[eocd64_pos..eocd64_pos + ZIP64_EOCD_FIXED_SIZE];
+        if &e64[0..4] != b"PK\x06\x06" {
+            return Err("invalid ZIP64 EOCD signature".to_string());
+        }
+        let record_size = u64::from_le_bytes([
+            e64[4], e64[5], e64[6], e64[7], e64[8], e64[9], e64[10], e64[11],
+        ]);
+        let disk_num64 = u32::from_le_bytes([e64[16], e64[17], e64[18], e64[19]]);
+        let cd_disk64 = u32::from_le_bytes([e64[20], e64[21], e64[22], e64[23]]);
+        let entries_disk64 = u64::from_le_bytes([
+            e64[24], e64[25], e64[26], e64[27], e64[28], e64[29], e64[30], e64[31],
+        ]);
+        let entries_total64 = u64::from_le_bytes([
+            e64[32], e64[33], e64[34], e64[35], e64[36], e64[37], e64[38], e64[39],
+        ]);
+        let cd_size64 = u64::from_le_bytes([
+            e64[40], e64[41], e64[42], e64[43], e64[44], e64[45], e64[46], e64[47],
+        ]);
+        let cd_offset64 = u64::from_le_bytes([
+            e64[48], e64[49], e64[50], e64[51], e64[52], e64[53], e64[54], e64[55],
+        ]);
+
+        if record_size < ZIP64_EOCD_MIN_RECORD_SIZE {
+            return Err("invalid ZIP64 EOCD record size".to_string());
+        }
+        let expected_len = (loc_pos - eocd64_pos) as u64;
+        if record_size.checked_add(12) != Some(expected_len) {
+            return Err("inconsistent ZIP64 EOCD record length".to_string());
+        }
+        let extensible_len = record_size - ZIP64_EOCD_MIN_RECORD_SIZE;
+        if extensible_len > MAX_ZIP64_EXTENSIBLE_DATA_SIZE {
+            return Err(format!(
+                "ZIP64 extensible data sector ({extensible_len} bytes) exceeds limit ({MAX_ZIP64_EXTENSIBLE_DATA_SIZE} bytes)"
+            ));
+        }
+        if disk_num64 != 0 || cd_disk64 != 0 || entries_disk64 != entries_total64 {
+            return Err("multi-disk ZIP64 archives are not supported".to_string());
+        }
+        if cd_size64 > MAX_ZIP_CENTRAL_DIRECTORY_SIZE {
+            return Err(format!(
+                "ZIP64 central directory size ({cd_size64} bytes) exceeds limit ({MAX_ZIP_CENTRAL_DIRECTORY_SIZE} bytes)"
+            ));
+        }
+        if cd_size64 > eocd64_offset {
+            return Err("ZIP64 central directory size exceeds EOCD64 offset".to_string());
+        }
+        if (entries_total64 == 0 && cd_offset64 > eocd64_offset)
+            || (entries_total64 > 0 && cd_offset64 >= eocd64_offset)
+        {
+            return Err("invalid ZIP64 central directory offset".to_string());
+        }
+        if entries_total64.saturating_mul(46) > cd_size64 {
+            return Err("ZIP64 entry count exceeds central directory bounds".to_string());
+        }
+    } else {
+        if disk_num != 0 || cd_disk != 0 || entries_disk != entries_total {
+            return Err("multi-disk ZIP archives are not supported".to_string());
+        }
+        let cd_size_u64 = u64::from(cd_size);
+        let cd_offset_u64 = u64::from(cd_offset);
+        if cd_size_u64 > MAX_ZIP_CENTRAL_DIRECTORY_SIZE {
+            return Err(format!(
+                "ZIP central directory size ({cd_size_u64} bytes) exceeds limit ({MAX_ZIP_CENTRAL_DIRECTORY_SIZE} bytes)"
+            ));
+        }
+        if cd_size_u64 > eocd_pos as u64 {
+            return Err("ZIP central directory size exceeds EOCD offset".to_string());
+        }
+        if (entries_total == 0 && cd_offset_u64 > eocd_pos as u64)
+            || (entries_total > 0 && cd_offset_u64 >= eocd_pos as u64)
+        {
+            return Err("invalid ZIP central directory offset".to_string());
+        }
+        if u64::from(entries_total).saturating_mul(46) > cd_size_u64 {
+            return Err("ZIP entry count exceeds central directory bounds".to_string());
+        }
+    }
+
+    Ok(())
+}
+
+/// Pre-validate raw ZIP bytes, open a `ZipArchive`, reject duplicate entry names, and verify
+/// local-vs-central header consistency.
+pub fn open_zip_validated(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>, String> {
+    validate_zip_bytes(bytes)?;
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("invalid ZIP archive: {e}"))?;
+    if archive.has_duplicate_names() {
+        return Err("ZIP archive contains duplicate entry names".to_string());
+    }
+    archive
+        .validate_header_consistency()
+        .map_err(|e| format!("ZIP header consistency check failed: {e}"))?;
+    Ok(archive)
+}
 
 /// Type classification output: Assemblyline type string, MIME type, and human-readable magic string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,13 +377,6 @@ pub fn identify_binary(data: &[u8]) -> Option<TypeMatch> {
             "RAR archive data",
         ));
     }
-    if data.len() >= 263 && &data[257..262] == b"ustar" {
-        return Some(TypeMatch::new(
-            "archive/tar",
-            "application/x-tar",
-            "POSIX tar archive",
-        ));
-    }
     if data.len() >= 4 && &data[..4] == b"MSCF" {
         return Some(TypeMatch::new(
             "archive/cabinet",
@@ -318,6 +510,15 @@ pub fn identify_binary(data: &[u8]) -> Option<TypeMatch> {
         ));
     }
 
+    // 13. POSIX TAR (checked after unambiguous offset-0 binary signatures, with header checksum verification)
+    if is_valid_posix_tar_header(data) {
+        return Some(TypeMatch::new(
+            "archive/tar",
+            "application/x-tar",
+            "POSIX tar archive",
+        ));
+    }
+
     None
 }
 
@@ -444,55 +645,108 @@ fn inspect_macho(data: &[u8]) -> TypeMatch {
     )
 }
 
+fn normalize_zip_entry_name(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in replaced.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        parts.push(comp);
+    }
+    parts.join("/").to_ascii_lowercase()
+}
+
+fn match_canonical_odf_mime(raw_mime: &str) -> Option<TypeMatch> {
+    if raw_mime.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    match raw_mime.trim().to_ascii_lowercase().as_str() {
+        "application/vnd.oasis.opendocument.text"
+        | "application/vnd.oasis.opendocument.text-template" => Some(TypeMatch::new(
+            "document/odt/text",
+            "application/vnd.oasis.opendocument.text",
+            "OpenDocument Text",
+        )),
+        "application/vnd.oasis.opendocument.spreadsheet"
+        | "application/vnd.oasis.opendocument.spreadsheet-template" => Some(TypeMatch::new(
+            "document/odt/spreadsheet",
+            "application/vnd.oasis.opendocument.spreadsheet",
+            "OpenDocument Spreadsheet",
+        )),
+        "application/vnd.oasis.opendocument.presentation"
+        | "application/vnd.oasis.opendocument.presentation-template" => Some(TypeMatch::new(
+            "document/odt/presentation",
+            "application/vnd.oasis.opendocument.presentation",
+            "OpenDocument Presentation",
+        )),
+        _ => None,
+    }
+}
+
 fn inspect_zip(data: &[u8]) -> TypeMatch {
-    let cursor = Cursor::new(data);
-    if let Ok(mut archive) = ZipArchive::new(cursor) {
+    if let Ok(mut archive) = open_zip_validated(data) {
         let mut has_android_manifest = false;
         let mut has_word = false;
+        let mut has_word_doc = false;
         let mut has_excel = false;
+        let mut has_excel_wb = false;
         let mut has_ppt = false;
+        let mut has_ppt_pres = false;
         let mut has_jar_manifest = false;
         let mut has_content_types = false;
-        let mut odt_mime: Option<String> = None;
+        let mut mimetype_index: Option<usize> = None;
 
-        const MAX_ZIP_INSPECT_ENTRIES: usize = 4096;
-        let inspect_count = archive.len().min(MAX_ZIP_INSPECT_ENTRIES);
-        for i in 0..inspect_count {
-            let Ok(raw_entry) = archive.by_index_raw(i) else {
+        // Inspect ALL central directory entry names (central directory size is already bounded
+        // to <= 16 MiB by `validate_zip_bytes`) so markers hidden after 4096 entries are caught.
+        let total_entries = archive.len();
+        for i in 0..total_entries {
+            let Some(Ok(raw_name)) = archive.name_for_index(i) else {
                 continue;
             };
-            let Ok(raw_name) = raw_entry.name() else {
-                continue;
-            };
-            let name = raw_name.replace('\\', "/");
-            let declared_size = raw_entry.size();
-            drop(raw_entry);
+            let name = normalize_zip_entry_name(&raw_name);
 
-            if name == "AndroidManifest.xml" {
+            if name == "androidmanifest.xml" {
                 has_android_manifest = true;
-            } else if name == "word/document.xml" || name.starts_with("word/") {
+            } else if name == "word/document.xml" {
+                has_word_doc = true;
                 has_word = true;
-            } else if name == "xl/workbook.xml" || name.starts_with("xl/") {
+            } else if name.starts_with("word/") {
+                has_word = true;
+            } else if name == "xl/workbook.xml" {
+                has_excel_wb = true;
                 has_excel = true;
-            } else if name == "ppt/presentation.xml" || name.starts_with("ppt/") {
+            } else if name.starts_with("xl/") {
+                has_excel = true;
+            } else if name == "ppt/presentation.xml" {
+                has_ppt_pres = true;
                 has_ppt = true;
-            } else if name == "META-INF/MANIFEST.MF" {
+            } else if name.starts_with("ppt/") {
+                has_ppt = true;
+            } else if name == "meta-inf/manifest.mf" {
                 has_jar_manifest = true;
-            } else if name.eq_ignore_ascii_case("[Content_Types].xml") {
+            } else if name == "[content_types].xml" {
                 has_content_types = true;
-            } else if name == "mimetype" && declared_size < 256 {
-                if let Ok(mf) = archive.by_index(i) {
-                    let mut limited = std::io::Read::take(mf, 256);
-                    let mut s = String::new();
-                    if std::io::Read::read_to_string(&mut limited, &mut s).is_ok() {
-                        odt_mime = Some(s.trim().to_string());
-                    }
-                }
+            } else if name == "mimetype" && mimetype_index.is_none() {
+                mimetype_index = Some(i);
             }
         }
 
-        // Check OOXML signatures BEFORE AndroidManifest.xml so an attacker cannot
-        // disguise a macro-enabled Office document as an APK by adding AndroidManifest.xml.
+        // Read ODF `mimetype` using bounded decompression rather than trusting header declared_size.
+        let odt_match = mimetype_index.and_then(|idx| {
+            let mf = archive.by_index(idx).ok()?;
+            let mut limited = Read::take(mf, 257);
+            let mut buf = Vec::with_capacity(64);
+            limited.read_to_end(&mut buf).ok()?;
+            if buf.len() > 256 {
+                return None;
+            }
+            let s = std::str::from_utf8(&buf).ok()?;
+            match_canonical_odf_mime(s)
+        });
+
+        // Check OOXML signatures BEFORE AndroidManifest.xml / JAR so an attacker cannot
+        // disguise a macro-enabled Office document as an APK or JAR.
         if has_content_types && has_word {
             return TypeMatch::new(
                 "document/office/word",
@@ -508,6 +762,32 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
             );
         }
         if has_content_types && has_ppt {
+            return TypeMatch::new(
+                "document/office/powerpoint",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "Microsoft PowerPoint 2007+ (OOXML)",
+            );
+        }
+        // Check ODF mimetype BEFORE APK/JAR markers.
+        if let Some(m) = odt_match {
+            return m;
+        }
+        // Check core OOXML document parts before APK/JAR even if [Content_Types].xml is omitted.
+        if has_word_doc {
+            return TypeMatch::new(
+                "document/office/word",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "Microsoft Word 2007+ (OOXML)",
+            );
+        }
+        if has_excel_wb {
+            return TypeMatch::new(
+                "document/office/excel",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "Microsoft Excel 2007+ (OOXML)",
+            );
+        }
+        if has_ppt_pres {
             return TypeMatch::new(
                 "document/office/powerpoint",
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -548,15 +828,6 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
                 "application/java-archive",
                 "Java archive data (JAR)",
             );
-        }
-        if let Some(m) = odt_mime {
-            if m.contains("opendocument.text") {
-                return TypeMatch::new("document/odt/text", m, "OpenDocument Text");
-            } else if m.contains("opendocument.spreadsheet") {
-                return TypeMatch::new("document/odt/spreadsheet", m, "OpenDocument Spreadsheet");
-            } else if m.contains("opendocument.presentation") {
-                return TypeMatch::new("document/odt/presentation", m, "OpenDocument Presentation");
-            }
         }
         if has_content_types {
             return TypeMatch::new(
@@ -608,8 +879,69 @@ fn inspect_ole2(data: &[u8]) -> TypeMatch {
 }
 
 fn starts_with_pdf(data: &[u8]) -> bool {
-    let slice = &data[..data.len().min(1024)];
-    contains_bytes(slice, b"%PDF-")
+    let mut slice = &data[..data.len().min(1024)];
+    if let Some(rest) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        slice = rest;
+    }
+    let Some(first_non_ws) = slice
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0x0B))
+    else {
+        return false;
+    };
+    slice[first_non_ws..].starts_with(b"%PDF-")
+}
+
+fn is_valid_posix_tar_header(data: &[u8]) -> bool {
+    if data.len() < 512 {
+        return false;
+    }
+    if &data[257..262] != b"ustar" || (data[262] != 0 && data[262] != b' ') {
+        return false;
+    }
+
+    // Parse octal POSIX header checksum at bytes 148..156
+    let chk_field = &data[148..156];
+    let mut idx = 0;
+    while idx < chk_field.len() && (chk_field[idx] == b' ' || chk_field[idx] == 0) {
+        idx += 1;
+    }
+    let mut stored_checksum: u64 = 0;
+    let mut saw_digit = false;
+    while idx < chk_field.len() {
+        let b = chk_field[idx];
+        if (b'0'..=b'7').contains(&b) {
+            saw_digit = true;
+            stored_checksum = stored_checksum
+                .saturating_mul(8)
+                .saturating_add(u64::from(b - b'0'));
+            idx += 1;
+        } else if b == b' ' || b == 0 {
+            break;
+        } else {
+            return false;
+        }
+    }
+    if !saw_digit {
+        return false;
+    }
+    while idx < chk_field.len() {
+        if chk_field[idx] != b' ' && chk_field[idx] != 0 {
+            return false;
+        }
+        idx += 1;
+    }
+
+    // Compute unsigned POSIX checksum (treating bytes 148..156 as ASCII space 0x20)
+    let mut unsigned_sum: u64 = 0;
+    for (i, &b) in data[..512].iter().enumerate() {
+        if (148..156).contains(&i) {
+            unsigned_sum += u64::from(b' ');
+        } else {
+            unsigned_sum += u64::from(b);
+        }
+    }
+    unsigned_sum == stored_checksum
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {

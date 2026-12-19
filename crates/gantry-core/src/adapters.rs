@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use gantry_models::{BadlistEntry, SafelistEntry, Signature};
+use gantry_markings::ClassificationEngine;
+use gantry_models::{BadlistEntry, ListSource, SafelistEntry, Signature};
 use gantry_services::{ListLookup, ListMatch, SignatureProvider};
-use gantry_store::Datastore;
+use gantry_store::{redact_list_sources, Datastore};
 use tracing::warn;
 
 /// `gantry_services::ListLookup` implementation backed directly by `gantry_store::Datastore`.
@@ -30,6 +31,139 @@ impl StoreListLookup {
                 None
             }
         }
+    }
+
+    /// Create a clearance-scoped view over this list lookup that hides entries and
+    /// provenance sources not dominated by `submission_c12n` or not accessible to `submitter_c12n`.
+    pub fn scoped(
+        self: &Arc<Self>,
+        markings: Arc<ClassificationEngine>,
+        submission_c12n: impl Into<String>,
+        submitter_c12n: impl Into<String>,
+    ) -> ScopedListLookup {
+        ScopedListLookup {
+            inner: Arc::clone(self),
+            markings,
+            submission_c12n: submission_c12n.into(),
+            submitter_c12n: submitter_c12n.into(),
+        }
+    }
+}
+
+fn entry_visible_for_scope(
+    markings: &ClassificationEngine,
+    submission_c12n: &str,
+    submitter_c12n: &str,
+    entry_c12n: &str,
+) -> bool {
+    if !markings.enforce() {
+        return true;
+    }
+    let effective_entry = if entry_c12n.trim().is_empty() {
+        markings.unrestricted()
+    } else {
+        entry_c12n
+    };
+    markings
+        .is_accessible(submitter_c12n, effective_entry)
+        .unwrap_or(false)
+        && markings
+            .document_dominates(submission_c12n, effective_entry)
+            .unwrap_or(false)
+}
+
+fn filter_sources_for_scope(
+    sources: &mut Vec<ListSource>,
+    markings: &ClassificationEngine,
+    submission_c12n: &str,
+    submitter_c12n: &str,
+) {
+    if !markings.enforce() {
+        return;
+    }
+    redact_list_sources(sources, submitter_c12n, markings);
+    sources.retain(|src| {
+        let src_c12n = if src.classification.trim().is_empty() {
+            markings.unrestricted()
+        } else {
+            src.classification.as_str()
+        };
+        markings
+            .document_dominates(submission_c12n, src_c12n)
+            .unwrap_or(false)
+    });
+}
+
+/// Clearance-scoped wrapper around `StoreListLookup` ensuring badlist/safelist matches
+/// and provenance `ListSource`s above the submission or submitter clearance are never exposed.
+#[derive(Clone)]
+pub struct ScopedListLookup {
+    inner: Arc<StoreListLookup>,
+    markings: Arc<ClassificationEngine>,
+    submission_c12n: String,
+    submitter_c12n: String,
+}
+
+impl ScopedListLookup {
+    fn filter_match(&self, mut m: ListMatch) -> Option<ListMatch> {
+        if !entry_visible_for_scope(
+            &self.markings,
+            &self.submission_c12n,
+            &self.submitter_c12n,
+            &m.classification,
+        ) {
+            return None;
+        }
+        filter_sources_for_scope(
+            &mut m.sources,
+            &self.markings,
+            &self.submission_c12n,
+            &self.submitter_c12n,
+        );
+        Some(m)
+    }
+
+    /// Check whether a signature name is safelisted within this clearance scope.
+    pub fn check_safelist_signature(&self, sig_name: &str) -> Option<SafelistEntry> {
+        let mut entry = self.inner.check_safelist_signature(sig_name)?;
+        if !entry_visible_for_scope(
+            &self.markings,
+            &self.submission_c12n,
+            &self.submitter_c12n,
+            &entry.classification,
+        ) {
+            return None;
+        }
+        filter_sources_for_scope(
+            &mut entry.sources,
+            &self.markings,
+            &self.submission_c12n,
+            &self.submitter_c12n,
+        );
+        Some(entry)
+    }
+}
+
+#[async_trait]
+impl ListLookup for ScopedListLookup {
+    async fn check_badlist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> Option<ListMatch> {
+        let m = self.inner.check_badlist_hash(sha256, sha1, md5).await?;
+        self.filter_match(m)
+    }
+
+    async fn check_safelist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> Option<ListMatch> {
+        let m = self.inner.check_safelist_hash(sha256, sha1, md5).await?;
+        self.filter_match(m)
+    }
+
+    async fn check_badlist_tag(&self, tag_type: &str, value: &str) -> Option<ListMatch> {
+        let m = self.inner.check_badlist_tag(tag_type, value).await?;
+        self.filter_match(m)
+    }
+
+    async fn check_safelist_tag(&self, tag_type: &str, value: &str) -> Option<ListMatch> {
+        let m = self.inner.check_safelist_tag(tag_type, value).await?;
+        self.filter_match(m)
     }
 }
 
@@ -201,6 +335,30 @@ impl StoreSignatureProvider {
     /// Create a provider filtering by an arbitrary signature type (or `None` for all types).
     pub fn with_sig_type(db: Arc<Datastore>, sig_type: Option<String>) -> Self {
         Self { db, sig_type }
+    }
+
+    /// Return a single snapshot of deployed signatures filtered to those accessible by
+    /// `submitter_c12n` and dominated by `submission_c12n`.
+    pub fn deployed_signatures_for_clearance(
+        &self,
+        markings: &ClassificationEngine,
+        submission_c12n: &str,
+        submitter_c12n: &str,
+    ) -> Vec<Signature> {
+        let sigs = self.deployed_signatures();
+        if !markings.enforce() {
+            return sigs;
+        }
+        sigs.into_iter()
+            .filter(|sig| {
+                entry_visible_for_scope(
+                    markings,
+                    submission_c12n,
+                    submitter_c12n,
+                    &sig.classification,
+                )
+            })
+            .collect()
     }
 }
 

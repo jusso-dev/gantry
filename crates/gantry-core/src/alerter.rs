@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{Duration, Utc};
+use gantry_markings::ClassificationEngine;
 use gantry_models::{
-    lookup_attack, Alert, AlertAlMetadata, AlertFile, AlertPriority, DetailedItem,
-    ExtendedScanStatus, LiveEvent, ResultSection, Submission, Verdict,
+    lookup_attack, Alert, AlertAlMetadata, AlertFile, AlertPriority, AnalysisResult, DetailedItem,
+    ExtendedScanStatus, LiveEvent, ResultSection, Submission, SubmissionFile, Verdict,
 };
 use gantry_store::Storage;
 use tracing::debug;
@@ -63,7 +64,7 @@ impl Alerter {
         let now = Utc::now();
         let results_map = self.storage.db.get_results_batch(&submission.results)?;
 
-        let root_file = submission.files.first();
+        let root_file = self.select_primary_root_file(submission, &results_map);
         let root_sha = root_file
             .map(|f| f.sha256.to_ascii_lowercase())
             .unwrap_or_default();
@@ -112,19 +113,36 @@ impl Alerter {
         let mut detailed: BTreeMap<String, BTreeMap<(String, String), DetailedItem>> =
             BTreeMap::new();
 
-        let mut classification = submission.classification.clone();
+        let markings = &self.storage.markings;
+        let mut classification = if submission.classification.trim().is_empty() {
+            markings.unrestricted().to_string()
+        } else {
+            submission.classification.clone()
+        };
+        if let Some(ref info) = root_file_info {
+            classification = max_c12n_fail_closed(markings, &classification, &info.classification);
+        }
 
         for res in results_map.values() {
-            if let Ok(max_c) = self
-                .storage
-                .markings
-                .max_classification(&classification, &res.classification)
+            classification = max_c12n_fail_closed(markings, &classification, &res.classification);
+            if markings.enforce()
+                && !markings
+                    .document_dominates(&submission.classification, &res.classification)
+                    .unwrap_or(false)
             {
-                classification = max_c;
+                // Still inspect section classifications fail-closed so alert elevation is never
+                // bypassed, but never copy higher-classified intel into a lower-classified alert.
+                for sec in &res.sections {
+                    elevate_section_classification_recursive(markings, sec, &mut classification);
+                }
+                continue;
             }
             for sec in &res.sections {
                 collect_section_intel(
+                    markings,
+                    &submission.classification,
                     sec,
+                    &mut classification,
                     &mut ips,
                     &mut domains,
                     &mut uris,
@@ -163,25 +181,32 @@ impl Alerter {
             .psid
             .clone()
             .unwrap_or_else(|| submission.sid.clone());
-        // Prevent alert hijacking: only merge into an existing alert via `psid` if the
-        // submission has classification clearance for that alert; otherwise create a fresh alert.
+        // Prevent alert hijacking: only merge into an existing alert via `psid` if BOTH
+        // `submission.classification` dominates `prev.classification` (document-to-document
+        // lattice dominance) AND the active submitter's clearance can access `prev.classification`.
+        let submitter_c12n = self.resolve_submitter_classification(submission);
         let (alert_id, existing_alert) = match self.storage.db.get_alert(&candidate_alert_id)? {
-            Some(prev)
-                if candidate_alert_id != submission.sid
-                    && !self
-                        .storage
-                        .markings
-                        .is_accessible(&submission.classification, &prev.classification)
-                        .unwrap_or(false) =>
-            {
-                (submission.sid.clone(), None)
+            Some(prev) if candidate_alert_id != submission.sid => {
+                let can_merge = !markings.enforce()
+                    || (markings
+                        .document_dominates(&submission.classification, &prev.classification)
+                        .unwrap_or(false)
+                        && markings
+                            .is_accessible(&submitter_c12n, &prev.classification)
+                            .unwrap_or(false));
+                if can_merge {
+                    (candidate_alert_id, Some(prev))
+                } else {
+                    (submission.sid.clone(), None)
+                }
             }
             other => (candidate_alert_id, other),
         };
         let is_update = existing_alert.is_some();
 
         let expiry_ts = if self.config.alert_ttl_days > 0 {
-            Some(now + Duration::days(i64::from(self.config.alert_ttl_days)))
+            let clamped_days = i64::from(self.config.alert_ttl_days.min(3650));
+            Duration::try_days(clamped_days).and_then(|d| now.checked_add_signed(d))
         } else {
             None
         };
@@ -191,13 +216,8 @@ impl Alerter {
             prev.sid = submission.sid.clone();
             prev.reporting_ts = now;
             prev.expiry_ts = expiry_ts.or(prev.expiry_ts);
-            if let Ok(max_c) = self
-                .storage
-                .markings
-                .max_classification(&prev.classification, &classification)
-            {
-                prev.classification = max_c;
-            }
+            prev.classification =
+                max_c12n_fail_closed(markings, &prev.classification, &classification);
             prev.score = prev.score.max(submission.max_score);
             prev.verdict = Verdict::from_score(prev.score);
             prev.al.score = prev.score;
@@ -294,11 +314,131 @@ impl Alerter {
 
         Ok(final_alert)
     }
+
+    fn resolve_submitter_classification(&self, submission: &Submission) -> String {
+        let submitter = submission.params.submitter.trim();
+        if !submitter.is_empty() {
+            if let Ok(Some(user)) = self.storage.db.get_user(submitter) {
+                if user.is_active && !user.classification.trim().is_empty() {
+                    return user.classification;
+                }
+            }
+        }
+        self.storage.markings.unrestricted().to_string()
+    }
+
+    /// Select the root file in `submission.files` responsible for the highest score so
+    /// multi-file alerts accurately attribute `alert.file` to the malicious root file.
+    fn select_primary_root_file<'a>(
+        &self,
+        submission: &'a Submission,
+        results_map: &BTreeMap<String, AnalysisResult>,
+    ) -> Option<&'a SubmissionFile> {
+        if submission.files.len() <= 1 {
+            return submission.files.first();
+        }
+
+        // Build per-SHA scores from `submission.per_file_scores` (falling back to results_map).
+        let mut scores_by_sha: HashMap<String, i32> = HashMap::new();
+        if !submission.per_file_scores.is_empty() {
+            for (sha, score) in &submission.per_file_scores {
+                scores_by_sha.insert(sha.to_ascii_lowercase(), *score);
+            }
+        } else {
+            for res in results_map.values() {
+                let sha = res.sha256.to_ascii_lowercase();
+                let entry = scores_by_sha.entry(sha).or_insert(0);
+                *entry = entry.saturating_add(res.score);
+            }
+        }
+
+        // First check direct root file scores.
+        let mut best_root: Option<&SubmissionFile> = None;
+        let mut best_score = i32::MIN;
+        for f in &submission.files {
+            let sha = f.sha256.to_ascii_lowercase();
+            let score = scores_by_sha.get(&sha).copied().unwrap_or(0);
+            if score > best_score {
+                best_score = score;
+                best_root = Some(f);
+            }
+        }
+
+        // If a child file holds a higher score than any root file (e.g. malicious payload
+        // inside the second uploaded archive), trace parent edges back to its root file.
+        let top_file = scores_by_sha
+            .iter()
+            .max_by_key(|(_, &s)| s)
+            .map(|(sha, &s)| (sha.clone(), s));
+        if let Some((top_sha, top_score)) = top_file {
+            if top_score > best_score {
+                if let Ok(edges) = self.storage.db.get_submission_tree_edges(&submission.sid) {
+                    let mut parent_map: HashMap<String, String> = HashMap::new();
+                    for edge in edges {
+                        if let Some(p) = edge.parent_sha256 {
+                            parent_map
+                                .insert(edge.sha256.to_ascii_lowercase(), p.to_ascii_lowercase());
+                        }
+                    }
+                    let mut cur = top_sha;
+                    let mut visited = HashSet::new();
+                    while visited.insert(cur.clone()) {
+                        if let Some(root) = submission
+                            .files
+                            .iter()
+                            .find(|f| f.sha256.eq_ignore_ascii_case(&cur))
+                        {
+                            return Some(root);
+                        }
+                        if let Some(parent) = parent_map.get(&cur) {
+                            cur = parent.clone();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        best_root.or_else(|| submission.files.first())
+    }
+}
+
+fn max_c12n_fail_closed(markings: &ClassificationEngine, a: &str, b: &str) -> String {
+    let a_eff = if a.trim().is_empty() {
+        markings.unrestricted()
+    } else {
+        a
+    };
+    let b_eff = if b.trim().is_empty() {
+        markings.unrestricted()
+    } else {
+        b
+    };
+    markings
+        .max_classification(a_eff, b_eff)
+        .unwrap_or_else(|_| markings.restricted().to_string())
+}
+
+fn elevate_section_classification_recursive(
+    markings: &ClassificationEngine,
+    sec: &ResultSection,
+    classification: &mut String,
+) {
+    if !sec.classification.trim().is_empty() {
+        *classification = max_c12n_fail_closed(markings, classification, &sec.classification);
+    }
+    for sub in &sec.subsections {
+        elevate_section_classification_recursive(markings, sub, classification);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_section_intel(
+    markings: &ClassificationEngine,
+    submission_c12n: &str,
     sec: &ResultSection,
+    alert_classification: &mut String,
     ips: &mut BTreeSet<String>,
     domains: &mut BTreeSet<String>,
     uris: &mut BTreeSet<String>,
@@ -311,6 +451,21 @@ fn collect_section_intel(
     heuristics: &mut BTreeSet<String>,
     detailed: &mut BTreeMap<String, BTreeMap<(String, String), DetailedItem>>,
 ) {
+    if !sec.classification.trim().is_empty() {
+        *alert_classification =
+            max_c12n_fail_closed(markings, alert_classification, &sec.classification);
+        if markings.enforce()
+            && !markings
+                .document_dominates(submission_c12n, &sec.classification)
+                .unwrap_or(false)
+        {
+            for sub in &sec.subsections {
+                elevate_section_classification_recursive(markings, sub, alert_classification);
+            }
+            return;
+        }
+    }
+
     let sec_score = sec.heuristic.as_ref().map(|h| h.score).unwrap_or(0);
     let sec_verdict = Verdict::from_score(sec_score);
 
@@ -404,7 +559,10 @@ fn collect_section_intel(
 
     for sub in &sec.subsections {
         collect_section_intel(
+            markings,
+            submission_c12n,
             sub,
+            alert_classification,
             ips,
             domains,
             uris,

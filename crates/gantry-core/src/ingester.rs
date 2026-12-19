@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,51 @@ use crate::registry::{ExternalTaskQueue, ServiceRegistry};
 use crate::sinks::{SinkHandle, SinkManager};
 use crate::workflow::WorkflowEngine;
 
+/// RAII guard tracking a reserved slot in `GantryEngine::active_submissions` so early errors,
+/// cancellations, or panics can never leak queued-submission capacity.
+pub(crate) struct SubmissionSlotGuard {
+    counter: Arc<AtomicUsize>,
+    released: bool,
+}
+
+impl SubmissionSlotGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        Self {
+            counter,
+            released: false,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for SubmissionSlotGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct InflightTaskCleanup {
+    sid: String,
+    active_counter: Arc<AtomicUsize>,
+    waiters: Arc<DashMap<String, Arc<Notify>>>,
+    cancellations: Arc<DashMap<String, Arc<AtomicBool>>>,
+    waiter: Arc<Notify>,
+}
+
+impl Drop for InflightTaskCleanup {
+    fn drop(&mut self) {
+        self.active_counter.fetch_sub(1, Ordering::AcqRel);
+        self.cancellations.remove(&self.sid);
+        self.waiters.remove(&self.sid);
+        self.waiter.notify_waiters();
+    }
+}
+
 /// Central Gantry async orchestration engine unifying submission ingestion,
 /// multi-stage DAG dispatching, native & external services, alerting, workflows,
 /// and periodic housekeeping.
@@ -43,6 +88,7 @@ pub struct GantryEngine {
     started_at: Instant,
     active_submissions: Arc<AtomicUsize>,
     inflight_waiters: Arc<DashMap<String, Arc<Notify>>>,
+    inflight_cancellations: Arc<DashMap<String, Arc<AtomicBool>>>,
     submission_semaphore: Arc<Semaphore>,
     housekeeping: Arc<Mutex<Option<HousekeepingHandle>>>,
     sinks: Arc<SinkManager>,
@@ -81,6 +127,7 @@ impl GantryEngine {
             started_at: Instant::now(),
             active_submissions: Arc::new(AtomicUsize::new(0)),
             inflight_waiters: Arc::new(DashMap::new()),
+            inflight_cancellations: Arc::new(DashMap::new()),
             submission_semaphore,
             housekeeping: Arc::new(Mutex::new(None)),
             sinks,
@@ -222,6 +269,63 @@ impl GantryEngine {
         self.started_at.elapsed().as_secs()
     }
 
+    /// Maximum bounded backlog of queued + running submissions before new requests are rejected.
+    pub fn max_queued_submissions(&self) -> usize {
+        self.config
+            .max_concurrent_submissions
+            .max(1)
+            .saturating_mul(4)
+            .max(64)
+    }
+
+    pub(crate) fn submission_semaphore(&self) -> &Arc<Semaphore> {
+        &self.submission_semaphore
+    }
+
+    pub(crate) fn try_reserve_submission_slot(&self) -> CoreResult<SubmissionSlotGuard> {
+        let cap = self.max_queued_submissions();
+        let mut current = self.active_submissions.load(Ordering::Acquire);
+        loop {
+            if current >= cap {
+                return Err(CoreError::Service(format!(
+                    "submission queue is full ({current}/{cap}); retry later"
+                )));
+            }
+            match self.active_submissions.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(SubmissionSlotGuard::new(self.active_submissions.clone())),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Signal cancellation for an in-flight submission so its dispatcher task aborts cleanly
+    /// without committing a finalized row, creating alerts, or publishing `SubmissionCompleted`.
+    pub fn cancel_submission(&self, sid: &str) -> bool {
+        let cancelled = if let Some(flag) = self.inflight_cancellations.get(sid) {
+            flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        };
+        if let Some(waiter) = self.inflight_waiters.get(sid) {
+            waiter.notify_waiters();
+        }
+        cancelled
+    }
+
+    /// Cancel any in-flight dispatch task for `sid` and delete the submission (and alert) from SQLite.
+    pub fn delete_submission(&self, sid: &str) -> CoreResult<bool> {
+        self.cancel_submission(sid);
+        let deleted = self.storage.db.delete_submission(sid)?;
+        let _ = self.storage.db.delete_alert(sid);
+        Ok(deleted)
+    }
+
     // =========================================================================
     // Ingester & Submission Entry Points
     // =========================================================================
@@ -293,6 +397,9 @@ impl GantryEngine {
             ));
         }
 
+        // Enforce bounded queued submission backlog before persisting blobs or spawning tasks.
+        let slot_guard = self.try_reserve_submission_slot()?;
+
         let username = username.into();
         if !username.trim().is_empty() {
             params.submitter = username;
@@ -305,8 +412,10 @@ impl GantryEngine {
         let expiry_ts = compute_expiry_ts(params.ttl, self.config.default_submission_ttl_days, now);
 
         let mut submission_files = Vec::with_capacity(files.len());
-        let mut prefetched_blobs: HashMap<String, Arc<Vec<u8>>> =
-            HashMap::with_capacity(files.len());
+        let mut prefetched_blobs: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
+        let mut prefetched_total_bytes: usize = 0;
+        const MAX_PREFETCH_SINGLE_FILE: usize = 256 * 1024;
+        const MAX_PREFETCH_SUBMISSION_TOTAL: usize = 1024 * 1024;
         for (raw_name, bytes) in files {
             let size = bytes.len() as u64;
             if !params.ignore_size && size > self.config.max_file_size {
@@ -325,14 +434,32 @@ impl GantryEngine {
             let ident = identify_bytes_with_name(&bytes, Some(&filename));
             let sha256 = ident.sha256.to_ascii_lowercase();
 
-            if let Err(err) = self.storage.filestore.put(&sha256, &bytes).await {
-                tracing::warn!(
-                    error = %err,
-                    sha256 = %sha256,
-                    "filestore.put failed during submission; proceeding with in-memory blob"
-                );
+            // Persist blob to filestore. Drop large in-memory buffers immediately on success so
+            // queued submissions waiting on `submission_semaphore` never pin 100 MiB buffers in
+            // RAM, while retaining small freshly-ingested buffers (<= 256 KiB, capped at 1 MiB
+            // per submission and evicted on first analysis) to avoid redundant disk reads and host
+            // AV EPERM races on freshly written malware samples (e.g. EICAR).
+            match self.storage.filestore.put(&sha256, &bytes).await {
+                Ok(()) => {
+                    if bytes.len() <= MAX_PREFETCH_SINGLE_FILE
+                        && prefetched_total_bytes.saturating_add(bytes.len())
+                            <= MAX_PREFETCH_SUBMISSION_TOTAL
+                    {
+                        prefetched_total_bytes = prefetched_total_bytes.saturating_add(bytes.len());
+                        prefetched_blobs.insert(sha256.clone(), Arc::new(bytes));
+                    } else {
+                        drop(bytes);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        sha256 = %sha256,
+                        "filestore.put failed during submission; proceeding with in-memory blob fallback"
+                    );
+                    prefetched_blobs.insert(sha256.clone(), Arc::new(bytes));
+                }
             }
-            prefetched_blobs.insert(sha256.clone(), Arc::new(bytes));
 
             let file_info = file_info_from_ident(ident, &normalized_c12n, expiry_ts, false, now);
             self.storage
@@ -360,6 +487,7 @@ impl GantryEngine {
             now,
             expiry_ts,
             prefetched_blobs,
+            slot_guard,
         )?;
         Ok(submission)
     }
@@ -378,50 +506,78 @@ impl GantryEngine {
             )));
         }
 
-        let Some(bytes) = self.storage.filestore.get(&sha_lower).await? else {
-            return Err(CoreError::NotFound(format!(
-                "file blob for sha256 '{sha_lower}' not found in filestore"
-            )));
-        };
-
-        let Some(existing_file) = self.storage.db.get_file(&sha_lower)? else {
-            return Err(CoreError::NotFound(format!(
-                "file metadata for sha256 '{sha_lower}' not found"
-            )));
-        };
-        let default_name = sha_lower.clone();
+        // Reserve a bounded submission slot up front.
+        let slot_guard = self.try_reserve_submission_slot()?;
 
         let username = username.into();
-        if !username.trim().is_empty() {
+        let trimmed_user = username.trim();
+        if !trimmed_user.is_empty() {
             params.submitter = username.clone();
         }
 
-        // Enforce classification clearance against the existing file record so a
-        // lower-clearance caller can never access or downgrade a higher-classified blob via hash.
-        if !username.trim().is_empty() {
-            if let Ok(Some(caller)) = self.storage.db.get_user(&username) {
-                if !caller.classification.is_empty()
-                    && !self
-                        .storage
-                        .markings
-                        .is_accessible(&caller.classification, &existing_file.classification)
-                        .unwrap_or(false)
-                {
-                    return Err(CoreError::ClassificationDenied(format!(
-                        "user '{}' lacks clearance for file '{}'",
-                        username, sha_lower
-                    )));
+        // Resolve caller clearance strictly (propagate DB errors; deny inactive or empty-clearance
+        // users; fail closed to unrestricted clearance if user row is absent).
+        let caller_c12n: Option<String> = if trimmed_user.is_empty() {
+            Some(self.storage.markings.unrestricted().to_string())
+        } else {
+            match self.storage.db.get_user(trimmed_user)? {
+                Some(caller) => {
+                    if !caller.is_active || caller.classification.trim().is_empty() {
+                        None
+                    } else {
+                        Some(caller.classification)
+                    }
                 }
+                None => Some(self.storage.markings.unrestricted().to_string()),
+            }
+        };
+
+        let uniform_not_found = || CoreError::NotFound(format!("file '{sha_lower}' not found"));
+
+        if !self.storage.filestore.exists(&sha_lower).await? {
+            return Err(uniform_not_found());
+        }
+
+        let Some(existing_file) = self.storage.db.get_file(&sha_lower)? else {
+            return Err(uniform_not_found());
+        };
+
+        // Enforce classification clearance against the existing file record using a uniform
+        // NotFound error so lower-clearance callers cannot probe whether a higher-classified
+        // SHA-256 exists in Gantry.
+        if self.storage.markings.enforce() {
+            let can_access = caller_c12n.as_deref().is_some_and(|c| {
+                self.storage
+                    .markings
+                    .is_accessible(c, &existing_file.classification)
+                    .unwrap_or(false)
+            });
+            if !can_access {
+                return Err(uniform_not_found());
             }
         }
 
+        let default_name = sha_lower.clone();
+
         let requested_c12n = self.normalize_submission_classification(&params.classification)?;
-        // Never allow hash-only resubmission to downgrade an existing file's classification.
+        // Never allow hash-only resubmission to downgrade an existing file's classification;
+        // fail closed to restricted() on disjoint/incompatible markings.
         let effective_c12n = self
             .storage
             .markings
             .max_classification(&existing_file.classification, &requested_c12n)
-            .unwrap_or_else(|_| existing_file.classification.clone());
+            .unwrap_or_else(|_| self.storage.markings.restricted().to_string());
+        if self.storage.markings.enforce() {
+            let can_access_eff = caller_c12n.as_deref().is_some_and(|c| {
+                self.storage
+                    .markings
+                    .is_accessible(c, &effective_c12n)
+                    .unwrap_or(false)
+            });
+            if !can_access_eff {
+                return Err(uniform_not_found());
+            }
+        }
         params.classification = effective_c12n.clone();
 
         let now = Utc::now();
@@ -446,24 +602,116 @@ impl GantryEngine {
             size: saved.size,
         }];
 
-        let mut prefetched = HashMap::new();
-        prefetched.insert(saved.sha256, Arc::new(bytes));
+        // Blob already resides in filestore; avoid pinning it in RAM while waiting on semaphore.
         let (submission, _rx) = self.create_and_spawn_submission(
             submission_files,
             params,
             BTreeMap::new(),
             now,
             expiry_ts,
-            prefetched,
+            HashMap::new(),
+            slot_guard,
         )?;
         Ok(submission)
     }
 
     /// Re-submit the root file(s) of an existing submission `sid`, linking `psid = Some(sid)`.
+    ///
+    /// Automatically looks up the caller's user record to sanitize privileged `SubmissionParams`
+    /// (`service_spec`, `ignore_size`, `groups`, resource bounds) for non-admin callers.
     pub async fn resubmit(&self, sid: &str, username: impl Into<String>) -> CoreResult<Submission> {
+        let user = username.into();
+        let trimmed = user.trim();
+        let (is_admin, user_groups, caller_c12n) = if trimmed.is_empty() {
+            (
+                false,
+                Vec::new(),
+                Some(self.storage.markings.unrestricted().to_string()),
+            )
+        } else {
+            match self.storage.db.get_user(trimmed)? {
+                Some(u) => {
+                    if !u.is_active {
+                        return Err(CoreError::ClassificationDenied(format!(
+                            "user '{trimmed}' is inactive"
+                        )));
+                    }
+                    let c12n = if u.classification.trim().is_empty() {
+                        None
+                    } else {
+                        Some(u.classification)
+                    };
+                    (u.is_admin, u.groups, c12n)
+                }
+                None => (
+                    false,
+                    Vec::new(),
+                    Some(self.storage.markings.unrestricted().to_string()),
+                ),
+            }
+        };
+
+        self.resubmit_inner(sid, user, is_admin, user_groups, caller_c12n)
+            .await
+    }
+
+    /// Re-submit the root file(s) of an existing submission `sid` with explicit caller
+    /// authorization flags (`is_admin` and `user_groups`), sanitizing cloned `SubmissionParams`
+    /// so non-admin callers can never replay admin `service_spec`, `ignore_size`, or `groups`.
+    pub async fn resubmit_as(
+        &self,
+        sid: &str,
+        username: impl Into<String>,
+        is_admin: bool,
+        user_groups: Vec<String>,
+    ) -> CoreResult<Submission> {
+        let user = username.into();
+        let trimmed = user.trim();
+        let caller_c12n = if trimmed.is_empty() {
+            Some(self.storage.markings.unrestricted().to_string())
+        } else {
+            match self.storage.db.get_user(trimmed)? {
+                Some(u) => {
+                    if !u.is_active || u.classification.trim().is_empty() {
+                        None
+                    } else {
+                        Some(u.classification)
+                    }
+                }
+                None => Some(self.storage.markings.unrestricted().to_string()),
+            }
+        };
+        self.resubmit_inner(sid, user, is_admin, user_groups, caller_c12n)
+            .await
+    }
+
+    async fn resubmit_inner(
+        &self,
+        sid: &str,
+        user: String,
+        is_admin: bool,
+        user_groups: Vec<String>,
+        caller_c12n: Option<String>,
+    ) -> CoreResult<Submission> {
+        let slot_guard = self.try_reserve_submission_slot()?;
+
         let Some(orig) = self.storage.db.get_submission(sid)? else {
             return Err(CoreError::NotFound(format!("submission '{sid}' not found")));
         };
+        if self.storage.markings.enforce() {
+            let can_access = caller_c12n.as_deref().is_some_and(|c| {
+                self.storage
+                    .markings
+                    .is_accessible(c, &orig.classification)
+                    .unwrap_or(false)
+            });
+            if !can_access {
+                return Err(CoreError::ClassificationDenied(format!(
+                    "user '{}' lacks clearance for submission '{sid}'",
+                    user
+                )));
+            }
+        }
         if orig.files.is_empty() {
             return Err(CoreError::InvalidInput(format!(
                 "submission '{sid}' has no root files to resubmit"
@@ -481,12 +729,28 @@ impl GantryEngine {
         }
 
         let mut params = orig.params.clone();
-        let user = username.into();
         if !user.trim().is_empty() {
             params.submitter = user;
         }
         params.psid = Some(orig.sid.clone());
-        params.classification = self.normalize_submission_classification(&params.classification)?;
+        // Sanitize cloned params for the resubmitting caller so non-admin callers cannot
+        // replay privileged admin `service_spec`, `ignore_size`, `groups`, or unbounded limits.
+        params.groups = user_groups;
+        params.max_depth = params.max_depth.clamp(1, 10);
+        params.max_extracted = params.max_extracted.clamp(1, 500);
+        params.max_supplementary = params.max_supplementary.clamp(1, 500);
+        params.ttl = params.ttl.min(3650);
+        if !is_admin {
+            params.service_spec.clear();
+            params.ignore_size = false;
+        }
+
+        let norm_param_c12n = self.normalize_submission_classification(&params.classification)?;
+        params.classification = self
+            .storage
+            .markings
+            .max_classification(&orig.classification, &norm_param_c12n)
+            .unwrap_or_else(|_| self.storage.markings.restricted().to_string());
 
         let now = Utc::now();
         let expiry_ts = compute_expiry_ts(params.ttl, self.config.default_submission_ttl_days, now);
@@ -498,6 +762,7 @@ impl GantryEngine {
             now,
             expiry_ts,
             HashMap::new(),
+            slot_guard,
         )?;
         Ok(submission)
     }
@@ -560,7 +825,7 @@ impl GantryEngine {
         }
     }
 
-    fn normalize_submission_classification(&self, raw: &str) -> CoreResult<String> {
+    pub(crate) fn normalize_submission_classification(&self, raw: &str) -> CoreResult<String> {
         let trimmed = raw.trim();
         let candidate = if trimmed.is_empty() {
             self.storage.markings.unrestricted()
@@ -573,6 +838,7 @@ impl GantryEngine {
             .normalize_classification(candidate, true)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_and_spawn_submission(
         &self,
         files: Vec<SubmissionFile>,
@@ -581,6 +847,7 @@ impl GantryEngine {
         now: chrono::DateTime<Utc>,
         expiry_ts: Option<chrono::DateTime<Utc>>,
         prefetched_blobs: HashMap<String, Arc<Vec<u8>>>,
+        slot_guard: SubmissionSlotGuard,
     ) -> CoreResult<(Submission, broadcast::Receiver<SubmissionEvent>)> {
         let sid = generate_sid();
         let submission = Submission {
@@ -590,6 +857,7 @@ impl GantryEngine {
             file_count: files.len() as u32,
             files: files.clone(),
             max_score: 0,
+            per_file_scores: BTreeMap::new(),
             verdict: Verdict::Info,
             verdict_votes: SubmissionVerdictVotes::default(),
             error_count: 0,
@@ -632,47 +900,69 @@ impl GantryEngine {
             .publish_submission(&sid, SubmissionEvent::Start { sid: sid.clone() });
 
         let waiter = Arc::new(Notify::new());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         self.inflight_waiters.insert(sid.clone(), waiter.clone());
-        self.active_submissions.fetch_add(1, Ordering::Relaxed);
+        self.inflight_cancellations
+            .insert(sid.clone(), cancel_flag.clone());
+
+        // Transfer ownership of the reserved `active_submissions` slot to the spawned task's
+        // RAII cleanup guard.
+        slot_guard.disarm();
 
         let dispatcher = self.dispatcher.clone();
         let db = self.storage.db.clone();
         let events = self.storage.events.clone();
         let active_counter = self.active_submissions.clone();
         let waiters = self.inflight_waiters.clone();
+        let cancellations = self.inflight_cancellations.clone();
         let sem = self.submission_semaphore.clone();
         let sub_for_task = submission.clone();
 
         tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await.ok();
             let sid_task = sub_for_task.sid.clone();
+            let _cleanup = InflightTaskCleanup {
+                sid: sid_task.clone(),
+                active_counter,
+                waiters,
+                cancellations,
+                waiter,
+            };
+
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let _permit = sem.acquire_owned().await.ok();
+            if cancel_flag.load(Ordering::Acquire) {
+                return;
+            }
+
             let result = dispatcher
-                .dispatch_submission_with_blobs(sub_for_task.clone(), prefetched_blobs)
+                .dispatch_submission_with_cancel(
+                    sub_for_task.clone(),
+                    prefetched_blobs,
+                    Some(cancel_flag.clone()),
+                )
                 .await;
 
             if let Err(err) = result {
                 error!(sid = %sid_task, error = %err, "fatal error while dispatching submission");
-                let mut failed = db
-                    .get_submission(&sid_task)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(sub_for_task);
-                failed.state = SubmissionState::Error;
-                failed.times.completed = Some(Utc::now());
-                let _ = db.put_submission(&failed);
-                events.publish_submission(
-                    &sid_task,
-                    SubmissionEvent::Completed {
-                        sid: sid_task.clone(),
-                        submission: Box::new(failed.clone()),
-                    },
-                );
-                events.publish_live(LiveEvent::SubmissionCompleted(Box::new(failed)));
+                if !cancel_flag.load(Ordering::Acquire) {
+                    if let Ok(Some(mut failed)) = db.get_submission(&sid_task) {
+                        failed.state = SubmissionState::Error;
+                        failed.times.completed = Some(Utc::now());
+                        if db.update_submission_if_exists(&failed).unwrap_or(false) {
+                            events.publish_submission(
+                                &sid_task,
+                                SubmissionEvent::Completed {
+                                    sid: sid_task.clone(),
+                                    submission: Box::new(failed.clone()),
+                                },
+                            );
+                            events.publish_live(LiveEvent::SubmissionCompleted(Box::new(failed)));
+                        }
+                    }
+                }
             }
-
-            active_counter.fetch_sub(1, Ordering::Relaxed);
-            waiters.remove(&sid_task);
-            waiter.notify_waiters();
         });
 
         Ok((submission, rx))

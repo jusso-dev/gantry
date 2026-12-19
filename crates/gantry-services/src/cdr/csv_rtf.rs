@@ -32,14 +32,17 @@ const DANGEROUS_RTF_DESTINATIONS: &[&str] = &[
     "template",
     "oleclsid",
     "linkval",
+    "hyperlink",
 ];
 
-/// Standalone raw RTF control words stripped if encountered outside a stripped destination group.
+/// Standalone raw RTF control words stripped if encountered outside a stripped destination group
+/// (includes every entry of `DANGEROUS_RTF_DESTINATIONS` so root-group placement cannot bypass stripping).
 const DANGEROUS_RTF_CONTROL_WORDS: &[&str] = &[
     "dde",
     "ddeauto",
     "include",
     "import",
+    "object",
     "objdata",
     "objclass",
     "objocx",
@@ -48,7 +51,22 @@ const DANGEROUS_RTF_CONTROL_WORDS: &[&str] = &[
     "objautlink",
     "objlink",
     "objemb",
+    "objicemb",
+    "objpub",
+    "objsub",
+    "field",
     "fldinst",
+    "datafield",
+    "formfield",
+    "datastore",
+    "themedata",
+    "colorschememapping",
+    "xmlnstbl",
+    "mmathpr",
+    "template",
+    "oleclsid",
+    "linkval",
+    "hyperlink",
     "bin",
 ];
 
@@ -57,8 +75,12 @@ const DANGEROUS_RTF_CONTROL_WORDS: &[&str] = &[
 // ============================================================================
 
 /// Detect whether the input should be routed through the CSV CDR sanitizer.
+///
+/// NOTE: Does NOT reject inputs containing NUL bytes (`0x00`) when file_type or extension
+/// identifies CSV/TSV so UTF-16 and NUL-padded CSVs enter `protect_csv` and are decoded/sanitized
+/// or rejected fail-closed rather than passing through as `Unsupported`.
 pub(crate) fn looks_like_csv(bytes: &[u8], file_type: &str, lower_name: &str) -> bool {
-    if bytes.is_empty() || bytes.contains(&0) {
+    if bytes.is_empty() {
         return false;
     }
     // Reject obvious binary/container signatures even if renamed to .csv
@@ -66,7 +88,7 @@ pub(crate) fn looks_like_csv(bytes: &[u8], file_type: &str, lower_name: &str) ->
         || bytes.starts_with(b"%PDF-")
         || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
-        || bytes.starts_with(b"{\\rtf")
+        || looks_like_rtf(bytes)
     {
         return false;
     }
@@ -126,23 +148,200 @@ fn is_plain_signed_number(trimmed: &str) -> bool {
     i == bytes.len()
 }
 
-/// Detect spreadsheet formula / DDE injection triggers (`=`, `+`, `-`, `@`, `\t`, `\r`)
-/// while allowing benign signed numbers such as `-123.45` or `+42`.
+/// Detect spreadsheet formula / DDE injection triggers (`=`, `+`, `-`, `@`, `|`, `\t`, `\r`, `\n`,
+/// ASCII control characters, Unicode whitespace, or BOMs preceding triggers) while allowing
+/// benign signed numbers such as `-123.45` or `+42`.
 fn is_dangerous_csv_cell(val: &str) -> bool {
     let Some(raw_first) = val.chars().next() else {
         return false;
     };
-    if matches!(raw_first, '\t' | '\r' | '=' | '@') {
+    if matches!(raw_first, '\t' | '\r' | '\n' | '=' | '@' | '|')
+        || raw_first.is_control()
+        || raw_first == '\u{FEFF}'
+    {
         return true;
     }
-    let trimmed_spaces = val.trim_start_matches(' ');
-    let Some(first) = trimmed_spaces.chars().next() else {
+    let trimmed =
+        val.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}');
+    let Some(first) = trimmed.chars().next() else {
         return false;
     };
     match first {
-        '=' | '@' | '\t' | '\r' => true,
-        '+' | '-' => !is_plain_signed_number(trimmed_spaces.trim_end_matches(' ')),
+        '=' | '@' | '|' | '\t' | '\r' | '\n' => true,
+        '+' | '-' => {
+            let num_trimmed = trimmed
+                .trim_end_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}');
+            !is_plain_signed_number(num_trimmed)
+        }
         _ => false,
+    }
+}
+
+/// Decode UTF-16LE or UTF-16BE bytes into a UTF-8 `String`, failing closed on odd byte lengths
+/// or unpaired UTF-16 surrogates.
+fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> Result<String, &'static str> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("odd byte length in UTF-16 CSV input");
+    }
+    let units = bytes.as_chunks::<2>().0.iter().map(|c| {
+        if little_endian {
+            u16::from_le_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], c[1]])
+        }
+    });
+    let mut out = String::with_capacity(bytes.len() / 2);
+    for ch in char::decode_utf16(units) {
+        match ch {
+            Ok(c) => out.push(c),
+            Err(_) => return Err("invalid UTF-16 surrogate sequence in CSV input"),
+        }
+    }
+    Ok(out)
+}
+
+/// Detect BOM-less UTF-16LE/BE text by checking whether NUL bytes dominate one byte parity
+/// while the opposite parity contains ASCII characters.
+fn detect_bomless_utf16(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) || !bytes.contains(&0) {
+        return None;
+    }
+    let sample_len = bytes.len().min(512) & !1;
+    let pairs = sample_len / 2;
+    let mut even_nul = 0usize;
+    let mut odd_nul = 0usize;
+    for chunk in bytes[..sample_len].as_chunks::<2>().0 {
+        if chunk[0] == 0 {
+            even_nul += 1;
+        }
+        if chunk[1] == 0 {
+            odd_nul += 1;
+        }
+    }
+    if odd_nul * 4 >= pairs * 3 && even_nul * 4 < pairs {
+        Some(true) // UTF-16LE
+    } else if even_nul * 4 >= pairs * 3 && odd_nul * 4 < pairs {
+        Some(false) // UTF-16BE
+    } else {
+        None
+    }
+}
+
+/// Decode CSV bytes supporting UTF-8 (with/without BOM), UTF-16LE/BE (with/without BOM),
+/// and stripping embedded NUL bytes. Returns `(decoded_text, had_utf8_bom, encoding_normalized, nul_stripped)`.
+fn decode_csv_input(bytes: &[u8]) -> Result<(String, bool, bool, usize), &'static str> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let mut s = decode_utf16_bytes(&bytes[2..], true)?;
+        let nul_count = s.matches('\0').count();
+        if nul_count > 0 {
+            s = s.replace('\0', "");
+        }
+        return Ok((s, false, true, nul_count));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let mut s = decode_utf16_bytes(&bytes[2..], false)?;
+        let nul_count = s.matches('\0').count();
+        if nul_count > 0 {
+            s = s.replace('\0', "");
+        }
+        return Ok((s, false, true, nul_count));
+    }
+    if let Some(little_endian) = detect_bomless_utf16(bytes) {
+        let mut s = decode_utf16_bytes(bytes, little_endian)?;
+        let nul_count = s.matches('\0').count();
+        if nul_count > 0 {
+            s = s.replace('\0', "");
+        }
+        return Ok((s, false, true, nul_count));
+    }
+
+    let (had_bom, text_bytes) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (true, &bytes[3..])
+    } else {
+        (false, bytes)
+    };
+
+    if text_bytes.contains(&0) {
+        let stripped: Vec<u8> = text_bytes.iter().copied().filter(|&b| b != 0).collect();
+        let nul_count = text_bytes.len() - stripped.len();
+        let s =
+            String::from_utf8(stripped).map_err(|_| "invalid UTF-8 byte sequences in CSV input")?;
+        return Ok((s, had_bom, false, nul_count));
+    }
+
+    let s =
+        std::str::from_utf8(text_bytes).map_err(|_| "invalid UTF-8 byte sequences in CSV input")?;
+    Ok((s.to_string(), had_bom, false, 0))
+}
+
+/// Inspect the first line of CSV text for an Excel `sep=<char>` delimiter directive
+/// (e.g. `sep=;`, `"sep=;"`, `SEP=\t`).
+/// Returns `Ok(Some((delimiter_byte, rest_of_text)))`, `Ok(None)`, or `Err(reason)` if malformed.
+fn parse_excel_sep_directive(text: &str) -> Result<Option<(u8, &str)>, &'static str> {
+    let (first_line, rest) = match text.find('\n') {
+        Some(nl) => {
+            let line = text[..nl].strip_suffix('\r').unwrap_or(&text[..nl]);
+            (line, &text[nl + 1..])
+        }
+        None => {
+            let line = text.strip_suffix('\r').unwrap_or(text);
+            (line, "")
+        }
+    };
+    let trimmed = first_line
+        .trim_start_matches('\u{FEFF}')
+        .trim_matches(|c: char| c == ' ');
+    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if unquoted.len() >= 4 && unquoted[..4].eq_ignore_ascii_case("sep=") {
+        let delim_part = &unquoted[4..];
+        let b = delim_part.as_bytes();
+        if b.len() == 1 && !matches!(b[0], b'"' | b'\r' | b'\n' | 0) {
+            return Ok(Some((b[0], rest)));
+        }
+        return Err("invalid Excel sep= delimiter directive in CSV input");
+    }
+    Ok(None)
+}
+
+/// Detect alternate single-byte delimiters (`;`, `\t`, `|`) in `.csv` files when `,` is absent
+/// from the first non-empty line outside quotes.
+fn detect_csv_delimiter(text: &str, is_tsv: bool) -> u8 {
+    if is_tsv {
+        return b'\t';
+    }
+    let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut in_quotes = false;
+    let mut comma_count = 0usize;
+    let mut semi_count = 0usize;
+    let mut tab_count = 0usize;
+    let mut pipe_count = 0usize;
+    for &b in first_line.as_bytes() {
+        if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes {
+            match b {
+                b',' => comma_count += 1,
+                b';' => semi_count += 1,
+                b'\t' => tab_count += 1,
+                b'|' => pipe_count += 1,
+                _ => {}
+            }
+        }
+    }
+    if comma_count > 0 {
+        b','
+    } else if semi_count > 0 {
+        b';'
+    } else if tab_count > 0 {
+        b'\t'
+    } else if pipe_count > 0 {
+        b'|'
+    } else {
+        b','
     }
 }
 
@@ -340,54 +539,157 @@ pub(crate) fn protect_csv(
     let mut collector = ReportCollector::new();
     let lower_name = safe_name.to_ascii_lowercase();
     let is_tsv = lower_name.ends_with(".tsv") || file_type == "text/tab-separated-values";
-    let delimiter = if is_tsv { b'\t' } else { b',' };
+    let output_delimiter = if is_tsv { b'\t' } else { b',' };
     let mime = if is_tsv {
         "text/tab-separated-values".to_string()
     } else {
         "text/csv".to_string()
     };
 
-    let (had_bom, text_bytes) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        (true, &bytes[3..])
-    } else {
-        (false, bytes)
+    let (decoded_text, had_bom, encoding_normalized, nul_stripped) = match decode_csv_input(bytes) {
+        Ok(v) => v,
+        Err(reason) => {
+            collector.record_issue(
+                6005,
+                "CSV-MALFORMED",
+                "csv.formula_injection",
+                safe_name,
+                format!("Rejected CSV input: {reason}"),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "csv-cdr",
+                    file_type,
+                    filename,
+                    safe_name.to_string(),
+                    mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "extension / metadata",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
     };
 
-    let Ok(text) = std::str::from_utf8(text_bytes) else {
-        collector.record_issue(
+    if encoding_normalized {
+        collector.record_remedy(
             6005,
-            "CSV-MALFORMED",
+            "CSV-ENCODING",
             "csv.formula_injection",
             safe_name,
-            "Rejected CSV input containing invalid UTF-8 byte sequences",
-            "high",
-            ProcessingResultCode::Rejected,
+            "Transcoded UTF-16 CSV input to canonical UTF-8 for formula inspection",
+            "medium",
         );
-        return (
-            collector.into_report(
-                CdrOutcome::Disallowed,
-                policy,
-                "csv-cdr",
-                file_type,
-                filename,
-                safe_name.to_string(),
-                mime,
-                bytes.len(),
-                0,
-                original_sha256,
-                String::new(),
-                "extension / metadata",
-                started,
-                Vec::new(),
+    }
+    if nul_stripped > 0 {
+        collector.record_remedy(
+            6005,
+            "CSV-NUL",
+            "csv.formula_injection",
+            safe_name,
+            format!("Stripped {nul_stripped} embedded NUL byte(s) from CSV input"),
+            "medium",
+        );
+    }
+
+    let (parse_delimiter, text, stripped_sep) = match parse_excel_sep_directive(&decoded_text) {
+        Ok(Some((sep_delim, rest))) => {
+            let action = policy.ooxml.dde_connections;
+            let strip = collector.apply(
+                action,
+                6005,
+                "CSV-FORMULA",
+                "csv.formula_injection",
+                format!("{safe_name} (R1)"),
+                format!(
+                    "Stripped Excel 'sep={}' delimiter directive and normalized CSV delimiter",
+                    sep_delim as char
+                ),
+                "high",
+            );
+            if collector.disallowed {
+                return (
+                    collector.into_report(
+                        CdrOutcome::Disallowed,
+                        policy,
+                        "csv-cdr",
+                        file_type,
+                        filename,
+                        safe_name.to_string(),
+                        mime,
+                        bytes.len(),
+                        0,
+                        original_sha256,
+                        String::new(),
+                        "extension / metadata",
+                        started,
+                        Vec::new(),
+                        None,
+                    ),
+                    None,
+                );
+            }
+            if strip {
+                (sep_delim, rest, true)
+            } else {
+                (sep_delim, decoded_text.as_str(), false)
+            }
+        }
+        Ok(None) => {
+            let detected = detect_csv_delimiter(&decoded_text, is_tsv);
+            (detected, decoded_text.as_str(), false)
+        }
+        Err(reason) => {
+            collector.record_issue(
+                6005,
+                "CSV-MALFORMED",
+                "csv.formula_injection",
+                safe_name,
+                format!("Rejected malformed CSV document: {reason}"),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "csv-cdr",
+                    file_type,
+                    filename,
+                    safe_name.to_string(),
+                    mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "extension / metadata",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
                 None,
-            ),
-            None,
-        );
+            );
+        }
+    };
+    let final_delimiter = if stripped_sep {
+        output_delimiter
+    } else {
+        parse_delimiter
     };
 
     let (mut records, line_ending, trailing_newline) = match parse_csv_records(
         text,
-        delimiter,
+        parse_delimiter,
         policy.sys.max_object_count,
         started,
         policy,
@@ -498,7 +800,9 @@ pub(crate) fn protect_csv(
     let mut dangerous_cells: Vec<(usize, usize)> = Vec::new();
     for (r_idx, row) in records.iter().enumerate() {
         for (c_idx, cell) in row.iter().enumerate() {
-            if is_dangerous_csv_cell(&cell.value) {
+            let is_sylk_header =
+                r_idx == 0 && c_idx == 0 && (cell.value == "ID" || cell.value.starts_with("ID;"));
+            if is_sylk_header || is_dangerous_csv_cell(&cell.value) {
                 dangerous_cells.push((r_idx, c_idx));
             }
         }
@@ -576,8 +880,13 @@ pub(crate) fn protect_csv(
         );
     }
 
-    let rebuilt =
-        serialize_csv_records(&records, delimiter, line_ending, trailing_newline, had_bom);
+    let rebuilt = serialize_csv_records(
+        &records,
+        final_delimiter,
+        line_ending,
+        trailing_newline,
+        had_bom,
+    );
     let sanitized_sha256 = sha256_hex(&rebuilt);
     let report = collector.into_report(
         CdrOutcome::Sanitised,
@@ -603,10 +912,14 @@ pub(crate) fn protect_csv(
 // RTF Content Disarm & Reconstruction (Strict Brace-Depth-Bounded Parser)
 // ============================================================================
 
-/// Detect whether `bytes` begins with an RTF document header `{\rtf` (after optional ASCII whitespace).
+/// Detect whether `bytes` begins with an RTF document header matching Microsoft Word's
+/// case-insensitive `{\rt` magic prefix (after optional ASCII whitespace).
 pub(crate) fn looks_like_rtf(bytes: &[u8]) -> bool {
     let trimmed = skip_ascii_ws(bytes);
-    trimmed.starts_with(b"{\\rtf")
+    trimmed.len() >= 4
+        && trimmed[0] == b'{'
+        && trimmed[1] == b'\\'
+        && trimmed[2..4].eq_ignore_ascii_case(b"rt")
 }
 
 fn skip_ascii_ws(mut bytes: &[u8]) -> &[u8] {
@@ -621,20 +934,11 @@ fn skip_ascii_ws(mut bytes: &[u8]) -> &[u8] {
 }
 
 struct RtfGroupFrame {
-    buf: Vec<u8>,
-    decided_keep: bool,
+    /// Byte offset in `out` where this group's opening `{` was written so any dangerous
+    /// destination discovered anywhere inside the group can roll back and drop the entire group.
+    out_start: usize,
     ignorable: bool,
     saw_content: bool,
-}
-
-fn flush_top_frame(stack: &mut [RtfGroupFrame], out: &mut Vec<u8>) {
-    if let Some(frame) = stack.last_mut() {
-        if !frame.decided_keep {
-            out.extend_from_slice(&frame.buf);
-            frame.buf.clear();
-            frame.decided_keep = true;
-        }
-    }
 }
 
 /// Parse an RTF control word starting at `pos` where `bytes[pos] == b'\\'`.
@@ -703,7 +1007,7 @@ pub(crate) fn protect_rtf(
     let mime = "application/rtf".to_string();
 
     let trimmed = skip_ascii_ws(bytes);
-    if !trimmed.starts_with(b"{\\rtf") {
+    if !looks_like_rtf(trimmed) {
         collector.record_issue(
             6007,
             "RTF-MALFORMED",
@@ -735,15 +1039,71 @@ pub(crate) fn protect_rtf(
         );
     }
 
-    let mut out = Vec::with_capacity(bytes.len());
+    // Fail closed on non-standard Word-quirk `{\rt` headers missing `f` (e.g. `{\rt1`),
+    // and normalize uppercase `{\RTF` headers to canonical lowercase `{\rtf`.
+    let has_ci_rtf_prefix = trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"{\\rtf");
+    if !has_ci_rtf_prefix {
+        collector.record_issue(
+            6007,
+            "RTF-MALFORMED",
+            "rtf.structure",
+            safe_name,
+            "Rejected non-standard RTF header prefix ('{\\rt' without '{\\rtf')",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "rtf-cdr",
+                file_type,
+                filename,
+                safe_name.to_string(),
+                mime,
+                bytes.len(),
+                0,
+                original_sha256,
+                String::new(),
+                "signature match",
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
+
+    let normalized_header_owned: Option<Vec<u8>> = if !trimmed.starts_with(b"{\\rtf") {
+        collector.record_remedy(
+            6007,
+            "RTF-HEADER",
+            "rtf.structure",
+            safe_name,
+            "Normalized non-canonical uppercase RTF header prefix to lowercase '{\\rtf'",
+            "medium",
+        );
+        let mut v = trimmed.to_vec();
+        v[2] = b'r';
+        v[3] = b't';
+        v[4] = b'f';
+        Some(v)
+    } else {
+        None
+    };
+    let trimmed: &[u8] = normalized_header_owned.as_deref().unwrap_or(trimmed);
+
+    let mut out = Vec::with_capacity(trimmed.len());
     let mut stack: Vec<RtfGroupFrame> = Vec::with_capacity(16);
     let mut skip_depth: usize = 0;
     let mut pos = 0usize;
     let mut group_count = 0usize;
+    let mut token_count = 0usize;
     let mut root_closed = false;
 
     while pos < trimmed.len() {
-        if group_count.is_multiple_of(256) && is_timed_out(started, policy) {
+        token_count = token_count.saturating_add(1);
+        if token_count.is_multiple_of(4096) && is_timed_out(started, policy) {
             collector.record_issue(
                 9005,
                 "SYS-TIMEOUT",
@@ -757,6 +1117,19 @@ pub(crate) fn protect_rtf(
         }
 
         let b = trimmed[pos];
+
+        if b == 0 && skip_depth == 0 {
+            collector.record_issue(
+                6007,
+                "RTF-MALFORMED",
+                "rtf.structure",
+                format!("{safe_name}@0x{pos:x}"),
+                "Malformed RTF: unexpected embedded NUL byte",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            break;
+        }
 
         if root_closed {
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
@@ -811,10 +1184,10 @@ pub(crate) fn protect_rtf(
             if skip_depth > 0 {
                 skip_depth += 1;
             } else {
-                flush_top_frame(&mut stack, &mut out);
+                let out_start = out.len();
+                out.push(b'{');
                 stack.push(RtfGroupFrame {
-                    buf: vec![b'{'],
-                    decided_keep: false,
+                    out_start,
                     ignorable: false,
                     saw_content: false,
                 });
@@ -829,10 +1202,7 @@ pub(crate) fn protect_rtf(
                 if stack.is_empty() && skip_depth == 0 {
                     root_closed = true;
                 }
-            } else if let Some(frame) = stack.pop() {
-                if !frame.decided_keep {
-                    out.extend_from_slice(&frame.buf);
-                }
+            } else if stack.pop().is_some() {
                 out.push(b'}');
                 if stack.is_empty() {
                     root_closed = true;
@@ -868,21 +1238,37 @@ pub(crate) fn protect_rtf(
             }
             let next = trimmed[pos + 1];
 
-            // Ignorable destination marker `\*`
+            // Ignorable destination marker `\*` — collapse duplicates at group head and reject
+            // misplaced `\*` after content so `{\*\*\template ...}` cannot evade stripping.
             if next == b'*' {
                 if skip_depth == 0 {
-                    let is_group_head = stack
-                        .last()
-                        .map(|f| !f.decided_keep && !f.saw_content && !f.ignorable)
-                        .unwrap_or(false);
-                    if is_group_head {
-                        if let Some(frame) = stack.last_mut() {
-                            frame.ignorable = true;
-                            frame.buf.extend_from_slice(b"\\*");
+                    if let Some(frame) = stack.last_mut() {
+                        if !frame.saw_content {
+                            if !frame.ignorable {
+                                frame.ignorable = true;
+                                out.extend_from_slice(b"\\*");
+                            } else {
+                                collector.record_remedy(
+                                    6006,
+                                    "RTF-ACTIVE",
+                                    "rtf.active_content",
+                                    format!("{safe_name}@0x{pos:x}"),
+                                    "Collapsed duplicate '\\*' ignorable destination marker",
+                                    "medium",
+                                );
+                            }
+                        } else {
+                            collector.record_issue(
+                                6007,
+                                "RTF-MALFORMED",
+                                "rtf.structure",
+                                format!("{safe_name}@0x{pos:x}"),
+                                "Malformed RTF: misplaced '\\*' ignorable destination marker after group content",
+                                "high",
+                                ProcessingResultCode::Rejected,
+                            );
+                            break;
                         }
-                    } else {
-                        flush_top_frame(&mut stack, &mut out);
-                        out.extend_from_slice(b"\\*");
                     }
                 }
                 pos += 2;
@@ -907,7 +1293,6 @@ pub(crate) fn protect_rtf(
                     break;
                 }
                 if skip_depth == 0 {
-                    flush_top_frame(&mut stack, &mut out);
                     if let Some(frame) = stack.last_mut() {
                         frame.saw_content = true;
                     }
@@ -962,17 +1347,36 @@ pub(crate) fn protect_rtf(
                     continue;
                 }
 
-                let at_group_head = stack
-                    .last()
-                    .map(|f| !f.decided_keep && !f.saw_content)
-                    .unwrap_or(false);
-
-                if at_group_head {
+                // Strip the entire enclosing non-root group whenever any dangerous destination
+                // keyword (or `\info` under metadata stripping) appears ANYWHERE inside the group,
+                // preventing bypasses via preceding `\b`, symbols, or duplicate `\*`.
+                if stack.len() > 1 {
                     let is_info_dest = word_lower == "info";
+                    let is_hyperlink_dest = word_lower == "hyperlink";
                     let is_dangerous_dest =
                         DANGEROUS_RTF_DESTINATIONS.contains(&word_lower.as_str());
 
-                    if is_dangerous_dest {
+                    if is_hyperlink_dest {
+                        if collector.apply(
+                            policy.ooxml.external_links,
+                            6006,
+                            "RTF-ACTIVE",
+                            "rtf.active_content",
+                            "rtf/group/hyperlink",
+                            "Stripped RTF \\hyperlink destination group",
+                            "medium",
+                        ) {
+                            if let Some(frame) = stack.pop() {
+                                out.truncate(frame.out_start);
+                            }
+                            skip_depth = 1;
+                            pos = token_end;
+                            continue;
+                        }
+                        if collector.disallowed {
+                            break;
+                        }
+                    } else if is_dangerous_dest {
                         let action = policy.ooxml.embedded_files;
                         let ignorable = stack.last().map(|f| f.ignorable).unwrap_or(false);
                         let desc = if ignorable {
@@ -993,7 +1397,9 @@ pub(crate) fn protect_rtf(
                             desc,
                             "high",
                         ) {
-                            stack.pop();
+                            if let Some(frame) = stack.pop() {
+                                out.truncate(frame.out_start);
+                            }
                             skip_depth = 1;
                             pos = token_end;
                             continue;
@@ -1011,7 +1417,9 @@ pub(crate) fn protect_rtf(
                             "Stripped RTF \\info document metadata group",
                             "medium",
                         ) {
-                            stack.pop();
+                            if let Some(frame) = stack.pop() {
+                                out.truncate(frame.out_start);
+                            }
                             skip_depth = 1;
                             pos = token_end;
                             continue;
@@ -1022,15 +1430,32 @@ pub(crate) fn protect_rtf(
                     }
                 }
 
-                // Not a stripped destination group: check raw dangerous control words
-                flush_top_frame(&mut stack, &mut out);
+                // Not a stripped destination group: check raw dangerous control words (including root group)
                 if let Some(frame) = stack.last_mut() {
                     frame.saw_content = true;
                 }
 
-                if DANGEROUS_RTF_CONTROL_WORDS.contains(&word_lower.as_str()) {
+                if word_lower == "info" && policy.ooxml.metadata != PolicyAction::Allow {
+                    if collector.apply(
+                        policy.ooxml.metadata,
+                        6006,
+                        "RTF-ACTIVE",
+                        "rtf.active_content",
+                        "rtf/control/info",
+                        "Stripped RTF \\info control word",
+                        "medium",
+                    ) {
+                        pos = token_end;
+                        continue;
+                    }
+                    if collector.disallowed {
+                        break;
+                    }
+                } else if DANGEROUS_RTF_CONTROL_WORDS.contains(&word_lower.as_str()) {
                     let action = if matches!(word_lower.as_str(), "dde" | "ddeauto") {
                         policy.ooxml.dde_connections
+                    } else if word_lower == "hyperlink" {
+                        policy.ooxml.external_links
                     } else {
                         policy.ooxml.embedded_files
                     };
@@ -1058,7 +1483,6 @@ pub(crate) fn protect_rtf(
 
             // Control symbol (`\\`, `\{`, `\}`, `\~`, `\-`, `\_`, `\r`, `\n`, etc.)
             if skip_depth == 0 {
-                flush_top_frame(&mut stack, &mut out);
                 if let Some(frame) = stack.last_mut() {
                     frame.saw_content = true;
                 }
@@ -1070,22 +1494,12 @@ pub(crate) fn protect_rtf(
 
         // Plain byte (whitespace or text)
         if skip_depth == 0 {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                if let Some(frame) = stack.last_mut() {
-                    if !frame.decided_keep {
-                        frame.buf.push(b);
-                        pos += 1;
-                        continue;
-                    }
-                }
-                out.push(b);
-            } else {
-                flush_top_frame(&mut stack, &mut out);
+            if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 if let Some(frame) = stack.last_mut() {
                     frame.saw_content = true;
                 }
-                out.push(b);
             }
+            out.push(b);
         }
         pos += 1;
     }
@@ -1150,8 +1564,8 @@ pub(crate) fn protect_rtf(
         );
     }
 
-    // Ensure preserved output still starts with `{\rtf` (fail-closed safety invariant)
-    if !looks_like_rtf(&out) {
+    // Ensure preserved output still starts with canonical lowercase `{\rtf` (fail-closed safety invariant)
+    if !skip_ascii_ws(&out).starts_with(b"{\\rtf") {
         collector.record_issue(
             6007,
             "RTF-MALFORMED",

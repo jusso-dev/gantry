@@ -1,15 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use gantry_identify::open_zip_validated;
 use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
-use quick_xml::events::{BytesCData, BytesRef, BytesText, Event};
+use quick_xml::events::{BytesCData, BytesRef, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
@@ -19,14 +20,21 @@ use crate::sdk::{
 const SERVICE_NAME: &str = "ProactiveDlp";
 const SERVICE_VERSION: &str = "0.1.0";
 
-const MAX_ZIP_XML_ENTRIES: usize = 100;
+const MAX_ZIP_ENTRIES: usize = 512;
 const MAX_ZIP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ZIP_PASSTHROUGH_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ZIP_TOTAL_PASSTHROUGH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PDF_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PDF_PAGES: usize = 500;
 const MAX_PDF_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PDF_STREAMS: usize = 256;
+const MAX_PDF_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CUSTOM_RULES: usize = 64;
+const MAX_CUSTOM_PATTERN_BYTES: usize = 4096;
 const MAX_CUSTOM_REGEX_SIZE: usize = 2 * 1024 * 1024;
+const MAX_REDACTION_MARKER_BYTES: usize = 128;
+const MAX_REDACTED_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SPAN_MATCHES_PER_SCAN: usize = 8192;
 const MAX_FINDINGS_PER_BUCKET: usize = 64;
 const CONTEXT_BEFORE_BYTES: usize = 80;
 const CONTEXT_AFTER_BYTES: usize = 40;
@@ -239,7 +247,38 @@ impl DlpPolicy {
             || self
                 .custom_rules
                 .iter()
+                .take(MAX_CUSTOM_RULES)
                 .any(|r| r.action == DlpAction::Redact)
+    }
+
+    /// Whether any built-in category or custom rule enforces blocking or redaction (fail-closed mode).
+    fn is_enforcing(&self) -> bool {
+        matches!(self.secrets_action, DlpAction::Block | DlpAction::Redact)
+            || matches!(self.financial_action, DlpAction::Block | DlpAction::Redact)
+            || matches!(self.gov_id_action, DlpAction::Block | DlpAction::Redact)
+            || matches!(self.pii_action, DlpAction::Block | DlpAction::Redact)
+            || self
+                .custom_rules
+                .iter()
+                .take(MAX_CUSTOM_RULES)
+                .any(|r| matches!(r.action, DlpAction::Block | DlpAction::Redact))
+    }
+
+    /// Bounded redaction marker preventing multi-GiB output expansion DoS.
+    fn bounded_redaction_marker(&self) -> &str {
+        let m = self.redaction_marker.as_str();
+        if m.is_empty() {
+            return "[REDACTED]";
+        }
+        if m.len() <= MAX_REDACTION_MARKER_BYTES {
+            return m;
+        }
+        let end = prev_char_boundary(m, MAX_REDACTION_MARKER_BYTES);
+        if end == 0 {
+            "[REDACTED]"
+        } else {
+            &m[..end]
+        }
     }
 }
 
@@ -267,6 +306,8 @@ pub struct DlpReport {
     pub total_matches: usize,
     pub findings: Vec<DlpFinding>,
     pub highest_severity: Option<DlpSeverity>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 impl DlpReport {
@@ -278,6 +319,7 @@ impl DlpReport {
             total_matches: 0,
             findings: Vec::new(),
             highest_severity: None,
+            truncated: false,
         }
     }
 }
@@ -545,8 +587,11 @@ struct CompiledCustomRule<'a> {
 
 fn compile_custom_rules(policy: &DlpPolicy) -> Vec<CompiledCustomRule<'_>> {
     let mut compiled = Vec::new();
-    for rule in &policy.custom_rules {
-        if rule.action == DlpAction::Allow || rule.pattern.trim().is_empty() {
+    for rule in policy.custom_rules.iter().take(MAX_CUSTOM_RULES) {
+        if rule.action == DlpAction::Allow
+            || rule.pattern.trim().is_empty()
+            || rule.pattern.len() > MAX_CUSTOM_PATTERN_BYTES
+        {
             continue;
         }
         match RegexBuilder::new(&rule.pattern)
@@ -709,20 +754,31 @@ fn scan_text_spans(
     prefix_context: &str,
     policy: &DlpPolicy,
     custom_rules: &[CompiledCustomRule<'_>],
-) -> Vec<SpanMatch> {
+) -> (Vec<SpanMatch>, bool) {
     if !policy.enabled || text.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     let pat = patterns();
     let mut raw_matches: Vec<SpanMatch> = Vec::new();
+    let mut cap_reached = false;
+
+    macro_rules! push_span {
+        ($span:expr) => {
+            if raw_matches.len() >= MAX_SPAN_MATCHES_PER_SCAN {
+                cap_reached = true;
+                break;
+            }
+            raw_matches.push($span);
+        };
+    }
 
     // 1. Secrets (priority 5 — high-precision prefixes, zero context required)
-    if policy.secrets_action != DlpAction::Allow {
+    if !cap_reached && policy.secrets_action != DlpAction::Allow {
         let action = policy.secrets_action;
 
         for m in pat.pem_key.find_iter(text) {
-            raw_matches.push(SpanMatch {
+            push_span!(SpanMatch {
                 start: m.start(),
                 end: m.end(),
                 rule_id: "DLP-PEM-KEY".to_string(),
@@ -735,105 +791,117 @@ fn scan_text_spans(
             });
         }
 
-        for m in pat.aws_key.find_iter(text) {
-            if is_alnum_boundary(text, m.start(), m.end()) {
-                raw_matches.push(SpanMatch {
-                    start: m.start(),
-                    end: m.end(),
-                    rule_id: "DLP-AWS-KEY".to_string(),
-                    rule_name: "AWS Access Key ID".to_string(),
-                    category: DlpCategory::Secret,
-                    severity: DlpSeverity::Critical,
-                    action,
-                    masked_match: mask_sensitive_value(m.as_str()),
-                    priority: 5,
-                });
+        if !cap_reached {
+            for m in pat.aws_key.find_iter(text) {
+                if is_alnum_boundary(text, m.start(), m.end()) {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-AWS-KEY".to_string(),
+                        rule_name: "AWS Access Key ID".to_string(),
+                        category: DlpCategory::Secret,
+                        severity: DlpSeverity::Critical,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 5,
+                    });
+                }
             }
         }
 
-        for m in pat.github_pat.find_iter(text) {
-            if is_token_boundary(text, m.start(), m.end(), b"_") {
-                raw_matches.push(SpanMatch {
-                    start: m.start(),
-                    end: m.end(),
-                    rule_id: "DLP-GITHUB-PAT".to_string(),
-                    rule_name: "GitHub Access Token".to_string(),
-                    category: DlpCategory::Secret,
-                    severity: DlpSeverity::Critical,
-                    action,
-                    masked_match: mask_sensitive_value(m.as_str()),
-                    priority: 5,
-                });
+        if !cap_reached {
+            for m in pat.github_pat.find_iter(text) {
+                if is_token_boundary(text, m.start(), m.end(), b"_") {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-GITHUB-PAT".to_string(),
+                        rule_name: "GitHub Access Token".to_string(),
+                        category: DlpCategory::Secret,
+                        severity: DlpSeverity::Critical,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 5,
+                    });
+                }
             }
         }
 
-        for m in pat.stripe_key.find_iter(text) {
-            if is_token_boundary(text, m.start(), m.end(), b"_") {
-                raw_matches.push(SpanMatch {
-                    start: m.start(),
-                    end: m.end(),
-                    rule_id: "DLP-STRIPE-KEY".to_string(),
-                    rule_name: "Stripe Live API Key".to_string(),
-                    category: DlpCategory::Secret,
-                    severity: DlpSeverity::Critical,
-                    action,
-                    masked_match: mask_sensitive_value(m.as_str()),
-                    priority: 5,
-                });
+        if !cap_reached {
+            for m in pat.stripe_key.find_iter(text) {
+                if is_token_boundary(text, m.start(), m.end(), b"_") {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-STRIPE-KEY".to_string(),
+                        rule_name: "Stripe Live API Key".to_string(),
+                        category: DlpCategory::Secret,
+                        severity: DlpSeverity::Critical,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 5,
+                    });
+                }
             }
         }
 
-        for m in pat.gcp_key.find_iter(text) {
-            if is_token_boundary(text, m.start(), m.end(), b"_-") {
-                raw_matches.push(SpanMatch {
-                    start: m.start(),
-                    end: m.end(),
-                    rule_id: "DLP-GCP-KEY".to_string(),
-                    rule_name: "Google Cloud API Key".to_string(),
-                    category: DlpCategory::Secret,
-                    severity: DlpSeverity::High,
-                    action,
-                    masked_match: mask_sensitive_value(m.as_str()),
-                    priority: 5,
-                });
+        if !cap_reached {
+            for m in pat.gcp_key.find_iter(text) {
+                if is_token_boundary(text, m.start(), m.end(), b"_-") {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-GCP-KEY".to_string(),
+                        rule_name: "Google Cloud API Key".to_string(),
+                        category: DlpCategory::Secret,
+                        severity: DlpSeverity::High,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 5,
+                    });
+                }
             }
         }
 
-        for m in pat.slack_token.find_iter(text) {
-            if is_token_boundary(text, m.start(), m.end(), b"-") {
-                raw_matches.push(SpanMatch {
-                    start: m.start(),
-                    end: m.end(),
-                    rule_id: "DLP-SLACK-TOKEN".to_string(),
-                    rule_name: "Slack API Token".to_string(),
-                    category: DlpCategory::Secret,
-                    severity: DlpSeverity::High,
-                    action,
-                    masked_match: mask_sensitive_value(m.as_str()),
-                    priority: 5,
-                });
+        if !cap_reached {
+            for m in pat.slack_token.find_iter(text) {
+                if is_token_boundary(text, m.start(), m.end(), b"-") {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-SLACK-TOKEN".to_string(),
+                        rule_name: "Slack API Token".to_string(),
+                        category: DlpCategory::Secret,
+                        severity: DlpSeverity::High,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 5,
+                    });
+                }
             }
         }
 
-        for m in pat.jwt.find_iter(text) {
-            if is_token_boundary(text, m.start(), m.end(), b"_.-") {
-                raw_matches.push(SpanMatch {
-                    start: m.start(),
-                    end: m.end(),
-                    rule_id: "DLP-JWT".to_string(),
-                    rule_name: "JSON Web Token (JWT)".to_string(),
-                    category: DlpCategory::Secret,
-                    severity: DlpSeverity::High,
-                    action,
-                    masked_match: mask_sensitive_value(m.as_str()),
-                    priority: 5,
-                });
+        if !cap_reached {
+            for m in pat.jwt.find_iter(text) {
+                if is_token_boundary(text, m.start(), m.end(), b"_.-") {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-JWT".to_string(),
+                        rule_name: "JSON Web Token (JWT)".to_string(),
+                        category: DlpCategory::Secret,
+                        severity: DlpSeverity::High,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 5,
+                    });
+                }
             }
         }
     }
 
     // 2. Financial (priority 4 — checksum validated)
-    if policy.financial_action != DlpAction::Allow {
+    if !cap_reached && policy.financial_action != DlpAction::Allow {
         let action = policy.financial_action;
 
         for m in pat.credit_card.find_iter(text) {
@@ -842,7 +910,7 @@ fn scan_text_spans(
             }
             let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
             if luhn_valid(&digits) {
-                raw_matches.push(SpanMatch {
+                push_span!(SpanMatch {
                     start: m.start(),
                     end: m.end(),
                     rule_id: "DLP-CC-LUHN".to_string(),
@@ -856,51 +924,51 @@ fn scan_text_spans(
             }
         }
 
-        for m in pat.iban.find_iter(text) {
-            if !is_alnum_boundary(text, m.start(), m.end()) {
-                continue;
-            }
-            // If space-grouped, iteratively trim trailing space-delimited tokens in case a
-            // trailing word (e.g. "USD" or "PAID") was captured greedily.
-            let mut end_rel = m.as_str().len();
-            let slice = m.as_str();
-            let mut matched_span: Option<&str> = None;
-            loop {
-                let candidate = &slice[..end_rel];
-                if iban_mod97_valid(candidate) {
-                    matched_span = Some(candidate);
-                    break;
+        if !cap_reached {
+            for m in pat.iban.find_iter(text) {
+                if !is_alnum_boundary(text, m.start(), m.end()) {
+                    continue;
                 }
-                if let Some(last_sp) = candidate.rfind(' ') {
-                    if last_sp < 15 {
+                let mut end_rel = m.as_str().len();
+                let slice = m.as_str();
+                let mut matched_span: Option<&str> = None;
+                loop {
+                    let candidate = &slice[..end_rel];
+                    if iban_mod97_valid(candidate) {
+                        matched_span = Some(candidate);
                         break;
                     }
-                    end_rel = last_sp;
-                } else {
-                    break;
+                    if let Some(last_sp) = candidate.rfind(' ') {
+                        if last_sp < 15 {
+                            break;
+                        }
+                        end_rel = last_sp;
+                    } else {
+                        break;
+                    }
                 }
-            }
-            if let Some(valid_iban) = matched_span {
-                let actual_end = m.start() + valid_iban.len();
-                if is_alnum_boundary(text, m.start(), actual_end) {
-                    raw_matches.push(SpanMatch {
-                        start: m.start(),
-                        end: actual_end,
-                        rule_id: "DLP-IBAN".to_string(),
-                        rule_name: "International Bank Account Number (IBAN)".to_string(),
-                        category: DlpCategory::Financial,
-                        severity: DlpSeverity::High,
-                        action,
-                        masked_match: mask_sensitive_value(valid_iban),
-                        priority: 4,
-                    });
+                if let Some(valid_iban) = matched_span {
+                    let actual_end = m.start() + valid_iban.len();
+                    if is_alnum_boundary(text, m.start(), actual_end) {
+                        push_span!(SpanMatch {
+                            start: m.start(),
+                            end: actual_end,
+                            rule_id: "DLP-IBAN".to_string(),
+                            rule_name: "International Bank Account Number (IBAN)".to_string(),
+                            category: DlpCategory::Financial,
+                            severity: DlpSeverity::High,
+                            action,
+                            masked_match: mask_sensitive_value(valid_iban),
+                            priority: 4,
+                        });
+                    }
                 }
             }
         }
     }
 
     // 3. Government IDs (priority 3 — checksum + contextual validation)
-    if policy.gov_id_action != DlpAction::Allow {
+    if !cap_reached && policy.gov_id_action != DlpAction::Allow {
         let action = policy.gov_id_action;
 
         for m in pat.au_medicare.find_iter(text) {
@@ -912,7 +980,7 @@ fn scan_text_spans(
             }
             let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
             if au_medicare_valid(&digits) {
-                raw_matches.push(SpanMatch {
+                push_span!(SpanMatch {
                     start: m.start(),
                     end: m.end(),
                     rule_id: "DLP-AU-MEDICARE".to_string(),
@@ -926,81 +994,92 @@ fn scan_text_spans(
             }
         }
 
-        for m in pat.us_ssn.find_iter(text) {
-            if !is_token_boundary(text, m.start(), m.end(), b"-") {
-                continue;
-            }
-            let s = m.as_str();
-            let area: u16 = s[0..3].parse().unwrap_or(0);
-            let group: u16 = s[4..6].parse().unwrap_or(0);
-            let serial: u16 = s[7..11].parse().unwrap_or(0);
-            if us_ssn_valid(area, group, serial) {
-                raw_matches.push(SpanMatch {
-                    start: m.start(),
-                    end: m.end(),
-                    rule_id: "DLP-US-SSN".to_string(),
-                    rule_name: "US Social Security Number".to_string(),
-                    category: DlpCategory::GovernmentId,
-                    severity: DlpSeverity::High,
-                    action,
-                    masked_match: mask_sensitive_value(s),
-                    priority: 3,
-                });
+        if !cap_reached {
+            for m in pat.us_ssn.find_iter(text) {
+                if !is_token_boundary(text, m.start(), m.end(), b"-") {
+                    continue;
+                }
+                let s = m.as_str();
+                let area: u16 = s[0..3].parse().unwrap_or(0);
+                let group: u16 = s[4..6].parse().unwrap_or(0);
+                let serial: u16 = s[7..11].parse().unwrap_or(0);
+                if us_ssn_valid(area, group, serial) {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-US-SSN".to_string(),
+                        rule_name: "US Social Security Number".to_string(),
+                        category: DlpCategory::GovernmentId,
+                        severity: DlpSeverity::High,
+                        action,
+                        masked_match: mask_sensitive_value(s),
+                        priority: 3,
+                    });
+                }
             }
         }
 
-        for m in pat.au_tfn.find_iter(text) {
-            if !is_token_boundary(text, m.start(), m.end(), b"-") {
-                continue;
-            }
-            let s = m.as_str();
-            let explicit_formatting = s.contains(' ') || s.contains('-');
-            if !explicit_formatting && !has_tfn_context(prefix_context, text, m.start(), m.end()) {
-                continue;
-            }
-            let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-            if au_tfn_valid(&digits) {
-                raw_matches.push(SpanMatch {
-                    start: m.start(),
-                    end: m.end(),
-                    rule_id: "DLP-AU-TFN".to_string(),
-                    rule_name: "Australian Tax File Number (TFN)".to_string(),
-                    category: DlpCategory::GovernmentId,
-                    severity: DlpSeverity::High,
-                    action,
-                    masked_match: mask_sensitive_value(s),
-                    priority: 3,
-                });
+        if !cap_reached {
+            for m in pat.au_tfn.find_iter(text) {
+                if !is_token_boundary(text, m.start(), m.end(), b"-") {
+                    continue;
+                }
+                let s = m.as_str();
+                let explicit_formatting = s.contains(' ') || s.contains('-');
+                if !explicit_formatting
+                    && !has_tfn_context(prefix_context, text, m.start(), m.end())
+                {
+                    continue;
+                }
+                let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+                if au_tfn_valid(&digits) {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-AU-TFN".to_string(),
+                        rule_name: "Australian Tax File Number (TFN)".to_string(),
+                        category: DlpCategory::GovernmentId,
+                        severity: DlpSeverity::High,
+                        action,
+                        masked_match: mask_sensitive_value(s),
+                        priority: 3,
+                    });
+                }
             }
         }
     }
 
     // 4. Custom regex rules (priority 2)
-    for cr in custom_rules {
-        for m in cr.regex.find_iter(text) {
-            if m.start() == m.end() {
-                continue;
+    if !cap_reached {
+        for cr in custom_rules {
+            if cap_reached {
+                break;
             }
-            raw_matches.push(SpanMatch {
-                start: m.start(),
-                end: m.end(),
-                rule_id: cr.rule.id.clone(),
-                rule_name: cr.rule.name.clone(),
-                category: cr.rule.category,
-                severity: cr.rule.severity,
-                action: cr.rule.action,
-                masked_match: mask_sensitive_value(m.as_str()),
-                priority: 2,
-            });
+            for m in cr.regex.find_iter(text) {
+                if m.start() == m.end() {
+                    continue;
+                }
+                push_span!(SpanMatch {
+                    start: m.start(),
+                    end: m.end(),
+                    rule_id: cr.rule.id.clone(),
+                    rule_name: cr.rule.name.clone(),
+                    category: cr.rule.category,
+                    severity: cr.rule.severity,
+                    action: cr.rule.action,
+                    masked_match: mask_sensitive_value(m.as_str()),
+                    priority: 2,
+                });
+            }
         }
     }
 
     // 5. Generic PII (priority 1 — disabled in default policy to avoid noise)
-    if policy.pii_action != DlpAction::Allow {
+    if !cap_reached && policy.pii_action != DlpAction::Allow {
         let action = policy.pii_action;
 
         for m in pat.email.find_iter(text) {
-            raw_matches.push(SpanMatch {
+            push_span!(SpanMatch {
                 start: m.start(),
                 end: m.end(),
                 rule_id: "DLP-PII-EMAIL".to_string(),
@@ -1013,32 +1092,35 @@ fn scan_text_spans(
             });
         }
 
-        for m in pat.phone.find_iter(text) {
-            if !is_alnum_boundary(text, m.start(), m.end()) {
-                continue;
-            }
-            let digit_count = m.as_str().bytes().filter(|b| b.is_ascii_digit()).count();
-            if (9..=15).contains(&digit_count) {
-                raw_matches.push(SpanMatch {
-                    start: m.start(),
-                    end: m.end(),
-                    rule_id: "DLP-PII-PHONE".to_string(),
-                    rule_name: "Phone Number".to_string(),
-                    category: DlpCategory::Pii,
-                    severity: DlpSeverity::Low,
-                    action,
-                    masked_match: mask_sensitive_value(m.as_str()),
-                    priority: 1,
-                });
+        if !cap_reached {
+            for m in pat.phone.find_iter(text) {
+                if !is_alnum_boundary(text, m.start(), m.end()) {
+                    continue;
+                }
+                let digit_count = m.as_str().bytes().filter(|b| b.is_ascii_digit()).count();
+                if (9..=15).contains(&digit_count) {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-PII-PHONE".to_string(),
+                        rule_name: "Phone Number".to_string(),
+                        category: DlpCategory::Pii,
+                        severity: DlpSeverity::Low,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 1,
+                    });
+                }
             }
         }
     }
 
-    resolve_overlaps(raw_matches)
+    (resolve_overlaps(raw_matches), cap_reached)
 }
 
-/// Resolve overlapping span matches by preferring higher priority, then longer span, then earlier
-/// offset. Returns strictly disjoint matches sorted in ascending `start` order.
+/// Resolve overlapping span matches in O(N log N) time using a `BTreeMap` of disjoint intervals,
+/// preferring higher priority, then longer span, then earlier offset.
+/// Returns strictly disjoint matches sorted in ascending `start` order.
 fn resolve_overlaps(mut matches: Vec<SpanMatch>) -> Vec<SpanMatch> {
     if matches.len() <= 1 {
         return matches;
@@ -1051,22 +1133,53 @@ fn resolve_overlaps(mut matches: Vec<SpanMatch>) -> Vec<SpanMatch> {
             .then_with(|| a.start.cmp(&b.start))
     });
 
+    // Disjoint accepted intervals keyed by `start -> end`.
+    let mut intervals: BTreeMap<usize, usize> = BTreeMap::new();
     let mut accepted: Vec<SpanMatch> = Vec::with_capacity(matches.len());
+
     for candidate in matches {
-        let overlaps = accepted
-            .iter()
-            .any(|a| !(candidate.end <= a.start || candidate.start >= a.end));
-        if !overlaps {
-            accepted.push(candidate);
+        if candidate.start >= candidate.end {
+            continue;
         }
+        let overlaps_prev = intervals
+            .range(..=candidate.start)
+            .next_back()
+            .is_some_and(|(_, &prev_end)| prev_end > candidate.start);
+        if overlaps_prev {
+            continue;
+        }
+        let overlaps_next = intervals
+            .range(candidate.start..)
+            .next()
+            .is_some_and(|(&next_start, _)| next_start < candidate.end);
+        if overlaps_next {
+            continue;
+        }
+        intervals.insert(candidate.start, candidate.end);
+        accepted.push(candidate);
     }
 
     accepted.sort_by_key(|m| m.start);
     accepted
 }
 
-fn apply_redactions(text: &str, matches: &[SpanMatch], marker: &str) -> (String, bool) {
-    let mut out = String::with_capacity(text.len());
+/// Apply inline redactions with strict output-size bounds.
+/// Returns `(redacted_text, changed, overflowed)`.
+fn apply_redactions(text: &str, matches: &[SpanMatch], marker: &str) -> (String, bool, bool) {
+    let bounded_marker = if marker.is_empty() {
+        "[REDACTED]"
+    } else if marker.len() <= MAX_REDACTION_MARKER_BYTES {
+        marker
+    } else {
+        let end = prev_char_boundary(marker, MAX_REDACTION_MARKER_BYTES);
+        if end == 0 {
+            "[REDACTED]"
+        } else {
+            &marker[..end]
+        }
+    };
+
+    let mut out = String::with_capacity(text.len().min(MAX_REDACTED_OUTPUT_BYTES));
     let mut cursor = 0usize;
     let mut changed = false;
 
@@ -1077,17 +1190,30 @@ fn apply_redactions(text: &str, matches: &[SpanMatch], marker: &str) -> (String,
         if m.start < cursor || m.end > text.len() || m.start > m.end {
             continue;
         }
+        let seg_len = m.start - cursor;
+        if out
+            .len()
+            .saturating_add(seg_len)
+            .saturating_add(bounded_marker.len())
+            > MAX_REDACTED_OUTPUT_BYTES
+        {
+            return (String::new(), false, true);
+        }
         out.push_str(&text[cursor..m.start]);
-        out.push_str(marker);
+        out.push_str(bounded_marker);
         cursor = m.end;
         changed = true;
     }
 
     if !changed {
-        return (String::new(), false);
+        return (String::new(), false, false);
+    }
+    let tail_len = text.len().saturating_sub(cursor);
+    if out.len().saturating_add(tail_len) > MAX_REDACTED_OUTPUT_BYTES {
+        return (String::new(), false, true);
     }
     out.push_str(&text[cursor..]);
-    (out, true)
+    (out, true, false)
 }
 
 // ============================================================================
@@ -1098,6 +1224,8 @@ struct FindingCollector {
     policy_name: String,
     blocked: bool,
     redacted: bool,
+    truncated: bool,
+    has_redact_finding: bool,
     // Keyed by (rule_id, location, masked_match) -> DlpFinding
     by_key: BTreeMap<(String, String, String), DlpFinding>,
     bucket_counts: BTreeMap<(String, String), usize>,
@@ -1109,8 +1237,45 @@ impl FindingCollector {
             policy_name: policy_name.to_string(),
             blocked: false,
             redacted: false,
+            truncated: false,
+            has_redact_finding: false,
             by_key: BTreeMap::new(),
             bucket_counts: BTreeMap::new(),
+        }
+    }
+
+    /// Record an inspection limit, malformed container, or unredactable sensitive artifact.
+    /// When `enforcing` is true (policy uses Block or Redact), fails closed by setting `blocked = true`
+    /// and adding an explicit `DLP-INSPECTION-LIMIT` finding.
+    fn record_inspection_failure(&mut self, location: &str, reason: &str, enforcing: bool) {
+        self.truncated = true;
+        if !enforcing {
+            return;
+        }
+        self.blocked = true;
+        let masked = reason.chars().take(120).collect::<String>();
+        let key = (
+            "DLP-INSPECTION-LIMIT".to_string(),
+            location.to_string(),
+            masked.clone(),
+        );
+        if let Some(existing) = self.by_key.get_mut(&key) {
+            existing.count += 1;
+            existing.action_taken = DlpAction::Block;
+        } else {
+            self.by_key.insert(
+                key,
+                DlpFinding {
+                    rule_id: "DLP-INSPECTION-LIMIT".to_string(),
+                    rule_name: "DLP Inspection Limit / Fail-Closed Block".to_string(),
+                    category: DlpCategory::Custom,
+                    severity: DlpSeverity::High,
+                    action_taken: DlpAction::Block,
+                    location: location.to_string(),
+                    masked_match: masked,
+                    count: 1,
+                },
+            );
         }
     }
 
@@ -1121,6 +1286,9 @@ impl FindingCollector {
             }
             if sp.action == DlpAction::Block {
                 self.blocked = true;
+            }
+            if sp.action == DlpAction::Redact {
+                self.has_redact_finding = true;
             }
             let key = (
                 sp.rule_id.clone(),
@@ -1203,6 +1371,7 @@ impl FindingCollector {
             total_matches,
             findings,
             highest_severity,
+            truncated: self.truncated,
         }
     }
 }
@@ -1217,6 +1386,48 @@ enum TextEncoding {
     Utf8Bom,
     Utf16LeBom,
     Utf16BeBom,
+    Utf16Le,
+    Utf16Be,
+}
+
+fn detect_bomless_utf16(data: &[u8]) -> Option<TextEncoding> {
+    if data.len() < 8 || !data.len().is_multiple_of(2) {
+        return None;
+    }
+    let sample_len = data.len().min(4096) & !1;
+    let pairs = sample_len / 2;
+    if pairs < 4 {
+        return None;
+    }
+    let mut even_nul = 0usize;
+    let mut odd_nul = 0usize;
+    let mut even_ascii = 0usize;
+    let mut odd_ascii = 0usize;
+
+    for chunk in data[..sample_len].as_chunks::<2>().0 {
+        let b0 = chunk[0];
+        let b1 = chunk[1];
+        if b0 == 0 {
+            even_nul += 1;
+        }
+        if b1 == 0 {
+            odd_nul += 1;
+        }
+        if (0x20..=0x7E).contains(&b0) || matches!(b0, b'\n' | b'\r' | b'\t') {
+            even_ascii += 1;
+        }
+        if (0x20..=0x7E).contains(&b1) || matches!(b1, b'\n' | b'\r' | b'\t') {
+            odd_ascii += 1;
+        }
+    }
+
+    if odd_nul * 10 >= pairs * 7 && even_nul == 0 && even_ascii * 10 >= pairs * 7 {
+        Some(TextEncoding::Utf16Le)
+    } else if even_nul * 10 >= pairs * 7 && odd_nul == 0 && odd_ascii * 10 >= pairs * 7 {
+        Some(TextEncoding::Utf16Be)
+    } else {
+        None
+    }
 }
 
 fn decode_text_with_encoding(data: &[u8]) -> (String, TextEncoding) {
@@ -1241,6 +1452,17 @@ fn decode_text_with_encoding(data: &[u8]) -> (String, TextEncoding) {
             String::from_utf8_lossy(&data[3..]).into_owned(),
             TextEncoding::Utf8Bom,
         )
+    } else if let Some(enc) = detect_bomless_utf16(data) {
+        let units: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| match enc {
+                TextEncoding::Utf16Le => u16::from_le_bytes(*c),
+                _ => u16::from_be_bytes(*c),
+            })
+            .collect();
+        (String::from_utf16_lossy(&units), enc)
     } else {
         (
             String::from_utf8_lossy(data).into_owned(),
@@ -1274,6 +1496,20 @@ fn encode_text_with_encoding(text: &str, enc: TextEncoding) -> Vec<u8> {
             }
             out
         }
+        TextEncoding::Utf16Le => {
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        }
+        TextEncoding::Utf16Be => {
+            let mut out = Vec::with_capacity(text.len() * 2);
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            out
+        }
     }
 }
 
@@ -1297,10 +1533,26 @@ fn normalize_utf16_xml_decl(xml: &str) -> String {
 }
 
 fn looks_like_zip(bytes: &[u8]) -> bool {
-    bytes.len() >= 4
-        && (bytes.starts_with(b"PK\x03\x04")
-            || bytes.starts_with(b"PK\x05\x06")
-            || bytes.starts_with(b"PK\x07\x08"))
+    crate::cdr::looks_like_zip(bytes)
+}
+
+fn is_zip_container(bytes: &[u8], file_type: &str) -> bool {
+    if looks_like_zip(bytes) {
+        return true;
+    }
+    let ft = file_type.to_ascii_lowercase();
+    matches!(
+        ft.as_str(),
+        "archive/zip"
+            | "archive/jar"
+            | "archive/apk"
+            | "document/office/word"
+            | "document/office/excel"
+            | "document/office/powerpoint"
+            | "document/odt/text"
+            | "document/odt/spreadsheet"
+            | "document/odt/presentation"
+    )
 }
 
 fn find_pdf_header(bytes: &[u8]) -> Option<usize> {
@@ -1309,9 +1561,14 @@ fn find_pdf_header(bytes: &[u8]) -> Option<usize> {
 }
 
 fn looks_like_pdf(bytes: &[u8], file_type: &str, filename: &str) -> bool {
+    let ft = file_type.to_ascii_lowercase();
+    if ft.starts_with("document/pdf") || filename.to_ascii_lowercase().ends_with(".pdf") {
+        return true;
+    }
+    if ft.starts_with("code/") || ft.starts_with("text/") {
+        return false;
+    }
     find_pdf_header(bytes).is_some()
-        || file_type.to_ascii_lowercase().starts_with("document/pdf")
-        || filename.to_ascii_lowercase().ends_with(".pdf")
 }
 
 fn is_text_format(bytes: &[u8], file_type: &str, filename: &str) -> bool {
@@ -1373,8 +1630,9 @@ fn is_text_format(bytes: &[u8], file_type: &str, filename: &str) -> bool {
         }
     }
 
-    // Valid UTF-8 without NUL bytes is safely treatable as text.
-    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+    // Valid UTF-8 without NUL bytes or BOM-less UTF-16LE/BE is safely treatable as text.
+    (!bytes.contains(&0) && std::str::from_utf8(bytes).is_ok())
+        || detect_bomless_utf16(bytes).is_some()
 }
 
 fn extract_printable_runs(data: &[u8], max_out: usize) -> String {
@@ -1415,60 +1673,222 @@ fn extract_printable_runs(data: &[u8], max_out: usize) -> String {
     out
 }
 
-fn extract_pdf_text(bytes: &[u8]) -> String {
+struct PdfExtraction {
+    text: String,
+    truncated: bool,
+    reason: Option<String>,
+}
+
+fn collect_pdf_object_strings(
+    obj: &lopdf::Object,
+    depth: usize,
+    out: &mut String,
+    budget: &mut usize,
+    visited: &mut usize,
+) {
+    if depth > 8 || *budget == 0 || *visited >= 4096 {
+        return;
+    }
+    *visited += 1;
+    match obj {
+        lopdf::Object::String(bytes, _) => {
+            if bytes.is_empty() {
+                return;
+            }
+            let (decoded, _) = decode_text_with_encoding(bytes);
+            let trimmed = decoded.trim();
+            if trimmed.len() >= 4 {
+                let take = prev_char_boundary(trimmed, (*budget).min(trimmed.len()));
+                if take > 0 {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&trimmed[..take]);
+                    *budget = budget.saturating_sub(take);
+                }
+            }
+        }
+        lopdf::Object::Array(arr) => {
+            for item in arr {
+                if *budget == 0 || *visited >= 4096 {
+                    break;
+                }
+                collect_pdf_object_strings(item, depth + 1, out, budget, visited);
+            }
+        }
+        lopdf::Object::Dictionary(dict) => {
+            for (_k, v) in dict.iter() {
+                if *budget == 0 || *visited >= 4096 {
+                    break;
+                }
+                collect_pdf_object_strings(v, depth + 1, out, budget, visited);
+            }
+        }
+        lopdf::Object::Stream(stream) => {
+            for (_k, v) in stream.dict.iter() {
+                if *budget == 0 || *visited >= 4096 {
+                    break;
+                }
+                collect_pdf_object_strings(v, depth + 1, out, budget, visited);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
     let working = find_pdf_header(bytes)
         .map(|off| &bytes[off..])
         .unwrap_or(bytes);
     let mut extracted = String::new();
+    let mut truncated = false;
+    let mut reason: Option<String> = None;
 
-    if working.len() <= MAX_PDF_INPUT_BYTES {
-        if let Ok(doc) = lopdf::Document::load_mem(working) {
-            let pages: Vec<u32> = doc
-                .get_pages()
-                .keys()
-                .copied()
-                .take(MAX_PDF_PAGES)
-                .collect();
-            if !pages.is_empty() {
-                if let Ok(text) = doc.extract_text_with_limit(&pages, MAX_PDF_TEXT_BYTES) {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        extracted.push_str(trimmed);
+    if working.len() > MAX_PDF_INPUT_BYTES {
+        truncated = true;
+        reason = Some(format!(
+            "PDF size ({} bytes) exceeds {} MiB inspection limit",
+            working.len(),
+            MAX_PDF_INPUT_BYTES / (1024 * 1024)
+        ));
+    } else {
+        match lopdf::Document::load_mem(working) {
+            Ok(doc) => {
+                let all_pages = doc.get_pages();
+                if all_pages.len() > MAX_PDF_PAGES {
+                    truncated = true;
+                    reason = Some(format!(
+                        "PDF page count ({}) exceeds {MAX_PDF_PAGES}-page inspection limit",
+                        all_pages.len()
+                    ));
+                }
+                let pages: Vec<u32> = all_pages.keys().copied().take(MAX_PDF_PAGES).collect();
+                if !pages.is_empty() {
+                    match doc.extract_text_with_limit(&pages, MAX_PDF_TEXT_BYTES) {
+                        Ok(text) => {
+                            if text.len() >= MAX_PDF_TEXT_BYTES {
+                                truncated = true;
+                                reason.get_or_insert_with(|| {
+                                    "PDF extracted text reached byte inspection cap".to_string()
+                                });
+                            }
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                extracted.push_str(trimmed);
+                            }
+                        }
+                        Err(_) => {
+                            truncated = true;
+                            reason.get_or_insert_with(|| {
+                                "PDF text extraction returned parse error".to_string()
+                            });
+                        }
                     }
                 }
-            }
 
-            // Fallback to decompressed PDF streams if high-level text extraction returned nothing
-            // (for example, minimal PDFs without full font tables or embedded text streams).
-            if extracted.is_empty() {
-                let mut budget = MAX_PDF_TEXT_BYTES;
-                for obj in doc.objects.values() {
-                    if budget == 0 {
+                // Always inspect PDF metadata/annotations/form strings AND bounded decompressed
+                // streams (even when page text is non-empty) under strict decompression budgets.
+                let mut text_budget = MAX_PDF_TEXT_BYTES.saturating_sub(extracted.len());
+                let mut visited_objs = 0usize;
+                for (_k, v) in doc.trailer.iter() {
+                    if text_budget == 0 || visited_objs >= 4096 {
                         break;
                     }
+                    collect_pdf_object_strings(
+                        v,
+                        0,
+                        &mut extracted,
+                        &mut text_budget,
+                        &mut visited_objs,
+                    );
+                }
+
+                let mut decompressed_budget = MAX_PDF_DECOMPRESSED_BYTES;
+                let mut streams_processed = 0usize;
+                for obj in doc.objects.values() {
+                    if text_budget > 0 && visited_objs < 4096 {
+                        collect_pdf_object_strings(
+                            obj,
+                            0,
+                            &mut extracted,
+                            &mut text_budget,
+                            &mut visited_objs,
+                        );
+                    }
                     if let lopdf::Object::Stream(stream) = obj {
-                        let cap = budget.min(2 * 1024 * 1024);
-                        if let Ok(decompressed) = stream.decompressed_content_with_limit(cap) {
-                            let printable = extract_printable_runs(&decompressed, cap);
-                            if !printable.is_empty() {
-                                if !extracted.is_empty() {
-                                    extracted.push('\n');
+                        if streams_processed >= MAX_PDF_STREAMS {
+                            truncated = true;
+                            reason.get_or_insert_with(|| {
+                                format!(
+                                    "PDF stream count exceeds {MAX_PDF_STREAMS} inspection limit"
+                                )
+                            });
+                            break;
+                        }
+                        if decompressed_budget == 0 {
+                            truncated = true;
+                            reason.get_or_insert_with(|| {
+                                "PDF cumulative stream decompression budget exhausted".to_string()
+                            });
+                            break;
+                        }
+                        streams_processed += 1;
+                        let cap = decompressed_budget.min(2 * 1024 * 1024);
+                        match stream.decompressed_content_with_limit(cap) {
+                            Ok(decompressed) => {
+                                // Charge cumulative budget by TOTAL decompressed bytes (even if 0 printable!)
+                                // to prevent zero-printable NUL stream decompression amplification.
+                                decompressed_budget =
+                                    decompressed_budget.saturating_sub(decompressed.len().max(1));
+                                if decompressed.len() >= cap {
+                                    truncated = true;
+                                    reason.get_or_insert_with(|| {
+                                        "PDF stream exceeded decompression cap".to_string()
+                                    });
                                 }
-                                extracted.push_str(&printable);
-                                budget = budget.saturating_sub(printable.len());
+                                if text_budget > 0 {
+                                    let printable =
+                                        extract_printable_runs(&decompressed, text_budget.min(cap));
+                                    if !printable.is_empty() {
+                                        if !extracted.is_empty() {
+                                            extracted.push('\n');
+                                        }
+                                        extracted.push_str(&printable);
+                                        text_budget = text_budget.saturating_sub(printable.len());
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                decompressed_budget = decompressed_budget.saturating_sub(4096);
+                                if stream.is_compressed() {
+                                    truncated = true;
+                                    reason.get_or_insert_with(|| {
+                                        "PDF stream decompression failed or exceeded limit"
+                                            .to_string()
+                                    });
+                                }
                             }
                         }
                     }
                 }
             }
+            Err(_) => {
+                truncated = true;
+                reason = Some("PDF failed structural parse".to_string());
+            }
         }
     }
 
     if extracted.is_empty() {
-        extracted = extract_printable_runs(working, MAX_PDF_TEXT_BYTES);
+        let capped_working = &working[..working.len().min(MAX_PDF_INPUT_BYTES)];
+        extracted = extract_printable_runs(capped_working, MAX_PDF_TEXT_BYTES);
     }
 
-    extracted
+    PdfExtraction {
+        text: extracted,
+        truncated,
+        reason,
+    }
 }
 
 // ============================================================================
@@ -1506,7 +1926,89 @@ fn resolve_general_ref(r: &BytesRef<'_>) -> Option<String> {
     }
 }
 
-/// Scan an XML document's text and CDATA nodes for DLP matches without modifying it.
+fn xml_local_name_lower(qname: &str) -> &str {
+    match qname.rfind(':') {
+        Some(idx) => &qname[idx + 1..],
+        None => qname,
+    }
+}
+
+fn is_xml_block_element(qname: &str) -> bool {
+    let local = xml_local_name_lower(qname).to_ascii_lowercase();
+    matches!(
+        local.as_str(),
+        "p" | "tr"
+            | "tc"
+            | "row"
+            | "c"
+            | "v"
+            | "div"
+            | "li"
+            | "td"
+            | "th"
+            | "br"
+            | "cr"
+            | "h"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "section"
+            | "body"
+            | "document"
+            | "worksheet"
+            | "sheetdata"
+            | "slide"
+            | "comment"
+            | "notes"
+            | "table-row"
+            | "table-cell"
+            | "list-item"
+    )
+}
+
+fn scan_xml_element_attributes(
+    e: &BytesStart<'_>,
+    location: &str,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) -> bool {
+    let mut has_redact = false;
+    for attr_res in e.attributes() {
+        let Ok(attr) = attr_res else {
+            continue;
+        };
+        let val = match attr.normalized_value(XmlVersion::default()) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if val.is_empty() {
+            continue;
+        }
+        let (spans, cap_hit) = scan_text_spans(&val, "", policy, custom_rules);
+        if cap_hit {
+            collector.record_inspection_failure(
+                location,
+                "DLP span match cap exceeded in XML attribute",
+                policy.is_enforcing(),
+            );
+        }
+        if !spans.is_empty() {
+            if spans.iter().any(|s| s.action == DlpAction::Redact) {
+                has_redact = true;
+            }
+            collector.record_spans(location, &spans);
+        }
+    }
+    has_redact
+}
+
+/// Scan an XML document's coalesced text/CDATA runs, attributes, and comments for DLP matches
+/// without modifying it. Coalesces adjacent text across inline runs (e.g. `<w:t>`), comments,
+/// and CDATA so split secrets cannot evade inspection.
 fn scan_xml_text_nodes(
     xml: &str,
     location: &str,
@@ -1525,7 +2027,14 @@ fn scan_xml_text_nodes(
             if pending.is_empty() {
                 return;
             }
-            let spans = scan_text_spans(pending, prev_ctx, policy, custom_rules);
+            let (spans, cap_hit) = scan_text_spans(pending, prev_ctx, policy, custom_rules);
+            if cap_hit {
+                collector.record_inspection_failure(
+                    location,
+                    "DLP span match cap exceeded in XML text",
+                    policy.is_enforcing(),
+                );
+            }
             if !spans.is_empty() {
                 collector.record_spans(location, &spans);
             }
@@ -1541,6 +2050,9 @@ fn scan_xml_text_nodes(
                     Ok(t) => pending_text.push_str(&t),
                     Err(_) => pending_text.push_str(&raw),
                 }
+                if pending_text.len() >= 128 * 1024 {
+                    flush_pending(&mut pending_text, &mut prev_context, collector);
+                }
             }
             Ok(Event::GeneralRef(r)) => {
                 if let Some(resolved) = resolve_general_ref(&r) {
@@ -1550,77 +2062,179 @@ fn scan_xml_text_nodes(
                 }
             }
             Ok(Event::CData(c)) => {
-                flush_pending(&mut pending_text, &mut prev_context, collector);
                 let text = c.xml_content(XmlVersion::default());
-                let spans = scan_text_spans(&text, &prev_context, policy, custom_rules);
-                if !spans.is_empty() {
-                    collector.record_spans(location, &spans);
+                // Coalesce CDATA directly into pending_text so secrets split across Text+CDATA are caught.
+                pending_text.push_str(&text);
+                if pending_text.len() >= 128 * 1024 {
+                    flush_pending(&mut pending_text, &mut prev_context, collector);
                 }
-                append_context_tail(&mut prev_context, &text);
+            }
+            Ok(Event::Comment(c)) => {
+                // Scan the comment body itself, without flushing pending_text so `AKIA<!---->...` coalesces.
+                let comment_text = c.xml_content(XmlVersion::default());
+                if !comment_text.is_empty() {
+                    let (spans, cap_hit) =
+                        scan_text_spans(&comment_text, &prev_context, policy, custom_rules);
+                    if cap_hit {
+                        collector.record_inspection_failure(
+                            location,
+                            "DLP span match cap exceeded in XML comment",
+                            policy.is_enforcing(),
+                        );
+                    }
+                    if !spans.is_empty() {
+                        collector.record_spans(location, &spans);
+                    }
+                }
+            }
+            Ok(Event::Start(ref e)) => {
+                scan_xml_element_attributes(e, location, policy, custom_rules, collector);
+                if is_xml_block_element(e.name().as_ref()) {
+                    flush_pending(&mut pending_text, &mut prev_context, collector);
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                scan_xml_element_attributes(e, location, policy, custom_rules, collector);
+                if is_xml_block_element(e.name().as_ref()) {
+                    flush_pending(&mut pending_text, &mut prev_context, collector);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if is_xml_block_element(e.name().as_ref()) {
+                    flush_pending(&mut pending_text, &mut prev_context, collector);
+                }
             }
             Ok(Event::Eof) => {
                 flush_pending(&mut pending_text, &mut prev_context, collector);
                 break;
             }
-            Ok(_) => {
-                flush_pending(&mut pending_text, &mut prev_context, collector);
-            }
+            Ok(_) => {}
             Err(err) => {
                 tracing::warn!(location = %location, error = %err, "Malformed XML encountered during DLP scan; falling back to plain scan");
-                let spans = scan_text_spans(xml, "", policy, custom_rules);
+                let (spans, cap_hit) = scan_text_spans(xml, "", policy, custom_rules);
+                if cap_hit {
+                    collector.record_inspection_failure(
+                        location,
+                        "DLP span match cap exceeded in malformed XML fallback",
+                        policy.is_enforcing(),
+                    );
+                }
                 collector.record_spans(location, &spans);
+                collector.record_inspection_failure(
+                    location,
+                    "Malformed XML encountered during DLP scan",
+                    policy.is_enforcing(),
+                );
                 break;
             }
         }
     }
 }
 
+struct XmlRedactOutcome {
+    bytes: Vec<u8>,
+    modified: bool,
+    unredactable_sensitive: bool,
+    parse_error: bool,
+}
+
 /// Stream-parse and rewrite an OOXML/ODF XML part, replacing matched sensitive spans inside
-/// text and CDATA nodes while preserving valid XML structure and escaping.
-///
-/// Returns `(rewritten_bytes, was_modified)`.
+/// text and CDATA nodes while preserving valid XML structure and escaping. Also scans XML
+/// attributes, comments, and post-redaction coalesced inline runs so split/attribute/comment
+/// secrets are detected and fail closed rather than leaking unredacted.
 fn scan_and_redact_xml_part(
     xml: &str,
     location: &str,
     policy: &DlpPolicy,
     custom_rules: &[CompiledCustomRule<'_>],
     collector: &mut FindingCollector,
-) -> (Vec<u8>, bool) {
+) -> XmlRedactOutcome {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Cursor::new(Vec::with_capacity(xml.len())));
 
+    let marker = policy.bounded_redaction_marker();
     let mut pending_text = String::new();
     let mut pending_events: Vec<Event<'static>> = Vec::new();
     let mut prev_context = String::new();
+    let mut post_redact_coalesced = String::new();
+    let mut coalesced_ctx = String::new();
     let mut modified = false;
+    let mut unredactable_sensitive = false;
+
+    let check_coalesced = |coalesced: &mut String,
+                           c_ctx: &mut String,
+                           collector: &mut FindingCollector,
+                           unredactable: &mut bool| {
+        if coalesced.is_empty() {
+            return;
+        }
+        let (spans, cap_hit) = scan_text_spans(coalesced, c_ctx, policy, custom_rules);
+        if cap_hit {
+            collector.record_inspection_failure(
+                location,
+                "DLP span match cap exceeded in coalesced XML text",
+                policy.is_enforcing(),
+            );
+        }
+        if !spans.is_empty() {
+            if spans.iter().any(|s| s.action == DlpAction::Redact) {
+                *unredactable = true;
+            }
+            collector.record_spans(location, &spans);
+        }
+        append_context_tail(c_ctx, coalesced);
+        coalesced.clear();
+    };
 
     let flush_pending = |pending: &mut String,
                          raw_events: &mut Vec<Event<'static>>,
                          prev_ctx: &mut String,
+                         post_coalesced: &mut String,
                          writer: &mut Writer<Cursor<Vec<u8>>>,
                          collector: &mut FindingCollector,
-                         modified: &mut bool|
+                         modified: &mut bool,
+                         unredactable: &mut bool|
      -> bool {
         if pending.is_empty() && raw_events.is_empty() {
             return true;
         }
-        let spans = scan_text_spans(pending, prev_ctx, policy, custom_rules);
+        let (spans, cap_hit) = scan_text_spans(pending, prev_ctx, policy, custom_rules);
+        if cap_hit {
+            collector.record_inspection_failure(
+                location,
+                "DLP span match cap exceeded during XML redaction",
+                policy.is_enforcing(),
+            );
+            *unredactable = true;
+        }
         if !spans.is_empty() {
             collector.record_spans(location, &spans);
         }
-        let (redacted, did_redact) = apply_redactions(pending, &spans, &policy.redaction_marker);
+        let (redacted, did_redact, overflowed) = apply_redactions(pending, &spans, marker);
+        if overflowed {
+            collector.record_inspection_failure(
+                location,
+                "Redacted XML output exceeded maximum size cap",
+                policy.is_enforcing(),
+            );
+            *unredactable = true;
+            return false;
+        }
         append_context_tail(prev_ctx, pending);
-        pending.clear();
 
         if did_redact {
             *modified = true;
+            post_coalesced.push_str(&redacted);
+            pending.clear();
             raw_events.clear();
             // `BytesText::new` properly XML-escapes special characters (`<`, `>`, `&`, etc.).
             writer
                 .write_event(Event::Text(BytesText::new(&redacted)))
                 .is_ok()
         } else {
+            post_coalesced.push_str(pending);
+            pending.clear();
             let mut ok = true;
             for ev in raw_events.drain(..) {
                 if writer.write_event(ev).is_err() {
@@ -1651,17 +2265,29 @@ fn scan_and_redact_xml_part(
                         &mut pending_text,
                         &mut pending_events,
                         &mut prev_context,
+                        &mut post_redact_coalesced,
                         &mut writer,
                         collector,
                         &mut modified,
+                        &mut unredactable_sensitive,
                     ) {
-                        return (xml.as_bytes().to_vec(), false);
+                        return XmlRedactOutcome {
+                            bytes: xml.as_bytes().to_vec(),
+                            modified: false,
+                            unredactable_sensitive: true,
+                            parse_error: true,
+                        };
                     }
                     if writer
                         .write_event(Event::GeneralRef(r.into_owned()))
                         .is_err()
                     {
-                        return (xml.as_bytes().to_vec(), false);
+                        return XmlRedactOutcome {
+                            bytes: xml.as_bytes().to_vec(),
+                            modified: false,
+                            unredactable_sensitive: true,
+                            parse_error: true,
+                        };
                     }
                 }
             }
@@ -1670,32 +2296,235 @@ fn scan_and_redact_xml_part(
                     &mut pending_text,
                     &mut pending_events,
                     &mut prev_context,
+                    &mut post_redact_coalesced,
                     &mut writer,
                     collector,
                     &mut modified,
+                    &mut unredactable_sensitive,
                 ) {
-                    return (xml.as_bytes().to_vec(), false);
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
                 }
                 let text = c.xml_content(XmlVersion::default());
-                let spans = scan_text_spans(&text, &prev_context, policy, custom_rules);
+                let (spans, cap_hit) = scan_text_spans(&text, &prev_context, policy, custom_rules);
+                if cap_hit {
+                    collector.record_inspection_failure(
+                        location,
+                        "DLP span match cap exceeded in XML CDATA",
+                        policy.is_enforcing(),
+                    );
+                    unredactable_sensitive = true;
+                }
                 if !spans.is_empty() {
                     collector.record_spans(location, &spans);
                 }
-                let (redacted, did_redact) =
-                    apply_redactions(&text, &spans, &policy.redaction_marker);
+                let (redacted, did_redact, overflowed) = apply_redactions(&text, &spans, marker);
+                if overflowed {
+                    collector.record_inspection_failure(
+                        location,
+                        "Redacted CDATA exceeded maximum size cap",
+                        policy.is_enforcing(),
+                    );
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
+                }
                 append_context_tail(&mut prev_context, &text);
                 if did_redact {
                     modified = true;
+                    post_redact_coalesced.push_str(&redacted);
                     let write_res = if redacted.contains("]]>") {
                         writer.write_event(Event::Text(BytesText::new(&redacted)))
                     } else {
                         writer.write_event(Event::CData(BytesCData::new(redacted)))
                     };
                     if write_res.is_err() {
-                        return (xml.as_bytes().to_vec(), false);
+                        return XmlRedactOutcome {
+                            bytes: xml.as_bytes().to_vec(),
+                            modified: false,
+                            unredactable_sensitive: true,
+                            parse_error: true,
+                        };
                     }
-                } else if writer.write_event(Event::CData(c.into_owned())).is_err() {
-                    return (xml.as_bytes().to_vec(), false);
+                } else {
+                    post_redact_coalesced.push_str(&text);
+                    if writer.write_event(Event::CData(c.into_owned())).is_err() {
+                        return XmlRedactOutcome {
+                            bytes: xml.as_bytes().to_vec(),
+                            modified: false,
+                            unredactable_sensitive: true,
+                            parse_error: true,
+                        };
+                    }
+                }
+            }
+            Ok(Event::Comment(c)) => {
+                if !flush_pending(
+                    &mut pending_text,
+                    &mut pending_events,
+                    &mut prev_context,
+                    &mut post_redact_coalesced,
+                    &mut writer,
+                    collector,
+                    &mut modified,
+                    &mut unredactable_sensitive,
+                ) {
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
+                }
+                let comment_text = c.xml_content(XmlVersion::default());
+                if !comment_text.is_empty() {
+                    let (spans, cap_hit) =
+                        scan_text_spans(&comment_text, &prev_context, policy, custom_rules);
+                    if cap_hit {
+                        collector.record_inspection_failure(
+                            location,
+                            "DLP span match cap exceeded in XML comment",
+                            policy.is_enforcing(),
+                        );
+                    }
+                    if !spans.is_empty() {
+                        if spans.iter().any(|s| s.action == DlpAction::Redact) {
+                            unredactable_sensitive = true;
+                        }
+                        collector.record_spans(location, &spans);
+                    }
+                }
+                if writer.write_event(Event::Comment(c.into_owned())).is_err() {
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
+                }
+            }
+            Ok(Event::Start(e)) => {
+                if !flush_pending(
+                    &mut pending_text,
+                    &mut pending_events,
+                    &mut prev_context,
+                    &mut post_redact_coalesced,
+                    &mut writer,
+                    collector,
+                    &mut modified,
+                    &mut unredactable_sensitive,
+                ) {
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
+                }
+                if scan_xml_element_attributes(&e, location, policy, custom_rules, collector) {
+                    unredactable_sensitive = true;
+                }
+                if is_xml_block_element(e.name().as_ref())
+                    || post_redact_coalesced.len() >= 128 * 1024
+                {
+                    check_coalesced(
+                        &mut post_redact_coalesced,
+                        &mut coalesced_ctx,
+                        collector,
+                        &mut unredactable_sensitive,
+                    );
+                }
+                if writer.write_event(Event::Start(e.into_owned())).is_err() {
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if !flush_pending(
+                    &mut pending_text,
+                    &mut pending_events,
+                    &mut prev_context,
+                    &mut post_redact_coalesced,
+                    &mut writer,
+                    collector,
+                    &mut modified,
+                    &mut unredactable_sensitive,
+                ) {
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
+                }
+                if scan_xml_element_attributes(&e, location, policy, custom_rules, collector) {
+                    unredactable_sensitive = true;
+                }
+                if is_xml_block_element(e.name().as_ref())
+                    || post_redact_coalesced.len() >= 128 * 1024
+                {
+                    check_coalesced(
+                        &mut post_redact_coalesced,
+                        &mut coalesced_ctx,
+                        collector,
+                        &mut unredactable_sensitive,
+                    );
+                }
+                if writer.write_event(Event::Empty(e.into_owned())).is_err() {
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
+                }
+            }
+            Ok(Event::End(e)) => {
+                if !flush_pending(
+                    &mut pending_text,
+                    &mut pending_events,
+                    &mut prev_context,
+                    &mut post_redact_coalesced,
+                    &mut writer,
+                    collector,
+                    &mut modified,
+                    &mut unredactable_sensitive,
+                ) {
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
+                }
+                if is_xml_block_element(e.name().as_ref())
+                    || post_redact_coalesced.len() >= 128 * 1024
+                {
+                    check_coalesced(
+                        &mut post_redact_coalesced,
+                        &mut coalesced_ctx,
+                        collector,
+                        &mut unredactable_sensitive,
+                    );
+                }
+                if writer.write_event(Event::End(e.into_owned())).is_err() {
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
                 }
             }
             Ok(Event::Eof) => {
@@ -1703,12 +2532,25 @@ fn scan_and_redact_xml_part(
                     &mut pending_text,
                     &mut pending_events,
                     &mut prev_context,
+                    &mut post_redact_coalesced,
                     &mut writer,
                     collector,
                     &mut modified,
+                    &mut unredactable_sensitive,
                 ) {
-                    return (xml.as_bytes().to_vec(), false);
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
                 }
+                check_coalesced(
+                    &mut post_redact_coalesced,
+                    &mut coalesced_ctx,
+                    collector,
+                    &mut unredactable_sensitive,
+                );
                 break;
             }
             Ok(ev) => {
@@ -1716,36 +2558,141 @@ fn scan_and_redact_xml_part(
                     &mut pending_text,
                     &mut pending_events,
                     &mut prev_context,
+                    &mut post_redact_coalesced,
                     &mut writer,
                     collector,
                     &mut modified,
+                    &mut unredactable_sensitive,
                 ) {
-                    return (xml.as_bytes().to_vec(), false);
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
                 }
                 if writer.write_event(ev.into_owned()).is_err() {
-                    return (xml.as_bytes().to_vec(), false);
+                    return XmlRedactOutcome {
+                        bytes: xml.as_bytes().to_vec(),
+                        modified: false,
+                        unredactable_sensitive: true,
+                        parse_error: true,
+                    };
                 }
             }
             Err(err) => {
-                tracing::warn!(location = %location, error = %err, "Malformed XML during DLP redaction; preserving original part");
-                return (xml.as_bytes().to_vec(), false);
+                tracing::warn!(location = %location, error = %err, "Malformed XML during DLP redaction; running fallback plain scan and failing closed");
+                let (spans, cap_hit) = scan_text_spans(xml, "", policy, custom_rules);
+                if cap_hit {
+                    collector.record_inspection_failure(
+                        location,
+                        "DLP span match cap exceeded in malformed XML fallback",
+                        policy.is_enforcing(),
+                    );
+                }
+                let had_redact = spans.iter().any(|s| s.action == DlpAction::Redact);
+                collector.record_spans(location, &spans);
+                collector.record_inspection_failure(
+                    location,
+                    "Malformed XML part cannot be safely redacted",
+                    policy.is_enforcing(),
+                );
+                return XmlRedactOutcome {
+                    bytes: xml.as_bytes().to_vec(),
+                    modified: false,
+                    unredactable_sensitive: unredactable_sensitive || had_redact,
+                    parse_error: true,
+                };
             }
         }
     }
 
     if modified {
-        (writer.into_inner().into_inner(), true)
+        XmlRedactOutcome {
+            bytes: writer.into_inner().into_inner(),
+            modified: true,
+            unredactable_sensitive,
+            parse_error: false,
+        }
     } else {
-        (xml.as_bytes().to_vec(), false)
+        XmlRedactOutcome {
+            bytes: xml.as_bytes().to_vec(),
+            modified: false,
+            unredactable_sensitive,
+            parse_error: false,
+        }
     }
+}
+
+fn scan_zip_member_bytes(
+    name: &str,
+    buf: &[u8],
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let prev_redact = collector.has_redact_finding;
+    if lower.ends_with(".xml") || lower.ends_with(".rels") {
+        let (xml_str, _) = decode_text_with_encoding(buf);
+        scan_xml_text_nodes(&xml_str, name, policy, custom_rules, collector);
+    } else if looks_like_pdf(buf, "", name) {
+        let pdf = extract_pdf_text(buf);
+        if !pdf.text.is_empty() {
+            let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, custom_rules);
+            if cap_hit {
+                collector.record_inspection_failure(
+                    name,
+                    "DLP span match cap exceeded in embedded PDF",
+                    policy.is_enforcing(),
+                );
+            }
+            collector.record_spans(name, &spans);
+        }
+        if pdf.truncated {
+            collector.record_inspection_failure(
+                name,
+                pdf.reason
+                    .as_deref()
+                    .unwrap_or("Embedded PDF inspection truncated"),
+                policy.is_enforcing(),
+            );
+        }
+    } else if is_text_format(buf, "", name) {
+        let (text, _) = decode_text_with_encoding(buf);
+        let (spans, cap_hit) = scan_text_spans(&text, "", policy, custom_rules);
+        if cap_hit {
+            collector.record_inspection_failure(
+                name,
+                "DLP span match cap exceeded in ZIP text member",
+                policy.is_enforcing(),
+            );
+        }
+        collector.record_spans(name, &spans);
+    } else {
+        let printable = extract_printable_runs(buf, MAX_ZIP_TOTAL_BYTES);
+        if !printable.is_empty() {
+            let (spans, cap_hit) = scan_text_spans(&printable, "", policy, custom_rules);
+            if cap_hit {
+                collector.record_inspection_failure(
+                    name,
+                    "DLP span match cap exceeded in ZIP binary member",
+                    policy.is_enforcing(),
+                );
+            }
+            collector.record_spans(name, &spans);
+        }
+    }
+    !prev_redact && collector.has_redact_finding
 }
 
 // ============================================================================
 // Public Scan & Redaction Entrypoints
 // ============================================================================
 
-/// Scan raw bytes across supported formats (plain text/CSV/HTML/JSON/XML with UTF-8 or UTF-16 BOM,
-/// OOXML/ODF ZIP XML parts bounded to 16 MiB and 100 entries, and PDF text streams) under `policy`.
+/// Scan raw bytes across supported formats (plain text/CSV/HTML/JSON/XML with UTF-8 or UTF-16
+/// with/without BOM, OOXML/ODF/ZIP archives validated via `open_zip_validated` under bounded
+/// budgets, and PDF text/annotation/metadata streams) under `policy`.
 ///
 /// Returned [`DlpReport`] findings ALWAYS have sensitive matches masked.
 pub fn scan_bytes_dlp(
@@ -1760,57 +2707,134 @@ pub fn scan_bytes_dlp(
 
     let custom_rules = compile_custom_rules(policy);
     let mut collector = FindingCollector::new(&policy.name);
+    let enforcing = policy.is_enforcing();
 
-    // 1. OOXML / ODF ZIP XML parts (*.xml inside ZIP, bounded to 16 MiB total & 100 entries)
-    if looks_like_zip(bytes) {
-        if let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) {
-            let mut xml_count = 0usize;
-            let mut total_xml_bytes = 0usize;
-            for i in 0..archive.len() {
-                if xml_count >= MAX_ZIP_XML_ENTRIES || total_xml_bytes >= MAX_ZIP_TOTAL_BYTES {
-                    break;
+    // 1. OOXML / ODF / generic ZIP archives (validated against multi-EOCD, duplicate CD, header mismatch)
+    if is_zip_container(bytes, file_type) {
+        match open_zip_validated(bytes) {
+            Ok(mut archive) => {
+                let total_entries = archive.len();
+                if total_entries > MAX_ZIP_ENTRIES {
+                    collector.record_inspection_failure(
+                        "zip",
+                        &format!(
+                            "ZIP entry count ({total_entries}) exceeds DLP inspection cap ({MAX_ZIP_ENTRIES})"
+                        ),
+                        enforcing,
+                    );
                 }
-                let Ok(entry) = archive.by_index(i) else {
-                    continue;
-                };
-                if entry.is_dir() {
-                    continue;
+                let mut total_scanned_bytes = 0usize;
+                for i in 0..total_entries.min(MAX_ZIP_ENTRIES) {
+                    let Ok(entry) = archive.by_index(i) else {
+                        collector.record_inspection_failure(
+                            "zip",
+                            &format!("Failed to open ZIP entry #{i} for DLP inspection"),
+                            enforcing,
+                        );
+                        continue;
+                    };
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let (name, invalid_name) = match entry.name() {
+                        Ok(n) => (n.into_owned(), false),
+                        Err(_) => (String::from_utf8_lossy(entry.name_raw()).into_owned(), true),
+                    };
+                    if invalid_name {
+                        collector.record_inspection_failure(
+                            &name,
+                            "ZIP entry has invalid non-UTF-8 filename",
+                            enforcing,
+                        );
+                    }
+                    let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_scanned_bytes);
+                    if remaining == 0 {
+                        collector.record_inspection_failure(
+                            &name,
+                            "ZIP aggregate DLP byte budget exhausted with remaining uninspected entries",
+                            enforcing,
+                        );
+                        break;
+                    }
+                    let mut buf = Vec::new();
+                    if entry
+                        .take((remaining + 1) as u64)
+                        .read_to_end(&mut buf)
+                        .is_err()
+                    {
+                        collector.record_inspection_failure(
+                            &name,
+                            "ZIP entry decompression failed during DLP inspection",
+                            enforcing,
+                        );
+                        continue;
+                    }
+                    let entry_truncated = buf.len() > remaining;
+                    if entry_truncated {
+                        buf.truncate(remaining);
+                        collector.record_inspection_failure(
+                            &name,
+                            "ZIP entry exceeded aggregate DLP inspection byte budget",
+                            enforcing,
+                        );
+                    }
+                    total_scanned_bytes = total_scanned_bytes.saturating_add(buf.len());
+                    scan_zip_member_bytes(&name, &buf, policy, &custom_rules, &mut collector);
+                    if entry_truncated {
+                        break;
+                    }
                 }
-                let Ok(name_cow) = entry.name() else {
-                    continue;
-                };
-                let name = name_cow.into_owned();
-                if !name.to_ascii_lowercase().ends_with(".xml") {
-                    continue;
-                }
-                xml_count += 1;
-                let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_xml_bytes);
-                let mut buf = Vec::new();
-                if entry.take(remaining as u64).read_to_end(&mut buf).is_err() {
-                    continue;
-                }
-                total_xml_bytes = total_xml_bytes.saturating_add(buf.len());
-                let (xml_str, _) = decode_text_with_encoding(&buf);
-                scan_xml_text_nodes(&xml_str, &name, policy, &custom_rules, &mut collector);
+                return collector.into_report();
             }
-            return collector.into_report();
+            Err(reason) => {
+                collector.record_inspection_failure(
+                    "zip",
+                    &format!("ZIP structural validation failed: {reason}"),
+                    enforcing,
+                );
+                let printable = extract_printable_runs(bytes, MAX_ZIP_TOTAL_BYTES);
+                if !printable.is_empty() {
+                    let (spans, _) = scan_text_spans(&printable, "", policy, &custom_rules);
+                    collector.record_spans("body", &spans);
+                }
+                return collector.into_report();
+            }
         }
     }
 
     // 2. PDF documents
     if looks_like_pdf(bytes, file_type, filename) {
-        let pdf_text = extract_pdf_text(bytes);
-        if !pdf_text.is_empty() {
-            let spans = scan_text_spans(&pdf_text, "", policy, &custom_rules);
+        let pdf = extract_pdf_text(bytes);
+        if !pdf.text.is_empty() {
+            let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, &custom_rules);
+            if cap_hit {
+                collector.record_inspection_failure(
+                    "pdf:text",
+                    "DLP span match cap exceeded in PDF text",
+                    enforcing,
+                );
+            }
             collector.record_spans("pdf:text", &spans);
+        }
+        if pdf.truncated {
+            collector.record_inspection_failure(
+                "pdf",
+                pdf.reason
+                    .as_deref()
+                    .unwrap_or("PDF inspection truncated or incomplete"),
+                enforcing,
+            );
         }
         return collector.into_report();
     }
 
-    // 3. Plain text / CSV / HTML / SVG / XML / JSON / UTF-16LE/BE with BOM
+    // 3. Plain text / CSV / HTML / SVG / XML / JSON / UTF-16LE/BE (with or without BOM)
     if is_text_format(bytes, file_type, filename) {
         let (text, _) = decode_text_with_encoding(bytes);
-        let spans = scan_text_spans(&text, "", policy, &custom_rules);
+        let (spans, cap_hit) = scan_text_spans(&text, "", policy, &custom_rules);
+        if cap_hit {
+            collector.record_inspection_failure("body", "DLP span match cap exceeded", enforcing);
+        }
         collector.record_spans("body", &spans);
         return collector.into_report();
     }
@@ -1818,7 +2842,14 @@ pub fn scan_bytes_dlp(
     // 4. Generic binary fallback: inspect printable ASCII runs (read-only)
     let printable = extract_printable_runs(bytes, MAX_ZIP_TOTAL_BYTES);
     if !printable.is_empty() {
-        let spans = scan_text_spans(&printable, "", policy, &custom_rules);
+        let (spans, cap_hit) = scan_text_spans(&printable, "", policy, &custom_rules);
+        if cap_hit {
+            collector.record_inspection_failure(
+                "body",
+                "DLP span match cap exceeded in binary printable scan",
+                enforcing,
+            );
+        }
         collector.record_spans("body", &spans);
     }
 
@@ -1829,9 +2860,13 @@ pub fn scan_bytes_dlp(
 /// - If any matched finding triggers [`DlpAction::Block`], sets `report.blocked = true` and
 ///   returns `(report, None)`.
 /// - If any matched finding triggers [`DlpAction::Redact`], performs inline redaction for plain
-///   text / CSV / HTML / SVG / XML / JSON / Markdown and OOXML ZIPs (`.docx`/`.xlsx`/`.pptx`),
+///   text / CSV / HTML / SVG / XML / JSON / Markdown and redactable OOXML/ODF XML parts,
 ///   preserving valid ZIP structure and XML escaping, and returns `(report, Some(redacted_bytes))`.
-/// - Otherwise returns `(report, Some(bytes.to_vec()))`.
+/// - **Fail-closed guarantee:** Whenever a [`DlpAction::Redact`] finding occurs in a format or part
+///   that cannot be safely rewritten (PDF, binary, non-redactable OOXML/ODF part, non-XML ZIP
+///   member, XML attribute/comment/split run, malformed XML, oversized ZIP, or failed rebuild),
+///   or an enforcing policy hits an inspection limit / malformed container, sets `report.blocked = true`
+///   and returns `(report, None)` rather than releasing unredacted sensitive data.
 pub fn redact_bytes_dlp(
     bytes: &[u8],
     file_type: &str,
@@ -1844,131 +2879,283 @@ pub fn redact_bytes_dlp(
 
     let custom_rules = compile_custom_rules(policy);
     let mut collector = FindingCollector::new(&policy.name);
+    let enforcing = policy.is_enforcing();
 
-    // 1. OOXML / ODF ZIP archives
-    if looks_like_zip(bytes) {
-        if let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) {
-            let mut entries_out: Vec<(String, Vec<u8>, CompressionMethod)> = Vec::new();
-            let mut xml_count = 0usize;
-            let mut total_xml_bytes = 0usize;
-            let mut total_passthrough_bytes = 0usize;
-            let mut any_xml_modified = false;
-            let mut can_rebuild_zip = true;
-
-            for i in 0..archive.len() {
-                let Ok(entry) = archive.by_index(i) else {
-                    can_rebuild_zip = false;
-                    continue;
-                };
-                if entry.is_dir() {
-                    continue;
+    // 1. OOXML / ODF / generic ZIP archives
+    if is_zip_container(bytes, file_type) {
+        match open_zip_validated(bytes) {
+            Ok(mut archive) => {
+                let total_entries = archive.len();
+                if total_entries > MAX_ZIP_ENTRIES {
+                    collector.record_inspection_failure(
+                        "zip",
+                        &format!(
+                            "ZIP entry count ({total_entries}) exceeds DLP inspection cap ({MAX_ZIP_ENTRIES})"
+                        ),
+                        enforcing,
+                    );
                 }
-                let Ok(name_cow) = entry.name() else {
-                    continue;
-                };
-                let name = name_cow.into_owned();
-                let compression = match entry.compression() {
-                    CompressionMethod::Stored => CompressionMethod::Stored,
-                    _ => CompressionMethod::Deflated,
-                };
-                let is_xml = name.to_ascii_lowercase().ends_with(".xml");
 
-                if is_xml
-                    && xml_count < MAX_ZIP_XML_ENTRIES
-                    && total_xml_bytes < MAX_ZIP_TOTAL_BYTES
-                {
-                    xml_count += 1;
-                    let remaining = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_xml_bytes);
-                    let mut buf = Vec::new();
-                    if entry.take(remaining as u64).read_to_end(&mut buf).is_err() {
+                let mut entries_out: Vec<(String, Vec<u8>, CompressionMethod)> = Vec::new();
+                let mut total_scanned_bytes = 0usize;
+                let mut total_passthrough_bytes = 0usize;
+                let mut any_xml_modified = false;
+                let mut any_unredacted_sensitive = false;
+                let mut can_rebuild_zip = total_entries <= MAX_ZIP_ENTRIES;
+
+                for i in 0..total_entries.min(MAX_ZIP_ENTRIES) {
+                    let Ok(entry) = archive.by_index(i) else {
                         can_rebuild_zip = false;
+                        collector.record_inspection_failure(
+                            "zip",
+                            &format!("Failed to open ZIP entry #{i} during DLP redaction"),
+                            enforcing,
+                        );
+                        continue;
+                    };
+                    if entry.is_dir() {
                         continue;
                     }
-                    total_xml_bytes = total_xml_bytes.saturating_add(buf.len());
-
-                    let (decoded, enc) = decode_text_with_encoding(&buf);
-                    let xml_str = match enc {
-                        TextEncoding::Utf16LeBom | TextEncoding::Utf16BeBom => {
-                            normalize_utf16_xml_decl(&decoded)
-                        }
-                        _ => decoded,
+                    let (name, invalid_name) = match entry.name() {
+                        Ok(n) => (n.into_owned(), false),
+                        Err(_) => (String::from_utf8_lossy(entry.name_raw()).into_owned(), true),
                     };
-
-                    if is_redactable_ooxml_part(&name) && policy.has_any_redact_action() {
-                        let (rewritten, modified) = scan_and_redact_xml_part(
-                            &xml_str,
+                    if invalid_name {
+                        can_rebuild_zip = false;
+                        collector.record_inspection_failure(
                             &name,
+                            "ZIP entry has invalid non-UTF-8 filename",
+                            enforcing,
+                        );
+                    }
+                    let compression = match entry.compression() {
+                        CompressionMethod::Stored => CompressionMethod::Stored,
+                        _ => CompressionMethod::Deflated,
+                    };
+                    let lower_name = name.to_ascii_lowercase();
+                    let is_xml = lower_name.ends_with(".xml");
+
+                    let remaining_scan = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_scanned_bytes);
+                    let remaining_pass = MAX_ZIP_PASSTHROUGH_ENTRY_BYTES.min(
+                        MAX_ZIP_TOTAL_PASSTHROUGH_BYTES.saturating_sub(total_passthrough_bytes),
+                    );
+
+                    if remaining_scan == 0 {
+                        can_rebuild_zip = false;
+                        collector.record_inspection_failure(
+                            &name,
+                            "ZIP aggregate DLP byte budget exhausted with remaining entries",
+                            enforcing,
+                        );
+                        break;
+                    }
+
+                    let mut buf = Vec::new();
+                    if entry
+                        .take((remaining_scan + 1) as u64)
+                        .read_to_end(&mut buf)
+                        .is_err()
+                    {
+                        can_rebuild_zip = false;
+                        collector.record_inspection_failure(
+                            &name,
+                            "ZIP entry decompression failed during DLP redaction",
+                            enforcing,
+                        );
+                        continue;
+                    }
+                    let entry_truncated = buf.len() > remaining_scan;
+                    if entry_truncated {
+                        buf.truncate(remaining_scan);
+                        can_rebuild_zip = false;
+                        collector.record_inspection_failure(
+                            &name,
+                            "ZIP entry exceeded aggregate DLP inspection byte budget",
+                            enforcing,
+                        );
+                    }
+                    total_scanned_bytes = total_scanned_bytes.saturating_add(buf.len());
+
+                    let out_entry_bytes = if is_xml {
+                        let (decoded, enc) = decode_text_with_encoding(&buf);
+                        let xml_str = match enc {
+                            TextEncoding::Utf16LeBom
+                            | TextEncoding::Utf16BeBom
+                            | TextEncoding::Utf16Le
+                            | TextEncoding::Utf16Be => normalize_utf16_xml_decl(&decoded),
+                            _ => decoded,
+                        };
+
+                        if is_redactable_ooxml_part(&name) && policy.has_any_redact_action() {
+                            let outcome = scan_and_redact_xml_part(
+                                &xml_str,
+                                &name,
+                                policy,
+                                &custom_rules,
+                                &mut collector,
+                            );
+                            if outcome.unredactable_sensitive || outcome.parse_error {
+                                any_unredacted_sensitive = true;
+                            }
+                            if outcome.modified {
+                                any_xml_modified = true;
+                                outcome.bytes
+                            } else {
+                                buf
+                            }
+                        } else {
+                            let prev_redact = collector.has_redact_finding;
+                            scan_xml_text_nodes(
+                                &xml_str,
+                                &name,
+                                policy,
+                                &custom_rules,
+                                &mut collector,
+                            );
+                            // Any Redact finding inside a non-redactable XML part (e.g. customXml/*.xml,
+                            // styles.xml) cannot be rewritten in-place -> fail closed.
+                            if collector.has_redact_finding
+                                && (!prev_redact
+                                    || collector.by_key.values().any(|f| {
+                                        f.location == name && f.action_taken == DlpAction::Redact
+                                    }))
+                            {
+                                any_unredacted_sensitive = true;
+                            }
+                            buf
+                        }
+                    } else {
+                        let new_redact = scan_zip_member_bytes(
+                            &name,
+                            &buf,
                             policy,
                             &custom_rules,
                             &mut collector,
                         );
-                        if modified {
-                            any_xml_modified = true;
-                            entries_out.push((name, rewritten, compression));
-                        } else {
-                            entries_out.push((name, buf, compression));
+                        if new_redact
+                            || collector
+                                .by_key
+                                .values()
+                                .any(|f| f.location == name && f.action_taken == DlpAction::Redact)
+                        {
+                            any_unredacted_sensitive = true;
                         }
-                    } else {
-                        scan_xml_text_nodes(&xml_str, &name, policy, &custom_rules, &mut collector);
-                        entries_out.push((name, buf, compression));
+                        buf
+                    };
+
+                    if out_entry_bytes.len() > remaining_pass {
+                        can_rebuild_zip = false;
+                    } else if can_rebuild_zip {
+                        total_passthrough_bytes =
+                            total_passthrough_bytes.saturating_add(out_entry_bytes.len());
+                        entries_out.push((name, out_entry_bytes, compression));
                     }
-                } else {
-                    let cap = MAX_ZIP_PASSTHROUGH_ENTRY_BYTES.min(
-                        MAX_ZIP_TOTAL_PASSTHROUGH_BYTES.saturating_sub(total_passthrough_bytes),
+
+                    if entry_truncated {
+                        break;
+                    }
+                }
+
+                if any_unredacted_sensitive {
+                    collector.record_inspection_failure(
+                        "zip",
+                        "Sensitive content requiring redaction occurred in non-redactable ZIP/XML part",
+                        true,
                     );
-                    if cap == 0 {
-                        can_rebuild_zip = false;
-                        continue;
-                    }
-                    let mut buf = Vec::new();
-                    if entry.take((cap + 1) as u64).read_to_end(&mut buf).is_err()
-                        || buf.len() > cap
-                    {
-                        can_rebuild_zip = false;
-                        continue;
-                    }
-                    total_passthrough_bytes = total_passthrough_bytes.saturating_add(buf.len());
-                    entries_out.push((name, buf, compression));
                 }
-            }
 
-            if collector.blocked {
-                let report = collector.into_report();
-                return (report, None);
-            }
+                if collector.blocked {
+                    let report = collector.into_report();
+                    return (report, None);
+                }
 
-            if any_xml_modified && can_rebuild_zip {
-                let mut out_cursor = Cursor::new(Vec::with_capacity(bytes.len()));
-                let build_ok = {
-                    let mut zw = ZipWriter::new(&mut out_cursor);
-                    let mut ok = true;
-                    for (name, data, method) in &entries_out {
-                        let opts = SimpleFileOptions::default().compression_method(*method);
-                        if zw.start_file(name, opts).is_err() || zw.write_all(data).is_err() {
-                            ok = false;
-                            break;
+                if collector.has_redact_finding || any_xml_modified {
+                    if can_rebuild_zip && any_xml_modified {
+                        let mut out_cursor = Cursor::new(Vec::with_capacity(bytes.len()));
+                        let build_ok = {
+                            let mut zw = ZipWriter::new(&mut out_cursor);
+                            let mut ok = true;
+                            for (name, data, method) in &entries_out {
+                                let opts = SimpleFileOptions::default().compression_method(*method);
+                                if zw.start_file(name, opts).is_err() || zw.write_all(data).is_err()
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            ok && zw.finish().is_ok()
+                        };
+                        if build_ok {
+                            collector.redacted = true;
+                            let report = collector.into_report();
+                            return (report, Some(out_cursor.into_inner()));
                         }
                     }
-                    ok && zw.finish().is_ok()
-                };
-                if build_ok {
-                    collector.redacted = true;
+                    // Fail closed: redaction was required but ZIP could not be safely rebuilt.
+                    collector.record_inspection_failure(
+                        "zip",
+                        "ZIP archive could not be safely rebuilt after DLP redaction",
+                        true,
+                    );
                     let report = collector.into_report();
-                    return (report, Some(out_cursor.into_inner()));
+                    return (report, None);
                 }
-            }
 
-            let report = collector.into_report();
-            return (report, Some(bytes.to_vec()));
+                let report = collector.into_report();
+                return (report, Some(bytes.to_vec()));
+            }
+            Err(reason) => {
+                collector.record_inspection_failure(
+                    "zip",
+                    &format!("ZIP structural validation failed: {reason}"),
+                    enforcing,
+                );
+                let printable = extract_printable_runs(bytes, MAX_ZIP_TOTAL_BYTES);
+                if !printable.is_empty() {
+                    let (spans, _) = scan_text_spans(&printable, "", policy, &custom_rules);
+                    collector.record_spans("body", &spans);
+                }
+                if collector.has_redact_finding {
+                    collector.blocked = true;
+                }
+                let report = collector.into_report();
+                if report.blocked {
+                    return (report, None);
+                }
+                return (report, Some(bytes.to_vec()));
+            }
         }
     }
 
-    // 2. PDF documents (detection & block enforcement; PDF stream inline rewrite is not performed)
+    // 2. PDF documents (inline PDF stream rewriting is not supported; fail closed on Redact findings)
     if looks_like_pdf(bytes, file_type, filename) {
-        let pdf_text = extract_pdf_text(bytes);
-        if !pdf_text.is_empty() {
-            let spans = scan_text_spans(&pdf_text, "", policy, &custom_rules);
+        let pdf = extract_pdf_text(bytes);
+        if !pdf.text.is_empty() {
+            let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, &custom_rules);
+            if cap_hit {
+                collector.record_inspection_failure(
+                    "pdf:text",
+                    "DLP span match cap exceeded in PDF text",
+                    enforcing,
+                );
+            }
             collector.record_spans("pdf:text", &spans);
+        }
+        if pdf.truncated {
+            collector.record_inspection_failure(
+                "pdf",
+                pdf.reason
+                    .as_deref()
+                    .unwrap_or("PDF inspection truncated or incomplete"),
+                enforcing,
+            );
+        }
+        if collector.has_redact_finding {
+            collector.record_inspection_failure(
+                "pdf",
+                "PDF format cannot be safely inline-redacted; failing closed",
+                true,
+            );
         }
         let report = collector.into_report();
         if report.blocked {
@@ -1980,7 +3167,10 @@ pub fn redact_bytes_dlp(
     // 3. Plain text / CSV / HTML / SVG / XML / JSON / Markdown (inline redaction supported)
     if is_text_format(bytes, file_type, filename) {
         let (text, enc) = decode_text_with_encoding(bytes);
-        let spans = scan_text_spans(&text, "", policy, &custom_rules);
+        let (spans, cap_hit) = scan_text_spans(&text, "", policy, &custom_rules);
+        if cap_hit {
+            collector.record_inspection_failure("body", "DLP span match cap exceeded", enforcing);
+        }
         collector.record_spans("body", &spans);
 
         if collector.blocked {
@@ -1988,23 +3178,56 @@ pub fn redact_bytes_dlp(
             return (report, None);
         }
 
-        let (redacted_text, changed) = apply_redactions(&text, &spans, &policy.redaction_marker);
+        let (redacted_text, changed, overflowed) =
+            apply_redactions(&text, &spans, policy.bounded_redaction_marker());
+        if overflowed {
+            collector.record_inspection_failure(
+                "body",
+                "Redacted output exceeded maximum size cap; failing closed",
+                true,
+            );
+            let report = collector.into_report();
+            return (report, None);
+        }
         if changed {
             collector.redacted = true;
             let report = collector.into_report();
             let out_bytes = encode_text_with_encoding(&redacted_text, enc);
             return (report, Some(out_bytes));
         }
+        if collector.has_redact_finding {
+            collector.record_inspection_failure(
+                "body",
+                "Sensitive spans requiring redaction were not rewritten; failing closed",
+                true,
+            );
+            let report = collector.into_report();
+            return (report, None);
+        }
 
         let report = collector.into_report();
         return (report, Some(bytes.to_vec()));
     }
 
-    // 4. Generic binary fallback (scan printable runs; block if triggered)
+    // 4. Generic binary fallback (inline redaction unsupported; fail closed on Redact or Block)
     let printable = extract_printable_runs(bytes, MAX_ZIP_TOTAL_BYTES);
     if !printable.is_empty() {
-        let spans = scan_text_spans(&printable, "", policy, &custom_rules);
+        let (spans, cap_hit) = scan_text_spans(&printable, "", policy, &custom_rules);
+        if cap_hit {
+            collector.record_inspection_failure(
+                "body",
+                "DLP span match cap exceeded in binary printable scan",
+                enforcing,
+            );
+        }
         collector.record_spans("body", &spans);
+    }
+    if collector.has_redact_finding {
+        collector.record_inspection_failure(
+            "body",
+            "Binary file format cannot be safely inline-redacted; failing closed",
+            true,
+        );
     }
     let report = collector.into_report();
     if report.blocked {
@@ -2033,11 +3256,20 @@ struct DlpTableRow {
 /// Core Gantry analysis service performing Proactive Data Loss Prevention (DLP) scanning
 /// for leaked credentials, financial identifiers, government IDs, PII, and custom policy rules.
 #[derive(Debug, Default, Clone)]
-pub struct ProactiveDlpService;
+pub struct ProactiveDlpService {
+    default_policy: Option<DlpPolicy>,
+}
 
 impl ProactiveDlpService {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Construct a `ProactiveDlpService` configured with a server-side [`DlpPolicy`].
+    pub fn with_policy(policy: DlpPolicy) -> Self {
+        Self {
+            default_policy: Some(policy),
+        }
     }
 }
 
@@ -2102,33 +3334,30 @@ impl GantryService for ProactiveDlpService {
     }
 
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
-        // Support either an explicit serialized `DlpPolicy` in `service_params["policy"]`
-        // or a named built-in preset in `service_params["policy_mode"]`.
-        let policy = req
-            .service_params
-            .get("policy")
-            .and_then(|v| serde_json::from_value::<DlpPolicy>(v.clone()).ok())
-            .unwrap_or_else(|| {
-                let mode = req.param_str("policy_mode").unwrap_or("default");
-                DlpPolicy::from_mode(mode)
-            });
-
-        let (report, redacted_opt) = if policy.has_any_redact_action() {
-            redact_bytes_dlp(
-                &req.file_bytes,
-                &req.file_info.file_type,
-                &req.file_name,
-                &policy,
-            )
+        // NEVER honor untrusted inline `DlpPolicy` objects from `service_params["policy"]`.
+        // Resolve ONLY from the allowlisted `policy_mode` preset or the server-configured policy.
+        let policy = if let Some(mode) = req.param_str("policy_mode") {
+            DlpPolicy::from_mode(mode)
+        } else if let Some(ref server_policy) = self.default_policy {
+            server_policy.clone()
         } else {
-            let rep = scan_bytes_dlp(
-                &req.file_bytes,
-                &req.file_info.file_type,
-                &req.file_name,
-                &policy,
-            );
-            (rep, None)
+            DlpPolicy::preset_default()
         };
+
+        let file_bytes = Arc::clone(&req.file_bytes);
+        let file_type = req.file_info.file_type.clone();
+        let file_name = req.file_name.clone();
+
+        let (report, redacted_opt) = tokio::task::spawn_blocking(move || {
+            if policy.has_any_redact_action() {
+                redact_bytes_dlp(&file_bytes, &file_type, &file_name, &policy)
+            } else {
+                let rep = scan_bytes_dlp(&file_bytes, &file_type, &file_name, &policy);
+                (rep, None)
+            }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("ProactiveDlp worker task failed: {e}"))?;
 
         let mut out = ResultBuilder::new();
         if report.findings.is_empty() {
@@ -2535,7 +3764,7 @@ mod tests {
 
         let out_bytes = out_opt.expect("expected redacted OOXML ZIP bytes");
         let mut archive =
-            ZipArchive::new(Cursor::new(&out_bytes)).expect("output must be valid ZIP");
+            zip::ZipArchive::new(Cursor::new(&out_bytes)).expect("output must be valid ZIP");
         let mut rewritten_xml = String::new();
         archive
             .by_name("word/document.xml")
@@ -2612,10 +3841,8 @@ mod tests {
             action: DlpAction::Detect,
         });
 
-        let mut params = BTreeMap::new();
-        params.insert("policy".to_string(), serde_json::to_value(&policy).unwrap());
-
-        let req = make_request("leak.txt", payload.into_bytes(), params);
+        let svc = ProactiveDlpService::with_policy(policy);
+        let req = make_request("leak.txt", payload.into_bytes(), BTreeMap::new());
         let out = svc.execute(&req).await.unwrap();
 
         assert_eq!(out.sections.len(), 1);

@@ -847,21 +847,33 @@ export function CleanFilePage() {
 
               {/* Download Actions */}
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {response?.sanitized_base64 && report.outcome !== 'disallowed' && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadBase64File(
-                        response.sanitized_base64 as string,
-                        report.sanitized_filename || `clean_${reportFilename}`,
-                        report.mime
-                      )
-                    }
-                    className="g-btn-primary"
-                  >
-                    <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
-                    Download clean file
-                  </button>
+                {response?.sanitized_base64 &&
+                  (report.outcome === 'sanitised' || report.outcome === 'clean') && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadBase64File(
+                          response.sanitized_base64 as string,
+                          report.sanitized_filename || `clean_${reportFilename}`,
+                          report.mime
+                        )
+                      }
+                      className="g-btn-primary"
+                    >
+                      <Download className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      Download clean file
+                    </button>
+                  )}
+                {report.outcome === 'disallowed' && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)] text-xs font-medium">
+                    <Ban className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    Blocked — download disabled
+                  </span>
+                )}
+                {report.outcome === 'unsupported' && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-[var(--radius-sm)] border border-[var(--verdict-suspicious-rule)] bg-[var(--verdict-suspicious-bg)] text-[var(--verdict-suspicious)] text-xs font-medium">
+                    Unsupported — not rebuilt
+                  </span>
                 )}
                 {response?.xml_report && (
                   <button
@@ -910,8 +922,27 @@ export function CleanFilePage() {
                 <div className="text-[11px] font-medium text-[var(--color-muted)]">
                   Rebuilt output &amp; MIME
                 </div>
-                <div className="mt-1 text-xs font-medium text-[var(--color-ink)] truncate" title={report.sanitized_filename}>
-                  {report.sanitized_filename || '—'}
+                <div
+                  className={`mt-1 text-xs font-medium truncate ${
+                    report.outcome === 'disallowed'
+                      ? 'text-[var(--verdict-critical)]'
+                      : report.outcome === 'unsupported'
+                        ? 'text-[var(--verdict-suspicious)]'
+                        : 'text-[var(--color-ink)]'
+                  }`}
+                  title={
+                    report.outcome === 'disallowed'
+                      ? 'Blocked by CDR policy'
+                      : report.outcome === 'unsupported'
+                        ? 'Not rebuilt (unsupported format)'
+                        : report.sanitized_filename
+                  }
+                >
+                  {report.outcome === 'disallowed'
+                    ? 'None (blocked by policy)'
+                    : report.outcome === 'unsupported'
+                      ? 'Not rebuilt (unsupported)'
+                      : report.sanitized_filename || '—'}
                 </div>
                 <div className="text-[11px] text-[var(--color-muted)] truncate mt-0.5" title={report.mime}>
                   {report.mime || 'application/octet-stream'}
@@ -938,17 +969,41 @@ export function CleanFilePage() {
                   <span className="text-[11px] font-medium text-[var(--color-muted)]">
                     Rebuilt SHA-256
                   </span>
-                  {report.sanitized_sha256 && <CopyButton value={report.sanitized_sha256} />}
+                  {(report.outcome === 'sanitised' || report.outcome === 'clean') &&
+                    report.sanitized_sha256 && <CopyButton value={report.sanitized_sha256} />}
                 </div>
-                <div className="mt-1 font-mono text-xs tabular-nums text-[var(--color-teal)] truncate" title={report.sanitized_sha256 || ''}>
-                  {report.sanitized_sha256 ? truncateHash(report.sanitized_sha256, 22) : 'None (blocked)'}
+                <div
+                  className={`mt-1 font-mono text-xs tabular-nums truncate ${
+                    report.outcome === 'disallowed'
+                      ? 'text-[var(--verdict-critical)]'
+                      : report.outcome === 'unsupported'
+                        ? 'text-[var(--verdict-suspicious)]'
+                        : 'text-[var(--color-teal)]'
+                  }`}
+                  title={
+                    report.outcome === 'sanitised' || report.outcome === 'clean'
+                      ? report.sanitized_sha256 || ''
+                      : ''
+                  }
+                >
+                  {report.outcome === 'disallowed'
+                    ? 'None (blocked)'
+                    : report.outcome === 'unsupported'
+                      ? 'Not rebuilt (unsupported)'
+                      : report.sanitized_sha256
+                        ? truncateHash(report.sanitized_sha256, 22)
+                        : 'None (blocked)'}
                 </div>
                 <div className="text-[11px] text-[var(--color-muted)] mt-0.5">
-                  {report.sanitized_sha256 && report.sanitized_sha256 !== report.original_sha256
-                    ? 'Digest changed (reconstructed)'
-                    : report.sanitized_sha256
-                      ? 'Digest identical (clean)'
-                      : 'No output emitted'}
+                  {report.outcome === 'disallowed'
+                    ? 'No output emitted (disallowed)'
+                    : report.outcome === 'unsupported'
+                      ? 'Not rebuilt (unsupported)'
+                      : report.sanitized_sha256 && report.sanitized_sha256 !== report.original_sha256
+                        ? 'Digest changed (reconstructed)'
+                        : report.outcome === 'clean' && report.sanitized_sha256
+                          ? 'Digest identical (clean)'
+                          : 'No output emitted'}
                 </div>
               </div>
             </div>

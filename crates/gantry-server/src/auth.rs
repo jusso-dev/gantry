@@ -29,9 +29,53 @@ pub struct WorkerAuth;
 
 /// Request extension recording the effective ACLs of an API-key-authenticated principal.
 #[derive(Debug, Clone)]
-struct ApiKeyAcls(Vec<String>);
+pub struct ApiKeyAcls(pub Vec<String>);
 
-fn acl_allows(acls: &[String], required: &str) -> bool {
+impl ApiKeyAcls {
+    pub fn allows(&self, required: &str) -> bool {
+        acl_allows(&self.0, required)
+    }
+
+    pub fn has_extended(&self) -> bool {
+        self.0
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("E") || a.eq_ignore_ascii_case("C"))
+    }
+}
+
+/// Internal request extension marking that `AuthUser` authenticated via `gantry_session` cookie.
+#[derive(Debug, Clone, Copy)]
+struct SessionCookieAuth;
+
+/// Authenticated caller with principal metadata (API-key ACLs and session-cookie origin).
+#[derive(Debug, Clone)]
+pub struct CallerAuth {
+    pub user: User,
+    pub api_key_acls: Option<Vec<String>>,
+    pub is_session_cookie: bool,
+}
+
+impl CallerAuth {
+    pub fn is_effective_admin(&self) -> bool {
+        self.user.is_admin
+            && self
+                .api_key_acls
+                .as_ref()
+                .is_none_or(|acls| acl_allows(acls, "E"))
+    }
+
+    pub fn allows_acl(&self, required: &str) -> bool {
+        self.api_key_acls
+            .as_ref()
+            .is_none_or(|acls| acl_allows(acls, required))
+    }
+
+    pub fn is_api_key(&self) -> bool {
+        self.api_key_acls.is_some()
+    }
+}
+
+pub(crate) fn acl_allows(acls: &[String], required: &str) -> bool {
     if acls.is_empty() {
         return false;
     }
@@ -40,6 +84,18 @@ fn acl_allows(acls: &[String], required: &str) -> bool {
             || a.eq_ignore_ascii_case("E")
             || a.eq_ignore_ascii_case("C")
     })
+}
+
+fn extract_bearer_token(header_val: &str) -> Option<&str> {
+    let trimmed = header_val.trim();
+    let (scheme, rest) = trimmed.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let token = rest.trim();
+        if !token.is_empty() {
+            return Some(token);
+        }
+    }
+    None
 }
 
 fn check_api_key_acl_for_method(rec: &ApiKeyRecord, method: &Method) -> Result<(), ApiError> {
@@ -122,51 +178,45 @@ impl FromRequestParts<AppState> for AuthUser {
             return Ok(AuthUser(user));
         }
 
-        // 1. Assemblyline API key headers: `X-User` + `X-Apikey`
-        let x_user = parts
-            .headers
-            .get("x-user")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let x_apikey = parts
-            .headers
-            .get("x-apikey")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        // 1. Explicit authentication headers MUST NOT fall back to `gantry_session` cookie.
+        let has_x_user = parts.headers.contains_key("x-user");
+        let has_x_apikey = parts.headers.contains_key("x-apikey");
+        if has_x_user || has_x_apikey {
+            let x_user = parts
+                .headers
+                .get("x-user")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let x_apikey = parts
+                .headers
+                .get("x-apikey")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
 
-        if let (Some(username), Some(apikey)) = (x_user, x_apikey) {
-            if let Some((user, rec)) = state
-                .db()
-                .find_user_by_username_and_api_key(username, apikey)
-                .map_err(ApiError::from)?
-            {
-                check_api_key_acl_for_method(&rec, &parts.method)?;
-                parts.extensions.insert(ApiKeyAcls(rec.acl.clone()));
-                let _ = state
+            if let (Some(username), Some(apikey)) = (x_user, x_apikey) {
+                if let Some((user, rec)) = state
                     .db()
-                    .touch_api_key_last_used(&rec.key_hash, Utc::now());
-                return Ok(AuthUser(user));
+                    .find_user_by_username_and_api_key(username, apikey)
+                    .map_err(ApiError::from)?
+                {
+                    check_api_key_acl_for_method(&rec, &parts.method)?;
+                    parts.extensions.insert(ApiKeyAcls(rec.acl.clone()));
+                    let _ = state
+                        .db()
+                        .touch_api_key_last_used(&rec.key_hash, Utc::now());
+                    return Ok(AuthUser(user));
+                }
             }
             return Err(ApiError::Unauthorized(
                 "Invalid X-User / X-Apikey credentials".to_string(),
             ));
         }
 
-        // 2. `Authorization: Bearer <apikey>`
-        if let Some(auth_val) = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-        {
-            let trimmed = auth_val.trim();
-            if let Some(token) = trimmed
-                .strip_prefix("Bearer ")
-                .or_else(|| trimmed.strip_prefix("bearer "))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+        // 2. `Authorization` header (must be a valid `Bearer <apikey>`; never falls back to cookie)
+        if let Some(auth_hdr) = parts.headers.get(AUTHORIZATION) {
+            if let Some(token) = auth_hdr.to_str().ok().and_then(extract_bearer_token) {
                 if let Some((user, rec)) = state
                     .db()
                     .find_user_by_api_key(token)
@@ -179,11 +229,20 @@ impl FromRequestParts<AppState> for AuthUser {
                         .touch_api_key_last_used(&rec.key_hash, Utc::now());
                     return Ok(AuthUser(user));
                 }
-                return Err(ApiError::Unauthorized("Invalid Bearer API key".to_string()));
             }
+            return Err(ApiError::Unauthorized(
+                "Invalid Authorization credential".to_string(),
+            ));
         }
 
-        // 3. Session cookie `gantry_session=<token>`
+        // 3. Reject `X-Service-Key` on user endpoints without falling back to session cookies.
+        if parts.headers.contains_key("x-service-key") {
+            return Err(ApiError::Unauthorized(
+                "X-Service-Key cannot be used for user authentication".to_string(),
+            ));
+        }
+
+        // 4. Session cookie `gantry_session=<token>`
         for cookie_val in parts.headers.get_all(COOKIE) {
             if let Ok(raw) = cookie_val.to_str() {
                 if let Some(token) = extract_session_cookie(raw) {
@@ -194,6 +253,7 @@ impl FromRequestParts<AppState> for AuthUser {
                             .map_err(ApiError::from)?
                         {
                             if user.is_active {
+                                parts.extensions.insert(SessionCookieAuth);
                                 return Ok(AuthUser(user));
                             }
                             return Err(ApiError::Unauthorized(
@@ -211,6 +271,27 @@ impl FromRequestParts<AppState> for AuthUser {
     }
 }
 
+impl FromRequestParts<AppState> for CallerAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthUser(user) = AuthUser::from_request_parts(parts, state).await?;
+        let api_key_acls = parts
+            .extensions
+            .get::<ApiKeyAcls>()
+            .map(|acls| acls.0.clone());
+        let is_session_cookie = parts.extensions.get::<SessionCookieAuth>().is_some();
+        Ok(CallerAuth {
+            user,
+            api_key_acls,
+            is_session_cookie,
+        })
+    }
+}
+
 impl FromRequestParts<AppState> for AdminUser {
     type Rejection = ApiError;
 
@@ -225,11 +306,8 @@ impl FromRequestParts<AppState> for AdminUser {
             ));
         }
         // When authenticated via an API key, also require extended (`E`) ACL for admin endpoints.
-        if let Some(ApiKeyAcls(acls)) = parts.extensions.get::<ApiKeyAcls>() {
-            if !acls
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case("E") || a.eq_ignore_ascii_case("C"))
-            {
+        if let Some(acls) = parts.extensions.get::<ApiKeyAcls>() {
+            if !acls.has_extended() {
                 return Err(ApiError::Forbidden(
                     "API key lacks required 'E' (extended/admin) ACL".to_string(),
                 ));
@@ -251,42 +329,41 @@ impl FromRequestParts<AppState> for WorkerAuth {
         }
 
         // 1. Dedicated external worker secret (`GANTRY_SERVICE_API_KEY`) via `X-Service-Key`
-        //    or `Authorization: Bearer <service-key>`.
-        if let Some(ref expected) = state.service_api_key {
-            let header_key = parts
-                .headers
-                .get("x-service-key")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(candidate) = header_key {
-                if constant_time_str_eq(candidate, expected) {
+        if let Some(hdr) = parts.headers.get("x-service-key") {
+            let candidate = hdr.to_str().ok().map(str::trim).filter(|s| !s.is_empty());
+            if let (Some(expected), Some(cand)) = (state.service_api_key.as_deref(), candidate) {
+                if constant_time_str_eq(cand, expected) {
                     return Ok(WorkerAuth);
                 }
-                return Err(ApiError::Unauthorized(
-                    "Invalid X-Service-Key credential".to_string(),
-                ));
             }
-            if let Some(auth_val) = parts
-                .headers
-                .get(AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-            {
-                let trimmed = auth_val.trim();
-                if let Some(token) = trimmed
-                    .strip_prefix("Bearer ")
-                    .or_else(|| trimmed.strip_prefix("bearer "))
-                    .map(str::trim)
-                {
+            return Err(ApiError::Unauthorized(
+                "Invalid X-Service-Key credential".to_string(),
+            ));
+        }
+
+        // 2. `Authorization: Bearer <service-key or admin-E-api-key>`
+        if let Some(auth_hdr) = parts.headers.get(AUTHORIZATION) {
+            if let Some(token) = auth_hdr.to_str().ok().and_then(extract_bearer_token) {
+                if let Some(ref expected) = state.service_api_key {
                     if constant_time_str_eq(token, expected) {
                         return Ok(WorkerAuth);
                     }
                 }
             }
+            // Fall through to AdminUser (will validate Bearer API key + admin + E ACL; never cookie)
+            let _ = AdminUser::from_request_parts(parts, state).await?;
+            return Ok(WorkerAuth);
         }
 
-        // 2. Fallback: require an authenticated Administrator (`AdminUser`).
-        let _ = AdminUser::from_request_parts(parts, state).await?;
-        Ok(WorkerAuth)
+        // 3. `X-User` + `X-Apikey` admin E-ACL credentials
+        if parts.headers.contains_key("x-user") || parts.headers.contains_key("x-apikey") {
+            let _ = AdminUser::from_request_parts(parts, state).await?;
+            return Ok(WorkerAuth);
+        }
+
+        // 4. NEVER accept `gantry_session` cookie authentication on worker endpoints (stops CSRF).
+        Err(ApiError::Unauthorized(
+            "Worker endpoints require explicit X-Service-Key, Authorization: Bearer, or X-User/X-Apikey credentials".to_string(),
+        ))
     }
 }

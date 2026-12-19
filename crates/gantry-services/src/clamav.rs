@@ -1,17 +1,20 @@
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
-use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
+use gantry_models::{ServiceSpec, ServiceStage};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::external_intel::{
+    is_blocked_metadata_hostname, is_blocked_metadata_or_link_local_ip, is_tlp_red,
+};
 use crate::sdk::{
-    heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
-    SectionBuilder, ServiceOutput, ServiceRequest,
+    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
+    ServiceOutput, ServiceRequest,
 };
 
 const SERVICE_NAME: &str = "ClamAV";
@@ -37,19 +40,23 @@ fn normalize_tcp_addr(addr: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-/// Returns `true` only when `addr` targets a loopback host (`127.0.0.0/8`, `::1`, or `localhost`).
-pub(crate) fn is_loopback_addr(addr: &str) -> bool {
+fn extract_host_from_tcp_addr(addr: &str) -> &str {
     let normalized = normalize_tcp_addr(addr);
-    let host = if let Some(rest) = normalized.strip_prefix('[') {
+    if let Some(rest) = normalized.strip_prefix('[') {
         match rest.split_once(']') {
             Some((h, _)) => h,
-            None => return false,
+            None => "",
         }
     } else if normalized.matches(':').count() == 1 {
         normalized.split_once(':').map(|(h, _)| h).unwrap_or("")
     } else {
         normalized
-    };
+    }
+}
+
+/// Returns `true` only when `addr` targets a loopback host (`127.0.0.0/8`, `::1`, or `localhost`).
+pub(crate) fn is_loopback_addr(addr: &str) -> bool {
+    let host = extract_host_from_tcp_addr(addr);
     let host_clean = host.trim_end_matches('.');
     if host_clean.eq_ignore_ascii_case("localhost") {
         return true;
@@ -60,13 +67,65 @@ pub(crate) fn is_loopback_addr(addr: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn validate_clamd_target_static(addr: &str) -> anyhow::Result<String> {
+    let target = normalize_tcp_addr(addr);
+    if target.is_empty() {
+        bail!("clamd address is empty");
+    }
+    let host = extract_host_from_tcp_addr(target);
+    let host_clean = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_clean.is_empty() {
+        bail!("clamd address '{target}' is missing host");
+    }
+    if is_blocked_metadata_hostname(&host_clean) {
+        bail!("clamd target host '{host}' is blocked by SSRF policy");
+    }
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        if is_blocked_metadata_or_link_local_ip(ip) {
+            bail!("clamd target IP '{ip}' is blocked by SSRF policy");
+        }
+    }
+    Ok(target.to_string())
+}
+
+async fn resolve_validated_clamd_addrs(addr: &str) -> anyhow::Result<Vec<SocketAddr>> {
+    let target = validate_clamd_target_static(addr)?;
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host(&target))
+            .await
+            .map_err(|_| anyhow!("timed out resolving clamd host '{target}'"))?
+            .with_context(|| format!("failed to resolve clamd host '{target}'"))?
+            .collect();
+    if addrs.is_empty() {
+        bail!("clamd host '{target}' resolved to no addresses");
+    }
+    for sa in &addrs {
+        if is_blocked_metadata_or_link_local_ip(sa.ip()) {
+            bail!(
+                "clamd host '{target}' resolved to IP '{}' which is blocked by SSRF policy",
+                sa.ip()
+            );
+        }
+    }
+    Ok(addrs)
+}
+
 async fn connect_clamd(addr: &str) -> anyhow::Result<TcpStream> {
     let target = normalize_tcp_addr(addr);
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
-        .await
-        .map_err(|_| anyhow!("timed out connecting to clamd at {target}"))?
-        .with_context(|| format!("failed to connect to clamd at {target}"))?;
-    Ok(stream)
+    let addrs = resolve_validated_clamd_addrs(target).await?;
+    let mut last_err: Option<anyhow::Error> = None;
+    for sa in addrs {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(sa)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => {
+                last_err = Some(anyhow!("failed to connect to clamd at {sa}: {e}"));
+            }
+            Err(_) => {
+                last_err = Some(anyhow!("timed out connecting to clamd at {sa}"));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("failed to connect to clamd at {target}")))
 }
 
 async fn read_nul_response(stream: &mut TcpStream) -> anyhow::Result<String> {
@@ -196,7 +255,7 @@ impl ClamAvService {
         }
     }
 
-    fn resolve_addr(&self, req: &ServiceRequest) -> Option<String> {
+    fn resolve_addr(&self) -> Option<String> {
         if let Some(ref a) = self.addr {
             if !a.trim().is_empty() {
                 return Some(a.trim().to_string());
@@ -207,11 +266,6 @@ impl ClamAvService {
                 if !v.trim().is_empty() {
                     return Some(v.trim().to_string());
                 }
-            }
-        }
-        if let Some(p) = req.param_str("addr") {
-            if !p.trim().is_empty() {
-                return Some(p.trim().to_string());
             }
         }
         None
@@ -231,11 +285,7 @@ impl GantryService for ClamAvService {
             Some("empty"),
             30,
             false,
-            vec![param_def(
-                "addr",
-                ServiceParamType::Str,
-                serde_json::json!(""),
-            )],
+            Vec::new(),
             vec![heuristic_def(
                 SERVICE_NAME,
                 "CLAMAV-1",
@@ -254,13 +304,11 @@ impl GantryService for ClamAvService {
             return Ok(ServiceOutput::default());
         }
 
-        let Some(addr) = self.resolve_addr(req) else {
+        let Some(addr) = self.resolve_addr() else {
             return Ok(ServiceOutput::default());
         };
 
-        if !is_loopback_addr(&addr)
-            && crate::external_intel::is_tlp_red(&req.file_info.classification)
-        {
+        if !is_loopback_addr(&addr) && is_tlp_red(&req.file_info.classification) {
             let mut out = ResultBuilder::new();
             let sec = SectionBuilder::new(
                 "ClamAV: Outbound Scan Blocked (TLP:RED / TLP:AMBER+STRICT Guardrail)",
@@ -274,9 +322,15 @@ impl GantryService for ClamAvService {
             return Ok(out.build());
         }
 
+        // Enforce SSRF policy before attempting any TCP connection.
+        validate_clamd_target_static(&addr)?;
+
         let outcome = match scan_clamd_tcp(&addr, &req.file_bytes).await {
             Ok(outcome) => outcome,
             Err(err) => {
+                if err.to_string().contains("blocked by SSRF policy") {
+                    return Err(err);
+                }
                 tracing::debug!(addr = %addr, error = %err, "clamd unreachable or scan failed; skipping offline");
                 return Ok(ServiceOutput::default());
             }
@@ -310,7 +364,12 @@ impl GantryService for ClamAvService {
                 out.add_section(sec);
             }
             ClamScanOutcome::Error(msg) => {
-                tracing::debug!(addr = %addr, error = %msg, "clamd returned non-fatal scan error");
+                tracing::warn!(addr = %addr, error = %msg, "clamd returned scan error");
+                return Err(anyhow!(
+                    "ClamAV scan error from '{}': {}",
+                    normalize_tcp_addr(&addr),
+                    msg
+                ));
             }
         }
 
@@ -331,5 +390,87 @@ mod hardening_tests {
         assert!(!is_loopback_addr("10.0.0.5:3310"));
         assert!(!is_loopback_addr("clamd.internal.corp:3310"));
         assert!(!is_loopback_addr("169.254.169.254:3310"));
+    }
+
+    #[tokio::test]
+    async fn connect_clamd_blocks_metadata_and_link_local_ssrf() {
+        for target in [
+            "169.254.169.254:3310",
+            "100.100.100.200:3310",
+            "metadata.google.internal:3310",
+            "metadata.goog:3310",
+            "[fe80::1]:3310",
+            "[fd00:ec2::254]:3310",
+            "[::ffff:169.254.169.254]:3310",
+        ] {
+            let err = connect_clamd(target).await.unwrap_err();
+            assert!(
+                err.to_string().contains("SSRF"),
+                "expected SSRF block for {target}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clamd_error_outcome_is_not_treated_as_clean() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 256];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"stream: INSTREAM size limit exceeded. ERROR\0")
+                    .await;
+            }
+        });
+
+        let ident = gantry_identify::identify_bytes_with_name(b"payload", Some("big.bin"));
+        let now = chrono::Utc::now();
+        let req = ServiceRequest {
+            sid: "clam-err-test".to_string(),
+            sha256: ident.sha256.clone(),
+            file_name: "big.bin".to_string(),
+            file_bytes: Arc::new(b"payload".to_vec()),
+            file_info: gantry_models::FileInfo {
+                sha256: ident.sha256,
+                sha1: ident.sha1,
+                md5: ident.md5,
+                ssdeep: ident.ssdeep,
+                tlsh: None,
+                size: ident.size,
+                file_type: ident.file_type,
+                mime: Some(ident.mime),
+                magic: ident.magic,
+                entropy: ident.entropy,
+                ascii: ident.ascii,
+                hex: ident.hex,
+                seen_first: now,
+                seen_last: now,
+                seen_count: 1,
+                classification: gantry_models::DEFAULT_CLASSIFICATION.to_string(),
+                expiry_ts: None,
+                is_section_image: false,
+                is_supplementary: false,
+                labels: Vec::new(),
+                uri_info: None,
+            },
+            depth: 0,
+            max_depth: 3,
+            deep_scan: false,
+            service_params: BTreeMap::new(),
+            temp_data: BTreeMap::new(),
+            lists: Arc::new(crate::sdk::NoopListLookup),
+            signatures: Arc::new(crate::sdk::StaticSignatureProvider::new(Vec::new())),
+        };
+
+        let svc = ClamAvService::with_addr(&addr);
+        let res = svc.execute(&req).await;
+        assert!(res.is_err(), "ClamScanOutcome::Error must return Err");
+        srv.abort();
     }
 }

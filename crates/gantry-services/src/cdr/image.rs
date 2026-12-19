@@ -1,14 +1,17 @@
-use std::io::Cursor;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::time::Instant;
 
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 use image::{ImageFormat, ImageReader, Limits};
 
-use super::{make_item, sha256_hex, ReportCollector};
+use super::{is_timed_out, make_item, sha256_hex, ReportCollector};
 
 const MAX_IMAGE_DIM: u32 = 16_384;
-const MAX_IMAGE_PIXELS: u64 = 64_000_000;
-const MAX_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = 16_000_000;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DETAILED_IMG_META_ITEMS: usize = 32;
+const MIN_EXPANSION_FLOOR_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SupportedImageFormat {
@@ -72,6 +75,136 @@ pub(crate) fn detect_image_format(
     }
 }
 
+/// Bounded in-memory writer implementing `Write + Seek` to enforce a strict output byte cap
+/// during image re-encoding (preventing BMP RLE8 -> uncompressed BMP OOM amplification).
+struct BoundedCursor {
+    inner: Cursor<Vec<u8>>,
+    limit: usize,
+}
+
+impl BoundedCursor {
+    fn new(limit: usize) -> Self {
+        Self {
+            inner: Cursor::new(Vec::new()),
+            limit,
+        }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.inner.into_inner()
+    }
+}
+
+impl Write for BoundedCursor {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let pos = self.inner.position() as usize;
+        if pos.saturating_add(buf.len()) > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "re-encoded image exceeds output byte cap",
+            ));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Seek for BoundedCursor {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next = self.inner.seek(pos)?;
+        if next > self.limit as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "re-encoded image seek exceeds output byte cap",
+            ));
+        }
+        Ok(next)
+    }
+}
+
+/// Aggregates repeated metadata segments/chunks/extensions by `(code, location)` so adversarial
+/// images with thousands of tiny COM/comment/ancillary blocks cannot cause heap amplification.
+struct MetaAggregator {
+    entries: BTreeMap<(String, String), (String, &'static str, u32)>,
+    overflow_count: u32,
+}
+
+impl MetaAggregator {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            overflow_count: 0,
+        }
+    }
+
+    fn record(&mut self, code: &str, location: String, desc: String, risk: &'static str) {
+        let key = (code.to_string(), location);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.2 = entry.2.saturating_add(1);
+        } else if self.entries.len() < MAX_DETAILED_IMG_META_ITEMS {
+            self.entries.insert(key, (desc, risk, 1));
+        } else {
+            self.overflow_count = self.overflow_count.saturating_add(1);
+        }
+    }
+
+    fn flush(&self, action: PolicyAction, fmt_label: &str, collector: &mut ReportCollector) {
+        for ((code, loc), (desc, risk, count)) in &self.entries {
+            let final_desc = if *count > 1 {
+                format!("{desc} ({count} occurrences)")
+            } else {
+                desc.clone()
+            };
+            let _ = collector.apply_count(
+                action,
+                4001,
+                code,
+                "image.metadata",
+                loc.as_str(),
+                final_desc,
+                risk,
+                *count,
+            );
+        }
+        if self.overflow_count > 0 {
+            let _ = collector.apply_count(
+                action,
+                4001,
+                "IMG-METADATA",
+                "image.metadata",
+                format!("{fmt_label}/metadata-overflow"),
+                format!(
+                    "Aggregated {} additional {fmt_label} metadata/ancillary segments",
+                    self.overflow_count
+                ),
+                "medium",
+                self.overflow_count,
+            );
+        }
+    }
+}
+
+fn compute_bmp_output_budget(input_len: usize, policy: &CdrPolicy) -> u64 {
+    let ratio = policy.sys.max_expansion_ratio.max(1.0);
+    let ratio_cap = ((input_len as f64) * ratio).ceil();
+    let ratio_u64 = if ratio_cap.is_finite() && ratio_cap >= 0.0 {
+        (ratio_cap as u64).max(MIN_EXPANSION_FLOOR_BYTES)
+    } else {
+        policy.sys.max_stream_bytes
+    };
+    ratio_u64
+        .min(policy.sys.max_stream_bytes)
+        .min(MAX_IMAGE_ALLOC_BYTES)
+}
+
+fn estimate_uncompressed_bmp_bytes(w: u32, h: u32) -> u64 {
+    let row_stride = (w as u64).saturating_mul(3).saturating_add(3) & !3u64;
+    54u64.saturating_add(row_stride.saturating_mul(h as u64))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn protect_image(
     bytes: &[u8],
@@ -86,13 +219,17 @@ pub(crate) fn protect_image(
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
     let mut collector = ReportCollector::new();
 
-    // 1. Structural inspection per format (detects EXIF/XMP/tEXt/COM metadata & trailing polyglots)
+    // 1. Structural inspection per format (enforces max_object_count, timeout, metadata/trailing allowlists)
     let stripped_structural = match format {
-        SupportedImageFormat::Jpeg => inspect_and_strip_jpeg(bytes, policy, &mut collector),
-        SupportedImageFormat::Png => inspect_and_strip_png(bytes, policy, &mut collector),
-        SupportedImageFormat::Gif => inspect_and_strip_gif(bytes, policy, &mut collector),
-        SupportedImageFormat::Bmp => inspect_and_strip_bmp(bytes, policy, &mut collector),
-        SupportedImageFormat::WebP => inspect_and_strip_webp(bytes, policy, &mut collector),
+        SupportedImageFormat::Jpeg => {
+            inspect_and_strip_jpeg(bytes, policy, started, &mut collector)
+        }
+        SupportedImageFormat::Png => inspect_and_strip_png(bytes, policy, started, &mut collector),
+        SupportedImageFormat::Gif => inspect_and_strip_gif(bytes, policy, started, &mut collector),
+        SupportedImageFormat::Bmp => inspect_and_strip_bmp(bytes, policy, started, &mut collector),
+        SupportedImageFormat::WebP => {
+            inspect_and_strip_webp(bytes, policy, started, &mut collector)
+        }
     };
 
     if collector.disallowed {
@@ -118,26 +255,10 @@ pub(crate) fn protect_image(
         );
     }
 
-    // 2. Check dimensions against safety limits before decoding full pixel buffer
+    // 2. Check dimensions, pixel budget, and BMP expansion budget BEFORE decoding pixels
     let candidate_for_decode = stripped_structural.as_deref().unwrap_or(bytes);
     if let Some((w, h)) = probe_dimensions(candidate_for_decode, format) {
-        if w == 0
-            || h == 0
-            || w > MAX_IMAGE_DIM
-            || h > MAX_IMAGE_DIM
-            || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_PIXELS
-        {
-            collector.record_issue(
-                4004,
-                "IMG-DIMLIMIT",
-                "image.structure",
-                format!("{}/dimensions", format.mime()),
-                format!(
-                    "Image dimensions {w}x{h} exceed safety limits (max {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM}, {MAX_IMAGE_PIXELS} pixels)"
-                ),
-                "high",
-                ProcessingResultCode::StructuralLimitExceeded,
-            );
+        if !validate_dimensions_and_budget(w, h, bytes.len(), format, policy, &mut collector) {
             return (
                 collector.into_report(
                     CdrOutcome::Disallowed,
@@ -161,45 +282,47 @@ pub(crate) fn protect_image(
         }
     }
 
-    // 3. Attempt full pixel decode via `image` crate.
-    //    - If dirty (collector.modified) AND metadata/trailing are not explicitly Allowed,
-    //      re-encode pixels cleanly into a fresh container (destroying hidden bitstream payloads / polyglots)
-    //      and log RemedyItem 4003 (IMG-REENCODE).
-    //    - If already clean (no metadata, no trailing data), pixel decode verifies validity and we return
-    //      CdrOutcome::Clean with 0 items for strict idempotency on Pass 2!
-    let should_reencode = collector.modified
-        && policy.image.metadata != PolicyAction::Allow
-        && policy.image.trailing_data != PolicyAction::Allow;
+    if is_timed_out(started, policy) {
+        collector.record_issue(
+            9005,
+            "SYS-TIMEOUT",
+            "sys.limits",
+            format.mime(),
+            format!("Image CDR exceeded {}s timeout", policy.sys.timeout_secs),
+            "high",
+            ProcessingResultCode::TimeoutExceeded,
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "image-cdr",
+                file_type,
+                original_filename,
+                safe_name.to_string(),
+                format.mime().to_string(),
+                bytes.len(),
+                0,
+                original_sha256,
+                String::new(),
+                detection_method,
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
 
-    let decoded = decode_image_bounded(candidate_for_decode, format);
+    // 3. Always perform full pixel-buffer decode + clean re-encode (never pass through raw original bytes).
+    //    - When `collector.modified` is true, log RemedyItem 4003 (`IMG-REENCODE`) and report `Sanitised`.
+    //    - When `collector.modified` is false (already clean, e.g. Pass 2), still return the freshly
+    //      pixel-re-encoded bytes while reporting `CdrOutcome::Clean` for strict Pass-2 idempotency.
+    //    - Fail closed (`CdrOutcome::Disallowed`) if decoding or clean re-encoding fails.
+    let decoded = decode_image_bounded(candidate_for_decode, format, policy);
 
-    let final_output = match decoded {
-        Ok(dyn_img) => {
-            if should_reencode {
-                if let Some(reencoded) = encode_clean_image(&dyn_img, format) {
-                    collector.record_remedy(
-                        4003,
-                        "IMG-REENCODE",
-                        "image.structure",
-                        format.mime(),
-                        format!(
-                            "Decoded pixel buffer ({}x{}) and cleanly re-encoded as {}",
-                            dyn_img.width(),
-                            dyn_img.height(),
-                            format.mime()
-                        ),
-                        "low",
-                    );
-                    Some(reencoded)
-                } else {
-                    stripped_structural
-                }
-            } else if collector.modified {
-                stripped_structural
-            } else {
-                None
-            }
-        }
+    let dyn_img = match decoded {
+        Ok(img) => img,
         Err(_) => {
             collector.record_issue(
                 4004,
@@ -233,17 +356,100 @@ pub(crate) fn protect_image(
         }
     };
 
-    let (outcome, final_bytes, sanitized_sha256) = if let Some(out) = final_output {
-        let sha = sha256_hex(&out);
-        (CdrOutcome::Sanitised, out, sha)
-    } else {
-        (
-            CdrOutcome::Clean,
-            bytes.to_vec(),
-            original_sha256.to_string(),
-        )
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    if !validate_dimensions_and_budget(w, h, bytes.len(), format, policy, &mut collector) {
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "image-cdr",
+                file_type,
+                original_filename,
+                safe_name.to_string(),
+                format.mime().to_string(),
+                bytes.len(),
+                0,
+                original_sha256,
+                String::new(),
+                detection_method,
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
+
+    let max_out_bytes = match format {
+        SupportedImageFormat::Bmp => compute_bmp_output_budget(bytes.len(), policy) as usize,
+        _ => policy.sys.max_stream_bytes.min(MAX_IMAGE_ALLOC_BYTES) as usize,
     };
 
+    let reencoded = match encode_clean_image(dyn_img, format, max_out_bytes) {
+        Ok(buf) => buf,
+        Err(reason) => {
+            let (id, code, rc) = if reason.contains("output byte cap") {
+                (
+                    9003,
+                    "SYS-STREAMBOMB",
+                    ProcessingResultCode::ExceededArchiveExpansionFactor,
+                )
+            } else {
+                (4004, "IMG-CORRUPT", ProcessingResultCode::Rejected)
+            };
+            collector.record_issue(
+                id,
+                code,
+                "image.structure",
+                format.mime(),
+                format!(
+                    "Failed to cleanly re-encode {} pixels: {reason}",
+                    format.mime()
+                ),
+                "high",
+                rc,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "image-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    format.mime().to_string(),
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    detection_method,
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
+    };
+
+    let outcome = if collector.modified {
+        collector.record_remedy(
+            4003,
+            "IMG-REENCODE",
+            "image.structure",
+            format.mime(),
+            format!(
+                "Decoded pixel buffer ({w}x{h}) and cleanly re-encoded as {}",
+                format.mime()
+            ),
+            "low",
+        );
+        CdrOutcome::Sanitised
+    } else {
+        CdrOutcome::Clean
+    };
+
+    let sanitized_sha256 = sha256_hex(&reencoded);
     let report = collector.into_report(
         outcome,
         policy,
@@ -253,7 +459,7 @@ pub(crate) fn protect_image(
         safe_name.to_string(),
         format.mime().to_string(),
         bytes.len(),
-        final_bytes.len(),
+        reencoded.len(),
         original_sha256,
         sanitized_sha256,
         detection_method,
@@ -261,52 +467,124 @@ pub(crate) fn protect_image(
         Vec::new(),
         None,
     );
-    (report, Some(final_bytes))
+    (report, Some(reencoded))
 }
 
-fn bounded_limits() -> Limits {
+fn validate_dimensions_and_budget(
+    w: u32,
+    h: u32,
+    input_len: usize,
+    format: SupportedImageFormat,
+    policy: &CdrPolicy,
+    collector: &mut ReportCollector,
+) -> bool {
+    let pixels = (w as u64).saturating_mul(h as u64);
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || pixels > MAX_IMAGE_PIXELS {
+        collector.record_issue(
+            4004,
+            "IMG-DIMLIMIT",
+            "image.structure",
+            format!("{}/dimensions", format.mime()),
+            format!(
+                "Image dimensions {w}x{h} exceed safety limits (max {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM}, {MAX_IMAGE_PIXELS} pixels)"
+            ),
+            "high",
+            ProcessingResultCode::StructuralLimitExceeded,
+        );
+        return false;
+    }
+
+    let decoded_rgba_bytes = pixels.saturating_mul(4);
+    let max_pixel_alloc =
+        MAX_IMAGE_ALLOC_BYTES.min(policy.sys.max_stream_bytes.max(16 * 1024 * 1024));
+    if decoded_rgba_bytes > max_pixel_alloc {
+        collector.record_issue(
+            9003,
+            "SYS-STREAMBOMB",
+            "sys.limits",
+            format!("{}/dimensions", format.mime()),
+            format!(
+                "Decoded pixel buffer ({decoded_rgba_bytes} bytes for {w}x{h}) exceeds memory budget ({max_pixel_alloc} bytes)"
+            ),
+            "high",
+            ProcessingResultCode::StructuralLimitExceeded,
+        );
+        return false;
+    }
+
+    if format == SupportedImageFormat::Bmp {
+        let uncompressed_bmp = estimate_uncompressed_bmp_bytes(w, h);
+        let bmp_budget = compute_bmp_output_budget(input_len, policy);
+        if uncompressed_bmp > bmp_budget {
+            collector.record_issue(
+                9003,
+                "SYS-STREAMBOMB",
+                "sys.limits",
+                "image/bmp/expansion",
+                format!(
+                    "BMP uncompressed pixel size ({uncompressed_bmp} bytes for {w}x{h}) exceeds expansion budget ({bmp_budget} bytes from {input_len}-byte input)"
+                ),
+                "high",
+                ProcessingResultCode::ExceededArchiveExpansionFactor,
+            );
+            return false;
+        }
+    }
+
+    true
+}
+
+fn bounded_limits(policy: Option<&CdrPolicy>) -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
-    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    let alloc_cap = match policy {
+        Some(p) => MAX_IMAGE_ALLOC_BYTES.min(p.sys.max_stream_bytes.max(16 * 1024 * 1024)),
+        None => MAX_IMAGE_ALLOC_BYTES,
+    };
+    limits.max_alloc = Some(alloc_cap);
     limits
 }
 
 fn probe_dimensions(bytes: &[u8], format: SupportedImageFormat) -> Option<(u32, u32)> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format.image_crate_format());
-    reader.limits(bounded_limits());
+    reader.limits(bounded_limits(None));
     reader.into_dimensions().ok()
 }
 
 fn decode_image_bounded(
     bytes: &[u8],
     format: SupportedImageFormat,
+    policy: &CdrPolicy,
 ) -> image::ImageResult<image::DynamicImage> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format.image_crate_format());
-    reader.limits(bounded_limits());
+    reader.limits(bounded_limits(Some(policy)));
     reader.decode()
 }
 
+/// Consume `dyn_img` by value (zero pixel-buffer cloning) and encode cleanly into a bounded
+/// output buffer using fast GIF NeuQuant speed (30).
 fn encode_clean_image(
-    dyn_img: &image::DynamicImage,
+    dyn_img: image::DynamicImage,
     format: SupportedImageFormat,
-) -> Option<Vec<u8>> {
-    let mut out = Cursor::new(Vec::new());
+    max_out_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut out = BoundedCursor::new(max_out_bytes);
     let res = match format {
         SupportedImageFormat::Jpeg => {
-            let rgb = dyn_img.to_rgb8();
+            let rgb = dyn_img.into_rgb8();
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
             enc.encode_image(&rgb)
         }
         SupportedImageFormat::Png => dyn_img.write_to(&mut out, ImageFormat::Png),
         SupportedImageFormat::Gif => {
-            let rgba = dyn_img.to_rgba8();
-            let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+            let rgba = dyn_img.into_rgba8();
+            let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut out, 30);
             enc.encode_frame(image::Frame::new(rgba))
         }
-        SupportedImageFormat::Bmp => dyn_img.to_rgb8().write_to(&mut out, ImageFormat::Bmp),
+        SupportedImageFormat::Bmp => dyn_img.into_rgb8().write_to(&mut out, ImageFormat::Bmp),
         SupportedImageFormat::WebP => {
-            let rgba = dyn_img.to_rgba8();
+            let rgba = dyn_img.into_rgba8();
             let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
             enc.encode(
                 rgba.as_raw(),
@@ -316,7 +594,7 @@ fn encode_clean_image(
             )
         }
     };
-    res.ok().map(|_| out.into_inner())
+    res.map(|_| out.into_inner()).map_err(|e| e.to_string())
 }
 
 // ----------------------------------------------------------------------------
@@ -326,6 +604,7 @@ fn encode_clean_image(
 fn inspect_and_strip_jpeg(
     bytes: &[u8],
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len());
@@ -347,8 +626,38 @@ fn inspect_and_strip_jpeg(
     let mut saw_eoi = false;
     let mut saw_valid_jfif_app0 = false;
     let mut segment_count = 1usize;
+    let mut meta_agg = MetaAggregator::new();
 
     while pos < bytes.len() {
+        if segment_count.is_multiple_of(1024) && is_timed_out(started, policy) {
+            collector.record_issue(
+                9005,
+                "SYS-TIMEOUT",
+                "sys.limits",
+                "image/jpeg",
+                format!("JPEG CDR exceeded {}s timeout", policy.sys.timeout_secs),
+                "high",
+                ProcessingResultCode::TimeoutExceeded,
+            );
+            return None;
+        }
+        if segment_count > policy.sys.max_object_count {
+            collector.object_count = segment_count;
+            collector.record_issue(
+                9004,
+                "SYS-OBJLIMIT",
+                "sys.limits",
+                "image/jpeg",
+                format!(
+                    "JPEG segment count ({segment_count}) exceeds policy max_object_count ({})",
+                    policy.sys.max_object_count
+                ),
+                "high",
+                ProcessingResultCode::StructuralLimitExceeded,
+            );
+            return None;
+        }
+
         if bytes[pos] != 0xFF {
             collector.record_issue(
                 4004,
@@ -395,8 +704,22 @@ fn inspect_and_strip_jpeg(
             break;
         }
 
-        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+        if (0xD0..=0xD8).contains(&marker) {
             out.extend_from_slice(&[0xFF, marker]);
+            continue;
+        }
+
+        if marker == 0x01 {
+            // Standalone TEM marker is non-standard in JFIF/Exif images
+            meta_agg.record(
+                "IMG-METADATA",
+                "jpeg/TEM".to_string(),
+                "Non-standard JPEG TEM (0xFF01) marker".to_string(),
+                "medium",
+            );
+            if policy.image.metadata == PolicyAction::Disallow {
+                break;
+            }
             continue;
         }
 
@@ -439,16 +762,16 @@ fn inspect_and_strip_jpeg(
             if is_standard_jfif {
                 saw_valid_jfif_app0 = true;
             } else {
-                let strip = collector.apply(
-                    policy.image.metadata,
-                    4001,
+                meta_agg.record(
                     "IMG-METADATA",
-                    "image.metadata",
-                    "jpeg/APP0",
+                    "jpeg/APP0".to_string(),
                     format!("Non-standard or extra JPEG APP0 segment ({seg_len} bytes)"),
                     "medium",
                 );
-                if !strip && policy.image.metadata == PolicyAction::Allow {
+                if policy.image.metadata == PolicyAction::Disallow {
+                    break;
+                }
+                if policy.image.metadata == PolicyAction::Allow {
                     out.extend_from_slice(&[0xFF, marker]);
                     out.extend_from_slice(seg_data);
                 }
@@ -481,16 +804,33 @@ fn inspect_and_strip_jpeg(
                 )
             };
 
-            let strip = collector.apply(
-                policy.image.metadata,
-                4001,
-                code,
-                "image.metadata",
-                loc,
-                desc,
-                risk,
+            meta_agg.record(code, loc, desc, risk);
+            if policy.image.metadata == PolicyAction::Disallow {
+                break;
+            }
+            if policy.image.metadata == PolicyAction::Allow {
+                out.extend_from_slice(&[0xFF, marker]);
+                out.extend_from_slice(seg_data);
+            }
+            continue;
+        }
+
+        // Strict JPEG structural marker allowlist (strip unknown/reserved JPG/DHP/EXP markers)
+        let is_allowed_structural = matches!(
+            marker,
+            0xE0 | 0xC0..=0xC4 | 0xC5..=0xC7 | 0xC9..=0xCF | 0xDA | 0xDB | 0xDC | 0xDD
+        );
+        if !is_allowed_structural {
+            meta_agg.record(
+                "IMG-METADATA",
+                format!("jpeg/marker:0xFF{marker:02X}"),
+                format!("Non-standard JPEG marker segment 0xFF{marker:02X} ({seg_len} bytes)"),
+                "medium",
             );
-            if !strip && policy.image.metadata == PolicyAction::Allow {
+            if policy.image.metadata == PolicyAction::Disallow {
+                break;
+            }
+            if policy.image.metadata == PolicyAction::Allow {
                 out.extend_from_slice(&[0xFF, marker]);
                 out.extend_from_slice(seg_data);
             }
@@ -504,9 +844,11 @@ fn inspect_and_strip_jpeg(
         {
             let height = u16::from_be_bytes([seg_data[3], seg_data[4]]) as u32;
             let width = u16::from_be_bytes([seg_data[5], seg_data[6]]) as u32;
-            if width > MAX_IMAGE_DIM
+            if width == 0
+                || height == 0
+                || width > MAX_IMAGE_DIM
                 || height > MAX_IMAGE_DIM
-                || (width as u64) * (height as u64) > MAX_IMAGE_PIXELS
+                || (width as u64).saturating_mul(height as u64) > MAX_IMAGE_PIXELS
             {
                 collector.record_issue(
                     4004,
@@ -559,6 +901,7 @@ fn inspect_and_strip_jpeg(
         }
     }
 
+    meta_agg.flush(policy.image.metadata, "jpeg", collector);
     collector.object_count = segment_count;
 
     if !saw_eoi && !collector.disallowed {
@@ -584,6 +927,7 @@ fn inspect_and_strip_jpeg(
 fn inspect_and_strip_png(
     bytes: &[u8],
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> Option<Vec<u8>> {
     const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -607,8 +951,38 @@ fn inspect_and_strip_png(
     let mut saw_ihdr = false;
     let mut saw_iend = false;
     let mut chunk_count = 0usize;
+    let mut meta_agg = MetaAggregator::new();
 
     while pos < bytes.len() {
+        if chunk_count.is_multiple_of(1024) && is_timed_out(started, policy) {
+            collector.record_issue(
+                9005,
+                "SYS-TIMEOUT",
+                "sys.limits",
+                "image/png",
+                format!("PNG CDR exceeded {}s timeout", policy.sys.timeout_secs),
+                "high",
+                ProcessingResultCode::TimeoutExceeded,
+            );
+            return None;
+        }
+        if chunk_count >= policy.sys.max_object_count {
+            collector.object_count = chunk_count.saturating_add(1);
+            collector.record_issue(
+                9004,
+                "SYS-OBJLIMIT",
+                "sys.limits",
+                "image/png",
+                format!(
+                    "PNG chunk count exceeds policy max_object_count ({})",
+                    policy.sys.max_object_count
+                ),
+                "high",
+                ProcessingResultCode::StructuralLimitExceeded,
+            );
+            return None;
+        }
+
         if pos + 12 > bytes.len() {
             collector.record_issue(
                 4004,
@@ -747,20 +1121,21 @@ fn inspect_and_strip_png(
         } else {
             ("IMG-METADATA", "low")
         };
-        let strip = collector.apply(
-            policy.image.metadata,
-            4001,
+        meta_agg.record(
             code,
-            "image.metadata",
             format!("png/{type_str}"),
             format!("PNG ancillary/metadata chunk '{type_str}' ({length} bytes)"),
             risk,
         );
-        if !strip && policy.image.metadata == PolicyAction::Allow {
+        if policy.image.metadata == PolicyAction::Disallow {
+            break;
+        }
+        if policy.image.metadata == PolicyAction::Allow {
             out.extend_from_slice(raw_chunk);
         }
     }
 
+    meta_agg.flush(policy.image.metadata, "png", collector);
     collector.object_count = chunk_count.max(1);
 
     if (!saw_ihdr || !saw_iend) && !collector.disallowed {
@@ -786,6 +1161,7 @@ fn inspect_and_strip_png(
 fn inspect_and_strip_gif(
     bytes: &[u8],
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> Option<Vec<u8>> {
     if bytes.len() < 14 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
@@ -797,6 +1173,27 @@ fn inspect_and_strip_gif(
             "Invalid GIF header",
             "high",
             ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+
+    // Validate Logical Screen Descriptor dimensions up front
+    let lsd_w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let lsd_h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+    if lsd_w == 0
+        || lsd_h == 0
+        || lsd_w > MAX_IMAGE_DIM
+        || lsd_h > MAX_IMAGE_DIM
+        || (lsd_w as u64).saturating_mul(lsd_h as u64) > MAX_IMAGE_PIXELS
+    {
+        collector.record_issue(
+            4004,
+            "IMG-DIMLIMIT",
+            "image.structure",
+            "gif/lsd",
+            format!("GIF logical screen dimensions {lsd_w}x{lsd_h} exceed safety limits"),
+            "high",
+            ProcessingResultCode::StructuralLimitExceeded,
         );
         return None;
     }
@@ -825,8 +1222,40 @@ fn inspect_and_strip_gif(
     out.extend_from_slice(&bytes[..pos]);
     let mut blocks = 1usize;
     let mut saw_trailer = false;
+    let mut frame_count = 0usize;
+    let mut cumulative_pixels = 0u64;
+    let mut meta_agg = MetaAggregator::new();
 
     while pos < bytes.len() {
+        if blocks.is_multiple_of(1024) && is_timed_out(started, policy) {
+            collector.record_issue(
+                9005,
+                "SYS-TIMEOUT",
+                "sys.limits",
+                "image/gif",
+                format!("GIF CDR exceeded {}s timeout", policy.sys.timeout_secs),
+                "high",
+                ProcessingResultCode::TimeoutExceeded,
+            );
+            return None;
+        }
+        if blocks > policy.sys.max_object_count {
+            collector.object_count = blocks;
+            collector.record_issue(
+                9004,
+                "SYS-OBJLIMIT",
+                "sys.limits",
+                "image/gif",
+                format!(
+                    "GIF block count ({blocks}) exceeds policy max_object_count ({})",
+                    policy.sys.max_object_count
+                ),
+                "high",
+                ProcessingResultCode::StructuralLimitExceeded,
+            );
+            return None;
+        }
+
         let intro = bytes[pos];
         blocks += 1;
         match intro {
@@ -862,28 +1291,54 @@ fn inspect_and_strip_gif(
                 let ext_start = pos;
                 let label = bytes[pos + 1];
                 pos += 2;
-                // Skip sub-blocks
+                let mut sub_blocks = 0usize;
+                let mut first_sub_len = 0usize;
                 while pos < bytes.len() {
                     let sub_len = bytes[pos] as usize;
                     pos += 1;
                     if sub_len == 0 {
                         break;
                     }
+                    if sub_blocks == 0 {
+                        first_sub_len = sub_len;
+                    }
+                    sub_blocks += 1;
+                    if sub_blocks > policy.sys.max_object_count {
+                        collector.record_issue(
+                            9004,
+                            "SYS-OBJLIMIT",
+                            "sys.limits",
+                            "image/gif",
+                            "GIF extension sub-block count exceeds policy max_object_count",
+                            "high",
+                            ProcessingResultCode::StructuralLimitExceeded,
+                        );
+                        return None;
+                    }
                     pos = pos.saturating_add(sub_len).min(bytes.len());
                 }
                 let ext_slice = &bytes[ext_start..pos];
-                // Flag Comment (0xFE), PlainText (0x01), and Application (0xFF) extensions
-                if matches!(label, 0xFE | 0x01 | 0xFF) {
+
+                // Strict extension allowlist: ONLY canonical 4-byte Graphic Control Extension
+                // (0x21 0xF9 0x04 <4 bytes> 0x00) is preserved. Every other extension label
+                // (Comment 0xFE, PlainText 0x01, Application 0xFF, and ANY unknown label) is flagged.
+                let is_canonical_gce = label == 0xF9
+                    && sub_blocks == 1
+                    && first_sub_len == 4
+                    && ext_slice.len() == 8
+                    && ext_slice[7] == 0x00;
+                if is_canonical_gce {
+                    out.extend_from_slice(ext_slice);
+                } else {
                     let ext_kind = match label {
                         0xFE => "Comment",
                         0x01 => "PlainText",
-                        _ => "Application",
+                        0xFF => "Application",
+                        0xF9 => "Non-canonical GCE",
+                        _ => "Unknown",
                     };
-                    let strip = collector.apply(
-                        policy.image.metadata,
-                        4001,
+                    meta_agg.record(
                         "IMG-METADATA",
-                        "image.metadata",
                         format!("gif/ext:0x{label:02X}"),
                         format!(
                             "GIF {ext_kind} extension block (0x{label:02X}, {} bytes)",
@@ -891,19 +1346,45 @@ fn inspect_and_strip_gif(
                         ),
                         "medium",
                     );
-                    if !strip && policy.image.metadata == PolicyAction::Allow {
+                    if policy.image.metadata == PolicyAction::Disallow {
+                        break;
+                    }
+                    if policy.image.metadata == PolicyAction::Allow {
                         out.extend_from_slice(ext_slice);
                     }
-                } else {
-                    out.extend_from_slice(ext_slice);
                 }
             }
             0x2C => {
-                // Image Descriptor
+                // Image Descriptor — strictly validate sub-frame dimensions (fixes X-7a676fdbaf)
                 let img_start = pos;
                 if pos + 10 > bytes.len() {
                     break;
                 }
+                let frame_w = u16::from_le_bytes([bytes[pos + 5], bytes[pos + 6]]) as u32;
+                let frame_h = u16::from_le_bytes([bytes[pos + 7], bytes[pos + 8]]) as u32;
+                let frame_pixels = (frame_w as u64).saturating_mul(frame_h as u64);
+                cumulative_pixels = cumulative_pixels.saturating_add(frame_pixels);
+                if frame_w == 0
+                    || frame_h == 0
+                    || frame_w > MAX_IMAGE_DIM
+                    || frame_h > MAX_IMAGE_DIM
+                    || frame_pixels > MAX_IMAGE_PIXELS
+                    || cumulative_pixels > MAX_IMAGE_PIXELS
+                {
+                    collector.record_issue(
+                        4004,
+                        "IMG-DIMLIMIT",
+                        "image.structure",
+                        format!("gif/frame:{frame_count}"),
+                        format!(
+                            "GIF sub-frame dimensions {frame_w}x{frame_h} (cumulative {cumulative_pixels} px) exceed safety limits"
+                        ),
+                        "high",
+                        ProcessingResultCode::StructuralLimitExceeded,
+                    );
+                    return None;
+                }
+
                 let img_packed = bytes[pos + 9];
                 let has_lct = (img_packed & 0x80) != 0;
                 let lct_size = if has_lct {
@@ -917,23 +1398,69 @@ fn inspect_and_strip_gif(
                 }
                 // LZW minimum code size
                 pos += 1;
+                let mut sub_blocks = 0usize;
                 while pos < bytes.len() {
                     let sub_len = bytes[pos] as usize;
                     pos += 1;
                     if sub_len == 0 {
                         break;
                     }
+                    sub_blocks += 1;
+                    if sub_blocks > policy.sys.max_object_count {
+                        collector.record_issue(
+                            9004,
+                            "SYS-OBJLIMIT",
+                            "sys.limits",
+                            "image/gif",
+                            "GIF image sub-block count exceeds policy max_object_count",
+                            "high",
+                            ProcessingResultCode::StructuralLimitExceeded,
+                        );
+                        return None;
+                    }
                     pos = pos.saturating_add(sub_len).min(bytes.len());
                 }
-                out.extend_from_slice(&bytes[img_start..pos]);
+
+                frame_count += 1;
+                if frame_count == 1 {
+                    out.extend_from_slice(&bytes[img_start..pos]);
+                } else {
+                    // Single-frame pixel decode does not decode extra 0x2C frames; flag & strip
+                    // extra unvalidated frames so payloads cannot smuggle in secondary frames.
+                    let strip_extra = collector.apply(
+                        policy.image.trailing_data,
+                        4002,
+                        "IMG-TRAILING",
+                        "image.trailing_data",
+                        format!("gif/frame:{frame_count}"),
+                        format!("Extra unvalidated GIF image frame #{frame_count} stripped during single-frame re-encode"),
+                        "medium",
+                    );
+                    if collector.disallowed {
+                        break;
+                    }
+                    if !strip_extra && policy.image.trailing_data == PolicyAction::Allow {
+                        out.extend_from_slice(&bytes[img_start..pos]);
+                    }
+                }
             }
             _ => {
                 // Unknown trailing or malformed byte
-                break;
+                collector.record_issue(
+                    4004,
+                    "IMG-CORRUPT",
+                    "image.structure",
+                    format!("gif/offset:0x{pos:x}"),
+                    format!("Malformed GIF block introducer 0x{intro:02X}"),
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                return None;
             }
         }
     }
 
+    meta_agg.flush(policy.image.metadata, "gif", collector);
     collector.object_count = blocks;
     if !saw_trailer && !collector.disallowed {
         collector.record_issue(
@@ -954,9 +1481,64 @@ fn inspect_and_strip_gif(
     }
 }
 
+/// Scan a BMP RLE8 (`compression == 1`) or RLE4 (`compression == 2`) bitstream from `start`
+/// to find the exact byte offset immediately following the RLE End-of-Bitmap marker (`0x00 0x01`).
+fn find_bmp_rle_end(
+    bytes: &[u8],
+    start: usize,
+    is_rle4: bool,
+    started: Instant,
+    policy: &CdrPolicy,
+) -> Result<usize, &'static str> {
+    let mut pos = start;
+    let mut steps = 0usize;
+    while pos + 1 < bytes.len() {
+        steps = steps.saturating_add(1);
+        if steps.is_multiple_of(4096) && is_timed_out(started, policy) {
+            return Err("timeout scanning BMP RLE stream");
+        }
+        let b0 = bytes[pos];
+        let b1 = bytes[pos + 1];
+        pos += 2;
+        if b0 == 0 {
+            match b1 {
+                0 => {
+                    // End of line
+                }
+                1 => {
+                    // End of bitmap
+                    return Ok(pos);
+                }
+                2 => {
+                    // Delta: 2 bytes dx, dy
+                    if pos + 2 > bytes.len() {
+                        return Err("truncated BMP RLE delta escape");
+                    }
+                    pos += 2;
+                }
+                n => {
+                    // Absolute mode: `n` pixels padded to 16-bit word boundary
+                    let raw_bytes = if is_rle4 {
+                        (n as usize).div_ceil(2)
+                    } else {
+                        n as usize
+                    };
+                    let padded = raw_bytes + (raw_bytes % 2);
+                    if pos.saturating_add(padded) > bytes.len() {
+                        return Err("truncated BMP RLE absolute run");
+                    }
+                    pos += padded;
+                }
+            }
+        }
+    }
+    Err("missing BMP RLE End-of-Bitmap marker (00 01)")
+}
+
 fn inspect_and_strip_bmp(
     bytes: &[u8],
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> Option<Vec<u8>> {
     if bytes.len() < 26 || &bytes[..2] != b"BM" {
@@ -977,90 +1559,183 @@ fn inspect_and_strip_bmp(
     let bi_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
     collector.object_count = 2;
 
+    // Reject legacy OS/2 BITMAPCOREHEADER (`bi_size < 40`) and truncated DIB headers fail-closed
+    if bi_size < 40 || bytes.len() < 54 || 14usize.saturating_add(bi_size) > bytes.len() {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "bmp/dib_header",
+            format!("Unsupported or truncated BMP DIB header (biSize={bi_size})"),
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+
+    let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+    let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+    if !validate_dimensions_and_budget(
+        width,
+        height,
+        bytes.len(),
+        SupportedImageFormat::Bmp,
+        policy,
+        collector,
+    ) {
+        return None;
+    }
+
+    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+    let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
+    let clr_used = u32::from_le_bytes([bytes[46], bytes[47], bytes[48], bytes[49]]) as usize;
+
+    // Flag non-canonical unused palette on >8-bit BMPs (24/32-bit BMPs do not use a palette)
+    if bpp > 8 && clr_used > 0 {
+        let _ = collector.apply(
+            policy.image.trailing_data,
+            4002,
+            "IMG-TRAILING",
+            "image.trailing_data",
+            "bmp/palette",
+            format!("Unused BMP color palette ({clr_used} entries) on {bpp}-bit image"),
+            "high",
+        );
+        if collector.disallowed {
+            return None;
+        }
+    }
+
+    let palette_entries = if bpp <= 8 {
+        if clr_used > 0 {
+            clr_used.min(1usize << bpp)
+        } else {
+            1usize << bpp
+        }
+    } else {
+        0
+    };
+    let masks_bytes = if bi_size == 40 && (compression == 3 || compression == 6) {
+        if compression == 6 {
+            16
+        } else {
+            12
+        }
+    } else {
+        0
+    };
+    let expected_hdr_end = 14usize
+        .saturating_add(bi_size)
+        .saturating_add(masks_bytes)
+        .saturating_add(palette_entries.saturating_mul(4));
+
+    if bf_off_bits < expected_hdr_end || bf_off_bits > bytes.len() {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "bmp/bfOffBits",
+            format!(
+                "Invalid BMP bfOffBits ({bf_off_bits}, expected >= {expected_hdr_end} and <= {})",
+                bytes.len()
+            ),
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+
     let mut flagged_trailing = false;
     let mut truncated_slice: Option<Vec<u8>> = None;
 
     // 1. Detect hidden gap between BMP header/palette and pixel data (`bfOffBits`)
-    if bytes.len() >= 54 && bi_size >= 40 {
-        let bpp = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
-        let compression = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
-        let clr_used = u32::from_le_bytes([bytes[46], bytes[47], bytes[48], bytes[49]]) as usize;
-        let palette_entries = if clr_used > 0 {
-            clr_used
-        } else if bpp <= 8 {
-            1usize << bpp
-        } else {
-            0
-        };
-        let masks_bytes = if bi_size == 40 && (compression == 3 || compression == 6) {
-            if compression == 6 {
-                16
-            } else {
-                12
-            }
-        } else {
-            0
-        };
-        let expected_hdr_end = 14usize
-            .saturating_add(bi_size)
-            .saturating_add(masks_bytes)
-            .saturating_add(palette_entries.saturating_mul(4));
-        if bf_off_bits > expected_hdr_end {
-            let gap = bf_off_bits - expected_hdr_end;
-            let _ = collector.apply(
-                policy.image.trailing_data,
-                4002,
-                "IMG-TRAILING",
-                "image.trailing_data",
-                format!("bmp/gap:0x{expected_hdr_end:x}"),
-                format!("Hidden BMP header-to-pixel gap ({gap} byte(s)) before pixel array"),
-                "high",
-            );
+    if bf_off_bits > expected_hdr_end {
+        let gap = bf_off_bits - expected_hdr_end;
+        let _ = collector.apply(
+            policy.image.trailing_data,
+            4002,
+            "IMG-TRAILING",
+            "image.trailing_data",
+            format!("bmp/gap:0x{expected_hdr_end:x}"),
+            format!("Hidden BMP header-to-pixel gap ({gap} byte(s)) before pixel array"),
+            "high",
+        );
+        if collector.disallowed {
+            return None;
         }
+    }
 
-        // 2. Detect inflated `bfSize` or trailing bytes beyond the uncompressed pixel array
-        if matches!(compression, 0 | 3 | 6) && bpp > 0 {
-            let width = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]])
-                .unsigned_abs() as usize;
-            let height = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]])
-                .unsigned_abs() as usize;
-            if width > 0
-                && height > 0
-                && width <= MAX_IMAGE_DIM as usize
-                && height <= MAX_IMAGE_DIM as usize
-            {
-                let row_stride =
-                    (width.saturating_mul(bpp).saturating_add(31) / 32).saturating_mul(4);
-                let expected_end = bf_off_bits.saturating_add(row_stride.saturating_mul(height));
-                if bytes.len() > expected_end
-                    || declared_size > expected_end
-                    || declared_size > bytes.len()
-                {
+    // 2. Detect trailing bytes after RLE8/RLE4 EOF marker (fixes F-4ceb90e7a0 RLE trailing bypass)
+    if compression == 1 || compression == 2 {
+        match find_bmp_rle_end(bytes, bf_off_bits, compression == 2, started, policy) {
+            Ok(rle_end) => {
+                if bytes.len() > rle_end || declared_size > rle_end || declared_size > bytes.len() {
                     flagged_trailing = true;
                     let extra = bytes
                         .len()
-                        .saturating_sub(expected_end)
-                        .max(declared_size.saturating_sub(expected_end));
+                        .saturating_sub(rle_end)
+                        .max(declared_size.saturating_sub(rle_end));
                     let strip = collector.apply(
                         policy.image.trailing_data,
                         4002,
                         "IMG-TRAILING",
                         "image.trailing_data",
-                        format!("bmp/offset:0x{expected_end:x}"),
+                        format!("bmp/rle_eof:0x{rle_end:x}"),
                         format!(
-                            "Inflated BMP bfSize or trailing data after pixel array ({extra} extra byte(s))"
+                            "Trailing data after BMP RLE End-of-Bitmap marker ({extra} extra byte(s))"
                         ),
                         "high",
                     );
-                    if strip && expected_end <= bytes.len() {
-                        truncated_slice = Some(bytes[..expected_end].to_vec());
+                    if strip && rle_end <= bytes.len() {
+                        let mut trimmed = bytes[..rle_end].to_vec();
+                        trimmed[2..6].copy_from_slice(&(rle_end as u32).to_le_bytes());
+                        truncated_slice = Some(trimmed);
                     }
                 }
+            }
+            Err(reason) => {
+                collector.record_issue(
+                    4004,
+                    "IMG-CORRUPT",
+                    "image.structure",
+                    "bmp/rle",
+                    format!("Malformed BMP RLE stream: {reason}"),
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                return None;
+            }
+        }
+    } else if matches!(compression, 0 | 3 | 6) && bpp > 0 {
+        // 3. Detect inflated `bfSize` or trailing bytes beyond the uncompressed pixel array
+        let row_stride =
+            ((width as usize).saturating_mul(bpp).saturating_add(31) / 32).saturating_mul(4);
+        let expected_end = bf_off_bits.saturating_add(row_stride.saturating_mul(height as usize));
+        if bytes.len() > expected_end || declared_size > expected_end || declared_size > bytes.len()
+        {
+            flagged_trailing = true;
+            let extra = bytes
+                .len()
+                .saturating_sub(expected_end)
+                .max(declared_size.saturating_sub(expected_end));
+            let strip = collector.apply(
+                policy.image.trailing_data,
+                4002,
+                "IMG-TRAILING",
+                "image.trailing_data",
+                format!("bmp/offset:0x{expected_end:x}"),
+                format!(
+                    "Inflated BMP bfSize or trailing data after pixel array ({extra} extra byte(s))"
+                ),
+                "high",
+            );
+            if strip && expected_end <= bytes.len() {
+                truncated_slice = Some(bytes[..expected_end].to_vec());
             }
         }
     }
 
-    // 3. Detect trailing bytes appended after declared `bfSize` (for non-v3 or compressed BMPs)
+    // 4. Detect trailing bytes appended after declared `bfSize`
     if !flagged_trailing && declared_size >= 26 && declared_size < bytes.len() {
         let trailing_len = bytes.len() - declared_size;
         let strip = collector.apply(
@@ -1082,6 +1757,7 @@ fn inspect_and_strip_bmp(
 fn inspect_and_strip_webp(
     bytes: &[u8],
     policy: &CdrPolicy,
+    started: Instant,
     collector: &mut ReportCollector,
 ) -> Option<Vec<u8>> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
@@ -1130,9 +1806,41 @@ fn inspect_and_strip_webp(
     let mut pos = 12usize;
     let mut chunks_kept: Vec<u8> = Vec::new();
     let mut chunk_count = 1usize;
+    let mut seen_singleton_chunks: BTreeSet<[u8; 4]> = BTreeSet::new();
+    let mut meta_agg = MetaAggregator::new();
 
     while pos + 8 <= riff_end {
-        let fourcc = &bytes[pos..pos + 4];
+        if chunk_count.is_multiple_of(1024) && is_timed_out(started, policy) {
+            collector.record_issue(
+                9005,
+                "SYS-TIMEOUT",
+                "sys.limits",
+                "image/webp",
+                format!("WebP CDR exceeded {}s timeout", policy.sys.timeout_secs),
+                "high",
+                ProcessingResultCode::TimeoutExceeded,
+            );
+            return None;
+        }
+        if chunk_count > policy.sys.max_object_count {
+            collector.object_count = chunk_count;
+            collector.record_issue(
+                9004,
+                "SYS-OBJLIMIT",
+                "sys.limits",
+                "image/webp",
+                format!(
+                    "WebP chunk count ({chunk_count}) exceeds policy max_object_count ({})",
+                    policy.sys.max_object_count
+                ),
+                "high",
+                ProcessingResultCode::StructuralLimitExceeded,
+            );
+            return None;
+        }
+
+        let fourcc_arr: [u8; 4] = [bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]];
+        let fourcc = &fourcc_arr;
         let chunk_size = u32::from_le_bytes([
             bytes[pos + 4],
             bytes[pos + 5],
@@ -1175,16 +1883,16 @@ fn inspect_and_strip_webp(
             } else {
                 "IMG-METADATA"
             };
-            let strip = collector.apply(
-                policy.image.metadata,
-                4001,
+            meta_agg.record(
                 code,
-                "image.metadata",
                 format!("webp/{tag}"),
                 format!("WebP '{tag}' metadata chunk ({chunk_size} bytes)"),
                 "medium",
             );
-            if !strip && policy.image.metadata == PolicyAction::Allow {
+            if policy.image.metadata == PolicyAction::Disallow {
+                break;
+            }
+            if policy.image.metadata == PolicyAction::Allow {
                 chunks_kept.extend_from_slice(raw_chunk);
             }
             continue;
@@ -1196,16 +1904,39 @@ fn inspect_and_strip_webp(
             b"VP8 " | b"VP8L" | b"VP8X" | b"ANIM" | b"ANMF" | b"ALPH"
         ) {
             let tag = String::from_utf8_lossy(fourcc).trim().to_string();
-            let strip = collector.apply(
-                policy.image.metadata,
-                4001,
+            meta_agg.record(
                 "IMG-METADATA",
-                "image.metadata",
                 format!("webp/{tag}"),
                 format!("WebP unknown/ancillary FourCC chunk '{tag}' ({chunk_size} bytes)"),
                 "medium",
             );
-            if !strip && policy.image.metadata == PolicyAction::Allow {
+            if policy.image.metadata == PolicyAction::Disallow {
+                break;
+            }
+            if policy.image.metadata == PolicyAction::Allow {
+                chunks_kept.extend_from_slice(raw_chunk);
+            }
+            continue;
+        }
+
+        // Reject duplicate singleton WebP chunks (e.g. duplicate VP8/VP8L/VP8X/ALPH/ANIM)
+        if matches!(fourcc, b"VP8 " | b"VP8L" | b"VP8X" | b"ANIM" | b"ALPH")
+            && !seen_singleton_chunks.insert(fourcc_arr)
+        {
+            let tag = String::from_utf8_lossy(fourcc).trim().to_string();
+            let strip_dup = collector.apply(
+                policy.image.trailing_data,
+                4002,
+                "IMG-TRAILING",
+                "image.trailing_data",
+                format!("webp/dup:{tag}"),
+                format!("Duplicate WebP '{tag}' image chunk stripped"),
+                "high",
+            );
+            if collector.disallowed {
+                break;
+            }
+            if !strip_dup && policy.image.trailing_data == PolicyAction::Allow {
                 chunks_kept.extend_from_slice(raw_chunk);
             }
             continue;
@@ -1214,9 +1945,24 @@ fn inspect_and_strip_webp(
         chunks_kept.extend_from_slice(raw_chunk);
     }
 
+    meta_agg.flush(policy.image.metadata, "webp", collector);
     collector.object_count = chunk_count;
 
-    if riff_end < bytes.len() {
+    // Flag any 1-7 byte tail gap remaining inside RIFF container after last chunk (`pos != riff_end`)
+    if !collector.disallowed && pos != riff_end {
+        let gap = riff_end - pos;
+        let _ = collector.apply(
+            policy.image.trailing_data,
+            4002,
+            "IMG-TRAILING",
+            "image.trailing_data",
+            format!("webp/riff_gap:0x{pos:x}"),
+            format!("Hidden WebP RIFF tail gap ({gap} byte(s)) inside RIFF container"),
+            "high",
+        );
+    }
+
+    if !collector.disallowed && riff_end < bytes.len() {
         let trailing_len = bytes.len() - riff_end;
         let _ = collector.apply(
             policy.image.trailing_data,
@@ -1232,7 +1978,6 @@ fn inspect_and_strip_webp(
     }
 
     if collector.modified {
-        // Rebuild valid RIFF header around kept chunks (subsequently re-encoded from pixels if valid)
         let mut out = Vec::with_capacity(12 + chunks_kept.len());
         out.extend_from_slice(b"RIFF");
         out.extend_from_slice(&((4 + chunks_kept.len()) as u32).to_le_bytes());

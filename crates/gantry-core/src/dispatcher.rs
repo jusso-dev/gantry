@@ -1,32 +1,40 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::future::join_all;
 use gantry_identify::identify_bytes_with_name;
+use gantry_markings::ClassificationEngine;
 use gantry_models::{
     error_cache_key, hash_params, lookup_attack, result_cache_key, AnalysisError, AnalysisResult,
     BodyFormat, ErrorType, ExtractedFile, FileInfo, FileTreeNode, LiveEvent, OntologyFile,
     OntologyHeuristic, OntologyNetwork, OntologyRecord, OntologyResults, OntologyService,
-    OntologySubmission, ResultSection, SectionHeuristic, ServiceSpec, ServiceStage, Submission,
-    SubmissionEvent, SubmissionFull, SubmissionParams, SubmissionState, SubmissionSummary,
-    SummaryAttack, SummaryHeuristic, SummaryTag, Verdict,
+    OntologySubmission, ResultSection, SectionHeuristic, ServiceSpec, ServiceStage, Signature,
+    Submission, SubmissionEvent, SubmissionFull, SubmissionParams, SubmissionState,
+    SubmissionSummary, SummaryAttack, SummaryHeuristic, SummaryTag, Verdict,
 };
 use gantry_services::{
     ExtractedArtifact, ListLookup, ListMatch, ServiceRequest, SignatureProvider,
+    StaticSignatureProvider,
 };
-use gantry_store::{BlobStore, Storage, SubmissionFileEdge};
+use gantry_store::{redact_analysis_result, BlobStore, Storage, SubmissionFileEdge};
 use regex::Regex;
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::adapters::{StoreListLookup, StoreSignatureProvider};
+use crate::adapters::{ScopedListLookup, StoreListLookup, StoreSignatureProvider};
 use crate::alerter::Alerter;
 use crate::config::EngineConfig;
 use crate::error::{CoreError, CoreResult};
 use crate::registry::{ExternalTask, ServiceRegistry};
+
+/// Maximum total in-memory bytes cached in `prefetched_blobs` during a single dispatch.
+const MAX_PREFETCHED_BLOBS_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum TTL in days accepted by `compute_expiry_ts` (10 years; prevents DateTime overflow).
+const MAX_TTL_DAYS: u32 = 3650;
 
 /// Multi-stage Assemblyline-compatible DAG dispatcher, result post-processor,
 /// and hydrated submission view builder (`SubmissionFull`, `FileTreeNode`, `SubmissionSummary`).
@@ -40,18 +48,69 @@ pub struct Dispatcher {
     alerter: Alerter,
 }
 
+/// Complete in-memory output of an ephemeral (`PersistMode::Never` or pre-verdict
+/// `PersistMode::MaliciousOnly`) dispatch that has NOT been written to SQLite or filestore.
+pub(crate) struct EphemeralDispatchResult {
+    pub submission: Submission,
+    pub files: BTreeMap<String, FileInfo>,
+    pub file_blobs: HashMap<String, Arc<Vec<u8>>>,
+    pub results: BTreeMap<String, AnalysisResult>,
+    pub errors: BTreeMap<String, AnalysisError>,
+    pub edges: Vec<SubmissionFileEdge>,
+    pub ontologies: Vec<(String, OntologyRecord)>,
+}
+
+enum DispatchBackend {
+    Persistent {
+        cancel_flag: Option<Arc<AtomicBool>>,
+    },
+    Ephemeral {
+        cancel_flag: Arc<AtomicBool>,
+        files: BTreeMap<String, FileInfo>,
+        blobs: HashMap<String, Arc<Vec<u8>>>,
+        results: BTreeMap<String, AnalysisResult>,
+        errors: BTreeMap<String, AnalysisError>,
+        edges: Vec<SubmissionFileEdge>,
+        ontologies: Vec<(String, OntologyRecord)>,
+    },
+}
+
+impl DispatchBackend {
+    fn is_ephemeral(&self) -> bool {
+        matches!(self, Self::Ephemeral { .. })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Persistent { cancel_flag } => cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire)),
+            Self::Ephemeral { cancel_flag, .. } => cancel_flag.load(Ordering::Acquire),
+        }
+    }
+
+    fn cancel_flag_arc(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            Self::Persistent { cancel_flag } => cancel_flag.clone(),
+            Self::Ephemeral { cancel_flag, .. } => Some(cancel_flag.clone()),
+        }
+    }
+}
+
 struct WorkItem {
     sha256: String,
     file_name: String,
     depth: u32,
     ancestors: HashSet<String>,
-    temp_data: BTreeMap<String, serde_json::Value>,
+    temp_data: Arc<BTreeMap<String, serde_json::Value>>,
 }
 
 struct ExecutedServiceData {
     spec: ServiceSpec,
     params_hash: String,
     tool_version: Option<String>,
+    list_gen: String,
+    cache_key_blocked: bool,
     classification_override: Option<String>,
     sections: Vec<ResultSection>,
     native_extracted: Vec<ExtractedArtifact>,
@@ -61,10 +120,12 @@ struct ExecutedServiceData {
     temp_data_updates: BTreeMap<String, serde_json::Value>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum StageExecOutcome {
     CacheHit(AnalysisResult),
     Executed(ExecutedServiceData),
     Failed(AnalysisError),
+    Cancelled,
 }
 
 struct ChildEdgeGroup {
@@ -96,53 +157,246 @@ impl Dispatcher {
     /// errors, ontologies, file tree edges, finalized submission, trigger alerts/workflows,
     /// and emit all `SubmissionEvent` / `LiveEvent` notifications.
     pub async fn dispatch_submission(&self, submission: Submission) -> CoreResult<Submission> {
-        self.dispatch_submission_with_blobs(submission, HashMap::new())
+        self.dispatch_submission_with_cancel(submission, HashMap::new(), None)
             .await
     }
 
     /// Execute the full multi-stage recursive pipeline for `submission` with optional
-    /// in-memory `prefetched_blobs` (avoids redundant disk reads on the hot path and keeps
-    /// live malware/EICAR samples analyzable even if host AV quarantines blobs on disk).
+    /// in-memory `prefetched_blobs`.
     pub async fn dispatch_submission_with_blobs(
+        &self,
+        submission: Submission,
+        prefetched_blobs: HashMap<String, Arc<Vec<u8>>>,
+    ) -> CoreResult<Submission> {
+        self.dispatch_submission_with_cancel(submission, prefetched_blobs, None)
+            .await
+    }
+
+    /// Execute the persistent pipeline with an optional cancellation flag checked throughout
+    /// dispatch so deleted/cancelled in-flight submissions abort cleanly without resurrecting rows.
+    pub(crate) async fn dispatch_submission_with_cancel(
+        &self,
+        submission: Submission,
+        prefetched_blobs: HashMap<String, Arc<Vec<u8>>>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> CoreResult<Submission> {
+        let mut backend = DispatchBackend::Persistent { cancel_flag };
+        self.dispatch_internal(submission, prefetched_blobs, None, &mut backend)
+            .await
+    }
+
+    /// Execute the full multi-stage pipeline completely in-memory without writing to SQLite
+    /// (`submissions`, `files`, `results`, `errors`, `ontologies`, `alerts`), `filestore`,
+    /// or `EventHub`. Used for `PersistMode::Never` and pre-verdict `PersistMode::MaliciousOnly`
+    /// ingress/transfer/gatekeeper scans.
+    pub(crate) async fn dispatch_ephemeral(
+        &self,
+        submission: Submission,
+        root_files: HashMap<String, (FileInfo, Arc<Vec<u8>>)>,
+        submitter_c12n_override: Option<String>,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> CoreResult<EphemeralDispatchResult> {
+        let mut files = BTreeMap::new();
+        let mut blobs = HashMap::new();
+        let mut edges = Vec::new();
+        for (sha, (info, data)) in root_files {
+            let lower = sha.to_ascii_lowercase();
+            files.insert(lower.clone(), info);
+            blobs.insert(lower, data);
+        }
+        for root in &submission.files {
+            edges.push(SubmissionFileEdge {
+                sid: submission.sid.clone(),
+                sha256: root.sha256.to_ascii_lowercase(),
+                parent_sha256: None,
+                name: root.name.clone(),
+                depth: 0,
+                is_supplementary: false,
+                result_keys: Vec::new(),
+            });
+        }
+        let mut backend = DispatchBackend::Ephemeral {
+            cancel_flag,
+            files,
+            blobs,
+            results: BTreeMap::new(),
+            errors: BTreeMap::new(),
+            edges,
+            ontologies: Vec::new(),
+        };
+        let completed = self
+            .dispatch_internal(
+                submission,
+                HashMap::new(),
+                submitter_c12n_override,
+                &mut backend,
+            )
+            .await?;
+
+        match backend {
+            DispatchBackend::Ephemeral {
+                files,
+                blobs,
+                results,
+                errors,
+                edges,
+                ontologies,
+                ..
+            } => Ok(EphemeralDispatchResult {
+                submission: completed,
+                files,
+                file_blobs: blobs,
+                results,
+                errors,
+                edges,
+                ontologies,
+            }),
+            DispatchBackend::Persistent { .. } => unreachable!(),
+        }
+    }
+
+    /// Persist a completed `EphemeralDispatchResult` (e.g. a `PersistMode::MaliciousOnly`
+    /// ingress scan whose score met `alert_threshold`) to `filestore`, SQLite, `Alerter`,
+    /// and `EventHub`. Returns `Ok(true)` if an alert was created/persisted.
+    pub(crate) async fn persist_ephemeral_result(
+        &self,
+        ephemeral: &EphemeralDispatchResult,
+    ) -> CoreResult<bool> {
+        for (sha, data) in &ephemeral.file_blobs {
+            if let Err(err) = self.storage.filestore.put(sha, data).await {
+                warn!(error = %err, sha256 = %sha, "failed to persist ingress blob to filestore");
+            }
+        }
+        for info in ephemeral.files.values() {
+            let _ = self
+                .storage
+                .db
+                .save_or_freshen_file(info, Some(&self.storage.markings));
+        }
+
+        self.storage.db.put_submission(&ephemeral.submission)?;
+
+        for edge in &ephemeral.edges {
+            let _ = self.storage.db.upsert_submission_file_edge(edge);
+        }
+
+        let now = Utc::now();
+        for res in ephemeral.results.values() {
+            if let Err(err) = self.storage.db.put_result(res) {
+                warn!(error = %err, key = %res.key, "failed to persist ingress analysis result");
+            }
+            self.update_heuristic_stats(&res.classification, &res.sections, now);
+        }
+        for err_doc in ephemeral.errors.values() {
+            let _ = self.storage.db.put_error(err_doc);
+        }
+        for (ont_key, ontology) in &ephemeral.ontologies {
+            if let Err(err) = self.storage.db.put_ontology(ont_key, ontology) {
+                warn!(error = %err, key = %ont_key, "failed to persist ingress ontology record");
+            }
+        }
+
+        let mut alert_created = false;
+        if ephemeral.submission.params.generate_alert
+            || ephemeral.submission.max_score >= self.config.alert_threshold
+        {
+            match self
+                .alerter
+                .create_alert_from_submission(&ephemeral.submission)
+            {
+                Ok(_) => {
+                    alert_created = true;
+                }
+                Err(err) => {
+                    warn!(
+                        sid = %ephemeral.submission.sid,
+                        error = %err,
+                        "failed to generate alert for persisted ingress submission"
+                    );
+                }
+            }
+        }
+
+        self.storage
+            .events
+            .publish_live(LiveEvent::SubmissionCreated(Box::new(
+                ephemeral.submission.clone(),
+            )));
+        self.storage
+            .events
+            .publish_live(LiveEvent::SubmissionCompleted(Box::new(
+                ephemeral.submission.clone(),
+            )));
+
+        Ok(alert_created)
+    }
+
+    async fn dispatch_internal(
         &self,
         mut submission: Submission,
         mut prefetched_blobs: HashMap<String, Arc<Vec<u8>>>,
+        submitter_c12n_override: Option<String>,
+        backend: &mut DispatchBackend,
     ) -> CoreResult<Submission> {
         let sid = submission.sid.clone();
+        let is_ephemeral = backend.is_ephemeral();
         let max_depth = if submission.params.max_depth == 0 {
             self.config.default_max_extraction_depth
         } else {
-            submission.params.max_depth
+            submission.params.max_depth.min(10)
         };
         let max_extracted = if submission.params.max_extracted == 0 {
             self.config.default_max_extracted
         } else {
-            submission.params.max_extracted
+            submission.params.max_extracted.min(500)
         };
-        let max_supplementary = submission.params.max_supplementary;
+        let max_supplementary = submission.params.max_supplementary.min(500);
+        let max_total_extracted_bytes = self
+            .config
+            .max_file_size
+            .saturating_mul(2)
+            .max(256 * 1024 * 1024);
 
-        let initial_temp_data: BTreeMap<String, serde_json::Value> = submission
-            .params
-            .initial_data
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw).ok())
-            .unwrap_or_default();
+        let initial_temp_data: Arc<BTreeMap<String, serde_json::Value>> = Arc::new(
+            submission
+                .params
+                .initial_data
+                .as_deref()
+                .and_then(|raw| {
+                    serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw).ok()
+                })
+                .unwrap_or_default(),
+        );
 
-        let submitter_c12n = self.resolve_submitter_classification(&submission);
+        let submitter_c12n = submitter_c12n_override
+            .unwrap_or_else(|| self.resolve_submitter_classification(&submission));
+
+        let mut effective_sub_c12n = if submission.classification.trim().is_empty() {
+            self.storage.markings.unrestricted().to_string()
+        } else {
+            submission.classification.clone()
+        };
 
         let mut analyzed_files: HashSet<String> = HashSet::new();
         let mut all_file_shas: HashSet<String> = HashSet::new();
         let mut total_extracted: u32 = 0;
         let mut total_supplementary: u32 = 0;
+        let mut total_extracted_bytes: u64 = 0;
+        let mut prefetched_bytes: usize = prefetched_blobs.values().map(|b| b.len()).sum();
         let mut result_keys: Vec<String> = Vec::new();
         let mut result_keys_set: HashSet<String> = HashSet::new();
         let mut error_keys: Vec<String> = Vec::new();
         let mut error_keys_set: HashSet<String> = HashSet::new();
-        let mut per_file_scores: HashMap<String, i32> = HashMap::new();
+        let mut per_file_scores: BTreeMap<String, i32> = BTreeMap::new();
         let mut work_queue: VecDeque<WorkItem> = VecDeque::new();
 
+        // Deduplicate root files by lowercase SHA-256 before queuing.
+        let mut seen_roots: HashSet<String> = HashSet::new();
         for root in &submission.files {
             let sha = root.sha256.to_ascii_lowercase();
+            if !is_valid_sha256(&sha) || !seen_roots.insert(sha.clone()) {
+                continue;
+            }
             all_file_shas.insert(sha.clone());
             let mut ancestors = HashSet::new();
             ancestors.insert(sha.clone());
@@ -151,7 +405,7 @@ impl Dispatcher {
                 file_name: root.name.clone(),
                 depth: 0,
                 ancestors,
-                temp_data: initial_temp_data.clone(),
+                temp_data: Arc::clone(&initial_temp_data),
             });
         }
 
@@ -160,61 +414,103 @@ impl Dispatcher {
         ));
 
         while let Some(item) = work_queue.pop_front() {
+            if backend.is_cancelled() {
+                debug!(sid = %sid, "submission cancelled; aborting dispatch loop");
+                break;
+            }
             if !analyzed_files.insert(item.sha256.clone()) {
                 continue;
             }
 
-            let file_info = match self.storage.db.get_file(&item.sha256)? {
-                Some(f) => f,
-                None => {
+            let file_info_opt = match backend {
+                DispatchBackend::Ephemeral { files, .. } => files.get(&item.sha256).cloned(),
+                DispatchBackend::Persistent { .. } => self.storage.db.get_file(&item.sha256)?,
+            };
+            let Some(file_info) = file_info_opt else {
+                self.record_dispatch_error(
+                    backend,
+                    &sid,
+                    &item.sha256,
+                    "Dispatcher",
+                    "0.1.0",
+                    ErrorType::Exception,
+                    format!("file metadata missing for {}", item.sha256),
+                    &submission.classification,
+                    &mut error_keys,
+                    &mut error_keys_set,
+                );
+                continue;
+            };
+
+            // Enforce clearance on extracted children before loading raw bytes or running services
+            // so an injected reference to an existing higher-classified file can never be analyzed.
+            if item.depth > 0
+                && !self.is_item_allowed_for_submission(
+                    &submission.classification,
+                    &submitter_c12n,
+                    &file_info.classification,
+                )
+            {
+                warn!(
+                    sid = %sid,
+                    sha256 = %item.sha256,
+                    file_c12n = %file_info.classification,
+                    sub_c12n = %submission.classification,
+                    "skipping extracted file whose classification exceeds submission/submitter clearance"
+                );
+                continue;
+            }
+
+            let file_bytes_res: Result<Option<Arc<Vec<u8>>>, String> = match backend {
+                DispatchBackend::Ephemeral { blobs, .. } => {
+                    Ok(blobs.get(&item.sha256).map(Arc::clone))
+                }
+                DispatchBackend::Persistent { .. } => {
+                    // Evict from `prefetched_blobs` immediately on first (and only) analysis
+                    // so completed file buffers are never pinned in RAM for the rest of dispatch.
+                    if let Some(cached_blob) = prefetched_blobs.remove(&item.sha256) {
+                        prefetched_bytes = prefetched_bytes.saturating_sub(cached_blob.len());
+                        Ok(Some(cached_blob))
+                    } else {
+                        match self.storage.filestore.get(&item.sha256).await {
+                            Ok(Some(b)) => Ok(Some(Arc::new(b))),
+                            Ok(None) => Ok(None),
+                            Err(err) => Err(err.to_string()),
+                        }
+                    }
+                }
+            };
+            let file_bytes = match file_bytes_res {
+                Ok(Some(b)) => b,
+                Ok(None) => {
                     self.record_dispatch_error(
+                        backend,
                         &sid,
                         &item.sha256,
                         "Dispatcher",
                         "0.1.0",
                         ErrorType::Exception,
-                        format!("file metadata missing for {}", item.sha256),
+                        format!("file blob missing for {}", item.sha256),
                         &submission.classification,
                         &mut error_keys,
                         &mut error_keys_set,
                     );
                     continue;
                 }
-            };
-
-            let file_bytes = if let Some(cached_blob) = prefetched_blobs.get(&item.sha256) {
-                cached_blob.clone()
-            } else {
-                match self.storage.filestore.get(&item.sha256).await {
-                    Ok(Some(b)) => Arc::new(b),
-                    Ok(None) => {
-                        self.record_dispatch_error(
-                            &sid,
-                            &item.sha256,
-                            "Dispatcher",
-                            "0.1.0",
-                            ErrorType::Exception,
-                            format!("file blob missing in filestore for {}", item.sha256),
-                            &submission.classification,
-                            &mut error_keys,
-                            &mut error_keys_set,
-                        );
-                        continue;
-                    }
-                    Err(err) => {
-                        self.record_dispatch_error(
-                            &sid,
-                            &item.sha256,
-                            "Dispatcher",
-                            "0.1.0",
-                            ErrorType::Exception,
-                            format!("failed reading file blob for {}: {err}", item.sha256),
-                            &submission.classification,
-                            &mut error_keys,
-                            &mut error_keys_set,
-                        );
-                        continue;
-                    }
+                Err(err) => {
+                    self.record_dispatch_error(
+                        backend,
+                        &sid,
+                        &item.sha256,
+                        "Dispatcher",
+                        "0.1.0",
+                        ErrorType::Exception,
+                        format!("failed reading file blob for {}: {err}", item.sha256),
+                        &submission.classification,
+                        &mut error_keys,
+                        &mut error_keys_set,
+                    );
+                    continue;
                 }
             };
 
@@ -236,33 +532,59 @@ impl Dispatcher {
                 &submitter_c12n,
             )?;
 
-            let mut file_temp_data = item.temp_data.clone();
+            let mut file_temp_data = Arc::clone(&item.temp_data);
             let mut file_dropped = false;
 
             for (stage_idx, stage) in ServiceStage::ALL.iter().enumerate() {
-                let stage_services = &schedule[stage_idx];
+                if backend.is_cancelled() {
+                    break;
+                }
+                let stage_services: Vec<&ServiceSpec> = schedule[stage_idx]
+                    .iter()
+                    .filter(|spec| !(is_ephemeral && spec.is_external))
+                    .collect();
                 if stage_services.is_empty() {
                     continue;
                 }
 
+                let cancel_for_stage = backend.cancel_flag_arc();
                 // Execute all services in this stage concurrently (bounded by semaphore).
-                let futs = stage_services.iter().map(|spec| {
+                let futs = stage_services.into_iter().map(|spec| {
                     let spec = spec.clone();
                     let sid = sid.clone();
                     let sha256 = item.sha256.clone();
                     let file_name = item.file_name.clone();
                     let file_info = file_info.clone();
                     let file_bytes = file_bytes.clone();
-                    let temp_data = file_temp_data.clone();
+                    let temp_data = (*file_temp_data).clone();
                     let params = submission.params.clone();
                     let sub_c12n = submission.classification.clone();
+                    let sub_user_c12n = submitter_c12n.clone();
                     let depth = item.depth;
                     let sem = service_sem.clone();
+                    let cancel_flag = cancel_for_stage.clone();
                     async move {
+                        if cancel_flag
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Acquire))
+                        {
+                            return StageExecOutcome::Cancelled;
+                        }
                         let _permit = sem.acquire_owned().await.ok();
                         self.run_or_fetch_service(
-                            &sid, &sha256, &file_name, file_info, file_bytes, depth, max_depth,
-                            &params, &sub_c12n, temp_data, spec,
+                            &sid,
+                            &sha256,
+                            &file_name,
+                            file_info,
+                            file_bytes,
+                            depth,
+                            max_depth,
+                            &params,
+                            &sub_c12n,
+                            &sub_user_c12n,
+                            temp_data,
+                            spec,
+                            cancel_flag,
                         )
                         .await
                     }
@@ -271,11 +593,21 @@ impl Dispatcher {
                 let outcomes = join_all(futs).await;
 
                 for outcome in outcomes {
+                    if backend.is_cancelled() {
+                        break;
+                    }
                     match outcome {
+                        StageExecOutcome::Cancelled => {}
                         StageExecOutcome::CacheHit(cached) => {
-                            for (k, v) in &cached.temp_submission_data {
-                                file_temp_data.insert(k.clone(), v.clone());
+                            if !cached.temp_submission_data.is_empty() {
+                                let td = Arc::make_mut(&mut file_temp_data);
+                                for (k, v) in &cached.temp_submission_data {
+                                    td.insert(k.clone(), v.clone());
+                                }
                             }
+
+                            effective_sub_c12n = self
+                                .max_c12n_fail_closed(&effective_sub_c12n, &cached.classification);
 
                             if result_keys_set.insert(cached.key.clone()) {
                                 result_keys.push(cached.key.clone());
@@ -287,40 +619,58 @@ impl Dispatcher {
                                         .saturating_add(cached.score);
                             }
 
-                            let _ = self.storage.db.append_result_key_to_edge(
-                                &sid,
-                                &item.sha256,
-                                &cached.key,
-                            );
+                            match backend {
+                                DispatchBackend::Persistent { .. } => {
+                                    let _ = self.storage.db.append_result_key_to_edge(
+                                        &sid,
+                                        &item.sha256,
+                                        &cached.key,
+                                    );
+                                    self.storage.events.publish_submission(
+                                        &sid,
+                                        SubmissionEvent::Result {
+                                            sid: sid.clone(),
+                                            sha256: item.sha256.clone(),
+                                            service: cached.service_name.clone(),
+                                            score: cached.score,
+                                            key: cached.key.clone(),
+                                        },
+                                    );
+                                }
+                                DispatchBackend::Ephemeral { results, edges, .. } => {
+                                    results.insert(cached.key.clone(), cached.clone());
+                                    append_ephemeral_edge_result(edges, &item.sha256, &cached.key);
+                                }
+                            }
 
-                            self.storage.events.publish_submission(
-                                &sid,
-                                SubmissionEvent::Result {
-                                    sid: sid.clone(),
-                                    sha256: item.sha256.clone(),
-                                    service: cached.service_name.clone(),
-                                    score: cached.score,
-                                    key: cached.key.clone(),
-                                },
-                            );
-
-                            // Schedule cached extracted children & record supplementary edges for this submission.
+                            // Schedule cached extracted children & record supplementary edges.
                             for supp in &cached.supplementary {
-                                let _ = self.storage.db.upsert_submission_file_edge(
-                                    &SubmissionFileEdge {
-                                        sid: sid.clone(),
-                                        sha256: supp.sha256.to_ascii_lowercase(),
-                                        parent_sha256: Some(item.sha256.clone()),
-                                        name: supp.name.clone(),
-                                        depth: item.depth.saturating_add(1),
-                                        is_supplementary: true,
-                                        result_keys: Vec::new(),
-                                    },
-                                );
+                                let supp_sha = supp.sha256.to_ascii_lowercase();
+                                if !is_valid_sha256(&supp_sha) {
+                                    continue;
+                                }
+                                let edge = SubmissionFileEdge {
+                                    sid: sid.clone(),
+                                    sha256: supp_sha,
+                                    parent_sha256: Some(item.sha256.clone()),
+                                    name: supp.name.clone(),
+                                    depth: item.depth.saturating_add(1),
+                                    is_supplementary: true,
+                                    result_keys: Vec::new(),
+                                };
+                                match backend {
+                                    DispatchBackend::Persistent { .. } => {
+                                        let _ = self.storage.db.upsert_submission_file_edge(&edge);
+                                    }
+                                    DispatchBackend::Ephemeral { edges, .. } => {
+                                        edges.push(edge);
+                                    }
+                                }
                             }
 
                             for ext in &cached.extracted {
                                 self.schedule_extracted_child(
+                                    backend,
                                     &sid,
                                     &item,
                                     &ext.sha256,
@@ -330,6 +680,7 @@ impl Dispatcher {
                                     max_depth,
                                     max_extracted,
                                     &submission.classification,
+                                    &submitter_c12n,
                                     &file_temp_data,
                                     &mut all_file_shas,
                                     &mut total_extracted,
@@ -348,43 +699,173 @@ impl Dispatcher {
                             }
                         }
                         StageExecOutcome::Executed(mut exec) => {
-                            for (k, v) in &exec.temp_data_updates {
-                                file_temp_data.insert(k.clone(), v.clone());
+                            if !exec.temp_data_updates.is_empty() {
+                                let td = Arc::make_mut(&mut file_temp_data);
+                                for (k, v) in &exec.temp_data_updates {
+                                    td.insert(k.clone(), v.clone());
+                                }
                             }
 
-                            // 1. Persist native extracted/supplementary artifacts & schedule children.
-                            let mut extracted_files = exec.external_extracted;
-                            let mut supplementary_files = exec.external_supplementary;
+                            // 1. Post-process sections FIRST (clearance-scoped ATT&CK enrichment,
+                            //    badlist-before-safelist evaluation, score floor >= 0).
+                            self.post_process_sections(
+                                &exec.spec.name,
+                                &submission.classification,
+                                &submitter_c12n,
+                                &mut exec.sections,
+                            )
+                            .await;
 
+                            // 2. Compute fail-closed `final_c12n` across:
+                            //    submission.classification, file_info.classification,
+                            //    spec.default_result_classification, normalized classification_override
+                            //    (NEVER allowing an override to lower spec.default_result_classification),
+                            //    AND every section/subsection classification.
+                            let mut final_c12n = self.max_c12n_fail_closed(
+                                &submission.classification,
+                                &file_info.classification,
+                            );
+                            final_c12n = self.max_c12n_fail_closed(
+                                &final_c12n,
+                                &exec.spec.default_result_classification,
+                            );
+                            if let Some(ref raw_override) = exec.classification_override {
+                                let trimmed = raw_override.trim();
+                                if !trimmed.is_empty() {
+                                    let norm_override = self
+                                        .storage
+                                        .markings
+                                        .normalize_classification(trimmed, true)
+                                        .unwrap_or_else(|_| {
+                                            self.storage.markings.restricted().to_string()
+                                        });
+                                    final_c12n =
+                                        self.max_c12n_fail_closed(&final_c12n, &norm_override);
+                                }
+                            }
+                            final_c12n =
+                                self.section_max_c12n_fail_closed(&final_c12n, &exec.sections);
+
+                            // 3. Validate external worker extracted/supplementary SHA-256 references
+                            //    against clearance to prevent cross-clearance reference injection.
+                            let mut extracted_files = self.validate_external_artifacts(
+                                exec.external_extracted,
+                                &submission.classification,
+                                &submitter_c12n,
+                                &final_c12n,
+                                &exec.spec.name,
+                            );
+                            let mut supplementary_files = self.validate_external_artifacts(
+                                exec.external_supplementary,
+                                &submission.classification,
+                                &submitter_c12n,
+                                &final_c12n,
+                                &exec.spec.name,
+                            );
+
+                            // 4. Enforce depth/count/byte caps BEFORE identifying, hashing, writing
+                            //    to filestore/DB, or buffering native extracted artifacts.
+                            let mut batch_new_extracted: u32 = 0;
                             for art in exec.native_extracted {
                                 if art.data.is_empty() {
                                     continue;
                                 }
-                                let ident = identify_bytes_with_name(&art.data, Some(&art.name));
-                                let child_sha = ident.sha256.to_ascii_lowercase();
-                                let child_c12n = art
-                                    .classification
-                                    .as_deref()
-                                    .and_then(|c| {
-                                        self.storage.markings.normalize_classification(c, true).ok()
-                                    })
-                                    .unwrap_or_else(|| submission.classification.clone());
+                                let art_len = art.data.len() as u64;
+                                if (!submission.params.ignore_size
+                                    && art_len > self.config.max_file_size)
+                                    || total_extracted_bytes.saturating_add(art_len)
+                                        > max_total_extracted_bytes
+                                {
+                                    self.record_dispatch_error(
+                                        backend,
+                                        &sid,
+                                        &item.sha256,
+                                        &exec.spec.name,
+                                        &exec.spec.version,
+                                        ErrorType::MaxFilesReached,
+                                        format!(
+                                            "extracted artifact '{}' ({art_len} bytes) exceeded submission byte limit",
+                                            art.name
+                                        ),
+                                        &final_c12n,
+                                        &mut error_keys,
+                                        &mut error_keys_set,
+                                    );
+                                    continue;
+                                }
 
                                 if art.is_supplementary {
                                     if total_supplementary >= max_supplementary {
                                         continue;
                                     }
                                     total_supplementary = total_supplementary.saturating_add(1);
+                                } else {
+                                    if item.depth >= max_depth {
+                                        self.record_dispatch_error(
+                                            backend,
+                                            &sid,
+                                            &item.sha256,
+                                            &exec.spec.name,
+                                            &exec.spec.version,
+                                            ErrorType::MaxDepthReached,
+                                            format!(
+                                                "max extraction depth ({max_depth}) reached while extracting '{}'",
+                                                art.name
+                                            ),
+                                            &final_c12n,
+                                            &mut error_keys,
+                                            &mut error_keys_set,
+                                        );
+                                        continue;
+                                    }
+                                    if total_extracted.saturating_add(batch_new_extracted)
+                                        >= max_extracted
+                                    {
+                                        self.record_dispatch_error(
+                                            backend,
+                                            &sid,
+                                            &item.sha256,
+                                            &exec.spec.name,
+                                            &exec.spec.version,
+                                            ErrorType::MaxFilesReached,
+                                            format!(
+                                                "max extracted files ({max_extracted}) reached while extracting '{}'",
+                                                art.name
+                                            ),
+                                            &final_c12n,
+                                            &mut error_keys,
+                                            &mut error_keys_set,
+                                        );
+                                        continue;
+                                    }
+                                    batch_new_extracted = batch_new_extracted.saturating_add(1);
                                 }
+                                total_extracted_bytes =
+                                    total_extracted_bytes.saturating_add(art_len);
 
-                                if let Err(err) =
-                                    self.storage.filestore.put(&child_sha, &art.data).await
+                                let ident = identify_bytes_with_name(&art.data, Some(&art.name));
+                                let child_sha = ident.sha256.to_ascii_lowercase();
+                                // Lift extracted child classification against producing service's `final_c12n`
+                                // (never lower than `submission.classification`, `file_info.classification`,
+                                // or the producing service's classification).
+                                let child_c12n = match art
+                                    .classification
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|c| !c.is_empty())
                                 {
-                                    warn!(error = %err, sha256 = %child_sha, "failed to store extracted blob");
-                                }
-                                prefetched_blobs
-                                    .entry(child_sha.clone())
-                                    .or_insert_with(|| Arc::new(art.data));
+                                    Some(raw_c) => {
+                                        let norm_c = self
+                                            .storage
+                                            .markings
+                                            .normalize_classification(raw_c, true)
+                                            .unwrap_or_else(|_| {
+                                                self.storage.markings.restricted().to_string()
+                                            });
+                                        self.max_c12n_fail_closed(&final_c12n, &norm_c)
+                                    }
+                                    None => final_c12n.clone(),
+                                };
 
                                 let now = Utc::now();
                                 let child_info = file_info_from_ident(
@@ -394,10 +875,54 @@ impl Dispatcher {
                                     art.is_supplementary,
                                     now,
                                 );
-                                let _ = self.storage.db.save_or_freshen_file(
-                                    &child_info,
-                                    Some(&self.storage.markings),
-                                );
+
+                                match backend {
+                                    DispatchBackend::Persistent { .. } => {
+                                        let put_ok = match self
+                                            .storage
+                                            .filestore
+                                            .put(&child_sha, &art.data)
+                                            .await
+                                        {
+                                            Ok(()) => true,
+                                            Err(err) => {
+                                                warn!(error = %err, sha256 = %child_sha, "failed to store extracted blob");
+                                                false
+                                            }
+                                        };
+                                        // Never buffer supplementary artifacts in `prefetched_blobs`;
+                                        // only buffer non-supplementary children when within the RAM cap
+                                        // or as fallback if filestore write failed.
+                                        if !art.is_supplementary
+                                            && (!put_ok
+                                                || prefetched_bytes.saturating_add(art.data.len())
+                                                    <= MAX_PREFETCHED_BLOBS_BYTES)
+                                        {
+                                            let data_len = art.data.len();
+                                            let mut inserted = false;
+                                            prefetched_blobs
+                                                .entry(child_sha.clone())
+                                                .or_insert_with(|| {
+                                                    inserted = true;
+                                                    Arc::new(art.data)
+                                                });
+                                            if inserted {
+                                                prefetched_bytes =
+                                                    prefetched_bytes.saturating_add(data_len);
+                                            }
+                                        }
+                                        let _ = self.storage.db.save_or_freshen_file(
+                                            &child_info,
+                                            Some(&self.storage.markings),
+                                        );
+                                    }
+                                    DispatchBackend::Ephemeral { files, blobs, .. } => {
+                                        files.entry(child_sha.clone()).or_insert(child_info);
+                                        blobs
+                                            .entry(child_sha.clone())
+                                            .or_insert_with(|| Arc::new(art.data));
+                                    }
+                                }
 
                                 let ext_rec = ExtractedFile {
                                     name: art.name.clone(),
@@ -413,41 +938,54 @@ impl Dispatcher {
                                 };
 
                                 if art.is_supplementary {
-                                    let _ = self.storage.db.upsert_submission_file_edge(
-                                        &SubmissionFileEdge {
-                                            sid: sid.clone(),
-                                            sha256: child_sha.clone(),
-                                            parent_sha256: Some(item.sha256.clone()),
-                                            name: art.name.clone(),
-                                            depth: item.depth.saturating_add(1),
-                                            is_supplementary: true,
-                                            result_keys: Vec::new(),
-                                        },
-                                    );
+                                    let edge = SubmissionFileEdge {
+                                        sid: sid.clone(),
+                                        sha256: child_sha.clone(),
+                                        parent_sha256: Some(item.sha256.clone()),
+                                        name: art.name.clone(),
+                                        depth: item.depth.saturating_add(1),
+                                        is_supplementary: true,
+                                        result_keys: Vec::new(),
+                                    };
+                                    match backend {
+                                        DispatchBackend::Persistent { .. } => {
+                                            let _ =
+                                                self.storage.db.upsert_submission_file_edge(&edge);
+                                        }
+                                        DispatchBackend::Ephemeral { edges, .. } => {
+                                            edges.push(edge);
+                                        }
+                                    }
                                     supplementary_files.push(ext_rec);
                                 } else {
                                     extracted_files.push(ext_rec);
                                 }
                             }
 
-                            // Handle external supplementary edges.
+                            // Handle validated external supplementary edges.
                             for supp in &supplementary_files {
-                                let _ = self.storage.db.upsert_submission_file_edge(
-                                    &SubmissionFileEdge {
-                                        sid: sid.clone(),
-                                        sha256: supp.sha256.to_ascii_lowercase(),
-                                        parent_sha256: Some(item.sha256.clone()),
-                                        name: supp.name.clone(),
-                                        depth: item.depth.saturating_add(1),
-                                        is_supplementary: true,
-                                        result_keys: Vec::new(),
-                                    },
-                                );
+                                let supp_sha = supp.sha256.to_ascii_lowercase();
+                                if !is_valid_sha256(&supp_sha) {
+                                    continue;
+                                }
+                                let edge = SubmissionFileEdge {
+                                    sid: sid.clone(),
+                                    sha256: supp_sha,
+                                    parent_sha256: Some(item.sha256.clone()),
+                                    name: supp.name.clone(),
+                                    depth: item.depth.saturating_add(1),
+                                    is_supplementary: true,
+                                    result_keys: Vec::new(),
+                                };
+                                match backend {
+                                    DispatchBackend::Persistent { .. } => {
+                                        let _ = self.storage.db.upsert_submission_file_edge(&edge);
+                                    }
+                                    DispatchBackend::Ephemeral { edges, .. } => {
+                                        edges.push(edge);
+                                    }
+                                }
                             }
-
-                            // 2. Post-process sections: ATT&CK enrichment, signature/tag safelist & badlist.
-                            self.post_process_sections(&exec.spec.name, &mut exec.sections)
-                                .await;
 
                             let score = exec
                                 .sections
@@ -455,14 +993,28 @@ impl Dispatcher {
                                 .map(ResultSection::total_score)
                                 .fold(0i32, i32::saturating_add);
 
-                            // 3. Build deterministic or cache-busted key and persist AnalysisResult.
-                            let effective_params_hash =
-                                if submission.params.ignore_cache || exec.spec.disable_cache {
-                                    let salt = &Uuid::new_v4().simple().to_string()[..8];
-                                    format!("{}_{salt}", exec.params_hash)
-                                } else {
-                                    exec.params_hash.clone()
-                                };
+                            // 5. Build deterministic or cache-busted key and persist AnalysisResult.
+                            //    Salt if cache is disabled/ignored, if a higher-classified entry
+                            //    occupied the deterministic key, if `final_c12n` rose above
+                            //    `submission.classification`, or if badlist/safelist changed mid-run.
+                            let list_gen_changed = self
+                                .storage
+                                .db
+                                .list_generation_fingerprint()
+                                .ok()
+                                .as_deref()
+                                != Some(exec.list_gen.as_str());
+                            let must_salt = submission.params.ignore_cache
+                                || exec.spec.disable_cache
+                                || exec.cache_key_blocked
+                                || list_gen_changed
+                                || final_c12n != submission.classification;
+                            let effective_params_hash = if must_salt {
+                                let salt = &Uuid::new_v4().simple().to_string()[..8];
+                                format!("{}_{salt}", exec.params_hash)
+                            } else {
+                                exec.params_hash.clone()
+                            };
 
                             let res_key = result_cache_key(
                                 &item.sha256,
@@ -471,15 +1023,8 @@ impl Dispatcher {
                                 &effective_params_hash,
                             );
 
-                            let res_c12n = exec
-                                .classification_override
-                                .as_deref()
-                                .unwrap_or(&exec.spec.default_result_classification);
-                            let final_c12n = self
-                                .storage
-                                .markings
-                                .max_classification(&submission.classification, res_c12n)
-                                .unwrap_or_else(|_| submission.classification.clone());
+                            effective_sub_c12n =
+                                self.max_c12n_fail_closed(&effective_sub_c12n, &final_c12n);
 
                             let now = Utc::now();
                             let analysis_result = AnalysisResult {
@@ -501,24 +1046,14 @@ impl Dispatcher {
                                 service_context: None,
                             };
 
-                            if let Err(err) = self.storage.db.put_result(&analysis_result) {
-                                warn!(error = %err, key = %res_key, "failed to persist analysis result");
-                            }
-
-                            // Update heuristic hit statistics in datastore.
-                            self.update_heuristic_stats(&analysis_result.sections, now);
-
-                            // Build and persist OntologyRecord.
                             let ontology = build_ontology_record(
+                                &self.storage.markings,
                                 &submission,
                                 &file_info,
                                 &item.file_name,
                                 &analysis_result,
                             );
                             let ont_key = format!("{sid}.{res_key}");
-                            if let Err(err) = self.storage.db.put_ontology(&ont_key, &ontology) {
-                                warn!(error = %err, key = %ont_key, "failed to persist ontology record");
-                            }
 
                             if result_keys_set.insert(res_key.clone()) {
                                 result_keys.push(res_key.clone());
@@ -530,26 +1065,59 @@ impl Dispatcher {
                                         .saturating_add(score);
                             }
 
-                            let _ = self.storage.db.append_result_key_to_edge(
-                                &sid,
-                                &item.sha256,
-                                &res_key,
-                            );
+                            let cancelled_now = backend.is_cancelled();
+                            match backend {
+                                DispatchBackend::Persistent { .. } => {
+                                    if !cancelled_now {
+                                        if let Err(err) =
+                                            self.storage.db.put_result(&analysis_result)
+                                        {
+                                            warn!(error = %err, key = %res_key, "failed to persist analysis result");
+                                        }
+                                        // Update heuristic hit statistics only when accessible at def.classification.
+                                        self.update_heuristic_stats(
+                                            &analysis_result.classification,
+                                            &analysis_result.sections,
+                                            now,
+                                        );
+                                        if let Err(err) =
+                                            self.storage.db.put_ontology(&ont_key, &ontology)
+                                        {
+                                            warn!(error = %err, key = %ont_key, "failed to persist ontology record");
+                                        }
+                                        let _ = self.storage.db.append_result_key_to_edge(
+                                            &sid,
+                                            &item.sha256,
+                                            &res_key,
+                                        );
+                                        self.storage.events.publish_submission(
+                                            &sid,
+                                            SubmissionEvent::Result {
+                                                sid: sid.clone(),
+                                                sha256: item.sha256.clone(),
+                                                service: exec.spec.name.clone(),
+                                                score,
+                                                key: res_key,
+                                            },
+                                        );
+                                    }
+                                }
+                                DispatchBackend::Ephemeral {
+                                    results,
+                                    edges,
+                                    ontologies,
+                                    ..
+                                } => {
+                                    results.insert(res_key.clone(), analysis_result.clone());
+                                    ontologies.push((ont_key, ontology));
+                                    append_ephemeral_edge_result(edges, &item.sha256, &res_key);
+                                }
+                            }
 
-                            self.storage.events.publish_submission(
-                                &sid,
-                                SubmissionEvent::Result {
-                                    sid: sid.clone(),
-                                    sha256: item.sha256.clone(),
-                                    service: exec.spec.name.clone(),
-                                    score,
-                                    key: res_key,
-                                },
-                            );
-
-                            // 4. Schedule extracted children for recursive analysis.
+                            // 6. Schedule extracted children for recursive analysis.
                             for ext in &extracted_files {
                                 self.schedule_extracted_child(
+                                    backend,
                                     &sid,
                                     &item,
                                     &ext.sha256,
@@ -558,7 +1126,8 @@ impl Dispatcher {
                                     &exec.spec.version,
                                     max_depth,
                                     max_extracted,
-                                    &submission.classification,
+                                    &final_c12n,
+                                    &submitter_c12n,
                                     &file_temp_data,
                                     &mut all_file_shas,
                                     &mut total_extracted,
@@ -577,20 +1146,32 @@ impl Dispatcher {
                             }
                         }
                         StageExecOutcome::Failed(err_doc) => {
-                            let _ = self.storage.db.put_error(&err_doc);
+                            effective_sub_c12n = self
+                                .max_c12n_fail_closed(&effective_sub_c12n, &err_doc.classification);
                             if error_keys_set.insert(err_doc.key.clone()) {
                                 error_keys.push(err_doc.key.clone());
                             }
-                            self.storage.events.publish_submission(
-                                &sid,
-                                SubmissionEvent::Error {
-                                    sid: sid.clone(),
-                                    sha256: err_doc.sha256.clone(),
-                                    service: err_doc.service_name.clone(),
-                                    key: err_doc.key.clone(),
-                                    message: err_doc.message.clone(),
-                                },
-                            );
+                            let cancelled_now = backend.is_cancelled();
+                            match backend {
+                                DispatchBackend::Persistent { .. } => {
+                                    if !cancelled_now {
+                                        let _ = self.storage.db.put_error(&err_doc);
+                                        self.storage.events.publish_submission(
+                                            &sid,
+                                            SubmissionEvent::Error {
+                                                sid: sid.clone(),
+                                                sha256: err_doc.sha256.clone(),
+                                                service: err_doc.service_name.clone(),
+                                                key: err_doc.key.clone(),
+                                                message: err_doc.message.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                                DispatchBackend::Ephemeral { errors, .. } => {
+                                    errors.insert(err_doc.key.clone(), err_doc);
+                                }
+                            }
                         }
                     }
                 }
@@ -604,7 +1185,9 @@ impl Dispatcher {
 
         // Finalize submission document.
         let max_score = per_file_scores.values().copied().max().unwrap_or(0);
+        submission.classification = effective_sub_c12n;
         submission.max_score = max_score;
+        submission.per_file_scores = per_file_scores;
         submission.verdict = Verdict::from_score(max_score);
         submission.file_count = all_file_shas.len().max(submission.files.len()) as u32;
         submission.results = result_keys;
@@ -613,7 +1196,23 @@ impl Dispatcher {
         submission.state = SubmissionState::Completed;
         submission.times.completed = Some(Utc::now());
 
-        self.storage.db.put_submission(&submission)?;
+        if backend.is_ephemeral() {
+            return Ok(submission);
+        }
+
+        if backend.is_cancelled() {
+            debug!(sid = %sid, "submission cancelled prior to finalization; skipping commit/alert/events");
+            return Ok(submission);
+        }
+
+        // Only update the submission row if it still exists in SQLite (prevents resurrecting
+        // submissions deleted via `DELETE /api/v4/submission/{sid}` while in-flight).
+        let still_exists = self.storage.db.update_submission_if_exists(&submission)?;
+        if !still_exists {
+            debug!(sid = %sid, "submission was deleted while in-flight; skipping alert and LiveEvent");
+            let _ = self.storage.db.delete_submission(&sid);
+            return Ok(submission);
+        }
 
         // Trigger Alerter if requested or score meets threshold (runs before Completed event
         // so synchronous callers / `submit_and_wait` immediately observe the alert).
@@ -643,37 +1242,96 @@ impl Dispatcher {
         sid: &str,
         sha256: &str,
         file_name: &str,
-        file_info: FileInfo,
+        mut file_info: FileInfo,
         file_bytes: Arc<Vec<u8>>,
         depth: u32,
         max_depth: u32,
         params: &SubmissionParams,
         submission_c12n: &str,
+        submitter_c12n: &str,
         temp_data: BTreeMap<String, serde_json::Value>,
         spec: ServiceSpec,
+        cancel_flag: Option<Arc<AtomicBool>>,
     ) -> StageExecOutcome {
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            return StageExecOutcome::Cancelled;
+        }
+
+        // Lift `file_info.classification` to at least `submission_c12n` (fail-closed) BEFORE
+        // passing `ServiceRequest` to any service so outbound TLP:RED egress guardrails can
+        // never be bypassed by a lower prior `files.classification`.
+        file_info.classification =
+            self.max_c12n_fail_closed(&file_info.classification, submission_c12n);
+
         let effective_params = build_effective_service_params(&spec, params);
+        let list_gen = self
+            .storage
+            .db
+            .list_generation_fingerprint()
+            .unwrap_or_else(|_| Uuid::new_v4().to_string());
+
+        // Pin a single clearance-filtered YARA signature snapshot for BOTH `tool_version`
+        // computation AND `YaraScannerService::execute`, eliminating the TOCTOU cache-poisoning
+        // race and preventing higher-classified YARA rules from running on lower-classified scans.
+        let (tool_version, req_signatures): (Option<String>, Arc<dyn SignatureProvider>) =
+            if spec.name.eq_ignore_ascii_case("YaraScanner") {
+                let sigs = self.signatures.deployed_signatures_for_clearance(
+                    &self.storage.markings,
+                    submission_c12n,
+                    submitter_c12n,
+                );
+                let tv = compute_yara_tool_version(&sigs);
+                (Some(tv), Arc::new(StaticSignatureProvider::new(sigs)))
+            } else {
+                (None, self.signatures.clone())
+            };
+
         let mut cache_hash_map = effective_params.clone();
         cache_hash_map.insert(
             "__deep_scan".to_string(),
             serde_json::Value::Bool(params.deep_scan),
         );
+        cache_hash_map.insert(
+            "__classification".to_string(),
+            serde_json::Value::String(submission_c12n.to_string()),
+        );
+        cache_hash_map.insert(
+            "__file_name".to_string(),
+            serde_json::Value::String(file_name.to_string()),
+        );
+        cache_hash_map.insert(
+            "__list_gen".to_string(),
+            serde_json::Value::String(list_gen.clone()),
+        );
 
-        let tool_version = self.compute_tool_version(&spec.name);
         let params_hash = hash_params(tool_version.as_deref(), &cache_hash_map);
 
         // Result cache check (unless ignore_cache or service.disable_cache).
-        // Only reuse a cached result if its classification is accessible at the current submission's clearance
-        // so higher-classified cached findings never leak into lower-classified submissions.
+        // Enforce BOTH document-to-document lattice dominance (`document_dominates`) AND
+        // active submitter clearance (`is_accessible`) across the result, all sections/subsections,
+        // and all extracted/supplementary file records so disjunctive group expansion or stale
+        // caches can never leak classified findings.
+        let mut cache_key_blocked = false;
         if !params.ignore_cache && !spec.disable_cache {
             let candidate_key = result_cache_key(sha256, &spec.name, &spec.version, &params_hash);
             if let Ok(Some(cached)) = self.storage.db.get_result(&candidate_key) {
-                let c12n_ok = self
-                    .storage
-                    .markings
-                    .is_accessible(&params.classification, &cached.classification)
-                    .unwrap_or(false);
-                if c12n_ok && self.verify_cached_result_integrity(&cached).await {
+                let c12n_ok = self.is_item_allowed_for_submission(
+                    submission_c12n,
+                    submitter_c12n,
+                    &cached.classification,
+                ) && self.all_sections_allowed_for_submission(
+                    &cached.sections,
+                    submission_c12n,
+                    submitter_c12n,
+                );
+                if c12n_ok
+                    && self
+                        .verify_cached_result_integrity(&cached, submission_c12n, submitter_c12n)
+                        .await
+                {
                     debug!(
                         sid,
                         sha256,
@@ -682,6 +1340,8 @@ impl Dispatcher {
                         "reusing cached service result"
                     );
                     return StageExecOutcome::CacheHit(cached);
+                } else if !c12n_ok {
+                    cache_key_blocked = true;
                 }
             }
         }
@@ -690,6 +1350,11 @@ impl Dispatcher {
         let start = Instant::now();
 
         if let Some(native_svc) = self.registry.get_native(&spec.name) {
+            let scoped_lists: Arc<dyn ListLookup> = Arc::new(self.lists.scoped(
+                self.storage.markings.clone(),
+                submission_c12n,
+                submitter_c12n,
+            ));
             let req = ServiceRequest {
                 sid: sid.to_string(),
                 sha256: sha256.to_string(),
@@ -701,11 +1366,32 @@ impl Dispatcher {
                 deep_scan: params.deep_scan,
                 service_params: effective_params,
                 temp_data,
-                lists: self.lists.clone(),
-                signatures: self.signatures.clone(),
+                lists: scoped_lists,
+                signatures: req_signatures,
             };
 
-            let res = tokio::time::timeout(timeout, native_svc.execute(&req)).await;
+            // Offload purely synchronous CPU-bound native services onto Tokio's blocking pool
+            // so `tokio::time::timeout` can fire on schedule and Tokio async worker threads are
+            // never starved.
+            let res: Result<anyhow::Result<gantry_services::ServiceOutput>, ()> =
+                if is_sync_cpu_bound_native_service(&spec.name) {
+                    let svc_clone = Arc::clone(&native_svc);
+                    let handle = tokio::task::spawn_blocking(move || {
+                        futures::executor::block_on(svc_clone.execute(&req))
+                    });
+                    match tokio::time::timeout(timeout, handle).await {
+                        Ok(Ok(inner)) => Ok(inner),
+                        Ok(Err(join_err)) => Ok(Err(anyhow::anyhow!(
+                            "blocking service task panicked: {join_err}"
+                        ))),
+                        Err(_) => Err(()),
+                    }
+                } else {
+                    match tokio::time::timeout(timeout, native_svc.execute(&req)).await {
+                        Ok(inner) => Ok(inner),
+                        Err(_) => Err(()),
+                    }
+                };
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
             match res {
@@ -716,6 +1402,8 @@ impl Dispatcher {
                         spec,
                         params_hash,
                         tool_version,
+                        list_gen,
+                        cache_key_blocked,
                         classification_override: None,
                         sections: output.sections,
                         native_extracted: output.extracted,
@@ -770,6 +1458,14 @@ impl Dispatcher {
             let res = tokio::time::timeout(timeout, rx).await;
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
 
+            if cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            {
+                ext_queue.cancel_task(&task_id);
+                return StageExecOutcome::Cancelled;
+            }
+
             match res {
                 Ok(Ok(ext_res)) => {
                     if let Some(err) = ext_res.error {
@@ -796,6 +1492,8 @@ impl Dispatcher {
                         spec: updated_spec,
                         params_hash,
                         tool_version: ext_res.service_tool_version.or(tool_version),
+                        list_gen,
+                        cache_key_blocked,
                         classification_override: ext_res.classification,
                         sections: ext_res.sections,
                         native_extracted: Vec::new(),
@@ -848,28 +1546,32 @@ impl Dispatcher {
         }
     }
 
-    /// Build a deterministic `tool_version` string for signature-driven services so
-    /// result caches invalidate automatically whenever deployed signatures change.
-    fn compute_tool_version(&self, service_name: &str) -> Option<String> {
-        if !service_name.eq_ignore_ascii_case("YaraScanner") {
-            return None;
-        }
-        let sigs = self.signatures.deployed_signatures();
-        let mut map = BTreeMap::new();
-        for sig in sigs {
-            map.insert(
-                sig.id,
-                serde_json::json!([sig.last_modified.timestamp_micros(), sig.data.len()]),
-            );
-        }
-        Some(hash_params(Some("yara"), &map))
-    }
-
-    async fn verify_cached_result_integrity(&self, cached: &AnalysisResult) -> bool {
+    async fn verify_cached_result_integrity(
+        &self,
+        cached: &AnalysisResult,
+        submission_c12n: &str,
+        submitter_c12n: &str,
+    ) -> bool {
         for ext in cached.extracted.iter().chain(cached.supplementary.iter()) {
             let sha = ext.sha256.to_ascii_lowercase();
-            let has_meta = self.storage.db.get_file(&sha).ok().flatten().is_some();
-            if !has_meta {
+            if !is_valid_sha256(&sha) {
+                return false;
+            }
+            let Some(meta) = self.storage.db.get_file(&sha).ok().flatten() else {
+                return false;
+            };
+            if !self.is_item_allowed_for_submission(
+                submission_c12n,
+                submitter_c12n,
+                &meta.classification,
+            ) {
+                return false;
+            }
+            if !self.is_item_allowed_for_submission(
+                submission_c12n,
+                submitter_c12n,
+                &ext.classification,
+            ) {
                 return false;
             }
             let has_blob = self.storage.filestore.exists(&sha).await.unwrap_or(false);
@@ -880,9 +1582,155 @@ impl Dispatcher {
         true
     }
 
+    fn max_c12n_fail_closed(&self, a: &str, b: &str) -> String {
+        let a_eff = if a.trim().is_empty() {
+            self.storage.markings.unrestricted()
+        } else {
+            a
+        };
+        let b_eff = if b.trim().is_empty() {
+            self.storage.markings.unrestricted()
+        } else {
+            b
+        };
+        self.storage
+            .markings
+            .max_classification(a_eff, b_eff)
+            .unwrap_or_else(|_| self.storage.markings.restricted().to_string())
+    }
+
+    fn section_max_c12n_fail_closed(&self, base: &str, sections: &[ResultSection]) -> String {
+        let mut acc = base.to_string();
+        for sec in sections {
+            if !sec.classification.trim().is_empty() {
+                acc = self.max_c12n_fail_closed(&acc, &sec.classification);
+            }
+            if !sec.subsections.is_empty() {
+                acc = self.section_max_c12n_fail_closed(&acc, &sec.subsections);
+            }
+        }
+        acc
+    }
+
+    fn is_item_allowed_for_submission(
+        &self,
+        submission_c12n: &str,
+        submitter_c12n: &str,
+        item_c12n: &str,
+    ) -> bool {
+        if !self.storage.markings.enforce() {
+            return true;
+        }
+        let eff = if item_c12n.trim().is_empty() {
+            self.storage.markings.unrestricted()
+        } else {
+            item_c12n
+        };
+        self.storage
+            .markings
+            .document_dominates(submission_c12n, eff)
+            .unwrap_or(false)
+            && self
+                .storage
+                .markings
+                .is_accessible(submitter_c12n, eff)
+                .unwrap_or(false)
+    }
+
+    fn all_sections_allowed_for_submission(
+        &self,
+        sections: &[ResultSection],
+        submission_c12n: &str,
+        submitter_c12n: &str,
+    ) -> bool {
+        for sec in sections {
+            if !sec.classification.trim().is_empty()
+                && !self.is_item_allowed_for_submission(
+                    submission_c12n,
+                    submitter_c12n,
+                    &sec.classification,
+                )
+            {
+                return false;
+            }
+            if !sec.subsections.is_empty()
+                && !self.all_sections_allowed_for_submission(
+                    &sec.subsections,
+                    submission_c12n,
+                    submitter_c12n,
+                )
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Validate externally reported `extracted` / `supplementary` file references:
+    /// each SHA-256 must be valid 64-hex, exist in datastore, and satisfy both
+    /// `document_dominates(submission_c12n, file_info.classification)` and
+    /// `is_accessible(submitter_c12n, file_info.classification)`.
+    fn validate_external_artifacts(
+        &self,
+        artifacts: Vec<ExtractedFile>,
+        submission_c12n: &str,
+        submitter_c12n: &str,
+        final_c12n: &str,
+        service_name: &str,
+    ) -> Vec<ExtractedFile> {
+        let mut accepted = Vec::with_capacity(artifacts.len());
+        for mut ext in artifacts {
+            let sha = ext.sha256.trim().to_ascii_lowercase();
+            if !is_valid_sha256(&sha) {
+                warn!(
+                    service = service_name,
+                    sha256 = %ext.sha256,
+                    "rejected invalid SHA-256 reference from external worker"
+                );
+                continue;
+            }
+            let Some(existing_info) = self.storage.db.get_file(&sha).ok().flatten() else {
+                warn!(
+                    service = service_name,
+                    sha256 = %sha,
+                    "rejected unknown file SHA-256 reference from external worker"
+                );
+                continue;
+            };
+            if !self.is_item_allowed_for_submission(
+                submission_c12n,
+                submitter_c12n,
+                &existing_info.classification,
+            ) {
+                warn!(
+                    service = service_name,
+                    sha256 = %sha,
+                    file_c12n = %existing_info.classification,
+                    sub_c12n = submission_c12n,
+                    "blocked cross-clearance SHA-256 reference injection from external worker"
+                );
+                continue;
+            }
+            ext.sha256 = sha;
+            let mut ext_c12n = self.max_c12n_fail_closed(final_c12n, &existing_info.classification);
+            if !ext.classification.trim().is_empty() {
+                let norm = self
+                    .storage
+                    .markings
+                    .normalize_classification(&ext.classification, true)
+                    .unwrap_or_else(|_| self.storage.markings.restricted().to_string());
+                ext_c12n = self.max_c12n_fail_closed(&ext_c12n, &norm);
+            }
+            ext.classification = ext_c12n;
+            accepted.push(ext);
+        }
+        accepted
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn schedule_extracted_child(
         &self,
+        backend: &mut DispatchBackend,
         sid: &str,
         parent: &WorkItem,
         child_sha_raw: &str,
@@ -892,16 +1740,43 @@ impl Dispatcher {
         max_depth: u32,
         max_extracted: u32,
         classification: &str,
-        temp_data: &BTreeMap<String, serde_json::Value>,
+        submitter_c12n: &str,
+        temp_data: &Arc<BTreeMap<String, serde_json::Value>>,
         all_file_shas: &mut HashSet<String>,
         total_extracted: &mut u32,
         work_queue: &mut VecDeque<WorkItem>,
         error_keys: &mut Vec<String>,
         error_keys_set: &mut HashSet<String>,
     ) {
-        let child_sha = child_sha_raw.to_ascii_lowercase();
-        if child_sha.is_empty() {
+        let child_sha = child_sha_raw.trim().to_ascii_lowercase();
+        if !is_valid_sha256(&child_sha) {
             return;
+        }
+
+        // Verify existing child metadata clearance before inserting tree edges or queuing.
+        let child_meta_c12n = match backend {
+            DispatchBackend::Ephemeral { files, .. } => {
+                files.get(&child_sha).map(|f| f.classification.clone())
+            }
+            DispatchBackend::Persistent { .. } => self
+                .storage
+                .db
+                .get_file(&child_sha)
+                .ok()
+                .flatten()
+                .map(|f| f.classification),
+        };
+        if let Some(ref c12n) = child_meta_c12n {
+            if !self.is_item_allowed_for_submission(classification, submitter_c12n, c12n) {
+                warn!(
+                    sid,
+                    child = %child_sha,
+                    child_c12n = %c12n,
+                    sub_c12n = classification,
+                    "blocked scheduling inaccessible extracted child file"
+                );
+                return;
+            }
         }
 
         // Cycle prevention: never re-analyze a parent or ancestor hash along this lineage.
@@ -918,6 +1793,7 @@ impl Dispatcher {
         let next_depth = parent.depth.saturating_add(1);
         if parent.depth >= max_depth {
             self.record_dispatch_error(
+                backend,
                 sid,
                 &child_sha,
                 service_name,
@@ -936,6 +1812,7 @@ impl Dispatcher {
         let is_new_file = !all_file_shas.contains(&child_sha);
         if is_new_file && *total_extracted >= max_extracted {
             self.record_dispatch_error(
+                backend,
                 sid,
                 &child_sha,
                 service_name,
@@ -955,29 +1832,34 @@ impl Dispatcher {
             *total_extracted = total_extracted.saturating_add(1);
         }
 
-        let _ = self
-            .storage
-            .db
-            .upsert_submission_file_edge(&SubmissionFileEdge {
-                sid: sid.to_string(),
-                sha256: child_sha.clone(),
-                parent_sha256: Some(parent.sha256.clone()),
-                name: child_name.to_string(),
-                depth: next_depth,
-                is_supplementary: false,
-                result_keys: Vec::new(),
-            });
+        let edge = SubmissionFileEdge {
+            sid: sid.to_string(),
+            sha256: child_sha.clone(),
+            parent_sha256: Some(parent.sha256.clone()),
+            name: child_name.to_string(),
+            depth: next_depth,
+            is_supplementary: false,
+            result_keys: Vec::new(),
+        };
 
-        self.storage.events.publish_submission(
-            sid,
-            SubmissionEvent::FileExtracted {
-                sid: sid.to_string(),
-                parent_sha256: parent.sha256.clone(),
-                sha256: child_sha.clone(),
-                name: child_name.to_string(),
-                service: service_name.to_string(),
-            },
-        );
+        match backend {
+            DispatchBackend::Persistent { .. } => {
+                let _ = self.storage.db.upsert_submission_file_edge(&edge);
+                self.storage.events.publish_submission(
+                    sid,
+                    SubmissionEvent::FileExtracted {
+                        sid: sid.to_string(),
+                        parent_sha256: parent.sha256.clone(),
+                        sha256: child_sha.clone(),
+                        name: child_name.to_string(),
+                        service: service_name.to_string(),
+                    },
+                );
+            }
+            DispatchBackend::Ephemeral { edges, .. } => {
+                edges.push(edge);
+            }
+        }
 
         let mut child_ancestors = parent.ancestors.clone();
         child_ancestors.insert(child_sha.clone());
@@ -986,13 +1868,14 @@ impl Dispatcher {
             file_name: child_name.to_string(),
             depth: next_depth,
             ancestors: child_ancestors,
-            temp_data: temp_data.clone(),
+            temp_data: Arc::clone(temp_data),
         });
     }
 
     #[allow(clippy::too_many_arguments)]
     fn record_dispatch_error(
         &self,
+        backend: &mut DispatchBackend,
         sid: &str,
         sha256: &str,
         service_name: &str,
@@ -1022,20 +1905,27 @@ impl Dispatcher {
             recoverable: false,
             classification: classification.to_string(),
         };
-        let _ = self.storage.db.put_error(&err);
         if error_keys_set.insert(key.clone()) {
             error_keys.push(key.clone());
         }
-        self.storage.events.publish_submission(
-            sid,
-            SubmissionEvent::Error {
-                sid: sid.to_string(),
-                sha256: err.sha256,
-                service: err.service_name,
-                key,
-                message,
-            },
-        );
+        match backend {
+            DispatchBackend::Persistent { .. } => {
+                let _ = self.storage.db.put_error(&err);
+                self.storage.events.publish_submission(
+                    sid,
+                    SubmissionEvent::Error {
+                        sid: sid.to_string(),
+                        sha256: err.sha256,
+                        service: err.service_name,
+                        key,
+                        message,
+                    },
+                );
+            }
+            DispatchBackend::Ephemeral { errors, .. } => {
+                errors.insert(key, err);
+            }
+        }
     }
 
     /// Build the 5-stage execution schedule for a file respecting `enabled`,
@@ -1050,6 +1940,11 @@ impl Dispatcher {
         let mut schedule: [Vec<ServiceSpec>; 5] = Default::default();
 
         let has_selected = !params.services.selected.is_empty();
+        let sub_c12n = if params.classification.trim().is_empty() {
+            self.storage.markings.unrestricted()
+        } else {
+            params.classification.as_str()
+        };
 
         for spec in all_specs {
             if !spec.enabled {
@@ -1059,14 +1954,14 @@ impl Dispatcher {
                 continue;
             }
 
-            // Classification visibility check.
-            if self.storage.markings.enforce()
-                && !self
-                    .storage
-                    .markings
-                    .is_accessible(submitter_c12n, &spec.default_result_classification)
-                    .unwrap_or(false)
-            {
+            // Classification visibility check: require BOTH the active submitter's clearance
+            // (`is_accessible`) AND `submission.classification` (`document_dominates`) to
+            // satisfy `spec.default_result_classification`.
+            if !self.is_item_allowed_for_submission(
+                sub_c12n,
+                submitter_c12n,
+                &spec.default_result_classification,
+            ) {
                 continue;
             }
 
@@ -1116,23 +2011,44 @@ impl Dispatcher {
     }
 
     fn resolve_submitter_classification(&self, submission: &Submission) -> String {
-        if let Ok(Some(user)) = self.storage.db.get_user(&submission.params.submitter) {
-            if !user.classification.is_empty() {
-                return user.classification;
+        let submitter = submission.params.submitter.trim();
+        if !submitter.is_empty() {
+            if let Ok(Some(user)) = self.storage.db.get_user(submitter) {
+                if user.is_active && !user.classification.trim().is_empty() {
+                    return user.classification;
+                }
             }
         }
-        submission.classification.clone()
+        // Fail closed to unrestricted clearance if submitter is missing, inactive, or empty.
+        self.storage.markings.unrestricted().to_string()
     }
 
     /// Enrich heuristics with ATT&CK metadata, suppress safelisted signatures/tags,
-    /// and boost score if any extracted IOC tag matches the badlist.
-    async fn post_process_sections(&self, service_name: &str, sections: &mut Vec<ResultSection>) {
+    /// enforce non-negative score floors on non-safelist heuristics, and boost score
+    /// if any extracted IOC tag matches a clearance-visible badlist entry.
+    async fn post_process_sections(
+        &self,
+        service_name: &str,
+        submission_c12n: &str,
+        submitter_c12n: &str,
+        sections: &mut Vec<ResultSection>,
+    ) {
+        let scoped_lists = self.lists.scoped(
+            self.storage.markings.clone(),
+            submission_c12n,
+            submitter_c12n,
+        );
         let mut badlist_tag_hits: Vec<(String, String, ListMatch)> = Vec::new();
         let skip_badlist_check = service_name.eq_ignore_ascii_case("SafelistBadlist");
 
         for sec in sections.iter_mut() {
-            self.post_process_section_recursive(sec, skip_badlist_check, &mut badlist_tag_hits)
-                .await;
+            self.post_process_section_recursive(
+                sec,
+                skip_badlist_check,
+                &scoped_lists,
+                &mut badlist_tag_hits,
+            )
+            .await;
         }
 
         if !badlist_tag_hits.is_empty() {
@@ -1147,13 +2063,9 @@ impl Dispatcher {
                 if !seen_hits.insert((tag_type.clone(), value.clone())) {
                     continue;
                 }
-                if !m.classification.is_empty() {
+                if !m.classification.trim().is_empty() {
                     max_badlist_c12n = Some(match max_badlist_c12n {
-                        Some(prev) => self
-                            .storage
-                            .markings
-                            .max_classification(&prev, &m.classification)
-                            .unwrap_or(prev),
+                        Some(prev) => self.max_c12n_fail_closed(&prev, &m.classification),
                         None => m.classification.clone(),
                     });
                 }
@@ -1199,25 +2111,36 @@ impl Dispatcher {
         &'a self,
         sec: &'a mut ResultSection,
         skip_badlist_check: bool,
+        scoped_lists: &'a ScopedListLookup,
         badlist_hits: &'a mut Vec<(String, String, ListMatch)>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            // 1. Heuristic ATT&CK enrichment & signature safelist suppression.
+            // 1. Heuristic ATT&CK enrichment, score floor/cap, and signature safelist suppression.
             if let Some(ref mut heur) = sec.heuristic {
-                if let Ok(Some(def)) = self.storage.db.get_heuristic(&heur.heur_id) {
-                    if heur.name.is_empty() {
-                        heur.name = def.name;
-                    }
-                    for aid in def.attack_id {
-                        if !heur.attack_ids.iter().any(|x| x.eq_ignore_ascii_case(&aid)) {
-                            heur.attack_ids.push(aid);
+                let allow_negative =
+                    if let Ok(Some(def)) = self.storage.db.get_heuristic(&heur.heur_id) {
+                        if heur.name.is_empty() {
+                            heur.name = def.name;
                         }
-                    }
-                    if let Some(cap) = def.max_score {
-                        if heur.score > cap {
-                            heur.score = cap;
+                        for aid in def.attack_id {
+                            if !heur.attack_ids.iter().any(|x| x.eq_ignore_ascii_case(&aid)) {
+                                heur.attack_ids.push(aid);
+                            }
                         }
-                    }
+                        if let Some(cap) = def.max_score {
+                            if heur.score > cap {
+                                heur.score = cap;
+                            }
+                        }
+                        def.score < 0
+                    } else {
+                        heur.heur_id.eq_ignore_ascii_case("SB-2")
+                    };
+
+                // Enforce non-negative score floor for non-safelist heuristics so negative
+                // heuristic scores can never cancel malware detections.
+                if !allow_negative && heur.score < 0 {
+                    heur.score = 0;
                 }
 
                 // Canonicalize ATT&CK IDs via lookup_attack.
@@ -1234,19 +2157,25 @@ impl Dispatcher {
                 }
                 heur.attack_ids = canonical_ids;
 
-                // Zeroize heuristic if all triggered signatures are safelisted.
+                // Zeroize heuristic if all triggered signatures are safelisted (within clearance)
+                // and NONE are badlist signatures (`badlist.*` must never be suppressed by safelist).
                 if !heur.signatures.is_empty() {
-                    let all_safe = heur
+                    let has_badlist_sig = heur
                         .signatures
                         .keys()
-                        .all(|sig_name| self.lists.check_safelist_signature(sig_name).is_some());
-                    if all_safe {
-                        heur.score = 0;
+                        .any(|sig_name| sig_name.to_ascii_lowercase().starts_with("badlist."));
+                    if !has_badlist_sig {
+                        let all_safe = heur.signatures.keys().all(|sig_name| {
+                            scoped_lists.check_safelist_signature(sig_name).is_some()
+                        });
+                        if all_safe {
+                            heur.score = 0;
+                        }
                     }
                 }
             }
 
-            // 2. Check extracted tags against Safelist & Badlist.
+            // 2. Check extracted tags against Badlist BEFORE Safelist (both clearance-scoped).
             let had_tags_originally = !sec.tags.is_empty();
             let mut kept_tags: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -1254,26 +2183,28 @@ impl Dispatcher {
             for (tag_type, values) in original_tags {
                 let mut kept_vals = Vec::new();
                 for val in values {
-                    if self
-                        .lists
-                        .check_safelist_tag(&tag_type, &val)
-                        .await
-                        .is_some()
+                    let mut is_badlisted_tag = false;
+                    if !skip_badlist_check
+                        && tag_type != "file.rule.badlist"
+                        && tag_type != "file.rule.safelist"
+                    {
+                        if let Some(m) = scoped_lists.check_badlist_tag(&tag_type, &val).await {
+                            badlist_hits.push((tag_type.clone(), val.clone(), m));
+                            is_badlisted_tag = true;
+                        }
+                    }
+
+                    if !is_badlisted_tag
+                        && scoped_lists
+                            .check_safelist_tag(&tag_type, &val)
+                            .await
+                            .is_some()
                     {
                         let sl = sec.safelisted_tags.entry(tag_type.clone()).or_default();
                         if !sl.contains(&val) {
                             sl.push(val);
                         }
                         continue;
-                    }
-
-                    if !skip_badlist_check
-                        && tag_type != "file.rule.badlist"
-                        && tag_type != "file.rule.safelist"
-                    {
-                        if let Some(m) = self.lists.check_badlist_tag(&tag_type, &val).await {
-                            badlist_hits.push((tag_type.clone(), val.clone(), m));
-                        }
                     }
 
                     if !kept_vals.contains(&val) {
@@ -1297,22 +2228,58 @@ impl Dispatcher {
 
             // Recurse into subsections.
             for sub in &mut sec.subsections {
-                self.post_process_section_recursive(sub, skip_badlist_check, badlist_hits)
-                    .await;
+                self.post_process_section_recursive(
+                    sub,
+                    skip_badlist_check,
+                    scoped_lists,
+                    badlist_hits,
+                )
+                .await;
             }
         })
     }
 
-    fn update_heuristic_stats(&self, sections: &[ResultSection], now: DateTime<Utc>) {
+    fn update_heuristic_stats(
+        &self,
+        parent_c12n: &str,
+        sections: &[ResultSection],
+        now: DateTime<Utc>,
+    ) {
         for sec in sections {
+            let effective_sec_c12n = if sec.classification.trim().is_empty() {
+                parent_c12n.to_string()
+            } else {
+                self.max_c12n_fail_closed(parent_c12n, &sec.classification)
+            };
+
             if let Some(ref h) = sec.heuristic {
                 if let Ok(Some(mut def)) = self.storage.db.get_heuristic(&h.heur_id) {
-                    def.stats.record_hit(h.score, now);
-                    let _ = self.storage.db.put_heuristic(&def);
+                    let allowed = if self.storage.markings.enforce() {
+                        let def_c12n = if def.classification.trim().is_empty() {
+                            self.storage.markings.unrestricted()
+                        } else {
+                            def.classification.as_str()
+                        };
+                        self.storage
+                            .markings
+                            .document_dominates(def_c12n, &effective_sec_c12n)
+                            .unwrap_or(false)
+                            && self
+                                .storage
+                                .markings
+                                .is_accessible(def_c12n, &effective_sec_c12n)
+                                .unwrap_or(false)
+                    } else {
+                        true
+                    };
+                    if allowed {
+                        def.stats.record_hit(h.score, now);
+                        let _ = self.storage.db.put_heuristic(&def);
+                    }
                 }
             }
             if !sec.subsections.is_empty() {
-                self.update_heuristic_stats(&sec.subsections, now);
+                self.update_heuristic_stats(&effective_sec_c12n, &sec.subsections, now);
             }
         }
     }
@@ -1327,7 +2294,7 @@ impl Dispatcher {
         sid: &str,
         user_classification: Option<&str>,
     ) -> CoreResult<Option<SubmissionFull>> {
-        let Some(submission) = self.storage.db.get_submission(sid)? else {
+        let Some(mut submission) = self.storage.db.get_submission(sid)? else {
             return Ok(None);
         };
 
@@ -1355,16 +2322,55 @@ impl Dispatcher {
             .collect();
 
         let raw_results = self.storage.db.get_results_batch(&submission.results)?;
-        let results: BTreeMap<String, AnalysisResult> = raw_results
-            .into_iter()
-            .filter(|(_, r)| self.is_accessible(&r.classification, user_classification))
-            .collect();
+        let raw_results_count = raw_results.len();
+        let mut any_redacted = false;
+        let mut results: BTreeMap<String, AnalysisResult> = BTreeMap::new();
+        for (k, mut r) in raw_results {
+            if !self.is_accessible(&r.classification, user_classification) {
+                any_redacted = true;
+                continue;
+            }
+            if let Some(uc) = user_classification {
+                if redact_analysis_result(&mut r, uc, &self.storage.markings) {
+                    any_redacted = true;
+                    r.score = r
+                        .sections
+                        .iter()
+                        .map(ResultSection::total_score)
+                        .fold(0i32, i32::saturating_add);
+                }
+            }
+            results.insert(k, r);
+        }
+        if results.len() != raw_results_count {
+            any_redacted = true;
+        }
 
         let raw_errors = self.storage.db.get_errors_batch(&submission.errors)?;
+        let raw_errors_count = raw_errors.len();
         let errors: BTreeMap<String, AnalysisError> = raw_errors
             .into_iter()
             .filter(|(_, e)| self.is_accessible(&e.classification, user_classification))
             .collect();
+        if errors.len() != raw_errors_count {
+            any_redacted = true;
+        }
+
+        // Prevent hidden results/sections/errors from leaking via submission summary fields.
+        if user_classification.is_some() && any_redacted {
+            submission.results.retain(|k| results.contains_key(k));
+            submission.errors.retain(|k| errors.contains_key(k));
+            submission.error_count = submission.errors.len() as u32;
+            let mut visible_scores: BTreeMap<String, i32> = BTreeMap::new();
+            for res in results.values() {
+                let sha = res.sha256.to_ascii_lowercase();
+                let entry = visible_scores.entry(sha).or_insert(0);
+                *entry = entry.saturating_add(res.score);
+            }
+            submission.max_score = visible_scores.values().copied().max().unwrap_or(0);
+            submission.verdict = Verdict::from_score(submission.max_score);
+            submission.per_file_scores = visible_scores;
+        }
 
         let file_tree = self.build_file_tree_from_loaded(
             &submission,
@@ -1373,7 +2379,11 @@ impl Dispatcher {
             &results,
             user_classification.is_some(),
         );
-        let summary = self.build_summary_from_loaded(&submission, &results, user_classification);
+        let mut summary =
+            self.build_summary_from_loaded(&submission, &results, user_classification);
+        if any_redacted {
+            summary.filtered = true;
+        }
 
         Ok(Some(SubmissionFull {
             submission,
@@ -1415,10 +2425,22 @@ impl Dispatcher {
             .collect();
 
         let raw_results = self.storage.db.get_results_batch(&submission.results)?;
-        let results: BTreeMap<String, AnalysisResult> = raw_results
-            .into_iter()
-            .filter(|(_, r)| self.is_accessible(&r.classification, user_classification))
-            .collect();
+        let mut results: BTreeMap<String, AnalysisResult> = BTreeMap::new();
+        for (k, mut r) in raw_results {
+            if !self.is_accessible(&r.classification, user_classification) {
+                continue;
+            }
+            if let Some(uc) = user_classification {
+                if redact_analysis_result(&mut r, uc, &self.storage.markings) {
+                    r.score = r
+                        .sections
+                        .iter()
+                        .map(ResultSection::total_score)
+                        .fold(0i32, i32::saturating_add);
+                }
+            }
+            results.insert(k, r);
+        }
 
         Ok(self.build_file_tree_from_loaded(
             &submission,
@@ -1557,13 +2579,8 @@ impl Dispatcher {
                 summary.filtered = true;
                 continue;
             }
-            if let Ok(max_c) = self
-                .storage
-                .markings
-                .max_classification(&summary.classification, &res.classification)
-            {
-                summary.classification = max_c;
-            }
+            summary.classification =
+                self.max_c12n_fail_closed(&summary.classification, &res.classification);
 
             for sec in &res.sections {
                 self.collect_summary_section(
@@ -1628,12 +2645,8 @@ impl Dispatcher {
             *filtered = true;
             return;
         }
-        if let Ok(m) = self
-            .storage
-            .markings
-            .max_classification(max_c12n, &sec.classification)
-        {
-            *max_c12n = m;
+        if !sec.classification.trim().is_empty() {
+            *max_c12n = self.max_c12n_fail_closed(max_c12n, &sec.classification);
         }
 
         let sec_score = sec.heuristic.as_ref().map(|h| h.score).unwrap_or(0);
@@ -1845,25 +2858,20 @@ fn matches_service_selector(selectors: &[String], spec: &ServiceSpec) -> bool {
     })
 }
 
-/// Service configuration keys that control outbound endpoints, credentials, or
-/// external sample upload behavior and must NEVER be overridden by untrusted submission params.
-const RESTRICTED_SERVICE_PARAM_KEYS: &[&str] = &[
-    "base_url",
-    "url",
-    "addr",
-    "endpoint",
-    "host",
-    "port",
-    "api_key",
-    "apikey",
-    "token",
-    "bearer_token",
-    "secret",
-    "secret_header",
-    "password",
-    "submit_on_miss",
-    "dangerzone_cmd",
-];
+/// Strict per-service ALLOWLIST of safe user-overridable submission parameters.
+///
+/// Any parameter not explicitly allowlisted here (including `command`, `fail_closed`,
+/// `tenant_id`, `client_id`, `client_secret`, `token_url`, `api_url`, `policy`, `addr`,
+/// `api_key`, `base_url`, `url`, `token`, `password`, `submit_on_miss`, etc.) is rejected
+/// when supplied via untrusted `params.service_spec`.
+fn is_allowed_user_service_param(service_name: &str, param_key: &str) -> bool {
+    let svc = service_name.trim().to_ascii_lowercase();
+    let key = param_key.trim().to_ascii_lowercase();
+    matches!(
+        (svc.as_str(), key.as_str()),
+        ("safelistbadlist", "drop_safelisted") | ("extract", "max_extracted")
+    )
+}
 
 fn build_effective_service_params(
     spec: &ServiceSpec,
@@ -1883,19 +2891,69 @@ fn build_effective_service_params(
     }
     if let Some(overrides) = params.service_spec.get(&spec.name) {
         for (k, v) in overrides {
-            let lower = k.trim().to_ascii_lowercase();
-            if RESTRICTED_SERVICE_PARAM_KEYS.contains(&lower.as_str()) {
+            if !is_allowed_user_service_param(&spec.name, k) {
                 warn!(
                     service = %spec.name,
                     param = %k,
-                    "blocked user-supplied override for restricted service parameter"
+                    "blocked user-supplied override for non-allowlisted service parameter"
                 );
                 continue;
             }
-            map.insert(k.clone(), v.clone());
+            let sanitized_val = if spec.name.eq_ignore_ascii_case("Extract")
+                && k.trim().eq_ignore_ascii_case("max_extracted")
+            {
+                let max_cap = u64::from(params.max_extracted.clamp(1, 500));
+                let clamped = v.as_u64().unwrap_or(50).clamp(1, max_cap);
+                serde_json::Value::from(clamped)
+            } else {
+                v.clone()
+            };
+            map.insert(k.clone(), sanitized_val);
         }
     }
     map
+}
+
+fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Purely synchronous CPU-bound built-in native services that have no `.await` points
+/// inside `execute()` and should be offloaded via `tokio::task::spawn_blocking`.
+fn is_sync_cpu_bound_native_service(service_name: &str) -> bool {
+    matches!(
+        service_name,
+        "Characterize" | "ScriptDocAnalyzer" | "ProactiveDlp" | "CdrSanitizer"
+    )
+}
+
+/// Deterministic fingerprint of a pinned YARA signature snapshot used for BOTH cache keys
+/// and execution (eliminating TOCTOU between `compute_tool_version` and `YaraScannerService`).
+fn compute_yara_tool_version(sigs: &[Signature]) -> String {
+    let mut map = BTreeMap::new();
+    for sig in sigs {
+        map.insert(
+            sig.id.clone(),
+            serde_json::json!([
+                sig.last_modified.timestamp_micros(),
+                sig.data.len(),
+                sig.classification,
+                gantry_services::compute_signatures_fingerprint(std::slice::from_ref(sig)),
+            ]),
+        );
+    }
+    hash_params(Some("yara"), &map)
+}
+
+fn append_ephemeral_edge_result(edges: &mut [SubmissionFileEdge], sha256: &str, result_key: &str) {
+    let sha_lower = sha256.to_ascii_lowercase();
+    for edge in edges.iter_mut() {
+        if edge.sha256.eq_ignore_ascii_case(&sha_lower)
+            && !edge.result_keys.iter().any(|k| k == result_key)
+        {
+            edge.result_keys.push(result_key.to_string());
+        }
+    }
 }
 
 fn make_analysis_error(
@@ -1964,16 +3022,42 @@ pub(crate) fn file_info_from_ident(
     }
 }
 
+fn collect_ontology_sections_recursive<'a>(
+    markings: &ClassificationEngine,
+    result_c12n: &str,
+    sections: &'a [ResultSection],
+    out: &mut Vec<&'a ResultSection>,
+) {
+    for sec in sections {
+        if markings.enforce()
+            && !sec.classification.trim().is_empty()
+            && !markings
+                .document_dominates(result_c12n, &sec.classification)
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        out.push(sec);
+        if !sec.subsections.is_empty() {
+            collect_ontology_sections_recursive(markings, result_c12n, &sec.subsections, out);
+        }
+    }
+}
+
 fn build_ontology_record(
+    markings: &ClassificationEngine,
     submission: &Submission,
     file_info: &FileInfo,
     file_name: &str,
     result: &AnalysisResult,
 ) -> OntologyRecord {
-    let mut flat_sections = Vec::new();
-    for sec in &result.sections {
-        sec.flatten_into(0, &mut flat_sections);
-    }
+    let mut flat_sections: Vec<&ResultSection> = Vec::new();
+    collect_ontology_sections_recursive(
+        markings,
+        &result.classification,
+        &result.sections,
+        &mut flat_sections,
+    );
 
     let mut heuristics = Vec::new();
     let mut tags: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2087,7 +3171,8 @@ pub(crate) fn compute_expiry_ts(
         default_ttl_days
     };
     if days > 0 {
-        Some(now + ChronoDuration::days(i64::from(days)))
+        let clamped_days = i64::from(days.min(MAX_TTL_DAYS));
+        ChronoDuration::try_days(clamped_days).and_then(|d| now.checked_add_signed(d))
     } else {
         None
     }

@@ -54,10 +54,13 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status_code();
         let message = self.to_string();
-        if status.is_server_error() {
+        let client_message = if status.is_server_error() {
             tracing::error!(status = status.as_u16(), error = %message, "API internal error");
-        }
-        let envelope = ApiEnvelope::error(status.as_u16(), message);
+            "Internal server error".to_string()
+        } else {
+            message
+        };
+        let envelope = ApiEnvelope::error(status.as_u16(), client_message);
         (status, Json(envelope)).into_response()
     }
 }

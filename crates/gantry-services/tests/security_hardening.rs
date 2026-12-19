@@ -787,10 +787,10 @@ fn pdf_comment_stream_confusion_depth_richmedia_extstream_and_trailing_eof() {
 
     let confused_js = b"%PDF-1.7\n% stream\n1 0 obj\n<< /Type /Catalog /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\nendobj\n% endstream\n%%EOF";
     let (rep_cjs, out_cjs) = protect_bytes(confused_js, "document/pdf", "cjs.pdf", &policy);
-    assert_eq!(rep_cjs.outcome, CdrOutcome::Sanitised);
-    let clean_cjs = String::from_utf8_lossy(&out_cjs.unwrap()).into_owned();
-    assert!(!clean_cjs.contains("/JavaScript"));
-    assert!(!clean_cjs.contains("/OpenAction"));
+    // F-03122b8c66: Malformed PDFs without a valid xref/trailer structure fail closed
+    // (`Disallowed`) rather than falling back to regex/lexical stripping.
+    assert_eq!(rep_cjs.outcome, CdrOutcome::Disallowed);
+    assert!(out_cjs.is_none());
 
     // 5b. lopdf path: RichMedia, Screen, Movie, Sound, 3D, Collection, AF, Hide, external stream /F, trailing polyglot
     let mut doc = Document::with_version("1.7");

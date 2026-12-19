@@ -52,6 +52,11 @@ impl LocalFileStore {
     pub fn new(root: impl Into<PathBuf>) -> StoreResult<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(Self { root })
     }
 
@@ -124,6 +129,17 @@ impl BlobStore for LocalFileStore {
             StoreError::InvalidKey(format!("could not determine parent dir for {sha256:?}"))
         })?;
         fs::create_dir_all(parent).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(rel) = parent.strip_prefix(&self.root) {
+                let mut cur = self.root.clone();
+                for comp in rel.components() {
+                    cur.push(comp);
+                    let _ = fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700)).await;
+                }
+            }
+        }
 
         let tmp_name = format!(
             ".{}.{}.tmp",
@@ -136,10 +152,21 @@ impl BlobStore for LocalFileStore {
         let tmp_path = parent.join(tmp_name);
 
         let write_result: std::io::Result<()> = async {
-            let mut file = fs::File::create(&tmp_path).await?;
+            let mut open_opts = fs::OpenOptions::new();
+            open_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                open_opts.mode(0o600);
+            }
+            let mut file = open_opts.open(&tmp_path).await?;
             file.write_all(data).await?;
             file.sync_data().await?;
             drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).await?;
+            }
             fs::rename(&tmp_path, &target).await
         }
         .await;

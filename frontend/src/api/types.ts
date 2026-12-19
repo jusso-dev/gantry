@@ -594,6 +594,7 @@ export interface DisarmedElement {
 export interface CdrReport {
   supported: boolean;
   modified: boolean;
+  disallowed?: boolean;
   engine: string;
   sanitized_filename: string;
   mime: string;
@@ -656,7 +657,7 @@ export interface ImagePolicy {
   trailing_data: PolicyAction;
 }
 
-export type ArchiveDisallowedAction = 'remove' | 'disallow_archive' | 'pass_through' | string;
+export type ArchiveDisallowedAction = PolicyAction;
 
 export interface ArchivePolicy {
   recursive: boolean;

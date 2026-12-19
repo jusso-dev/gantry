@@ -3,7 +3,7 @@ use gantry_models::{SearchResult, Submission, SubmissionFull, SubmissionSummary}
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::AuthUser;
+use crate::auth::{AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
@@ -53,11 +53,12 @@ pub async fn get_submission(
     AuthUser(user): AuthUser,
     Path(sid): Path<String>,
 ) -> ApiResult<ApiJson<Submission>> {
+    let resource = format!("Submission '{sid}'");
     let sub = state
         .db()
         .get_submission(&sid)?
-        .ok_or_else(|| ApiError::NotFound(format!("Submission '{sid}' not found")))?;
-    state.ensure_accessible(&user, &sub.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &sub.classification, &resource)?;
     ok(sub)
 }
 
@@ -67,16 +68,17 @@ pub async fn get_submission_full(
     AuthUser(user): AuthUser,
     Path(sid): Path<String>,
 ) -> ApiResult<ApiJson<SubmissionFull>> {
+    let resource = format!("Submission '{sid}'");
     let sub = state
         .db()
         .get_submission(&sid)?
-        .ok_or_else(|| ApiError::NotFound(format!("Submission '{sid}' not found")))?;
-    state.ensure_accessible(&user, &sub.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &sub.classification, &resource)?;
 
     let full = state
         .engine
         .build_submission_full(&sid, Some(&user.classification))?
-        .ok_or_else(|| ApiError::NotFound(format!("Submission '{sid}' not found")))?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
     ok(full)
 }
 
@@ -86,29 +88,27 @@ pub async fn get_submission_tree(
     AuthUser(user): AuthUser,
     Path(sid): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
+    let resource = format!("Submission '{sid}'");
     let sub = state
         .db()
         .get_submission(&sid)?
-        .ok_or_else(|| ApiError::NotFound(format!("Submission '{sid}' not found")))?;
-    state.ensure_accessible(&user, &sub.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &sub.classification, &resource)?;
 
     let tree = state
         .engine
         .build_file_tree(&sid, Some(&user.classification))?;
     let edges = state.db().get_submission_tree_edges(&sid)?;
-    let supplementary: Vec<String> = edges
-        .iter()
-        .filter(|e| e.is_supplementary)
-        .filter(|e| {
-            state
-                .db()
-                .get_file(&e.sha256)
-                .ok()
-                .flatten()
-                .is_none_or(|f| state.ensure_accessible(&user, &f.classification).is_ok())
-        })
-        .map(|e| e.sha256.clone())
-        .collect();
+    // Fail closed on supplementary file classification checks: propagate datastore errors and
+    // include a supplementary hash only when the file row exists and is verified accessible (F-5725b79b4a).
+    let mut supplementary = Vec::new();
+    for edge in edges.iter().filter(|e| e.is_supplementary) {
+        if let Some(f) = state.db().get_file(&edge.sha256)? {
+            if state.ensure_accessible(&user, &f.classification).is_ok() {
+                supplementary.push(edge.sha256.clone());
+            }
+        }
+    }
 
     ok(json!({
         "tree": tree,
@@ -125,11 +125,12 @@ pub async fn get_submission_summary(
     AuthUser(user): AuthUser,
     Path(sid): Path<String>,
 ) -> ApiResult<ApiJson<SubmissionSummary>> {
+    let resource = format!("Submission '{sid}'");
     let sub = state
         .db()
         .get_submission(&sid)?
-        .ok_or_else(|| ApiError::NotFound(format!("Submission '{sid}' not found")))?;
-    state.ensure_accessible(&user, &sub.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&user, &sub.classification, &resource)?;
 
     let summary = state
         .engine
@@ -140,37 +141,48 @@ pub async fn get_submission_summary(
 /// `POST /api/v4/submission/{sid}/resubmit`
 pub async fn resubmit_submission(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
     Path(sid): Path<String>,
 ) -> ApiResult<ApiJson<Submission>> {
+    let resource = format!("Submission '{sid}'");
     let sub = state
         .db()
         .get_submission(&sid)?
-        .ok_or_else(|| ApiError::NotFound(format!("Submission '{sid}' not found")))?;
-    state.ensure_accessible(&user, &sub.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&caller.user, &sub.classification, &resource)?;
 
-    let next = state.engine.resubmit(&sid, &user.username).await?;
+    let next = state
+        .engine
+        .resubmit_as(
+            &sid,
+            &caller.user.username,
+            caller.is_effective_admin(),
+            caller.user.groups.clone(),
+        )
+        .await?;
     ok(next)
 }
 
 /// `DELETE /api/v4/submission/{sid}`
 pub async fn delete_submission(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
     Path(sid): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
+    let resource = format!("Submission '{sid}'");
     let sub = state
         .db()
         .get_submission(&sid)?
-        .ok_or_else(|| ApiError::NotFound(format!("Submission '{sid}' not found")))?;
-    state.ensure_accessible(&user, &sub.classification)?;
+        .ok_or_else(|| ApiError::NotFound(format!("{resource} not found")))?;
+    state.ensure_accessible_or_not_found(&caller.user, &sub.classification, &resource)?;
 
-    if !user.is_admin && sub.params.submitter != user.username {
+    if !caller.is_effective_admin() && sub.params.submitter != caller.user.username {
         return Err(ApiError::Forbidden(
             "Only administrators or the submission owner may delete a submission".to_string(),
         ));
     }
 
-    state.db().delete_submission(&sid)?;
+    // Cancel any in-flight dispatcher task and remove the submission/alert atomically (X-8b85d60174).
+    state.engine.delete_submission(&sid)?;
     ok(json!({ "success": true }))
 }
