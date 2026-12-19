@@ -106,7 +106,9 @@ pub fn load_icap_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Resu
     let mut cert_reader = std::io::BufReader::new(cert_file);
     let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("Invalid PEM certificate in '{}': {e}", cert_path.display()))?;
+        .map_err(|e| {
+            anyhow::anyhow!("Invalid PEM certificate in '{}': {e}", cert_path.display())
+        })?;
     if certs.is_empty() {
         anyhow::bail!("No PEM certificates found in '{}'", cert_path.display());
     }

@@ -72,7 +72,8 @@ fn try_decrypt_zip(bytes: &[u8], candidates: &[(String, &'static str)]) -> Decry
         return DecryptOutcome::FailedClosed {
             format: "zip".to_string(),
             reason: "ZIP container could not be parsed for encryption inspection".to_string(),
-            remediation: "Re-create the ZIP archive with standard tooling and re-submit.".to_string(),
+            remediation: "Re-create the ZIP archive with standard tooling and re-submit."
+                .to_string(),
         };
     };
 
@@ -157,7 +158,8 @@ fn decrypt_zip_with_password(bytes: &[u8], password: &[u8]) -> anyhow::Result<(V
     let mut total_bytes = 0usize;
     {
         let mut writer = ZipWriter::new(&mut out_cursor);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for i in 0..archive.len() {
             let mut entry = archive.by_index_decrypt(i, password)?;
             let name = entry.name()?.into_owned();
@@ -170,7 +172,9 @@ fn decrypt_zip_with_password(bytes: &[u8], password: &[u8]) -> anyhow::Result<(V
             }
             let remaining = MAX_DECRYPTED_TOTAL_BYTES.saturating_sub(total_bytes);
             let mut buf = Vec::new();
-            let read_n = (&mut entry).take((remaining + 1) as u64).read_to_end(&mut buf)?;
+            let read_n = (&mut entry)
+                .take((remaining + 1) as u64)
+                .read_to_end(&mut buf)?;
             if read_n > remaining {
                 anyhow::bail!("Decrypted archive content exceeds size budget");
             }
@@ -274,8 +278,8 @@ mod tests {
         let mut cur = Cursor::new(Vec::new());
         {
             let mut zw = ZipWriter::new(&mut cur);
-            let opts = SimpleFileOptions::default()
-                .with_aes_encryption(zip::AesMode::Aes256, password);
+            let opts =
+                SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, password);
             zw.start_file("report.txt", opts).unwrap();
             zw.write_all(b"OFFICIAL report content inside encrypted archive")
                 .unwrap();
@@ -328,12 +332,8 @@ mod tests {
         }
 
         // 4. Correct submitter password -> takes priority
-        let ok_sub = attempt_controlled_decryption(
-            &enc_zip,
-            "bundle.zip",
-            Some("Canberra2026!"),
-            &[],
-        );
+        let ok_sub =
+            attempt_controlled_decryption(&enc_zip, "bundle.zip", Some("Canberra2026!"), &[]);
         assert!(matches!(
             ok_sub,
             DecryptOutcome::Decrypted {

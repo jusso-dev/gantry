@@ -138,10 +138,12 @@ pub fn api_router() -> Router<AppState> {
         )
         .route(
             "/api/v4/diode/ingest",
-            post(transfers::ingest_diode_bundle)
-                .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+            post(transfers::ingest_diode_bundle).layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
         )
-        .route("/api/v4/diode/channels", get(transfers::list_diode_channels))
+        .route(
+            "/api/v4/diode/channels",
+            get(transfers::list_diode_channels),
+        )
         // Structured Data Guard (Priority 2 Item 12)
         .route(
             "/api/v4/gatekeeper/structured/validate",
@@ -196,14 +198,8 @@ pub fn api_router() -> Router<AppState> {
             "/api/v4/auth/oidc/{id}/authorize",
             get(transfers::oidc_authorize),
         )
-        .route(
-            "/api/v4/auth/oidc/callback",
-            get(transfers::oidc_callback),
-        )
-        .route(
-            "/api/v4/auth/sso/callback",
-            get(transfers::oidc_callback),
-        )
+        .route("/api/v4/auth/oidc/callback", get(transfers::oidc_callback))
+        .route("/api/v4/auth/sso/callback", get(transfers::oidc_callback))
         .route(
             "/api/v4/auth/directory",
             get(transfers::get_directory_config).put(transfers::put_directory_config),
@@ -366,8 +362,14 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v4/system/icap", get(system::system_icap))
         .route("/api/v4/system/mde", get(system::system_mde))
         .route("/api/v4/system/audit", get(system::list_audit_logs))
-        .route("/api/v4/system/audit/verify", get(system::verify_audit_logs))
-        .route("/api/v4/system/audit/export", get(system::export_audit_logs))
+        .route(
+            "/api/v4/system/audit/verify",
+            get(system::verify_audit_logs),
+        )
+        .route(
+            "/api/v4/system/audit/export",
+            get(system::export_audit_logs),
+        )
         .route(
             "/api/v4/system/classification",
             get(system::system_classification),

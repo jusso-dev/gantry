@@ -80,8 +80,9 @@ impl AgencySigningKey {
         if let Ok(key_path) = std::env::var("GANTRY_SIGNING_KEY_FILE") {
             let trimmed = key_path.trim();
             if !trimmed.is_empty() {
-                let pem = std::fs::read_to_string(trimmed)
-                    .with_context(|| format!("Failed reading GANTRY_SIGNING_KEY_FILE '{trimmed}'"))?;
+                let pem = std::fs::read_to_string(trimmed).with_context(|| {
+                    format!("Failed reading GANTRY_SIGNING_KEY_FILE '{trimmed}'")
+                })?;
                 return Self::from_pkcs8_pem(&pem);
             }
         }
@@ -262,7 +263,10 @@ pub fn verify_signed_release_receipt(
     released_file_bytes: Option<&[u8]>,
 ) -> Result<ReleaseReceiptManifest> {
     if receipt.algorithm != "Ed25519" {
-        bail!("Unsupported receipt signature algorithm '{}'", receipt.algorithm);
+        bail!(
+            "Unsupported receipt signature algorithm '{}'",
+            receipt.algorithm
+        );
     }
     let verifying = VerifyingKey::from_public_key_pem(trusted_public_key_pem.trim())
         .map_err(|e| anyhow!("Invalid trusted Ed25519 public key PEM: {e}"))?;
@@ -340,12 +344,9 @@ mod tests {
         let receipt = sign_release_receipt(&key, manifest, Some(file_bytes)).unwrap();
         assert!(receipt.manifest.detached_file_signature_b64.is_some());
 
-        let verified = verify_signed_release_receipt(
-            &receipt,
-            key.public_key_pem(),
-            Some(file_bytes),
-        )
-        .unwrap();
+        let verified =
+            verify_signed_release_receipt(&receipt, key.public_key_pem(), Some(file_bytes))
+                .unwrap();
         assert_eq!(verified.transfer_id, "tx-001");
 
         // Tampering with file bytes must fail
