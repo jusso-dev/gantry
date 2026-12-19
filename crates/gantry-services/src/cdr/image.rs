@@ -314,6 +314,10 @@ pub(crate) fn protect_image(
         );
     }
 
+    // 2b. Read EXIF orientation from the original container BEFORE decoding so that stripping
+    //     EXIF metadata never rotates portrait smartphone photos (e.g. EXIF Orientation=6) sideways.
+    let exif_orientation = read_exif_orientation_bounded(bytes, format, policy);
+
     // 3. Always perform full pixel-buffer decode + clean re-encode (never pass through raw original bytes).
     //    - When `collector.modified` is true, log RemedyItem 4003 (`IMG-REENCODE`) and report `Sanitised`.
     //    - When `collector.modified` is false (already clean, e.g. Pass 2), still return the freshly
@@ -321,7 +325,7 @@ pub(crate) fn protect_image(
     //    - Fail closed (`CdrOutcome::Disallowed`) if decoding or clean re-encoding fails.
     let decoded = decode_image_bounded(candidate_for_decode, format, policy);
 
-    let dyn_img = match decoded {
+    let mut dyn_img = match decoded {
         Ok(img) => img,
         Err(_) => {
             collector.record_issue(
@@ -355,6 +359,12 @@ pub(crate) fn protect_image(
             );
         }
     };
+
+    if let Some(orient) = exif_orientation {
+        if orient != image::metadata::Orientation::NoTransforms {
+            dyn_img.apply_orientation(orient);
+        }
+    }
 
     let (w, h) = (dyn_img.width(), dyn_img.height());
     if !validate_dimensions_and_budget(w, h, bytes.len(), format, policy, &mut collector) {
@@ -550,6 +560,18 @@ fn probe_dimensions(bytes: &[u8], format: SupportedImageFormat) -> Option<(u32, 
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format.image_crate_format());
     reader.limits(bounded_limits(None));
     reader.into_dimensions().ok()
+}
+
+fn read_exif_orientation_bounded(
+    bytes: &[u8],
+    format: SupportedImageFormat,
+    policy: &CdrPolicy,
+) -> Option<image::metadata::Orientation> {
+    use image::ImageDecoder as _;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format.image_crate_format());
+    reader.limits(bounded_limits(Some(policy)));
+    let mut decoder = reader.into_decoder().ok()?;
+    decoder.orientation().ok()
 }
 
 fn decode_image_bounded(
