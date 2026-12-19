@@ -13,6 +13,32 @@ async function signIn(page: import('@playwright/test').Page) {
 }
 
 test.describe('Gantry E2E Workbench', () => {
+  test('Built-in /docs site loads without auth, supports search and chapter navigation on desktop & mobile', async ({
+    page,
+  }) => {
+    await page.goto('/docs');
+    await expect(page.getByRole('heading', { name: 'What is Gantry?' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Which page should I use?' })).toBeVisible();
+
+    // Navigate to How Gantry works
+    await page.getByRole('link', { name: 'How Gantry works' }).first().click();
+    await expect(page.getByRole('heading', { name: 'How Gantry works' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Understanding verdict scores' })).toBeVisible();
+
+    // Instant search for MDE jumps to MDE chapter
+    const searchBox = page.getByLabel('Search documentation');
+    await searchBox.fill('mdatp');
+    await page.getByRole('button', { name: /Microsoft Defender \(MDE\)/i }).first().click();
+    await expect(page.getByRole('heading', { name: /Microsoft Defender \(MDE\)/i })).toBeVisible();
+
+    // Mobile zero-overflow check
+    await page.setViewportSize({ width: 390, height: 844 });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth
+    );
+    expect(overflow).toBeLessThanOrEqual(1);
+  });
+
   test('authentication, navigation, and theme toggle work with zero console errors', async ({ page }) => {
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));

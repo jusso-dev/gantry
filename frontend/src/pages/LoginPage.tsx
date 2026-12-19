@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { AlertCircle, Moon, Sun } from 'lucide-react';
 import { ApiError } from '../api/client';
 import { useAuth } from '../context/AuthContext';
@@ -205,10 +206,15 @@ export function LoginPage() {
           </form>
         </div>
 
-        <p className="text-[11px] text-[var(--color-muted)] leading-relaxed">
-          Bootstrap password is set via{' '}
-          <code className="font-mono text-[var(--color-ink-2)]">GANTRY_ADMIN_PASSWORD</code>.
-        </p>
+        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--color-muted)] leading-relaxed">
+          <span>
+            Bootstrap password:{' '}
+            <code className="font-mono text-[var(--color-ink-2)]">GANTRY_ADMIN_PASSWORD</code>
+          </span>
+          <Link to="/docs" className="text-[var(--color-link)] hover:underline whitespace-nowrap">
+            Documentation →
+          </Link>
+        </div>
       </div>
     </div>
   );

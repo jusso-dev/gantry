@@ -10,6 +10,7 @@ import { AccountPage } from './pages/AccountPage';
 import { AlertsPage } from './pages/AlertsPage';
 import { CleanFilePage } from './pages/CleanFilePage';
 import { DashboardPage } from './pages/DashboardPage';
+import { DocsPage } from './pages/DocsPage';
 import { GatekeeperPage } from './pages/GatekeeperPage';
 import { HeuristicsPage } from './pages/HeuristicsPage';
 import { ListsPage } from './pages/ListsPage';
@@ -151,6 +152,8 @@ export function App() {
           <BrowserRouter>
             <ErrorBoundary>
               <Routes>
+                <Route path="/docs" element={<DocsPage />} />
+                <Route path="/docs/:slug" element={<DocsPage />} />
                 <Route path="/share/:token" element={<PublicSharePage />} />
                 <Route path="*" element={<AuthGate />} />
               </Routes>

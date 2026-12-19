@@ -4,6 +4,7 @@ import {
   Activity,
   ArrowLeftRight,
   Bell,
+  BookOpen,
   ChevronLeft,
   ChevronRight,
   Cpu,
@@ -82,6 +83,7 @@ const NAV_SECTIONS: NavSection[] = [
       { to: '/status', label: 'Status', icon: Activity },
       { to: '/admin/users', label: 'Users', icon: Users, adminOnly: true },
       { to: '/account', label: 'Account', icon: KeyRound },
+      { to: '/docs', label: 'Documentation', icon: BookOpen },
     ],
   },
 ];
@@ -318,6 +320,14 @@ export function Layout() {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <Link
+              to="/docs"
+              className="hidden sm:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[var(--radius-sm)] text-xs font-medium text-[var(--color-ink-2)] hover:text-[var(--color-ink)] hover:bg-[var(--color-paper-3)] transition-colors duration-[var(--dur-short)] whitespace-nowrap"
+            >
+              <BookOpen className="w-3.5 h-3.5" strokeWidth={1.6} />
+              <span>Docs</span>
+            </Link>
+
             <button
               type="button"
               onClick={toggleTheme}
