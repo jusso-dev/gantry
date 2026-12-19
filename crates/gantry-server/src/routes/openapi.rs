@@ -389,7 +389,23 @@ fn transfer_share_and_identity_paths() -> Value {
                 "summary": "Initiate an OIDC Authorization Code + PKCE (S256) flow (configuration & authorization URL generation)",
                 "security": [],
                 "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
-                "responses": { "200": { "description": "authorize_url, state, provider_id" }, "403": { "description": "Provider disabled" }, "404": { "description": "Provider not found" } }
+                "responses": { "200": { "description": "authorize_url, state, provider_id" }, "404": { "description": "Provider not found" } }
+            }
+        },
+        "/api/v4/auth/oidc/callback": {
+            "get": {
+                "tags": ["Authentication & Users"],
+                "summary": "Complete OIDC Authorization Code + PKCE login (state/nonce/browser-binding, token exchange, JWKS ID-token validation, role/clearance mapping, session issuance)",
+                "security": [],
+                "parameters": [
+                    { "name": "code", "in": "query", "required": true, "schema": { "type": "string" } },
+                    { "name": "state", "in": "query", "required": true, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "200": { "description": "JSON session summary (when Accept: application/json)" },
+                    "302": { "description": "Redirect to / with gantry_session HttpOnly cookie" },
+                    "401": { "description": "Invalid state, binding cookie, nonce, signature, issuer, audience, or expired token" }
+                }
             }
         },
         "/api/v4/auth/directory": {

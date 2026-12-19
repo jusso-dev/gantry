@@ -11,8 +11,10 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Standard TOTP time-step period in seconds (RFC 6238).
@@ -628,6 +630,557 @@ pub fn map_external_groups(
 
     let clearance = best_clearance.map_or_else(|| default_clearance.to_string(), |(_, c)| c);
     (roles.into_iter().collect(), clearance)
+}
+
+// ---------------------------------------------------------------------------
+// OIDC Discovery, JWKS Fetching & Cryptographic ID Token Validation
+// ---------------------------------------------------------------------------
+
+/// Subset of OpenID Connect Discovery 1.0 metadata (`/.well-known/openid-configuration`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OidcDiscoveryDocument {
+    pub issuer: String,
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    #[serde(default)]
+    pub userinfo_endpoint: Option<String>,
+}
+
+/// JSON Web Key Set (`jwks_uri`) payload.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OidcJwkSet {
+    pub keys: Vec<OidcJwk>,
+}
+
+/// Individual JWK entry supporting RSA (`RS256`..`PS512`), EC (`ES256`/`ES384`),
+/// and OKP Ed25519 (`EdDSA`) signing keys.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OidcJwk {
+    pub kty: String,
+    #[serde(default)]
+    pub kid: Option<String>,
+    #[serde(rename = "use", default)]
+    pub key_use: Option<String>,
+    #[serde(default)]
+    pub alg: Option<String>,
+    #[serde(default)]
+    pub n: Option<String>,
+    #[serde(default)]
+    pub e: Option<String>,
+    #[serde(default)]
+    pub crv: Option<String>,
+    #[serde(default)]
+    pub x: Option<String>,
+    #[serde(default)]
+    pub y: Option<String>,
+}
+
+/// Token endpoint response from an OIDC provider (`authorization_code` grant).
+#[derive(Debug, Clone, Deserialize)]
+pub struct OidcTokenResponse {
+    #[serde(default)]
+    pub id_token: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub token_type: Option<String>,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_description: Option<String>,
+}
+
+/// Verified OIDC identity extracted from a cryptographically validated ID token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedOidcIdentity {
+    pub subject: String,
+    pub username: String,
+    pub display_name: String,
+    pub email: String,
+    pub groups: Vec<String>,
+    pub issuer: String,
+}
+
+/// Validate an OIDC URL, optionally allowing loopback `http://127.0.0.1` / `http://localhost`
+/// when `allow_loopback_for_tests` is explicitly enabled in tests.
+pub fn validate_oidc_url_with_mode(
+    raw: &str,
+    label: &str,
+    allow_loopback_for_tests: bool,
+) -> Result<()> {
+    if allow_loopback_for_tests {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("http://127.0.0.1:")
+            || trimmed.starts_with("http://localhost:")
+            || trimmed.starts_with("http://[::1]:")
+        {
+            return Ok(());
+        }
+    }
+    validate_oidc_url(raw, label)
+}
+
+/// Build an OIDC Authorization Code + PKCE (`S256`) URL with optional loopback test allowance.
+#[allow(clippy::too_many_arguments)]
+pub fn build_oidc_authorize_url_with_mode(
+    issuer_url: &str,
+    auth_endpoint: Option<&str>,
+    client_id: &str,
+    redirect_uri: &str,
+    scopes: &[String],
+    state: &str,
+    code_challenge: &str,
+    allow_loopback_for_tests: bool,
+) -> Result<String> {
+    if !allow_loopback_for_tests {
+        return build_oidc_authorize_url(
+            issuer_url,
+            auth_endpoint,
+            client_id,
+            redirect_uri,
+            scopes,
+            state,
+            code_challenge,
+        );
+    }
+    let client_id = client_id.trim();
+    let redirect_uri = redirect_uri.trim();
+    let state = state.trim();
+    let code_challenge = code_challenge.trim();
+    if client_id.is_empty() || state.is_empty() || code_challenge.is_empty() {
+        bail!("OIDC client_id, state, and code_challenge must not be empty");
+    }
+    let issuer_trimmed = issuer_url.trim();
+    if !issuer_trimmed.is_empty() {
+        validate_oidc_url_with_mode(issuer_trimmed, "OIDC issuer_url", true)?;
+    }
+    validate_oidc_url_with_mode(redirect_uri, "OIDC redirect_uri", true)?;
+    let endpoint = match auth_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ep) => {
+            validate_oidc_url_with_mode(ep, "OIDC auth_endpoint", true)?;
+            ep.to_string()
+        }
+        None => {
+            if issuer_trimmed.is_empty() {
+                bail!("OIDC issuer_url or auth_endpoint must be provided");
+            }
+            format!("{}/authorize", issuer_trimmed.trim_end_matches('/'))
+        }
+    };
+    let joined_scopes: Vec<&str> = scopes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let scope_str = if joined_scopes.is_empty() {
+        "openid profile email".to_string()
+    } else {
+        joined_scopes.join(" ")
+    };
+    let sep = if endpoint.contains('?') { '&' } else { '?' };
+    Ok(format!(
+        "{endpoint}{sep}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+        percent_encode(client_id),
+        percent_encode(redirect_uri),
+        percent_encode(&scope_str),
+        percent_encode(state),
+        percent_encode(code_challenge),
+    ))
+}
+
+/// Fetch OpenID Connect discovery metadata from `{issuer_url}/.well-known/openid-configuration`.
+pub async fn discover_oidc_metadata(
+    http: &reqwest::Client,
+    issuer_url: &str,
+    allow_loopback_for_tests: bool,
+) -> Result<OidcDiscoveryDocument> {
+    let trimmed = issuer_url.trim().trim_end_matches('/');
+    validate_oidc_url_with_mode(trimmed, "OIDC issuer_url", allow_loopback_for_tests)?;
+    let url = format!("{trimmed}/.well-known/openid-configuration");
+    let resp = http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("OIDC discovery request to '{url}' failed: {e}"))?;
+    if !resp.status().is_success() {
+        bail!("OIDC discovery endpoint returned HTTP {}", resp.status());
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed reading OIDC discovery body: {e}"))?;
+    if body.len() > 512 * 1024 {
+        bail!("OIDC discovery document exceeds 512 KiB limit");
+    }
+    let doc: OidcDiscoveryDocument = serde_json::from_slice(&body)
+        .map_err(|e| anyhow::anyhow!("Invalid OIDC discovery JSON: {e}"))?;
+    Ok(doc)
+}
+
+/// Fetch a provider's JSON Web Key Set from `jwks_uri`.
+pub async fn fetch_oidc_jwks(
+    http: &reqwest::Client,
+    jwks_uri: &str,
+    allow_loopback_for_tests: bool,
+) -> Result<OidcJwkSet> {
+    validate_oidc_url_with_mode(jwks_uri, "OIDC jwks_uri", allow_loopback_for_tests)?;
+    let resp = http
+        .get(jwks_uri.trim())
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("OIDC JWKS request failed: {e}"))?;
+    if !resp.status().is_success() {
+        bail!("OIDC JWKS endpoint returned HTTP {}", resp.status());
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed reading OIDC JWKS body: {e}"))?;
+    if body.len() > 1024 * 1024 {
+        bail!("OIDC JWKS document exceeds 1 MiB limit");
+    }
+    let jwks: OidcJwkSet =
+        serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("Invalid OIDC JWKS JSON: {e}"))?;
+    if jwks.keys.is_empty() {
+        bail!("OIDC JWKS contains no keys");
+    }
+    Ok(jwks)
+}
+
+fn is_allowed_asymmetric_alg(alg: Algorithm) -> bool {
+    matches!(
+        alg,
+        Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512
+            | Algorithm::ES256
+            | Algorithm::ES384
+            | Algorithm::EdDSA
+    )
+}
+
+fn decoding_key_from_jwk(jwk: &OidcJwk, alg: Algorithm) -> Result<DecodingKey> {
+    if let Some(key_use) = jwk.key_use.as_deref() {
+        if !key_use.eq_ignore_ascii_case("sig") {
+            bail!("JWK key_use '{key_use}' is not 'sig'");
+        }
+    }
+    match (jwk.kty.as_str(), alg) {
+        (
+            "RSA",
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512,
+        ) => {
+            let n = jwk
+                .n
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("RSA JWK missing modulus 'n'"))?;
+            let e = jwk
+                .e
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("RSA JWK missing exponent 'e'"))?;
+            DecodingKey::from_rsa_components(n, e)
+                .map_err(|err| anyhow::anyhow!("Invalid RSA JWK components: {err}"))
+        }
+        ("EC", Algorithm::ES256 | Algorithm::ES384) => {
+            let x = jwk
+                .x
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("EC JWK missing 'x'"))?;
+            let y = jwk
+                .y
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("EC JWK missing 'y'"))?;
+            DecodingKey::from_ec_components(x, y)
+                .map_err(|err| anyhow::anyhow!("Invalid EC JWK components: {err}"))
+        }
+        ("OKP", Algorithm::EdDSA) => {
+            let x = jwk
+                .x
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("OKP JWK missing 'x'"))?;
+            DecodingKey::from_ed_components(x)
+                .map_err(|err| anyhow::anyhow!("Invalid OKP EdDSA JWK component: {err}"))
+        }
+        (kty, _) => bail!("JWK key type '{kty}' is incompatible with JWT algorithm '{alg:?}'"),
+    }
+}
+
+fn normalize_issuer(iss: &str) -> String {
+    iss.trim().trim_end_matches('/').to_string()
+}
+
+fn issuer_matches(expected_issuer: &str, token_issuer: &str, claims: &serde_json::Value) -> bool {
+    let exp = normalize_issuer(expected_issuer);
+    let got = normalize_issuer(token_issuer);
+    if exp == got {
+        return true;
+    }
+    // Support Microsoft Entra ID multi-tenant `{tenantid}` / `common` / `organizations` issuer templates.
+    if let Some(tid) = claims.get("tid").and_then(|v| v.as_str()) {
+        let tid_clean = tid.trim();
+        if !tid_clean.is_empty() && !tid_clean.contains('/') {
+            for placeholder in ["{tenantid}", "common", "organizations"] {
+                if exp.contains(placeholder) && exp.replace(placeholder, tid_clean) == got {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_string_list_claim(claims: &serde_json::Value, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(val) = claims.get(key) {
+        match val {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            out.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            serde_json::Value::String(s) => {
+                for part in s.split([',', ' ']) {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn sanitize_oidc_username(raw: &str) -> String {
+    let lowered = raw.trim().to_ascii_lowercase();
+    let cleaned: String = lowered
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    cleaned.trim_matches('_').to_string()
+}
+
+/// Cryptographically validate an OIDC ID Token against a provider's JWKS and enforce:
+/// - Asymmetric signature verification (`RS256`..`PS512`, `ES256`/`ES384`, `EdDSA` — rejects `none`/`HS*`)
+/// - `exp` and `nbf` validity (30-second clock skew leeway)
+/// - `iss` exact match (with Entra ID `{tenantid}` template support)
+/// - `aud` match against `expected_client_id` (+ `azp == expected_client_id` when multi-audience)
+/// - Constant-time `nonce` match against `expected_nonce`
+/// - Identity + group extraction (supporting Entra ID `upn`/`roles`/`groups` and Okta `preferred_username`/`groups`)
+pub fn verify_oidc_id_token(
+    id_token: &str,
+    jwks: &OidcJwkSet,
+    expected_issuer: &str,
+    expected_client_id: &str,
+    expected_nonce: &str,
+    group_claim: &str,
+) -> Result<VerifiedOidcIdentity> {
+    let header = jsonwebtoken::decode_header(id_token)
+        .map_err(|e| anyhow::anyhow!("Malformed OIDC ID token header: {e}"))?;
+
+    if !is_allowed_asymmetric_alg(header.alg) {
+        bail!(
+            "Unsupported or insecure OIDC ID token algorithm '{:?}' (only asymmetric RS*/PS*/ES*/EdDSA allowed)",
+            header.alg
+        );
+    }
+
+    let candidates: Vec<&OidcJwk> = if let Some(ref kid) = header.kid {
+        jwks.keys
+            .iter()
+            .filter(|k| k.kid.as_deref() == Some(kid.as_str()))
+            .collect()
+    } else {
+        jwks.keys
+            .iter()
+            .filter(|k| {
+                k.key_use
+                    .as_deref()
+                    .is_none_or(|u| u.eq_ignore_ascii_case("sig"))
+            })
+            .collect()
+    };
+
+    if candidates.is_empty() {
+        bail!(
+            "No matching JWK found in provider JWKS for kid={:?}",
+            header.kid
+        );
+    }
+
+    let mut validation = Validation::new(header.alg);
+    validation.leeway = 30;
+    validation.validate_exp = true;
+    validation.validate_nbf = true;
+    validation.validate_aud = false;
+    validation.required_spec_claims.clear();
+    validation.required_spec_claims.insert("exp".to_string());
+    validation.required_spec_claims.insert("sub".to_string());
+    validation.required_spec_claims.insert("iss".to_string());
+
+    let mut decoded_claims: Option<serde_json::Value> = None;
+    let mut last_err: Option<String> = None;
+    for jwk in candidates {
+        let key = match decoding_key_from_jwk(jwk, header.alg) {
+            Ok(k) => k,
+            Err(e) => {
+                last_err = Some(e.to_string());
+                continue;
+            }
+        };
+        match jsonwebtoken::decode::<serde_json::Value>(id_token, &key, &validation) {
+            Ok(token_data) => {
+                decoded_claims = Some(token_data.claims);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+            }
+        }
+    }
+
+    let claims = decoded_claims.ok_or_else(|| {
+        anyhow::anyhow!(
+            "OIDC ID token signature or expiry validation failed: {}",
+            last_err.unwrap_or_else(|| "no valid key".to_string())
+        )
+    })?;
+
+    // 1. Issuer check
+    let token_iss = claims
+        .get("iss")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("OIDC ID token missing 'iss' claim"))?;
+    if !issuer_matches(expected_issuer, token_iss, &claims) {
+        bail!(
+            "OIDC ID token issuer mismatch: expected '{expected_issuer}', got '{token_iss}'"
+        );
+    }
+
+    // 2. Audience + Authorized Party (OIDC Core §3.1.3.7)
+    let aud_list: Vec<&str> = match claims.get("aud") {
+        Some(serde_json::Value::String(s)) => vec![s.as_str()],
+        Some(serde_json::Value::Array(arr)) => arr.iter().filter_map(|v| v.as_str()).collect(),
+        _ => bail!("OIDC ID token missing 'aud' claim"),
+    };
+    if !aud_list.contains(&expected_client_id) {
+        bail!("OIDC ID token audience mismatch: expected client_id '{expected_client_id}' in aud");
+    }
+    if aud_list.len() > 1 {
+        let azp = claims
+            .get("azp")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("Multi-audience OIDC ID token missing 'azp' claim"))?;
+        if azp != expected_client_id {
+            bail!("OIDC ID token 'azp' mismatch: expected '{expected_client_id}', got '{azp}'");
+        }
+    } else if let Some(azp) = claims.get("azp").and_then(|v| v.as_str()) {
+        if azp != expected_client_id {
+            bail!("OIDC ID token 'azp' mismatch: expected '{expected_client_id}', got '{azp}'");
+        }
+    }
+
+    // 3. Nonce check (constant-time comparison to defeat replay)
+    let token_nonce = claims
+        .get("nonce")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("OIDC ID token missing required 'nonce' claim"))?;
+    if !constant_time_eq(token_nonce.as_bytes(), expected_nonce.as_bytes()) {
+        bail!("OIDC ID token nonce mismatch");
+    }
+
+    // 4. Subject + Identity extraction (Entra ID + Okta + standard OIDC)
+    let sub = claims
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("OIDC ID token missing 'sub' claim"))?
+        .to_string();
+
+    let email = claims
+        .get("email")
+        .or_else(|| claims.get("upn"))
+        .or_else(|| claims.get("preferred_username"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+
+    let raw_username = claims
+        .get("preferred_username")
+        .or_else(|| claims.get("upn"))
+        .or_else(|| claims.get("email"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&sub);
+    let mut username = sanitize_oidc_username(raw_username);
+    if username.is_empty() {
+        username = format!("oidc_{}", &hex::encode(Sha256::digest(sub.as_bytes()))[..16]);
+    }
+
+    let display_name = claims
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&username)
+        .to_string();
+
+    // Combine configured group_claim + Entra ID `roles` + standard `groups`
+    let mut group_set = BTreeSet::new();
+    let custom_claim = group_claim.trim();
+    if !custom_claim.is_empty() {
+        for g in extract_string_list_claim(&claims, custom_claim) {
+            group_set.insert(g);
+        }
+    }
+    for g in extract_string_list_claim(&claims, "groups") {
+        group_set.insert(g);
+    }
+    for r in extract_string_list_claim(&claims, "roles") {
+        group_set.insert(r);
+    }
+
+    Ok(VerifiedOidcIdentity {
+        subject: sub,
+        username,
+        display_name,
+        email,
+        groups: group_set.into_iter().collect(),
+        issuer: token_iss.to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------

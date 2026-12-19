@@ -62,6 +62,7 @@ pub struct AppState {
     pub cookie_secure: bool,
     pub cdr_sandbox: bool,
     pub metrics_public: bool,
+    pub oidc_allow_loopback: bool,
     pub api_rate_limiter: ApiRateLimiter,
     pub callback_signing_secret: Option<String>,
     pub login_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
@@ -90,6 +91,7 @@ impl AppState {
             cookie_secure: false,
             cdr_sandbox: true,
             metrics_public: false,
+            oidc_allow_loopback: false,
             api_rate_limiter: ApiRateLimiter::new(0),
             callback_signing_secret: None,
             login_failures: Arc::new(Mutex::new(HashMap::new())),
@@ -124,6 +126,12 @@ impl AppState {
     pub fn with_runtime_flags(mut self, cdr_sandbox: bool, metrics_public: bool) -> Self {
         self.cdr_sandbox = cdr_sandbox;
         self.metrics_public = metrics_public;
+        self
+    }
+
+    /// Test-only helper enabling loopback `http://127.0.0.1` OIDC endpoints for mock-IdP tests.
+    pub fn with_oidc_allow_loopback(mut self, allow: bool) -> Self {
+        self.oidc_allow_loopback = allow;
         self
     }
 

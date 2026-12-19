@@ -4001,14 +4001,16 @@ pub async fn put_sso_provider(
     p.redirect_uri = p.redirect_uri.trim().to_string();
     p.authorization_endpoint = non_empty(p.authorization_endpoint);
     p.token_endpoint = non_empty(p.token_endpoint);
+    p.jwks_uri = non_empty(p.jwks_uri);
+    p.userinfo_endpoint = non_empty(p.userinfo_endpoint);
     p.client_secret_env = non_empty(p.client_secret_env);
 
     let test_redirect = if p.redirect_uri.is_empty() {
-        "https://gantry.invalid/api/v4/auth/sso/callback"
+        "https://gantry.invalid/api/v4/auth/oidc/callback"
     } else {
         p.redirect_uri.as_str()
     };
-    enterprise_auth::build_oidc_authorize_url(
+    enterprise_auth::build_oidc_authorize_url_with_mode(
         &p.issuer_url,
         p.authorization_endpoint.as_deref(),
         &p.client_id,
@@ -4016,17 +4018,38 @@ pub async fn put_sso_provider(
         &p.scopes,
         "validation-state",
         "validation-challenge",
+        state.oidc_allow_loopback,
     )
     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    // Council L4 & L2: Validate token_endpoint and absolute redirect_uri URLs when configured.
+    // Council L4 & L2: Validate token_endpoint, jwks_uri, userinfo_endpoint, and redirect_uri URLs.
     if let Some(ref token_ep) = p.token_endpoint {
-        enterprise_auth::validate_oidc_endpoint_url(token_ep, "token_endpoint")
+        enterprise_auth::validate_oidc_url_with_mode(
+            token_ep,
+            "token_endpoint",
+            state.oidc_allow_loopback,
+        )
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    }
+    if let Some(ref jwks) = p.jwks_uri {
+        enterprise_auth::validate_oidc_url_with_mode(jwks, "jwks_uri", state.oidc_allow_loopback)
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
+    if let Some(ref ui) = p.userinfo_endpoint {
+        enterprise_auth::validate_oidc_url_with_mode(
+            ui,
+            "userinfo_endpoint",
+            state.oidc_allow_loopback,
+        )
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    }
     if !p.redirect_uri.is_empty() {
-        enterprise_auth::validate_oidc_endpoint_url(&p.redirect_uri, "redirect_uri")
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        enterprise_auth::validate_oidc_url_with_mode(
+            &p.redirect_uri,
+            "redirect_uri",
+            state.oidc_allow_loopback,
+        )
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
 
     p.updated_at = Utc::now();
@@ -4099,12 +4122,12 @@ pub async fn oidc_authorize(
     let browser_binding = enterprise_auth::generate_state_token();
     let browser_binding_hash = sha256_hex(browser_binding.as_bytes());
     let redirect_uri = if provider.redirect_uri.trim().is_empty() {
-        "http://localhost/api/v4/auth/sso/callback"
+        "https://gantry.invalid/api/v4/auth/oidc/callback"
     } else {
         provider.redirect_uri.trim()
     };
 
-    let base_authorize_url = enterprise_auth::build_oidc_authorize_url(
+    let base_authorize_url = enterprise_auth::build_oidc_authorize_url_with_mode(
         &provider.issuer_url,
         provider.authorization_endpoint.as_deref(),
         &provider.client_id,
@@ -4112,6 +4135,7 @@ pub async fn oidc_authorize(
         &provider.scopes,
         &state_token,
         &code_challenge,
+        state.oidc_allow_loopback,
     )
     .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     let authorize_url = format!("{base_authorize_url}&nonce={nonce}");
@@ -4143,6 +4167,468 @@ pub async fn oidc_authorize(
         OIDC_STATE_TTL_MINS * 60
     );
     if let Ok(val) = HeaderValue::from_str(&binding_cookie) {
+        resp.headers_mut().append(SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+/// Query parameters delivered by an OIDC Identity Provider (Entra ID, Okta, Keycloak, etc.)
+/// to `GET /api/v4/auth/oidc/callback`.
+#[derive(Debug, Default, Deserialize)]
+pub struct OidcCallbackQuery {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub error_description: Option<String>,
+}
+
+fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    for raw in headers.get_all(axum::http::header::COOKIE) {
+        if let Ok(s) = raw.to_str() {
+            for part in s.split(';') {
+                let trimmed = part.trim();
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    if k.trim() == name {
+                        let val = v.trim();
+                        if !val.is_empty() {
+                            return Some(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// `GET /api/v4/auth/oidc/callback` (alias `/api/v4/auth/sso/callback`) —
+/// Complete OIDC Authorization Code + PKCE (`S256`) login:
+/// 1. Atomically consume single-use state token and verify per-browser binding cookie (anti-CSRF).
+/// 2. Exchange authorization code + PKCE `code_verifier` at provider `token_endpoint`.
+/// 3. Fetch provider JWKS (`jwks_uri` or OIDC discovery) and cryptographically verify `id_token`
+///    (asymmetric signature, `exp`/`nbf`, `iss`, `aud`/`azp`, and `nonce`).
+/// 4. Map external IdP groups/roles to Gantry roles and security clearance (Entra ID & Okta).
+/// 5. Provision or update the user, create a hashed session, set `gantry_session`, and log audit event.
+pub async fn oidc_callback(
+    State(state): State<AppState>,
+    Query(query): Query<OidcCallbackQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    if let Some(ref err_code) = query.error {
+        let desc = query.error_description.as_deref().unwrap_or("");
+        let _ = state.db().append_audit_log(
+            "anonymous",
+            "auth.oidc.callback",
+            "oidc",
+            "failure",
+            json!({ "error": err_code, "error_description": desc }),
+        );
+        return Err(ApiError::Unauthorized(format!(
+            "OIDC provider returned error '{err_code}'"
+        )));
+    }
+
+    let state_token = query
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::Unauthorized("Missing OIDC 'state' parameter".to_string()))?;
+    let auth_code = query
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::Unauthorized("Missing OIDC 'code' parameter".to_string()))?;
+
+    // 1. Atomically consume single-use state token (also verifies provider enabled & unchanged).
+    let Some(state_rec) = state.db().consume_oidc_state_full(state_token)? else {
+        let _ = state.db().append_audit_log(
+            "anonymous",
+            "auth.oidc.callback",
+            "oidc",
+            "failure",
+            json!({ "reason": "invalid_or_expired_state" }),
+        );
+        return Err(ApiError::Unauthorized(
+            "Invalid, expired, or already-used OIDC state".to_string(),
+        ));
+    };
+
+    // 2. Verify per-browser binding cookie against stored SHA-256 hash (anti-Login-CSRF).
+    if let Some(ref expected_hash) = state_rec.browser_binding_hash {
+        let Some(cookie_val) = extract_cookie_value(&headers, OIDC_BINDING_COOKIE_NAME) else {
+            let _ = state.db().append_audit_log(
+                "anonymous",
+                "auth.oidc.callback",
+                &state_rec.provider_id,
+                "failure",
+                json!({ "reason": "missing_browser_binding_cookie" }),
+            );
+            return Err(ApiError::Unauthorized(
+                "Missing OIDC browser session binding cookie".to_string(),
+            ));
+        };
+        let actual_hash = sha256_hex(cookie_val.as_bytes());
+        if !constant_time_str_eq(&actual_hash, expected_hash) {
+            let _ = state.db().append_audit_log(
+                "anonymous",
+                "auth.oidc.callback",
+                &state_rec.provider_id,
+                "failure",
+                json!({ "reason": "mismatched_browser_binding_cookie" }),
+            );
+            return Err(ApiError::Unauthorized(
+                "OIDC browser session binding mismatch".to_string(),
+            ));
+        }
+    }
+
+    let expected_nonce = state_rec
+        .nonce
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::Unauthorized("OIDC authorization state missing nonce".to_string())
+        })?;
+
+    let Some(provider) = state
+        .db()
+        .get_sso_provider(&state_rec.provider_id)?
+        .filter(|p| p.enabled)
+    else {
+        return Err(ApiError::Unauthorized(
+            "Configured OIDC provider is unavailable".to_string(),
+        ));
+    };
+
+    // Build hardened no-redirect HTTP client to prevent SSRF via 30x redirects.
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| ApiError::Internal(format!("Failed constructing OIDC HTTP client: {e}")))?;
+
+    // 3. Resolve token_endpoint and jwks_uri via explicit config or OIDC discovery.
+    let mut token_endpoint = provider.token_endpoint.clone();
+    let mut jwks_uri = provider.jwks_uri.clone();
+    let mut discovered_issuer: Option<String> = None;
+    if token_endpoint.is_none() || jwks_uri.is_none() {
+        let doc = enterprise_auth::discover_oidc_metadata(
+            &http,
+            &provider.issuer_url,
+            state.oidc_allow_loopback,
+        )
+        .await
+        .map_err(|e| {
+            let _ = state.db().append_audit_log(
+                "anonymous",
+                "auth.oidc.callback",
+                &provider.id,
+                "failure",
+                json!({ "reason": "discovery_failed", "detail": e.to_string() }),
+            );
+            ApiError::Unauthorized(format!("OIDC discovery failed: {e}"))
+        })?;
+        discovered_issuer = Some(doc.issuer);
+        if token_endpoint.is_none() {
+            token_endpoint = doc.token_endpoint;
+        }
+        if jwks_uri.is_none() {
+            jwks_uri = doc.jwks_uri;
+        }
+    }
+
+    let token_ep = token_endpoint.ok_or_else(|| {
+        ApiError::Unauthorized("OIDC provider has no token_endpoint configured or discovered".to_string())
+    })?;
+    let jwks_url = jwks_uri.ok_or_else(|| {
+        ApiError::Unauthorized("OIDC provider has no jwks_uri configured or discovered".to_string())
+    })?;
+    enterprise_auth::validate_oidc_url_with_mode(
+        &token_ep,
+        "token_endpoint",
+        state.oidc_allow_loopback,
+    )
+    .map_err(|e| ApiError::Unauthorized(e.to_string()))?;
+    enterprise_auth::validate_oidc_url_with_mode(
+        &jwks_url,
+        "jwks_uri",
+        state.oidc_allow_loopback,
+    )
+    .map_err(|e| ApiError::Unauthorized(e.to_string()))?;
+
+    let redirect_uri = state_rec
+        .redirect_uri
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(provider.redirect_uri.trim());
+
+    // 4. Exchange authorization code + PKCE verifier at provider token_endpoint.
+    let mut form_params: Vec<(&str, String)> = vec![
+        ("grant_type", "authorization_code".to_string()),
+        ("code", auth_code.to_string()),
+        ("redirect_uri", redirect_uri.to_string()),
+        ("client_id", provider.client_id.clone()),
+        ("code_verifier", state_rec.code_verifier.clone()),
+    ];
+    if let Some(ref secret_env) = provider.client_secret_env {
+        if let Ok(secret_val) = std::env::var(secret_env.trim()) {
+            if !secret_val.is_empty() {
+                form_params.push(("client_secret", secret_val));
+            }
+        }
+    }
+
+    let token_http = http
+        .post(&token_ep)
+        .form(&form_params)
+        .send()
+        .await
+        .map_err(|e| {
+            let _ = state.db().append_audit_log(
+                "anonymous",
+                "auth.oidc.callback",
+                &provider.id,
+                "failure",
+                json!({ "reason": "token_exchange_network_error" }),
+            );
+            ApiError::Unauthorized(format!("OIDC token exchange failed: {e}"))
+        })?;
+    let token_status = token_http.status();
+    let token_bytes = token_http
+        .bytes()
+        .await
+        .map_err(|e| ApiError::Unauthorized(format!("Failed reading OIDC token response: {e}")))?;
+    if token_bytes.len() > 512 * 1024 {
+        return Err(ApiError::Unauthorized(
+            "OIDC token response exceeds 512 KiB limit".to_string(),
+        ));
+    }
+    let token_resp: enterprise_auth::OidcTokenResponse = serde_json::from_slice(&token_bytes)
+        .map_err(|e| ApiError::Unauthorized(format!("Invalid OIDC token response JSON: {e}")))?;
+    if !token_status.is_success() || token_resp.error.is_some() {
+        let err_msg = token_resp
+            .error
+            .unwrap_or_else(|| format!("HTTP {token_status}"));
+        let _ = state.db().append_audit_log(
+            "anonymous",
+            "auth.oidc.callback",
+            &provider.id,
+            "failure",
+            json!({ "reason": "token_exchange_rejected", "error": err_msg }),
+        );
+        return Err(ApiError::Unauthorized(format!(
+            "OIDC token exchange rejected: {err_msg}"
+        )));
+    }
+    let id_token = token_resp.id_token.as_deref().ok_or_else(|| {
+        ApiError::Unauthorized("OIDC token response missing 'id_token'".to_string())
+    })?;
+
+    // 5. Fetch JWKS and verify ID token signature, expiry, issuer, audience, and nonce.
+    let jwks = enterprise_auth::fetch_oidc_jwks(&http, &jwks_url, state.oidc_allow_loopback)
+        .await
+        .map_err(|e| ApiError::Unauthorized(format!("Failed loading OIDC JWKS: {e}")))?;
+
+    let expected_issuer = discovered_issuer
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&provider.issuer_url);
+    let verified = enterprise_auth::verify_oidc_id_token(
+        id_token,
+        &jwks,
+        expected_issuer,
+        &provider.client_id,
+        expected_nonce,
+        &provider.group_claim,
+    )
+    .map_err(|e| {
+        let _ = state.db().append_audit_log(
+            "anonymous",
+            "auth.oidc.callback",
+            &provider.id,
+            "failure",
+            json!({ "reason": "id_token_validation_failed", "detail": e.to_string() }),
+        );
+        ApiError::Unauthorized(format!("OIDC ID token validation failed: {e}"))
+    })?;
+
+    // 6. Map external IdP groups/roles to Gantry roles and security clearance.
+    let default_clearance = state.markings().unrestricted().to_string();
+    let (mut mapped_roles, mapped_clearance) = enterprise_auth::map_external_groups(
+        &verified.groups,
+        &provider.role_mappings,
+        &provider.clearance_mappings,
+        &default_clearance,
+    );
+    if mapped_roles.is_empty() {
+        mapped_roles.push("user".to_string());
+    }
+    let is_admin = mapped_roles
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case("admin") || r.eq_ignore_ascii_case("administrator"));
+    let normalized_clearance = state
+        .markings()
+        .normalize_classification(&mapped_clearance, true)
+        .unwrap_or(default_clearance);
+
+    // 7. Provision or update user record in SQLite.
+    let existing = state.db().get_user(&verified.username)?;
+    let user_record = match existing {
+        Some(mut u) => {
+            if !u.is_active {
+                let _ = state.db().append_audit_log(
+                    &u.username,
+                    "auth.oidc.login",
+                    &provider.id,
+                    "failure",
+                    json!({ "reason": "account_disabled" }),
+                );
+                return Err(ApiError::Forbidden("Account is disabled".to_string()));
+            }
+            if !verified.email.is_empty() {
+                u.email = Some(verified.email.clone());
+            }
+            u.name = verified.display_name.clone();
+            u.groups = verified.groups.clone();
+            if !provider.role_mappings.is_empty() {
+                u.roles = mapped_roles.clone();
+                u.is_admin = is_admin;
+            }
+            if !provider.clearance_mappings.is_empty() {
+                u.classification = normalized_clearance.clone();
+            }
+            u.last_login = Some(Utc::now());
+            state.db().put_user(&u)?;
+            u
+        }
+        None => {
+            if !provider.allow_jit_provisioning {
+                let _ = state.db().append_audit_log(
+                    &verified.username,
+                    "auth.oidc.login",
+                    &provider.id,
+                    "failure",
+                    json!({ "reason": "jit_provisioning_disabled" }),
+                );
+                return Err(ApiError::Forbidden(
+                    "User account does not exist and SSO just-in-time provisioning is disabled"
+                        .to_string(),
+                ));
+            }
+            // Generate an unguessable random password hash so SSO-provisioned accounts
+            // cannot be logged into with a blank/known local password.
+            let random_secret = format!(
+                "{}{}",
+                enterprise_auth::generate_state_token(),
+                enterprise_auth::generate_state_token()
+            );
+            let pw_hash = hash_password(&random_secret)
+                .map_err(|e| ApiError::Internal(format!("Password hash error: {e}")))?;
+            let now = Utc::now();
+            let u = gantry_models::User {
+                username: verified.username.clone(),
+                name: verified.display_name.clone(),
+                email: if verified.email.is_empty() {
+                    None
+                } else {
+                    Some(verified.email.clone())
+                },
+                classification: normalized_clearance.clone(),
+                roles: mapped_roles.clone(),
+                is_admin,
+                is_active: true,
+                password_hash: pw_hash,
+                api_keys: BTreeMap::new(),
+                settings: gantry_models::UserSettings::default(),
+                groups: verified.groups.clone(),
+                created: now,
+                last_login: Some(now),
+            };
+            state.db().put_user(&u)?;
+            u
+        }
+    };
+
+    // 8. Issue hashed Gantry session cookie & clear single-use binding cookie.
+    let session = state
+        .db()
+        .create_session(&user_record.username, state.session_duration_secs)?;
+    let _ = state.db().append_audit_log(
+        &user_record.username,
+        "auth.oidc.login",
+        &provider.id,
+        "success",
+        json!({
+            "issuer": verified.issuer,
+            "subject": verified.subject,
+            "is_admin": user_record.is_admin,
+            "roles": user_record.roles,
+            "classification": user_record.classification,
+        }),
+    );
+
+    let secure_attr = if request_is_https(&headers, &state) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let session_cookie = format!(
+        "gantry_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{secure_attr}",
+        session.token, state.session_duration_secs
+    );
+    let clear_binding_cookie = format!(
+        "{OIDC_BINDING_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}"
+    );
+
+    let wants_json = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+
+    let mut resp = if wants_json {
+        ok_no_store(json!({
+            "authenticated": true,
+            "provider_id": provider.id,
+            "username": user_record.username,
+            "name": user_record.name,
+            "email": user_record.email,
+            "is_admin": user_record.is_admin,
+            "roles": user_record.roles,
+            "classification": user_record.classification,
+        }))?
+    } else {
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = StatusCode::FOUND;
+        r.headers_mut()
+            .insert(axum::http::header::LOCATION, HeaderValue::from_static("/"));
+        r.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        r
+    };
+
+    if let Ok(val) = HeaderValue::from_str(&session_cookie) {
+        resp.headers_mut().append(SET_COOKIE, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&clear_binding_cookie) {
         resp.headers_mut().append(SET_COOKIE, val);
     }
     Ok(resp)

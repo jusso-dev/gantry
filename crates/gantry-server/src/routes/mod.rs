@@ -164,6 +164,14 @@ pub fn api_router() -> Router<AppState> {
             get(transfers::oidc_authorize),
         )
         .route(
+            "/api/v4/auth/oidc/callback",
+            get(transfers::oidc_callback),
+        )
+        .route(
+            "/api/v4/auth/sso/callback",
+            get(transfers::oidc_callback),
+        )
+        .route(
             "/api/v4/auth/directory",
             get(transfers::get_directory_config).put(transfers::put_directory_config),
         )

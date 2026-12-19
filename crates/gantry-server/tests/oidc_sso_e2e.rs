@@ -1,0 +1,592 @@
+//! End-to-end OIDC Authorization Code + PKCE (`S256`) & JWKS validation tests
+//! covering Entra ID and Okta configurations plus security failure modes.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Form, State as AxumState};
+use axum::http::{header, Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use chrono::Utc;
+use ed25519_dalek::pkcs8::EncodePrivateKey;
+use ed25519_dalek::SigningKey;
+use gantry_core::{EngineConfig, GantryEngine};
+use gantry_markings::{au_pspf_ism_config, ClassificationEngine};
+use gantry_models::User;
+use gantry_server::{build_router, AppState};
+use gantry_store::{hash_password, Storage};
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use rand::rngs::OsRng;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+#[derive(Clone)]
+struct MockIdpState {
+    issuer: String,
+    kid: String,
+    pub_x_b64: String,
+    priv_pem: String,
+    next_claims: Arc<Mutex<Value>>,
+    override_alg: Arc<Mutex<Option<Algorithm>>>,
+    override_wrong_key: Arc<Mutex<bool>>,
+    last_code_verifier: Arc<Mutex<Option<String>>>,
+}
+
+impl MockIdpState {
+    fn new(issuer: String) -> Self {
+        let signing = SigningKey::generate(&mut OsRng);
+        let pub_x_b64 = URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes());
+        let priv_pem = signing
+            .to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
+            .expect("pkcs8 pem")
+            .to_string();
+        Self {
+            issuer,
+            kid: "gantry-test-ed25519-1".to_string(),
+            pub_x_b64,
+            priv_pem,
+            next_claims: Arc::new(Mutex::new(json!({}))),
+            override_alg: Arc::new(Mutex::new(None)),
+            override_wrong_key: Arc::new(Mutex::new(false)),
+            last_code_verifier: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn sign_token(&self, claims: &Value) -> String {
+        let alg = (*self.override_alg.lock().unwrap()).unwrap_or(Algorithm::EdDSA);
+        let mut header = Header::new(alg);
+        header.kid = Some(self.kid.clone());
+        if alg == Algorithm::HS256 {
+            let key = EncodingKey::from_secret(b"attacker-hmac-secret");
+            return jsonwebtoken::encode(&header, claims, &key).expect("hs256 encode");
+        }
+        let pem = if *self.override_wrong_key.lock().unwrap() {
+            let other = SigningKey::generate(&mut OsRng);
+            other
+                .to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
+                .unwrap()
+                .to_string()
+        } else {
+            self.priv_pem.clone()
+        };
+        let key = EncodingKey::from_ed_pem(pem.as_bytes()).expect("ed pem");
+        jsonwebtoken::encode(&header, claims, &key).expect("eddsa encode")
+    }
+}
+
+async fn start_mock_idp() -> (String, MockIdpState) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let issuer = format!("http://127.0.0.1:{}", addr.port());
+    let idp_state = MockIdpState::new(issuer.clone());
+
+    let app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(|AxumState(s): AxumState<MockIdpState>| async move {
+                Json(json!({
+                    "issuer": s.issuer,
+                    "authorization_endpoint": format!("{}/authorize", s.issuer),
+                    "token_endpoint": format!("{}/token", s.issuer),
+                    "jwks_uri": format!("{}/jwks", s.issuer),
+                }))
+            }),
+        )
+        .route(
+            "/jwks",
+            get(|AxumState(s): AxumState<MockIdpState>| async move {
+                Json(json!({
+                    "keys": [{
+                        "kty": "OKP",
+                        "crv": "Ed25519",
+                        "use": "sig",
+                        "alg": "EdDSA",
+                        "kid": s.kid,
+                        "x": s.pub_x_b64,
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/token",
+            post(
+                |AxumState(s): AxumState<MockIdpState>, Form(params): Form<BTreeMap<String, String>>| async move {
+                    *s.last_code_verifier.lock().unwrap() = params.get("code_verifier").cloned();
+                    let claims = s.next_claims.lock().unwrap().clone();
+                    let id_token = s.sign_token(&claims);
+                    Json(json!({
+                        "access_token": "mock-access-token",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "id_token": id_token,
+                    }))
+                },
+            ),
+        )
+        .with_state(idp_state.clone());
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (issuer, idp_state)
+}
+
+async fn setup_gantry_app() -> (tempfile::TempDir, Router, String) {
+    let dir = tempdir().expect("tempdir");
+    let classification = ClassificationEngine::new(au_pspf_ism_config()).expect("au pspf");
+    let storage = Storage::open(dir.path(), classification).expect("storage");
+    let engine = GantryEngine::new(
+        storage,
+        EngineConfig {
+            alert_threshold: 500,
+            ..EngineConfig::default()
+        },
+    );
+    engine.bootstrap().expect("bootstrap");
+
+    let admin = User {
+        username: "admin".to_string(),
+        name: "Administrator".to_string(),
+        email: Some("admin@agency.gov.au".to_string()),
+        classification: "TOP SECRET".to_string(),
+        roles: vec!["admin".to_string(), "user".to_string()],
+        is_admin: true,
+        is_active: true,
+        password_hash: hash_password("AdminPass!2026").unwrap(),
+        api_keys: BTreeMap::new(),
+        settings: gantry_models::UserSettings::default(),
+        groups: vec![],
+        created: Utc::now(),
+        last_login: None,
+    };
+    engine.db().put_user(&admin).unwrap();
+    let admin_session = engine.db().create_session("admin", 3600).unwrap();
+
+    let state = AppState::new(engine, false, None, 500)
+        .with_runtime_flags(false, false)
+        .with_oidc_allow_loopback(true);
+    let router = build_router(state);
+    (dir, router, format!("gantry_session={}", admin_session.token))
+}
+
+fn extract_query_param(url: &str, name: &str) -> Option<String> {
+    let (_, q) = url.split_once('?')?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_set_cookie(resp: &axum::response::Response, name: &str) -> Option<String> {
+    for val in resp.headers().get_all(header::SET_COOKIE) {
+        if let Ok(s) = val.to_str() {
+            if let Some(first) = s.split(';').next() {
+                if let Some((k, v)) = first.split_once('=') {
+                    if k.trim() == name {
+                        return Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn start_auth_flow(
+    app: &Router,
+    provider_id: &str,
+) -> (String, String, String, String) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/{provider_id}/authorize"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let binding = extract_set_cookie(&resp, "gantry_oidc_binding").expect("binding cookie");
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_slice(&body_bytes).unwrap();
+    let auth_url = v["api_response"]["authorize_url"].as_str().unwrap().to_string();
+    let state = v["api_response"]["state"].as_str().unwrap().to_string();
+    let nonce = extract_query_param(&auth_url, "nonce").expect("nonce param");
+    let challenge = extract_query_param(&auth_url, "code_challenge").expect("code_challenge");
+    (state, nonce, binding, challenge)
+}
+
+#[tokio::test]
+async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
+    let (issuer, idp) = start_mock_idp().await;
+    let (_dir, app, admin_cookie) = setup_gantry_app().await;
+
+    // 1. Configure Entra ID provider (uses `upn`, `roles` + `groups`, clearance & role mapping)
+    let entra_cfg = json!({
+        "id": "entra-id",
+        "name": "Microsoft Entra ID",
+        "kind": "oidc",
+        "enabled": true,
+        "issuer_url": issuer,
+        "client_id": "gantry-entra-client",
+        "redirect_uri": "http://127.0.0.1:8080/api/v4/auth/oidc/callback",
+        "scopes": ["openid", "profile", "email"],
+        "group_claim": "groups",
+        "role_mappings": {
+            "Gantry.Admins": ["admin", "user"],
+            "Gantry.Analysts": ["user"]
+        },
+        "clearance_mappings": {
+            "Clearance.Protected": "PROTECTED"
+        },
+        "allow_jit_provisioning": true
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v4/auth/sso/providers/entra-id")
+                .header(header::COOKIE, &admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(entra_cfg.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 2. Happy path: Entra ID login with PKCE S256 verification, role & clearance mapping
+    let (state, nonce, binding, challenge) = start_auth_flow(&app, "entra-id").await;
+    let exp = Utc::now().timestamp() + 600;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": issuer,
+        "sub": "entra-oid-001",
+        "aud": "gantry-entra-client",
+        "exp": exp,
+        "nonce": nonce,
+        "upn": "jane.smith@agency.gov.au",
+        "name": "Jane Smith",
+        "roles": ["Gantry.Admins"],
+        "groups": ["Clearance.Protected"]
+    });
+
+    let cb_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=code-1&state={state}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding}"))
+                .header(header::ACCEPT, "application/json")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_resp.status(), StatusCode::OK);
+    let session_tok = extract_set_cookie(&cb_resp, "gantry_session").expect("session cookie");
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cb_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["api_response"]["username"], "jane.smith@agency.gov.au");
+    assert_eq!(body["api_response"]["is_admin"], true);
+    assert_eq!(body["api_response"]["classification"], "PROTECTED");
+
+    // Verify PKCE S256 verifier sent to token endpoint matches original code_challenge
+    let sent_verifier = idp
+        .last_code_verifier
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("code_verifier");
+    let recomputed_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(sent_verifier.as_bytes()));
+    assert_eq!(recomputed_challenge, challenge);
+
+    // Verify issued session authenticates `/api/v4/user/whoami`
+    let me_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v4/user/whoami")
+                .header(header::COOKIE, format!("gantry_session={session_tok}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(me_resp.status(), StatusCode::OK);
+
+    // 3. Replaying the same state must fail (single-use atomic consumption)
+    let replay = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=code-1&state={state}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Failure: unknown/bad state
+    let bad_state = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v4/auth/oidc/callback?code=code-x&state=nonexistent-state")
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_state.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Failure: missing browser binding cookie (Login CSRF protection)
+    let (state_csrf, _nonce_csrf, _binding_csrf, _) = start_auth_flow(&app, "entra-id").await;
+    let no_cookie = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state_csrf}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // 6. Failure: bad nonce in ID token
+    let (state_n, _nonce_n, binding_n, _) = start_auth_flow(&app, "entra-id").await;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": issuer,
+        "sub": "u-nonce",
+        "aud": "gantry-entra-client",
+        "exp": exp,
+        "nonce": "wrong-nonce-value",
+        "preferred_username": "bob@agency.gov.au"
+    });
+    let bad_nonce = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state_n}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding_n}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_nonce.status(), StatusCode::UNAUTHORIZED);
+
+    // 7. Failure: expired ID token
+    let (state_e, nonce_e, binding_e, _) = start_auth_flow(&app, "entra-id").await;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": issuer,
+        "sub": "u-exp",
+        "aud": "gantry-entra-client",
+        "exp": Utc::now().timestamp() - 3600,
+        "nonce": nonce_e,
+        "preferred_username": "expired@agency.gov.au"
+    });
+    let expired = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state_e}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding_e}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+
+    // 8. Failure: wrong audience
+    let (state_a, nonce_a, binding_a, _) = start_auth_flow(&app, "entra-id").await;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": issuer,
+        "sub": "u-aud",
+        "aud": "some-other-client",
+        "exp": exp,
+        "nonce": nonce_a,
+        "preferred_username": "aud@agency.gov.au"
+    });
+    let wrong_aud = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state_a}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding_a}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_aud.status(), StatusCode::UNAUTHORIZED);
+
+    // 9. Failure: wrong issuer
+    let (state_i, nonce_i, binding_i, _) = start_auth_flow(&app, "entra-id").await;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": "https://evil-idp.example",
+        "sub": "u-iss",
+        "aud": "gantry-entra-client",
+        "exp": exp,
+        "nonce": nonce_i,
+        "preferred_username": "iss@agency.gov.au"
+    });
+    let wrong_iss = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state_i}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding_i}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_iss.status(), StatusCode::UNAUTHORIZED);
+
+    // 10. Failure: forged signature (signed with wrong key not in JWKS)
+    let (state_sig, nonce_sig, binding_sig, _) = start_auth_flow(&app, "entra-id").await;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": issuer,
+        "sub": "u-sig",
+        "aud": "gantry-entra-client",
+        "exp": exp,
+        "nonce": nonce_sig,
+        "preferred_username": "sig@agency.gov.au"
+    });
+    *idp.override_wrong_key.lock().unwrap() = true;
+    let bad_sig = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state_sig}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding_sig}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    *idp.override_wrong_key.lock().unwrap() = false;
+    assert_eq!(bad_sig.status(), StatusCode::UNAUTHORIZED);
+
+    // 11. Failure: algorithm confusion (HS256 rejected)
+    let (state_alg, nonce_alg, binding_alg, _) = start_auth_flow(&app, "entra-id").await;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": issuer,
+        "sub": "u-alg",
+        "aud": "gantry-entra-client",
+        "exp": exp,
+        "nonce": nonce_alg,
+        "preferred_username": "alg@agency.gov.au"
+    });
+    *idp.override_alg.lock().unwrap() = Some(Algorithm::HS256);
+    let bad_alg = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state_alg}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding_alg}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    *idp.override_alg.lock().unwrap() = None;
+    assert_eq!(bad_alg.status(), StatusCode::UNAUTHORIZED);
+
+    // 12. Okta configuration happy path (browser redirect 302 + non-admin analyst role mapping)
+    let okta_cfg = json!({
+        "id": "okta",
+        "name": "Okta Workforce Identity",
+        "kind": "oidc",
+        "enabled": true,
+        "issuer_url": issuer,
+        "token_endpoint": format!("{issuer}/token"),
+        "jwks_uri": format!("{issuer}/jwks"),
+        "client_id": "gantry-okta-client",
+        "redirect_uri": "http://127.0.0.1:8080/api/v4/auth/oidc/callback",
+        "scopes": ["openid", "profile", "email", "groups"],
+        "group_claim": "groups",
+        "role_mappings": { "okta-analysts": ["user"] },
+        "clearance_mappings": { "okta-official-sensitive": "OFFICIAL: Sensitive" }
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v4/auth/sso/providers/okta")
+                .header(header::COOKIE, &admin_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(okta_cfg.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let (state_ok, nonce_ok, binding_ok, _) = start_auth_flow(&app, "okta").await;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": issuer,
+        "sub": "okta-00u123",
+        "aud": "gantry-okta-client",
+        "exp": exp,
+        "nonce": nonce_ok,
+        "preferred_username": "alex.okta@agency.gov.au",
+        "email": "alex.okta@agency.gov.au",
+        "name": "Alex Okta",
+        "groups": ["okta-analysts", "okta-official-sensitive"]
+    });
+    let okta_cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v4/auth/oidc/callback?code=okta-code&state={state_ok}"))
+                .header(header::COOKIE, format!("gantry_oidc_binding={binding_ok}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(okta_cb.status(), StatusCode::FOUND);
+    assert_eq!(
+        okta_cb.headers().get(header::LOCATION).unwrap(),
+        "/"
+    );
+    assert!(extract_set_cookie(&okta_cb, "gantry_session").is_some());
+}

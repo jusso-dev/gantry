@@ -573,6 +573,10 @@ pub struct SsoProviderConfig {
     pub authorization_endpoint: Option<String>,
     #[serde(default)]
     pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    #[serde(default)]
+    pub userinfo_endpoint: Option<String>,
     pub client_id: String,
     #[serde(default)]
     pub client_secret_env: Option<String>,
@@ -586,6 +590,8 @@ pub struct SsoProviderConfig {
     pub role_mappings: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub clearance_mappings: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub allow_jit_provisioning: bool,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
 }

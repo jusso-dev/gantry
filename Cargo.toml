@@ -57,15 +57,20 @@ parking_lot = "0.13"
 sha2 = "0.11"
 sha1 = "0.11"
 md-5 = "0.11"
+hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"
 argon2 = "0.6"
 rand = "0.8"
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
 regex = "1"
 aho-corasick = "1"
 libc = "0.2"
 goblin = "0.10"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto"] }
 flate2 = "1"
 tar = "0.4"
 lopdf = { version = "0.48", default-features = false, features = ["chrono-clock"] }
