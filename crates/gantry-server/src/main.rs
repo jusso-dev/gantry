@@ -9,10 +9,14 @@ use gantry_core::{EngineConfig, GantryEngine};
 use gantry_markings::ClassificationEngine;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
 use gantry_server::{
-    build_router, cdr_sandbox, serve_icap_with_sandbox, AppState, IcapMetrics, IcapRuntimeConfig,
-    ServerConfig,
+    build_router, cdr_sandbox, seccomp, serve_icap_with_sandbox, AppState, IcapMetrics,
+    IcapRuntimeConfig, ServerConfig,
 };
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
+use gantry_services::{
+    BinaryInspectorService, ExtractService, ProactiveDlpService, ScriptDocAnalyzerService,
+    VulnSbomService,
+};
 use gantry_store::Storage;
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -52,10 +56,21 @@ fn write_bootstrap_password_file(path: &std::path::Path, password: &str) -> anyh
 fn main() -> anyhow::Result<()> {
     let cfg = ServerConfig::parse();
 
-    // Isolated CDR worker mode: execute a single stdin/stdout CDR job with OS rlimits
+    // Isolated CDR worker mode: execute a single stdin/stdout CDR job with OS rlimits + seccomp
     // without spawning a Tokio thread pool or opening SQLite.
     if cfg.cdr_worker {
         return cdr_sandbox::run_cdr_worker_stdio();
+    }
+
+    // Isolated untrusted-file parser worker mode (`Extract`, `BinaryInspector`,
+    // `ScriptDocAnalyzer`, `ProactiveDlp`, `VulnSbom`).
+    if cfg.parser_worker {
+        return cdr_sandbox::run_parser_worker_stdio();
+    }
+
+    // Kernel sandbox self-test mode (verifies rlimits + Linux seccomp-bpf lockdown).
+    if cfg.sandbox_selftest {
+        return cdr_sandbox::run_sandbox_selftest(cfg.sandbox_selftest_probe.as_deref());
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -185,12 +200,26 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     .await
             })
         });
-        engine
-            .registry()
-            .register_native(Arc::new(CdrSanitizerService::with_runner(
-                CdrPolicy::preset_default(),
-                runner,
-            )));
+        let reg = engine.registry();
+        reg.register_native(Arc::new(CdrSanitizerService::with_runner(
+            CdrPolicy::preset_default(),
+            runner,
+        )));
+        reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
+            ExtractService::new(),
+        )));
+        reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
+            BinaryInspectorService::new(),
+        )));
+        reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
+            ScriptDocAnalyzerService::new(),
+        )));
+        reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
+            ProactiveDlpService::new(),
+        )));
+        reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
+            VulnSbomService::new(),
+        )));
     }
     engine
         .bootstrap()
@@ -329,6 +358,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         url = %format!("http://{local_addr}"),
         icap = %icap_mode,
         cdr_sandbox = cfg.cdr_sandbox,
+        sandbox_mode = %seccomp::seccomp_mode_label(cfg.cdr_sandbox),
         log_format = %cfg.log_format,
         auth = auth_mode,
         data_dir = %cfg.data_dir.display(),

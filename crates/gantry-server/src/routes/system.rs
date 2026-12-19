@@ -485,6 +485,8 @@ pub async fn system_status(
             "status": "online",
             "version": API_SERVER_VERSION,
             "uptime_secs": state.engine.uptime_secs(),
+            "sandbox_mode": crate::seccomp::seccomp_mode_label(state.cdr_sandbox),
+            "seccomp_supported": crate::seccomp::is_seccomp_supported(),
             "metrics": {
                 "active_submissions": active_submissions,
                 "external_queue_depth": external_queue_depth,

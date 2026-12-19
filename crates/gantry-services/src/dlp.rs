@@ -3273,6 +3273,167 @@ impl ProactiveDlpService {
     }
 }
 
+impl ProactiveDlpService {
+    /// Execute DLP scanning / redaction synchronously on the calling thread
+    /// (used by the seccomp-isolated `--parser-worker` subprocess).
+    pub fn execute_sync(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
+        let policy = if let Some(mode) = req.param_str("policy_mode") {
+            DlpPolicy::from_mode(mode)
+        } else if let Some(ref server_policy) = self.default_policy {
+            server_policy.clone()
+        } else {
+            DlpPolicy::preset_default()
+        };
+        let (report, redacted_opt) = if policy.has_any_redact_action() {
+            redact_bytes_dlp(
+                &req.file_bytes,
+                &req.file_info.file_type,
+                &req.file_name,
+                &policy,
+            )
+        } else {
+            let rep = scan_bytes_dlp(
+                &req.file_bytes,
+                &req.file_info.file_type,
+                &req.file_name,
+                &policy,
+            );
+            (rep, None)
+        };
+        Ok(build_dlp_service_output(
+            report,
+            redacted_opt,
+            &req.file_name,
+        ))
+    }
+}
+
+fn build_dlp_service_output(
+    report: DlpReport,
+    redacted_opt: Option<Vec<u8>>,
+    file_name: &str,
+) -> ServiceOutput {
+    let mut out = ResultBuilder::new();
+    if report.findings.is_empty() {
+        return out.build();
+    }
+
+    let mut rows = Vec::with_capacity(report.findings.len());
+    let mut categories = BTreeSet::new();
+    let mut rule_ids = BTreeSet::new();
+    let mut secret_sigs: BTreeMap<String, u32> = BTreeMap::new();
+    let mut regulated_sigs: BTreeMap<String, u32> = BTreeMap::new();
+    let mut custom_sigs: BTreeMap<String, u32> = BTreeMap::new();
+
+    for f in &report.findings {
+        categories.insert(f.category.as_str().to_string());
+        rule_ids.insert(f.rule_id.clone());
+
+        let count_u32 = f.count.min(u32::MAX as usize) as u32;
+        match f.category {
+            DlpCategory::Secret => {
+                *secret_sigs.entry(f.rule_id.clone()).or_insert(0) += count_u32;
+            }
+            DlpCategory::Financial | DlpCategory::GovernmentId | DlpCategory::Pii => {
+                *regulated_sigs.entry(f.rule_id.clone()).or_insert(0) += count_u32;
+            }
+            DlpCategory::Custom => {
+                *custom_sigs.entry(f.rule_id.clone()).or_insert(0) += count_u32;
+            }
+        }
+
+        rows.push(DlpTableRow {
+            rule_id: f.rule_id.clone(),
+            rule_name: f.rule_name.clone(),
+            category: f.category.as_str().to_string(),
+            severity: f.severity.as_str().to_string(),
+            action: f.action_taken.as_str().to_string(),
+            location: f.location.clone(),
+            masked_match: f.masked_match.clone(),
+            count: f.count,
+        });
+    }
+
+    let mut heuristics = Vec::new();
+    if !secret_sigs.is_empty() {
+        heuristics.push(section_heuristic(
+            "DLP-1",
+            "Proactive DLP: Secrets / Credentials Detected",
+            450,
+            &["T1552.001"],
+            secret_sigs,
+            "Exposed credentials, API keys, tokens, or private key headers detected.",
+        ));
+    }
+    if !regulated_sigs.is_empty() {
+        heuristics.push(section_heuristic(
+            "DLP-2",
+            "Proactive DLP: Regulated PII / Financial Data Detected",
+            300,
+            &["T1005"],
+            regulated_sigs,
+            "Validated financial identifiers, government IDs, or personal data detected.",
+        ));
+    }
+    if !custom_sigs.is_empty() {
+        heuristics.push(section_heuristic(
+            "DLP-3",
+            "Proactive DLP: Custom Policy Match",
+            200,
+            &["T1005"],
+            custom_sigs,
+            "Content matched one or more custom organization DLP rules.",
+        ));
+    }
+
+    let status_label = if report.blocked {
+        "BLOCKED"
+    } else if report.redacted {
+        "REDACTED"
+    } else {
+        "DETECTED"
+    };
+
+    let mut main_section = SectionBuilder::new(format!(
+        "Proactive DLP Findings ({} matches, policy: {}, status: {})",
+        report.total_matches, report.policy_name, status_label
+    ))
+    .table(&rows)
+    .tags("dlp.category", categories)
+    .tags("dlp.rule_id", rule_ids);
+
+    let mut heur_iter = heuristics.into_iter();
+    if let Some(primary) = heur_iter.next() {
+        main_section = main_section.heuristic(primary);
+    }
+    for additional in heur_iter {
+        let sub_title = additional.name.clone();
+        let sub_desc = additional.description.clone().unwrap_or_default();
+        let sub = SectionBuilder::new(sub_title)
+            .text(sub_desc)
+            .heuristic(additional);
+        main_section = main_section.subsection(sub);
+    }
+
+    out.add_section(main_section);
+
+    if let Ok(report_val) = serde_json::to_value(&report) {
+        out.add_temp_data("dlp_report", report_val);
+    }
+
+    if report.redacted {
+        if let Some(redacted_bytes) = redacted_opt {
+            out.add_supplementary(
+                format!("redacted_{file_name}"),
+                redacted_bytes,
+                "Proactive DLP redacted copy (sensitive values replaced)",
+            );
+        }
+    }
+
+    out.build()
+}
+
 #[async_trait]
 impl GantryService for ProactiveDlpService {
     fn spec(&self) -> ServiceSpec {
@@ -3359,125 +3520,11 @@ impl GantryService for ProactiveDlpService {
         .await
         .map_err(|e| anyhow::anyhow!("ProactiveDlp worker task failed: {e}"))?;
 
-        let mut out = ResultBuilder::new();
-        if report.findings.is_empty() {
-            return Ok(out.build());
-        }
-
-        let mut rows = Vec::with_capacity(report.findings.len());
-        let mut categories = BTreeSet::new();
-        let mut rule_ids = BTreeSet::new();
-        let mut secret_sigs: BTreeMap<String, u32> = BTreeMap::new();
-        let mut regulated_sigs: BTreeMap<String, u32> = BTreeMap::new();
-        let mut custom_sigs: BTreeMap<String, u32> = BTreeMap::new();
-
-        for f in &report.findings {
-            categories.insert(f.category.as_str().to_string());
-            rule_ids.insert(f.rule_id.clone());
-
-            let count_u32 = f.count.min(u32::MAX as usize) as u32;
-            match f.category {
-                DlpCategory::Secret => {
-                    *secret_sigs.entry(f.rule_id.clone()).or_insert(0) += count_u32;
-                }
-                DlpCategory::Financial | DlpCategory::GovernmentId | DlpCategory::Pii => {
-                    *regulated_sigs.entry(f.rule_id.clone()).or_insert(0) += count_u32;
-                }
-                DlpCategory::Custom => {
-                    *custom_sigs.entry(f.rule_id.clone()).or_insert(0) += count_u32;
-                }
-            }
-
-            rows.push(DlpTableRow {
-                rule_id: f.rule_id.clone(),
-                rule_name: f.rule_name.clone(),
-                category: f.category.as_str().to_string(),
-                severity: f.severity.as_str().to_string(),
-                action: f.action_taken.as_str().to_string(),
-                location: f.location.clone(),
-                masked_match: f.masked_match.clone(),
-                count: f.count,
-            });
-        }
-
-        let mut heuristics = Vec::new();
-        if !secret_sigs.is_empty() {
-            heuristics.push(section_heuristic(
-                "DLP-1",
-                "Proactive DLP: Secrets / Credentials Detected",
-                450,
-                &["T1552.001"],
-                secret_sigs,
-                "Exposed credentials, API keys, tokens, or private key headers detected.",
-            ));
-        }
-        if !regulated_sigs.is_empty() {
-            heuristics.push(section_heuristic(
-                "DLP-2",
-                "Proactive DLP: Regulated PII / Financial Data Detected",
-                300,
-                &["T1005"],
-                regulated_sigs,
-                "Validated financial identifiers, government IDs, or personal data detected.",
-            ));
-        }
-        if !custom_sigs.is_empty() {
-            heuristics.push(section_heuristic(
-                "DLP-3",
-                "Proactive DLP: Custom Policy Match",
-                200,
-                &["T1005"],
-                custom_sigs,
-                "Content matched one or more custom organization DLP rules.",
-            ));
-        }
-
-        let status_label = if report.blocked {
-            "BLOCKED"
-        } else if report.redacted {
-            "REDACTED"
-        } else {
-            "DETECTED"
-        };
-
-        let mut main_section = SectionBuilder::new(format!(
-            "Proactive DLP Findings ({} matches, policy: {}, status: {})",
-            report.total_matches, report.policy_name, status_label
+        Ok(build_dlp_service_output(
+            report,
+            redacted_opt,
+            &req.file_name,
         ))
-        .table(&rows)
-        .tags("dlp.category", categories)
-        .tags("dlp.rule_id", rule_ids);
-
-        let mut heur_iter = heuristics.into_iter();
-        if let Some(primary) = heur_iter.next() {
-            main_section = main_section.heuristic(primary);
-        }
-        for additional in heur_iter {
-            let sub_title = additional.name.clone();
-            let sub_desc = additional.description.clone().unwrap_or_default();
-            let sub = SectionBuilder::new(sub_title)
-                .text(sub_desc)
-                .heuristic(additional);
-            main_section = main_section.subsection(sub);
-        }
-
-        out.add_section(main_section);
-
-        if let Ok(report_val) = serde_json::to_value(&report) {
-            out.add_temp_data("dlp_report", report_val);
-        }
-
-        if report.redacted {
-            if let Some(redacted_bytes) = redacted_opt {
-                out.add_supplementary(
-                    format!("redacted_{}", req.file_name),
-                    redacted_bytes,
-                    "Proactive DLP redacted copy (sensitive values replaced)",
-                );
-            }
-        }
-
-        Ok(out.build())
     }
 }
 

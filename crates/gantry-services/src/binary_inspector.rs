@@ -779,6 +779,181 @@ fn inspect_binary_bytes(data: &[u8]) -> Option<BinaryFindings> {
     Some(findings)
 }
 
+impl BinaryInspectorService {
+    /// Execute PE/ELF/Mach-O inspection synchronously on the calling thread
+    /// (used by the seccomp-isolated `--parser-worker` subprocess).
+    pub fn execute_sync(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
+        if req.file_bytes.is_empty() {
+            return Ok(ServiceOutput::default());
+        }
+        Ok(build_binary_inspector_output(inspect_binary_bytes(
+            req.file_bytes.as_slice(),
+        )))
+    }
+}
+
+fn build_binary_inspector_output(findings: Option<BinaryFindings>) -> ServiceOutput {
+    let Some(findings) = findings else {
+        return ServiceOutput::default();
+    };
+
+    let mut out = ResultBuilder::new();
+
+    // Header KEY_VALUE section
+    let mut hdr_sec = SectionBuilder::new("Binary Header Summary").key_value(&findings.header_kv);
+    if let Some(ref imphash) = findings.imphash {
+        hdr_sec = hdr_sec.tag("file.pe.imports.md5", imphash.clone());
+    }
+    for exp in findings.exports.iter().take(50) {
+        hdr_sec = hdr_sec.tag("file.pe.exports", exp.clone());
+    }
+    out.add_section(hdr_sec);
+
+    // Sections TABLE (+ BIN-1)
+    if !findings.section_rows.is_empty() {
+        let mut sec_table =
+            SectionBuilder::new(format!("Binary Sections ({})", findings.section_rows.len()))
+                .table(&findings.section_rows);
+        for sname in findings.section_names.iter().take(MAX_SECTION_TAGS) {
+            sec_table = sec_table.tag("file.pe.sections.name", sname.clone());
+        }
+
+        if !findings.packer_or_rwx_reasons.is_empty() {
+            let mut sigs = BTreeMap::new();
+            sigs.insert(
+                "packed_or_rwx_section".to_string(),
+                findings.packer_or_rwx_reasons.len() as u32,
+            );
+            sec_table = sec_table
+                .heuristic(section_heuristic(
+                    "BIN-1",
+                    "Packed / High-Entropy or RWX Binary Section",
+                    300,
+                    &["T1027.002"],
+                    sigs,
+                    findings.packer_or_rwx_reasons.join("; "),
+                ))
+                .tag("file.behavior", "packed_or_rwx_section");
+        }
+        out.add_section(sec_table);
+    } else if !findings.packer_or_rwx_reasons.is_empty() {
+        let mut sigs = BTreeMap::new();
+        sigs.insert(
+            "packed_or_rwx_section".to_string(),
+            findings.packer_or_rwx_reasons.len() as u32,
+        );
+        let sec = SectionBuilder::new("Packed / High-Entropy or RWX Binary Section")
+            .text(findings.packer_or_rwx_reasons.join("\n"))
+            .heuristic(section_heuristic(
+                "BIN-1",
+                "Packed / High-Entropy or RWX Binary Section",
+                300,
+                &["T1027.002"],
+                sigs,
+                findings.packer_or_rwx_reasons.join("; "),
+            ))
+            .tag("file.behavior", "packed_or_rwx_section");
+        out.add_section(sec);
+    }
+
+    // Suspicious Imports TABLE
+    if !findings.suspicious_imports.is_empty() {
+        let mut imp_table = SectionBuilder::new(format!(
+            "Suspicious Imports ({})",
+            findings.suspicious_imports.len()
+        ))
+        .table(&findings.suspicious_imports);
+
+        for row in &findings.suspicious_imports {
+            imp_table = imp_table.tag(
+                "file.pe.imports.suspicious",
+                format!("{}:{}", row.library, row.function),
+            );
+        }
+        out.add_section(imp_table);
+    }
+
+    // BIN-2: Process Injection API Cluster
+    if !findings.injection_hits.is_empty() {
+        let mut sigs = BTreeMap::new();
+        for api in &findings.injection_hits {
+            sigs.insert(api.clone(), 1);
+        }
+        let mut sec = SectionBuilder::new(format!(
+            "Process Injection APIs Detected ({})",
+            findings.injection_hits.len()
+        ))
+        .text(findings.injection_hits.join(", "))
+        .heuristic(section_heuristic(
+            "BIN-2",
+            "Process Injection API Cluster",
+            500,
+            &["T1055"],
+            sigs,
+            "Binary imports APIs commonly used for remote process injection or hollowing.",
+        ))
+        .tag("file.behavior", "process_injection");
+        for api in &findings.injection_hits {
+            sec = sec.tag("file.pe.imports.suspicious", api.clone());
+        }
+        out.add_section(sec);
+    }
+
+    // BIN-3: Persistence / Evasion / Credential APIs
+    if !findings.evasion_cred_hits.is_empty() {
+        let mut sigs = BTreeMap::new();
+        for api in &findings.evasion_cred_hits {
+            sigs.insert(api.clone(), 1);
+        }
+        let mut sec = SectionBuilder::new(format!(
+            "Persistence / Evasion / Credential APIs ({})",
+            findings.evasion_cred_hits.len()
+        ))
+        .text(findings.evasion_cred_hits.join(", "))
+        .heuristic(section_heuristic(
+            "BIN-3",
+            "Persistence / Evasion / Credential Access APIs",
+            250,
+            &["T1622", "T1003"],
+            sigs,
+            "Binary imports anti-debugging, privilege escalation, registry persistence, or credential dumping APIs.",
+        ))
+        .tag("file.behavior", "evasion_or_credential_access");
+        for api in &findings.evasion_cred_hits {
+            sec = sec.tag("file.pe.imports.suspicious", api.clone());
+        }
+        out.add_section(sec);
+    }
+
+    // BIN-4: Network / C2 APIs
+    if !findings.network_hits.is_empty() {
+        let mut sigs = BTreeMap::new();
+        for api in &findings.network_hits {
+            sigs.insert(api.clone(), 1);
+        }
+        let mut sec = SectionBuilder::new(format!(
+            "Network / C2 APIs Detected ({})",
+            findings.network_hits.len()
+        ))
+        .text(findings.network_hits.join(", "))
+        .heuristic(section_heuristic(
+            "BIN-4",
+            "Network / C2 APIs",
+            150,
+            &["T1071"],
+            sigs,
+            "Binary imports network communication or file download APIs.",
+        ))
+        .tag("file.behavior", "network_communication");
+        for api in &findings.network_hits {
+            sec = sec.tag("file.pe.imports.suspicious", api.clone());
+        }
+        out.add_section(sec);
+    }
+
+    out.build()
+}
+
 #[async_trait]
 impl GantryService for BinaryInspectorService {
     fn spec(&self) -> ServiceSpec {
@@ -848,166 +1023,7 @@ impl GantryService for BinaryInspectorService {
             .await
             .map_err(|e| anyhow::anyhow!("BinaryInspector blocking task failed: {e}"))?;
 
-        let Some(findings) = findings else {
-            return Ok(ServiceOutput::default());
-        };
-
-        let mut out = ResultBuilder::new();
-
-        // Header KEY_VALUE section
-        let mut hdr_sec =
-            SectionBuilder::new("Binary Header Summary").key_value(&findings.header_kv);
-        if let Some(ref imphash) = findings.imphash {
-            hdr_sec = hdr_sec.tag("file.pe.imports.md5", imphash.clone());
-        }
-        for exp in findings.exports.iter().take(50) {
-            hdr_sec = hdr_sec.tag("file.pe.exports", exp.clone());
-        }
-        out.add_section(hdr_sec);
-
-        // Sections TABLE (+ BIN-1)
-        if !findings.section_rows.is_empty() {
-            let mut sec_table =
-                SectionBuilder::new(format!("Binary Sections ({})", findings.section_rows.len()))
-                    .table(&findings.section_rows);
-            for sname in findings.section_names.iter().take(MAX_SECTION_TAGS) {
-                sec_table = sec_table.tag("file.pe.sections.name", sname.clone());
-            }
-
-            if !findings.packer_or_rwx_reasons.is_empty() {
-                let mut sigs = BTreeMap::new();
-                sigs.insert(
-                    "packed_or_rwx_section".to_string(),
-                    findings.packer_or_rwx_reasons.len() as u32,
-                );
-                sec_table = sec_table
-                    .heuristic(section_heuristic(
-                        "BIN-1",
-                        "Packed / High-Entropy or RWX Binary Section",
-                        300,
-                        &["T1027.002"],
-                        sigs,
-                        findings.packer_or_rwx_reasons.join("; "),
-                    ))
-                    .tag("file.behavior", "packed_or_rwx_section");
-            }
-            out.add_section(sec_table);
-        } else if !findings.packer_or_rwx_reasons.is_empty() {
-            let mut sigs = BTreeMap::new();
-            sigs.insert(
-                "packed_or_rwx_section".to_string(),
-                findings.packer_or_rwx_reasons.len() as u32,
-            );
-            let sec = SectionBuilder::new("Packed / High-Entropy or RWX Binary Section")
-                .text(findings.packer_or_rwx_reasons.join("\n"))
-                .heuristic(section_heuristic(
-                    "BIN-1",
-                    "Packed / High-Entropy or RWX Binary Section",
-                    300,
-                    &["T1027.002"],
-                    sigs,
-                    findings.packer_or_rwx_reasons.join("; "),
-                ))
-                .tag("file.behavior", "packed_or_rwx_section");
-            out.add_section(sec);
-        }
-
-        // Suspicious Imports TABLE
-        if !findings.suspicious_imports.is_empty() {
-            let mut imp_table = SectionBuilder::new(format!(
-                "Suspicious Imports ({})",
-                findings.suspicious_imports.len()
-            ))
-            .table(&findings.suspicious_imports);
-
-            for row in &findings.suspicious_imports {
-                imp_table = imp_table.tag(
-                    "file.pe.imports.suspicious",
-                    format!("{}:{}", row.library, row.function),
-                );
-            }
-            out.add_section(imp_table);
-        }
-
-        // BIN-2: Process Injection API Cluster
-        if !findings.injection_hits.is_empty() {
-            let mut sigs = BTreeMap::new();
-            for api in &findings.injection_hits {
-                sigs.insert(api.clone(), 1);
-            }
-            let mut sec = SectionBuilder::new(format!(
-                "Process Injection APIs Detected ({})",
-                findings.injection_hits.len()
-            ))
-            .text(findings.injection_hits.join(", "))
-            .heuristic(section_heuristic(
-                "BIN-2",
-                "Process Injection API Cluster",
-                500,
-                &["T1055"],
-                sigs,
-                "Binary imports APIs commonly used for remote process injection or hollowing.",
-            ))
-            .tag("file.behavior", "process_injection");
-            for api in &findings.injection_hits {
-                sec = sec.tag("file.pe.imports.suspicious", api.clone());
-            }
-            out.add_section(sec);
-        }
-
-        // BIN-3: Persistence / Evasion / Credential APIs
-        if !findings.evasion_cred_hits.is_empty() {
-            let mut sigs = BTreeMap::new();
-            for api in &findings.evasion_cred_hits {
-                sigs.insert(api.clone(), 1);
-            }
-            let mut sec = SectionBuilder::new(format!(
-                "Persistence / Evasion / Credential APIs ({})",
-                findings.evasion_cred_hits.len()
-            ))
-            .text(findings.evasion_cred_hits.join(", "))
-            .heuristic(section_heuristic(
-                "BIN-3",
-                "Persistence / Evasion / Credential Access APIs",
-                250,
-                &["T1622", "T1003"],
-                sigs,
-                "Binary imports anti-debugging, privilege escalation, registry persistence, or credential dumping APIs.",
-            ))
-            .tag("file.behavior", "evasion_or_credential_access");
-            for api in &findings.evasion_cred_hits {
-                sec = sec.tag("file.pe.imports.suspicious", api.clone());
-            }
-            out.add_section(sec);
-        }
-
-        // BIN-4: Network / C2 APIs
-        if !findings.network_hits.is_empty() {
-            let mut sigs = BTreeMap::new();
-            for api in &findings.network_hits {
-                sigs.insert(api.clone(), 1);
-            }
-            let mut sec = SectionBuilder::new(format!(
-                "Network / C2 APIs Detected ({})",
-                findings.network_hits.len()
-            ))
-            .text(findings.network_hits.join(", "))
-            .heuristic(section_heuristic(
-                "BIN-4",
-                "Network / C2 APIs",
-                150,
-                &["T1071"],
-                sigs,
-                "Binary imports network communication or file download APIs.",
-            ))
-            .tag("file.behavior", "network_communication");
-            for api in &findings.network_hits {
-                sec = sec.tag("file.pe.imports.suspicious", api.clone());
-            }
-            out.add_section(sec);
-        }
-
-        Ok(out.build())
+        Ok(build_binary_inspector_output(findings))
     }
 }
 

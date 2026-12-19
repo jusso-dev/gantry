@@ -25,6 +25,7 @@
 ## Documentation & Guides
 
 - **Built-in Interactive Docs Site (`/docs`):** Embedded directly inside every Gantry deployment (works offline/air-gapped without logging in) with full-text search, architecture diagrams, "Which page should I use?" guides, copyable `curl`/ICAP/MDE recipes, and live deep links into the console.
+- [**Product Positioning & Buyer Assurance Guide**](docs/PRODUCT_POSITIONING.md) — Crystal-clear explanation of what Gantry solves natively vs. where it orchestrates third-party tools (MetaDefender, MDE, ClamAV, CAPEv2, SIEMs), deployment profiles, and verifiable malicious-file containment assurances.
 - [**User & Analyst Guide**](docs/USER_GUIDE.md) — Step-by-step walkthrough for cleaning files, triaging alerts, running Gatekeeper/DLP/SBOM checks, reviewing quarantined transfers, and using external dropboxes.
 - [**Administrator & Deployment Guide**](docs/ADMIN_GUIDE.md) — Production security checklist, Docker & binary deployment, RBAC/SoD, MFA/SSO, CDR policies, ICAP, SIEM sinks, backups, and troubleshooting.
 - [**Enterprise & Government Readiness Audit**](docs/ENTERPRISE_READINESS_AUDIT.md) — Evidence-based PSPF / ISM / IRAP / Essential Eight gap analysis and 3-sprint production roadmap.

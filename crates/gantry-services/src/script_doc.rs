@@ -736,6 +736,20 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
     out.add_section(sec);
 }
 
+impl ScriptDocAnalyzerService {
+    /// Execute script & document structural analysis synchronously on the calling thread
+    /// (used by the seccomp-isolated `--parser-worker` subprocess).
+    pub fn execute_sync(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
+        if req.file_bytes.is_empty() {
+            return Ok(ServiceOutput::default());
+        }
+        Ok(run_script_doc_blocking(
+            &req.file_bytes,
+            &req.file_info.file_type,
+        ))
+    }
+}
+
 #[async_trait]
 impl GantryService for ScriptDocAnalyzerService {
     fn spec(&self) -> ServiceSpec {

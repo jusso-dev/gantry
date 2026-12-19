@@ -68,7 +68,7 @@ goblin = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
-lopdf = "0.48"
+lopdf = { version = "0.48", default-features = false, features = ["chrono-clock"] }
 quick-xml = "0.42"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
 

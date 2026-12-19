@@ -90,4 +90,16 @@ pub struct ServerConfig {
     /// Internal mode: execute a single sandboxed CDR task over stdin/stdout and exit.
     #[arg(long, hide = true, default_value_t = false)]
     pub cdr_worker: bool,
+
+    /// Internal mode: execute a single sandboxed untrusted-file parser task over stdin/stdout and exit.
+    #[arg(long, hide = true, default_value_t = false)]
+    pub parser_worker: bool,
+
+    /// Internal mode: verify kernel seccomp-bpf + rlimit worker lockdown and exit.
+    #[arg(long, hide = true, default_value_t = false)]
+    pub sandbox_selftest: bool,
+
+    /// Optional syscall probe to execute after locking down `--sandbox-selftest` (`open`, `socket`, `exec`).
+    #[arg(long, hide = true)]
+    pub sandbox_selftest_probe: Option<String>,
 }

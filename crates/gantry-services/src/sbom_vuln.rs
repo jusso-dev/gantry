@@ -2939,6 +2939,210 @@ impl VulnSbomService {
     }
 }
 
+impl VulnSbomService {
+    /// Execute offline SBOM extraction & vulnerability matching synchronously on the calling
+    /// thread using an already-loaded optional `OfflineVulnDb` (zero filesystem/network access;
+    /// safe to execute inside the `seccomp-bpf`-locked `--parser-worker`).
+    pub fn execute_offline_sync(
+        &self,
+        req: &ServiceRequest,
+        extra_db: Option<&OfflineVulnDb>,
+    ) -> anyhow::Result<ServiceOutput> {
+        let report = assess_bytes_sbom_vuln(
+            &req.file_bytes,
+            &req.file_info.file_type,
+            &req.file_name,
+            &req.sha256,
+            extra_db,
+        );
+        Ok(build_sbom_service_output(&report))
+    }
+
+    /// Build a `ServiceOutput` from a completed `SbomVulnReport` (shared between in-process
+    /// execution and sandboxed worker execution with optional parent-side OSV enrichment).
+    pub fn build_output_from_report(report: &SbomVulnReport) -> ServiceOutput {
+        build_sbom_service_output(report)
+    }
+
+    /// Merge online OSV vulnerability findings into an offline `SbomVulnReport` (respecting
+    /// `MAX_VULN_FINDINGS` and updating `highest_severity`).
+    pub fn merge_online_findings(report: &mut SbomVulnReport, online_hits: Vec<VulnFinding>) {
+        if online_hits.is_empty() {
+            return;
+        }
+        merge_findings(&mut report.vulnerabilities, online_hits);
+        if report.vulnerabilities.len() > MAX_VULN_FINDINGS {
+            report.vulnerabilities.truncate(MAX_VULN_FINDINGS);
+            report.truncated = true;
+        }
+        report.highest_severity = report.vulnerabilities.iter().map(|v| v.severity).max();
+    }
+}
+
+fn build_sbom_service_output(report: &SbomVulnReport) -> ServiceOutput {
+    let mut out = ResultBuilder::new();
+
+    // 1. Vulnerabilities section (if any matched)
+    if !report.vulnerabilities.is_empty() {
+        let rows: Vec<VulnTableRow> = report
+            .vulnerabilities
+            .iter()
+            .take(MAX_SECTION_ITEMS)
+            .map(|v| VulnTableRow {
+                advisory_id: v.advisory_id.clone(),
+                severity: v.severity.as_str().to_ascii_uppercase(),
+                ecosystem: v.ecosystem.clone(),
+                package: v.package.clone(),
+                installed_version: v.installed_version.clone(),
+                fixed_version: v
+                    .fixed_version
+                    .clone()
+                    .unwrap_or_else(|| "unspecified".to_string()),
+                source_path: v.source_path.clone(),
+                summary: v.summary.clone(),
+            })
+            .collect();
+
+        let mut sig_counts: BTreeMap<String, u32> = BTreeMap::new();
+        let mut cve_tags: Vec<String> = Vec::new();
+        let mut seen_cve_tags: HashSet<String> = HashSet::new();
+        let mut has_crit_high = false;
+        let mut has_med_low = false;
+
+        for v in &report.vulnerabilities {
+            if sig_counts.len() < MAX_SECTION_ITEMS || sig_counts.contains_key(&v.advisory_id) {
+                *sig_counts.entry(v.advisory_id.clone()).or_insert(0) += 1;
+            }
+            if cve_tags.len() < MAX_SECTION_ITEMS && seen_cve_tags.insert(v.advisory_id.clone()) {
+                cve_tags.push(v.advisory_id.clone());
+            }
+            match v.severity {
+                CveSeverity::Critical | CveSeverity::High => has_crit_high = true,
+                CveSeverity::Medium | CveSeverity::Low => has_med_low = true,
+                CveSeverity::Unknown => {}
+            }
+        }
+
+        let mut vuln_sec = SectionBuilder::new(format!(
+            "Known Vulnerabilities Detected ({})",
+            report.vulnerabilities.len()
+        ))
+        .table(&rows)
+        .tags("vuln.cve", cve_tags);
+
+        if has_crit_high {
+            vuln_sec = vuln_sec.heuristic(section_heuristic(
+                "VULN-1",
+                "File-Based Vulnerability: Critical/High CVE Detected",
+                700,
+                &["T1190"],
+                sig_counts,
+                format!(
+                    "{} vulnerability match(es); highest severity: {}",
+                    report.vulnerabilities.len(),
+                    report
+                        .highest_severity
+                        .map(|s| s.as_str())
+                        .unwrap_or("unknown")
+                ),
+            ));
+        } else if has_med_low {
+            vuln_sec = vuln_sec.heuristic(section_heuristic(
+                "VULN-2",
+                "File-Based Vulnerability: Medium/Low CVE Detected",
+                250,
+                &["T1190"],
+                sig_counts,
+                format!(
+                    "{} medium/low vulnerability match(es)",
+                    report.vulnerabilities.len()
+                ),
+            ));
+        }
+
+        out.add_section(vuln_sec);
+    }
+
+    // 2. SBOM components section + bounded supplementary CycloneDX 1.5 artifact
+    if !report.components.is_empty() {
+        let comp_rows: Vec<ComponentTableRow> = report
+            .components
+            .iter()
+            .take(MAX_SECTION_ITEMS)
+            .map(|c| ComponentTableRow {
+                ecosystem: c.ecosystem.clone(),
+                name: c.name.clone(),
+                version: c.version.clone(),
+                purl: c.purl.clone(),
+                supplier: c.supplier.clone().unwrap_or_default(),
+                source_path: c.source_path.clone(),
+            })
+            .collect();
+
+        let comp_tags: Vec<String> = report
+            .components
+            .iter()
+            .take(MAX_SECTION_ITEMS)
+            .map(|c| c.purl.clone())
+            .collect();
+
+        let sbom_sec = SectionBuilder::new(format!(
+            "Software Bill of Materials ({} components)",
+            report.components.len()
+        ))
+        .table(&comp_rows)
+        .tags("sbom.component", comp_tags)
+        .heuristic(section_heuristic(
+            "VULN-3",
+            "Software Bill of Materials (SBOM) Extracted",
+            0,
+            &[],
+            BTreeMap::new(),
+            format!(
+                "Extracted {} software component(s) into CycloneDX 1.5 SBOM",
+                report.components.len()
+            ),
+        ));
+
+        out.add_section(sbom_sec);
+
+        let cdx_bytes = serde_json::to_vec_pretty(&report.cyclonedx_json)
+            .ok()
+            .filter(|b| b.len() <= MAX_CYCLONEDX_BYTES)
+            .or_else(|| {
+                serde_json::to_vec(&report.cyclonedx_json)
+                    .ok()
+                    .filter(|b| b.len() <= MAX_CYCLONEDX_BYTES)
+            });
+        if let Some(bytes) = cdx_bytes {
+            out.add_supplementary(
+                "sbom.cdx.json",
+                bytes,
+                format!(
+                    "CycloneDX 1.5 SBOM ({} component(s))",
+                    report.components.len()
+                ),
+            );
+        }
+    }
+
+    // 3. Surface truncation / malformed-archive warnings explicitly
+    if report.truncated || !report.warnings.is_empty() {
+        let body = if report.warnings.is_empty() {
+            "SBOM inspection was truncated due to safety limits.".to_string()
+        } else {
+            report.warnings.join("\n")
+        };
+        out.add_section(
+            SectionBuilder::new("SBOM Inspection Truncated / Warnings")
+                .text(body)
+                .tag("file.behavior", "sbom_inspection_incomplete"),
+        );
+    }
+
+    out.build()
+}
+
 #[async_trait]
 impl GantryService for VulnSbomService {
     fn spec(&self) -> ServiceSpec {
@@ -3009,177 +3213,9 @@ impl GantryService for VulnSbomService {
 
         // Optional online OSV enrichment (strictly opt-in & TLP:RED blocked)
         let online_hits = query_osv_online(&report.components, &req.file_info.classification).await;
-        if !online_hits.is_empty() {
-            merge_findings(&mut report.vulnerabilities, online_hits);
-            if report.vulnerabilities.len() > MAX_VULN_FINDINGS {
-                report.vulnerabilities.truncate(MAX_VULN_FINDINGS);
-                report.truncated = true;
-            }
-            report.highest_severity = report.vulnerabilities.iter().map(|v| v.severity).max();
-        }
+        Self::merge_online_findings(&mut report, online_hits);
 
-        let mut out = ResultBuilder::new();
-
-        // 1. Vulnerabilities section (if any matched)
-        if !report.vulnerabilities.is_empty() {
-            let rows: Vec<VulnTableRow> = report
-                .vulnerabilities
-                .iter()
-                .take(MAX_SECTION_ITEMS)
-                .map(|v| VulnTableRow {
-                    advisory_id: v.advisory_id.clone(),
-                    severity: v.severity.as_str().to_ascii_uppercase(),
-                    ecosystem: v.ecosystem.clone(),
-                    package: v.package.clone(),
-                    installed_version: v.installed_version.clone(),
-                    fixed_version: v
-                        .fixed_version
-                        .clone()
-                        .unwrap_or_else(|| "unspecified".to_string()),
-                    source_path: v.source_path.clone(),
-                    summary: v.summary.clone(),
-                })
-                .collect();
-
-            let mut sig_counts: BTreeMap<String, u32> = BTreeMap::new();
-            let mut cve_tags: Vec<String> = Vec::new();
-            let mut seen_cve_tags: HashSet<String> = HashSet::new();
-            let mut has_crit_high = false;
-            let mut has_med_low = false;
-
-            for v in &report.vulnerabilities {
-                if sig_counts.len() < MAX_SECTION_ITEMS || sig_counts.contains_key(&v.advisory_id) {
-                    *sig_counts.entry(v.advisory_id.clone()).or_insert(0) += 1;
-                }
-                if cve_tags.len() < MAX_SECTION_ITEMS && seen_cve_tags.insert(v.advisory_id.clone())
-                {
-                    cve_tags.push(v.advisory_id.clone());
-                }
-                match v.severity {
-                    CveSeverity::Critical | CveSeverity::High => has_crit_high = true,
-                    CveSeverity::Medium | CveSeverity::Low => has_med_low = true,
-                    CveSeverity::Unknown => {}
-                }
-            }
-
-            let mut vuln_sec = SectionBuilder::new(format!(
-                "Known Vulnerabilities Detected ({})",
-                report.vulnerabilities.len()
-            ))
-            .table(&rows)
-            .tags("vuln.cve", cve_tags);
-
-            if has_crit_high {
-                vuln_sec = vuln_sec.heuristic(section_heuristic(
-                    "VULN-1",
-                    "File-Based Vulnerability: Critical/High CVE Detected",
-                    700,
-                    &["T1190"],
-                    sig_counts,
-                    format!(
-                        "{} vulnerability match(es); highest severity: {}",
-                        report.vulnerabilities.len(),
-                        report
-                            .highest_severity
-                            .map(|s| s.as_str())
-                            .unwrap_or("unknown")
-                    ),
-                ));
-            } else if has_med_low {
-                vuln_sec = vuln_sec.heuristic(section_heuristic(
-                    "VULN-2",
-                    "File-Based Vulnerability: Medium/Low CVE Detected",
-                    250,
-                    &["T1190"],
-                    sig_counts,
-                    format!(
-                        "{} medium/low vulnerability match(es)",
-                        report.vulnerabilities.len()
-                    ),
-                ));
-            }
-
-            out.add_section(vuln_sec);
-        }
-
-        // 2. SBOM components section + bounded supplementary CycloneDX 1.5 artifact
-        if !report.components.is_empty() {
-            let comp_rows: Vec<ComponentTableRow> = report
-                .components
-                .iter()
-                .take(MAX_SECTION_ITEMS)
-                .map(|c| ComponentTableRow {
-                    ecosystem: c.ecosystem.clone(),
-                    name: c.name.clone(),
-                    version: c.version.clone(),
-                    purl: c.purl.clone(),
-                    supplier: c.supplier.clone().unwrap_or_default(),
-                    source_path: c.source_path.clone(),
-                })
-                .collect();
-
-            let comp_tags: Vec<String> = report
-                .components
-                .iter()
-                .take(MAX_SECTION_ITEMS)
-                .map(|c| c.purl.clone())
-                .collect();
-
-            let sbom_sec = SectionBuilder::new(format!(
-                "Software Bill of Materials ({} components)",
-                report.components.len()
-            ))
-            .table(&comp_rows)
-            .tags("sbom.component", comp_tags)
-            .heuristic(section_heuristic(
-                "VULN-3",
-                "Software Bill of Materials (SBOM) Extracted",
-                0,
-                &[],
-                BTreeMap::new(),
-                format!(
-                    "Extracted {} software component(s) into CycloneDX 1.5 SBOM",
-                    report.components.len()
-                ),
-            ));
-
-            out.add_section(sbom_sec);
-
-            let cdx_bytes = serde_json::to_vec_pretty(&report.cyclonedx_json)
-                .ok()
-                .filter(|b| b.len() <= MAX_CYCLONEDX_BYTES)
-                .or_else(|| {
-                    serde_json::to_vec(&report.cyclonedx_json)
-                        .ok()
-                        .filter(|b| b.len() <= MAX_CYCLONEDX_BYTES)
-                });
-            if let Some(bytes) = cdx_bytes {
-                out.add_supplementary(
-                    "sbom.cdx.json",
-                    bytes,
-                    format!(
-                        "CycloneDX 1.5 SBOM ({} component(s))",
-                        report.components.len()
-                    ),
-                );
-            }
-        }
-
-        // 3. Surface truncation / malformed-archive warnings explicitly
-        if report.truncated || !report.warnings.is_empty() {
-            let body = if report.warnings.is_empty() {
-                "SBOM inspection was truncated due to safety limits.".to_string()
-            } else {
-                report.warnings.join("\n")
-            };
-            out.add_section(
-                SectionBuilder::new("SBOM Inspection Truncated / Warnings")
-                    .text(body)
-                    .tag("file.behavior", "sbom_inspection_incomplete"),
-            );
-        }
-
-        Ok(out.build())
+        Ok(build_sbom_service_output(&report))
     }
 }
 

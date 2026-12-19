@@ -1,19 +1,33 @@
-//! Out-of-process OS-resource-limited CDR worker isolation (`gantry --cdr-worker`).
+//! Out-of-process OS-resource-limited & Linux `seccomp-bpf`-locked worker isolation
+//! (`gantry --cdr-worker` and `gantry --parser-worker`).
 //!
-//! When `--cdr-sandbox` (`GANTRY_CDR_SANDBOX=true`) is enabled, untrusted document parsing and
-//! reconstruction runs inside a short-lived child process of the `gantry` binary with OS
-//! `setrlimit` caps (`RLIMIT_CORE=0`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, and `RLIMIT_AS` on Linux),
-//! a cleared environment, a bounded concurrency semaphore, streaming bounded stdout/stderr I/O,
-//! and a strict parent wall-clock timeout with `kill_on_drop(true)`. If the worker crashes, OOMs,
-//! exceeds output caps, or times out, the server fails closed (`CdrOutcome::Disallowed`) while
-//! remaining completely unaffected.
+//! When `--cdr-sandbox` (`GANTRY_CDR_SANDBOX=true`, enabled by default) is active, untrusted
+//! document/image/archive CDR reconstruction AND untrusted triage parsers (`Extract`,
+//! `BinaryInspector`, `ScriptDocAnalyzer`, `ProactiveDlp`, `VulnSbom`) run inside short-lived
+//! child processes of the `gantry` binary with:
+//! - cleared environment (zero inherited secrets),
+//! - OS `setrlimit` caps (`RLIMIT_CORE=0`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, Linux `RLIMIT_AS`),
+//! - Linux `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`, and strict `seccomp-bpf` zero-filesystem /
+//!   zero-network / zero-exec / W^X (`PROT_EXEC` denied) syscall lockdown,
+//! - bounded concurrency semaphore, bounded streaming stdout/stderr framing, and parent wall-clock
+//!   `kill_on_drop(true)`.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem};
+use async_trait::async_trait;
+use gantry_models::{
+    CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem, FileInfo, ServiceSpec,
+};
+use gantry_services::{
+    assess_bytes_sbom_vuln, query_osv_online, BinaryInspectorService, ExtractService,
+    GantryService, NoopListLookup, OfflineVulnDb, ProactiveDlpService, SbomVulnReport,
+    ScriptDocAnalyzerService, ServiceOutput, ServiceRequest, StaticSignatureProvider,
+    VulnSbomService,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -78,6 +92,7 @@ pub fn run_cdr_worker_stdio() -> anyhow::Result<()> {
     drop(stdin);
 
     apply_worker_rlimits(meta.policy.sys.timeout_secs)?;
+    crate::seccomp::apply_worker_seccomp()?;
 
     let effective_file_type = if meta.file_type.trim().is_empty() {
         identify_lightweight_file_type(&raw_bytes, &meta.filename)
@@ -600,4 +615,422 @@ fn build_sandbox_disallowed_report(
         archive_members: Vec::new(),
         archive_manifest: None,
     }
+}
+
+// ============================================================================
+// Isolated Untrusted-File Parser Worker (`gantry --parser-worker`)
+// ============================================================================
+
+const MAX_CONCURRENT_PARSER_WORKERS: usize = 8;
+
+static PARSER_WORKER_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn parser_worker_semaphore() -> &'static Arc<Semaphore> {
+    PARSER_WORKER_SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PARSER_WORKERS)))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ParserWorkerMeta {
+    service_name: String,
+    sid: String,
+    sha256: String,
+    file_name: String,
+    file_info: FileInfo,
+    depth: u32,
+    max_depth: u32,
+    deep_scan: bool,
+    service_params: BTreeMap<String, serde_json::Value>,
+    temp_data: BTreeMap<String, serde_json::Value>,
+    timeout_secs: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum ParserWorkerResponse {
+    ServiceOutput(ServiceOutput),
+    SbomReport(SbomVulnReport),
+}
+
+/// Entrypoint for `gantry --parser-worker`: reads a single framed parser request from `stdin`,
+/// applies OS resource limits and Linux `seccomp-bpf` lockdown, executes the requested untrusted
+/// parser service synchronously on a single thread, writes the framed response to `stdout`, and
+/// exits cleanly.
+pub fn run_parser_worker_stdio() -> anyhow::Result<()> {
+    let mut stdin = std::io::stdin().lock();
+
+    let mut meta_len_buf = [0u8; 4];
+    stdin.read_exact(&mut meta_len_buf)?;
+    let meta_len = u32::from_be_bytes(meta_len_buf) as usize;
+    if meta_len == 0 || meta_len > MAX_SANDBOX_META_BYTES {
+        anyhow::bail!("invalid parser worker metadata length: {meta_len}");
+    }
+    let mut meta_buf = vec![0u8; meta_len];
+    stdin.read_exact(&mut meta_buf)?;
+    let meta: ParserWorkerMeta = serde_json::from_slice(&meta_buf)?;
+
+    let mut raw_len_buf = [0u8; 4];
+    stdin.read_exact(&mut raw_len_buf)?;
+    let raw_len = u32::from_be_bytes(raw_len_buf) as usize;
+    if raw_len > MAX_SANDBOX_PAYLOAD_BYTES {
+        anyhow::bail!("parser worker payload exceeds maximum size: {raw_len}");
+    }
+    let mut raw_bytes = vec![0u8; raw_len];
+    stdin.read_exact(&mut raw_bytes)?;
+    drop(stdin);
+
+    // Preload optional offline vulnerability DB BEFORE installing zero-filesystem seccomp.
+    let offline_vuln_db = if meta.service_name == "VulnSbom" {
+        OfflineVulnDb::load_from_env_bundle()
+    } else {
+        None
+    };
+
+    apply_worker_rlimits(meta.timeout_secs.clamp(5, 300))?;
+    crate::seccomp::apply_worker_seccomp()?;
+
+    let req = ServiceRequest {
+        sid: meta.sid,
+        sha256: meta.sha256,
+        file_name: meta.file_name,
+        file_bytes: Arc::new(raw_bytes),
+        file_info: meta.file_info,
+        depth: meta.depth,
+        max_depth: meta.max_depth,
+        deep_scan: meta.deep_scan,
+        service_params: meta.service_params,
+        temp_data: meta.temp_data,
+        lists: Arc::new(NoopListLookup),
+        signatures: Arc::new(StaticSignatureProvider::default()),
+    };
+
+    let response = match meta.service_name.as_str() {
+        "Extract" => ParserWorkerResponse::ServiceOutput(ExtractService::new().execute_sync(&req)?),
+        "BinaryInspector" => {
+            ParserWorkerResponse::ServiceOutput(BinaryInspectorService::new().execute_sync(&req)?)
+        }
+        "ScriptDocAnalyzer" => {
+            ParserWorkerResponse::ServiceOutput(ScriptDocAnalyzerService::new().execute_sync(&req)?)
+        }
+        "ProactiveDlp" => {
+            ParserWorkerResponse::ServiceOutput(ProactiveDlpService::new().execute_sync(&req)?)
+        }
+        "VulnSbom" => {
+            let report = assess_bytes_sbom_vuln(
+                &req.file_bytes,
+                &req.file_info.file_type,
+                &req.file_name,
+                &req.sha256,
+                offline_vuln_db.as_ref(),
+            );
+            ParserWorkerResponse::SbomReport(report)
+        }
+        other => anyhow::bail!("unsupported sandboxed parser service: '{other}'"),
+    };
+
+    let resp_json = serde_json::to_vec(&response)?;
+    if resp_json.len() > MAX_SANDBOX_PAYLOAD_BYTES {
+        anyhow::bail!(
+            "parser worker output exceeds maximum size: {} bytes",
+            resp_json.len()
+        );
+    }
+
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&(resp_json.len() as u32).to_be_bytes())?;
+    stdout.write_all(&resp_json)?;
+    stdout.flush()?;
+    Ok(())
+}
+
+async fn read_bounded_parser_stdout(
+    mut stdout: tokio::process::ChildStdout,
+) -> Result<ParserWorkerResponse, StdoutReadError> {
+    let mut len_buf = [0u8; 4];
+    stdout.read_exact(&mut len_buf).await.map_err(|e| {
+        StdoutReadError::EofOrIo(format!("failed reading parser output length: {e}"))
+    })?;
+    let resp_len = u32::from_be_bytes(len_buf) as usize;
+    if resp_len == 0 || resp_len > MAX_SANDBOX_PAYLOAD_BYTES {
+        return Err(StdoutReadError::CapExceeded(format!(
+            "invalid parser output frame length: {resp_len} (max {MAX_SANDBOX_PAYLOAD_BYTES})"
+        )));
+    }
+    let mut buf = vec![0u8; resp_len];
+    stdout.read_exact(&mut buf).await.map_err(|e| {
+        StdoutReadError::EofOrIo(format!("failed reading parser output frame: {e}"))
+    })?;
+    let parsed: ParserWorkerResponse = serde_json::from_slice(&buf)
+        .map_err(|e| StdoutReadError::Protocol(format!("malformed parser output JSON: {e}")))?;
+
+    let mut trailing = [0u8; 1];
+    match stdout.read(&mut trailing).await {
+        Ok(0) => Ok(parsed),
+        Ok(_) => Err(StdoutReadError::CapExceeded(
+            "parser worker emitted unexpected trailing bytes on stdout".to_string(),
+        )),
+        Err(e) => Err(StdoutReadError::EofOrIo(format!(
+            "failed verifying parser stdout EOF: {e}"
+        ))),
+    }
+}
+
+async fn run_parser_in_sandbox(
+    service_name: &str,
+    timeout_secs: u64,
+    req: &ServiceRequest,
+) -> anyhow::Result<ParserWorkerResponse> {
+    let timeout_secs = timeout_secs.clamp(5, 300);
+    let acquire_budget = Duration::from_secs(timeout_secs.min(10));
+    let _permit = tokio::time::timeout(
+        acquire_budget,
+        parser_worker_semaphore().clone().acquire_owned(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("isolated parser worker pool saturated for '{service_name}'"))?
+    .map_err(|_| anyhow::anyhow!("isolated parser worker semaphore closed"))?;
+
+    let exe = std::env::current_exe()?;
+    let meta = ParserWorkerMeta {
+        service_name: service_name.to_string(),
+        sid: req.sid.clone(),
+        sha256: req.sha256.clone(),
+        file_name: req.file_name.clone(),
+        file_info: req.file_info.clone(),
+        depth: req.depth,
+        max_depth: req.max_depth,
+        deep_scan: req.deep_scan,
+        service_params: req.service_params.clone(),
+        temp_data: req.temp_data.clone(),
+        timeout_secs,
+    };
+    let meta_json = serde_json::to_vec(&meta)?;
+
+    let mut cmd = tokio::process::Command::new(exe);
+    cmd.arg("--parser-worker").env_clear();
+    let mut allowed_env: Vec<&str> = vec!["PATH", "RUST_LOG"];
+    if service_name == "VulnSbom" {
+        allowed_env.push("GANTRY_VULN_DB_PATH");
+    }
+    for var in allowed_env {
+        if let Ok(val) = std::env::var(var) {
+            cmd.env(var, val);
+        }
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    let stdin_opt = child.stdin.take();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("failed to capture parser worker stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("failed to capture parser worker stderr"))?;
+
+    let file_bytes = Arc::clone(&req.file_bytes);
+    let wait_budget = Duration::from_secs(timeout_secs.saturating_add(2));
+    let run_res = tokio::time::timeout(wait_budget, async {
+        let stdin_fut = async {
+            if let Some(mut stdin) = stdin_opt {
+                let meta_len_bytes = (meta_json.len() as u32).to_be_bytes();
+                let raw_len_bytes = (file_bytes.len() as u32).to_be_bytes();
+                let write_res = async {
+                    stdin.write_all(&meta_len_bytes).await?;
+                    stdin.write_all(&meta_json).await?;
+                    stdin.write_all(&raw_len_bytes).await?;
+                    stdin.write_all(&file_bytes).await?;
+                    stdin.shutdown().await
+                }
+                .await;
+                if let Err(err) = write_res {
+                    warn!(service = %service_name, error = %err, "isolated parser worker stdin write failed");
+                }
+            }
+        };
+
+        let mut stdin_fut = std::pin::pin!(stdin_fut);
+        let mut stdout_fut = std::pin::pin!(read_bounded_parser_stdout(stdout));
+        let mut stderr_fut = std::pin::pin!(read_bounded_stderr(stderr));
+
+        type ParserStdoutResult = Result<ParserWorkerResponse, StdoutReadError>;
+        let mut stdin_done = false;
+        let mut stdout_res: Option<ParserStdoutResult> = None;
+        let mut stderr_res: Option<Result<Vec<u8>, Vec<u8>>> = None;
+
+        while stdout_res.is_none() || stderr_res.is_none() {
+            tokio::select! {
+                _ = &mut stdin_fut, if !stdin_done => {
+                    stdin_done = true;
+                }
+                res = &mut stdout_fut, if stdout_res.is_none() => {
+                    match res {
+                        Err(StdoutReadError::CapExceeded(msg)) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return Err(anyhow::anyhow!(
+                                "isolated parser worker '{}' exceeded output cap: {msg}",
+                                service_name
+                            ));
+                        }
+                        other => stdout_res = Some(other),
+                    }
+                }
+                res = &mut stderr_fut, if stderr_res.is_none() => {
+                    match res {
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return Err(anyhow::anyhow!(
+                                "isolated parser worker '{}' exceeded stderr cap",
+                                service_name
+                            ));
+                        }
+                        ok => stderr_res = Some(ok),
+                    }
+                }
+            }
+        }
+
+        let status = child.wait().await?;
+        let stdout_parsed = stdout_res.expect("stdout_res populated");
+        let stderr_bytes = stderr_res
+            .expect("stderr_res populated")
+            .unwrap_or_else(|b| b);
+        Ok((status, stdout_parsed, stderr_bytes))
+    })
+    .await;
+
+    let (status, stdout_parsed, stderr_bytes) = match run_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            anyhow::bail!(
+                "isolated parser worker '{}' timed out after {}s and was killed",
+                service_name,
+                timeout_secs
+            );
+        }
+    };
+
+    if !status.success() {
+        let stderr_preview = String::from_utf8_lossy(&stderr_bytes)
+            .chars()
+            .take(256)
+            .collect::<String>();
+        anyhow::bail!(
+            "isolated parser worker '{}' exited abnormally ({status}){}",
+            service_name,
+            if stderr_preview.is_empty() {
+                String::new()
+            } else {
+                format!(": {stderr_preview}")
+            }
+        );
+    }
+
+    stdout_parsed.map_err(|e| {
+        anyhow::anyhow!(
+            "isolated parser worker '{}' produced malformed output: {}",
+            service_name,
+            e.into_message()
+        )
+    })
+}
+
+/// Generic `GantryService` wrapper executing an untrusted-file parser inside the isolated,
+/// `seccomp-bpf`-locked `gantry --parser-worker` child process.
+pub struct SandboxedParserService<S: GantryService> {
+    inner: S,
+}
+
+impl<S: GantryService> SandboxedParserService<S> {
+    pub fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl<S: GantryService> GantryService for SandboxedParserService<S> {
+    fn spec(&self) -> ServiceSpec {
+        self.inner.spec()
+    }
+
+    async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
+        if req.file_bytes.is_empty() {
+            return Ok(ServiceOutput::default());
+        }
+        let spec = self.inner.spec();
+        match run_parser_in_sandbox(&spec.name, spec.timeout, req).await? {
+            ParserWorkerResponse::ServiceOutput(out) => Ok(out),
+            ParserWorkerResponse::SbomReport(mut report) => {
+                // Optional online OSV enrichment runs in the parent process (outside seccomp)
+                // while respecting the strict TLP:RED / PROTECTED+ outbound guardrail.
+                let online_hits =
+                    query_osv_online(&report.components, &req.file_info.classification).await;
+                VulnSbomService::merge_online_findings(&mut report, online_hits);
+                Ok(VulnSbomService::build_output_from_report(&report))
+            }
+        }
+    }
+}
+
+/// Run a self-test of the kernel sandbox (`setrlimit` + Linux `seccomp-bpf`), verifying that
+/// pure-Rust CDR executes cleanly under the active filter and optionally attempting a forbidden
+/// syscall (`open`, `socket`, `exec`) to verify kernel termination (`SIGSYS`).
+pub fn run_sandbox_selftest(probe: Option<&str>) -> anyhow::Result<()> {
+    apply_worker_rlimits(10)?;
+    crate::seccomp::apply_worker_seccomp()?;
+
+    let sample = b"<html><body><p>ok</p><script>alert(1)</script></body></html>";
+    let (rep, out) = gantry_services::cdr::protect_bytes(
+        sample,
+        "code/html",
+        "selftest.html",
+        &CdrPolicy::preset_default(),
+    );
+    if rep.outcome != CdrOutcome::Sanitised || out.is_none() {
+        anyhow::bail!(
+            "sandbox selftest CDR check failed: outcome={:?}",
+            rep.outcome
+        );
+    }
+
+    if let Some(p) = probe {
+        match p.trim().to_ascii_lowercase().as_str() {
+            "open" => {
+                let _ = std::fs::File::open("/etc/passwd");
+                anyhow::bail!("probe 'open' was NOT killed by seccomp");
+            }
+            "socket" => {
+                let _ = std::net::TcpStream::connect("127.0.0.1:1");
+                anyhow::bail!("probe 'socket' was NOT killed by seccomp");
+            }
+            "exec" => {
+                let _ = std::process::Command::new("/bin/true").status();
+                anyhow::bail!("probe 'exec' was NOT killed by seccomp");
+            }
+            other => anyhow::bail!(
+                "unknown sandbox selftest probe '{other}' (expected open|socket|exec)"
+            ),
+        }
+    }
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "status": "ok",
+            "seccomp_supported": crate::seccomp::is_seccomp_supported(),
+            "sandbox_mode": crate::seccomp::seccomp_mode_label(true),
+            "cdr_outcome": rep.outcome,
+        })
+    );
+    Ok(())
 }

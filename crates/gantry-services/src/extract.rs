@@ -798,6 +798,26 @@ fn looks_like_script_payload(s: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+impl ExtractService {
+    /// Execute extraction synchronously on the calling thread (used by the seccomp-isolated
+    /// `--parser-worker` subprocess without spawning a Tokio thread pool).
+    pub fn execute_sync(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
+        if req.file_bytes.is_empty() {
+            return Ok(ServiceOutput::default());
+        }
+        let params = ExtractParams {
+            file_name: req.file_name.clone(),
+            file_type: req.file_info.file_type.clone(),
+            max_extracted: req
+                .param_usize("max_extracted", DEFAULT_MAX_EXTRACTED)
+                .clamp(1, 200),
+            can_extract_more: req.can_extract_more(),
+            passwords: collect_passwords(req),
+        };
+        Ok(run_extract_blocking(&req.file_bytes, &params))
+    }
+}
+
 #[async_trait]
 impl GantryService for ExtractService {
     fn spec(&self) -> ServiceSpec {

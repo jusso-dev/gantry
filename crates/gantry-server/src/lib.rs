@@ -6,6 +6,7 @@ pub mod error;
 pub mod icap;
 pub mod response;
 pub mod routes;
+pub mod seccomp;
 pub mod state;
 pub mod static_files;
 
