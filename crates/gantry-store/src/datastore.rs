@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::crypto::{is_encrypted_string, AtRestCipher};
 use crate::error::{StoreError, StoreResult};
 use crate::query::{
     compile_ast, compile_sort, parse_query, FieldDef, FieldType, QueryAst, SqlValue, TableSchema,
@@ -204,6 +205,18 @@ pub struct AuditLogEntry {
 /// Persisted SIEM sink configuration record stored in `siem_sinks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiemSinkRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub config_json: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Persisted Threat Intelligence Platform (OpenCTI / MISP / TAXII 2.1) connector record
+/// stored in `tip_connectors` with `config_json` encrypted at rest when `AtRestCipher` is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TipConnectorRow {
     pub id: String,
     pub name: String,
     pub kind: String,
@@ -1045,15 +1058,39 @@ fn generate_session_token() -> String {
 // Datastore Implementation
 // ============================================================================
 
+/// Persisted SIEM dead-letter queue entry for zero-data-loss replay after collector outages.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiemDlqEntry {
+    pub id: i64,
+    pub sink_id: String,
+    pub event_id: String,
+    pub event_type: String,
+    pub event_json: String,
+    pub attempts: u32,
+    pub last_error: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Pooled SQLite datastore for all Gantry collections, tree edges, sessions, and search.
 pub struct Datastore {
     pool: Pool<SqliteConnectionManager>,
+    cipher: Option<AtRestCipher>,
 }
 
 impl Datastore {
     /// Open (or create) a file-backed SQLite database in WAL mode with `busy_timeout = 5000ms`
     /// and `foreign_keys = ON`, running idempotent schema migrations.
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
+        Self::open_with_cipher(path, None)
+    }
+
+    /// Open (or create) a file-backed SQLite database with optional AES-256-GCM at-rest
+    /// encryption for sensitive credential columns (`user_mfa`, `siem_sinks`, `sso_providers`).
+    pub fn open_with_cipher(
+        path: impl AsRef<Path>,
+        cipher: Option<AtRestCipher>,
+    ) -> StoreResult<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1075,10 +1112,41 @@ impl Datastore {
             .connection_timeout(Duration::from_secs(10))
             .build(manager)?;
         restrict_sqlite_files_0600(path);
-        let store = Self { pool };
+        let store = Self { pool, cipher };
         store.run_migrations()?;
         restrict_sqlite_files_0600(path);
         Ok(store)
+    }
+
+    /// Returns `true` when application-level AES-256-GCM encryption at rest is enabled.
+    pub fn is_encrypted(&self) -> bool {
+        self.cipher.is_some()
+    }
+
+    /// Returns the active at-rest encryption key fingerprint if enabled.
+    pub fn encryption_key_id(&self) -> Option<&str> {
+        self.cipher.as_ref().map(AtRestCipher::key_id)
+    }
+
+    fn encrypt_secret_col(&self, aad: &str, plaintext: &str) -> StoreResult<String> {
+        if let Some(ref cipher) = self.cipher {
+            cipher.encrypt_string(aad, plaintext)
+        } else {
+            Ok(plaintext.to_string())
+        }
+    }
+
+    fn decrypt_secret_col(&self, aad: &str, stored: &str) -> StoreResult<String> {
+        if is_encrypted_string(stored) {
+            let Some(ref cipher) = self.cipher else {
+                return Err(StoreError::Crypto(format!(
+                    "encrypted secret column ({aad}) cannot be read without master key"
+                )));
+            };
+            cipher.decrypt_string(aad, stored)
+        } else {
+            Ok(stored.to_string())
+        }
     }
 
     /// Open an in-memory SQLite database (pool size 1 so all queries share the same DB).
@@ -1093,7 +1161,7 @@ impl Datastore {
             .max_size(1)
             .connection_timeout(Duration::from_secs(10))
             .build(manager)?;
-        let store = Self { pool };
+        let store = Self { pool, cipher: None };
         store.run_migrations()?;
         Ok(store)
     }
@@ -1120,7 +1188,7 @@ impl Datastore {
             .max_size(4)
             .connection_timeout(std::time::Duration::from_secs(10))
             .build(manager)?;
-        Ok(Self { pool })
+        Ok(Self { pool, cipher: None })
     }
 
     fn conn(&self) -> StoreResult<PooledConnection<SqliteConnectionManager>> {
@@ -4780,6 +4848,37 @@ impl Datastore {
         Ok(changed == 1)
     }
 
+    /// Compare-and-swap conditional update on a quarantined transfer checking both `status` and
+    /// `updated_at` inside an IMMEDIATE transaction so concurrent multi-approver quorum votes
+    /// never overwrite each other.
+    pub fn transition_quarantine_item_cas(
+        &self,
+        id: &str,
+        expected_status: gantry_models::QuarantineStatus,
+        expected_updated_at: DateTime<Utc>,
+        updated: &TransferQuarantineItem,
+    ) -> StoreResult<bool> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let data = serde_json::to_string(updated)?;
+        let changed = tx.execute(
+            "UPDATE transfer_quarantine
+             SET status = ?1, expires_at = ?2, updated_at = ?3, data = ?4
+             WHERE id = ?5 AND status = ?6 AND updated_at = ?7",
+            params![
+                updated.status.as_str(),
+                updated.expires_at.map(fmt_dt),
+                fmt_dt(updated.updated_at),
+                data,
+                id,
+                expected_status.as_str(),
+                fmt_dt(expected_updated_at),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     pub fn expire_quarantine_items(&self) -> StoreResult<u64> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -5526,11 +5625,13 @@ impl Datastore {
             )
             .optional()?;
         row.map(|(u, secret, enabled, enrolled, last_step, hashes_json)| {
+            let aad = format!("user_mfa:{u}");
+            let decrypted_secret = self.decrypt_secret_col(&aad, &secret)?;
             let recovery_hashes: Vec<String> =
                 serde_json::from_str(&hashes_json).unwrap_or_default();
             Ok(UserMfaRecord {
                 username: u,
-                secret_b32: secret,
+                secret_b32: decrypted_secret,
                 enabled: enabled != 0,
                 enrolled_at: enrolled.map(|s| parse_dt(&s)).transpose()?,
                 last_used_step: last_step.map(|v| v as u64),
@@ -5543,6 +5644,8 @@ impl Datastore {
     pub fn put_user_mfa(&self, rec: &UserMfaRecord) -> StoreResult<()> {
         let conn = self.conn()?;
         let hashes_json = serde_json::to_string(&rec.recovery_hashes)?;
+        let aad = format!("user_mfa:{}", rec.username);
+        let stored_secret = self.encrypt_secret_col(&aad, &rec.secret_b32)?;
         conn.execute(
             "INSERT INTO user_mfa (username, secret_b32, enabled, enrolled_at, last_used_step, recovery_hashes_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -5554,7 +5657,7 @@ impl Datastore {
                 recovery_hashes_json = excluded.recovery_hashes_json",
             params![
                 rec.username,
-                rec.secret_b32,
+                stored_secret,
                 if rec.enabled { 1i64 } else { 0i64 },
                 rec.enrolled_at.map(fmt_dt),
                 rec.last_used_step.map(|v| v as i64),
@@ -5590,6 +5693,8 @@ impl Datastore {
             return Ok(false);
         }
         let hashes_json = serde_json::to_string(&rec.recovery_hashes)?;
+        let aad = format!("user_mfa:{}", rec.username);
+        let stored_secret = self.encrypt_secret_col(&aad, &rec.secret_b32)?;
         tx.execute(
             "INSERT INTO user_mfa (username, secret_b32, enabled, enrolled_at, last_used_step, recovery_hashes_json)
              VALUES (?1, ?2, 0, ?3, ?4, ?5)
@@ -5602,7 +5707,7 @@ impl Datastore {
              WHERE user_mfa.enabled = 0",
             params![
                 rec.username,
-                rec.secret_b32,
+                stored_secret,
                 rec.enrolled_at.map(fmt_dt),
                 rec.last_used_step.map(|v| v as i64),
                 hashes_json,
@@ -5657,10 +5762,12 @@ impl Datastore {
             return Ok(None);
         }
         tx.commit()?;
+        let aad = format!("user_mfa:{u}");
+        let decrypted_secret = self.decrypt_secret_col(&aad, &secret)?;
         let recovery_hashes: Vec<String> = serde_json::from_str(&hashes_json).unwrap_or_default();
         Ok(Some(UserMfaRecord {
             username: u,
-            secret_b32: secret,
+            secret_b32: decrypted_secret,
             enabled: true,
             enrolled_at: Some(now),
             last_used_step: u64::try_from(step).ok(),
@@ -5752,11 +5859,14 @@ impl Datastore {
 
     pub fn list_sso_providers(&self) -> StoreResult<Vec<SsoProviderConfig>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT data FROM sso_providers ORDER BY name ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut stmt = conn.prepare("SELECT id, data FROM sso_providers ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(serde_json::from_str(&r?)?);
+            let (id, raw) = r?;
+            let aad = format!("sso_provider:{id}");
+            let plain = self.decrypt_secret_col(&aad, &raw)?;
+            out.push(serde_json::from_str(&plain)?);
         }
         Ok(out)
     }
@@ -5770,13 +5880,20 @@ impl Datastore {
                 |r| r.get(0),
             )
             .optional()?;
-        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+        data.map(|d| {
+            let aad = format!("sso_provider:{id}");
+            let plain = self.decrypt_secret_col(&aad, &d)?;
+            Ok(serde_json::from_str(&plain)?)
+        })
+        .transpose()
     }
 
     pub fn put_sso_provider(&self, provider: &SsoProviderConfig) -> StoreResult<()> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let data = serde_json::to_string(provider)?;
+        let data_plain = serde_json::to_string(provider)?;
+        let aad = format!("sso_provider:{}", provider.id);
+        let data = self.encrypt_secret_col(&aad, &data_plain)?;
         tx.execute(
             "INSERT INTO sso_providers (id, name, enabled, updated_at, data)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -6308,7 +6425,9 @@ impl Datastore {
         })?;
         let mut out = Vec::new();
         for item in mapped {
-            let (id, name, kind, enabled, config_json, updated_s) = item?;
+            let (id, name, kind, enabled, raw_config_json, updated_s) = item?;
+            let aad = format!("siem_sink:{id}");
+            let config_json = self.decrypt_secret_col(&aad, &raw_config_json)?;
             out.push(SiemSinkRow {
                 id,
                 name,
@@ -6321,7 +6440,8 @@ impl Datastore {
         Ok(out)
     }
 
-    /// Upsert a SIEM sink configuration row in SQLite.
+    /// Upsert a SIEM sink configuration row in SQLite (encrypting `config_json` when at-rest
+    /// encryption is enabled).
     pub fn put_siem_sink(&self, row: &SiemSinkRow) -> StoreResult<()> {
         let trimmed = row.id.trim();
         if trimmed.is_empty() {
@@ -6329,6 +6449,8 @@ impl Datastore {
                 "SIEM sink id must not be empty".to_string(),
             ));
         }
+        let aad = format!("siem_sink:{trimmed}");
+        let stored_config = self.encrypt_secret_col(&aad, &row.config_json)?;
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO siem_sinks (id, name, kind, enabled, config_json, updated_at)
@@ -6344,17 +6466,274 @@ impl Datastore {
                 row.name,
                 row.kind,
                 if row.enabled { 1i64 } else { 0i64 },
-                row.config_json,
+                stored_config,
                 fmt_dt(row.updated_at),
             ],
         )?;
         Ok(())
     }
 
+    /// Persist a dead-lettered SIEM event into SQLite (`siem_dlq`) with a bounded 5,000-row cap
+    /// so SIEM telemetry is never silently lost across collector outages or restarts.
+    pub fn enqueue_siem_dlq(
+        &self,
+        sink_id: &str,
+        event_id: &str,
+        event_type: &str,
+        event_json: &str,
+        last_error: &str,
+    ) -> StoreResult<i64> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = fmt_dt(Utc::now());
+        tx.execute(
+            "INSERT INTO siem_dlq (sink_id, event_id, event_type, event_json, attempts, last_error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?6)",
+            params![sink_id, event_id, event_type, event_json, last_error, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        // Enforce bounded retention (max 5,000 DLQ entries) by pruning oldest rows.
+        tx.execute(
+            "DELETE FROM siem_dlq WHERE id IN (
+                SELECT id FROM siem_dlq ORDER BY id DESC LIMIT -1 OFFSET 5000
+             )",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// List dead-lettered SIEM events for a sink (oldest first for ordered replay).
+    pub fn list_siem_dlq(&self, sink_id: &str, limit: usize) -> StoreResult<Vec<SiemDlqEntry>> {
+        let conn = self.conn()?;
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, sink_id, event_id, event_type, event_json, attempts, last_error, created_at, updated_at
+             FROM siem_dlq
+             WHERE sink_id = ?1
+             ORDER BY id ASC
+             LIMIT ?2",
+        )?;
+        let mapped = stmt.query_map(params![sink_id, cap], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for item in mapped {
+            let (id, sid, eid, etype, ejson, attempts, err, created_s, updated_s) = item?;
+            out.push(SiemDlqEntry {
+                id,
+                sink_id: sid,
+                event_id: eid,
+                event_type: etype,
+                event_json: ejson,
+                attempts: attempts.max(0) as u32,
+                last_error: err,
+                created_at: parse_dt(&created_s)?,
+                updated_at: parse_dt(&updated_s)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Count dead-lettered SIEM events waiting in SQLite for `sink_id`.
+    pub fn count_siem_dlq(&self, sink_id: &str) -> StoreResult<u64> {
+        let conn = self.conn()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM siem_dlq WHERE sink_id = ?1",
+            params![sink_id],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// Delete a successfully replayed SIEM DLQ entry by row `id`.
+    pub fn delete_siem_dlq(&self, id: i64) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM siem_dlq WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Increment attempt counter and update error message on a failed SIEM DLQ replay.
+    pub fn record_siem_dlq_failure(&self, id: i64, last_error: &str) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE siem_dlq SET attempts = attempts + 1, last_error = ?1, updated_at = ?2 WHERE id = ?3",
+            params![last_error, fmt_dt(Utc::now()), id],
+        )?;
+        Ok(())
+    }
+
+    /// Startup crash recovery: transition any in-flight `submitted` submissions left stranded by
+    /// an abrupt process termination into `error` state so operators never see infinite pending
+    /// scans after restart.
+    pub fn recover_stranded_submissions(&self) -> StoreResult<u64> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let rows: Vec<(String, String)> = {
+            let mut stmt =
+                tx.prepare("SELECT sid, data FROM submissions WHERE state = 'submitted'")?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut v = Vec::new();
+            for item in mapped {
+                v.push(item?);
+            }
+            v
+        };
+        let now = Utc::now();
+        let mut recovered = 0u64;
+        for (sid, raw_json) in rows {
+            if let Ok(mut sub) = serde_json::from_str::<Submission>(&raw_json) {
+                sub.state = gantry_models::SubmissionState::Error;
+                sub.times.completed = Some(now);
+                sub.error_count = sub.error_count.saturating_add(1);
+                sub.metadata.insert(
+                    "crash_recovery".to_string(),
+                    "Interrupted by server restart; fail-closed into error state".to_string(),
+                );
+                let updated_json = serde_json::to_string(&sub)?;
+                tx.execute(
+                    "UPDATE submissions SET state = 'error', completed = ?1, data = ?2 WHERE sid = ?3",
+                    params![fmt_dt(now), updated_json, sid],
+                )?;
+                recovered += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(recovered)
+    }
+
     /// Delete a persisted SIEM sink row by `id`.
     pub fn delete_siem_sink(&self, id: &str) -> StoreResult<bool> {
         let conn = self.conn()?;
         let deleted = conn.execute("DELETE FROM siem_sinks WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    // ------------------------------------------------------------------------
+    // Persisted Threat Intelligence Platform (TIP) Connectors
+    // ------------------------------------------------------------------------
+
+    /// Load all persisted TIP connectors (OpenCTI / MISP / TAXII 2.1) ordered by `id`.
+    pub fn list_tip_connectors(&self) -> StoreResult<Vec<TipConnectorRow>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, enabled, config_json, updated_at
+             FROM tip_connectors
+             ORDER BY id ASC",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in mapped {
+            let (id, name, kind, enabled, raw_config_json, updated_s) = row?;
+            let aad = format!("tip_connector:{id}");
+            let config_json = self.decrypt_secret_col(&aad, &raw_config_json)?;
+            out.push(TipConnectorRow {
+                id,
+                name,
+                kind,
+                enabled,
+                config_json,
+                updated_at: parse_dt(&updated_s)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Fetch a single persisted TIP connector by `id`.
+    pub fn get_tip_connector(&self, id: &str) -> StoreResult<Option<TipConnectorRow>> {
+        let trimmed = id.trim();
+        let conn = self.conn()?;
+        let row: Option<(String, String, String, bool, String, String)> = conn
+            .query_row(
+                "SELECT id, name, kind, enabled, config_json, updated_at
+                 FROM tip_connectors
+                 WHERE id = ?1",
+                params![trimmed],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((id, name, kind, enabled, raw_config_json, updated_s)) => {
+                let aad = format!("tip_connector:{id}");
+                let config_json = self.decrypt_secret_col(&aad, &raw_config_json)?;
+                Ok(Some(TipConnectorRow {
+                    id,
+                    name,
+                    kind,
+                    enabled,
+                    config_json,
+                    updated_at: parse_dt(&updated_s)?,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Upsert a TIP connector row in SQLite (encrypting `config_json` when at-rest encryption is enabled).
+    pub fn put_tip_connector(&self, row: &TipConnectorRow) -> StoreResult<()> {
+        let trimmed = row.id.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidKey(
+                "TIP connector id must not be empty".to_string(),
+            ));
+        }
+        let aad = format!("tip_connector:{trimmed}");
+        let stored_config = self.encrypt_secret_col(&aad, &row.config_json)?;
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO tip_connectors (id, name, kind, enabled, config_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                kind = excluded.kind,
+                enabled = excluded.enabled,
+                config_json = excluded.config_json,
+                updated_at = excluded.updated_at",
+            params![
+                trimmed,
+                row.name,
+                row.kind,
+                if row.enabled { 1i64 } else { 0i64 },
+                stored_config,
+                fmt_dt(row.updated_at),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a persisted TIP connector row by `id`.
+    pub fn delete_tip_connector(&self, id: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM tip_connectors WHERE id = ?1", params![id])?;
         Ok(deleted > 0)
     }
 
@@ -8245,5 +8624,27 @@ CREATE TABLE IF NOT EXISTS system_meta (
 CREATE TABLE IF NOT EXISTS deleted_usernames (
     username TEXT PRIMARY KEY,
     deleted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS siem_dlq (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sink_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    last_error TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_siem_dlq_sink_id ON siem_dlq(sink_id, id);
+
+CREATE TABLE IF NOT EXISTS tip_connectors (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    config_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 "#;

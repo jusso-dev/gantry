@@ -30,18 +30,61 @@ const MAX_MULTIPART_PART_HEADER_BYTES: usize = 16 * 1024;
 const MAX_PLAIN_FORM_FIELD_BYTES: usize = 4 * 1024;
 
 /// Atomic runtime counters for the built-in RFC 3507 ICAP server.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct IcapMetrics {
     pub requests_total: AtomicU64,
     pub clean_count: AtomicU64,
     pub sanitised_count: AtomicU64,
     pub disallowed_count: AtomicU64,
     pub errors_count: AtomicU64,
+    sinks: std::sync::RwLock<Option<Arc<gantry_core::SinkManager>>>,
+}
+
+impl std::fmt::Debug for IcapMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcapMetrics")
+            .field(
+                "requests_total",
+                &self.requests_total.load(Ordering::Relaxed),
+            )
+            .field("clean_count", &self.clean_count.load(Ordering::Relaxed))
+            .field(
+                "sanitised_count",
+                &self.sanitised_count.load(Ordering::Relaxed),
+            )
+            .field(
+                "disallowed_count",
+                &self.disallowed_count.load(Ordering::Relaxed),
+            )
+            .field("errors_count", &self.errors_count.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl IcapMetrics {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach a `SinkManager` so every ICAP CDR verdict streams live to configured SIEM sinks.
+    pub fn set_sinks(&self, sinks: Arc<gantry_core::SinkManager>) {
+        if let Ok(mut guard) = self.sinks.write() {
+            *guard = Some(sinks);
+        }
+    }
+
+    fn emit_cdr_to_sinks(&self, report: &CdrAnalysisReport) {
+        if let Ok(guard) = self.sinks.read() {
+            if let Some(ref mgr) = *guard {
+                let ev = gantry_core::SinkEvent::from_cdr_report(
+                    report,
+                    "icap-proxy",
+                    "icap",
+                    "TLP:CLEAR",
+                );
+                mgr.enqueue_event(&ev);
+            }
+        }
     }
 
     pub fn snapshot(
@@ -941,6 +984,10 @@ async fn write_cdr_mod_response<W: AsyncWriteExt + Unpin>(
         sanitize_header_value(&report.applied_policy_source)
     );
 
+    if matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised) {
+        metrics.emit_cdr_to_sinks(report);
+    }
+
     match report.outcome {
         CdrOutcome::Clean => {
             metrics.clean_count.fetch_add(1, Ordering::Relaxed);
@@ -1041,6 +1088,8 @@ async fn write_disallowed_response<W: AsyncWriteExt + Unpin>(
         sanitize_header_value(&report.policy_name),
         sanitize_header_value(&report.applied_policy_source)
     );
+
+    metrics.emit_cdr_to_sinks(report);
 
     let reasons: Vec<serde_json::Value> = report
         .issue_items

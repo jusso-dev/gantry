@@ -140,6 +140,11 @@ pub async fn save_user(
         let mut expected_prev_password_hash: Option<String> = None;
 
         if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty()) {
+            if state.ism_password_policy {
+                if let Err(msg) = crate::enterprise_auth::validate_ism_passphrase(pw) {
+                    return Err(ApiError::BadRequest(msg));
+                }
+            }
             // Self-service password changes by non-admins (or whenever `current_password` is
             // supplied) must prove knowledge of the existing password before rotation.
             let require_current = !is_admin || req.current_password.is_some();
@@ -373,6 +378,11 @@ pub async fn save_user(
             ApiError::BadRequest("Password is required when creating a new user".to_string())
         })?
         .to_string();
+    if state.ism_password_policy {
+        if let Err(msg) = crate::enterprise_auth::validate_ism_passphrase(&password) {
+            return Err(ApiError::BadRequest(msg));
+        }
+    }
     let password_hash = {
         let _argon_permit = state.argon2_semaphore.try_acquire().map_err(|_| {
             ApiError::TooManyRequests(

@@ -1,12 +1,17 @@
 mod archive;
+mod archive_ext;
+mod calendar_text;
 mod csv_rtf;
 mod email;
+mod epub;
 mod html_svg;
 mod image;
 mod odf;
+mod ole2;
 mod ooxml;
 mod pdf;
 pub mod watermark;
+mod xml_json;
 
 pub use watermark::{apply_image_watermark, apply_pdf_watermark};
 
@@ -525,12 +530,104 @@ pub(crate) fn default_mime_for_type(file_type: &str, filename: &str) -> String {
         return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             .to_string();
     }
+    if lower_name.ends_with(".dotx") || lower_name.ends_with(".dotm") {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
+            .to_string();
+    }
     if lower_name.ends_with(".xlsx") || lower_name.ends_with(".xlsm") {
         return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string();
+    }
+    if lower_name.ends_with(".xltx") || lower_name.ends_with(".xltm") {
+        return "application/vnd.openxmlformats-officedocument.spreadsheetml.template".to_string();
     }
     if lower_name.ends_with(".pptx") || lower_name.ends_with(".pptm") {
         return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             .to_string();
+    }
+    if lower_name.ends_with(".potx") || lower_name.ends_with(".potm") {
+        return "application/vnd.openxmlformats-officedocument.presentationml.template".to_string();
+    }
+    if lower_name.ends_with(".ppsx") || lower_name.ends_with(".ppsm") {
+        return "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+            .to_string();
+    }
+    if lower_name.ends_with(".vsdx")
+        || lower_name.ends_with(".vsdm")
+        || file_type == "document/office/visio"
+    {
+        return "application/vnd.ms-visio.drawing.main+xml".to_string();
+    }
+    if lower_name.ends_with(".vstx") || lower_name.ends_with(".vstm") {
+        return "application/vnd.ms-visio.template.main+xml".to_string();
+    }
+    if lower_name.ends_with(".vssx") || lower_name.ends_with(".vssm") {
+        return "application/vnd.ms-visio.stencil.main+xml".to_string();
+    }
+    if lower_name.ends_with(".epub") || file_type == "document/epub" {
+        return "application/epub+zip".to_string();
+    }
+    if lower_name.ends_with(".msg") || file_type == "document/email/msg" {
+        return "application/vnd.ms-outlook".to_string();
+    }
+    if lower_name.ends_with(".doc") {
+        return "application/msword".to_string();
+    }
+    if lower_name.ends_with(".xls") {
+        return "application/vnd.ms-excel".to_string();
+    }
+    if lower_name.ends_with(".ppt") {
+        return "application/vnd.ms-powerpoint".to_string();
+    }
+    if lower_name.ends_with(".ics") || lower_name.ends_with(".ical") || file_type == "text/calendar"
+    {
+        return "text/calendar".to_string();
+    }
+    if lower_name.ends_with(".vcf") || lower_name.ends_with(".vcard") || file_type == "text/vcard" {
+        return "text/vcard".to_string();
+    }
+    if lower_name.ends_with(".md")
+        || lower_name.ends_with(".markdown")
+        || file_type == "text/markdown"
+    {
+        return "text/markdown".to_string();
+    }
+    if lower_name.ends_with(".txt") || lower_name.ends_with(".log") || file_type == "text/plain" {
+        return "text/plain".to_string();
+    }
+    if lower_name.ends_with(".ico") || file_type == "image/icon" || file_type == "image/x-icon" {
+        return "image/x-icon".to_string();
+    }
+    if lower_name.ends_with(".qoi") || file_type == "image/qoi" {
+        return "image/qoi".to_string();
+    }
+    if lower_name.ends_with(".pnm")
+        || lower_name.ends_with(".pbm")
+        || lower_name.ends_with(".pgm")
+        || lower_name.ends_with(".ppm")
+        || lower_name.ends_with(".pam")
+        || file_type == "image/pnm"
+    {
+        return "image/x-portable-anymap".to_string();
+    }
+    if lower_name.ends_with(".tga") || file_type == "image/tga" || file_type == "image/x-tga" {
+        return "image/x-tga".to_string();
+    }
+    if lower_name.ends_with(".7z") || file_type == "archive/7-zip" {
+        return "application/x-7z-compressed".to_string();
+    }
+    if lower_name.ends_with(".bz2")
+        || lower_name.ends_with(".tbz2")
+        || lower_name.ends_with(".tbz")
+        || file_type == "archive/bzip2"
+    {
+        return "application/x-bzip2".to_string();
+    }
+    if lower_name.ends_with(".xz") || lower_name.ends_with(".txz") || file_type == "archive/xz" {
+        return "application/x-xz".to_string();
+    }
+    if lower_name.ends_with(".zst") || lower_name.ends_with(".tzst") || file_type == "archive/zstd"
+    {
+        return "application/zstd".to_string();
     }
     if lower_name.ends_with(".pdf") || file_type == "document/pdf" {
         return "application/pdf".to_string();
@@ -556,8 +653,28 @@ pub(crate) fn default_mime_for_type(file_type: &str, filename: &str) -> String {
     if lower_name.ends_with(".webp") || file_type == "image/webp" {
         return "image/webp".to_string();
     }
+    if lower_name.ends_with(".tif") || lower_name.ends_with(".tiff") || file_type == "image/tiff" {
+        return "image/tiff".to_string();
+    }
+    if lower_name.ends_with(".xml")
+        || matches!(file_type, "text/xml" | "application/xml" | "code/xml")
+    {
+        return "application/xml".to_string();
+    }
+    if lower_name.ends_with(".json") || matches!(file_type, "text/json" | "application/json") {
+        return "application/json".to_string();
+    }
     if lower_name.ends_with(".zip") || file_type == "archive/zip" {
         return "application/zip".to_string();
+    }
+    if lower_name.ends_with(".tar.gz")
+        || lower_name.ends_with(".tgz")
+        || file_type == "archive/gzip"
+    {
+        return "application/gzip".to_string();
+    }
+    if lower_name.ends_with(".tar") || file_type == "archive/tar" {
+        return "application/x-tar".to_string();
     }
     if lower_name.ends_with(".eml") || file_type == "document/email" {
         return "message/rfc822".to_string();
@@ -711,8 +828,10 @@ fn is_active_non_image_ext(lower_name: &str) -> bool {
         &[
             ".pdf", ".html", ".htm", ".svg", ".svgz", ".xhtml", ".xml", ".rtf", ".eml", ".csv",
             ".tsv", ".zip", ".apk", ".jar", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm",
-            ".dotx", ".dotm", ".xltx", ".xltm", ".ppsx", ".ppsm", ".odt", ".ods", ".odp", ".ott",
-            ".ots", ".otp",
+            ".dotx", ".dotm", ".xltx", ".xltm", ".potx", ".potm", ".ppsx", ".ppsm", ".vsdx",
+            ".vsdm", ".vstx", ".vstm", ".vssx", ".vssm", ".epub", ".odt", ".ods", ".odp", ".ott",
+            ".ots", ".otp", ".doc", ".xls", ".ppt", ".msg", ".7z", ".bz2", ".xz", ".zst", ".ics",
+            ".vcf",
         ],
     )
 }
@@ -729,7 +848,10 @@ fn is_active_non_zip_ext(lower_name: &str) -> bool {
 fn is_raster_image_ext(lower_name: &str) -> bool {
     matches_any_ext(
         lower_name,
-        &[".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"],
+        &[
+            ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico", ".qoi",
+            ".pnm", ".pbm", ".pgm", ".ppm", ".pam", ".tga",
+        ],
     )
 }
 
@@ -788,6 +910,7 @@ fn reject_polyglot(
 enum ZipKindProbe {
     Ooxml,
     Odf,
+    Epub,
     GenericArchive,
     TooManyEntries(usize),
     Invalid,
@@ -817,11 +940,13 @@ fn probe_zip_container_kind(bytes: &[u8], max_entries: usize) -> ZipKindProbe {
     if let Some(idx) = mimetype_index {
         if let Ok(mut entry) = archive.by_index(idx) {
             let mut buf = Vec::new();
-            if entry.by_ref().take(257).read_to_end(&mut buf).is_ok()
-                && buf.len() <= 256
-                && buf.starts_with(b"application/vnd.oasis.opendocument.")
-            {
-                return ZipKindProbe::Odf;
+            if entry.by_ref().take(257).read_to_end(&mut buf).is_ok() && buf.len() <= 256 {
+                if buf.starts_with(b"application/vnd.oasis.opendocument.") {
+                    return ZipKindProbe::Odf;
+                }
+                if buf.starts_with(b"application/epub+zip") {
+                    return ZipKindProbe::Epub;
+                }
             }
         }
     }
@@ -1007,16 +1132,17 @@ pub(crate) fn protect_bytes_with_budget(
         &lower_name,
         &[
             ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".dotx", ".dotm", ".xltx",
-            ".xltm", ".ppsx", ".ppsm",
+            ".xltm", ".potx", ".potm", ".ppsx", ".ppsm", ".vsdx", ".vsdm", ".vstx", ".vstm",
+            ".vssx", ".vssm",
         ],
     );
     let ext_is_odf = matches_any_ext(
         &lower_name,
         &[".odt", ".ods", ".odp", ".ott", ".ots", ".otp"],
     );
+    let ext_is_epub = lower_name.ends_with(".epub") || file_type == "document/epub";
     let ext_is_zip = matches_any_ext(&lower_name, &[".zip", ".apk", ".jar"]);
-    let is_ole2_magic =
-        bytes.len() >= 8 && bytes[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    let is_ole2_magic = ole2::is_ole2_bytes(bytes);
     let ft_is_ooxml = file_type.starts_with("document/office/")
         && !matches!(
             file_type,
@@ -1035,9 +1161,29 @@ pub(crate) fn protect_bytes_with_budget(
         );
     let ft_is_zip = matches!(file_type, "archive/zip" | "archive/apk" | "archive/jar");
     let has_zip_sig = looks_like_zip(bytes);
+
+    // Handle OLE2/CFB compound documents (legacy .doc/.xls/.ppt, Outlook .msg, and MS-OFFCRYPTO
+    // encrypted .docx/.xlsx/.pptx) BEFORE ZIP/OOXML extension dispatch so encrypted OOXML files
+    // wrapped in OLE2 fail closed with PasswordProtectedDocument (15).
+    if is_ole2_magic && !has_zip_sig {
+        return ole2::protect_ole2_with_budget(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            depth,
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+    }
+
     let is_zip_candidate = has_zip_sig
         || ext_is_ooxml
         || ext_is_odf
+        || ext_is_epub
         || ext_is_zip
         || ft_is_ooxml
         || ft_is_odf
@@ -1091,6 +1237,18 @@ pub(crate) fn protect_bytes_with_budget(
             }
             ZipKindProbe::Odf => {
                 return odf::protect_odf_with_budget(
+                    bytes,
+                    file_type,
+                    filename,
+                    &safe_name,
+                    &original_sha256,
+                    policy,
+                    shared_uncompressed,
+                    started,
+                );
+            }
+            ZipKindProbe::Epub => {
+                return epub::protect_epub_with_budget(
                     bytes,
                     file_type,
                     filename,
@@ -1164,6 +1322,18 @@ pub(crate) fn protect_bytes_with_budget(
                         started,
                     );
                 }
+                if ext_is_epub {
+                    return epub::protect_epub_with_budget(
+                        bytes,
+                        file_type,
+                        filename,
+                        &safe_name,
+                        &original_sha256,
+                        policy,
+                        shared_uncompressed,
+                        started,
+                    );
+                }
                 return archive::protect_archive(
                     bytes,
                     file_type,
@@ -1180,7 +1350,97 @@ pub(crate) fn protect_bytes_with_budget(
         }
     }
 
-    if let Some((img_fmt, det_method)) = image::detect_image_format(bytes, file_type) {
+    if archive_ext::is_7z_bytes(bytes, file_type, &lower_name) {
+        if is_active_non_zip_ext(&lower_name) || is_raster_image_ext(&lower_name) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: 7z archive signature with conflicting non-archive extension",
+            );
+        }
+        return archive_ext::protect_7z_archive(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            depth,
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+    }
+
+    if let Some(is_gzipped) = archive::detect_tar_archive_kind(bytes, file_type, &lower_name) {
+        if is_active_non_zip_ext(&lower_name) || is_raster_image_ext(&lower_name) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: TAR/GZIP archive signature with conflicting non-archive filename extension",
+            );
+        }
+        return archive::protect_tar_archive(
+            bytes,
+            is_gzipped,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            depth,
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+    }
+
+    if let Some(codec) = archive_ext::detect_stream_codec(bytes, file_type, &lower_name) {
+        if is_active_non_zip_ext(&lower_name) || is_raster_image_ext(&lower_name) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: compressed archive signature with conflicting non-archive filename extension",
+            );
+        }
+        return archive_ext::protect_compressed_stream(
+            bytes,
+            codec,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            depth,
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+    }
+
+    let img_ft_hint = if lower_name.ends_with(".tga") && file_type.is_empty() {
+        "image/tga"
+    } else if lower_name.ends_with(".tga") && file_type == "unknown" {
+        "image/tga"
+    } else {
+        file_type
+    };
+    if let Some((img_fmt, det_method)) = image::detect_image_format(bytes, img_ft_hint) {
         let conflicting_ft = matches!(
             file_type,
             "document/pdf"
@@ -1287,6 +1547,30 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
+    if calendar_text::looks_like_ics(bytes, file_type, &lower_name) {
+        return calendar_text::protect_ics(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
+    if calendar_text::looks_like_vcf(bytes, file_type, &lower_name) {
+        return calendar_text::protect_vcf(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
     if email::looks_like_eml(bytes) || file_type == "document/email" || lower_name.ends_with(".eml")
     {
         return email::protect_eml(
@@ -1378,8 +1662,47 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
+    if xml_json::looks_like_xml(bytes)
+        || matches!(file_type, "text/xml" | "application/xml" | "code/xml")
+        || lower_name.ends_with(".xml")
+    {
+        return xml_json::protect_xml(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
+    if xml_json::looks_like_json(bytes, file_type, &lower_name) {
+        return xml_json::protect_json(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
     if csv_rtf::looks_like_csv(bytes, file_type, &lower_name) {
         return csv_rtf::protect_csv(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
+    if calendar_text::is_plain_text_or_markdown(file_type, &lower_name) {
+        return calendar_text::protect_plain_text(
             bytes,
             file_type,
             filename,
@@ -1599,7 +1922,29 @@ impl GantryService for CdrSanitizerService {
 
         // Never honor untrusted per-submission `service_params["policy"]` overrides;
         // always enforce the server-configured CDR policy.
-        let policy = self.policy.clone();
+        let mut policy = self.policy.clone();
+        let mut passwords: Vec<String> = Vec::new();
+        if let Some(p) = req.param_str("password") {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 256 {
+                passwords.push(trimmed.to_string());
+            }
+        }
+        if let Some(arr) = req.temp_data.get("passwords").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty()
+                        && trimmed.len() <= 256
+                        && !passwords.iter().any(|existing| existing == trimmed)
+                        && passwords.len() < 8
+                    {
+                        passwords.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        policy.decryption_passwords = passwords;
         let bytes = req.file_bytes.clone();
         let file_type = req.file_info.file_type.clone();
         let file_name = req.file_name.clone();

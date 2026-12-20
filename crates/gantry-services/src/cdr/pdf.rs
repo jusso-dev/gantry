@@ -393,43 +393,159 @@ pub(crate) fn protect_pdf(
         1,
     ));
 
-    // Encrypted PDF check (`1011`) before object loading
-    if raw_contains_encrypt_token(working) {
-        collector.record_issue(
-            1011,
-            "PDF-ENCRYPTED",
-            "pdf.structure",
-            "pdf/trailer/Encrypt",
-            "Encrypted or password-protected PDF blocked",
-            "high",
-            ProcessingResultCode::PasswordProtectedDocument,
-        );
-        return disallowed_pdf_result(
-            collector,
-            policy,
-            file_type,
-            original_filename,
-            safe_name,
-            bytes.len(),
-            original_sha256,
-            detection_method,
-            started,
-        );
-    }
-
     // Strict PDF object-graph parsing via `lopdf` — fail closed on any parse failure
     // (never fall back to a lossy lexical scanner that preserves uninspected streams).
+    let had_encrypt_token = raw_contains_encrypt_token(working);
+    let mut decrypted_with_user_password = false;
     let mut doc = match Document::load_mem(working) {
         Ok(d) => d,
         Err(err) => {
-            collector.record_issue(
-                1012,
-                "PDF-MALFORMED",
+            let mut loaded_doc = None;
+            if had_encrypt_token {
+                for candidate in policy
+                    .decryption_passwords
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .take(8)
+                {
+                    if let Ok(mut d) = Document::load_mem_with_options(
+                        working,
+                        lopdf::LoadOptions::with_password(candidate),
+                    ) {
+                        if !d.is_encrypted() || d.decrypt(candidate).is_ok() {
+                            decrypted_with_user_password = true;
+                            loaded_doc = Some(d);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(d) = loaded_doc {
+                d
+            } else {
+                if had_encrypt_token {
+                    collector.record_issue(
+                        1011,
+                        "PDF-ENCRYPTED",
+                        "pdf.structure",
+                        "pdf/trailer/Encrypt",
+                        "Encrypted or password-protected PDF blocked",
+                        "high",
+                        ProcessingResultCode::PasswordProtectedDocument,
+                    );
+                } else {
+                    collector.record_issue(
+                        1012,
+                        "PDF-MALFORMED",
+                        "pdf.structure",
+                        safe_name,
+                        format!("Failed to parse PDF object graph (fail-closed): {err}"),
+                        "high",
+                        ProcessingResultCode::BlockedByCdr,
+                    );
+                }
+                return disallowed_pdf_result(
+                    collector,
+                    policy,
+                    file_type,
+                    original_filename,
+                    safe_name,
+                    bytes.len(),
+                    original_sha256,
+                    detection_method,
+                    started,
+                );
+            }
+        }
+    };
+
+    // Encrypted PDF handling (`1011`):
+    // - Owner-password-only PDFs (empty user open password `""`, e.g. permissions-only encryption
+    //   that opens in every viewer with no prompt) are decrypted in memory, stripped of `/Encrypt`,
+    //   and run through full deep structural CDR so threats inside cannot hide behind encryption.
+    // - User-password-protected PDFs are decrypted in memory only when a caller-supplied password
+    //   matches, stripped of `/Encrypt`, and run through full deep structural CDR.
+    // - Otherwise (or on corrupt/unsupported `/Encrypt` dicts), fail closed with
+    //   `PasswordProtectedDocument` (15).
+    if had_encrypt_token
+        || doc.is_encrypted()
+        || doc.encryption_state.is_some()
+        || decrypted_with_user_password
+    {
+        // `lopdf` automatically decrypts owner-password-only PDFs (empty user password `""`)
+        // during `Document::load_mem`, setting `doc.encryption_state = Some(...)` and removing
+        // `/Encrypt` from `doc.trailer`. True user-password-protected PDFs either fail `load_mem`
+        // (handled via `LoadOptions::with_password` above) or leave `doc.is_encrypted() == true`.
+        let already_decrypted_owner_only =
+            !decrypted_with_user_password && doc.encryption_state.is_some() && !doc.is_encrypted();
+        let decrypted_owner_now = !decrypted_with_user_password
+            && !already_decrypted_owner_only
+            && doc.is_encrypted()
+            && doc.decrypt("").is_ok();
+        if !decrypted_with_user_password
+            && !already_decrypted_owner_only
+            && !decrypted_owner_now
+            && doc.is_encrypted()
+        {
+            for candidate in policy
+                .decryption_passwords
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .take(8)
+            {
+                if let Ok(mut d) = Document::load_mem_with_options(
+                    working,
+                    lopdf::LoadOptions::with_password(candidate),
+                ) {
+                    if !d.is_encrypted() || d.decrypt(candidate).is_ok() {
+                        doc = d;
+                        decrypted_with_user_password = true;
+                        break;
+                    }
+                }
+                if doc.decrypt(candidate).is_ok() {
+                    decrypted_with_user_password = true;
+                    break;
+                }
+            }
+        }
+        if already_decrypted_owner_only || decrypted_owner_now || decrypted_with_user_password {
+            if let Ok(Object::Reference(enc_id)) = doc.trailer.get(b"Encrypt") {
+                let enc_id = *enc_id;
+                doc.objects.remove(&enc_id);
+            }
+            doc.trailer.remove(b"Encrypt");
+            doc.encryption_state = None;
+            let (code, desc) = if decrypted_with_user_password {
+                (
+                    "PDF-USER-ENCRYPT",
+                    "Decrypted password-protected PDF using caller-supplied password and removed /Encrypt dictionary for deep CDR",
+                )
+            } else {
+                (
+                    "PDF-OWNER-ENCRYPT",
+                    "Decrypted owner-password-only PDF (empty user password) and removed /Encrypt dictionary for deep CDR",
+                )
+            };
+            collector.record_remedy(
+                1011,
+                code,
                 "pdf.structure",
-                safe_name,
-                format!("Failed to parse PDF object graph (fail-closed): {err}"),
+                "pdf/trailer/Encrypt",
+                desc,
+                "medium",
+            );
+        } else {
+            collector.record_issue(
+                1011,
+                "PDF-ENCRYPTED",
+                "pdf.structure",
+                "pdf/trailer/Encrypt",
+                "Encrypted or password-protected PDF blocked",
                 "high",
-                ProcessingResultCode::BlockedByCdr,
+                ProcessingResultCode::PasswordProtectedDocument,
             );
             return disallowed_pdf_result(
                 collector,
@@ -443,7 +559,7 @@ pub(crate) fn protect_pdf(
                 started,
             );
         }
-    };
+    }
 
     protect_pdf_lopdf(
         &mut doc,

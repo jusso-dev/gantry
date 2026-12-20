@@ -6,12 +6,15 @@ pub mod dlp;
 pub mod external_intel;
 pub mod extract;
 pub mod frankenstrings;
+pub mod icap_av;
 pub mod mde;
+pub mod metadefender_core;
 pub mod safelist_badlist;
 pub mod sbom_vuln;
 pub mod script_doc;
 pub mod sdk;
 pub mod threat_feeds;
+pub mod tip;
 pub mod yara_scanner;
 
 use std::sync::Arc;
@@ -25,20 +28,30 @@ pub use cdr::{
 };
 pub use characterize::CharacterizeService;
 pub use clamav::{
-    parse_clamd_response, ping_clamd_tcp, scan_clamd_tcp, version_clamd_tcp, ClamAvService,
-    ClamScanOutcome,
+    check_clamd_health, parse_clamd_response, parse_clamd_version_banner, ping_clamd_tcp,
+    scan_clamd_tcp, version_clamd_tcp, ClamAvHealthSnapshot, ClamAvService, ClamScanOutcome,
 };
 pub use dlp::{
-    redact_bytes_dlp, scan_bytes_dlp, DlpAction, DlpCategory, DlpCustomRule, DlpFinding, DlpPolicy,
-    DlpReport, DlpSeverity, ProactiveDlpService,
+    au_abn_valid, au_acn_valid, au_medicare_valid, au_tfn_valid, redact_bytes_dlp, scan_bytes_dlp,
+    DlpAction, DlpCategory, DlpCustomRule, DlpFinding, DlpPolicy, DlpReport, DlpSeverity,
+    ProactiveDlpService,
 };
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
 pub use extract::ExtractService;
 pub use frankenstrings::FrankenStringsService;
+pub use icap_av::{
+    check_icap_av_health, extract_icap_threat, parse_icap_av_endpoints, probe_icap_av_endpoint,
+    scan_icap_av_endpoint, IcapAvEndpoint, IcapAvEngineHealth, IcapAvHealthSnapshot,
+    IcapAvScanOutcome, IcapMultiAvService,
+};
 pub use mde::{
     check_mde_local_health, mde_cloud_status, parse_mdatp_health_json, parse_mdatp_scan_output,
     scan_bytes_mde_local, MdeCloudStatus, MdeLocalHealth, MdeLocalScanOutcome,
     MicrosoftDefenderCloudService, MicrosoftDefenderService,
+};
+pub use metadefender_core::{
+    check_metadefender_core_health, MetaDefenderCoreEngineHit, MetaDefenderCoreEngineInfo,
+    MetaDefenderCoreHealthSnapshot, MetaDefenderCoreService,
 };
 pub use safelist_badlist::SafelistBadlistService;
 pub use sbom_vuln::{
@@ -57,12 +70,20 @@ pub use threat_feeds::{
     lookup_metadefender_ioc, parse_malwarebazaar_sha256_feed, parse_threatfox_json_feed,
     parse_yara_bundle,
 };
+pub use tip::{
+    build_stix_bundle_for_alert, build_stix_bundle_for_submission, build_tip_http_client,
+    lookup_tip_ioc, parse_misp_attributes_response, parse_stix_bundle_to_badlist,
+    parse_stix_pattern_to_badlist, push_submission_to_tip, sync_tip_connector, test_tip_connector,
+    TipConnectorConfig, TipConnectorPublic, TipKind, TipPushResult, TipSyncBatch, TipSyncSummary,
+    TipTestResult, STIX_TLP_AMBER_ID, STIX_TLP_AMBER_STRICT_ID, STIX_TLP_CLEAR_ID,
+    STIX_TLP_GREEN_ID, STIX_TLP_RED_ID,
+};
 pub use yara_scanner::{
     compute_signatures_fingerprint, default_signatures, evaluate_rule, parse_yara_rules,
     CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule, YaraScannerService,
 };
 
-/// Instantiate all 16 built-in pure-Rust Gantry analysis services in pipeline stage order.
+/// Instantiate all 17 built-in pure-Rust Gantry analysis services in pipeline stage order.
 pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
     vec![
         // Filter
@@ -78,6 +99,8 @@ pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
         Arc::new(ProactiveDlpService::new()),
         Arc::new(VulnSbomService::new()),
         Arc::new(ClamAvService::new()),
+        Arc::new(IcapMultiAvService::new()),
+        Arc::new(MetaDefenderCoreService::new()),
         Arc::new(MicrosoftDefenderService::new()),
         // Secondary
         Arc::new(MetaDefenderService::new()),
@@ -336,7 +359,7 @@ mod tests {
     #[test]
     fn builtin_services_and_signatures_are_well_formed() {
         let services = builtin_services();
-        assert_eq!(services.len(), 16);
+        assert_eq!(services.len(), 18);
 
         let mut names = std::collections::BTreeSet::new();
         for svc in &services {

@@ -64,3 +64,10 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 rusqlite = { workspace = true }
+tar = { workspace = true }
+image = { workspace = true }
+cfb = { workspace = true }
+bzip2 = { workspace = true }
+lzma-rs = { workspace = true }
+sevenz-rust2 = { workspace = true }
+zstd = { workspace = true }

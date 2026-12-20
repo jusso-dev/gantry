@@ -813,6 +813,9 @@ async fn quarantine_smtp_message(
         expires_at: None,
         created_at: now,
         updated_at: now,
+        required_approvals: dir_policy
+            .required_approvals
+            .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
         approvals: Vec::new(),
         gatekeeper_summary: json!({ "source": "smtp_gateway" }),
         quarantine_file_rel: None,

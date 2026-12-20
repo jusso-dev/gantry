@@ -1651,6 +1651,8 @@ function DirectionalTransferTab({
   const [idempotencyKey, setIdempotencyKey] = useState('');
   const [callbackUrl, setCallbackUrl] = useState('');
   const [retentionPurpose, setRetentionPurpose] = useState('Cross-domain operational exchange');
+  const [filePassword, setFilePassword] = useState('');
+  const [showFilePassword, setShowFilePassword] = useState(false);
   const [urgent, setUrgent] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
@@ -1730,11 +1732,17 @@ function DirectionalTransferTab({
       if (retentionPurpose.trim()) {
         fd.append('retention_purpose', retentionPurpose.trim());
       }
+      if (filePassword.trim()) {
+        fd.append('password', filePassword.trim());
+      }
       fd.append('urgent', urgent ? 'true' : 'false');
 
       const headers: Record<string, string> = {};
       if (idempotencyKey.trim()) {
         headers['Idempotency-Key'] = idempotencyKey.trim();
+      }
+      if (filePassword.trim()) {
+        headers['x-file-password'] = filePassword.trim();
       }
 
       const raw = await apiRequest<unknown>('/api/v4/transfer/submit', {
@@ -2063,6 +2071,34 @@ function DirectionalTransferTab({
                   placeholder="e.g. secret-enclave"
                   className="g-input font-mono text-xs"
                 />
+              </div>
+            </div>
+
+            {/* Optional File Decryption Password */}
+            <div className="space-y-1">
+              <label
+                htmlFor="transfer-file-password"
+                className="block text-xs font-medium text-[var(--color-ink-2)]"
+              >
+                File decryption password (optional)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id="transfer-file-password"
+                  type={showFilePassword ? 'text' : 'password'}
+                  value={filePassword}
+                  onChange={(e) => setFilePassword(e.target.value)}
+                  autoComplete="off"
+                  placeholder="Unlock password-protected ZIP, 7z, or PDF in memory before scanning"
+                  className="g-input text-xs flex-1"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowFilePassword((prev) => !prev)}
+                  className="g-btn-secondary h-8 px-2.5 text-xs shrink-0"
+                >
+                  {showFilePassword ? 'Hide' : 'Show'}
+                </button>
               </div>
             </div>
 

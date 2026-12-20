@@ -6,6 +6,7 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
+use crate::crypto::{is_encrypted_blob, AtRestCipher};
 use crate::error::{StoreError, StoreResult};
 
 /// Abstract content-addressed binary blob store.
@@ -45,11 +46,20 @@ pub trait BlobStore: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct LocalFileStore {
     root: PathBuf,
+    cipher: Option<AtRestCipher>,
 }
 
 impl LocalFileStore {
     /// Create or open a `LocalFileStore` rooted at `root`.
     pub fn new(root: impl Into<PathBuf>) -> StoreResult<Self> {
+        Self::new_with_cipher(root, None)
+    }
+
+    /// Create or open a `LocalFileStore` with optional AES-256-GCM at-rest encryption.
+    pub fn new_with_cipher(
+        root: impl Into<PathBuf>,
+        cipher: Option<AtRestCipher>,
+    ) -> StoreResult<Self> {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
         #[cfg(unix)]
@@ -57,7 +67,12 @@ impl LocalFileStore {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         }
-        Ok(Self { root })
+        Ok(Self { root, cipher })
+    }
+
+    /// Returns `true` when AES-256-GCM at-rest encryption is active on this filestore.
+    pub fn is_encrypted(&self) -> bool {
+        self.cipher.is_some()
     }
 
     /// Return the root directory path.
@@ -151,6 +166,12 @@ impl BlobStore for LocalFileStore {
         );
         let tmp_path = parent.join(tmp_name);
 
+        let on_disk_bytes: std::borrow::Cow<'_, [u8]> = if let Some(ref cipher) = self.cipher {
+            std::borrow::Cow::Owned(cipher.encrypt_blob(sha256, data)?)
+        } else {
+            std::borrow::Cow::Borrowed(data)
+        };
+
         let write_result: std::io::Result<()> = async {
             let mut open_opts = fs::OpenOptions::new();
             open_opts.write(true).create_new(true);
@@ -159,7 +180,7 @@ impl BlobStore for LocalFileStore {
                 open_opts.mode(0o600);
             }
             let mut file = open_opts.open(&tmp_path).await?;
-            file.write_all(data).await?;
+            file.write_all(&on_disk_bytes).await?;
             file.sync_data().await?;
             drop(file);
             #[cfg(unix)]
@@ -186,7 +207,18 @@ impl BlobStore for LocalFileStore {
     async fn get(&self, sha256: &str) -> StoreResult<Option<Vec<u8>>> {
         let path = self.shard_path(sha256)?;
         match fs::read(&path).await {
-            Ok(bytes) => Ok(Some(bytes)),
+            Ok(bytes) => {
+                if is_encrypted_blob(&bytes) {
+                    let Some(ref cipher) = self.cipher else {
+                        return Err(StoreError::Crypto(
+                            "encrypted GNTE1 blob cannot be read without master key".to_string(),
+                        ));
+                    };
+                    Ok(Some(cipher.decrypt_blob(sha256, &bytes)?))
+                } else {
+                    Ok(Some(bytes))
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(StoreError::Io(e)),
         }
@@ -231,7 +263,21 @@ impl BlobStore for LocalFileStore {
     async fn size(&self, sha256: &str) -> StoreResult<Option<u64>> {
         let path = self.shard_path(sha256)?;
         match fs::metadata(&path).await {
-            Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+            Ok(meta) if meta.is_file() => {
+                let raw_len = meta.len();
+                if self.cipher.is_some() && raw_len >= AtRestCipher::blob_envelope_overhead() as u64
+                {
+                    if let Ok(mut f) = fs::File::open(&path).await {
+                        let mut magic = [0u8; 5];
+                        if f.read_exact(&mut magic).await.is_ok() && is_encrypted_blob(&magic) {
+                            return Ok(Some(
+                                raw_len - AtRestCipher::blob_envelope_overhead() as u64,
+                            ));
+                        }
+                    }
+                }
+                Ok(Some(raw_len))
+            }
             Ok(_) => Ok(None),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(StoreError::Io(e)),
@@ -251,6 +297,18 @@ impl BlobStore for LocalFileStore {
         offset: u64,
         length: usize,
     ) -> StoreResult<Option<(Vec<u8>, u64)>> {
+        if self.cipher.is_some() {
+            let Some(plain) = self.get(sha256).await? else {
+                return Ok(None);
+            };
+            let total_size = plain.len() as u64;
+            if offset >= total_size || length == 0 {
+                return Ok(Some((Vec::new(), total_size)));
+            }
+            let start = offset as usize;
+            let end = start.saturating_add(length).min(plain.len());
+            return Ok(Some((plain[start..end].to_vec(), total_size)));
+        }
         let path = self.shard_path(sha256)?;
         let mut file = match fs::File::open(&path).await {
             Ok(f) => f,

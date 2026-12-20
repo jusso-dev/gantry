@@ -14,6 +14,37 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_BIND", default_value = "127.0.0.1:8080")]
     pub bind: String,
 
+    /// Optional PEM certificate chain path to enable native HTTPS TLS 1.3 on `--bind`.
+    #[arg(long, env = "GANTRY_TLS_CERT")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Optional PEM private key path paired with `--tls-cert` for native HTTPS TLS 1.3.
+    #[arg(long, env = "GANTRY_TLS_KEY")]
+    pub tls_key: Option<PathBuf>,
+
+    /// Optional PEM client CA certificate bundle enabling mandatory Mutual TLS (mTLS)
+    /// client-certificate authentication on HTTPS.
+    #[arg(long, env = "GANTRY_TLS_CLIENT_CA")]
+    pub tls_client_ca: Option<PathBuf>,
+
+    /// Enable AES-256-GCM application-level encryption at rest for SQLite secrets (`user_mfa`,
+    /// `siem_sinks`, `sso_providers`) and sharded filestore blobs (ISM-0459 / ISM-1080).
+    #[arg(long, env = "GANTRY_ENCRYPT_AT_REST", default_value_t = false)]
+    pub encrypt_at_rest: bool,
+
+    /// Enforce org-wide MFA for sensitive transfer approvals and admin policy mutations (ISM-0421).
+    #[arg(long, env = "GANTRY_REQUIRE_MFA", default_value_t = false)]
+    pub require_mfa: bool,
+
+    /// Enforce Australian ISM-0421 passphrase complexity (14+ chars or 10+ chars with 3/4 classes).
+    #[arg(long, env = "GANTRY_ISM_PASSWORD_POLICY", default_value_t = false)]
+    pub ism_password_policy: bool,
+
+    /// Run a zero-dependency HTTP readiness probe (for container HEALTHCHECK without `curl`)
+    /// and exit `0` if healthy or `1` otherwise.
+    #[arg(long, num_args = 0..=1, default_missing_value = "http://127.0.0.1:8080/readyz")]
+    pub healthcheck: Option<String>,
+
     /// Data directory for SQLite database (`gantry.db`) and sharded filestore.
     #[arg(long, env = "GANTRY_DATA_DIR", default_value = "./data")]
     pub data_dir: PathBuf,

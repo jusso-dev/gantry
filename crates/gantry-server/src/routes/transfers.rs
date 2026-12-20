@@ -1312,6 +1312,9 @@ pub async fn put_directional_policy(
             .normalize_classification(&policy.max_target_classification, true)
             .map_err(|e| ApiError::BadRequest(format!("Invalid max_target_classification: {e}")))?;
     }
+    policy.required_approvals = policy
+        .required_approvals
+        .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS);
     policy.updated_at = Utc::now();
 
     state.db().put_directional_policy(&policy)?;
@@ -1327,6 +1330,7 @@ pub async fn put_directional_policy(
             "allow_low_to_high": policy.allow_low_to_high,
             "allow_high_to_low": policy.allow_high_to_low,
             "require_human_approval_high_to_low": policy.require_human_approval_high_to_low,
+            "required_approvals": policy.required_approvals,
             "require_cdr_before_release": policy.require_cdr_before_release,
             "require_dlp_clean": policy.require_dlp_clean,
         }),
@@ -1764,6 +1768,15 @@ pub async fn submit_transfer(
 
     state.filestore().put(&orig_sha, &bytes).await?;
 
+    let cdr_passwords: Vec<String> = file_password
+        .iter()
+        .chain(dir_policy.decryption_passwords.iter())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .take(8)
+        .map(str::to_string)
+        .collect();
+
     // Priority 1 Items 1, 2, 3, 5: Off-thread decryption + protective markings, MIP labels,
     // RMS detection, caveats (AUSTEO/AGAO/REL TO), and per-policy dirty-word lists.
     let (decrypt_outcome, effective_bytes, decrypt_failed_reason, content_report) =
@@ -1831,6 +1844,9 @@ pub async fn submit_transfer(
         )
     };
 
+    let mut effective_cdr_policy = cdr_policy.clone();
+    effective_cdr_policy.decryption_passwords = cdr_passwords;
+
     let gk_eval = evaluate_gatekeeper_isolated(
         &state,
         effective_bytes.clone(),
@@ -1838,7 +1854,7 @@ pub async fn submit_transfer(
         threat_score,
         classification.clone(),
         profile.clone(),
-        cdr_policy.clone(),
+        effective_cdr_policy,
         dlp_policy.clone(),
     )
     .await?;
@@ -1934,12 +1950,31 @@ pub async fn submit_transfer(
         expires_at,
         created_at: now,
         updated_at: now,
+        required_approvals: dir_policy
+            .required_approvals
+            .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
         approvals: Vec::new(),
         gatekeeper_summary: serde_json::to_value(&gk_eval.decision).unwrap_or_else(|_| json!({})),
         quarantine_file_rel: None,
     };
 
     state.db().put_quarantine_item(&item)?;
+    let tx_sink_ev = gantry_core::SinkEvent::from_transfer(
+        "transfer_submit",
+        &item,
+        &user.username,
+        std::collections::BTreeMap::new(),
+    );
+    state.engine.sinks().enqueue_event(&tx_sink_ev);
+    if let Some(ref cdr_rep) = gk_eval.cdr_report {
+        let cdr_ev = gantry_core::SinkEvent::from_cdr_report(
+            cdr_rep,
+            &user.username,
+            "transfer",
+            &item.classification,
+        );
+        state.engine.sinks().enqueue_event(&cdr_ev);
+    }
     let _ = state.db().append_audit_log(
         &user.username,
         "transfer.submit",
@@ -2211,6 +2246,25 @@ pub async fn review_quarantine(
             "Approver or administrator role required to review quarantined transfers".to_string(),
         ));
     }
+    if state.require_mfa && !state.no_auth {
+        let mfa_active = state
+            .db()
+            .get_user_mfa(&user.username)?
+            .is_some_and(|m| m.enabled);
+        if !mfa_active {
+            let _ = state.db().append_audit_log(
+                &user.username,
+                "transfer.mfa_required_blocked",
+                id.trim(),
+                "denied",
+                json!({ "reason": "GANTRY_REQUIRE_MFA active but reviewer has no active TOTP MFA" }),
+            );
+            return Err(ApiError::Forbidden(
+                "Organization policy (GANTRY_REQUIRE_MFA) requires active TOTP MFA enrollment before approving or reviewing cross-domain transfers"
+                    .to_string(),
+            ));
+        }
+    }
     if req.urgent_override && !caller.is_effective_admin() {
         return Err(ApiError::Forbidden(
             "Only an administrator with extended (E) privileges may use urgent_override"
@@ -2231,19 +2285,28 @@ pub async fn review_quarantine(
     }
 
     if let Err(sod_err) = check_separation_of_duties(&item.submitter, &user.username) {
+        let sod_details = json!({
+            "submitter": item.submitter,
+            "sponsor": item.sponsor,
+            "reviewer": user.username,
+            "action": req.action,
+            "reason": sod_err,
+        });
         let _ = state.db().append_audit_log(
             &user.username,
             "transfer.sod_blocked",
             &item.id,
             "denied",
-            json!({
-                "submitter": item.submitter,
-                "sponsor": item.sponsor,
-                "reviewer": user.username,
-                "action": req.action,
-                "reason": sod_err,
-            }),
+            sod_details.clone(),
         );
+        let sod_ev = gantry_core::SinkEvent::from_audit(
+            &user.username,
+            "transfer.sod_blocked",
+            &item.id,
+            "denied",
+            &sod_details,
+        );
+        state.engine.sinks().enqueue_event(&sod_ev);
         return Err(ApiError::Forbidden(
             "Separation of duties violation: submitter cannot review or approve their own transfer"
                 .to_string(),
@@ -2377,7 +2440,38 @@ pub async fn review_quarantine(
                         .to_string(),
                 ));
             }
-            QuarantineStatus::ApprovedReleased
+            // Enforce multi-approver quorum (N-of-M distinct human reviewers):
+            // 1. A reviewer cannot approve the same transfer twice.
+            if item.has_reviewer_approved(&user.username) {
+                let _ = state.db().append_audit_log(
+                    &user.username,
+                    "transfer.duplicate_approval_blocked",
+                    &item.id,
+                    "denied",
+                    json!({
+                        "reviewer": user.username,
+                        "approvals_collected": item.approvals_collected(),
+                        "required_approvals": item.effective_required_approvals(),
+                    }),
+                );
+                return Err(ApiError::Conflict(format!(
+                    "Reviewer '{}' has already approved transfer '{}'; a distinct approver is required to satisfy quorum",
+                    user.username, item.id
+                )));
+            }
+            // 2. Honor the stricter of the item's required_approvals or live policy's required_approvals.
+            let effective_required = item.effective_required_approvals().max(
+                dir_policy
+                    .required_approvals
+                    .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
+            );
+            item.required_approvals = effective_required;
+            let approvals_after_this = item.approvals_collected().saturating_add(1);
+            if approvals_after_this >= effective_required {
+                QuarantineStatus::ApprovedReleased
+            } else {
+                QuarantineStatus::PendingReview
+            }
         }
         "reject" => QuarantineStatus::Rejected,
         "remediate" => QuarantineStatus::Remediated,
@@ -2388,8 +2482,14 @@ pub async fn review_quarantine(
         }
     };
 
+    let expected_updated_at = item.updated_at;
+    let next_updated_at = if now <= expected_updated_at {
+        expected_updated_at + chrono::Duration::microseconds(1)
+    } else {
+        now
+    };
     item.status = new_status;
-    item.updated_at = now;
+    item.updated_at = next_updated_at;
     item.approvals.push(ApprovalDecision {
         reviewer: user.username.clone(),
         action: action.clone(),
@@ -2398,22 +2498,29 @@ pub async fn review_quarantine(
         decided_at: now,
     });
 
-    // Council H4: Atomic conditional status transition prevents concurrent review/expiry clobbering.
-    let transitioned =
-        state
-            .db()
-            .transition_quarantine_item(&item.id, QuarantineStatus::PendingReview, &item)?;
+    // Council H4 + Multi-Approver Quorum CAS: Atomic conditional update checking both status and
+    // updated_at prevents concurrent approve/reject races and simultaneous quorum clobbering.
+    let transitioned = state.db().transition_quarantine_item_cas(
+        &item.id,
+        QuarantineStatus::PendingReview,
+        expected_updated_at,
+        &item,
+    )?;
     if !transitioned {
         return Err(ApiError::Conflict(format!(
-            "Transfer '{}' was already reviewed or expired concurrently",
+            "Transfer '{}' was already reviewed, updated, or expired concurrently",
             item.id
         )));
     }
 
-    // X-8f560d5d50: Remove any confined raw copy in quarantine_subdir once reviewed.
-    if let Some(ref rel) = item.quarantine_file_rel {
-        let data_dir = resolve_data_dir(&state);
-        remove_confined_quarantine_artifact(&data_dir, rel).await;
+    let is_partial_quorum = item.status == QuarantineStatus::PendingReview;
+
+    // X-8f560d5d50: Remove any confined raw copy in quarantine_subdir once a final review decision is reached.
+    if !is_partial_quorum {
+        if let Some(ref rel) = item.quarantine_file_rel {
+            let data_dir = resolve_data_dir(&state);
+            remove_confined_quarantine_artifact(&data_dir, rel).await;
+        }
     }
     if matches!(
         item.status,
@@ -2422,9 +2529,16 @@ pub async fn review_quarantine(
         let _ = state.db().revoke_shares_for_quarantine(&item.id);
     }
 
+    let collected = item.approvals_collected();
+    let required = item.effective_required_approvals();
+    let audit_event = if is_partial_quorum {
+        "transfer.approval_recorded"
+    } else {
+        "transfer.review"
+    };
     let _ = state.db().append_audit_log(
         &user.username,
-        "transfer.review",
+        audit_event,
         &item.id,
         item.status.as_str(),
         json!({
@@ -2433,10 +2547,27 @@ pub async fn review_quarantine(
             "justification": justification,
             "urgent_override": req.urgent_override,
             "status": item.status,
+            "approvals_collected": collected,
+            "required_approvals": required,
+            "remaining_approvals": required.saturating_sub(collected),
         }),
     );
 
-    if item.callback_url.is_some() {
+    let mut review_extra = std::collections::BTreeMap::new();
+    review_extra.insert("review_action".to_string(), action.clone());
+    review_extra.insert(
+        "remaining_approvals".to_string(),
+        required.saturating_sub(collected).to_string(),
+    );
+    let review_sink_ev = gantry_core::SinkEvent::from_transfer(
+        "transfer_review",
+        &item,
+        &user.username,
+        review_extra,
+    );
+    state.engine.sinks().enqueue_event(&review_sink_ev);
+
+    if !is_partial_quorum && item.callback_url.is_some() {
         let released = item.status == QuarantineStatus::ApprovedReleased;
         let cb_payload = build_transfer_callback_payload("transfer.reviewed", &item, released);
         spawn_callback_delivery(
@@ -3322,6 +3453,9 @@ pub async fn public_share_upload(
             expires_at,
             created_at: now,
             updated_at: now,
+            required_approvals: dir_policy
+                .required_approvals
+                .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
             approvals: Vec::new(),
             gatekeeper_summary: serde_json::to_value(&gk_eval.decision)
                 .unwrap_or_else(|_| json!({})),
@@ -4122,6 +4256,9 @@ pub async fn run_connector_now(
                 expires_at,
                 created_at: now,
                 updated_at: now,
+                required_approvals: dir_policy
+                    .required_approvals
+                    .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
                 approvals: Vec::new(),
                 gatekeeper_summary: serde_json::to_value(&gk_eval.decision)
                     .unwrap_or_else(|_| json!({})),
@@ -5496,12 +5633,7 @@ pub async fn get_transfer_receipt(
         ApiError::NotFound("Released file blob is no longer available in filestore".to_string())
     })?;
 
-    let approvers: Vec<String> = item
-        .approvals
-        .iter()
-        .filter(|a| a.action.eq_ignore_ascii_case("approve"))
-        .map(|a| a.reviewer.clone())
-        .collect();
+    let approvers = item.distinct_approvers();
     let cdr_applied = item.clean_sha256.is_some();
     let urgent_override = item.approvals.iter().any(|a| a.urgent_override);
 
@@ -5734,6 +5866,8 @@ pub async fn get_transfer_status(
         "reasons": item.reasons,
         "reason_details": reason_details,
         "remediation_steps": remediation_steps,
+        "required_approvals": item.effective_required_approvals(),
+        "approvals_collected": item.approvals_collected(),
         "approvals": item.approvals,
         "created_at": item.created_at,
         "updated_at": item.updated_at,
@@ -6034,6 +6168,12 @@ pub async fn monthly_transfer_report(
 pub struct DiodePackageRequest {
     pub channel_id: String,
     pub transfer_id: String,
+    /// Optional Forward Error Correction (FEC) group size for unidirectional UDP diode framing (1..=64).
+    #[serde(default)]
+    pub fec_group_size: Option<u32>,
+    /// Optional redundant UDP pass count (1..=4).
+    #[serde(default)]
+    pub repeat_count: Option<u8>,
 }
 
 /// `POST /api/v4/diode/package` — Package an approved/released transfer into a sequenced,
@@ -6064,12 +6204,7 @@ pub async fn package_diode_transfer(
     })?;
 
     let seq = state.db().next_diode_send_sequence(&channel_id)?;
-    let approvers: Vec<String> = item
-        .approvals
-        .iter()
-        .filter(|a| a.action.eq_ignore_ascii_case("approve"))
-        .map(|a| a.reviewer.clone())
-        .collect();
+    let approvers = item.distinct_approvers();
     let manifest = ReleaseReceiptManifest {
         schema_version: "1.0".to_string(),
         transfer_id: item.id.clone(),
@@ -6116,12 +6251,33 @@ pub async fn package_diode_transfer(
         }),
     );
 
+    let fec_group_size = req
+        .fec_group_size
+        .unwrap_or(gantry_core::DEFAULT_DIODE_FEC_GROUP_SIZE)
+        .clamp(1, gantry_core::MAX_DIODE_FEC_GROUP_SIZE);
+    let repeat_count = req.repeat_count.unwrap_or(1).clamp(1, 4);
+    let data_chunks = packed
+        .bundle_bytes
+        .len()
+        .div_ceil(gantry_core::DIODE_UDP_CHUNK_BYTES) as u32;
+    let parity_chunks = data_chunks.div_ceil(fec_group_size);
+    let total_datagrams = (data_chunks + parity_chunks).saturating_mul(repeat_count as u32);
+
     ok(json!({
         "channel_id": channel_id,
         "sequence_number": packed.sequence_number,
         "bundle_filename": packed.bundle_filename,
         "bundle_size_bytes": packed.bundle_bytes.len(),
         "bundle_base64": STANDARD.encode(&packed.bundle_bytes),
+        "fec_plan": {
+            "protocol": "GNTF-XOR-FEC",
+            "fec_group_size": fec_group_size,
+            "data_chunks": data_chunks,
+            "parity_chunks": parity_chunks,
+            "repeat_count": repeat_count,
+            "total_datagrams": total_datagrams,
+            "max_recoverable_drops_per_group": 1,
+        },
         "receipt": packed.receipt,
     }))
 }
@@ -6308,18 +6464,61 @@ pub struct StructuredValidateRequest {
     pub content: Option<String>,
     #[serde(default)]
     pub content_base64: Option<String>,
+    /// When true, canonically reconstructs valid XML/JSON/CSV to destroy covert channels.
+    #[serde(default)]
+    pub canonicalize: bool,
 }
 
-/// `POST /api/v4/gatekeeper/structured/validate` — Validate an XML, JSON, or fixed-layout CSV
-/// payload against a strict schema allow-list rule (Priority 2 Item 12).
+/// `POST /api/v4/gatekeeper/structured/validate` — Validate (and optionally canonically sanitize)
+/// an XML, JSON, or fixed-layout CSV payload against a strict schema allow-list rule.
 pub async fn validate_structured_payload(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Json(req): Json<StructuredValidateRequest>,
-) -> ApiResult<ApiJson<gantry_core::StructuredValidationResult>> {
+) -> ApiResult<ApiJson<Value>> {
     let bytes = decode_json_bytes(req.content, req.content_base64, "structured validation")?;
     ensure_payload_bounds(&state, &bytes, "Structured payload")?;
     let rule = req.rule;
+    let canonicalize = req.canonicalize;
+    if canonicalize {
+        let san = tokio::task::spawn_blocking(move || {
+            gantry_core::sanitize_structured_data(&bytes, &rule)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("Structured sanitize worker failed: {e}")))?;
+        let _ = state.db().append_audit_log(
+            &user.username,
+            "gatekeeper.structured.sanitize",
+            &san.validation.schema_name,
+            if san.validation.valid {
+                "valid"
+            } else {
+                "invalid"
+            },
+            json!({
+                "kind": san.validation.kind,
+                "elements_checked": san.validation.elements_checked,
+                "rows_checked": san.validation.rows_checked,
+                "violation_count": san.validation.violations.len(),
+                "modified": san.modified,
+                "covert_channels_stripped": san.covert_channels_stripped,
+            }),
+        );
+        let canonical_b64 = san.canonical_bytes.as_deref().map(|b| STANDARD.encode(b));
+        return ok(json!({
+            "valid": san.validation.valid,
+            "schema_name": san.validation.schema_name,
+            "kind": san.validation.kind,
+            "elements_checked": san.validation.elements_checked,
+            "rows_checked": san.validation.rows_checked,
+            "violations": san.validation.violations,
+            "modified": san.modified,
+            "canonical_sha256": san.canonical_sha256,
+            "canonical_output_base64": canonical_b64,
+            "covert_channels_stripped": san.covert_channels_stripped,
+        }));
+    }
+
     let result =
         tokio::task::spawn_blocking(move || gantry_core::validate_structured_data(&bytes, &rule))
             .await
@@ -6336,5 +6535,17 @@ pub async fn validate_structured_payload(
             "violation_count": result.violations.len(),
         }),
     );
-    ok(result)
+    ok(serde_json::to_value(result).unwrap_or_else(|_| json!({})))
+}
+
+/// `POST /api/v4/gatekeeper/structured/sanitize` — Validate and canonically reconstruct an XML,
+/// JSON, or fixed-layout CSV payload to eliminate covert channels (comments, CDATA, key/attribute
+/// ordering, whitespace steganography). Fails closed if validation fails.
+pub async fn sanitize_structured_payload(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(mut req): Json<StructuredValidateRequest>,
+) -> ApiResult<ApiJson<Value>> {
+    req.canonicalize = true;
+    validate_structured_payload(State(state), AuthUser(user), Json(req)).await
 }

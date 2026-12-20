@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/jusso-dev/gantry"
+repository = "https://github.com/yumaitau/gantry"
 readme = "README.md"
 authors = ["Justin Middler <justin@yumait.com.au>"]
 keywords = ["security", "malware", "cdr", "triage", "yara"]
@@ -63,6 +63,7 @@ argon2 = "0.6"
 rand = "0.8"
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
 ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
+aws-lc-rs = "1.20"
 zeroize = "1"
 tokio-rustls = "0.26"
 rustls-pki-types = { version = "1.12", features = ["std"] }
@@ -73,9 +74,14 @@ goblin = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto"] }
 flate2 = "1"
 tar = "0.4"
+bzip2 = "0.6"
+lzma-rs = "0.3"
+sevenz-rust2 = "0.28"
+zstd = "0.14"
+cfb = "0.17"
 lopdf = { version = "0.48", default-features = false, features = ["chrono-clock"] }
 quick-xml = "0.42"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp", "tiff", "ico", "pnm", "tga", "qoi"] }
 
 # Static embedding & HTTP
 rust-embed = { version = "8", features = ["compression", "interpolate-folder-path"] }

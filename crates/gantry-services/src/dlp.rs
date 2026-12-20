@@ -430,6 +430,49 @@ pub fn au_medicare_valid(digits: &str) -> bool {
     sum % 10 == check_digit
 }
 
+/// Validate an 11-digit Australian Business Number (ABN) using official ATO weights
+/// `[10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19]` after subtracting 1 from the first digit, mod 89 == 0.
+pub fn au_abn_valid(digits: &str) -> bool {
+    const WEIGHTS: [u32; 11] = [10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+    let bytes = digits.as_bytes();
+    if bytes.len() != 11 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if bytes[0] == b'0' {
+        return false;
+    }
+    let first = bytes[0];
+    if bytes.iter().all(|&b| b == first) {
+        return false;
+    }
+    let mut sum: u32 = ((bytes[0] - b'0') as u32 - 1) * WEIGHTS[0];
+    for (&b, &w) in bytes[1..].iter().zip(WEIGHTS[1..].iter()) {
+        sum += ((b - b'0') as u32) * w;
+    }
+    sum.is_multiple_of(89)
+}
+
+/// Validate a 9-digit Australian Company Number (ACN) using official ASIC weights
+/// `[8, 7, 6, 5, 4, 3, 2, 1]` on the first 8 digits: `(10 - (sum % 10)) % 10 == 9th digit`.
+pub fn au_acn_valid(digits: &str) -> bool {
+    const WEIGHTS: [u32; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+    let bytes = digits.as_bytes();
+    if bytes.len() != 9 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let first = bytes[0];
+    if bytes.iter().all(|&b| b == first) {
+        return false;
+    }
+    let sum: u32 = bytes[..8]
+        .iter()
+        .zip(WEIGHTS.iter())
+        .map(|(&b, &w)| ((b - b'0') as u32) * w)
+        .sum();
+    let expected = (10 - (sum % 10)) % 10;
+    expected == (bytes[8] - b'0') as u32
+}
+
 /// Validate a US Social Security Number (`area`, `group`, `serial`) per SSA allocation rules.
 pub fn us_ssn_valid(area: u16, group: u16, serial: u16) -> bool {
     area != 0 && area != 666 && area < 900 && group != 0 && serial != 0
@@ -527,9 +570,13 @@ struct DlpPatterns {
     // Financial
     credit_card: Regex,
     iban: Regex,
+    au_abn: Regex,
+    au_acn: Regex,
+    au_bsb: Regex,
     // Government IDs
     au_tfn: Regex,
     au_medicare: Regex,
+    au_passport: Regex,
     us_ssn: Regex,
     // Generic PII
     email: Regex,
@@ -568,8 +615,12 @@ fn patterns() -> &'static DlpPatterns {
             r"[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){2,7}(?: [A-Z0-9]{1,4})?|[A-Z]{2}\d{2}[A-Z0-9]{11,30}",
         )
         .unwrap(),
+        au_abn: Regex::new(r"[1-9]\d[ -]?\d{3}[ -]?\d{3}[ -]?\d{3}").unwrap(),
+        au_acn: Regex::new(r"\d{3}[ -]\d{3}[ -]\d{3}|\d{9}").unwrap(),
+        au_bsb: Regex::new(r"\d{3}[ -]\d{3}").unwrap(),
         au_tfn: Regex::new(r"\d{3} \d{3} \d{3}|\d{3}-\d{3}-\d{3}|\d{9}").unwrap(),
         au_medicare: Regex::new(r"[2-6]\d{3}[ -]?\d{5}[ -]?\d").unwrap(),
+        au_passport: Regex::new(r"(?:PA|PB|PC|PD|PE|RA|RB|N|E|M|L|D|C|R)[0-9]{7}").unwrap(),
         us_ssn: Regex::new(r"\d{3}-\d{2}-\d{4}").unwrap(),
         email: Regex::new(r"\b[A-Za-z0-9._%+-]{2,64}@[A-Za-z0-9.-]{2,128}\.[A-Za-z]{2,10}\b")
             .unwrap(),
@@ -710,6 +761,37 @@ fn has_tfn_context(prefix_context: &str, text: &str, start: usize, end: usize) -
 fn has_medicare_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
     let ctx = build_context_window(prefix_context, text, start, end);
     ctx.contains("medicare")
+}
+
+fn has_abn_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
+    let ctx = build_context_window(prefix_context, text, start, end);
+    contains_keyword_word(&ctx, "abn")
+        || ctx.contains("business number")
+        || ctx.contains("australian business")
+}
+
+fn has_acn_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
+    let ctx = build_context_window(prefix_context, text, start, end);
+    contains_keyword_word(&ctx, "acn")
+        || contains_keyword_word(&ctx, "arbn")
+        || contains_keyword_word(&ctx, "asic")
+        || ctx.contains("company number")
+}
+
+fn has_bsb_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
+    let ctx = build_context_window(prefix_context, text, start, end);
+    contains_keyword_word(&ctx, "bsb")
+        || contains_keyword_word(&ctx, "eft")
+        || ctx.contains("bank state branch")
+        || ctx.contains("direct debit")
+        || ctx.contains("bank account")
+}
+
+fn has_passport_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
+    let ctx = build_context_window(prefix_context, text, start, end);
+    ctx.contains("passport")
+        || ctx.contains("travel document")
+        || contains_keyword_word(&ctx, "dfat")
 }
 
 fn append_context_tail(tail: &mut String, segment: &str) {
@@ -965,6 +1047,94 @@ fn scan_text_spans(
                 }
             }
         }
+
+        if !cap_reached {
+            for m in pat.au_abn.find_iter(text) {
+                if !is_alnum_boundary(text, m.start(), m.end()) {
+                    continue;
+                }
+                if !has_abn_context(prefix_context, text, m.start(), m.end()) {
+                    continue;
+                }
+                let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+                if au_abn_valid(&digits) {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-AU-ABN".to_string(),
+                        rule_name: "Australian Business Number (ABN)".to_string(),
+                        category: DlpCategory::Financial,
+                        severity: DlpSeverity::Medium,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 4,
+                    });
+                }
+            }
+        }
+
+        if !cap_reached {
+            for m in pat.au_acn.find_iter(text) {
+                if !is_token_boundary(text, m.start(), m.end(), b"-") {
+                    continue;
+                }
+                if !has_acn_context(prefix_context, text, m.start(), m.end()) {
+                    continue;
+                }
+                let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+                if au_acn_valid(&digits) {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-AU-ACN".to_string(),
+                        rule_name: "Australian Company Number (ACN)".to_string(),
+                        category: DlpCategory::Financial,
+                        severity: DlpSeverity::Medium,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 4,
+                    });
+                }
+            }
+        }
+
+        if !cap_reached {
+            for m in pat.au_bsb.find_iter(text) {
+                if !is_token_boundary(text, m.start(), m.end(), b"-") {
+                    continue;
+                }
+                // Never match a 6-digit slice embedded inside a longer space-grouped number
+                // (e.g. an 11-digit ABN `51 824 753 557` or 9-digit TFN/ACN `004 085 616`).
+                if m.as_str().contains(' ') {
+                    let prev_digit_group = m.start() >= 2
+                        && text.as_bytes()[m.start() - 1] == b' '
+                        && text.as_bytes()[m.start() - 2].is_ascii_digit();
+                    let next_digit_group = m.end() + 2 <= text.len()
+                        && text.as_bytes()[m.end()] == b' '
+                        && text.as_bytes()[m.end() + 1].is_ascii_digit();
+                    if prev_digit_group || next_digit_group {
+                        continue;
+                    }
+                }
+                if !has_bsb_context(prefix_context, text, m.start(), m.end()) {
+                    continue;
+                }
+                let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+                if digits.len() == 6 && !digits.starts_with("00") {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-AU-BSB".to_string(),
+                        rule_name: "Australian Bank-State-Branch (BSB)".to_string(),
+                        category: DlpCategory::Financial,
+                        severity: DlpSeverity::Medium,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 4,
+                    });
+                }
+            }
+        }
     }
 
     // 3. Government IDs (priority 3 — checksum + contextual validation)
@@ -1045,6 +1215,28 @@ fn scan_text_spans(
                         priority: 3,
                     });
                 }
+            }
+        }
+
+        if !cap_reached {
+            for m in pat.au_passport.find_iter(text) {
+                if !is_alnum_boundary(text, m.start(), m.end()) {
+                    continue;
+                }
+                if !has_passport_context(prefix_context, text, m.start(), m.end()) {
+                    continue;
+                }
+                push_span!(SpanMatch {
+                    start: m.start(),
+                    end: m.end(),
+                    rule_id: "DLP-AU-PASSPORT".to_string(),
+                    rule_name: "Australian Passport Number".to_string(),
+                    category: DlpCategory::GovernmentId,
+                    severity: DlpSeverity::High,
+                    action,
+                    masked_match: mask_sensitive_value(m.as_str()),
+                    priority: 3,
+                });
             }
         }
     }

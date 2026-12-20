@@ -1,3 +1,4 @@
+pub mod crypto;
 pub mod datastore;
 pub mod error;
 pub mod events;
@@ -10,15 +11,16 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use gantry_markings::ClassificationEngine;
 
+pub use crypto::{is_encrypted_blob, is_encrypted_string, AtRestCipher};
 pub use datastore::{
     all_schemas, compute_audit_entry_hash, hash_api_key, hash_password, redact_analysis_result,
     redact_list_sources, schema_for_index, search_fields_metadata, verify_password,
     AlertStatistics, AuditChainVerification, AuditLogEntry, Datastore, DiodeChannelState,
     DiodeSequenceCheck, ExpiryReport, HashSearchResult, IdempotencyRecord, LabelCount,
-    OidcStateFull, OidcStateRecord, Session, SiemSinkRow, SubmissionFileEdge, SystemCounts,
-    UserMfaRecord, ALERTS_SCHEMA, AUDIT_GENESIS_HASH, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA,
-    HEURISTICS_SCHEMA, RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA,
-    WORKFLOWS_SCHEMA,
+    OidcStateFull, OidcStateRecord, Session, SiemDlqEntry, SiemSinkRow, SubmissionFileEdge,
+    SystemCounts, TipConnectorRow, UserMfaRecord, ALERTS_SCHEMA, AUDIT_GENESIS_HASH,
+    BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA, RESULTS_SCHEMA,
+    SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
 };
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;
@@ -44,14 +46,32 @@ impl Storage {
     /// - Sharded filestore at `{data_dir}/filestore`
     pub fn open(data_dir: impl AsRef<Path>, markings: ClassificationEngine) -> StoreResult<Self> {
         let root = data_dir.as_ref();
+        let cipher = AtRestCipher::from_env_or_file(root, false)?;
+        Self::open_with_cipher(root, markings, cipher)
+    }
+
+    /// Open (or initialize) persistent storage rooted at `data_dir` with explicit AES-256-GCM
+    /// application-level encryption at rest for sensitive DB columns and sharded filestore blobs.
+    pub fn open_with_cipher(
+        data_dir: impl AsRef<Path>,
+        markings: ClassificationEngine,
+        cipher: Option<AtRestCipher>,
+    ) -> StoreResult<Self> {
+        let root = data_dir.as_ref();
         std::fs::create_dir_all(root)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
         }
-        let db = Arc::new(Datastore::open(root.join("gantry.db"))?);
-        let filestore = Arc::new(LocalFileStore::new(root.join("filestore"))?);
+        let db = Arc::new(Datastore::open_with_cipher(
+            root.join("gantry.db"),
+            cipher.clone(),
+        )?);
+        let filestore = Arc::new(LocalFileStore::new_with_cipher(
+            root.join("filestore"),
+            cipher,
+        )?);
         let events = Arc::new(EventHub::new());
         Ok(Self {
             db,

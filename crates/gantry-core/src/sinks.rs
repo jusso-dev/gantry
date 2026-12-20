@@ -10,16 +10,22 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures::future::join_all;
 use gantry_markings::ClassificationEngine;
-use gantry_models::{Alert, AlertStatus, FileInfo, LiveEvent, ResultSection, Submission, Verdict};
+use gantry_models::{
+    Alert, AlertStatus, CdrAnalysisReport, CdrOutcome, FileInfo, LiveEvent, ResultSection,
+    Submission, TransferQuarantineItem, Verdict,
+};
 use gantry_services::external_intel::{is_restricted_for_egress, is_tlp_red};
 use gantry_store::{Datastore, EventHub, SiemSinkRow};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderName, HeaderValue};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -35,6 +41,9 @@ const MAX_UDP_DATAGRAM_BYTES: usize = 60 * 1024;
 const MAX_SINK_ERROR_BODY_BYTES: usize = 4 * 1024;
 const MAX_MDE_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const SINK_QUEUE_CAPACITY: usize = 256;
+const SINK_MAX_RETRIES: u32 = 2;
+const DEFAULT_SPLUNK_SOURCETYPE: &str = "gantry:security";
+const DEFAULT_SPLUNK_SOURCE: &str = "gantry";
 const DEFAULT_MDE_API_URL: &str = "https://au.api.security.microsoft.com";
 const DEFAULT_MDE_SCOPE: &str = "https://api.securitycenter.microsoft.com/.default";
 const DEFAULT_MDE_CLIENT_SECRET_ENV: &str = "GANTRY_MDE_CLIENT_SECRET";
@@ -98,6 +107,8 @@ pub enum SyslogProtocol {
     #[default]
     Udp,
     Tcp,
+    /// RFC 5425 Syslog over TLS (octet-counting framed RFC 5424 CEF).
+    Tls,
 }
 
 impl SyslogProtocol {
@@ -105,6 +116,7 @@ impl SyslogProtocol {
         match self {
             SyslogProtocol::Udp => "udp",
             SyslogProtocol::Tcp => "tcp",
+            SyslogProtocol::Tls => "tls",
         }
     }
 }
@@ -174,12 +186,33 @@ impl<'de> Deserialize<'de> for MdeIndicatorAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SinkKind {
-    /// RFC 5424 Syslog carrying ArcSight CEF v0 mapped to Microsoft Sentinel `CommonSecurityLog`.
+    /// RFC 5424 Syslog carrying ArcSight CEF v0 mapped to Microsoft Sentinel `CommonSecurityLog`
+    /// (UDP, TCP, or RFC 5425 TLS).
     CefSyslog {
         host: String,
         port: u16,
         #[serde(default)]
         protocol: SyslogProtocol,
+        #[serde(default)]
+        min_score: i32,
+        /// Optional PEM-encoded CA certificate bundle for verifying internal/SOC RFC 5425 TLS syslog servers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ca_cert_pem: Option<String>,
+        /// Optional TLS SNI server name override (defaults to `host`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_server_name: Option<String>,
+    },
+    /// Splunk HTTP Event Collector (HEC) JSON event sink (`POST {url}/services/collector/event`).
+    SplunkHec {
+        url: String,
+        #[serde(default)]
+        hec_token: Option<String>,
+        #[serde(default)]
+        index: Option<String>,
+        #[serde(default)]
+        sourcetype: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
         #[serde(default)]
         min_score: i32,
     },
@@ -242,6 +275,7 @@ impl SinkKind {
     pub fn kind_str(&self) -> &'static str {
         match self {
             SinkKind::CefSyslog { .. } => "cef_syslog",
+            SinkKind::SplunkHec { .. } => "splunk_hec",
             SinkKind::SentinelWebhook { .. } => "sentinel_webhook",
             SinkKind::ElasticEcs { .. } => "elastic_ecs",
             SinkKind::GenericWebhook { .. } => "generic_webhook",
@@ -252,6 +286,7 @@ impl SinkKind {
     pub fn min_score(&self) -> i32 {
         match self {
             SinkKind::CefSyslog { min_score, .. }
+            | SinkKind::SplunkHec { min_score, .. }
             | SinkKind::SentinelWebhook { min_score, .. }
             | SinkKind::ElasticEcs { min_score, .. }
             | SinkKind::GenericWebhook { min_score, .. }
@@ -268,6 +303,13 @@ impl SinkKind {
                 protocol,
                 ..
             } => format!("{}://{}:{}", protocol.as_str(), host, port),
+            SinkKind::SplunkHec { url, index, .. } => {
+                let clean = strip_url_query_for_display(url);
+                match index.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(idx) => format!("{clean} (index={idx})"),
+                    None => clean,
+                }
+            }
             SinkKind::SentinelWebhook { url, .. } | SinkKind::GenericWebhook { url, .. } => {
                 strip_url_query_for_display(url)
             }
@@ -305,6 +347,21 @@ impl SinkKind {
     pub fn redacted(&self) -> Self {
         match self {
             SinkKind::CefSyslog { .. } => self.clone(),
+            SinkKind::SplunkHec {
+                url,
+                hec_token,
+                index,
+                sourcetype,
+                source,
+                min_score,
+            } => SinkKind::SplunkHec {
+                url: strip_url_query_for_display(url),
+                hec_token: redact_opt(hec_token.as_ref()),
+                index: index.clone(),
+                sourcetype: sourcetype.clone(),
+                source: source.clone(),
+                min_score: *min_score,
+            },
             SinkKind::SentinelWebhook {
                 url,
                 bearer_token,
@@ -390,6 +447,16 @@ impl SinkConfig {
     }
 }
 
+/// Outcome returned by replaying persisted SQLite SIEM dead-letter queue entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiemDlqReplaySummary {
+    pub sink_id: String,
+    pub attempted: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub remaining: u64,
+}
+
 /// Runtime status and delivery counters for a configured sink (safe for API/UI serialization).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SinkStatus {
@@ -403,6 +470,10 @@ pub struct SinkStatus {
     pub error_count: u64,
     #[serde(default)]
     pub dropped_count: u64,
+    #[serde(default)]
+    pub retried_count: u64,
+    #[serde(default)]
+    pub dead_letter_count: u64,
     pub last_sent: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
 }
@@ -626,6 +697,252 @@ impl SinkEvent {
             labels: Vec::new(),
             source_host: ev.source.clone().unwrap_or_else(default_source_host),
             metadata: ev.metadata.clone(),
+        }
+    }
+
+    /// Build a rich SIEM `SinkEvent` from a Deep CDR file rebuild (`POST /api/v4/cdr/protect`,
+    /// RFC 3507 ICAP, or Gatekeeper). Captures original & rebuilt SHA-256 digests, CDR engine,
+    /// outcome, policy, and every disarmed/issue code so SOC analysts can trace every file rebuild.
+    pub fn from_cdr_report(
+        report: &CdrAnalysisReport,
+        actor: &str,
+        channel: &str,
+        classification: &str,
+    ) -> Self {
+        let mut disarmed_codes: Vec<String> = Vec::new();
+        for item in &report.sanitisation_items {
+            if !disarmed_codes.contains(&item.code) {
+                disarmed_codes.push(item.code.clone());
+            }
+        }
+        for item in &report.issue_items {
+            if !disarmed_codes.contains(&item.code) {
+                disarmed_codes.push(item.code.clone());
+            }
+        }
+
+        let (score, verdict) = match report.outcome {
+            CdrOutcome::Clean => (0, "cdr_clean"),
+            CdrOutcome::Sanitised => (250, "cdr_sanitised"),
+            CdrOutcome::Disallowed => (900, "cdr_disallowed"),
+            CdrOutcome::Unsupported => (100, "cdr_unsupported"),
+        };
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("actor".to_string(), actor.to_string());
+        metadata.insert("channel".to_string(), channel.to_string());
+        metadata.insert("cdr_engine".to_string(), report.engine.clone());
+        metadata.insert(
+            "cdr_outcome".to_string(),
+            report.outcome.as_str().to_string(),
+        );
+        metadata.insert("cdr_policy".to_string(), report.policy_name.clone());
+        metadata.insert(
+            "original_sha256".to_string(),
+            report.original_sha256.clone(),
+        );
+        if !report.sanitized_sha256.is_empty() {
+            metadata.insert(
+                "sanitized_sha256".to_string(),
+                report.sanitized_sha256.clone(),
+            );
+        }
+        metadata.insert(
+            "sanitized_size".to_string(),
+            report.sanitized_size.to_string(),
+        );
+        metadata.insert(
+            "sanitised_count".to_string(),
+            report.sanitisation_items.len().to_string(),
+        );
+        metadata.insert(
+            "issue_count".to_string(),
+            report.issue_items.len().to_string(),
+        );
+        metadata.insert("processing_ms".to_string(), report.elapsed_ms.to_string());
+        if !disarmed_codes.is_empty() {
+            metadata.insert("disarmed_codes".to_string(), disarmed_codes.join(","));
+        }
+
+        let event_type = if channel.eq_ignore_ascii_case("icap") {
+            "icap_cdr".to_string()
+        } else {
+            "cdr_rebuild".to_string()
+        };
+
+        Self {
+            event_id: format!("cdr-{}", &Uuid::new_v4().simple().to_string()[..12]),
+            event_type,
+            timestamp: Utc::now(),
+            submission_id: report.original_sha256.clone(),
+            alert_id: None,
+            verdict: verdict.to_string(),
+            score,
+            classification: if classification.trim().is_empty() {
+                "TLP:CLEAR".to_string()
+            } else {
+                classification.to_string()
+            },
+            priority: if report.outcome == CdrOutcome::Disallowed {
+                Some("HIGH".to_string())
+            } else {
+                None
+            },
+            file_name: report.original_filename.clone(),
+            file_size: report.original_size as u64,
+            file_type: report.file_type.clone(),
+            mime_type: Some(report.mime.clone()),
+            sha256: report.original_sha256.clone(),
+            sha1: String::new(),
+            md5: String::new(),
+            signatures: disarmed_codes.clone(),
+            heuristics: disarmed_codes,
+            indicators: Vec::new(),
+            ips: Vec::new(),
+            domains: Vec::new(),
+            uris: Vec::new(),
+            mitre_attack: Vec::new(),
+            attack_categories: Vec::new(),
+            labels: vec![
+                format!("cdr:{}", report.outcome.as_str()),
+                format!("engine:{}", report.engine),
+            ],
+            source_host: default_source_host(),
+            metadata,
+        }
+    }
+
+    /// Build a SIEM `SinkEvent` for cross-domain transfer submissions, quarantine holds,
+    /// multi-approver quorum votes, rejections, and releases.
+    pub fn from_transfer(
+        event_type: impl Into<String>,
+        item: &TransferQuarantineItem,
+        actor: &str,
+        extra: BTreeMap<String, String>,
+    ) -> Self {
+        let mut metadata = extra;
+        metadata.insert("actor".to_string(), actor.to_string());
+        metadata.insert("transfer_id".to_string(), item.id.clone());
+        metadata.insert("submitter".to_string(), item.submitter.clone());
+        metadata.insert("source_domain".to_string(), item.source_domain.clone());
+        metadata.insert("target_domain".to_string(), item.target_domain.clone());
+        metadata.insert("direction".to_string(), item.direction.as_str().to_string());
+        metadata.insert("policy_name".to_string(), item.policy_name.clone());
+        metadata.insert("profile_name".to_string(), item.profile_name.clone());
+        metadata.insert(
+            "transfer_status".to_string(),
+            item.status.as_str().to_string(),
+        );
+        metadata.insert(
+            "required_approvals".to_string(),
+            item.effective_required_approvals().to_string(),
+        );
+        metadata.insert(
+            "approvals_collected".to_string(),
+            item.approvals_collected().to_string(),
+        );
+        if let Some(ref clean_sha) = item.clean_sha256 {
+            metadata.insert("sanitized_sha256".to_string(), clean_sha.clone());
+        }
+
+        let reasons: Vec<String> = item
+            .reasons
+            .iter()
+            .map(|r| r.as_str().to_string())
+            .collect();
+        let score = match item.status {
+            gantry_models::QuarantineStatus::Rejected => 850,
+            gantry_models::QuarantineStatus::PendingReview => 400,
+            gantry_models::QuarantineStatus::ApprovedReleased => 100,
+            _ => 200,
+        };
+
+        Self {
+            event_id: format!("tx-{}", &Uuid::new_v4().simple().to_string()[..12]),
+            event_type: event_type.into(),
+            timestamp: Utc::now(),
+            submission_id: item.id.clone(),
+            alert_id: None,
+            verdict: item.status.as_str().to_string(),
+            score,
+            classification: item.classification.clone(),
+            priority: None,
+            file_name: item.filename.clone(),
+            file_size: item.size,
+            file_type: item.file_type.clone(),
+            mime_type: None,
+            sha256: item.sha256.clone(),
+            sha1: String::new(),
+            md5: String::new(),
+            signatures: reasons.clone(),
+            heuristics: reasons,
+            indicators: Vec::new(),
+            ips: Vec::new(),
+            domains: Vec::new(),
+            uris: Vec::new(),
+            mitre_attack: Vec::new(),
+            attack_categories: Vec::new(),
+            labels: vec![
+                format!("direction:{}", item.direction.as_str()),
+                format!("status:{}", item.status.as_str()),
+            ],
+            source_host: default_source_host(),
+            metadata,
+        }
+    }
+
+    /// Build a SIEM `SinkEvent` for a security audit log entry (RBAC/SoD denials, policy changes,
+    /// authentication events).
+    pub fn from_audit(
+        actor: &str,
+        action: &str,
+        target: &str,
+        outcome: &str,
+        details: &serde_json::Value,
+    ) -> Self {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("actor".to_string(), actor.to_string());
+        metadata.insert("audit_action".to_string(), action.to_string());
+        metadata.insert("audit_target".to_string(), target.to_string());
+        metadata.insert("audit_outcome".to_string(), outcome.to_string());
+        if let Ok(compact) = serde_json::to_string(details) {
+            let truncated: String = compact.chars().take(1024).collect();
+            metadata.insert("audit_details".to_string(), truncated);
+        }
+        let score =
+            if outcome.eq_ignore_ascii_case("denied") || outcome.eq_ignore_ascii_case("failed") {
+                600
+            } else {
+                100
+            };
+        Self {
+            event_id: format!("aud-{}", &Uuid::new_v4().simple().to_string()[..12]),
+            event_type: "audit_event".to_string(),
+            timestamp: Utc::now(),
+            submission_id: target.to_string(),
+            alert_id: None,
+            verdict: outcome.to_string(),
+            score,
+            classification: "TLP:CLEAR".to_string(),
+            priority: None,
+            file_name: target.to_string(),
+            file_size: 0,
+            file_type: "audit/event".to_string(),
+            mime_type: None,
+            sha256: String::new(),
+            sha1: String::new(),
+            md5: String::new(),
+            signatures: vec![action.to_string()],
+            heuristics: vec![action.to_string()],
+            indicators: Vec::new(),
+            ips: Vec::new(),
+            domains: Vec::new(),
+            uris: Vec::new(),
+            mitre_attack: Vec::new(),
+            attack_categories: Vec::new(),
+            labels: vec![format!("audit:{action}")],
+            source_host: default_source_host(),
+            metadata,
         }
     }
 
@@ -931,6 +1248,11 @@ pub fn format_cef_line(event: &SinkEvent) -> String {
         "alert_updated" => "ALERT_UPDATED",
         "submission_completed" => "SUBMISSION_DONE",
         "fast_scan" => "FAST_SCAN",
+        "cdr_rebuild" => "CDR_REBUILD",
+        "icap_cdr" => "ICAP_CDR",
+        "gatekeeper_decision" => "GATEKEEPER",
+        "transfer_submit" | "transfer_review" | "transfer_event" => "TRANSFER_EVENT",
+        "audit_event" => "AUDIT_EVENT",
         "sink_test" => "SINK_TEST",
         _ => "GANTRY_EVENT",
     };
@@ -1074,6 +1396,11 @@ pub fn format_ecs_document(event: &SinkEvent) -> serde_json::Value {
     let action = match event.event_type.as_str() {
         "alert_created" | "alert_updated" => "file-triage-alert",
         "fast_scan" => "file-triage-fast-scan",
+        "cdr_rebuild" => "file-cdr-rebuild",
+        "icap_cdr" => "file-icap-cdr",
+        "gatekeeper_decision" => "file-gatekeeper-decision",
+        "transfer_submit" | "transfer_review" | "transfer_event" => "cross-domain-transfer",
+        "audit_event" => "security-audit",
         "sink_test" => "file-triage-sink-test",
         _ => "file-triage-submission",
     };
@@ -1208,6 +1535,39 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
+/// Format a `SinkEvent` as a Splunk HTTP Event Collector (HEC) JSON envelope
+/// (`POST /services/collector/event`).
+pub fn format_splunk_hec_event(
+    event: &SinkEvent,
+    index: Option<&str>,
+    sourcetype: Option<&str>,
+    source: Option<&str>,
+) -> serde_json::Value {
+    let time_secs = event.timestamp.timestamp() as f64
+        + (event.timestamp.timestamp_subsec_millis() as f64) / 1000.0;
+    let st = sourcetype
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SPLUNK_SOURCETYPE);
+    let src = source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SPLUNK_SOURCE);
+    let mut obj = serde_json::Map::new();
+    obj.insert("time".to_string(), serde_json::json!(time_secs));
+    obj.insert("host".to_string(), serde_json::json!(event.source_host));
+    obj.insert("source".to_string(), serde_json::json!(src));
+    obj.insert("sourcetype".to_string(), serde_json::json!(st));
+    if let Some(idx) = index.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("index".to_string(), serde_json::json!(idx));
+    }
+    obj.insert(
+        "event".to_string(),
+        serde_json::to_value(event).unwrap_or_else(|_| serde_json::json!({})),
+    );
+    serde_json::Value::Object(obj)
+}
+
 /// Format a `SinkEvent` as a Microsoft Defender for Endpoint Threat Indicator payload
 /// for `POST /api/indicators` (`FileSha256`).
 pub fn build_mde_indicator_payload(
@@ -1288,6 +1648,8 @@ struct SinkEntry {
     sent_count: AtomicU64,
     error_count: AtomicU64,
     dropped_count: AtomicU64,
+    retried_count: AtomicU64,
+    dead_letter_count: AtomicU64,
     cancelled: AtomicBool,
     last_sent: Mutex<Option<DateTime<Utc>>>,
     last_error: Mutex<Option<String>>,
@@ -1302,6 +1664,8 @@ impl SinkEntry {
             sent_count: AtomicU64::new(0),
             error_count: AtomicU64::new(0),
             dropped_count: AtomicU64::new(0),
+            retried_count: AtomicU64::new(0),
+            dead_letter_count: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             last_sent: Mutex::new(None),
             last_error: Mutex::new(None),
@@ -1336,6 +1700,8 @@ impl SinkEntry {
             sent_count: self.sent_count.load(Ordering::Relaxed),
             error_count: self.error_count.load(Ordering::Relaxed),
             dropped_count: self.dropped_count.load(Ordering::Relaxed),
+            retried_count: self.retried_count.load(Ordering::Relaxed),
+            dead_letter_count: self.dead_letter_count.load(Ordering::Relaxed),
             last_sent: *self.last_sent.lock(),
             last_error: self.last_error.lock().clone(),
         }
@@ -1345,6 +1711,14 @@ impl SinkEntry {
         self.sent_count.fetch_add(1, Ordering::Relaxed);
         *self.last_sent.lock() = Some(Utc::now());
         *self.last_error.lock() = None;
+    }
+
+    fn record_retry(&self) {
+        self.retried_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_dead_letter(&self) {
+        self.dead_letter_count.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_error(&self, err: String) {
@@ -1359,6 +1733,7 @@ impl SinkEntry {
     fn ensure_worker(
         self: &Arc<Self>,
         allow_mde_test_loopback: bool,
+        db: Option<Arc<Datastore>>,
     ) -> Option<mpsc::Sender<SinkEvent>> {
         if self.is_cancelled() || !self.config.enabled {
             return None;
@@ -1378,6 +1753,7 @@ impl SinkEntry {
         // `Arc<SinkEntry> <-> worker_tx` reference cycle.
         let weak_entry: Weak<SinkEntry> = Arc::downgrade(self);
         let worker_join = handle.spawn(async move {
+            const BACKOFF_MS: [u64; 2] = [100, 300];
             while let Some(event) = rx.recv().await {
                 let Some(entry) = weak_entry.upgrade() else {
                     break;
@@ -1385,28 +1761,68 @@ impl SinkEntry {
                 if entry.is_cancelled() || !entry.config.enabled {
                     break;
                 }
-                match deliver_to_sink_with_opts(&entry.config, &event, allow_mde_test_loopback)
-                    .await
-                {
-                    Ok(()) => {
-                        entry.record_success();
-                        debug!(
-                            sink_id = %entry.config.id,
-                            sink_kind = %entry.config.kind.kind_str(),
-                            event_id = %event.event_id,
-                            "delivered queued SIEM sink event"
-                        );
+                let mut delivered = false;
+                let mut last_err_msg = String::new();
+                for attempt in 0..=SINK_MAX_RETRIES {
+                    if entry.is_cancelled() || !entry.config.enabled {
+                        break;
                     }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        entry.record_error(msg.clone());
-                        warn!(
-                            sink_id = %entry.config.id,
-                            sink_kind = %entry.config.kind.kind_str(),
-                            error = %msg,
-                            "failed to deliver queued SIEM sink event"
-                        );
+                    if attempt > 0 {
+                        entry.record_retry();
+                        let delay = BACKOFF_MS
+                            .get((attempt - 1) as usize)
+                            .copied()
+                            .unwrap_or(300);
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        if entry.is_cancelled() || !entry.config.enabled {
+                            break;
+                        }
                     }
+                    match deliver_to_sink_with_opts(&entry.config, &event, allow_mde_test_loopback)
+                        .await
+                    {
+                        Ok(()) => {
+                            entry.record_success();
+                            debug!(
+                                sink_id = %entry.config.id,
+                                sink_kind = %entry.config.kind.kind_str(),
+                                event_id = %event.event_id,
+                                attempt,
+                                "delivered queued SIEM sink event"
+                            );
+                            delivered = true;
+                            break;
+                        }
+                        Err(err) => {
+                            last_err_msg = err.to_string();
+                            // Do not retry non-transient invalid configuration errors.
+                            if matches!(err, CoreError::InvalidInput(_)) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !delivered && !entry.is_cancelled() {
+                    entry.record_error(last_err_msg.clone());
+                    entry.record_dead_letter();
+                    if let Some(ref store) = db {
+                        if let Ok(ev_json) = serde_json::to_string(&event) {
+                            let _ = store.enqueue_siem_dlq(
+                                &entry.config.id,
+                                &event.event_id,
+                                &event.event_type,
+                                &ev_json,
+                                &last_err_msg,
+                            );
+                        }
+                    }
+                    warn!(
+                        sink_id = %entry.config.id,
+                        sink_kind = %entry.config.kind.kind_str(),
+                        event_id = %event.event_id,
+                        error = %last_err_msg,
+                        "failed to deliver queued SIEM sink event after retries (persisted to SQLite DLQ)"
+                    );
                 }
                 // Drop strong `entry` reference before awaiting next channel item.
                 drop(entry);
@@ -1620,12 +2036,50 @@ impl SinkManager {
                                 port,
                                 protocol,
                                 min_score: default_min_score,
+                                ca_cert_pem: std::env::var("GANTRY_SYSLOG_CA_PEM")
+                                    .ok()
+                                    .filter(|s| !s.trim().is_empty()),
+                                tls_server_name: std::env::var("GANTRY_SYSLOG_TLS_SERVER_NAME")
+                                    .ok()
+                                    .filter(|s| !s.trim().is_empty()),
                             },
                         });
                     }
                 } else {
-                    warn!(addr = %trimmed, "invalid GANTRY_SYSLOG_ADDR format; expected [udp|tcp]://host:port");
+                    warn!(addr = %trimmed, "invalid GANTRY_SYSLOG_ADDR format; expected [udp|tcp|tls]://host:port");
                 }
+            }
+        }
+
+        // 1b. Splunk HEC sink (environment-provisioned)
+        if let Ok(url) = std::env::var("GANTRY_SPLUNK_HEC_URL") {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() && mgr.get_status("env-splunk-hec").is_none() {
+                let hec_token = std::env::var("GANTRY_SPLUNK_HEC_TOKEN")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let index = std::env::var("GANTRY_SPLUNK_HEC_INDEX")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let sourcetype = std::env::var("GANTRY_SPLUNK_HEC_SOURCETYPE")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                mgr.register_sink_in_memory(SinkConfig {
+                    id: "env-splunk-hec".to_string(),
+                    name: "Splunk HEC (env)".to_string(),
+                    enabled: true,
+                    kind: SinkKind::SplunkHec {
+                        url: trimmed.to_string(),
+                        hec_token,
+                        index,
+                        sourcetype,
+                        source: Some(DEFAULT_SPLUNK_SOURCE.to_string()),
+                        min_score: default_min_score,
+                    },
+                });
             }
         }
 
@@ -2065,18 +2519,91 @@ impl SinkManager {
 
         let allow_loopback = self.allow_mde_test_loopback();
         for entry in snapshot {
-            if let Some(tx) = entry.ensure_worker(allow_loopback) {
+            if let Some(tx) = entry.ensure_worker(allow_loopback, self.db.clone()) {
                 if let Err(err) = tx.try_send(event.clone()) {
                     entry.record_dropped();
+                    if let Some(ref store) = self.db {
+                        if let Ok(ev_json) = serde_json::to_string(event) {
+                            let _ = store.enqueue_siem_dlq(
+                                &entry.config.id,
+                                &event.event_id,
+                                &event.event_type,
+                                &ev_json,
+                                &format!("queue saturated: {err}"),
+                            );
+                        }
+                    }
                     warn!(
                         sink_id = %entry.config.id,
                         sink_kind = %entry.config.kind.kind_str(),
                         error = %err,
-                        "SIEM sink queue saturated; dropping event to protect pipeline latency"
+                        "SIEM sink queue saturated; persisted event to SQLite DLQ"
                     );
                 }
             }
         }
+    }
+
+    /// Replay dead-lettered SIEM events persisted in SQLite `siem_dlq` for `sink_id`, removing
+    /// successfully delivered rows and returning structured replay telemetry.
+    pub async fn replay_dlq(
+        &self,
+        sink_id: &str,
+        limit: usize,
+    ) -> CoreResult<SiemDlqReplaySummary> {
+        let Some(ref store) = self.db else {
+            return Err(CoreError::InvalidInput(
+                "SIEM DLQ replay requires a persistent datastore".to_string(),
+            ));
+        };
+        let entry = self
+            .sinks
+            .read()
+            .iter()
+            .find(|e| e.config.id == sink_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("SIEM sink '{sink_id}' not found")))?;
+
+        let rows = store.list_siem_dlq(sink_id, limit)?;
+        let allow_loopback = self.allow_mde_test_loopback();
+        let mut attempted = 0usize;
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+
+        for row in rows {
+            attempted += 1;
+            let event: SinkEvent = match serde_json::from_str(&row.event_json) {
+                Ok(ev) => ev,
+                Err(err) => {
+                    let _ = store
+                        .record_siem_dlq_failure(row.id, &format!("corrupt DLQ event_json: {err}"));
+                    failed += 1;
+                    continue;
+                }
+            };
+            match deliver_to_sink_with_opts(&entry.config, &event, allow_loopback).await {
+                Ok(()) => {
+                    let _ = store.delete_siem_dlq(row.id);
+                    entry.record_success();
+                    succeeded += 1;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = store.record_siem_dlq_failure(row.id, &msg);
+                    entry.record_error(msg);
+                    failed += 1;
+                }
+            }
+        }
+
+        let remaining = store.count_siem_dlq(sink_id)?;
+        Ok(SiemDlqReplaySummary {
+            sink_id: sink_id.to_string(),
+            attempted,
+            succeeded,
+            failed,
+            remaining,
+        })
     }
 
     /// Spawn a background Tokio task subscribing to `EventHub::subscribe_live()` and forwarding
@@ -2316,6 +2843,8 @@ async fn deliver_to_sink_with_opts(
             host,
             port,
             protocol,
+            ca_cert_pem,
+            tls_server_name,
             ..
         } => {
             if host.trim().is_empty() || *port == 0 {
@@ -2324,7 +2853,63 @@ async fn deliver_to_sink_with_opts(
                 ));
             }
             let line = format_cef_line(event);
-            send_cef_syslog(host.trim(), *port, *protocol, &line).await
+            send_cef_syslog(
+                host.trim(),
+                *port,
+                *protocol,
+                &line,
+                ca_cert_pem.as_deref(),
+                tls_server_name.as_deref(),
+            )
+            .await
+        }
+        SinkKind::SplunkHec {
+            url,
+            hec_token,
+            index,
+            sourcetype,
+            source,
+            ..
+        } => {
+            if url.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "splunk_hec sink requires non-empty url".to_string(),
+                ));
+            }
+            let endpoint = if url
+                .trim_end_matches('/')
+                .ends_with("/services/collector/event")
+                || url.trim_end_matches('/').ends_with("/services/collector")
+            {
+                url.trim().to_string()
+            } else {
+                format!(
+                    "{}/services/collector/event",
+                    url.trim().trim_end_matches('/')
+                )
+            };
+            let (client, parsed) = build_pinned_sink_http_client(&endpoint, false).await?;
+            let payload = format_splunk_hec_event(
+                event,
+                index.as_deref(),
+                sourcetype.as_deref(),
+                source.as_deref(),
+            );
+            let mut req = client.post(parsed.as_str()).json(&payload);
+            if let Some(tok) = hec_token.as_deref().filter(|s| !s.is_empty()) {
+                req = req.header("Authorization", format!("Splunk {tok}"));
+            }
+            let resp = req.send().await.map_err(|e| {
+                CoreError::Internal(format!("Splunk HEC POST failed: {}", e.without_url()))
+            })?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = read_error_body_bounded(resp).await;
+                return Err(CoreError::Internal(format!(
+                    "Splunk HEC returned HTTP {status}: {body}"
+                )));
+            }
+            Ok(())
         }
         SinkKind::SentinelWebhook {
             url, bearer_token, ..
@@ -2939,6 +3524,8 @@ async fn send_cef_syslog(
     port: u16,
     protocol: SyslogProtocol,
     line: &str,
+    ca_cert_pem: Option<&str>,
+    tls_server_name: Option<&str>,
 ) -> CoreResult<()> {
     let host_clean = host
         .trim()
@@ -3001,6 +3588,85 @@ async fn send_cef_syslog(
                 .map_err(|e| CoreError::Internal(format!("TCP syslog flush failed: {e}")))?;
             Ok(())
         }
+        SyslogProtocol::Tls => {
+            let io_timeout = Duration::from_secs(DEFAULT_SINK_HTTP_TIMEOUT_SECS);
+            let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
+            if let Some(pem) = ca_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut loaded = 0usize;
+                for cert_res in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                    let cert = cert_res.map_err(|e| {
+                        CoreError::InvalidInput(format!("invalid syslog TLS ca_cert_pem: {e}"))
+                    })?;
+                    root_store.add(cert).map_err(|e| {
+                        CoreError::InvalidInput(format!("failed adding syslog CA cert: {e}"))
+                    })?;
+                    loaded += 1;
+                }
+                if loaded == 0 {
+                    return Err(CoreError::InvalidInput(
+                        "syslog TLS ca_cert_pem contained no valid X.509 certificates".to_string(),
+                    ));
+                }
+            }
+            if root_store.is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "cef_syslog TLS protocol requires 'ca_cert_pem' to verify the syslog collector certificate"
+                        .to_string(),
+                ));
+            }
+
+            let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+            let tls_cfg =
+                tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| {
+                        CoreError::Internal(format!(
+                            "failed configuring TLS protocol versions for syslog: {e}"
+                        ))
+                    })?
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth();
+            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let sni_raw = tls_server_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&host_clean);
+            let server_name = ServerName::try_from(sni_raw.to_string()).map_err(|e| {
+                CoreError::InvalidInput(format!("invalid syslog TLS server name '{sni_raw}': {e}"))
+            })?;
+
+            let tcp = tokio::time::timeout(io_timeout, TcpStream::connect(&target))
+                .await
+                .map_err(|_| {
+                    CoreError::Internal(format!("TLS syslog connect to {target} timed out"))
+                })?
+                .map_err(|e| {
+                    CoreError::Internal(format!("TLS syslog connect to {target} failed: {e}"))
+                })?;
+
+            let mut tls_stream =
+                tokio::time::timeout(io_timeout, connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| {
+                        CoreError::Internal(format!("TLS syslog handshake to {target} timed out"))
+                    })?
+                    .map_err(|e| {
+                        CoreError::Internal(format!("TLS syslog handshake to {target} failed: {e}"))
+                    })?;
+
+            // RFC 5425 octet-counting framing: `<MSG-LEN> <RFC5424-MSG>`
+            let framed = format!("{} {line}", line.len());
+            tokio::time::timeout(io_timeout, tls_stream.write_all(framed.as_bytes()))
+                .await
+                .map_err(|_| CoreError::Internal("TLS syslog write timed out".to_string()))?
+                .map_err(|e| CoreError::Internal(format!("TLS syslog write failed: {e}")))?;
+            tokio::time::timeout(io_timeout, tls_stream.flush())
+                .await
+                .map_err(|_| CoreError::Internal("TLS syslog flush timed out".to_string()))?
+                .map_err(|e| CoreError::Internal(format!("TLS syslog flush failed: {e}")))?;
+            let _ = tls_stream.shutdown().await;
+            Ok(())
+        }
     }
 }
 
@@ -3049,6 +3715,8 @@ fn parse_syslog_addr(raw: &str) -> Option<(SyslogProtocol, String, u16)> {
         (SyslogProtocol::Udp, r)
     } else if let Some(r) = raw.strip_prefix("tcp://") {
         (SyslogProtocol::Tcp, r)
+    } else if let Some(r) = raw.strip_prefix("tls://") {
+        (SyslogProtocol::Tls, r)
     } else if raw.contains("://") {
         return None;
     } else {

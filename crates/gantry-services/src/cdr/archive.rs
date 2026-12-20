@@ -2,10 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use std::time::Instant;
 
+use flate2::read::GzDecoder;
+use flate2::{Compression, GzBuilder};
 use gantry_identify::{identify_bytes_with_name, open_zip_validated};
 use gantry_models::{
     ArchiveManifest, ArchiveManifestEntry, ArchiveMemberReport, CdrAnalysisReport, CdrOutcome,
     CdrPolicy, PolicyAction, ProcessingResultCode,
+};
+use tar::{
+    Archive as TarArchive, Builder as TarBuilder, EntryType as TarEntryType, Header as TarHeader,
 };
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -593,7 +598,7 @@ pub(crate) fn protect_archive(
             }
         };
 
-        if encrypted {
+        if encrypted && policy.decryption_passwords.is_empty() {
             collector.record_issue(
                 5005,
                 "ARCH-ENCRYPTED",
@@ -808,41 +813,89 @@ pub(crate) fn protect_archive(
             break;
         }
 
-        let mut entry = match archive.by_index(i) {
-            Ok(e) => e,
-            Err(err) => {
+        let remaining_total = max_total_bytes.saturating_sub(*shared_uncompressed);
+        let effective_cap = max_stream_bytes.min(remaining_total);
+        let read_limit = effective_cap.saturating_add(1);
+        let mut member_bytes = Vec::new();
+        if encrypted {
+            let mut decrypted_ok = false;
+            for candidate in policy
+                .decryption_passwords
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .take(8)
+            {
+                if let Ok(mut entry) = archive.by_index_decrypt(i, candidate.as_bytes()) {
+                    let mut buf = Vec::new();
+                    if entry
+                        .by_ref()
+                        .take(read_limit)
+                        .read_to_end(&mut buf)
+                        .is_ok()
+                    {
+                        member_bytes = buf;
+                        decrypted_ok = true;
+                        break;
+                    }
+                }
+            }
+            if !decrypted_ok {
+                collector.record_issue(
+                    5005,
+                    "ARCH-ENCRYPTED",
+                    "archive.structure",
+                    &effective_name,
+                    format!(
+                        "Encrypted archive entry '{effective_name}' blocked (supplied password did not match)"
+                    ),
+                    "high",
+                    ProcessingResultCode::EncryptedArchive,
+                );
+                break;
+            }
+            collector.record_remedy(
+                5005,
+                "ARCH-DECRYPTED",
+                "archive.structure",
+                &effective_name,
+                format!(
+                    "Decrypted password-protected ZIP entry '{effective_name}' using caller-supplied password for deep CDR"
+                ),
+                "medium",
+            );
+        } else {
+            let mut entry = match archive.by_index(i) {
+                Ok(e) => e,
+                Err(err) => {
+                    collector.record_issue(
+                        5005,
+                        "ARCH-CORRUPT",
+                        "archive.structure",
+                        &effective_name,
+                        format!("Corrupt or unsupported archive entry '{effective_name}': {err}"),
+                        "high",
+                        ProcessingResultCode::Rejected,
+                    );
+                    break;
+                }
+            };
+            if let Err(err) = entry
+                .by_ref()
+                .take(read_limit)
+                .read_to_end(&mut member_bytes)
+            {
                 collector.record_issue(
                     5005,
                     "ARCH-CORRUPT",
                     "archive.structure",
                     &effective_name,
-                    format!("Corrupt or unsupported archive entry '{effective_name}': {err}"),
+                    format!("Failed to decompress archive entry '{effective_name}': {err}"),
                     "high",
                     ProcessingResultCode::Rejected,
                 );
                 break;
             }
-        };
-
-        let mut member_bytes = Vec::new();
-        let remaining_total = max_total_bytes.saturating_sub(*shared_uncompressed);
-        let effective_cap = max_stream_bytes.min(remaining_total);
-        let read_limit = effective_cap.saturating_add(1);
-        if let Err(err) = entry
-            .by_ref()
-            .take(read_limit)
-            .read_to_end(&mut member_bytes)
-        {
-            collector.record_issue(
-                5005,
-                "ARCH-CORRUPT",
-                "archive.structure",
-                &effective_name,
-                format!("Failed to decompress archive entry '{effective_name}': {err}"),
-                "high",
-                ProcessingResultCode::Rejected,
-            );
-            break;
         }
         let actual_size = member_bytes.len() as u64;
         if actual_size > max_stream_bytes
@@ -1778,4 +1831,1042 @@ pub(crate) fn protect_archive(
         Some(report_manifest),
     );
     (report, Some(out_zip))
+}
+
+/// Detect whether `bytes` represent a POSIX USTAR/GNU TAR archive or a GZIP-compressed TAR
+/// (`.tar`, `.tar.gz`, `.tgz`), returning `Some(is_gzipped)` if so.
+pub(crate) fn detect_tar_archive_kind(
+    bytes: &[u8],
+    file_type: &str,
+    lower_name: &str,
+) -> Option<bool> {
+    let is_gzip_magic = bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B;
+    let ext_is_tgz = lower_name.ends_with(".tar.gz") || lower_name.ends_with(".tgz");
+    let ext_is_tar = lower_name.ends_with(".tar");
+
+    if is_gzip_magic {
+        if ext_is_tgz {
+            return Some(true);
+        }
+        // Probe first 512 bytes of gzip stream to see if it decompresses to a POSIX USTAR TAR header.
+        let mut dec = GzDecoder::new(Cursor::new(bytes));
+        let mut hdr = [0u8; 512];
+        if dec.read_exact(&mut hdr).is_ok() && &hdr[257..262] == b"ustar" {
+            return Some(true);
+        }
+        return None;
+    }
+
+    let has_ustar_magic = bytes.len() >= 512 && &bytes[257..262] == b"ustar";
+    if has_ustar_magic || file_type == "archive/tar" || ext_is_tar {
+        return Some(false);
+    }
+
+    None
+}
+
+fn build_canonical_tar_bytes(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, std::io::Error> {
+    let mut builder = TarBuilder::new(Vec::new());
+    for (member_path, data) in entries {
+        let mut header = TarHeader::new_ustar();
+        header.set_entry_type(TarEntryType::Regular);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(0);
+        header.set_cksum();
+        builder.append_data(&mut header, member_path, Cursor::new(data))?;
+    }
+    builder.into_inner()
+}
+
+/// Pure-Rust recursive Deep CDR for TAR and GZIP-compressed TAR (`.tar`, `.tar.gz`, `.tgz`).
+///
+/// Enforces:
+/// - Bounded GZIP decompression + expansion ratio bomb guard
+/// - Depth, nested-archive count, entry count, and uncompressed byte limits
+/// - Symlink / hardlink / device / FIFO stripping (anti-symlink-escape)
+/// - Tar-Slip / path-traversal enforcement (`policy.archive.unsafe_entry_paths`)
+/// - Executable stripping (`policy.archive.strip_executables`)
+/// - Recursive CDR of every regular member (PDF, OOXML, HTML/SVG, images, nested archives)
+/// - Canonical USTAR rebuild (mode 0644, uid/gid/mtime zeroed) + deterministic GZIP header
+/// - Strict Pass-1 -> Pass-2 idempotency
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn protect_tar_archive(
+    bytes: &[u8],
+    is_gzipped: bool,
+    file_type: &str,
+    original_filename: &str,
+    safe_name: &str,
+    original_sha256: &str,
+    policy: &CdrPolicy,
+    depth: u32,
+    nested_archives: &mut usize,
+    shared_uncompressed: &mut u64,
+    started: Instant,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    let mime = if is_gzipped {
+        "application/gzip".to_string()
+    } else {
+        "application/x-tar".to_string()
+    };
+
+    if !policy.archive.recursive_cdr {
+        let mut collector = ReportCollector::new();
+        collector.apply(
+            PolicyAction::Allow,
+            5005,
+            "ARCH-DISABLED",
+            "archive.recursive_cdr",
+            safe_name,
+            "Recursive archive CDR disabled by policy; TAR archive passed through unmodified",
+            "low",
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Clean,
+                policy,
+                "tar-archive-cdr",
+                file_type,
+                original_filename,
+                safe_name.to_string(),
+                mime,
+                bytes.len(),
+                bytes.len(),
+                original_sha256,
+                original_sha256.to_string(),
+                "signature match",
+                started,
+                Vec::new(),
+                None,
+            ),
+            Some(bytes.to_vec()),
+        );
+    }
+
+    if depth >= policy.archive.max_depth {
+        let mut collector = ReportCollector::new();
+        collector.record_issue(
+            5005,
+            "ARCH-MAXDEPTH",
+            "archive.max_depth",
+            safe_name,
+            format!(
+                "Nested TAR archive exceeded maximum recursion depth ({depth} >= {})",
+                policy.archive.max_depth
+            ),
+            "medium",
+            ProcessingResultCode::ExceededArchiveDepth,
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "tar-archive-cdr",
+                file_type,
+                original_filename,
+                safe_name.to_string(),
+                mime,
+                bytes.len(),
+                0,
+                original_sha256,
+                String::new(),
+                "signature match",
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
+
+    if depth > 0 {
+        *nested_archives = nested_archives.saturating_add(1);
+        if *nested_archives > policy.archive.max_nested_archives {
+            let mut collector = ReportCollector::new();
+            collector.record_issue(
+                5005,
+                "ARCH-MAXNESTED",
+                "archive.max_nested_archives",
+                safe_name,
+                format!(
+                    "Nested archive count ({}) exceeded policy limit ({})",
+                    *nested_archives, policy.archive.max_nested_archives
+                ),
+                "high",
+                ProcessingResultCode::ExceededArchiveDepth,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "tar-archive-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
+    }
+
+    let max_stream_bytes = policy.sys.max_stream_bytes;
+    let max_total_bytes = policy.archive.max_uncompressed_bytes;
+    let max_ratio = policy.sys.max_expansion_ratio;
+
+    let mut collector = ReportCollector::new();
+
+    // Bounded GZIP gunzipping when compressed
+    let tar_buf: Vec<u8> = if is_gzipped {
+        let mut dec = GzDecoder::new(Cursor::new(bytes));
+        let mut raw = Vec::new();
+        let cap = max_total_bytes.saturating_add(1);
+        if let Err(err) = dec.by_ref().take(cap).read_to_end(&mut raw) {
+            collector.record_issue(
+                5005,
+                "ARCH-CORRUPT",
+                "archive.structure",
+                safe_name,
+                format!("Corrupt or unreadable GZIP stream in TAR archive: {err}"),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "tar-archive-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
+        if (raw.len() as u64) > max_total_bytes {
+            collector.record_issue(
+                9003,
+                "ARCH-ZIPBOMB",
+                "archive.structure",
+                safe_name,
+                format!(
+                    "GZIP TAR decompressed size exceeds maximum uncompressed budget ({max_total_bytes} bytes)"
+                ),
+                "high",
+                ProcessingResultCode::ExceededArchiveSize,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "tar-archive-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
+        if (raw.len() as u64) >= MIN_ZIP_EXPANSION_FLOOR_BYTES
+            && (raw.len() as u64) > (bytes.len() as u64).max(1).saturating_mul(max_ratio as u64)
+        {
+            collector.record_issue(
+                9003,
+                "ARCH-ZIPBOMB",
+                "archive.structure",
+                safe_name,
+                format!(
+                    "GZIP TAR decompression expansion ratio exceeded policy limit ({max_ratio}x)"
+                ),
+                "high",
+                ProcessingResultCode::ExceededArchiveSize,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "tar-archive-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
+        raw
+    } else {
+        bytes.to_vec()
+    };
+
+    if tar_buf.len() < 512 {
+        collector.record_issue(
+            5005,
+            "ARCH-CORRUPT",
+            "archive.structure",
+            safe_name,
+            "TAR archive is truncated (< 512 byte header)",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "tar-archive-cdr",
+                file_type,
+                original_filename,
+                safe_name.to_string(),
+                mime,
+                bytes.len(),
+                0,
+                original_sha256,
+                String::new(),
+                "signature match",
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
+    }
+
+    let mut archive = TarArchive::new(Cursor::new(&tar_buf));
+    let entries_iter = match archive.entries() {
+        Ok(it) => it,
+        Err(err) => {
+            collector.record_issue(
+                5005,
+                "ARCH-CORRUPT",
+                "archive.structure",
+                safe_name,
+                format!("Failed reading TAR entries: {err}"),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "tar-archive-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
+    };
+
+    let mut seen_names_lower: BTreeSet<String> = BTreeSet::new();
+    let mut seen_output_lower: BTreeSet<String> = BTreeSet::new();
+    let mut rebuilt_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut archive_members: Vec<ArchiveMemberReport> = Vec::new();
+    let mut manifest = ArchiveManifest::default();
+    let mut existing_manifest_entry: Option<(ArchiveManifest, Vec<u8>)> = None;
+    let mut total_this_archive: u64 = 0;
+    let mut file_count: usize = 0;
+    let mut raw_entry_count: usize = 0;
+
+    for entry_res in entries_iter {
+        if collector.disallowed {
+            break;
+        }
+        if is_timed_out(started, policy) {
+            collector.record_issue(
+                9005,
+                "SYS-TIMEOUT",
+                "sys.limits",
+                safe_name,
+                format!(
+                    "TAR archive CDR exceeded {}s timeout",
+                    policy.sys.timeout_secs
+                ),
+                "high",
+                ProcessingResultCode::TimeoutExceeded,
+            );
+            break;
+        }
+
+        raw_entry_count += 1;
+        if raw_entry_count > policy.sys.max_object_count {
+            collector.record_issue(
+                5005,
+                "ARCH-MAXFILES",
+                "archive.max_files",
+                safe_name,
+                format!(
+                    "TAR entry count exceeded safety limit ({})",
+                    policy.sys.max_object_count
+                ),
+                "high",
+                ProcessingResultCode::ExceededArchiveFileNumber,
+            );
+            break;
+        }
+
+        let mut entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                collector.record_issue(
+                    5005,
+                    "ARCH-CORRUPT",
+                    "archive.structure",
+                    safe_name,
+                    format!("Corrupt TAR entry encountered: {err}"),
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                break;
+            }
+        };
+
+        let entry_type = entry.header().entry_type();
+        let orig_name = match entry.path() {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(_) => {
+                collector.record_issue(
+                    5005,
+                    "ARCH-CORRUPT",
+                    "archive.structure",
+                    safe_name,
+                    "TAR entry has unreadable path",
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                break;
+            }
+        };
+
+        // Skip benign directory entries (files carry their full paths)
+        if entry_type.is_dir() {
+            continue;
+        }
+
+        // Reject or strip symlinks, hardlinks, FIFOs, character/block devices
+        if !entry_type.is_file() {
+            let reason = format!(
+                "Non-regular TAR entry '{orig_name}' (type {:?}) stripped for symlink/device safety",
+                entry_type
+            );
+            let strip = collector.apply(
+                policy.archive.unsafe_entry_paths,
+                5002,
+                "ARCH-SYMLINK",
+                "archive.unsafe_entry_paths",
+                &orig_name,
+                reason.clone(),
+                "high",
+            );
+            if strip || policy.archive.unsafe_entry_paths == PolicyAction::Disallow {
+                if !collector.disallowed {
+                    let safe_ph_base = normalise_unsafe_path(&orig_name, &seen_output_lower);
+                    if policy.archive.write_placeholders {
+                        let ph_path = format!("{safe_ph_base}.txt");
+                        let ph_bytes =
+                            make_placeholder_content(&orig_name, CdrOutcome::Disallowed, &reason);
+                        seen_output_lower.insert(ph_path.to_ascii_lowercase());
+                        rebuilt_entries.push((ph_path.clone(), ph_bytes));
+                        manifest.failed.push(ArchiveManifestEntry {
+                            filename: ph_path,
+                            original_filename: orig_name.clone(),
+                            outcome: CdrOutcome::Disallowed,
+                            reason: Some(reason.clone()),
+                        });
+                    } else {
+                        manifest.failed.push(ArchiveManifestEntry {
+                            filename: safe_ph_base,
+                            original_filename: orig_name.clone(),
+                            outcome: CdrOutcome::Disallowed,
+                            reason: Some(reason.clone()),
+                        });
+                    }
+                    archive_members.push(ArchiveMemberReport {
+                        path: orig_name,
+                        file_type: "archive/special".to_string(),
+                        outcome: CdrOutcome::Disallowed,
+                        engine: "tar-archive-cdr".to_string(),
+                        sanitised_count: 0,
+                        issue_count: 1,
+                    });
+                }
+                continue;
+            }
+            // Never allow symlinks or devices even under Allow policy
+            collector.record_issue(
+                5002,
+                "ARCH-SYMLINK",
+                "archive.unsafe_entry_paths",
+                &orig_name,
+                reason,
+                "high",
+                ProcessingResultCode::BlockedByCdr,
+            );
+            break;
+        }
+
+        // Check for non-canonical metadata on Pass 1 (mode/uid/gid/mtime)
+        let hdr = entry.header();
+        let meta_non_canonical = hdr.mode().ok() != Some(0o644)
+            || hdr.uid().ok() != Some(0)
+            || hdr.gid().ok() != Some(0)
+            || hdr.mtime().ok() != Some(0)
+            || hdr.username().ok().flatten().is_some_and(|u| !u.is_empty())
+            || hdr
+                .groupname()
+                .ok()
+                .flatten()
+                .is_some_and(|g| !g.is_empty());
+
+        file_count += 1;
+        if file_count > policy.archive.max_files {
+            collector.record_issue(
+                5005,
+                "ARCH-MAXFILES",
+                "archive.max_files",
+                &orig_name,
+                format!(
+                    "TAR file count ({file_count}) exceeds policy limit ({})",
+                    policy.archive.max_files
+                ),
+                "high",
+                ProcessingResultCode::ExceededArchiveFileNumber,
+            );
+            break;
+        }
+
+        let lower_orig = orig_name.to_ascii_lowercase();
+        if !seen_names_lower.insert(lower_orig.clone()) {
+            collector.record_issue(
+                5005,
+                "ARCH-DUPENTRY",
+                "archive.structure",
+                &orig_name,
+                format!("Duplicate TAR entry path '{orig_name}' rejected"),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            break;
+        }
+
+        // Tar-Slip / unsafe path check
+        let mut target_path = orig_name.clone();
+        if is_zip_slip_path(&orig_name) || has_unsafe_trailing_chars(&orig_name) {
+            let strip = collector.apply(
+                policy.archive.unsafe_entry_paths,
+                5001,
+                "ARCH-ZIPSLIP",
+                "archive.unsafe_entry_paths",
+                &orig_name,
+                format!("Unsafe TAR entry path '{orig_name}' (Tar-Slip / traversal)"),
+                "high",
+            );
+            if collector.disallowed {
+                break;
+            }
+            if strip {
+                target_path = normalise_unsafe_path(&orig_name, &seen_output_lower);
+            } else {
+                collector.record_issue(
+                    5001,
+                    "ARCH-ZIPSLIP",
+                    "archive.unsafe_entry_paths",
+                    &orig_name,
+                    format!("Refusing unsafe TAR entry path '{orig_name}'"),
+                    "high",
+                    ProcessingResultCode::BlockedByCdr,
+                );
+                break;
+            }
+        }
+
+        let declared_size = entry.size();
+        if declared_size > max_stream_bytes {
+            collector.record_issue(
+                9003,
+                "ARCH-ZIPBOMB",
+                "archive.structure",
+                &orig_name,
+                format!(
+                    "TAR member '{orig_name}' size ({declared_size}) exceeds max_stream_bytes ({max_stream_bytes})"
+                ),
+                "high",
+                ProcessingResultCode::ExceededArchiveSize,
+            );
+            break;
+        }
+
+        let mut member_bytes = Vec::new();
+        if let Err(err) = entry
+            .by_ref()
+            .take(max_stream_bytes.saturating_add(1))
+            .read_to_end(&mut member_bytes)
+        {
+            collector.record_issue(
+                5005,
+                "ARCH-CORRUPT",
+                "archive.structure",
+                &orig_name,
+                format!("Failed reading TAR member '{orig_name}': {err}"),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            break;
+        }
+        if (member_bytes.len() as u64) > max_stream_bytes {
+            collector.record_issue(
+                9003,
+                "ARCH-ZIPBOMB",
+                "archive.structure",
+                &orig_name,
+                format!("TAR member '{orig_name}' exceeded max_stream_bytes"),
+                "high",
+                ProcessingResultCode::ExceededArchiveSize,
+            );
+            break;
+        }
+
+        total_this_archive = total_this_archive.saturating_add(member_bytes.len() as u64);
+        *shared_uncompressed = shared_uncompressed.saturating_add(member_bytes.len() as u64);
+        if total_this_archive > max_total_bytes || *shared_uncompressed > max_total_bytes {
+            collector.record_issue(
+                9003,
+                "ARCH-ZIPBOMB",
+                "archive.structure",
+                &orig_name,
+                format!("TAR archive aggregate uncompressed size exceeded limit ({max_total_bytes} bytes)"),
+                "high",
+                ProcessingResultCode::ExceededArchiveSize,
+            );
+            break;
+        }
+
+        // Detect idempotent manifest.json produced by a prior Gantry TAR CDR pass
+        if target_path.eq_ignore_ascii_case("manifest.json") && policy.archive.write_manifest {
+            if let Some(parsed) = parse_strict_archive_manifest(&member_bytes) {
+                existing_manifest_entry = Some((parsed, member_bytes));
+                continue;
+            }
+        }
+
+        if meta_non_canonical {
+            collector.record_remedy(
+                5006,
+                "ARCH-TARMETA",
+                "archive.structure",
+                &target_path,
+                "Normalized TAR entry metadata (uid/gid/mtime/mode) to eliminate covert channels",
+                "low",
+            );
+        }
+
+        let ident = identify_bytes_with_name(&member_bytes, Some(&target_path));
+
+        // Executable member check
+        if is_executable_member(&ident.file_type, &target_path, &member_bytes) {
+            let reason = format!(
+                "Executable member '{target_path}' ({}) stripped by TAR archive CDR",
+                ident.file_type
+            );
+            let strip = collector.apply(
+                policy.archive.strip_executables,
+                5003,
+                "ARCH-EXEC",
+                "archive.strip_executables",
+                &target_path,
+                reason.clone(),
+                "high",
+            );
+            if collector.disallowed {
+                break;
+            }
+            if strip {
+                if policy.archive.write_placeholders {
+                    let ph_path = format!("{target_path}.txt");
+                    let ph_bytes =
+                        make_placeholder_content(&orig_name, CdrOutcome::Disallowed, &reason);
+                    seen_output_lower.insert(ph_path.to_ascii_lowercase());
+                    rebuilt_entries.push((ph_path.clone(), ph_bytes));
+                    manifest.failed.push(ArchiveManifestEntry {
+                        filename: ph_path,
+                        original_filename: orig_name.clone(),
+                        outcome: CdrOutcome::Disallowed,
+                        reason: Some(reason.clone()),
+                    });
+                } else {
+                    manifest.failed.push(ArchiveManifestEntry {
+                        filename: target_path.clone(),
+                        original_filename: orig_name.clone(),
+                        outcome: CdrOutcome::Disallowed,
+                        reason: Some(reason.clone()),
+                    });
+                }
+                archive_members.push(ArchiveMemberReport {
+                    path: target_path,
+                    file_type: ident.file_type,
+                    outcome: CdrOutcome::Disallowed,
+                    engine: "tar-archive-cdr".to_string(),
+                    sanitised_count: 0,
+                    issue_count: 1,
+                });
+                continue;
+            }
+        }
+
+        // Recursively sanitize member through Gantry's pure-Rust CDR pipeline
+        let (child_report, child_out) = protect_bytes_with_budget(
+            &member_bytes,
+            &ident.file_type,
+            &target_path,
+            policy,
+            depth.saturating_add(1),
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+
+        match (child_report.outcome, child_out) {
+            (CdrOutcome::Clean | CdrOutcome::Sanitised, Some(clean_bytes)) => {
+                if child_report.outcome == CdrOutcome::Sanitised {
+                    collector.modified = true;
+                    for item in &child_report.sanitisation_items {
+                        collector.push_sanitisation_item(make_item(
+                            item.item_id,
+                            &item.code,
+                            &item.category,
+                            format!("{target_path} -> {}", item.location),
+                            &item.description,
+                            &item.risk_level,
+                            &item.action_taken,
+                            item.instance_count,
+                        ));
+                    }
+                }
+                let final_path =
+                    replace_member_basename(&target_path, &child_report.sanitized_filename);
+                seen_output_lower.insert(final_path.to_ascii_lowercase());
+                rebuilt_entries.push((final_path.clone(), clean_bytes));
+                manifest.rebuilt.push(ArchiveManifestEntry {
+                    filename: final_path.clone(),
+                    original_filename: orig_name.clone(),
+                    outcome: child_report.outcome,
+                    reason: None,
+                });
+                archive_members.push(ArchiveMemberReport {
+                    path: final_path,
+                    file_type: ident.file_type,
+                    outcome: child_report.outcome,
+                    engine: child_report.engine,
+                    sanitised_count: child_report.sanitisation_items.len(),
+                    issue_count: child_report.issue_items.len(),
+                });
+            }
+            (CdrOutcome::Unsupported, _)
+                if is_safe_plain_text_member(&ident.file_type, &target_path, &member_bytes) =>
+            {
+                seen_output_lower.insert(target_path.to_ascii_lowercase());
+                rebuilt_entries.push((target_path.clone(), member_bytes));
+                manifest.rebuilt.push(ArchiveManifestEntry {
+                    filename: target_path.clone(),
+                    original_filename: orig_name.clone(),
+                    outcome: CdrOutcome::Clean,
+                    reason: None,
+                });
+                archive_members.push(ArchiveMemberReport {
+                    path: target_path,
+                    file_type: ident.file_type,
+                    outcome: CdrOutcome::Clean,
+                    engine: "tar-archive-cdr".to_string(),
+                    sanitised_count: 0,
+                    issue_count: 0,
+                });
+            }
+            (outcome, _) => {
+                let reason = child_report
+                    .issue_items
+                    .first()
+                    .map(|i| i.description.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Member '{target_path}' ({}) {} by CDR",
+                            ident.file_type,
+                            outcome.as_str()
+                        )
+                    });
+                let strip = collector.apply(
+                    policy.archive.on_disallowed_member,
+                    5004,
+                    "ARCH-MEMBER-BLOCKED",
+                    "archive.on_disallowed_member",
+                    &target_path,
+                    reason.clone(),
+                    "high",
+                );
+                if collector.disallowed {
+                    break;
+                }
+                if strip {
+                    if policy.archive.write_placeholders {
+                        let ph_path = format!("{target_path}.txt");
+                        let ph_bytes = make_placeholder_content(&orig_name, outcome, &reason);
+                        seen_output_lower.insert(ph_path.to_ascii_lowercase());
+                        rebuilt_entries.push((ph_path.clone(), ph_bytes));
+                        manifest.failed.push(ArchiveManifestEntry {
+                            filename: ph_path,
+                            original_filename: orig_name.clone(),
+                            outcome,
+                            reason: Some(reason.clone()),
+                        });
+                    } else {
+                        manifest.failed.push(ArchiveManifestEntry {
+                            filename: target_path.clone(),
+                            original_filename: orig_name.clone(),
+                            outcome,
+                            reason: Some(reason.clone()),
+                        });
+                    }
+                    archive_members.push(ArchiveMemberReport {
+                        path: target_path,
+                        file_type: ident.file_type,
+                        outcome,
+                        engine: child_report.engine,
+                        sanitised_count: child_report.sanitisation_items.len(),
+                        issue_count: child_report.issue_items.len().max(1),
+                    });
+                }
+            }
+        }
+    }
+
+    collector.object_count = raw_entry_count.max(1);
+
+    if collector.disallowed {
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "tar-archive-cdr",
+                file_type,
+                original_filename,
+                safe_name.to_string(),
+                mime,
+                bytes.len(),
+                0,
+                original_sha256,
+                String::new(),
+                "signature match",
+                started,
+                archive_members,
+                Some(manifest),
+            ),
+            None,
+        );
+    }
+
+    let report_manifest = if policy.archive.write_manifest {
+        if let Some((existing, existing_bytes)) = existing_manifest_entry {
+            if manifest_matches_archive(
+                &existing,
+                &manifest,
+                &rebuilt_entries,
+                policy.archive.write_placeholders,
+            ) {
+                rebuilt_entries.push(("manifest.json".to_string(), existing_bytes));
+                existing
+            } else {
+                collector.modified = true;
+                if let Ok(m_bytes) = serde_json::to_vec_pretty(&manifest) {
+                    rebuilt_entries.push(("manifest.json".to_string(), m_bytes));
+                }
+                manifest
+            }
+        } else {
+            collector.modified = true;
+            if let Ok(m_bytes) = serde_json::to_vec_pretty(&manifest) {
+                rebuilt_entries.push(("manifest.json".to_string(), m_bytes));
+            }
+            manifest
+        }
+    } else {
+        manifest
+    };
+
+    let rebuilt_tar = match build_canonical_tar_bytes(&rebuilt_entries) {
+        Ok(b) => b,
+        Err(err) => {
+            collector.record_issue(
+                5005,
+                "ARCH-CORRUPT",
+                "archive.structure",
+                safe_name,
+                format!("Failed building canonical TAR archive: {err}"),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "tar-archive-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    archive_members,
+                    Some(report_manifest),
+                ),
+                None,
+            );
+        }
+    };
+
+    let out_bytes = if is_gzipped {
+        let mut gz = GzBuilder::new()
+            .mtime(0)
+            .write(Vec::new(), Compression::default());
+        if gz.write_all(&rebuilt_tar).is_err() {
+            collector.record_issue(
+                5005,
+                "ARCH-CORRUPT",
+                "archive.structure",
+                safe_name,
+                "Failed re-compressing canonical TAR archive with GZIP",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "tar-archive-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    mime,
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    archive_members,
+                    Some(report_manifest),
+                ),
+                None,
+            );
+        }
+        match gz.finish() {
+            Ok(b) => b,
+            Err(_) => {
+                collector.record_issue(
+                    5005,
+                    "ARCH-CORRUPT",
+                    "archive.structure",
+                    safe_name,
+                    "Failed finalizing GZIP TAR archive",
+                    "high",
+                    ProcessingResultCode::Rejected,
+                );
+                return (
+                    collector.into_report(
+                        CdrOutcome::Disallowed,
+                        policy,
+                        "tar-archive-cdr",
+                        file_type,
+                        original_filename,
+                        safe_name.to_string(),
+                        mime,
+                        bytes.len(),
+                        0,
+                        original_sha256,
+                        String::new(),
+                        "signature match",
+                        started,
+                        archive_members,
+                        Some(report_manifest),
+                    ),
+                    None,
+                );
+            }
+        }
+    } else {
+        rebuilt_tar
+    };
+
+    let sanitized_sha256 = sha256_hex(&out_bytes);
+    let outcome = if collector.modified {
+        CdrOutcome::Sanitised
+    } else {
+        CdrOutcome::Clean
+    };
+
+    let report = collector.into_report(
+        outcome,
+        policy,
+        "tar-archive-cdr",
+        file_type,
+        original_filename,
+        safe_name.to_string(),
+        mime,
+        bytes.len(),
+        out_bytes.len(),
+        original_sha256,
+        sanitized_sha256,
+        "signature match",
+        started,
+        archive_members,
+        Some(report_manifest),
+    );
+    (report, Some(out_bytes))
 }

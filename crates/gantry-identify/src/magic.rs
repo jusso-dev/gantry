@@ -445,6 +445,35 @@ pub fn identify_binary(data: &[u8]) -> Option<TypeMatch> {
             ));
         }
     }
+    if data.len() >= 14 && &data[..4] == b"qoif" {
+        return Some(TypeMatch::new(
+            "image/qoi",
+            "image/qoi",
+            "Quite OK Image (QOI)",
+        ));
+    }
+    if data.len() >= 7
+        && data[0] == b'P'
+        && (b'1'..=b'7').contains(&data[1])
+        && data[2].is_ascii_whitespace()
+    {
+        let is_pam =
+            data[1] == b'7' && data[..data.len().min(64)].windows(5).any(|w| w == b"WIDTH");
+        let is_classic = data[1] != b'7' && {
+            let mut idx = 3usize;
+            while idx < data.len().min(1024) && data[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            idx < data.len() && (data[idx] == b'#' || data[idx].is_ascii_digit())
+        };
+        if is_pam || is_classic {
+            return Some(TypeMatch::new(
+                "image/pnm",
+                "image/x-portable-anymap",
+                "Netpbm portable image (PNM/PAM)",
+            ));
+        }
+    }
 
     // 11. Network captures: PCAP & PCAPNG
     if data.len() >= 4 {
@@ -680,6 +709,11 @@ fn match_canonical_odf_mime(raw_mime: &str) -> Option<TypeMatch> {
             "application/vnd.oasis.opendocument.presentation",
             "OpenDocument Presentation",
         )),
+        "application/epub+zip" => Some(TypeMatch::new(
+            "document/epub",
+            "application/epub+zip",
+            "EPUB e-book document",
+        )),
         _ => None,
     }
 }
@@ -693,6 +727,7 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
         let mut has_excel_wb = false;
         let mut has_ppt = false;
         let mut has_ppt_pres = false;
+        let mut has_visio = false;
         let mut has_jar_manifest = false;
         let mut has_content_types = false;
         let mut mimetype_index: Option<usize> = None;
@@ -723,6 +758,8 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
                 has_ppt = true;
             } else if name.starts_with("ppt/") {
                 has_ppt = true;
+            } else if name.starts_with("visio/") {
+                has_visio = true;
             } else if name == "meta-inf/manifest.mf" {
                 has_jar_manifest = true;
             } else if name == "[content_types].xml" {
@@ -766,6 +803,13 @@ fn inspect_zip(data: &[u8]) -> TypeMatch {
                 "document/office/powerpoint",
                 "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                 "Microsoft PowerPoint 2007+ (OOXML)",
+            );
+        }
+        if has_content_types && has_visio {
+            return TypeMatch::new(
+                "document/office/visio",
+                "application/vnd.ms-visio.drawing.main+xml",
+                "Microsoft Visio 2013+ (OOXML)",
             );
         }
         // Check ODF mimetype BEFORE APK/JAR markers.
@@ -862,6 +906,13 @@ fn inspect_ole2(data: &[u8]) -> TypeMatch {
             "document/office/excel",
             "application/vnd.ms-excel",
             "Composite Document File V2 Document, Microsoft Excel",
+        );
+    }
+    if contains_utf16le(data, "__substg1.0_") || contains_utf16le(data, "__properties_version1.0") {
+        return TypeMatch::new(
+            "document/email/msg",
+            "application/vnd.ms-outlook",
+            "Composite Document File V2 Document, Microsoft Outlook Message (.msg)",
         );
     }
     if contains_utf16le(data, "PowerPoint Document") {

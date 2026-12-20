@@ -985,6 +985,253 @@ fn parse_rtf_control_word(bytes: &[u8], pos: usize) -> Option<(String, Option<i6
     Some((word, param, i))
 }
 
+/// Safe non-executable RTF display/navigation field types whose `{\fldrslt ...}` visible text
+/// may be preserved as static text after stripping `{\*\fldinst ...}`.
+const SAFE_FLDRSLT_FIELD_KINDS: &[&str] = &[
+    "HYPERLINK",
+    "REF",
+    "PAGEREF",
+    "TOC",
+    "DATE",
+    "TIME",
+    "PAGE",
+    "NUMPAGES",
+    "SEQ",
+    "STYLEREF",
+];
+
+/// Keywords whose presence anywhere inside `\fldinst` forbids preserving `\fldrslt`.
+const BLOCKED_FLDINST_TOKENS: &[&str] = &[
+    "DDE",
+    "DDEAUTO",
+    "INCLUDEPICTURE",
+    "INCLUDETEXT",
+    "IMPORT",
+    "LINK",
+    "EMBED",
+    "OBJDATA",
+    "MACROBUTTON",
+    "GOTOBUTTON",
+    "DOCPROPERTY",
+    "FILENAME",
+    "AUTHOR",
+    "USERNAME",
+    "USERINITIALS",
+    "USERADDRESS",
+];
+
+/// Given `bytes` positioned immediately after `\field` inside a `{\field ...}` group, scan to the
+/// matching closing `}` of the `\field` group. If the field is a safe display/navigation field
+/// (e.g. `HYPERLINK`, `REF`) AND its `{\fldrslt ...}` contains only benign static RTF (no nested
+/// active destinations, control words, or NUL bytes), returns `Some((after_close_pos, fldrslt_inner, kind))`.
+/// Otherwise returns `None` so the caller strips the entire `{\field ...}` group fail-closed.
+fn extract_safe_rtf_field_fldrslt<'a>(
+    bytes: &'a [u8],
+    after_field_word: usize,
+    max_stream_bytes: u64,
+) -> Option<(usize, &'a [u8], &'static str)> {
+    let mut pos = after_field_word;
+    let mut depth: usize = 1; // already inside `{\field ...}`
+    let mut fldinst_slice: Option<&[u8]> = None;
+    let mut fldrslt_slice: Option<&[u8]> = None;
+
+    // Track direct child group (`depth == 2`) spans
+    let mut child_kind: Option<u8> = None; // 1 = fldinst, 2 = fldrslt
+    let mut child_body_start: usize = 0;
+
+    while pos < bytes.len() && depth > 0 {
+        let b = bytes[pos];
+        if b == 0 {
+            return None;
+        }
+        if b == b'{' {
+            depth += 1;
+            if depth > MAX_RTF_DEPTH {
+                return None;
+            }
+            if depth == 2 {
+                // Peek whether this child group is `{\*\fldinst ...}`, `{\fldinst ...}`, or `{\fldrslt ...}`
+                let mut p = pos + 1;
+                if p + 1 < bytes.len() && bytes[p] == b'\\' && bytes[p + 1] == b'*' {
+                    p += 2;
+                }
+                if p < bytes.len() && bytes[p] == b'\\' {
+                    if let Some((w, _, w_end)) = parse_rtf_control_word(bytes, p) {
+                        if w == "fldinst" && fldinst_slice.is_none() {
+                            child_kind = Some(1);
+                            child_body_start = w_end;
+                        } else if w == "fldrslt" && fldrslt_slice.is_none() {
+                            child_kind = Some(2);
+                            child_body_start = w_end;
+                        } else {
+                            child_kind = None;
+                        }
+                    }
+                } else {
+                    child_kind = None;
+                }
+            }
+            pos += 1;
+            continue;
+        }
+        if b == b'}' {
+            if depth == 2 {
+                match child_kind {
+                    Some(1) => fldinst_slice = Some(&bytes[child_body_start..pos]),
+                    Some(2) => fldrslt_slice = Some(&bytes[child_body_start..pos]),
+                    _ => {}
+                }
+                child_kind = None;
+            }
+            depth -= 1;
+            pos += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if pos + 1 >= bytes.len() {
+                return None;
+            }
+            let next = bytes[pos + 1];
+            if next == b'\'' {
+                pos = pos.saturating_add(4);
+                continue;
+            }
+            if next.is_ascii_alphabetic() {
+                let (w, param, w_end) = parse_rtf_control_word(bytes, pos)?;
+                let bin_len = if w == "bin" {
+                    let n = param.unwrap_or(0);
+                    if n < 0 || (n as u64) > max_stream_bytes {
+                        return None;
+                    }
+                    n as usize
+                } else {
+                    0
+                };
+                pos = w_end.checked_add(bin_len)?;
+                continue;
+            }
+            pos += 2;
+            continue;
+        }
+        pos += 1;
+    }
+
+    if depth != 0 {
+        return None;
+    }
+
+    let inst_raw = fldinst_slice?;
+    let rslt_raw = fldrslt_slice?;
+
+    // Extract plain ASCII text from `fldinst` (skipping RTF control words & braces)
+    let mut inst_text = String::new();
+    let mut ip = 0usize;
+    while ip < inst_raw.len() {
+        let ch = inst_raw[ip];
+        if ch == b'{' || ch == b'}' {
+            ip += 1;
+        } else if ch == b'\\' {
+            if ip + 1 >= inst_raw.len() {
+                break;
+            }
+            let nx = inst_raw[ip + 1];
+            if nx == b'\'' {
+                ip = ip.saturating_add(4);
+            } else if nx.is_ascii_alphabetic() {
+                if let Some((_, _, end_p)) = parse_rtf_control_word(inst_raw, ip) {
+                    ip = end_p;
+                } else {
+                    return None;
+                }
+            } else {
+                ip += 2;
+            }
+        } else {
+            inst_text.push(ch as char);
+            ip += 1;
+        }
+    }
+
+    let inst_upper = inst_text.trim().to_ascii_uppercase();
+    let first_word = inst_upper.split_whitespace().next().unwrap_or("");
+    let matched_kind = SAFE_FLDRSLT_FIELD_KINDS
+        .iter()
+        .copied()
+        .find(|&k| k == first_word)?;
+
+    // Reject if any blocked field keyword appears as a token in `fldinst`
+    for tok in inst_upper.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if BLOCKED_FLDINST_TOKENS.contains(&tok) {
+            return None;
+        }
+    }
+
+    // Verify `rslt_raw` contains zero dangerous RTF control words, ignorable destinations (`\*`),
+    // unbalanced braces, or NUL bytes before emitting it as static visible text.
+    let mut rp = 0usize;
+    let mut r_depth = 0usize;
+    while rp < rslt_raw.len() {
+        let ch = rslt_raw[rp];
+        if ch == 0 {
+            return None;
+        }
+        if ch == b'{' {
+            r_depth += 1;
+            if r_depth > MAX_RTF_DEPTH {
+                return None;
+            }
+            rp += 1;
+            continue;
+        }
+        if ch == b'}' {
+            if r_depth == 0 {
+                return None;
+            }
+            r_depth -= 1;
+            rp += 1;
+            continue;
+        }
+        if ch == b'\\' {
+            if rp + 1 >= rslt_raw.len() {
+                return None;
+            }
+            let nx = rslt_raw[rp + 1];
+            if nx == b'*' {
+                return None;
+            }
+            if nx == b'\'' {
+                if rp + 4 > rslt_raw.len()
+                    || !rslt_raw[rp + 2].is_ascii_hexdigit()
+                    || !rslt_raw[rp + 3].is_ascii_hexdigit()
+                {
+                    return None;
+                }
+                rp += 4;
+                continue;
+            }
+            if nx.is_ascii_alphabetic() {
+                let (w, _, end_p) = parse_rtf_control_word(rslt_raw, rp)?;
+                if DANGEROUS_RTF_DESTINATIONS.contains(&w.as_str())
+                    || DANGEROUS_RTF_CONTROL_WORDS.contains(&w.as_str())
+                    || w == "info"
+                {
+                    return None;
+                }
+                rp = end_p;
+                continue;
+            }
+            rp += 2;
+            continue;
+        }
+        rp += 1;
+    }
+    if r_depth != 0 {
+        return None;
+    }
+
+    Some((pos, rslt_raw, matched_kind))
+}
+
 /// Pure-Rust RTF Content Disarm & Reconstruction engine.
 ///
 /// Enforces a strict brace-depth-bounded parser (max nesting depth 64; rejects unbalanced braces,
@@ -1376,6 +1623,66 @@ pub(crate) fn protect_rtf(
                         if collector.disallowed {
                             break;
                         }
+                    } else if word_lower == "field" {
+                        if let Some((after_field_close, fldrslt_inner, kind)) =
+                            extract_safe_rtf_field_fldrslt(
+                                trimmed,
+                                token_end,
+                                policy.sys.max_stream_bytes,
+                            )
+                        {
+                            let action = if kind == "HYPERLINK" {
+                                policy.ooxml.external_links
+                            } else {
+                                policy.ooxml.field_codes
+                            };
+                            if collector.apply(
+                                action,
+                                6006,
+                                "RTF-ACTIVE",
+                                "rtf.active_content",
+                                format!("rtf/group/field/{kind}"),
+                                format!(
+                                    "Flattened RTF \\field ({kind}) stripping \\fldinst while preserving visible \\fldrslt text"
+                                ),
+                                "medium",
+                            ) {
+                                if let Some(frame) = stack.pop() {
+                                    out.truncate(frame.out_start);
+                                }
+                                if !fldrslt_inner.is_empty() {
+                                    out.push(b'{');
+                                    out.extend_from_slice(fldrslt_inner);
+                                    out.push(b'}');
+                                }
+                                pos = after_field_close;
+                                continue;
+                            }
+                            if collector.disallowed {
+                                break;
+                            }
+                        } else {
+                            let action = policy.ooxml.embedded_files;
+                            if collector.apply(
+                                action,
+                                6006,
+                                "RTF-ACTIVE",
+                                "rtf.active_content",
+                                "rtf/group/field",
+                                "Stripped active/embedded RTF destination group '{\\field ...}'",
+                                "high",
+                            ) {
+                                if let Some(frame) = stack.pop() {
+                                    out.truncate(frame.out_start);
+                                }
+                                skip_depth = 1;
+                                pos = token_end;
+                                continue;
+                            }
+                            if collector.disallowed {
+                                break;
+                            }
+                        }
                     } else if is_dangerous_dest {
                         let action = policy.ooxml.embedded_files;
                         let ignorable = stack.last().map(|f| f.ignorable).unwrap_or(false);
@@ -1762,6 +2069,45 @@ Bob,100.00,-0.5e-2,@SUM(1+1),safe,\"-1+cmd|' /C whoami'!A0\"\r\n";
         assert_eq!(rep2.outcome, CdrOutcome::Clean);
         assert!(rep2.sanitisation_items.is_empty());
         assert!(rep2.issue_items.is_empty());
+        assert_eq!(out2.as_deref(), Some(clean.as_slice()));
+    }
+
+    #[test]
+    fn rtf_flattens_hyperlink_field_preserving_fldrslt_while_stripping_dde() {
+        let rtf = br#"{\rtf1\ansi See the {\field{\*\fldinst HYPERLINK "https://evil.example/a"}{\fldrslt {\ul published portal}}} and {\field{\*\fldinst DDEAUTO cmd /c calc}{\fldrslt ClickMe}}.}"#;
+        let policy = CdrPolicy::preset_default();
+        let sha = sha256_hex(rtf);
+        let (rep, out) = protect_rtf(
+            rtf,
+            "document/rtf",
+            "links.rtf",
+            "links.rtf",
+            &sha,
+            &policy,
+            Instant::now(),
+        );
+        assert_eq!(rep.outcome, CdrOutcome::Sanitised);
+        let clean = out.expect("sanitized rtf");
+        let clean_str = String::from_utf8_lossy(&clean);
+        assert!(clean_str.contains("published portal"));
+        assert!(!clean_str.contains("evil.example"));
+        assert!(!clean_str.contains("\\fldinst"));
+        assert!(!clean_str.contains("\\field"));
+        assert!(!clean_str.contains("DDEAUTO"));
+        assert!(!clean_str.contains("ClickMe"));
+
+        // Pass 2 must be Clean & byte-identical
+        let sha2 = sha256_hex(&clean);
+        let (rep2, out2) = protect_rtf(
+            &clean,
+            "document/rtf",
+            "links.rtf",
+            "links.rtf",
+            &sha2,
+            &policy,
+            Instant::now(),
+        );
+        assert_eq!(rep2.outcome, CdrOutcome::Clean);
         assert_eq!(out2.as_deref(), Some(clean.as_slice()));
     }
 

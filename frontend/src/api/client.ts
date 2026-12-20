@@ -170,12 +170,15 @@ export const authApi = {
 };
 
 export const submissionApi = {
-  submitFiles: (files: File[], params: Partial<SubmissionParams>) => {
+  submitFiles: (files: File[], params: Partial<SubmissionParams>, filePassword?: string) => {
     const fd = new FormData();
     for (const file of files) {
       fd.append('bin', file, file.name);
     }
     fd.append('json', JSON.stringify(params));
+    if (filePassword && filePassword.trim().length > 0) {
+      fd.append('password', filePassword.trim());
+    }
     return apiRequest<Submission>('/api/v4/submit/', {
       method: 'POST',
       body: fd,
@@ -436,9 +439,12 @@ export const cdrApi = {
       method: 'POST',
     }),
   catalogue: () => apiRequest<CdrCatalogueEntry[]>('/api/v4/cdr/catalogue/'),
-  protectFile: (file: File, policy = 'default') => {
+  protectFile: (file: File, policy = 'default', filePassword?: string) => {
     const fd = new FormData();
     fd.append('bin', file, file.name);
+    if (filePassword && filePassword.trim().length > 0) {
+      fd.append('password', filePassword.trim());
+    }
     return apiRequest<CdrProtectResponse>(
       `/api/v4/cdr/protect/${buildQuery({ policy, format: 'json' })}`,
       {

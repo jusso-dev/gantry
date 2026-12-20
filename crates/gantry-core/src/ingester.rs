@@ -143,7 +143,22 @@ impl GantryEngine {
     /// Sync all 7 built-in services, their heuristics, and default YARA signatures into
     /// `Datastore`, preserving existing user overrides.
     pub fn bootstrap(&self) -> CoreResult<()> {
-        self.registry.bootstrap()
+        self.registry.bootstrap()?;
+        let recovered = self.storage.db.recover_stranded_submissions()?;
+        if recovered > 0 {
+            tracing::warn!(
+                recovered,
+                "Recovered stranded in-flight submissions left over from prior server crash/restart"
+            );
+            let _ = self.storage.db.append_audit_log(
+                "system",
+                "system.crash_recovery",
+                "submissions",
+                "recovered",
+                serde_json::json!({ "stranded_submissions_recovered": recovered }),
+            );
+        }
+        Ok(())
     }
 
     /// Start the periodic background housekeeping, live heartbeat broadcaster, and SIEM sink listener tasks.

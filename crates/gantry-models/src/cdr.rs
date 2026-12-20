@@ -861,6 +861,11 @@ pub struct CdrPolicy {
     pub archive: ArchivePolicyRules,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
+    /// Ephemeral caller-supplied candidate passwords used only in memory to decrypt
+    /// password-protected PDFs, ZIPs, and 7z archives for deep CDR inspection.
+    /// Never serialized to SQLite, API responses, or audit logs.
+    #[serde(skip)]
+    pub decryption_passwords: Vec<String>,
 }
 
 impl Default for CdrPolicy {
@@ -885,6 +890,7 @@ impl CdrPolicy {
             image: ImagePolicyRules::default(),
             archive: ArchivePolicyRules::default(),
             updated_at: Utc::now(),
+            decryption_passwords: Vec::new(),
         }
     }
 
@@ -948,6 +954,7 @@ impl CdrPolicy {
                 write_placeholders: true,
             },
             updated_at: Utc::now(),
+            decryption_passwords: Vec::new(),
         }
     }
 
@@ -1012,6 +1019,7 @@ impl CdrPolicy {
                 write_placeholders: true,
             },
             updated_at: Utc::now(),
+            decryption_passwords: Vec::new(),
         }
     }
 

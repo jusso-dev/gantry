@@ -612,6 +612,16 @@ pub async fn evaluate(
         }
     }
 
+    if let Some(ref cdr_rep) = eval.cdr_report {
+        let cdr_ev = gantry_core::SinkEvent::from_cdr_report(
+            cdr_rep,
+            &user.username,
+            "gatekeeper",
+            &classification,
+        );
+        state.engine.sinks().enqueue_event(&cdr_ev);
+    }
+
     ok(json!({
         "decision": eval.decision,
         "dlp": eval.dlp_report,
@@ -1120,6 +1130,7 @@ pub async fn import_feed(
         ThreatFeedKind::ThreatFoxIoc => "threatfox",
         ThreatFeedKind::YaraRuleset => "yara_feed",
         ThreatFeedKind::OsvAdvisoryBundle => "osv_bundle",
+        ThreatFeedKind::Stix2 => "stix2_bundle",
     };
     let source = non_empty(body.source).unwrap_or_else(|| default_source.to_string());
 
@@ -1204,6 +1215,31 @@ pub async fn import_feed(
                 errors = vec![format!("invalid OSV advisory bundle: {err}")];
             }
         },
+        ThreatFeedKind::Stix2 => {
+            let (entries, parsed_skipped, mut parsed_errors) =
+                gantry_services::parse_stix_bundle_to_badlist(
+                    &body.data,
+                    &source,
+                    state.markings().unrestricted(),
+                    max_entries,
+                );
+            skipped = parsed_skipped;
+            for entry in &entries {
+                match merge_imported_badlist_entry(&state, &admin, entry)
+                    .and_then(|merged| state.db().put_badlist(&merged).map_err(ApiError::from))
+                {
+                    Ok(()) => imported += 1,
+                    Err(err) => {
+                        skipped += 1;
+                        push_capped_error(
+                            &mut parsed_errors,
+                            format!("failed storing STIX badlist entry '{}': {err}", entry.id),
+                        );
+                    }
+                }
+            }
+            errors = parsed_errors;
+        }
     }
 
     let summary = ThreatFeedSyncSummary {
@@ -1557,6 +1593,51 @@ pub(crate) async fn lookup_ioc_inner(
         }
     }
 
+    // 2.5 Query enabled OpenCTI / MISP TIP connectors with live lookup enabled (cached in intel_cache).
+    if let Ok(tip_rows) = state.db().list_tip_connectors() {
+        for row in tip_rows {
+            if !row.enabled {
+                continue;
+            }
+            if let Ok(cfg) =
+                serde_json::from_str::<gantry_services::TipConnectorConfig>(&row.config_json)
+            {
+                if !cfg.enable_live_lookup {
+                    continue;
+                }
+                match gantry_services::lookup_tip_ioc(
+                    &cfg,
+                    &ioc_type,
+                    &value,
+                    &egress_classification,
+                )
+                .await
+                {
+                    Ok(Some(hit)) => {
+                        let _ = state.db().purge_expired_intel_cache();
+                        if let Ok(val) = serde_json::to_value(&hit) {
+                            let _ = state.db().put_intel_cache(
+                                &cache_key,
+                                &hit.provider,
+                                IOC_CACHE_TTL_KNOWN_SECS,
+                                &val,
+                            );
+                        }
+                        return Ok(hit);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(
+                            connector = %cfg.id,
+                            error = %err,
+                            "Live TIP IOC lookup skipped/failed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Query MetaDefender Cloud v4 if an API key is configured, subject to per-user rate
     //    limiting and sanitized error handling (F-5dcb936ef1).
     if let Some(api_key) = resolve_metadefender_api_key() {
@@ -1618,4 +1699,132 @@ pub async fn lookup_ioc(
     )
     .await?;
     ok(res)
+}
+
+/// `GET /api/v4/av/health` — Unified Multi-AV Engine Health & Definition Freshness probe
+/// covering ClamAV (`zVERSION` age + fail-closed status), on-prem OPSWAT MetaDefender Core
+/// (`/stat/engines` pool), and local Microsoft Defender (`mdatp`).
+pub async fn av_health(
+    State(_state): State<AppState>,
+    AuthUser(_user): AuthUser,
+) -> ApiResult<ApiJson<Value>> {
+    let clamd_addr = std::env::var("GANTRY_CLAMD_ADDR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("CLAMD_ADDR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let clamd_fail_closed = std::env::var("GANTRY_CLAMAV_FAIL_CLOSED")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+
+    let clamav_snap = match clamd_addr {
+        Some(ref addr) => gantry_services::check_clamd_health(addr, clamd_fail_closed).await,
+        None => gantry_services::ClamAvHealthSnapshot {
+            configured: false,
+            endpoint: None,
+            reachable: false,
+            fail_closed: clamd_fail_closed,
+            raw_version: None,
+            engine_version: None,
+            signature_db_version: None,
+            signature_db_timestamp: None,
+            signature_age_hours: None,
+            error: None,
+        },
+    };
+
+    let md_core_url = std::env::var("GANTRY_METADEFENDER_CORE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let md_core_key = std::env::var("GANTRY_METADEFENDER_CORE_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let md_core_fail_closed = std::env::var("GANTRY_METADEFENDER_CORE_FAIL_CLOSED")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    let md_core_consensus = std::env::var("GANTRY_METADEFENDER_CORE_MIN_CONSENSUS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(1)
+        .max(1);
+
+    let md_core_snap = match md_core_url {
+        Some(ref url) => {
+            gantry_services::check_metadefender_core_health(
+                url,
+                md_core_key.as_deref(),
+                md_core_fail_closed,
+                md_core_consensus,
+            )
+            .await
+        }
+        None => gantry_services::MetaDefenderCoreHealthSnapshot {
+            configured: false,
+            endpoint: None,
+            reachable: false,
+            fail_closed: md_core_fail_closed,
+            min_consensus: md_core_consensus,
+            total_engines: 0,
+            active_engines: 0,
+            inactive_engines: 0,
+            oldest_def_time: None,
+            newest_def_time: None,
+            engines: Vec::new(),
+            error: None,
+        },
+    };
+
+    let icap_av_raw = std::env::var("GANTRY_ICAP_AV_ENDPOINTS")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let icap_av_fail_closed = std::env::var("GANTRY_ICAP_AV_FAIL_CLOSED")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    let icap_av_consensus = std::env::var("GANTRY_ICAP_AV_MIN_CONSENSUS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let icap_av_snap = gantry_services::check_icap_av_health(
+        icap_av_raw.as_deref(),
+        icap_av_fail_closed,
+        icap_av_consensus,
+    )
+    .await;
+
+    let any_fail_closed_degraded =
+        (clamav_snap.configured && clamav_snap.fail_closed && !clamav_snap.reachable)
+            || (md_core_snap.configured && md_core_snap.fail_closed && !md_core_snap.reachable)
+            || (icap_av_snap.configured
+                && icap_av_snap.fail_closed
+                && icap_av_snap.unreachable_engines > 0);
+
+    ok(json!({
+        "status": if any_fail_closed_degraded { "degraded_fail_closed" } else { "ok" },
+        "checked_at": Utc::now().to_rfc3339(),
+        "clamav": clamav_snap,
+        "metadefender_core": md_core_snap,
+        "icap_multi_av": icap_av_snap,
+    }))
 }

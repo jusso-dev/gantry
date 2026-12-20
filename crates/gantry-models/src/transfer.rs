@@ -107,6 +107,13 @@ impl fmt::Display for TransferDirection {
     }
 }
 
+/// Maximum supported distinct human approvals required for N-of-M quorum release.
+pub const MAX_REQUIRED_APPROVALS: u32 = 10;
+
+fn default_required_approvals() -> u32 {
+    1
+}
+
 /// Policy governing permitted cross-domain transfer directions, security gates,
 /// and mandatory human approval requirements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +137,11 @@ pub struct DirectionalPolicy {
     pub require_human_approval_high_to_low: bool,
     #[serde(default)]
     pub require_human_approval_low_to_high: bool,
+    /// Number of distinct human approvers required to release a quarantined transfer (1..=10).
+    /// Setting `required_approvals >= 2` enforces multi-person dual-control quorum release
+    /// (Owl ReCon / Defence SECRET & TOP SECRET release pattern).
+    #[serde(default = "default_required_approvals")]
+    pub required_approvals: u32,
     #[serde(default = "default_true")]
     pub require_cdr_before_release: bool,
     #[serde(default = "default_true")]
@@ -189,6 +201,7 @@ impl DirectionalPolicy {
             allow_lateral: true,
             require_human_approval_high_to_low: true,
             require_human_approval_low_to_high: false,
+            required_approvals: 1,
             require_cdr_before_release: true,
             require_dlp_clean: true,
             allow_urgent_override: false,
@@ -218,6 +231,7 @@ impl DirectionalPolicy {
             allow_lateral: true,
             require_human_approval_high_to_low: true,
             require_human_approval_low_to_high: false,
+            required_approvals: 1,
             require_cdr_before_release: true,
             require_dlp_clean: true,
             allow_urgent_override: true,
@@ -251,6 +265,7 @@ impl DirectionalPolicy {
             allow_lateral: true,
             require_human_approval_high_to_low: true,
             require_human_approval_low_to_high: false,
+            required_approvals: 1,
             require_cdr_before_release: true,
             require_dlp_clean: true,
             allow_urgent_override: true,
@@ -442,6 +457,8 @@ pub struct TransferQuarantineItem {
     pub created_at: DateTime<Utc>,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
+    #[serde(default = "default_required_approvals")]
+    pub required_approvals: u32,
     #[serde(default)]
     pub approvals: Vec<ApprovalDecision>,
     #[serde(default)]
@@ -451,6 +468,50 @@ pub struct TransferQuarantineItem {
     /// Highest protective marking or MIP label detected inside the file content (if any).
     #[serde(default)]
     pub highest_detected_marking: Option<String>,
+}
+
+impl TransferQuarantineItem {
+    /// Clamped quorum count (`1..=MAX_REQUIRED_APPROVALS`).
+    pub fn effective_required_approvals(&self) -> u32 {
+        self.required_approvals.clamp(1, MAX_REQUIRED_APPROVALS)
+    }
+
+    /// Distinct reviewer usernames (preserving first-seen casing, deduplicated case-insensitively)
+    /// who have recorded an `"approve"` decision on this transfer.
+    pub fn distinct_approvers(&self) -> Vec<String> {
+        let mut seen = Vec::new();
+        for decision in &self.approvals {
+            if !decision.action.eq_ignore_ascii_case("approve") {
+                continue;
+            }
+            let rev = decision.reviewer.trim();
+            if rev.is_empty() {
+                continue;
+            }
+            if !seen
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(rev))
+            {
+                seen.push(rev.to_string());
+            }
+        }
+        seen
+    }
+
+    /// Count of distinct human approvals collected so far.
+    pub fn approvals_collected(&self) -> u32 {
+        self.distinct_approvers().len() as u32
+    }
+
+    /// Returns `true` if `reviewer` has already recorded an `"approve"` decision on this transfer.
+    pub fn has_reviewer_approved(&self, reviewer: &str) -> bool {
+        let target = reviewer.trim();
+        !target.is_empty()
+            && self.approvals.iter().any(|d| {
+                d.action.eq_ignore_ascii_case("approve")
+                    && d.reviewer.trim().eq_ignore_ascii_case(target)
+            })
+    }
 }
 
 // =============================================================================

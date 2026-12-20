@@ -9,9 +9,9 @@ use gantry_core::{EngineConfig, GantryEngine};
 use gantry_markings::ClassificationEngine;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
 use gantry_server::{
-    build_router, cdr_sandbox, load_icap_tls_acceptor, seccomp, serve_icap_with_tls,
-    serve_smtp_gateway, AppState, IcapMetrics, IcapRuntimeConfig, ServerConfig, SmtpGatewayConfig,
-    SmtpGatewayMetrics,
+    build_router, cdr_sandbox, load_http_tls_acceptor, load_icap_tls_acceptor, run_healthcheck,
+    seccomp, serve_icap_with_tls, serve_smtp_gateway, AppState, IcapMetrics, IcapRuntimeConfig,
+    RustlsTcpListener, ServerConfig, SmtpGatewayConfig, SmtpGatewayMetrics, TlsPeerAddr,
 };
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
 use gantry_services::{
@@ -101,6 +101,18 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Some(ref url) = cfg.healthcheck {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed building healthcheck runtime")?;
+        if let Err(err) = rt.block_on(run_healthcheck(url)) {
+            eprintln!("Healthcheck failed: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -133,7 +145,16 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         })?;
     let markings = ClassificationEngine::new(markings_def)
         .context("failed to initialize classification engine")?;
-    let storage = Storage::open(&cfg.data_dir, markings)
+    let at_rest_cipher =
+        gantry_store::AtRestCipher::from_env_or_file(&cfg.data_dir, cfg.encrypt_at_rest)
+            .context("failed initializing AES-256-GCM at-rest encryption key")?;
+    if let Some(ref c) = at_rest_cipher {
+        info!(
+            key_id = %c.key_id(),
+            "AES-256-GCM application-level encryption at rest enabled for DB secrets and filestore blobs"
+        );
+    }
+    let storage = Storage::open_with_cipher(&cfg.data_dir, markings, at_rest_cipher)
         .with_context(|| format!("failed to open Gantry storage at {:?}", cfg.data_dir))?;
 
     storage
@@ -297,6 +318,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         let icap_local = icap_listener.local_addr()?.to_string();
         let mut icap_shutdown_rx = shutdown_tx.subscribe();
         let metrics_clone = icap_metrics.clone();
+        metrics_clone.set_sinks(Arc::clone(engine.sinks()));
         let default_policy = cfg.icap_policy.clone();
         let icap_cdr_sandbox = cfg.cdr_sandbox;
 
@@ -400,6 +422,18 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         .map(str::to_string)
         .collect();
 
+    let http_tls_acceptor = match (cfg.tls_cert.as_ref(), cfg.tls_key.as_ref()) {
+        (Some(cert), Some(key)) => Some(
+            load_http_tls_acceptor(cert, key, cfg.tls_client_ca.as_deref())
+                .context("failed initializing native HTTPS TLS/mTLS acceptor")?,
+        ),
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("Both --tls-cert and --tls-key must be provided together");
+        }
+        (None, None) => None,
+    };
+    let effective_cookie_secure = cfg.cookie_secure || http_tls_acceptor.is_some();
+
     let state = AppState::new(
         engine.clone(),
         cfg.no_auth,
@@ -407,9 +441,14 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         cfg.alert_threshold,
     )
     .with_icap(icap_config.clone(), icap_metrics)
-    .with_security(cors_origins, cfg.service_api_key.clone(), cfg.cookie_secure)
+    .with_security(
+        cors_origins,
+        cfg.service_api_key.clone(),
+        effective_cookie_secure,
+    )
     .with_runtime_flags(cfg.cdr_sandbox, cfg.metrics_public)
-    .with_enterprise_controls(cfg.api_rate_limit_rpm, cfg.callback_secret.clone());
+    .with_enterprise_controls(cfg.api_rate_limit_rpm, cfg.callback_secret.clone())
+    .with_defence_auth_policy(cfg.require_mfa, cfg.ism_password_policy);
     let app = build_router(state);
 
     let listener = TcpListener::bind(&cfg.bind)
@@ -439,10 +478,17 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         .as_deref()
         .map(|b| format!("icap://{b} (policy={})", icap_config.default_policy))
         .unwrap_or_else(|| "disabled".to_string());
+    let scheme = if http_tls_acceptor.is_some() {
+        "https"
+    } else {
+        "http"
+    };
 
     info!(
         version = API_SERVER_VERSION,
-        url = %format!("http://{local_addr}"),
+        url = %format!("{scheme}://{local_addr}"),
+        tls = http_tls_acceptor.is_some(),
+        mtls = cfg.tls_client_ca.is_some(),
         icap = %icap_mode,
         cdr_sandbox = cfg.cdr_sandbox,
         sandbox_mode = %seccomp::seccomp_mode_label(cfg.cdr_sandbox),
@@ -460,19 +506,32 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         let _ = signal_tx.send(true);
     });
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let shutdown_fut = async move {
         while !*http_shutdown_rx.borrow() {
             if http_shutdown_rx.changed().await.is_err() {
                 break;
             }
         }
-    })
-    .await
-    .context("Gantry HTTP server exited with error")?;
+    };
+
+    if let Some(tls_acceptor) = http_tls_acceptor {
+        let tls_listener = RustlsTcpListener::new(listener, tls_acceptor);
+        axum::serve(
+            tls_listener,
+            app.into_make_service_with_connect_info::<TlsPeerAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_fut)
+        .await
+        .context("Gantry HTTPS server exited with error")?;
+    } else {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_fut)
+        .await
+        .context("Gantry HTTP server exited with error")?;
+    }
 
     let _ = shutdown_tx.send(true);
     if let Some(handle) = icap_handle {

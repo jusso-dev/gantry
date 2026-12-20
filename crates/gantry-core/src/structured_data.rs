@@ -3,12 +3,15 @@
 //! domain boundaries (allow-listed elements/properties, depth/size bounds, XXE/DTD blocking,
 //! column type validation, and CSV formula-injection blocking).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Cursor;
 
-use quick_xml::events::Event;
+use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
+use quick_xml::{Reader, Writer};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 /// Supported structured data payload formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -642,6 +645,295 @@ fn validate_csv(text: &str, rule: &StructuredSchemaRule) -> StructuredValidation
     }
 }
 
+/// Output of canonicalizing structured-data CDR (`sanitize_structured_data`), eliminating
+/// covert channels (XML comments, CDATA wrappers, attribute-order/whitespace steganography,
+/// JSON key-order/whitespace/escape steganography, CSV formatting anomalies) while strictly
+/// failing closed on any schema violation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredSanitizeResult {
+    pub validation: StructuredValidationResult,
+    /// Canonically rebuilt UTF-8 payload when `validation.valid == true`; always `None` if invalid.
+    #[serde(skip_serializing, default)]
+    pub canonical_bytes: Option<Vec<u8>>,
+    /// SHA-256 hex digest of `canonical_bytes` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_sha256: Option<String>,
+    /// True when the canonicalized output differs from the raw input bytes.
+    #[serde(default)]
+    pub modified: bool,
+    /// Human-readable tags of covert channels or non-canonical encodings neutralized during rebuild.
+    #[serde(default)]
+    pub covert_channels_stripped: Vec<String>,
+}
+
+/// Validate `bytes` against `rule` and, if valid, canonically reconstruct the XML, JSON, or CSV
+/// payload from scratch to destroy covert channels (Owl Cyber Defense XML/JSON Guard pattern).
+///
+/// Strictly fail-closed: invalid payloads ALWAYS return `canonical_bytes: None`.
+pub fn sanitize_structured_data(
+    bytes: &[u8],
+    rule: &StructuredSchemaRule,
+) -> StructuredSanitizeResult {
+    let validation = validate_structured_data(bytes, rule);
+    if !validation.valid {
+        return StructuredSanitizeResult {
+            validation,
+            canonical_bytes: None,
+            canonical_sha256: None,
+            modified: false,
+            covert_channels_stripped: Vec::new(),
+        };
+    }
+
+    let text = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return StructuredSanitizeResult {
+                validation,
+                canonical_bytes: None,
+                canonical_sha256: None,
+                modified: false,
+                covert_channels_stripped: Vec::new(),
+            };
+        }
+    };
+
+    let rebuild_res = match rule.kind {
+        StructuredSchemaKind::Xml => canonicalize_xml(text),
+        StructuredSchemaKind::Json => canonicalize_json(text),
+        StructuredSchemaKind::Csv => canonicalize_csv(text),
+    };
+
+    match rebuild_res {
+        Ok((canonical_bytes, mut stripped)) => {
+            let modified = canonical_bytes.as_slice() != bytes;
+            if modified && stripped.is_empty() {
+                stripped.push(match rule.kind {
+                    StructuredSchemaKind::Xml => "xml_canonicalized".to_string(),
+                    StructuredSchemaKind::Json => "json_canonicalized".to_string(),
+                    StructuredSchemaKind::Csv => "csv_canonicalized".to_string(),
+                });
+            }
+            let sha = hex::encode(Sha256::digest(&canonical_bytes));
+            StructuredSanitizeResult {
+                validation,
+                canonical_bytes: Some(canonical_bytes),
+                canonical_sha256: Some(sha),
+                modified,
+                covert_channels_stripped: stripped,
+            }
+        }
+        Err(err) => {
+            let mut failed_validation = validation;
+            failed_validation.valid = false;
+            failed_validation
+                .violations
+                .push(format!("Canonical reconstruction failed closed: {err}"));
+            StructuredSanitizeResult {
+                validation: failed_validation,
+                canonical_bytes: None,
+                canonical_sha256: None,
+                modified: false,
+                covert_channels_stripped: Vec::new(),
+            }
+        }
+    }
+}
+
+fn push_unique_tag(tags: &mut Vec<String>, tag: &str) {
+    if !tags.iter().any(|t| t == tag) {
+        tags.push(tag.to_string());
+    }
+}
+
+fn canonicalize_xml(text: &str) -> Result<(Vec<u8>, Vec<String>), String> {
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().check_end_names = true;
+    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut stripped = Vec::new();
+
+    writer
+        .write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))
+        .map_err(|e| e.to_string())?;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Decl(_)) => {
+                // Replaced with canonical declaration above.
+            }
+            Ok(Event::Comment(_)) => {
+                push_unique_tag(&mut stripped, "xml_comments_stripped");
+            }
+            Ok(Event::CData(cd)) => {
+                push_unique_tag(&mut stripped, "xml_cdata_flattened");
+                let raw: &str = cd.as_ref();
+                let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+                writer
+                    .write_event(Event::Text(BytesText::new(&normalized)))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(Event::Start(ref e)) => {
+                let rebuilt = rebuild_xml_tag(e, &mut stripped)?;
+                writer
+                    .write_event(Event::Start(rebuilt))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(Event::Empty(ref e)) => {
+                let rebuilt = rebuild_xml_tag(e, &mut stripped)?;
+                writer
+                    .write_event(Event::Empty(rebuilt))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(Event::End(ref e)) => {
+                let qname = e.name();
+                let name: &str = qname.as_ref();
+                writer
+                    .write_event(Event::End(BytesEnd::new(name)))
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(Event::Text(ref t)) => {
+                let content = t.xml_content(quick_xml::XmlVersion::default());
+                let unescaped = quick_xml::escape::unescape(&content)
+                    .map_err(|e| format!("XML entity unescape failed: {e}"))?;
+                if unescaped.trim().is_empty() {
+                    if !unescaped.is_empty() {
+                        push_unique_tag(&mut stripped, "xml_whitespace_normalized");
+                    }
+                    continue;
+                }
+                let normalized = unescaped.replace("\r\n", "\n").replace('\r', "\n");
+                if normalized.as_str() != unescaped.as_ref() {
+                    push_unique_tag(&mut stripped, "xml_line_endings_normalized");
+                }
+                writer
+                    .write_event(Event::Text(BytesText::new(&normalized)))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(Event::PI(_)) => {
+                return Err("XML processing instructions prohibited".to_string());
+            }
+            Ok(Event::DocType(_)) => {
+                return Err("XML DOCTYPE prohibited".to_string());
+            }
+            Ok(Event::GeneralRef(ref r)) => {
+                let name: &str = r.as_ref();
+                let resolved = match name {
+                    "amp" => "&",
+                    "lt" => "<",
+                    "gt" => ">",
+                    "quot" => "\"",
+                    "apos" => "'",
+                    _ => return Err(format!("Disallowed XML entity reference '&{name};'")),
+                };
+                writer
+                    .write_event(Event::Text(BytesText::new(resolved)))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => return Err(format!("Malformed XML during canonicalization: {err}")),
+        }
+    }
+
+    Ok((writer.into_inner().into_inner(), stripped))
+}
+
+fn rebuild_xml_tag(
+    e: &BytesStart<'_>,
+    stripped: &mut Vec<String>,
+) -> Result<BytesStart<'static>, String> {
+    let name: String = e.name().as_ref().to_string();
+    let mut raw_order: Vec<String> = Vec::new();
+    let mut sorted_attrs: BTreeMap<String, String> = BTreeMap::new();
+
+    for attr_res in e.attributes() {
+        let attr = attr_res.map_err(|err| format!("Malformed XML attribute: {err}"))?;
+        let key: String = attr.key.as_ref().to_string();
+        let val = attr
+            .normalized_value(quick_xml::XmlVersion::default())
+            .map_err(|err| format!("Invalid XML attribute value for '{key}': {err}"))?
+            .into_owned();
+        raw_order.push(key.clone());
+        sorted_attrs.insert(key, val);
+    }
+
+    let canonical_order: Vec<String> = sorted_attrs.keys().cloned().collect();
+    if raw_order != canonical_order {
+        push_unique_tag(stripped, "xml_attributes_canonicalized");
+    }
+
+    let mut rebuilt = BytesStart::new(name);
+    for (k, v) in sorted_attrs {
+        rebuilt.push_attribute((k.as_str(), v.as_str()));
+    }
+    Ok(rebuilt.into_owned())
+}
+
+fn canonicalize_json_value(val: Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k, canonicalize_json_value(v));
+            }
+            let mut out = Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(canonicalize_json_value).collect()),
+        other => other,
+    }
+}
+
+fn canonicalize_json(text: &str) -> Result<(Vec<u8>, Vec<String>), String> {
+    let parsed: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let canonical = canonicalize_json_value(parsed);
+    let out = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
+    let mut stripped = Vec::new();
+    if out.as_slice() != text.as_bytes() {
+        push_unique_tag(&mut stripped, "json_keys_and_formatting_canonicalized");
+    }
+    Ok((out, stripped))
+}
+
+fn format_canonical_csv_cell(cell: &str) -> String {
+    if cell.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
+    }
+}
+
+fn canonicalize_csv(text: &str) -> Result<(Vec<u8>, Vec<String>), String> {
+    let mut out = String::new();
+    let mut first = true;
+    for raw_line in text
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .filter(|l| !l.trim().is_empty())
+    {
+        let cells = parse_csv_line(raw_line)?;
+        let formatted: Vec<String> = if first {
+            first = false;
+            cells
+                .iter()
+                .map(|c| format_canonical_csv_cell(c.trim()))
+                .collect()
+        } else {
+            cells.iter().map(|c| format_canonical_csv_cell(c)).collect()
+        };
+        out.push_str(&formatted.join(","));
+        out.push('\n');
+    }
+    let out_bytes = out.into_bytes();
+    let mut stripped = Vec::new();
+    if out_bytes.as_slice() != text.as_bytes() {
+        push_unique_tag(&mut stripped, "csv_formatting_canonicalized");
+    }
+    Ok((out_bytes, stripped))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +1040,120 @@ mod tests {
         let formula_csv = b"date,code,amount\n2026-12-19,=CMD|calc,1250.50\n";
         let res_bad = validate_structured_data(formula_csv, &rule);
         assert!(!res_bad.valid);
+    }
+
+    #[test]
+    fn canonicalize_xml_strips_comments_cdata_and_sorts_attributes_idempotently() {
+        let rule = StructuredSchemaRule {
+            name: "xml-cdr".to_string(),
+            kind: StructuredSchemaKind::Xml,
+            max_bytes: 64 * 1024,
+            max_depth: 6,
+            allowed_elements: vec!["Msg".into(), "Item".into()],
+            allowed_attributes: vec!["a".into(), "z".into()],
+            forbid_dtd_and_entities: true,
+            max_text_node_bytes: 1024,
+            json_schema: None,
+            csv_expected_headers: vec![],
+            csv_column_types: vec![],
+            csv_max_rows: 100,
+            csv_max_cell_bytes: 256,
+            csv_forbid_formula_prefixes: true,
+        };
+
+        let stego_xml = b"<Msg>\n  <!-- covert-exfil-payload -->\n  <Item z=\"2\" a=\"1\"><![CDATA[hello & world]]></Item>\n</Msg>";
+        let pass1 = sanitize_structured_data(stego_xml, &rule);
+        assert!(pass1.validation.valid);
+        assert!(pass1.modified);
+        let rebuilt = String::from_utf8(pass1.canonical_bytes.clone().unwrap()).unwrap();
+        assert!(!rebuilt.contains("covert-exfil-payload"));
+        assert!(!rebuilt.contains("CDATA"));
+        assert!(rebuilt.contains("<Item a=\"1\" z=\"2\">hello &amp; world</Item>"));
+        assert!(pass1
+            .covert_channels_stripped
+            .contains(&"xml_comments_stripped".to_string()));
+        assert!(pass1
+            .covert_channels_stripped
+            .contains(&"xml_cdata_flattened".to_string()));
+        assert!(pass1
+            .covert_channels_stripped
+            .contains(&"xml_attributes_canonicalized".to_string()));
+
+        // Pass 2 must be strictly byte-identical (idempotent CDR invariant)
+        let pass2 = sanitize_structured_data(pass1.canonical_bytes.as_ref().unwrap(), &rule);
+        assert!(pass2.validation.valid);
+        assert!(!pass2.modified);
+        assert_eq!(pass2.canonical_bytes, pass1.canonical_bytes);
+    }
+
+    #[test]
+    fn canonicalize_json_and_csv_destroy_formatting_stego_and_fail_closed_on_invalid() {
+        let json_rule = StructuredSchemaRule {
+            name: "json-cdr".to_string(),
+            kind: StructuredSchemaKind::Json,
+            max_bytes: 64 * 1024,
+            max_depth: 6,
+            allowed_elements: vec![],
+            allowed_attributes: vec![],
+            forbid_dtd_and_entities: true,
+            max_text_node_bytes: 1024,
+            json_schema: Some(json!({
+                "type": "object",
+                "required": ["alpha", "zeta"],
+                "additionalProperties": false,
+                "properties": {
+                    "alpha": { "type": "string" },
+                    "zeta": { "type": "integer" }
+                }
+            })),
+            csv_expected_headers: vec![],
+            csv_column_types: vec![],
+            csv_max_rows: 100,
+            csv_max_cell_bytes: 256,
+            csv_forbid_formula_prefixes: true,
+        };
+
+        let stego_json = b"{\n  \"zeta\" :   42,\n  \"alpha\" : \"\\u006f\\u006b\"  \n}";
+        let j1 = sanitize_structured_data(stego_json, &json_rule);
+        assert!(j1.validation.valid);
+        assert!(j1.modified);
+        assert_eq!(
+            j1.canonical_bytes.as_deref(),
+            Some(br#"{"alpha":"ok","zeta":42}"#.as_slice())
+        );
+        let j2 = sanitize_structured_data(j1.canonical_bytes.as_ref().unwrap(), &json_rule);
+        assert!(!j2.modified);
+
+        // Invalid JSON fails closed with canonical_bytes = None
+        let bad = sanitize_structured_data(br#"{"alpha":"ok","zeta":42,"smuggled":1}"#, &json_rule);
+        assert!(!bad.validation.valid);
+        assert!(bad.canonical_bytes.is_none());
+
+        let csv_rule = StructuredSchemaRule {
+            name: "csv-cdr".to_string(),
+            kind: StructuredSchemaKind::Csv,
+            max_bytes: 64 * 1024,
+            max_depth: 4,
+            allowed_elements: vec![],
+            allowed_attributes: vec![],
+            forbid_dtd_and_entities: true,
+            max_text_node_bytes: 1024,
+            json_schema: None,
+            csv_expected_headers: vec!["id".into(), "amount".into()],
+            csv_column_types: vec![CsvColumnType::Integer, CsvColumnType::Decimal],
+            csv_max_rows: 100,
+            csv_max_cell_bytes: 256,
+            csv_forbid_formula_prefixes: true,
+        };
+        let messy_csv = b" id , amount \r\n\r\n\"7\",\"12.50\"\r\n";
+        let c1 = sanitize_structured_data(messy_csv, &csv_rule);
+        assert!(c1.validation.valid);
+        assert!(c1.modified);
+        assert_eq!(
+            c1.canonical_bytes.as_deref(),
+            Some(b"id,amount\n7,12.50\n".as_slice())
+        );
+        let c2 = sanitize_structured_data(c1.canonical_bytes.as_ref().unwrap(), &csv_rule);
+        assert!(!c2.modified);
     }
 }

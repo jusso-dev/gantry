@@ -401,6 +401,15 @@ pub fn identify_text(data: &[u8], filename: Option<&str>) -> TypeMatch {
     let trimmed = decoded_head.trim_start_matches('\u{FEFF}').trim();
     let markup_trimmed = skip_leading_ws_and_comments(&decoded_markup).trim_end();
 
+    // 0. Structured calendar/contact envelopes (check before loose HTML sniffing since ICS/VCF
+    //    may embed X-ALT-DESC HTML payloads that must be sanitized by ics-cdr / vcf-cdr).
+    if starts_with_ascii_ci(trimmed, "BEGIN:VCALENDAR") {
+        return TypeMatch::new("text/calendar", "text/calendar", "iCalendar event data");
+    }
+    if starts_with_ascii_ci(trimmed, "BEGIN:VCARD") {
+        return TypeMatch::new("text/vcard", "text/vcard", "vCard contact data");
+    }
+
     // 1. Shebang inspection
     if let Some(first_line) = trimmed.lines().next() {
         if let Some(shebang) = first_line.strip_prefix("#!") {
@@ -632,6 +641,15 @@ pub fn identify_text(data: &[u8], filename: Option<&str>) -> TypeMatch {
             }
             "xml" => return TypeMatch::new("code/xml", "application/xml", "XML document text"),
             "json" => return TypeMatch::new("code/json", "application/json", "JSON text data"),
+            "ics" | "ical" => {
+                return TypeMatch::new("text/calendar", "text/calendar", "iCalendar event data")
+            }
+            "vcf" | "vcard" => {
+                return TypeMatch::new("text/vcard", "text/vcard", "vCard contact data")
+            }
+            "md" | "markdown" => {
+                return TypeMatch::new("text/markdown", "text/markdown", "Markdown document text")
+            }
             "c" | "h" => return TypeMatch::new("code/c", "text/x-c", "C source text"),
             _ => {}
         }

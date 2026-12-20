@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Build React + TypeScript + Tailwind SPA (frontend/dist)
 # ==============================================================================
-FROM node:25-alpine AS frontend-builder
+FROM node:22-alpine AS frontend-builder
 
 WORKDIR /app/frontend
 
@@ -40,7 +40,7 @@ LABEL org.opencontainers.image.title="Gantry" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --home-dir /data --shell /usr/sbin/nologin gantry \
     && mkdir -p /data/filestore \
@@ -60,6 +60,6 @@ VOLUME ["/data"]
 EXPOSE 8080 1344
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/readyz >/dev/null || exit 1
+    CMD ["/usr/local/bin/gantry", "--healthcheck", "http://127.0.0.1:8080/readyz"]
 
 ENTRYPOINT ["/usr/local/bin/gantry"]

@@ -62,7 +62,8 @@ pub use transfer::{
     ApprovalDecision, ConnectorKind, DirectionalEvalResult, DirectionalPolicy, DirectoryConfig,
     ExternalShare, MfaStatusResponse, MftEndpointConfig, QuarantineReason, QuarantineStatus,
     ShareMode, ShareUploadedFile, SsoProviderConfig, TransferConnector, TransferDirection,
-    TransferQuarantineItem, ROLE_ADMIN, ROLE_APPROVER, ROLE_AUDITOR, ROLE_SUBMITTER, ROLE_USER,
+    TransferQuarantineItem, MAX_REQUIRED_APPROVALS, ROLE_ADMIN, ROLE_APPROVER, ROLE_AUDITOR,
+    ROLE_SUBMITTER, ROLE_USER,
 };
 pub use user::{ApiKeyRecord, User, UserSettings};
 

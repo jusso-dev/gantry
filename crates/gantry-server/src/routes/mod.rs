@@ -14,6 +14,7 @@ pub mod signature;
 pub mod submission;
 pub mod submit;
 pub mod system;
+pub mod tip;
 pub mod transfers;
 pub mod user;
 pub mod worker;
@@ -85,7 +86,31 @@ pub fn api_router() -> Router<AppState> {
             "/api/v4/intel/metadefender/status",
             get(gatekeeper::metadefender_status),
         )
+        .route("/api/v4/av/health", get(gatekeeper::av_health))
         .route("/api/v4/intel/ioc", post(gatekeeper::lookup_ioc))
+        // Threat Intelligence Platforms (OpenCTI, MISP, TAXII 2.1 / STIX 2.1)
+        .route(
+            "/api/v4/intel/tip",
+            get(tip::list_tip_connectors).post(tip::upsert_tip_connector),
+        )
+        .route("/api/v4/intel/tip/{id}", delete(tip::delete_tip_connector))
+        .route(
+            "/api/v4/intel/tip/{id}/test",
+            post(tip::test_tip_connector_route),
+        )
+        .route(
+            "/api/v4/intel/tip/{id}/sync",
+            post(tip::sync_tip_connector_route),
+        )
+        .route(
+            "/api/v4/intel/tip/{id}/push/{sid}",
+            post(tip::push_submission_to_tip_route),
+        )
+        .route(
+            "/api/v4/intel/stix/submission/{sid}",
+            get(tip::export_submission_stix),
+        )
+        .route("/api/v4/intel/stix/alert/{id}", get(tip::export_alert_stix))
         // Cross-Domain Directional Policies, Quarantine & Human Approval (SoD)
         .route(
             "/api/v4/transfer/policy",
@@ -144,10 +169,15 @@ pub fn api_router() -> Router<AppState> {
             "/api/v4/diode/channels",
             get(transfers::list_diode_channels),
         )
-        // Structured Data Guard (Priority 2 Item 12)
+        // Structured Data Guard (Priority 2 Item 12 + Canonicalizing Structured Data CDR)
         .route(
             "/api/v4/gatekeeper/structured/validate",
             post(transfers::validate_structured_payload)
+                .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
+        )
+        .route(
+            "/api/v4/gatekeeper/structured/sanitize",
+            post(transfers::sanitize_structured_payload)
                 .layer(DefaultBodyLimit::max(MAX_BODY_SIZE_BYTES)),
         )
         // Watched Folder / Scheduled Transfer Connectors
@@ -380,6 +410,11 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/v4/system/sinks/{id}", delete(system::delete_sink))
         .route("/api/v4/system/sinks/{id}/test", post(system::test_sink))
+        .route("/api/v4/system/sinks/{id}/dlq", get(system::list_sink_dlq))
+        .route(
+            "/api/v4/system/sinks/{id}/dlq/replay",
+            post(system::replay_sink_dlq),
+        )
         .route(
             "/api/v4/help/configuration",
             get(system::help_configuration),

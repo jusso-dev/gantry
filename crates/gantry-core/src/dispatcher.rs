@@ -357,16 +357,33 @@ impl Dispatcher {
             .saturating_mul(2)
             .max(256 * 1024 * 1024);
 
-        let initial_temp_data: Arc<BTreeMap<String, serde_json::Value>> = Arc::new(
-            submission
-                .params
-                .initial_data
-                .as_deref()
-                .and_then(|raw| {
-                    serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw).ok()
-                })
-                .unwrap_or_default(),
-        );
+        let mut init_td: BTreeMap<String, serde_json::Value> = submission
+            .params
+            .initial_data
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw).ok())
+            .unwrap_or_default();
+        if !submission.params.file_passwords.is_empty() {
+            let mut merged_pw: Vec<serde_json::Value> = init_td
+                .get("passwords")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for pw in &submission.params.file_passwords {
+                let trimmed = pw.trim();
+                if !trimmed.is_empty()
+                    && trimmed.len() <= 256
+                    && merged_pw.len() < 8
+                    && !merged_pw.iter().any(|v| v.as_str() == Some(trimmed))
+                {
+                    merged_pw.push(serde_json::Value::String(trimmed.to_string()));
+                }
+            }
+            if !merged_pw.is_empty() {
+                init_td.insert("passwords".to_string(), serde_json::Value::Array(merged_pw));
+            }
+        }
+        let initial_temp_data: Arc<BTreeMap<String, serde_json::Value>> = Arc::new(init_td);
 
         let submitter_c12n = submitter_c12n_override
             .unwrap_or_else(|| self.resolve_submitter_classification(&submission));

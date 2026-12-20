@@ -423,6 +423,14 @@ pub async fn submit(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    let mut file_password = req
+        .headers()
+        .get("x-file-password")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .map(str::to_string);
+
     if content_type.starts_with("multipart/form-data") {
         let mut multipart = Multipart::from_request(req, &state)
             .await
@@ -445,6 +453,14 @@ pub async fn submit(
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     params_patch = Some(serde_json::from_str::<SubmissionParamsPatch>(trimmed)?);
+                }
+            } else if field_name == "password" || field_name == "file_password" {
+                if file_password.is_none() {
+                    let text = read_bounded_multipart_text(field, 512, &field_name).await?;
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() && trimmed.len() <= 256 {
+                        file_password = Some(trimmed.to_string());
+                    }
                 }
             } else if field_name == "bin" || field_name == "file" || file_name.is_some() {
                 if files.len() >= MAX_MULTIPART_FILES {
@@ -470,7 +486,10 @@ pub async fn submit(
             ));
         }
 
-        let params = merge_submission_params(&state, &caller, params_patch)?;
+        let mut params = merge_submission_params(&state, &caller, params_patch)?;
+        if let Some(pw) = file_password {
+            params.file_passwords.push(pw);
+        }
         let sub = state
             .engine
             .submit_files(files, params, &caller.user.username)
@@ -484,6 +503,9 @@ pub async fn submit(
         .map_err(|e| ApiError::BadRequest(format!("Invalid JSON submission request: {e}")))?;
 
     let mut params = merge_submission_params(&state, &caller, payload.params)?;
+    if let Some(pw) = file_password {
+        params.file_passwords.push(pw);
+    }
 
     if let Some(sha) = payload
         .sha256

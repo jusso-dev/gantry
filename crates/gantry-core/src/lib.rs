@@ -24,9 +24,11 @@ pub use alerter::Alerter;
 pub use config::EngineConfig;
 pub use decrypt::{attempt_controlled_decryption, DecryptOutcome};
 pub use diode::{
-    pack_diode_bundle, receive_diode_bundle_udp, send_diode_bundle_udp,
-    verify_and_unpack_diode_bundle, write_diode_drop_bundle, PackedDiodeBundle,
-    VerifiedDiodeBundle, DIODE_UDP_CHUNK_BYTES, MAX_DIODE_BUNDLE_BYTES,
+    encode_diode_udp_fec_frames, pack_diode_bundle, receive_diode_bundle_udp,
+    receive_diode_bundle_udp_fec, send_diode_bundle_udp, send_diode_bundle_udp_fec,
+    verify_and_unpack_diode_bundle, write_diode_drop_bundle, DiodeFecConfig, DiodeUdpReceiveStats,
+    DiodeUdpSendStats, PackedDiodeBundle, VerifiedDiodeBundle, DEFAULT_DIODE_FEC_GROUP_SIZE,
+    DIODE_UDP_CHUNK_BYTES, MAX_DIODE_BUNDLE_BYTES, MAX_DIODE_FEC_GROUP_SIZE,
 };
 pub use directional::{
     deliver_status_callback, evaluate_directional_transfer, hmac_sha256_hex,
@@ -66,11 +68,12 @@ pub use signing::{
 };
 pub use sinks::{
     build_mde_indicator_payload, escape_cef_extension, escape_cef_header, format_cef_line,
-    format_ecs_document, format_sentinel_record, validate_sink_url, MdeIndicatorAction, SinkConfig,
-    SinkEvent, SinkHandle, SinkKind, SinkManager, SinkStatus, SyslogProtocol,
+    format_ecs_document, format_sentinel_record, format_splunk_hec_event, validate_sink_url,
+    MdeIndicatorAction, SiemDlqReplaySummary, SinkConfig, SinkEvent, SinkHandle, SinkKind,
+    SinkManager, SinkStatus, SyslogProtocol,
 };
 pub use structured_data::{
-    validate_structured_data, CsvColumnType, StructuredSchemaKind, StructuredSchemaRule,
-    StructuredValidationResult,
+    sanitize_structured_data, validate_structured_data, CsvColumnType, StructuredSanitizeResult,
+    StructuredSchemaKind, StructuredSchemaRule, StructuredValidationResult,
 };
 pub use workflow::WorkflowEngine;

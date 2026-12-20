@@ -62,6 +62,8 @@ pub struct AppState {
     pub cookie_secure: bool,
     pub cdr_sandbox: bool,
     pub metrics_public: bool,
+    pub require_mfa: bool,
+    pub ism_password_policy: bool,
     pub oidc_allow_loopback: bool,
     pub api_rate_limiter: ApiRateLimiter,
     pub callback_signing_secret: Option<String>,
@@ -112,6 +114,8 @@ impl AppState {
             cookie_secure: false,
             cdr_sandbox: true,
             metrics_public: false,
+            require_mfa: crate::enterprise_auth::org_require_mfa_enabled(),
+            ism_password_policy: crate::enterprise_auth::ism_password_policy_enabled(),
             oidc_allow_loopback: false,
             api_rate_limiter: ApiRateLimiter::new(0),
             callback_signing_secret: None,
@@ -131,6 +135,16 @@ impl AppState {
     ) -> Self {
         self.api_rate_limiter = ApiRateLimiter::new(api_rate_limit_rpm);
         self.callback_signing_secret = callback_signing_secret.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_defence_auth_policy(
+        mut self,
+        require_mfa: bool,
+        ism_password_policy: bool,
+    ) -> Self {
+        self.require_mfa = self.require_mfa || require_mfa;
+        self.ism_password_policy = self.ism_password_policy || ism_password_policy;
         self
     }
 

@@ -50,6 +50,8 @@ export function SubmitPage() {
   // Service selection tree
   const [services, setServices] = useState<ServiceSpec[]>([]);
   const [selectedServices, setSelectedServices] = useState<Set<string>>(() => new Set());
+  const [filePassword, setFilePassword] = useState('');
+  const [showFilePassword, setShowFilePassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -146,7 +148,7 @@ export function SubmitPage() {
           setSubmitting(false);
           return;
         }
-        const sub = await submissionApi.submitFiles(files, params);
+        const sub = await submissionApi.submitFiles(files, params, filePassword);
         toast.success(`Submission created (${sub.sid})`);
         navigate(`/submission/${sub.sid}`);
       } else {
@@ -357,6 +359,35 @@ export function SubmitPage() {
                     className="g-input"
                   />
                 </div>
+
+                {mode === 'file' && (
+                  <div className="md:col-span-2">
+                    <label
+                      htmlFor="submit-file-password"
+                      className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5"
+                    >
+                      File / archive password (optional)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="submit-file-password"
+                        type={showFilePassword ? 'text' : 'password'}
+                        value={filePassword}
+                        onChange={(e) => setFilePassword(e.target.value)}
+                        autoComplete="off"
+                        placeholder="Password for encrypted PDF, ZIP, or 7z files (used in memory only, never saved)"
+                        className="g-input flex-1"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowFilePassword((prev) => !prev)}
+                        className="g-btn-secondary h-9 px-3 text-xs shrink-0"
+                      >
+                        {showFilePassword ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div>
                   <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">

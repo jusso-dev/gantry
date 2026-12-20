@@ -457,6 +457,7 @@ fn merge_policy_input(
         image,
         archive,
         updated_at: Utc::now(),
+        decryption_passwords: Vec::new(),
     })
 }
 
@@ -725,6 +726,14 @@ pub async fn protect(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let mut file_password = req
+        .headers()
+        .get("x-file-password")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .map(str::to_string);
+
     let mut policy_name = non_empty(query.policy);
     let mut format = non_empty(query.format);
     let mut filename = non_empty(query.name).or(header_filename);
@@ -764,6 +773,11 @@ pub async fn protect(
                     }
                     "format" if format.is_none() => format = Some(trimmed.to_string()),
                     "name" if filename.is_none() => filename = Some(trimmed.to_string()),
+                    "password" | "file_password" if file_password.is_none() => {
+                        if trimmed.len() <= 256 {
+                            file_password = Some(trimmed.to_string());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -793,7 +807,7 @@ pub async fn protect(
 
     let normalized_policy_name = policy_name.map(|s| s.to_ascii_lowercase());
 
-    let (policy, applied_source): (CdrPolicy, &'static str) =
+    let (mut policy, applied_source): (CdrPolicy, &'static str) =
         if let Some(raw_dyn) = dynamic_policy_raw {
             let dyn_input = parse_dynamic_policy_json(&raw_dyn)?;
             let base = if let Some(ref base_name) = normalized_policy_name {
@@ -865,6 +879,10 @@ pub async fn protect(
         )));
     }
 
+    if let Some(pw) = file_password {
+        policy.decryption_passwords.push(pw);
+    }
+
     let final_filename = filename.unwrap_or_else(|| "upload.bin".to_string());
     let ident = gantry_identify::identify_bytes_with_name(&bytes, Some(&final_filename));
 
@@ -878,6 +896,18 @@ pub async fn protect(
     .await
     .map_err(|e| ApiError::Internal(format!("CDR protect worker task failed: {e}")))?;
     report.applied_policy_source = applied_source.to_string();
+
+    // Stream CDR rebuild telemetry to all configured SIEM sinks (Sentinel, Splunk HEC, Elastic, CEF Syslog, Webhooks).
+    // Use the unrestricted baseline classification for standalone `/api/v4/cdr/protect` calls rather
+    // than the caller's maximum clearance (e.g. `TLP:RED` for admins), so admin CDR events are not
+    // silently filtered out by `is_restricted_for_siem_export`.
+    let cdr_sink_ev = gantry_core::SinkEvent::from_cdr_report(
+        &report,
+        &caller.user.username,
+        "api_cdr",
+        state.markings().unrestricted(),
+    );
+    state.engine.sinks().enqueue_event(&cdr_sink_ev);
 
     match resolved_format.as_str() {
         "binary" => {

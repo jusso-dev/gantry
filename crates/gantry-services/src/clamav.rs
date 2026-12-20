@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
-use gantry_models::{ServiceSpec, ServiceStage};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -13,8 +14,8 @@ use crate::external_intel::{
     is_blocked_metadata_hostname, is_blocked_metadata_or_link_local_ip, is_tlp_red,
 };
 use crate::sdk::{
-    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
-    ServiceOutput, ServiceRequest,
+    heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
+    SectionBuilder, ServiceOutput, ServiceRequest,
 };
 
 const SERVICE_NAME: &str = "ClamAV";
@@ -163,6 +164,115 @@ pub async fn ping_clamd_tcp(addr: &str) -> anyhow::Result<bool> {
     Ok(resp.eq_ignore_ascii_case("PONG"))
 }
 
+/// Parsed ClamAV daemon health and signature definition freshness snapshot from `zVERSION`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClamAvHealthSnapshot {
+    pub configured: bool,
+    pub endpoint: Option<String>,
+    pub reachable: bool,
+    pub fail_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_db_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_db_timestamp: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_age_hours: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Parse a `clamd` `zVERSION` banner (e.g. `ClamAV 1.4.1/27488/Thu Dec 18 09:20:00 2026`)
+/// into structured version, signature DB build number, and UTC signature timestamp.
+pub fn parse_clamd_version_banner(
+    banner: &str,
+) -> (Option<String>, Option<u64>, Option<DateTime<Utc>>) {
+    let trimmed = banner.trim();
+    if trimmed.is_empty() {
+        return (None, None, None);
+    }
+    let mut parts = trimmed.splitn(3, '/');
+    let engine = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let db_ver = parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+    let db_ts = parts.next().and_then(|raw_date| {
+        let s = raw_date.trim();
+        // Standard clamd ctime format: "Thu Dec 18 09:20:00 2026" or "Thu Dec  8 09:20:00 2026"
+        let normalized: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        NaiveDateTime::parse_from_str(&normalized, "%a %b %e %H:%M:%S %Y")
+            .or_else(|_| NaiveDateTime::parse_from_str(&normalized, "%a %b %d %H:%M:%S %Y"))
+            .or_else(|_| {
+                let without_wday = normalized
+                    .split_once(' ')
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(&normalized);
+                NaiveDateTime::parse_from_str(without_wday, "%b %e %H:%M:%S %Y")
+                    .or_else(|_| NaiveDateTime::parse_from_str(without_wday, "%b %d %H:%M:%S %Y"))
+            })
+            .ok()
+            .map(|ndt| ndt.and_utc())
+    });
+    (engine, db_ver, db_ts)
+}
+
+/// Probe live `clamd` health and signature definition freshness over TCP (`zPING` + `zVERSION`).
+pub async fn check_clamd_health(addr: &str, fail_closed: bool) -> ClamAvHealthSnapshot {
+    let normalized = normalize_tcp_addr(addr).to_string();
+    if let Err(err) = validate_clamd_target_static(&normalized) {
+        return ClamAvHealthSnapshot {
+            configured: true,
+            endpoint: Some(normalized),
+            reachable: false,
+            fail_closed,
+            raw_version: None,
+            engine_version: None,
+            signature_db_version: None,
+            signature_db_timestamp: None,
+            signature_age_hours: None,
+            error: Some(err.to_string()),
+        };
+    }
+
+    match version_clamd_tcp(&normalized).await {
+        Ok(banner) => {
+            let (engine_version, signature_db_version, signature_db_timestamp) =
+                parse_clamd_version_banner(&banner);
+            let signature_age_hours =
+                signature_db_timestamp.map(|ts| (Utc::now() - ts).num_hours().max(0));
+            ClamAvHealthSnapshot {
+                configured: true,
+                endpoint: Some(normalized),
+                reachable: true,
+                fail_closed,
+                raw_version: Some(banner),
+                engine_version,
+                signature_db_version,
+                signature_db_timestamp,
+                signature_age_hours,
+                error: None,
+            }
+        }
+        Err(err) => ClamAvHealthSnapshot {
+            configured: true,
+            endpoint: Some(normalized),
+            reachable: false,
+            fail_closed,
+            raw_version: None,
+            engine_version: None,
+            signature_db_version: None,
+            signature_db_timestamp: None,
+            signature_age_hours: None,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
 /// Send `zVERSION\0` to a `clamd` TCP endpoint and return the daemon version banner.
 pub async fn version_clamd_tcp(addr: &str) -> anyhow::Result<String> {
     let mut stream = connect_clamd(addr).await?;
@@ -241,17 +351,32 @@ pub async fn scan_clamd_tcp(addr: &str, bytes: &[u8]) -> anyhow::Result<ClamScan
 #[derive(Debug, Default, Clone)]
 pub struct ClamAvService {
     addr: Option<String>,
+    fail_closed: Option<bool>,
 }
 
 impl ClamAvService {
     pub fn new() -> Self {
-        Self { addr: None }
+        Self {
+            addr: None,
+            fail_closed: None,
+        }
     }
 
     /// Create a `ClamAvService` pinned to a specific TCP endpoint (e.g. for tests or static config).
     pub fn with_addr(addr: impl Into<String>) -> Self {
         Self {
             addr: Some(addr.into()),
+            fail_closed: None,
+        }
+    }
+
+    /// Create a `ClamAvService` pinned to an endpoint with explicit fail-closed enforcement.
+    /// When `fail_closed == true`, an unreachable or timed-out `clamd` emits a critical
+    /// `CLAMAV-2` fail-closed block heuristic instead of silently passing the file as clean.
+    pub fn with_addr_fail_closed(addr: impl Into<String>, fail_closed: bool) -> Self {
+        Self {
+            addr: Some(addr.into()),
+            fail_closed: Some(fail_closed),
         }
     }
 
@@ -270,6 +395,21 @@ impl ClamAvService {
         }
         None
     }
+
+    fn resolve_fail_closed(&self, req: &ServiceRequest) -> bool {
+        if let Some(fc) = self.fail_closed {
+            return fc;
+        }
+        if let Ok(v) = std::env::var("GANTRY_CLAMAV_FAIL_CLOSED") {
+            if matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ) {
+                return true;
+            }
+        }
+        req.param_bool("fail_closed", false)
+    }
 }
 
 #[async_trait]
@@ -278,24 +418,40 @@ impl GantryService for ClamAvService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Pure-Rust async ClamAV (clamd) scanner speaking the zINSTREAM protocol over TCP.",
+            "Pure-Rust async ClamAV (clamd) scanner speaking the zINSTREAM protocol over TCP with optional fail-closed availability enforcement.",
             "Antivirus",
             ServiceStage::Core,
             ".*",
             Some("empty"),
             30,
             false,
-            Vec::new(),
-            vec![heuristic_def(
-                SERVICE_NAME,
-                "CLAMAV-1",
-                "ClamAV Malware Signature Match",
-                "ClamAV clamd detected a known malware signature in the submitted file.",
-                ".*",
-                1000,
-                Some(1000),
-                &["T1204"],
+            vec![param_def(
+                "fail_closed",
+                ServiceParamType::Bool,
+                serde_json::json!(false),
             )],
+            vec![
+                heuristic_def(
+                    SERVICE_NAME,
+                    "CLAMAV-1",
+                    "ClamAV Malware Signature Match",
+                    "ClamAV clamd detected a known malware signature in the submitted file.",
+                    ".*",
+                    1000,
+                    Some(1000),
+                    &["T1204"],
+                ),
+                heuristic_def(
+                    SERVICE_NAME,
+                    "CLAMAV-2",
+                    "ClamAV Scanner Unavailable (Fail-Closed)",
+                    "ClamAV clamd was unreachable or timed out while fail_closed enforcement is enabled.",
+                    ".*",
+                    1000,
+                    Some(1000),
+                    &[],
+                ),
+            ],
         )
     }
 
@@ -304,6 +460,7 @@ impl GantryService for ClamAvService {
             return Ok(ServiceOutput::default());
         }
 
+        let fail_closed = self.resolve_fail_closed(req);
         let Some(addr) = self.resolve_addr() else {
             return Ok(ServiceOutput::default());
         };
@@ -330,6 +487,32 @@ impl GantryService for ClamAvService {
             Err(err) => {
                 if err.to_string().contains("blocked by SSRF policy") {
                     return Err(err);
+                }
+                if fail_closed {
+                    tracing::warn!(addr = %addr, error = %err, "clamd unreachable under fail_closed policy; blocking file");
+                    let mut out = ResultBuilder::new();
+                    let mut kv = BTreeMap::new();
+                    kv.insert("engine", serde_json::json!("ClamAV"));
+                    kv.insert("endpoint", serde_json::json!(normalize_tcp_addr(&addr)));
+                    kv.insert("verdict", serde_json::json!("UNAVAILABLE_FAIL_CLOSED"));
+                    kv.insert("error", serde_json::json!(err.to_string()));
+                    let mut sigs = BTreeMap::new();
+                    sigs.insert("clamd.unreachable".to_string(), 1);
+                    let sec = SectionBuilder::new("ClamAV Fail-Closed: Scanner Unreachable")
+                        .key_value(&kv)
+                        .heuristic(section_heuristic(
+                            "CLAMAV-2",
+                            "ClamAV Scanner Unavailable (Fail-Closed)",
+                            1000,
+                            &[],
+                            sigs,
+                            format!(
+                                "ClamAV clamd at '{}' was unreachable while fail_closed mode is active: {err}",
+                                normalize_tcp_addr(&addr)
+                            ),
+                        ));
+                    out.add_section(sec);
+                    return Ok(out.build());
                 }
                 tracing::debug!(addr = %addr, error = %err, "clamd unreachable or scan failed; skipping offline");
                 return Ok(ServiceOutput::default());

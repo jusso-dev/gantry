@@ -836,7 +836,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let svc_list = svcs["api_response"].as_array().unwrap();
-    assert_eq!(svc_list.len(), 16);
+    assert_eq!(svc_list.len(), 18);
 
     let (st, _, constants) = h
         .json_req(Method::GET, "/api/v4/service/constants/", None, None)
@@ -1015,7 +1015,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
             .as_array()
             .unwrap()
             .len(),
-        16
+        18
     );
 
     let (st, _, cls) = h

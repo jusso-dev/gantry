@@ -345,6 +345,7 @@ pub enum ThreatFeedKind {
     ThreatFoxIoc,
     YaraRuleset,
     OsvAdvisoryBundle,
+    Stix2,
 }
 
 impl ThreatFeedKind {
@@ -354,6 +355,7 @@ impl ThreatFeedKind {
             ThreatFeedKind::ThreatFoxIoc => "threat_fox_ioc",
             ThreatFeedKind::YaraRuleset => "yara_ruleset",
             ThreatFeedKind::OsvAdvisoryBundle => "osv_advisory_bundle",
+            ThreatFeedKind::Stix2 => "stix2",
         }
     }
 }
