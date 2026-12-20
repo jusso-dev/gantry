@@ -34,11 +34,13 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shutil
 import statistics
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -77,8 +79,11 @@ except ImportError:  # pragma: no cover
     HAS_OLETOOLS = False
 
 # Isolated LibreOffice profile so conversions never touch (or depend on) the user's profile.
-_LO_PROFILE = Path(tempfile.mkdtemp(prefix="bench_lo_profile_"))
-LO_PROFILE_URI = _LO_PROFILE.as_uri()
+# (Not created in the sandboxed pypdf worker child, which never runs LibreOffice.)
+_PYPDF_WORKER_FLAG = "--_pypdf-audit-worker"
+_IS_PYPDF_WORKER = len(sys.argv) > 1 and sys.argv[1] == _PYPDF_WORKER_FLAG
+_LO_PROFILE = None if _IS_PYPDF_WORKER else Path(tempfile.mkdtemp(prefix="bench_lo_profile_"))
+LO_PROFILE_URI = _LO_PROFILE.as_uri() if _LO_PROFILE else ""
 
 BENCH_PDF_USER_PASSWORD = "Bench-Open-2026"
 BENCH_PDF_OWNER_PASSWORD = "Bench-Owner-2026!"
@@ -880,9 +885,6 @@ PDF_ACTIVE_ACTIONS = {"/Launch", "/SubmitForm", "/ImportData", "/GoToE", "/RichM
 
 
 def audit_pdf(data: bytes, res: dict[str, Any], where: str = "", path: Optional[Path] = None) -> None:
-    from pypdf import PdfReader
-    from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, StreamObject
-
     pre = f"{where}!" if where else ""
     if path is not None and HAS_QPDF:
         r = subprocess.run(["qpdf", "--check", str(path)], capture_output=True, timeout=60)
@@ -893,6 +895,101 @@ def audit_pdf(data: bytes, res: dict[str, Any], where: str = "", path: Optional[
             res["valid_structure"] = False
             res["validity_notes"].append(f"qpdf_check_rc={r.returncode}")
 
+    sub = _run_pypdf_guarded(data, where)
+    if "_guard_error" in sub:
+        res["valid_structure"] = False
+        res["validity_notes"].append(f"pypdf_guard:{sub['_guard_error']}")
+        _pdf_raw_fallback(data, res, pre)
+        return
+    _merge_audit(res, sub)
+
+
+# pypdf (all releases <= 7.4.2) can exhaust memory on a small crafted PDF via retained decoded
+# streams (CVE-2026-156183 / GHSA-rvrg-hgq3-7xhv, fixed upstream in py-pdf/pypdf@2550097, unreleased).
+# Untrusted PDFs are therefore only ever parsed by pypdf in a child process with a wall-clock
+# timeout and a memory cap; a child that is killed or crashes degrades to the raw-token fallback.
+PYPDF_GUARD_MEM_MB = int(os.environ.get("GANTRY_BENCH_PYPDF_MEM_MB", "1024"))
+PYPDF_GUARD_TIMEOUT_S = int(os.environ.get("GANTRY_BENCH_PYPDF_TIMEOUT_S", "120"))
+_PYPDF_MEM_EXIT = 86
+
+
+def _pdf_raw_fallback(data: bytes, res: dict[str, Any], pre: str) -> None:
+    """Grade without pypdf: raw active tokens count as active (cannot prove safe)."""
+    for tok in (b"/JavaScript", b"/JS", b"/Launch", b"/OpenAction", b"/AA"):
+        if tok in data:
+            res["active_threats"].append(f"{pre}pdf_unparsed_raw_token:{tok.decode()}")
+    find_canaries(data, f"{pre}pdf_raw", res)
+
+
+def _run_pypdf_guarded(data: bytes, where: str) -> dict[str, Any]:
+    """Run the pypdf object-graph walk in a resource-limited child; failures carry `_guard_error`."""
+    cmd = [sys.executable, str(Path(__file__).resolve()), _PYPDF_WORKER_FLAG, str(PYPDF_GUARD_MEM_MB), where]
+    try:
+        r = subprocess.run(cmd, input=data, capture_output=True, timeout=PYPDF_GUARD_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {"_guard_error": f"timeout>{PYPDF_GUARD_TIMEOUT_S}s"}
+    if r.returncode == _PYPDF_MEM_EXIT or r.returncode < 0 or (r.returncode != 0 and b"MemoryError" in r.stderr):
+        return {"_guard_error": f"memory>{PYPDF_GUARD_MEM_MB}MiB_or_killed(rc={r.returncode})"}
+    if r.returncode != 0:
+        return {"_guard_error": f"worker_rc={r.returncode}"}
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return {"_guard_error": "worker_bad_output"}
+
+
+def _merge_audit(res: dict[str, Any], sub: dict[str, Any]) -> None:
+    res["valid_structure"] = res["valid_structure"] and sub["valid_structure"]
+    for k in ("validity_notes", "active_threats", "residual_hygiene"):
+        res[k].extend(sub[k])
+    for leak in sub["metadata_leaks"]:
+        if leak not in res["metadata_leaks"]:
+            res["metadata_leaks"].append(leak)
+    for k, v in sub["features"].items():
+        res["features"][k] = res["features"].get(k, 0) + v
+    res["evidence"].update(sub["evidence"])
+
+
+def _limit_own_memory(limit_mb: int) -> None:
+    """Cap this process's memory: RLIMIT_AS where the OS enforces it, plus a peak-RSS watchdog
+    (macOS refuses to lower RLIMIT_AS, so the watchdog is the effective cap there)."""
+    import resource
+    import threading
+
+    limit = limit_mb << 20
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    except (ValueError, OSError):
+        pass
+    unit = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux
+
+    def watch() -> None:
+        while True:
+            if resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit > limit:
+                os._exit(_PYPDF_MEM_EXIT)
+            time.sleep(0.02)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def _pypdf_worker(mem_mb: int, where: str) -> int:
+    _limit_own_memory(mem_mb)
+    data = sys.stdin.buffer.read()
+    res = new_audit()
+    try:
+        _audit_pdf_pypdf(data, res, where)
+    except MemoryError:
+        os._exit(_PYPDF_MEM_EXIT)
+    sys.stdout.write(json.dumps(res, default=str))
+    return 0
+
+
+def _audit_pdf_pypdf(data: bytes, res: dict[str, Any], where: str) -> None:
+    """pypdf object-graph walk. Only call on untrusted input via _run_pypdf_guarded."""
+    from pypdf import PdfReader
+    from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, StreamObject
+
+    pre = f"{where}!" if where else ""
     try:
         reader = PdfReader(io.BytesIO(data), strict=False)
         if reader.is_encrypted:
@@ -907,10 +1004,7 @@ def audit_pdf(data: bytes, res: dict[str, Any], where: str = "", path: Optional[
     except Exception as e:  # unparsable: fall back to raw tokens, graded as active (cannot prove safe)
         res["valid_structure"] = False
         res["validity_notes"].append(f"pypdf_failed:{type(e).__name__}")
-        for tok in (b"/JavaScript", b"/JS", b"/Launch", b"/OpenAction", b"/AA"):
-            if tok in data:
-                res["active_threats"].append(f"{pre}pdf_unparsed_raw_token:{tok.decode()}")
-        find_canaries(data, f"{pre}pdf_raw", res)
+        _pdf_raw_fallback(data, res, pre)
         return
 
     feats = res["features"]
@@ -2187,4 +2281,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if _IS_PYPDF_WORKER:
+        raise SystemExit(_pypdf_worker(int(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else ""))
     raise SystemExit(main())
