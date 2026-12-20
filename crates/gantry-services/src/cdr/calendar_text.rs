@@ -330,12 +330,12 @@ pub(crate) fn protect_ics(
                         );
                     }
                     if !strip {
-                        out_lines.extend(valarm_buf.drain(..));
+                        out_lines.append(&mut valarm_buf);
                     } else {
                         valarm_buf.clear();
                     }
                 } else {
-                    out_lines.extend(valarm_buf.drain(..));
+                    out_lines.append(&mut valarm_buf);
                 }
             } else if prop != "ATTACH" {
                 valarm_buf.push(line);

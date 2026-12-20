@@ -773,10 +773,10 @@ pub async fn protect(
                     }
                     "format" if format.is_none() => format = Some(trimmed.to_string()),
                     "name" if filename.is_none() => filename = Some(trimmed.to_string()),
-                    "password" | "file_password" if file_password.is_none() => {
-                        if trimmed.len() <= 256 {
-                            file_password = Some(trimmed.to_string());
-                        }
+                    "password" | "file_password"
+                        if file_password.is_none() && trimmed.len() <= 256 =>
+                    {
+                        file_password = Some(trimmed.to_string());
                     }
                     _ => {}
                 }

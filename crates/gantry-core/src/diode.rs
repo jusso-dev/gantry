@@ -10,6 +10,7 @@
 //! public key before handing the payload to sequence tracking (gap & duplicate detection) and
 //! Pass-2 content inspection.
 
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::net::SocketAddr;
@@ -691,22 +692,22 @@ pub async fn receive_diode_bundle_udp_fec(
                 if idx >= expected_total_chunks {
                     continue;
                 }
-                if data_chunks.contains_key(&idx) {
-                    duplicate_packets_ignored += 1;
-                } else {
-                    data_chunks.insert(idx, payload);
+                if let Entry::Vacant(slot) = data_chunks.entry(idx) {
+                    slot.insert(payload);
                     data_chunks_received += 1;
+                } else {
+                    duplicate_packets_ignored += 1;
                 }
             } else if flags == DIODE_UDP_FEC_FLAG_PARITY {
                 let total_groups = expected_total_chunks.div_ceil(fec_group_size);
                 if idx >= total_groups {
                     continue;
                 }
-                if parity_chunks.contains_key(&idx) {
-                    duplicate_packets_ignored += 1;
-                } else {
-                    parity_chunks.insert(idx, payload);
+                if let Entry::Vacant(slot) = parity_chunks.entry(idx) {
+                    slot.insert(payload);
                     parity_chunks_received += 1;
+                } else {
+                    duplicate_packets_ignored += 1;
                 }
             } else {
                 continue;
@@ -738,14 +739,11 @@ pub async fn receive_diode_bundle_udp_fec(
                 Some(s) if s != seq || total != expected_total_chunks => continue,
                 _ => {}
             }
-            if data_chunks.contains_key(&idx) {
-                duplicate_packets_ignored += 1;
-            } else {
-                data_chunks.insert(
-                    idx,
-                    buf[DIODE_UDP_HEADER_LEN..DIODE_UDP_HEADER_LEN + plen].to_vec(),
-                );
+            if let Entry::Vacant(slot) = data_chunks.entry(idx) {
+                slot.insert(buf[DIODE_UDP_HEADER_LEN..DIODE_UDP_HEADER_LEN + plen].to_vec());
                 data_chunks_received += 1;
+            } else {
+                duplicate_packets_ignored += 1;
             }
         } else {
             continue;

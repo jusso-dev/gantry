@@ -1025,11 +1025,11 @@ const BLOCKED_FLDINST_TOKENS: &[&str] = &[
 /// (e.g. `HYPERLINK`, `REF`) AND its `{\fldrslt ...}` contains only benign static RTF (no nested
 /// active destinations, control words, or NUL bytes), returns `Some((after_close_pos, fldrslt_inner, kind))`.
 /// Otherwise returns `None` so the caller strips the entire `{\field ...}` group fail-closed.
-fn extract_safe_rtf_field_fldrslt<'a>(
-    bytes: &'a [u8],
+fn extract_safe_rtf_field_fldrslt(
+    bytes: &[u8],
     after_field_word: usize,
     max_stream_bytes: u64,
-) -> Option<(usize, &'a [u8], &'static str)> {
+) -> Option<(usize, &[u8], &'static str)> {
     let mut pos = after_field_word;
     let mut depth: usize = 1; // already inside `{\field ...}`
     let mut fldinst_slice: Option<&[u8]> = None;

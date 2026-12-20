@@ -135,7 +135,7 @@ impl AtRestCipher {
             std::fs::create_dir_all(data_dir)?;
             let mut key = Zeroizing::new([0u8; 32]);
             OsRng.fill_bytes(&mut *key);
-            let encoded = Zeroizing::new(hex::encode(&*key));
+            let encoded = Zeroizing::new(hex::encode(key.as_slice()));
             let tmp_path = data_dir.join(format!(
                 ".gantry.master.key.{}.tmp",
                 uuid::Uuid::new_v4().simple()
