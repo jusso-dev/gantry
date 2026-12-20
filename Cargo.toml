@@ -33,7 +33,7 @@ gantry-services = { path = "crates/gantry-services" }
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["ws", "multipart", "macros"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "limit", "fs", "normalize-path"] }
+tower-http = { version = "0.7", features = ["cors", "trace", "compression-gzip", "limit", "fs", "normalize-path"] }
 futures = "0.3"
 async-trait = "0.1"
 bytes = "1"
