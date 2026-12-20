@@ -778,16 +778,17 @@ pub fn parse_stix_bundle_to_badlist(
 // 4. Outbound STIX 2.1 Bundle Builder (Submissions & Alerts)
 // ============================================================================
 
+/// IOC sets extracted from a submission: (domains, ips, uris, signatures, attacks).
+type SubmissionIocs = (
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+);
+
 /// Collect extracted IOCs and MITRE ATT&CK techniques from a submission's `AnalysisResult` set.
-fn collect_submission_iocs(
-    results: &BTreeMap<String, AnalysisResult>,
-) -> (
-    BTreeSet<String>,
-    BTreeSet<String>,
-    BTreeSet<String>,
-    BTreeSet<String>,
-    BTreeSet<String>,
-) {
+fn collect_submission_iocs(results: &BTreeMap<String, AnalysisResult>) -> SubmissionIocs {
     let mut domains = BTreeSet::new();
     let mut ips = BTreeSet::new();
     let mut uris = BTreeSet::new();

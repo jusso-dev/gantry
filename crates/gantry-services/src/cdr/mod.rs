@@ -1433,13 +1433,12 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    let img_ft_hint = if lower_name.ends_with(".tga") && file_type.is_empty() {
-        "image/tga"
-    } else if lower_name.ends_with(".tga") && file_type == "unknown" {
-        "image/tga"
-    } else {
-        file_type
-    };
+    let img_ft_hint =
+        if lower_name.ends_with(".tga") && (file_type.is_empty() || file_type == "unknown") {
+            "image/tga"
+        } else {
+            file_type
+        };
     if let Some((img_fmt, det_method)) = image::detect_image_format(bytes, img_ft_hint) {
         let conflicting_ft = matches!(
             file_type,

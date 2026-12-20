@@ -34,10 +34,7 @@ pub(crate) fn looks_like_xml(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn looks_like_json(_bytes: &[u8], file_type: &str, lower_name: &str) -> bool {
-    if matches!(file_type, "text/json" | "application/json") || lower_name.ends_with(".json") {
-        return true;
-    }
-    false
+    matches!(file_type, "text/json" | "application/json") || lower_name.ends_with(".json")
 }
 
 /// Pure-Rust XML Deep CDR rebuilder (`xml-cdr`).
