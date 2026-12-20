@@ -562,7 +562,9 @@ Under the **Detection** section in the left rail:
 
 ### 2. Safe Backup & Restore
 
-Gantry uses SQLite in **WAL mode** (`gantry.db`, `gantry.db-wal`, `gantry.db-shm`). **Never** copy a live `gantry.db` with plain `cp` or `tar` — you can capture a torn/corrupt snapshot.
+> **Full Runbook:** See the dedicated [Backup, Restore & Disaster Recovery Guide](BACKUP_AND_DR.md) for key escrow rules (`gantry.master.key`, `agency_signing_key.pem`), Docker backup commands, RPO/RTO targets, and post-restore verification.
+
+Gantry uses SQLite in **WAL mode** (`gantry.db`, `gantry.db-wal`, `gantry.db-shm`). **Never** copy a live `gantry.db` with plain `cp` or `tar` — you can capture a torn/corrupt snapshot. Always sync `filestore/` **before** taking the atomic SQLite snapshot so every referenced blob is present.
 
 **Online Backup (Zero Downtime):**
 
@@ -570,15 +572,16 @@ Gantry uses SQLite in **WAL mode** (`gantry.db`, `gantry.db-wal`, `gantry.db-shm
 BACKUP_DIR="/backups/gantry-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$BACKUP_DIR"
 
-# 1. Consistent online SQLite backup (safe while Gantry is serving traffic)
-sqlite3 /data/gantry.db ".backup '${BACKUP_DIR}/gantry.db'"
-
-# 2. Sync content-addressed filestore (and watched-folder state if used)
+# 1. Sync immutable content-addressed filestore (and watched-folder state if used)
 rsync -a /data/filestore/ "${BACKUP_DIR}/filestore/"
 [ -d /data/transfers ] && rsync -a /data/transfers/ "${BACKUP_DIR}/transfers/"
+
+# 2. Consistent online SQLite backup (safe while Gantry is serving traffic)
+sqlite3 /data/gantry.db "PRAGMA busy_timeout=15000; .backup '${BACKUP_DIR}/gantry.db'"
+sqlite3 "${BACKUP_DIR}/gantry.db" "PRAGMA quick_check;"
 ```
 
-*(In Docker, run `sqlite3` via a short-lived container mounting `gantry_data:/data` or `docker compose exec`.)*
+*(Escrow `gantry.master.key` and `agency_signing_key.pem` separately from data backups — see [BACKUP_AND_DR.md](BACKUP_AND_DR.md).)*
 
 **Restore Procedure:**
 
@@ -591,7 +594,8 @@ rm -f /data/gantry.db-wal /data/gantry.db-shm
 cp "${BACKUP_DIR}/gantry.db" /data/gantry.db
 rsync -a --delete "${BACKUP_DIR}/filestore/" /data/filestore/
 
-# 3. Start Gantry and verify readiness
+# 3. Verify SQLite + audit hash chain, start Gantry, and verify readiness
+gantry --data-dir /data --verify-audit-log
 docker compose start gantry
 curl -fsS http://127.0.0.1:8080/readyz
 ```

@@ -24,7 +24,8 @@
 
 ## Documentation & Guides
 
-- **Built-in Interactive Docs Site (`/docs`):** Embedded directly inside every Gantry deployment (works offline/air-gapped without logging in) with full-text search, architecture diagrams, "Which page should I use?" guides, copyable `curl`/ICAP/MDE recipes, and live deep links into the console.
+- **Public Knowledge Centre ([`gantry.yumait.au/docs`](https://gantry.yumait.au/docs)) & Built-in Offline Docs (`/docs`):** Searchable OPSWAT-style enterprise documentation hub (also embedded inside every Gantry deployment for offline/air-gapped use) covering architecture, quick start, Deep CDR, cross-domain governance, backup & DR, integrations, API reference, and troubleshooting.
+- [**Backup, Restore & Disaster Recovery Guide**](docs/BACKUP_AND_DR.md) — Concise zero-downtime WAL-safe backup scripts, key escrow rules (`gantry.master.key`, `agency_signing_key.pem`), Docker backup, RPO/RTO matrix, and verified restore checklist.
 - [**Product Positioning & Buyer Assurance Guide**](docs/PRODUCT_POSITIONING.md) — Crystal-clear explanation of what Gantry solves natively vs. where it orchestrates third-party tools (MetaDefender, MDE, ClamAV, CAPEv2, SIEMs), deployment profiles, and verifiable malicious-file containment assurances.
 - [**User & Analyst Guide**](docs/USER_GUIDE.md) — Step-by-step walkthrough for cleaning files, triaging alerts, running Gatekeeper/DLP/SBOM checks, reviewing quarantined transfers, and using external dropboxes.
 - [**Administrator & Deployment Guide**](docs/ADMIN_GUIDE.md) — Production security checklist, Docker & binary deployment, RBAC/SoD, MFA/SSO, CDR policies, ICAP, SIEM sinks, backups, and troubleshooting.
