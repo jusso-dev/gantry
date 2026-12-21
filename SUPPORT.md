@@ -15,13 +15,13 @@ Before opening a question or issue, check the built-in documentation:
 
 ## Questions & Usage Help
 
-- **General questions, deployment advice, or integration patterns:** Open a thread in [GitHub Discussions](https://github.com/jusso-dev/gantry/discussions) (or a feature/question issue if Discussions is not enabled).
-- **Bug reports:** Use the [Bug Report](https://github.com/jusso-dev/gantry/issues/new?template=bug_report.yml) issue form and include Gantry version/commit, OS/Docker details, configuration flags (with secrets redacted), and reproduction steps.
-- **CDR format compatibility or false positives:** Use the [CDR Parser / Format Issue](https://github.com/jusso-dev/gantry/issues/new?template=cdr_parser_issue.yml) form. **Never attach live malware or confidential (`TLP:AMBER`/`TLP:RED`) files to public issues.**
-- **Feature requests & RFCs:** Use the [Feature Request](https://github.com/jusso-dev/gantry/issues/new?template=feature_request.yml) form.
+- **General questions, deployment advice, or integration patterns:** Open a thread in [GitHub Discussions](https://github.com/yumaitau/gantry/discussions) (or a feature/question issue if Discussions is not enabled).
+- **Bug reports:** Use the [Bug Report](https://github.com/yumaitau/gantry/issues/new?template=bug_report.yml) issue form and include Gantry version/commit, OS/Docker details, configuration flags (with secrets redacted), and reproduction steps.
+- **CDR format compatibility or false positives:** Use the [CDR Parser / Format Issue](https://github.com/yumaitau/gantry/issues/new?template=cdr_parser_issue.yml) form. **Never attach live malware or confidential (`TLP:AMBER`/`TLP:RED`) files to public issues.**
+- **Feature requests & RFCs:** Use the [Feature Request](https://github.com/yumaitau/gantry/issues/new?template=feature_request.yml) form.
 
 ## Security Vulnerabilities
 
 **Do not open a public GitHub issue for security vulnerabilities.**
 
-Follow the private disclosure process in [SECURITY.md](SECURITY.md) or submit a report directly via [GitHub Private Vulnerability Reporting](https://github.com/jusso-dev/gantry/security/advisories/new).
+Follow the private disclosure process in [SECURITY.md](SECURITY.md) or submit a report directly via [GitHub Private Vulnerability Reporting](https://github.com/yumaitau/gantry/security/advisories/new).

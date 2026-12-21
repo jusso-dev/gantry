@@ -11,7 +11,7 @@ Gantry is a single-binary stateful appliance whose entire runtime state lives in
 | **SQLite Database** | `{data_dir}/gantry.db` (+ `-wal`, `-shm`) | **Critical** | Policies, users/RBAC/MFA, submissions, alerts, transfers, SIEM/TIP configs, and SHA-256 hash-chained `audit_log`. **Never copy with plain `cp`/`tar` while live.** |
 | **Content-Addressed Filestore** | `{data_dir}/filestore/` | **High** | Immutable 4-level SHA-256 sharded blobs (`{a}/{b}/{c}/{d}/{sha256}`), optionally AES-256-GCM encrypted (`GNTE1`). |
 | **Watched-Folder State** *(if used)* | `{data_dir}/transfers/` | **Medium** | Active/quarantined transfer staging files (only if local watched folders are configured). |
-| **AES-256-GCM Master Key** | `{data_dir}/gantry.master.key` or `GANTRY_MASTER_KEY` / `GANTRY_MASTER_KEY_FILE` | **Critical** | Required when `GANTRY_ENCRYPT_AT_REST=true`. **Store separately from data backups.** Losing this key makes encrypted DB secrets (`user_mfa`, `siem_sinks`, `sso_providers`) and `filestore/` blobs permanently unrecoverable. |
+| **AES-256-GCM Master Key** | `{data_dir}/gantry.master.key` or `GANTRY_MASTER_KEY` / `GANTRY_MASTER_KEY_FILE` | **Critical** | Required when `GANTRY_ENCRYPT_AT_REST=true`. **Store separately from data backups.** Losing this key makes encrypted DB secrets (`user_mfa`, `siem_sinks`, `sso_providers`, `tip_connectors`) and `filestore/` blobs permanently unrecoverable. |
 | **Ed25519 Signing Key** | `{data_dir}/agency_signing_key.pem` or `GANTRY_SIGNING_KEY_PEM` / `GANTRY_SIGNING_KEY_FILE` | **Critical** | Signs release receipts, data-diode manifests, and audit exports. **Store separately from data backups.** |
 | **Runtime Config & TLS Certs** | `systemd` unit / `docker-compose.yml` / env file, `GANTRY_TLS_*`, `GANTRY_ICAP_TLS_*`, `GANTRY_SERVICE_API_KEY`, `GANTRY_CALLBACK_SECRET` | **High** | Required to rebuild an identical node rapidly. |
 
@@ -149,7 +149,7 @@ gantry --sandbox-selftest
 1. `gantry --data-dir "$DATA_DIR" --verify-audit-log` exits `0` (confirms unbroken SHA-256 `audit_log` chain).
 2. `gantry --healthcheck` exits `0` (confirms HTTP `/readyz`, SQLite read/write, and filestore access).
 3. `gantry --sandbox-selftest` exits `0` (confirms `seccomp-bpf` + `setrlimit` worker isolation on Linux).
-4. Log in with an administrator account (with MFA if enabled), verify **Manage → Policies** and **System → Status** load cleanly, and run a test file through **Clean File**.
+4. Log in with an administrator account (with MFA if enabled), verify **Sanitize & transfer → Policies** and **System → Status** load cleanly, and run a test file through **Clean file**.
 
 ---
 
@@ -157,5 +157,5 @@ gantry --sandbox-selftest
 
 - **Copying a live `gantry.db` with `cp`/`tar`:** Can corrupt the restored DB or drop recent WAL transactions. Always use `sqlite3 .backup` or stop the service first.
 - **Leaving stale `-wal`/`-shm` files on restore:** Always delete `gantry.db-wal` and `gantry.db-shm` before restoring `gantry.db`.
-- **Forgetting `gantry.master.key`:** If `GANTRY_ENCRYPT_AT_REST=true` was enabled, restoring `gantry.db` and `filestore/` without the exact original 256-bit master key will prevent decrypting `user_mfa`, `siem_sinks`, `sso_providers`, and stored file blobs.
+- **Forgetting `gantry.master.key`:** If `GANTRY_ENCRYPT_AT_REST=true` was enabled, restoring `gantry.db` and `filestore/` without the exact original 256-bit master key will prevent decrypting `user_mfa`, `siem_sinks`, `sso_providers`, `tip_connectors`, and stored file blobs.
 - **Bundling private keys inside unencrypted backups:** Keep `gantry.master.key` and `agency_signing_key.pem` in separate secret storage from your database/filestore backups.

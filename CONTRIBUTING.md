@@ -44,7 +44,7 @@ gantry/
 │   ├── gantry-models/         # Core domain models, BodyFormat, CDR schema, Verdict, ATT&CK table
 │   ├── gantry-identify/       # Pure-Rust file identification, hashing & entropy
 │   ├── gantry-store/          # Embedded SQLite WAL store, Lucene search & local filestore
-│   ├── gantry-services/       # GantryService trait SDK + 12 built-in Rust services & CDR rebuilders
+│   ├── gantry-services/       # GantryService trait SDK + 18 built-in Rust services & CDR rebuilders
 │   ├── gantry-core/           # Ingester, 5-stage DAG Dispatcher, SIEM Sinks, Alerter, Workflows
 │   └── gantry-server/         # Axum REST v4, OpenAPI 3.1, ICAP, WS, /api/v1/service/, MCP, SPA embed
 ├── frontend/                  # Vite 6 + React 19 + TypeScript + Tailwind CSS v4 console
@@ -94,8 +94,10 @@ Start Gantry on `http://127.0.0.1:8080` storing data in `./data`:
 GANTRY_NO_AUTH=true GANTRY_DATA_DIR=./data RUST_LOG=info,gantry=debug \
   cargo run -p gantry-server --bin gantry
 
-# Or with full authentication enabled (default username: admin)
-GANTRY_ADMIN_PASSWORD=gantry-admin GANTRY_DATA_DIR=./data \
+# Or with full authentication enabled (username: admin). On a new data dir with
+# GANTRY_ADMIN_PASSWORD unset, a random password is written to
+# ./data/bootstrap-admin-password.txt (loopback binds only).
+GANTRY_ADMIN_PASSWORD='choose-a-local-dev-password' GANTRY_DATA_DIR=./data \
   cargo run -p gantry-server --bin gantry
 ```
 
@@ -105,11 +107,11 @@ GANTRY_ADMIN_PASSWORD=gantry-admin GANTRY_DATA_DIR=./data \
 | :--- | :--- | :--- |
 | `GANTRY_BIND` | `127.0.0.1:8080` (`0.0.0.0:8080` in Docker) | HTTP/WebSocket bind address |
 | `GANTRY_DATA_DIR` | `./data` (`/data` in Docker) | Directory for `gantry.db` (SQLite WAL) and `filestore/` |
-| `GANTRY_ADMIN_PASSWORD` | `gantry-admin` (dev) | Bootstrap password for the initial `admin` user |
+| `GANTRY_ADMIN_PASSWORD` | *(unset)* | Seeds the `admin` user on an empty datastore only. Unset on a loopback bind: a random password is written to `<data dir>/bootstrap-admin-password.txt`. Unset or `gantry-admin` on a non-loopback bind: start-up is refused |
 | `GANTRY_NO_AUTH` | `false` | Set `true` (or pass `--no-auth`) to auto-authenticate as `admin` |
-| `GANTRY_CDR_SANDBOX` | `false` (`true` in Docker Compose) | Isolate CDR parsing/reconstruction in `gantry --cdr-worker` |
+| `GANTRY_CDR_SANDBOX` | `true` | Isolate CDR parsing/reconstruction in `gantry --cdr-worker` |
 | `GANTRY_LOG_FORMAT` | `pretty` | Log output format (`pretty` or `json`) |
-| `RUST_LOG` | `info,gantry=info` | `tracing-subscriber` log filter |
+| `RUST_LOG` | *(unset; `info,gantry=info` in Docker)* | `tracing-subscriber` log filter; overrides `GANTRY_LOG_LEVEL` when set |
 
 ### 4. Run the Vite Dev Server with API & WebSocket Proxy
 
@@ -298,8 +300,10 @@ cargo audit --deny warnings --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2024-044
 
 ```bash
 docker build -t gantry:dev .
-docker compose up --build
+GANTRY_ADMIN_PASSWORD='a-long-random-password' docker compose up --build
 ```
+
+The compose file binds `0.0.0.0` inside the container, so a fresh volume refuses to start without a strong `GANTRY_ADMIN_PASSWORD`. Its health check calls `curl`, which the runtime image lacks, so the container shows `unhealthy` even when Gantry is serving; check `http://127.0.0.1:8080/readyz` from the host instead.
 
 ---
 

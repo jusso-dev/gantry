@@ -3,11 +3,13 @@
 > **Audience:** Founders, Product Marketing, Sales Engineers, and Enterprise / Government CISOs.  
 > **Purpose:** Make it unmistakably clear **what Gantry solves natively**, **where Gantry stands on the shoulders of third-party giants** (MetaDefender, Microsoft Defender, ClamAV, CAPEv2, SIEMs, IdPs), and **what concrete assurance buyers get when Gantry handles potentially malicious files**.
 
+> **Open source:** Gantry is published under the Apache License 2.0 at [github.com/yumaitau/gantry](https://github.com/yumaitau/gantry). Buyers can audit the full source, build their own binaries and run every feature for free; Yuma IT sells optional support only. Lead with this in every buyer conversation. See [Open Source & Licensing](OPEN_SOURCE.md).
+
 ---
 
 ## 1. The One-Sentence Pitch
 
-**Gantry is a sovereign, air-gap-ready File Security & Cross-Domain Control Plane — a single memory-safe Rust platform that inspects, disarms (Deep CDR), checks for sensitive data (DLP) and software vulnerabilities (SBOM/CVE), enforces security classifications (TLP 2.0 / AU PSPF), governs human-approved cross-domain file transfers, and orchestrates third-party security engines like Microsoft Defender, ClamAV, OPSWAT MetaDefender, and CAPEv2.**
+**Gantry is an open-source (Apache-2.0), sovereign, air-gap-ready File Security & Cross-Domain Control Plane — a single memory-safe Rust platform that inspects, disarms (Deep CDR), checks for sensitive data (DLP) and software vulnerabilities (SBOM/CVE), enforces security classifications (TLP 2.0 / AU PSPF), governs human-approved cross-domain file transfers, and orchestrates third-party security engines like Microsoft Defender, ClamAV, OPSWAT MetaDefender, and CAPEv2.**
 
 ### Why does Gantry exist?
 Most organizations end up stitching together **5–7 disconnected tools** to safely move files across trust boundaries:

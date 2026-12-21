@@ -1,5 +1,9 @@
 # Gantry User & Analyst Guide
 
+> **Gantry is open-source software** (Apache License 2.0). The full source is public at [github.com/yumaitau/gantry](https://github.com/yumaitau/gantry), and every feature in this guide is free to use. See [Open Source & Licensing](OPEN_SOURCE.md).
+>
+> **Need every option?** This guide covers everyday workflows. For every page, control and flow in detail, see the [Console Reference](reference/README.md#console-reference).
+
 Welcome to **Gantry**. This guide walks you step-by-step through every day-to-day workflow in the Gantry web console — whether you just need a safe copy of an untrusted attachment, are investigating a suspicious file, or need to move documents across security domains.
 
 ---
@@ -39,20 +43,22 @@ If you are opening Gantry for the first time, start here. Pick what you are tryi
    - Open your authenticator app (e.g., 1Password, Authy, Google Authenticator, KeePassXC), type the current 6-digit code, and click **Verify and sign in**.
    - **Lost your phone?** Click **Use recovery code**, enter one of the single-use `XXXX-XXXX-XXXX` recovery codes you saved during enrollment, and click **Verify and sign in**.
 
-> **Note:** On a brand-new local lab install, your administrator sets the initial `admin` password via the `GANTRY_ADMIN_PASSWORD` environment variable. Change your password and enable MFA as soon as you sign in.
+> **Note:** On a brand-new install, the initial `admin` password comes from the `GANTRY_ADMIN_PASSWORD` environment variable. If that was not set on a local (loopback) install, Gantry generated a random password and saved it to `bootstrap-admin-password.txt` in the data directory. Change your password and enable MFA as soon as you sign in.
 
 ### 1.2 Enabling Two-Factor Authentication (TOTP 2FA)
 
 We strongly recommend turning on TOTP 2FA — especially if you approve quarantined transfers or handle sensitive files.
+
+> **Known issue:** when Gantry runs with authentication enabled (the normal case), **Enroll TOTP MFA** currently fails with the error `current_password is required to start MFA enrollment`, because the page does not send your current password. Ask your administrator to enrol you through the API until this is fixed. The steps below describe the intended flow.
 
 1. In the left sidebar, go to **Sanitize & transfer → Transfers** (`/transfers`).
 2. Click the **Folders & identity** tab at the top.
 3. In the **Two-factor authentication (TOTP)** panel, click **Enroll TOTP MFA**.
 4. Under **1. Save secret and recovery codes**:
    - Add the **Base32 secret** (click **Copy**) or **Provisioning URI** (`otpauth://...`, click **Copy URI**) into your authenticator app.
-   - **Important:** Click **Copy all codes** and save the **8 single-use recovery codes** offline (in a password manager or printed in a locked safe). **They are shown only once.** If you lose your authenticator device and do not have a recovery code, an administrator will need to reset your MFA.
+   - **Important:** Click **Copy all codes** and save the **8 single-use recovery codes** offline (in a password manager or printed in a locked safe). **They are shown only once.** If you lose your authenticator device and do not have a recovery code, an administrator will need to reset your MFA (this is done through the API; there is no button for it in the console).
 5. Under **2. Verify 6-digit authenticator code**, enter the 6-digit code now showing in your authenticator app and click **Verify & activate**.
-6. Your status will update to **TOTP enabled · Protected**, and Gantry will show how many recovery codes remain.
+6. Your status will update to **TOTP enabled** · **Protected**, and Gantry will show how many recovery codes remain.
 
 ### 1.3 Account Settings, Theme, Password & API Keys
 
@@ -64,13 +70,13 @@ Go to **System → Account** (`/account`), or click your name in the top-right c
   - Click the **sun / moon icon** in the top-right bar from any page in Gantry.
 - **Changing your password**:
   1. In the **Change password** panel, enter your **Current Password**, **New Password** (minimum 8 characters), and **Confirm New Password**.
-  2. Click **Update password**. Gantry immediately revokes all other active sessions on other browsers or devices.
+  2. Click **Update password**. Despite the on-screen message, Gantry revokes **all** your sessions, including the one you are using, and **all** your API keys (it also revokes external shares you created and disables workflows you created). Reload the page, sign in with the new password, and create new API keys if you need them.
 - **Creating an API key** (for CLI tools, CI/CD pipelines, or MCP clients):
   1. In the **API keys** panel, enter a descriptive **Key Name** (for example `ci_scanner` or `mcp_agent_key`).
-  2. Toggle the **ACL Permissions** the key needs:
+  2. Toggle the **ACL Permissions** the key needs (`R` and `W` are on by default). Use a name that is not already in the table: reusing a name silently replaces the old key.
      - **R** — Read (view submissions, alerts, reports)
      - **W** — Write (submit files, clean files, update alerts)
-     - **E** — Extended / Execute (elevated automation endpoints)
+     - **E** — Extended: allows every request type (read and write) and, for administrators only, admin endpoints. Only administrators can create keys with `E`.
   3. Click **Generate key**.
   4. In the **API Key Created — Copy Now** dialog, click **Copy** and store the key securely — **it is only displayed once**.
   5. Use the key in API requests with either `X-User` + `X-Apikey` headers or `Authorization: Bearer <key>`.
@@ -140,17 +146,17 @@ When you upload a `.zip` file, Gantry unpacks it recursively (including nested Z
 3. Fill in **Submission parameters**:
    - **Description**: Add a ticket ID, case number, or brief note so teammates know why this was scanned.
    - **Classification (TLP)**: Pick the handling level — `TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, or `TLP:RED` (or your organization's PSPF levels if configured). **Keep `TLP:RED` for strictly confidential artifacts** so external enrichment stays disabled.
-   - **Priority**: `Low (500)`, `Medium (1000)`, `High (1500)`, or `Critical (2000)`. Higher-priority jobs jump ahead in busy queues.
+   - **Priority**: `Low (500)`, `Medium (1000)` (default), `High (1500)`, or `Critical (2000)`. The value is stored with the submission; the analysis engine does not currently use it to reorder the queue.
    - **TTL (days)**: How long Gantry retains the submission (`1–365`, default `30`).
-   - **Max extraction depth**: How many layers deep Gantry unpacks nested archives and embedded objects (`0–10`, default `5`).
+   - **Max extraction depth**: How many layers deep Gantry unpacks nested archives and embedded objects (`1–10`, default `5`; the server raises `0` to `1`).
    - **Scan flags**:
      - **Deep scan**: Runs deeper, more thorough inspection passes (slightly slower, useful for evasive samples).
      - **Ignore cache**: Forces a fresh scan instead of reusing cached results for the same SHA-256 (tick this after adding new YARA rules or threat feeds).
-     - **Generate alert**: Automatically creates an alert in **Alerts** (`/alerts`) if the submission scores high enough (enabled by default).
+     - **Generate alert**: When ticked (the default), Gantry creates an alert in **Alerts** (`/alerts`) for this submission **whatever its score**. When unticked, an alert is still created if the score reaches the alert threshold (default `500`).
 4. Review **Service selection** on the right. All enabled analysis services are pre-selected and grouped by category. Click **All**, **None**, or click any category/service checkbox to tailor which engines run.
 5. Click **Start analysis**. Gantry opens the live submission detail page (`/submission/:sid`) and streams results over WebSocket as each service finishes.
 
-> **Finding past scans:** Go to **Triage → Submissions** (`/submissions`) to browse all historical scans, filter by filename/SID/hash/submitter or verdict pills (`All`, `Malicious`, `Suspicious`, `Info`, `Safe`), or quickly **Resubmit** or **Delete** an entry.
+> **Finding past scans:** Go to **Triage → Submissions** (`/submissions`) to browse all historical scans, filter by filename/SID/hash/submitter or verdict buttons (`All`, `Malicious`, `Suspicious`, `Info`, `Safe`), or quickly **Resubmit** or **Delete** an entry. The verdict buttons filter only the rows on the current page; to filter the whole list, type a query such as `max_score:>=500`. Only an administrator or the person who made a submission can delete it.
 
 ### 3.2 Reading the investigation results (`/submission/:sid`)
 
@@ -158,7 +164,7 @@ When you upload a `.zip` file, Gantry unpacks it recursively (including nested Z
 
 #### The 5-tier Verdict Score Scale
 
-Gantry combines scores from every heuristic, signature, and YARA hit into an overall submission score:
+A file's score is the sum of every heuristic that fired on it, and the submission's score is the highest file score (see the [Detection & Scoring Reference](reference/DETECTION_REFERENCE.md) for details):
 
 | Score range | Verdict badge | What it means |
 | --- | --- | --- |
@@ -166,7 +172,7 @@ Gantry combines scores from every heuristic, signature, and YARA hit into an ove
 | `0 – 99` | **Info** | Informational findings only; nothing malicious detected. |
 | `100 – 499` | **Suspicious** | Unusual traits, anomalies, or low-confidence signals worth a closer look. |
 | `500 – 999` | **Malicious** | Strong indicators of malicious intent (signature, YARA, or high-confidence heuristic hit). |
-| `>= 1000` | **Critical** *(Highly Malicious)* | Severe or multi-engine confirmed threat. |
+| `>= 1000` | **Highly malicious** (`highly_malicious`) | Severe or multi-engine confirmed threat. The submission header shows **HIGHLY MALICIOUS**; some badges elsewhere label this tier **Critical**. |
 
 #### Navigating the submission workspace
 
@@ -181,7 +187,7 @@ Gantry combines scores from every heuristic, signature, and YARA hit into an ove
      - **ZIP** — Download inside a password-protected ZIP (password: `infected`) for safe transport.
      - **CaRT** — Download as a neutered `.cart` malware container that cannot accidentally execute.
      - **CDR Disarm** — Preview a CDR report and download a cleaned copy right from the investigation.
-     - **Badlist** / **Safelist** — Click either button, type a short reason, and save to add the file's hashes to Gantry's **Badlist** (always flag as malicious in future scans) or **Safelist** (mark as trusted/benign).
+     - **Badlist** / **Safelist** — *(Administrators only; other users see the buttons but get `Administrator privileges required`.)* Click either button, type a short reason, and save to add the file's hashes to Gantry's **Badlist** (always flag as malicious in future scans) or **Safelist** (mark as trusted/benign).
    - **Four inspection tabs**:
      - **Analysis Results**: Collapsible cards for each service (sorted highest score first), including any **Extracted Files** (click a filename to jump straight to it) and **Supplementary Artifacts** you can download.
      - **Hex Viewer**: Inspect raw hexadecimal bytes and ASCII side-by-side in 2 KB chunks using **Previous 2 KB** and **Next 2 KB**.
@@ -192,7 +198,7 @@ Gantry combines scores from every heuristic, signature, and YARA hit into an ove
 
 ## Step 4: Triaging Alerts
 
-**When to use this:** High-scoring submissions automatically generate alerts so your SOC or analyst team can review, prioritize, label, and close them systematically.
+**When to use this:** Submissions that reach the alert threshold (default score `500`), and any submission made with **Generate alert** ticked (the default on **Submit**), generate alerts so your SOC or analyst team can review, prioritise, label, and close them systematically.
 
 ![Gantry Alerts Triage Page](assets/screenshots/04-alerts-triage.png)
 
@@ -202,12 +208,12 @@ Gantry combines scores from every heuristic, signature, and YARA hit into an ove
 2. Check the top summary strip for counts by **Total**, **By status**, **By priority**, and **By verdict**.
 3. Narrow the queue with the filter bar:
    - Type a filename, hash, IOC, or label into **Filter alerts (filename, hash, IOC, label)…** and press Enter.
-   - Use the dropdowns for **All Statuses** (`ASSESS`, `TRIAGED`, `MALICIOUS`, `NON-MALICIOUS`), **All Priorities** (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`), and **All Verdicts** (`Malicious`, `Suspicious`, `Info`, `Safe`).
+   - Use the dropdowns for **All Statuses** (`ASSESS`, `TRIAGED`, `MALICIOUS`, `NON-MALICIOUS`), **All Priorities** (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`), and **All Verdicts** (`Malicious`, `Suspicious`, `Info`, `Safe`). There is no verdict option for scores of `1000` or more (`highly_malicious`), and **Malicious** does not include them, so those alerts only appear under **All Verdicts**.
 4. Click any row to open the **Alert Details slide-over drawer**:
    - Click **Submission** in the top-right of the drawer to open the full `/submission/:sid` analysis in one click.
    - Click **Claim ownership** so teammates know you are working the alert.
    - Set **Status** (for example move from `ASSESS` → `TRIAGED` → `MALICIOUS` or `NON-MALICIOUS`) and adjust **Priority** as needed.
-   - Record your **Analyst verdict vote** by clicking **Malicious** or **Non-Malicious** (displays running team vote counts).
+   - Record your **Analyst verdict vote** by clicking **Malicious** or **Non-Malicious** (displays running team vote counts). Votes are recorded alongside the alert; they do not change its score or score-based verdict.
    - Add tracking tags under **Labels** (type a label like `PHISHING` or `RANSOMWARE` and click **Add**; click the `×` on any tag to remove it).
    - Inspect **File hashes & metadata**, **Indicators & detections** (Attribution, YARA, AV/Signatures, MITRE ATT&CK, Heuristics, Behaviors, Domains, IP Addresses, URLs/URIs), and the **Event audit log** at the bottom.
 
@@ -244,7 +250,7 @@ A **Gatekeeper profile** bundles all five checks for a specific channel (built-i
 
 Use the **DLP** tab to catch and scrub secrets, payment card numbers, government IDs (such as Australian TFN, Medicare numbers, and US SSNs), and PII before sharing a document.
 
-1. Click a **DLP policy** card at the top (or select it in the **Policy** dropdown). Each card shows whether **Secrets**, **Financial**, **Gov IDs**, and **PII** are set to `Allow`, `Detect`, `Redact`, or `Block`.
+1. Click a **DLP policy** card at the top (or select it in the **Policy** dropdown). Each card shows whether **Secrets**, **Financial**, **Gov IDs**, and **PII** are set to `Allow`, `Detect`, `Redact`, or `Block`. Policies cannot be created or edited on this page; administrators manage them through the API.
 2. In **Scan and redact**, choose **Paste text** (click **Load sample** to test with safe synthetic data) or **Upload file** (supports `.txt`, `.csv`, `.html`, `.docx`, `.xlsx`, `.pdf`).
 3. Tick **Inline redact** if you want Gantry to automatically replace sensitive values with the policy's redaction marker (for example `[REDACTED]`).
 4. Click **Scan content** (or **Scan & redact**).
@@ -269,10 +275,10 @@ Use the **SBOM & CVEs** tab to inspect third-party software packages, archives, 
 2. In **IOC reputation lookup** (bottom-right panel):
    - Select the **Indicator type**: `IP`, `DOMAIN`, `URL`, or `HASH` (MD5, SHA-1, or SHA-256).
    - Choose the **TLP classification** (`TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, or `TLP:RED`).
-     > **Privacy guarantee:** When **TLP:RED** is selected, Gantry locks external queries off and checks **only your local badlist and cache**.
+     > **Privacy guarantee:** When **TLP:RED** is selected, Gantry makes no external query at all and returns `Blocked Tlp` straight away. In this case it does **not** check your local badlist either, so to look up a TLP:RED indicator locally use **Search** instead.
    - Paste the indicator into **Indicator value** and click **Check reputation**.
    - Review the verdict, provider, detection ratio, and threat categories.
-3. *(Administrators only)* The **Threat feed importer** on the bottom-left lets admins load offline MalwareBazaar, ThreatFox, YARA, and OSV bundles into Gantry's local datastore.
+3. *(Administrators only)* The **Threat feed importer** on the bottom-left is meant to load offline MalwareBazaar, ThreatFox, YARA, and OSV bundles into Gantry's local datastore. **Known issue:** its **Import feed** button currently fails with `HTTP 422 Unprocessable Entity`; administrators should import feeds through the API (see the [Administrator Guide](ADMIN_GUIDE.md)).
 
 ---
 
@@ -296,7 +302,7 @@ Gantry enforces **directional policies** depending on where a file is coming fro
 **Step-by-step:**
 
 1. Click the **Policies & submit** tab.
-2. Review the **Directional policies** cards at the top (such as `one-way-low-to-high`, `bidirectional-controlled`, and `external-exchange`) and click **Use policy** on the one that matches your transfer. This pre-fills sensible domain and classification defaults.
+2. Review the **Directional policies** cards at the top (such as `one-way-low-to-high`, `bidirectional-controlled`, and `external-exchange`) and click **Use policy** on the one that matches your transfer. This fills in the policy's source and target domains (it does not change the classifications).
 3. In the **Submit transfer** form:
    - Under **Transfer payload**, choose **Upload file** (click **Choose file**) or **Paste text**.
    - Confirm the **Directional policy** and **Gatekeeper profile**.
@@ -320,16 +326,16 @@ Gantry enforces **directional policies** depending on where a file is coming fro
 **Step-by-step (for an `approver` or `admin` reviewing someone else's transfer):**
 
 1. Click the **Quarantine** tab (the tab counter shows how many items are currently **Pending review**).
-2. Use the status filter pills (`Pending review`, `Approved & released`, `Remediated`, `Rejected`, `Expired`) or type in **Filter filename, submitter, domain, reason…** to find the transfer.
+2. Use the status filter buttons (`All`, `Pending review`, `Approved & released`, `Rejected`, `Remediated`, `Expired`) or type in **Filter filename, submitter, domain, reason…** to find the transfer.
 3. Click the item in the **Quarantine queue** to load it in the **Review decision** panel on the right.
 4. Carefully inspect:
    - **Submitter**, **Direction**, **Domains** (`source → target`), and **Classification** (`source → target`)
    - **Policy / profile**, **SHA-256**, **Retention purpose**, and **Retention expiry**
    - **Hold reasons** (why Gantry stopped the transfer)
 5. Type a clear **Audit justification** (required) documenting your verification, declassification authority, or reason for rejection.
-6. *(Optional)* Tick **Urgent / out-of-hours override** only when performing an emergency release outside normal approval windows — this flags the audit log for post-release security officer review.
+6. *(Optional, administrators only)* Tick **Urgent / out-of-hours override** only when performing an emergency release outside normal approval windows — this flags the audit log for post-release security officer review. The box is also shown to non-admin approvers, but any review with it ticked by a non-admin fails with `403`.
 7. Choose your decision:
-   - **Approve & release** — Authorizes release. Once approved, the **Download released file** (or **Download**) button becomes available.
+   - **Approve & release** — Authorises release. Once approved, the **Download released file** (or **Download**) button becomes available. If the policy needs more than one approver, the item stays in **Pending review** until enough different approvers have approved, even though the success message says it was released.
    - **Mark remediated** — Marks the hold as resolved out-of-band without releasing the held payload.
    - **Reject** — Permanently denies the transfer.
 
@@ -343,16 +349,16 @@ External shares let vendors, partners, or regulated entities safely upload files
 2. In the **Create share** form on the left:
    - **Entity name** *(required)*: Who this link is for (e.g., `ACME Regulated Entity`).
    - **Folder label**: Friendly label shown to the external user (e.g., `Q4 Compliance Submissions`).
-   - **Access mode**:
+   - **Access mode** (download modes need the `approver` or `admin` role):
      - `Upload dropbox (write_only)` — External party can upload files only.
      - `Download share (read_only)` — External party can download one specific file (enter its 64-character **File SHA-256**).
      - `Read / write (read_write)` — External party can both download and upload.
    - **Gatekeeper profile**: The profile that will automatically screen any uploaded file.
-   - **Expires in (hours)** and **Max uses (1 = one-time)**: Limit how long and how many times the link works.
+   - **Expires in (hours)** (default `24`, `1`–`8760`) and **Max uses (1 = one-time)** (default `1`): Limit how long and how many times the link works.
    - **Passphrase (optional, recommended)**: Set a passphrase and send it to the recipient over a **different channel** (for example SMS or phone call) than the link itself.
    - **Retention (days)** and **Retention purpose**: Set the compliance/audit retention period.
 3. Click **Create share & generate token**.
-4. **Copy the link right away!** A banner appears at the top with the **Share token** and **Public URL** (`/share/<token>`). The token is stored as a one-way hash and **shown only once** — click **Copy URL** before dismissing the banner.
+4. **Copy the link right away!** A banner appears at the top with the **Share token** and **Public URL** (`/share/<token>`). The token is stored as a one-way hash and **shown only once** — click **Copy URL** (or **Copy token**) before dismissing the banner.
 5. In the **External shares** list on the right, you can monitor active, expired, exhausted, and revoked shares, see usage counts (`Uses: 1 / 5`), view uploaded files and their Gatekeeper outcomes, or click **Revoke** at any time to disable a link immediately.
 
 #### What the external sender or recipient sees (`/share/:token`)
@@ -383,7 +389,7 @@ Open **Triage → Search** (`/search`):
 2. Click the **`?` icon** inside the right side of the search bar to open the **Lucene query cheat-sheet** — clicking any example runs it immediately.
 3. Use the **index tabs** under the search bar to scope results to a specific dataset:
    `All` · `Submissions` · `Files` · `Results` · `Alerts` · `Signatures` · `Heuristics` · `Badlist` · `Safelist` · `Workflows`
-4. Click any item in the **Facets** sidebar on the left to drill down (Gantry automatically appends `AND field:"value"` to your query).
+4. The **Facets** sidebar on the left is filled in only on the **All** tab, where it shows match counts per index. Clicking a facet there currently returns no results; use the index tabs instead to narrow to one dataset.
 
 ### Useful Lucene query examples
 
