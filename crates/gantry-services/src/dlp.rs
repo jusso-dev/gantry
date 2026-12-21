@@ -1928,6 +1928,28 @@ fn collect_pdf_object_strings(
     }
 }
 
+/// Streams whose decoded bytes are PDF syntax or binary rather than document text:
+/// object streams (their members are already parsed into `doc.objects` and walked for
+/// strings), cross-reference streams, image XObjects and embedded font programs. Their
+/// printable runs are integer arrays (glyph widths, offsets) that spuriously satisfy
+/// checksum-validated ID rules such as `123 456 782`-formatted TFNs.
+fn is_non_text_pdf_stream(dict: &lopdf::Dictionary) -> bool {
+    let name_is = |key: &[u8], vals: &[&[u8]]| {
+        dict.get(key)
+            .ok()
+            .and_then(|o| o.as_name().ok())
+            .is_some_and(|n| vals.contains(&n))
+    };
+    name_is(b"Type", &[b"ObjStm", b"XRef"])
+        || name_is(
+            b"Subtype",
+            &[b"Image", b"Type1C", b"CIDFontType0C", b"OpenType"],
+        )
+        || dict.has(b"Length1")
+        || dict.has(b"Length2")
+        || dict.has(b"Length3")
+}
+
 fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
     let working = find_pdf_header(bytes)
         .map(|off| &bytes[off..])
@@ -2008,6 +2030,9 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
                         );
                     }
                     if let lopdf::Object::Stream(stream) = obj {
+                        if is_non_text_pdf_stream(&stream.dict) {
+                            continue;
+                        }
                         if streams_processed >= MAX_PDF_STREAMS {
                             truncated = true;
                             reason.get_or_insert_with(|| {
@@ -4155,5 +4180,55 @@ mod tests {
         assert_eq!(rep_pdf.total_matches, 1);
         assert_eq!(rep_pdf.findings[0].rule_id, "DLP-AWS-KEY");
         assert_eq!(rep_pdf.findings[0].location, "pdf:text");
+    }
+
+    #[test]
+    fn pdf_font_and_object_stream_integers_are_not_scanned_as_tfns() {
+        // GRiCk playbook false positive: glyph-width arrays such as `[591 607 610]` in a
+        // compressed object stream passed the 3-3-3 TFN format + mod-11 checksum.
+        use lopdf::dictionary;
+        let widths = "[684 312 576 591 607 610 628 534] [367 367 210 210]";
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_file = doc.add_object(lopdf::Stream::new(
+            dictionary! { "Length1" => 64, "Subtype" => "Type1C" },
+            widths.as_bytes().to_vec(),
+        ));
+        let content = doc.add_object(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT /F1 12 Tf (Playbook overview) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content,
+            "FontFile3" => font_file,
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+
+        let rep = scan_bytes_dlp(
+            &pdf,
+            "document/pdf",
+            "playbook.pdf",
+            &DlpPolicy::preset_default(),
+        );
+        assert!(
+            rep.findings.iter().all(|f| f.rule_id != "DLP-AU-TFN"),
+            "font program integers must not be reported as TFNs: {:?}",
+            rep.findings
+        );
+        // Sanity: the same digits in real page text are still caught.
+        assert!(au_tfn_valid("591607610"));
     }
 }

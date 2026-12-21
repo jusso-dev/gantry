@@ -2063,11 +2063,6 @@ impl GantryService for CdrSanitizerService {
                 | "PDF-ACTION"
                 | "PDF-POLYGLOT"
                 | "PDF-URI"
-                | "PDF-GOTO"
-                | "PDF-META"
-                | "PDF-SIG"
-                | "PDF-IMAGE"
-                | "PDF-PRUNE"
                 | "PDF-REPAIR"
                 | "HTML-IFRAME"
                 | "HTML-OBJECT"
@@ -2087,6 +2082,10 @@ impl GantryService for CdrSanitizerService {
                 "PDF-JS" | "PDF-HEXNAME" | "HTML-SCRIPT" | "HTML-EVENT" | "HTML-URI" => {
                     *cdr3_sigs.entry(item.code.clone()).or_insert(0) += 1;
                 }
+                // Normal document hygiene: internal page links, document metadata, signatures,
+                // embedded images and unreachable objects pruned during rebuild. Still listed in
+                // the sanitization table, but present in nearly every benign PDF, so not scored.
+                "PDF-GOTO" | "PDF-META" | "PDF-SIG" | "PDF-IMAGE" | "PDF-PRUNE" => {}
                 _ => {
                     *cdr1_sigs.entry(item.code.clone()).or_insert(0) += 1;
                 }

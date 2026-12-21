@@ -58,6 +58,9 @@ fn is_inherently_compressed_type(file_type: &str) -> bool {
             | "image/jpeg"
             | "image/gif"
             | "image/webp"
+            // PDF content, image and font streams are Flate/DCT/JPX compressed; an image-heavy
+            // PDF routinely exceeds 7.9 bits/byte. Encrypted PDFs are flagged by CDR instead.
+            | "document/pdf"
             | "document/office/word"
             | "document/office/excel"
             | "document/office/powerpoint"
