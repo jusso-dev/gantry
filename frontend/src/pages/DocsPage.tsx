@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -14,7 +14,25 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
-import { DOC_GROUPS, DOC_PAGES, findDocPage, type DocPage } from '../docs/docsData';
+import { DOC_GROUPS, DOC_PAGES, GITHUB_URL, findDocPage, type DocPage } from '../docs/docsData';
+
+const isExternal = (to: string) => /^https?:\/\//i.test(to);
+
+/** Router link for console/docs routes; plain anchor in a new tab for external URLs. */
+function DocLink({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
+  if (isExternal(to)) {
+    return (
+      <a href={to} target="_blank" rel="noopener noreferrer" className={className}>
+        {children}
+      </a>
+    );
+  }
+  return (
+    <Link to={to} className={className}>
+      {children}
+    </Link>
+  );
+}
 
 function CodeBlock({
   label,
@@ -128,11 +146,11 @@ function ArchitectureDiagram() {
 
 function VerdictScaleDiagram() {
   const tiers = [
-    { label: 'Safe', range: '< 0', dot: 'bg-[var(--verdict-safe)]', desc: 'Matched safelist or verified benign.' },
-    { label: 'Info', range: '0 – 99', dot: 'bg-[var(--verdict-info)]', desc: 'No malicious indicators detected.' },
-    { label: 'Suspicious', range: '100 – 499', dot: 'bg-[var(--verdict-suspicious)]', desc: 'Anomalies, high entropy, or minor indicators.' },
-    { label: 'Malicious', range: '500 – 999', dot: 'bg-[var(--verdict-malicious)]', desc: 'Triggers automatic Alert (default threshold 500).' },
-    { label: 'Critical', range: '≥ 1000', dot: 'bg-[var(--verdict-critical)]', desc: 'Confirmed malware, AV/YARA hit, or badlist match.' },
+    { label: 'Safe', range: '< 0', dot: 'bg-[var(--verdict-safe)]', desc: 'Only a safelisted file hash (-1000) makes a score negative.' },
+    { label: 'Info', range: '0 – 99', dot: 'bg-[var(--verdict-info)]', desc: 'No scoring heuristic fired. Built-in heuristics score 0 or at least 100.' },
+    { label: 'Suspicious', range: '100 – 499', dot: 'bg-[var(--verdict-suspicious)]', desc: 'Anomalies, embedded URLs, high entropy, or minor indicators.' },
+    { label: 'Malicious', range: '500 – 999', dot: 'bg-[var(--verdict-malicious)]', desc: 'Creates an alert at the default threshold (500). Most built-in YARA rules score in this band on their own.' },
+    { label: 'Critical', range: '≥ 1000', dot: 'bg-[var(--verdict-critical)]', desc: 'Badlist match, AV detection, fail-closed engine outage, or several heuristics added together.' },
   ];
 
   return (
@@ -185,10 +203,12 @@ export function DocsPage() {
   const searchHits = useMemo<SearchHit[]>(() => {
     const q = query.trim().toLowerCase();
     if (q.length < 2) return [];
-    const hits: SearchHit[] = [];
+    // Rank: 0 = page title, 1 = summary or section heading, 2 = section body.
+    const hits: Array<SearchHit & { rank: number }> = [];
     for (const p of DOC_PAGES) {
-      if (p.title.toLowerCase().includes(q) || p.summary.toLowerCase().includes(q)) {
-        hits.push({ page: p, snippet: p.summary });
+      const inTitle = p.title.toLowerCase().includes(q);
+      if (inTitle || p.summary.toLowerCase().includes(q)) {
+        hits.push({ page: p, snippet: p.summary, rank: inTitle ? 0 : 1 });
       }
       for (const s of p.sections) {
         const hay = [
@@ -196,6 +216,7 @@ export function DocsPage() {
           ...(s.paragraphs ?? []),
           ...(s.bullets ?? []),
           ...(s.steps?.flatMap((st) => [st.title, st.body]) ?? []),
+          ...(s.table?.headers ?? []),
           ...(s.table?.rows.flatMap((r) => r.cells) ?? []),
           s.callout?.title ?? '',
           s.callout?.body ?? '',
@@ -209,25 +230,32 @@ export function DocsPage() {
             sectionId: s.id,
             sectionHeading: s.heading,
             snippet: s.paragraphs?.[0] || s.steps?.[0]?.body || s.bullets?.[0] || p.summary,
+            rank: s.heading.toLowerCase().includes(q) ? 1 : 2,
           });
         }
       }
     }
-    return hits.slice(0, 8);
+    // Array.prototype.sort is stable, so equal ranks keep sidebar order.
+    return hits.sort((a, b) => a.rank - b.rank).slice(0, 12);
   }, [query]);
 
   const isAuthenticated = authStatus === 'authenticated';
 
+  // Inline markup: `code` and **bold** (used for verbatim UI labels). Code spans win over bold.
   const renderInlineCode = (text: string) => {
-    const parts = text.split(/(`[^`]+`)/g);
+    const parts = text.split(/(`[^`]+`|\*\*[^*`]+\*\*)/g);
     return parts.map((part, idx) =>
-      part.startsWith('`') && part.endsWith('`') ? (
+      part.startsWith('`') && part.endsWith('`') && part.length > 1 ? (
         <code
           key={idx}
           className="px-1 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule)] bg-[var(--color-paper-inset)] font-mono text-[11.5px] text-[var(--color-ink)]"
         >
           {part.slice(1, -1)}
         </code>
+      ) : part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
+        <strong key={idx} className="font-semibold text-[var(--color-ink)]">
+          {part.slice(2, -2)}
+        </strong>
       ) : (
         <span key={idx}>{part}</span>
       )
@@ -316,7 +344,7 @@ export function DocsPage() {
                     )}
                   </div>
                   <div className="text-[11px] text-[var(--color-muted)] truncate mt-0.5">
-                    {hit.snippet}
+                    {hit.snippet.replace(/\*\*|`/g, '')}
                   </div>
                 </button>
               ))}
@@ -416,14 +444,14 @@ export function DocsPage() {
                   {page.title}
                 </h1>
                 {page.primaryAction && (
-                  <Link to={page.primaryAction.to} className="g-btn-secondary h-8 text-xs shrink-0">
+                  <DocLink to={page.primaryAction.to} className="g-btn-secondary h-8 text-xs shrink-0">
                     {page.primaryAction.label}
                     <ArrowRight className="w-3.5 h-3.5" />
-                  </Link>
+                  </DocLink>
                 )}
               </div>
               <p className="text-[14px] text-[var(--color-ink-2)] leading-relaxed">
-                {page.summary}
+                {renderInlineCode(page.summary)}
               </p>
             </div>
 
@@ -481,12 +509,12 @@ export function DocsPage() {
                               </h3>
                             </div>
                             {step.actionLabel && step.actionTo && (
-                              <Link
+                              <DocLink
                                 to={step.actionTo}
                                 className="text-xs font-medium text-[var(--color-link)] hover:underline whitespace-nowrap"
                               >
                                 {step.actionLabel} →
-                              </Link>
+                              </DocLink>
                             )}
                           </div>
                           <p className="text-xs text-[var(--color-ink-2)] leading-6 pl-7">
@@ -536,12 +564,12 @@ export function DocsPage() {
                                 {section.table!.rows.some((r) => r.actionTo) && (
                                   <td className="px-4 py-2.5 align-top text-right whitespace-nowrap">
                                     {row.actionTo && row.actionLabel ? (
-                                      <Link
+                                      <DocLink
                                         to={row.actionTo}
                                         className="text-xs font-medium text-[var(--color-link)] hover:underline"
                                       >
                                         {row.actionLabel} →
-                                      </Link>
+                                      </DocLink>
                                     ) : null}
                                   </td>
                                 )}
@@ -597,6 +625,22 @@ export function DocsPage() {
                 </Link>
               )}
             </nav>
+
+            <p className="text-[11px] text-[var(--color-muted)] text-center">
+              Gantry is open source ·{' '}
+              <Link to="/docs/open-source" className="hover:text-[var(--color-ink)] hover:underline">
+                Apache-2.0
+              </Link>{' '}
+              ·{' '}
+              <a
+                href={GITHUB_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-[var(--color-ink)] hover:underline"
+              >
+                GitHub
+              </a>
+            </p>
           </article>
         </main>
 

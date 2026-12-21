@@ -30,16 +30,18 @@ Environment variable equivalents:
 
 ### Supported ICAP Services & Response Semantics
 
+The service path in the URI (`/respmod`, `/reqmod`) is not used by Gantry: only the ICAP method and the optional `?policy=` parameter matter. The paths below are conventions that most clients expect.
+
 | URI | Method | Behaviour |
 | --- | --- | --- |
-| `icap://<host>:1344/respmod` (or `?policy=strict`) | `RESPMOD` | Inspects & CDR-rebuilds response file bodies. Returns `204 No Content` (when `Allow: 204` is sent and file is unmodified clean), `200 OK` with updated `Content-Length` and the **sanitised file bytes** when rebuilt, or `200 OK` with `X-Infection-Found` + encapsulated `HTTP/1.1 403 Forbidden` JSON report when blocked by policy. |
+| `icap://<host>:1344/respmod` (or `?policy=strict`) | `RESPMOD` | Inspects & CDR-rebuilds response file bodies. Returns `204 No Modifications Needed` (when `Allow: 204` is sent and file is unmodified clean), `200 OK` with updated `Content-Length` and the **sanitised file bytes** when rebuilt, or `200 OK` with `X-Infection-Found` + encapsulated `HTTP/1.1 403 Forbidden` JSON report when blocked by policy. |
 | `icap://<host>:1344/reqmod` (or `?policy=strict`) | `REQMOD` | Strips `Range` / `If-Range` headers (prevents byte-range evasion), inspects & CDR-rebuilds uploaded bodies and `multipart/form-data` file parts. |
 | `icap://<host>:1344/respmod` | `OPTIONS` | Advertises `Methods: RESPMOD, REQMOD`, `Allow: 204`, `Preview: 0`, `ISTag`, and `Max-Connections: 100`. |
 
 **Hardening guarantees:**
-- HTTP `206 Partial Content` / `Content-Range` responses in `RESPMOD` fail closed (`403 Forbidden`) to prevent fragmenting malicious payloads across range requests.
+- HTTP `206 Partial Content` / `Content-Range` responses in `RESPMOD` fail closed (ICAP `200 OK` carrying an encapsulated HTTP `403 Forbidden`) to prevent fragmenting malicious payloads across range requests.
 - Untrusted document reconstruction executes inside Gantry's isolated `--cdr-worker` sandbox (`GANTRY_CDR_SANDBOX=true`).
-- Every response emits `X-Gantry-CDR-Outcome` (`clean`, `sanitised`, `disallowed`), `X-Gantry-CDR-Policy`, `X-Applied-Policy`, and `X-Gantry-Result-Code`.
+- Every `RESPMOD`/`REQMOD` result emits `X-Gantry-CDR-Outcome` (`clean`, `sanitised`, `disallowed`), `X-Gantry-CDR-Policy`, `X-Applied-Policy`, and `X-Gantry-Result-Code`. `OPTIONS` replies and ICAP error replies (`400`/`404`/`405`/`408`/`500`/`503`) carry none of these headers.
 
 ---
 
@@ -83,7 +85,7 @@ Add the following to `squid.conf` to sanitise web downloads (`RESPMOD`) and file
 
 ```squid
 icap_enable on
-icap_send_client_ip on
+icap_send_client_ip on   # optional; Gantry does not read X-Client-IP
 icap_preview_enable off
 icap_service_failure_limit -1
 
@@ -101,7 +103,7 @@ Setting `bypass=0` guarantees Squid fails closed if the CDR gateway is unreachab
 
 ## 5. Verification
 
-Probe a running ICAP/ICAPS instance with `curl` or `openssl s_client`:
+Probe a running ICAPS instance with `openssl s_client` (or plaintext ICAP with `nc`):
 
 ```bash
 # ICAPS TLS OPTIONS probe
@@ -109,4 +111,4 @@ printf 'OPTIONS icaps://127.0.0.1:11344/respmod ICAP/1.0\r\nHost: 127.0.0.1:1134
   | openssl s_client -connect 127.0.0.1:11344 -quiet
 ```
 
-Check live metrics (`requests_total`, `clean_count`, `sanitised_count`, `disallowed_count`, `errors_count`) via `GET /api/v4/system/icap/` or Prometheus `/metrics`.
+Check live metrics (`requests_total`, `clean_count`, `sanitised_count`, `disallowed_count`, `errors_count`) via `GET /api/v4/system/icap/` or Prometheus `/metrics` (admin-only unless `GANTRY_METRICS_PUBLIC=true`).

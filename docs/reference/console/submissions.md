@@ -1,0 +1,109 @@
+# Submissions
+
+> Route: `/submissions` · Source: `frontend/src/pages/SubmissionsPage.tsx` · Access: any signed-in user; the list is filtered to the user's classification clearance
+
+## Purpose and access
+
+**Submissions** lists past triage submissions with free-text or Lucene filtering, a verdict filter, paging, and per-row **Resubmit** and **Delete**.
+
+- Listing: any signed-in user. Only submissions the user is cleared for are returned.
+- **Resubmit**: any signed-in user cleared for the submission (`routes/submission.rs:141-164`).
+- **Delete**: an administrator, or the user who made the submission. Otherwise: `Only administrators or the submission owner may delete a submission` (403) (`routes/submission.rs:179-183`). The bin button is shown to everyone.
+
+## Layout
+
+### Header
+
+Title **Submissions**, the total as `<n> submissions`, a **Refresh** button and a **Submit file** link to `/submit`.
+
+### Filter bar
+
+- Search field with placeholder `Filter by filename, SID, hash, submitter…`. Press **Enter** to apply.
+- Verdict filter buttons: **All** (default), **Malicious**, **Suspicious**, **Info**, **Safe**.
+
+### Table
+
+Click a row to open `/submission/<sid>`.
+
+| Column | Content |
+| --- | --- |
+| **Verdict** | Verdict badge without the score |
+| **Score** | Score pill (`max_score`) |
+| **Description / sample** | `params.description`, else first file name, else SID. Below it: the SID and `· <submitter>`. |
+| **Files** | `file_count` |
+| **Classification** | Classification badge |
+| **State** | **Analyzing**, **Error**, **Completed**, or **Completed (<n> err)** |
+| **Submitted** | Relative time; hover for the full timestamp |
+| **Actions** | **Resubmit** (circular-arrow icon) and **Delete submission** (bin icon) |
+
+Order: newest first (server default `created DESC`). The page has no sort controls.
+
+### Pagination footer
+
+`Page <current> of <total pages> (<n> total)` with **Prev** and **Next**. Each page holds 20 rows.
+
+## Controls reference
+
+| Control | Type | Values / default | Validation and errors | Effect / API call |
+| --- | --- | --- | --- | --- |
+| **Refresh** | button | — | Failure: toast with the message or `Failed to load submissions` | Reloads the current page. |
+| **Submit file** | link | — | — | `/submit` |
+| Search field | text + **Enter** | empty (`*`) | Bad Lucene syntax: error toast (e.g. `unexpected token at position …`). Queries over 4096 bytes or 256 tokens are rejected. | Goes back to page 1 and calls `GET /api/v4/submission/?query=<text>&offset=0&rows=20`. A plain word matches anywhere in the stored submission record. Field queries use the submission index fields (see [search.md](search.md#searchable-fields)). |
+| Verdict filter | button group | **All** | — | **Filters only the 20 rows already loaded, in the browser.** **Malicious** includes Critical. The total and page count do not change, so a page can show fewer than 20 rows, or none, while other pages still contain matches. To filter the whole list, type a field query such as `max_score:>=500`. |
+| Row | click | — | — | `/submission/<sid>` |
+| **Resubmit** | icon button | — | Errors as toast (see flow) | `POST /api/v4/submission/<sid>/resubmit/` |
+| **Delete submission** | icon button | — | — | Opens the delete confirmation. |
+| **Prev** / **Next** | buttons | — | Disabled on the first or last page | Moves the offset by 20. |
+
+### Delete confirmation dialog
+
+Title **Delete Submission**. Message: "Permanently delete submission `<sid>` and its associated analysis record? This action cannot be undone." Buttons **Cancel** and **Delete submission** (shows **Deleting…** while running). **Esc** or a click on the backdrop closes it, except while the delete is running.
+
+## User flows
+
+### Find a submission
+
+1. Type a file name, SID, hash, submitter or Lucene query in the search field and press **Enter**.
+   - Success: the table shows matches from page 1.
+   - No matches: "No matching submissions found."
+   - Invalid query: error toast; the previous rows stay.
+2. Optional: click a verdict button to narrow the rows on this page.
+3. Use **Next** and **Prev** to page through.
+
+Query examples, from the submission index fields: `owner:alice`, `max_score:>=500`, `state:completed`, `classification:"TLP:AMBER"`, `created:[2026-12-01 TO *]`, `description:invoice`.
+
+### Resubmit a submission
+
+1. Click the **Resubmit** icon on the row.
+   - Success: toast `Resubmitted as <new sid>`, and the new submission opens. The new submission reuses the original root files and parameters, with the resubmitting user as submitter and the original SID as parent (`psid`).
+   - Original files no longer stored: toast `blob for root file '<sha>' is no longer present in filestore`.
+   - Not cleared for it: toast `Submission '<sid>' not found`.
+   - Pipeline full: toast `submission queue is full (<n>/<cap>); retry later`.
+
+### Delete a submission
+
+1. Click the bin icon on the row.
+2. In **Delete Submission**, click **Delete submission**.
+   - Success: toast `Deleted submission <sid>`, and the list reloads. Any running analysis is cancelled, and the submission and its alert are removed.
+   - Not the owner and not an admin: toast `Only administrators or the submission owner may delete a submission`.
+3. Click **Cancel**, press **Esc**, or click the backdrop to keep it.
+
+### Watch submissions complete
+
+The list reloads whenever the global event stream sends any frame, including the 5-second heartbeat ([navigation.md](navigation.md#live-event-stream)). **Analyzing** rows change to **Completed** without a manual refresh.
+
+## States
+
+| State | What is shown |
+| --- | --- |
+| Loading | Previous rows stay until new data arrives. No spinner. |
+| Empty | "No matching submissions found." (shown after loading when no rows pass the filters) |
+| Error | Toast `Failed to load submissions` or the server message |
+| Permission denied | Delete by a non-owner: toast. Inaccessible submissions never appear in the list. |
+
+## Related API endpoints
+
+- `GET /api/v4/submission/?query=&offset=&rows=&sort=`: list (auth: any signed-in user; `rows` capped at 500; `q` also accepted).
+- `POST /api/v4/submission/{sid}/resubmit/`: resubmit (auth: any signed-in user cleared for the submission).
+- `DELETE /api/v4/submission/{sid}/`: delete (auth: admin, or the submission owner).
+- `GET /api/v4/ws/events` (WebSocket, via the shell): live reload trigger.

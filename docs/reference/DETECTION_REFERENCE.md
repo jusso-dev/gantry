@@ -1,0 +1,1027 @@
+# Gantry Detection and Scoring Reference
+
+Gantry is open source under the Apache-2.0 licence: <https://github.com/yumaitau/gantry>.
+
+This document explains how Gantry analyses a file and arrives at a score and a verdict. It is written so that an analyst can explain any result without reading the source. Every ID, score and threshold below was taken from the code on `origin/main` (commit `50c2488`). Where the code's behaviour is unclear or looks unintended, this document says so rather than guessing.
+
+> **Pending change:** the unmerged branch `fix/pdf-false-positives` (commit `9dde55d`) changes several heuristics that commonly fire on benign PDFs (`SCR-1`, the `Suspicious_PDF_JavaScript` YARA rule, `DLP-AU-TFN` PDF text extraction, `CHAR-1` for PDFs, and which PDF CDR items score `CDR-2`). This document describes `origin/main` as it stands. When that branch merges, the PDF entries below will need updating.
+
+## Contents
+
+1. [Quick answers](#1-quick-answers)
+2. [How a submission flows through the pipeline](#2-how-a-submission-flows-through-the-pipeline)
+3. [How scores combine and how the verdict is chosen](#3-how-scores-combine-and-how-the-verdict-is-chosen)
+4. [Worked examples](#4-worked-examples)
+5. [Service reference](#5-service-reference)
+6. [Heuristic reference](#6-heuristic-reference)
+7. [Built-in YARA rules and the YARA engine](#7-built-in-yara-rules-and-the-yara-engine)
+8. [Data loss prevention (DLP) rules and presets](#8-data-loss-prevention-dlp-rules-and-presets)
+9. [Content disarm and reconstruction (CDR) catalogue and scoring](#9-content-disarm-and-reconstruction-cdr-catalogue-and-scoring)
+10. [Safelist and badlist](#10-safelist-and-badlist)
+11. [External engines](#11-external-engines)
+12. [Classification (TLP / PSPF) and how it affects results](#12-classification-tlp--pspf-and-how-it-affects-results)
+13. [Why did my file get this score?](#13-why-did-my-file-get-this-score)
+14. [Source map](#14-source-map)
+
+---
+
+## 1. Quick answers
+
+- **A file's score is the plain sum of every heuristic that fired on that file**, across every service. There is no weighting, no deduplication of overlapping evidence and no upper cap on the total.
+- **A submission's score (`max_score`) is the highest file score in the submission**, not a sum. A container's score does not include its children's scores; each extracted file is scored on its own.
+- **The verdict comes only from that number:**
+
+  | Score | Verdict (`Verdict::from_score`) |
+  | --- | --- |
+  | `< 0` | `safe` |
+  | `0` to `99` | `info` |
+  | `100` to `499` | `suspicious` |
+  | `500` to `999` | `malicious` |
+  | `>= 1000` | `highly_malicious` |
+
+- **Only a safelisted file hash (`SB-2`, -1000) can make a score negative.** Every other negative heuristic score is raised to 0.
+- **Analyst verdict votes do not change the score or verdict.** They are stored alongside the submission (`verdict_votes`) and the alert.
+- **An alert is raised when `max_score >= 500`** (the default `GANTRY_ALERT_THRESHOLD`), or when the submission asked for one.
+- **External engines that are not configured do nothing and leave no trace.** A clean result does not mean ClamAV, VirusTotal or any other engine ran. Check for their result sections.
+
+---
+
+## 2. How a submission flows through the pipeline
+
+Source: `crates/gantry-core/src/dispatcher.rs` (`dispatch_internal`, line 334).
+
+### 2.1 Queueing
+
+1. Root files are de-duplicated by lower-case SHA-256 and queued at depth 0.
+2. Files are taken from a first-in, first-out queue. A file whose SHA-256 has already been analysed in this submission is skipped, so a file that appears more than once is scored once.
+3. Before an extracted file (depth > 0) is analysed, its stored classification is checked against the submission's classification and the submitter's clearance. If it exceeds either, it is silently skipped.
+
+### 2.2 Choosing services for a file
+
+`build_stage_schedule` (dispatcher.rs line 1950) selects services for each file:
+
+1. The service must be enabled and have a native or external handler.
+2. The service's `default_result_classification` must be within the submission classification and the submitter's clearance.
+3. If the submission lists `services.selected`, only services in `selected` or `rescan` (matched by name or category) run. Services in `services.excluded` never run.
+4. The file type must match the service's `accepts` regex and must not match its `rejects` regex. For the root file, `params.filetype_override` replaces the detected type if set.
+5. Services are grouped into five stages and sorted by name within each stage.
+
+### 2.3 Stages
+
+Stages run in this order: `FILTER`, `EXTRACT`, `CORE`, `SECONDARY`, `POST` (`ServiceStage::ALL`). All services in one stage run concurrently, up to `max_concurrent_services_per_file` (default 8). The next stage starts only when every service in the current stage has finished.
+
+If a `FILTER`-stage service sets `drop_file` (only `SafelistBadlist` does, for safelisted hashes), the remaining stages are skipped for that file. This does not happen when the submission has `deep_scan` or `ignore_filtering` set.
+
+### 2.4 Per-service execution
+
+For each service and file (`run_or_fetch_service`, line 1257):
+
+1. The file's classification is raised to at least the submission's classification.
+2. Effective parameters are built from the service's declared parameters, then its admin `config`, then per-submission overrides. Per-submission overrides are only accepted for two keys: `SafelistBadlist.drop_safelisted` and `Extract.max_extracted` (`is_allowed_user_service_param`, line 2884). Anything else is ignored with a warning.
+3. For `YaraScanner`, the deployed signature set is filtered to the rules the submission and submitter may see, and a fingerprint of that set becomes the service's `tool_version`.
+4. **Result cache.** Unless `ignore_cache` is set or the service has `disable_cache` (only `SafelistBadlist` does), a previous result is reused when the key matches. The key covers the SHA-256, service name and version, and a hash of: effective parameters, `deep_scan`, submission classification, file name, the safelist/badlist generation fingerprint and (for YARA) the signature-set fingerprint. A cached result keeps the score it was given when it was first produced.
+5. The service runs with its `timeout` (seconds). Timeouts are recorded as `SERVICE_BUSY` errors; other failures as `EXCEPTION` errors.
+
+**Errors never add or remove score.** They appear in the submission's error list and `error_count`.
+
+### 2.5 Post-processing of each result
+
+Before a fresh result is stored (`post_process_sections`, line 2046), every section is processed:
+
+1. **Heuristic definition lookup.** If the heuristic ID is registered in the datastore: an empty name is filled in, the definition's ATT&CK IDs are merged in, and the score is capped at the definition's `max_score`.
+2. **Negative-score floor.** A negative score is raised to 0 unless the registered definition's own score is negative. Among built-in heuristics only `SB-2` has a negative definition score. If no definition exists, only the ID `SB-2` may stay negative.
+3. **ATT&CK IDs** are normalised through the built-in ATT&CK table.
+4. **Signature safelist.** If every key in the heuristic's `signatures` map has an enabled safelist entry of type `signature` with that exact name, and none of the keys starts with `badlist.`, the heuristic's score becomes 0.
+5. **Tags against the badlist, then the safelist.** Each tag is checked against the badlist first (except for tags from `SafelistBadlist` itself and the `file.rule.badlist` / `file.rule.safelist` tag types). A badlisted tag is kept and recorded. Otherwise, a safelisted tag is moved to `safelisted_tags`.
+6. If a section had tags and **every** tag was safelisted, a positive heuristic score on that section becomes 0.
+7. If any tag matched the badlist, one extra section, "Badlisted IOC Tag Matched", is appended to that service's result with heuristic `BL-TAG` scoring **+1000**.
+
+### 2.6 Extraction and recursion
+
+Services can return extracted files (scanned recursively) and supplementary files (stored, never scanned). Only `Extract` and `FrankenStrings` return extracted files among the built-in services. `ProactiveDlp`, `VulnSbom` and `CdrSanitizer` return supplementary files (redacted copy, CycloneDX SBOM, sanitised copy).
+
+| Limit | Default | Where set |
+| --- | --- | --- |
+| Maximum extraction depth | 5 (submission param `max_depth`; 0 means engine default 5; capped at 10) | `SubmissionParams`, `EngineConfig::default_max_extraction_depth` |
+| Maximum extracted files per submission | 100 (`max_extracted`; 0 means engine default 100; capped at 500) | `SubmissionParams`, `EngineConfig::default_max_extracted` |
+| Maximum supplementary files | 100 (capped at 500) | `SubmissionParams` |
+| Maximum single extracted file | `max_file_size` (100 MiB) unless `ignore_size` | `EngineConfig` |
+| Maximum total extracted bytes | `max(2 x max_file_size, 256 MiB)` | dispatcher.rs line 354 |
+
+When a limit is hit the child is not analysed and an error (`MAX_DEPTH_REACHED` or `MAX_FILES_REACHED`) is recorded. A child that is the same file as its parent or any ancestor is skipped to prevent loops. Extracted children inherit a classification at least as high as the result that produced them.
+
+### 2.7 Finalisation
+
+After the queue empties (dispatcher.rs line 1204):
+
+- `per_file_scores[sha256]` is the sum of the result scores for that file.
+- `max_score = max(per_file_scores)`, or 0 if there are none.
+- `verdict = Verdict::from_score(max_score)`.
+- An alert is created if `generate_alert` was requested or `max_score >= alert_threshold` (default 500, `GANTRY_ALERT_THRESHOLD`).
+
+---
+
+## 3. How scores combine and how the verdict is chosen
+
+### 3.1 The arithmetic
+
+```
+section score     = score of the section's heuristic (0 if none), after post-processing
+result score      = sum of all section scores in one service's result, including subsections
+file score        = sum of result scores of every service that ran on that file
+submission score  = max over all files in the submission (root and extracted)
+verdict           = Verdict::from_score(submission score)
+```
+
+All additions saturate at the 32-bit integer limits.
+
+Important consequences:
+
+- **Evidence is counted once per heuristic that sees it.** The same `/JS` bytes in a PDF can fire a YARA rule, `SCR-1` and a CDR heuristic. Gantry adds all three. Section 13.3 lists common overlaps.
+- **A service can contribute more than one heuristic.** For example `ProactiveDlp` can emit `DLP-1`, `DLP-2` and `DLP-3` on one file (950 in total), and `CdrSanitizer` can emit `CDR-1`, `CDR-2` and `CDR-3` (550 in total).
+- **Each built-in heuristic fires at most once per result**, except `YARA-1` (once per matching rule), `SB-1` (once for a hash match and once for a file-name match) and `BL-TAG` (once per service result that carried a badlisted tag).
+- **The number of signatures or matches inside a heuristic does not change its score.** Ten embedded URLs score `FS-1` 150, the same as one.
+- **Children do not add to parents.** A ZIP's score is what fired on the ZIP itself. If a child scores higher, the submission takes the child's score.
+
+### 3.2 Per-heuristic verdict labels in the summary
+
+The submission summary (`build_summary_from_loaded`, dispatcher.rs line 2572) groups heuristics by `Verdict::from_score` of the individual heuristic score. So `SCR-1` (350) is listed under "suspicious" even when the submission as a whole is "highly malicious". The summary keeps the highest score seen for each heuristic ID and a count of how many times it fired.
+
+### 3.3 What can change a stored score later
+
+- **Viewer clearance.** When a user without clearance to see every result opens a submission, the hidden results are removed and `max_score`, `per_file_scores` and `verdict` are recalculated from what that user can see (dispatcher.rs line 2387). Two users can see different scores for the same submission.
+- **Nothing else.** Changing safelists, signatures or heuristic definitions does not re-score existing results. Resubmit (with `ignore_cache` if needed) to get a new score.
+
+### 3.4 Where the score threshold is used
+
+| Use | Threshold | Source |
+| --- | --- | --- |
+| Verdict bands | fixed: 0, 100, 500, 1000 | `crates/gantry-models/src/common.rs` line 42 |
+| Automatic alert | `max_score >= 500` (`GANTRY_ALERT_THRESHOLD`) | `crates/gantry-server/src/config.rs` line 68 |
+| Fast-path ingress `malicious` flag | `score >= alert_threshold` | `crates/gantry-core/src/ingress.rs` line 373 |
+| Gatekeeper threat gate | `threat_score >= profile.max_threat_score`: `default` 500, `zero-trust` 300, `email-gateway` 500, `kiosk` 100 | `crates/gantry-models/src/gatekeeper.rs` |
+
+---
+
+## 4. Worked examples
+
+### 4.1 A benign PDF scored "highly malicious" (1450)
+
+This is the case reported in commit `9dde55d` on `fix/pdf-false-positives`: a 3.6 MB image-heavy client playbook PDF, with every antivirus engine clean, scored 1450. On `origin/main` the five contributions are:
+
+| Service | Heuristic | Score | Why it fired on a benign file |
+| --- | --- | --- | --- |
+| `YaraScanner` | `YARA-1` via rule `Suspicious_PDF_JavaScript` | 500 | The rule needs `%PDF-`, any of `/JavaScript` or `/JS`, and any of `/OpenAction`, `/AA` or `/Launch`, as plain bytes anywhere in the file. `/JS` and `/AA` occurred by chance inside compressed image streams. `/OpenAction` is also common in benign PDFs. |
+| `ScriptDocAnalyzer` | `SCR-1` | 350 | Counts case-sensitive substrings `/JS`, `/AA` and others over the raw bytes, including compressed streams. One chance occurrence is enough. |
+| `ProactiveDlp` | `DLP-2` via `DLP-AU-TFN` | 300 | PDF text extraction includes printable runs from every decompressed stream. Font glyph-width arrays produced digit groups like `123 456 789`. Space-separated 9-digit groups need no context keyword, only the mod-11 check, which about 1 in 11 random groups pass. |
+| `Characterize` | `CHAR-1` | 150 | Whole-file entropy was at least 7.2. PDF is not in the list of inherently compressed types that are exempt. |
+| `CdrSanitizer` | `CDR-2` | 150 | Default CDR policy sanitises PDF metadata, internal links, signatures and external URIs. Almost every PDF has an `/Info` dictionary (`PDF-META`). |
+| **File score** | | **1450** | All five fired on the same file, so they add. |
+| **Verdict** | | `highly_malicious` | 1450 >= 1000 |
+
+How an analyst could have explained and tuned this on `origin/main` (see section 13 for details):
+
+- Open the `YARA Match: Suspicious_PDF_JavaScript` and `PDF Active Content Analysis` sections. The match tables show offsets and snippets; binary noise around `/JS` indicates a chance match.
+- Check the DLP table: rule `DLP-AU-TFN`, location `pdf:text`.
+- If the document is trusted, add its SHA-256 to the safelist (`SB-2`, -1000, and the file is dropped from further analysis).
+- To stop this pattern across all files, add `signature` safelist entries for the specific signature keys, for example `gantry_builtin.Suspicious_PDF_JavaScript` (zeroes that YARA hit everywhere) or `high_entropy` (zeroes every `CHAR-1`). These are global switches with a detection cost.
+
+The pending branch reports the same document scoring 150 (`CDR-2` for external links only) after its changes.
+
+### 4.2 Container and child: maximum, not sum (illustrative)
+
+A ZIP holds one Windows executable that imports `VirtualAllocEx`, `WriteProcessMemory` and `CreateRemoteThread`.
+
+| File | Heuristics that fire (examples) | File score |
+| --- | --- | --- |
+| `invoice.zip` | `EXT-3` Executable Inside Archive 250 | 250 plus anything else that fires on the ZIP |
+| `invoice.exe` (extracted, depth 1) | `BIN-2` Process Injection API Cluster 500, `YARA-1` `Suspicious_PE_Injection_Strings` 700 | 1200 plus anything else |
+| **Submission** | | **max(250, 1200) = 1200**, `highly_malicious` |
+
+The ZIP's own score is not increased by its child. The submission's verdict comes from the child.
+
+### 4.3 Safelisted file
+
+A file's SHA-256 is on the safelist and the submission does not set `deep_scan`.
+
+- `SafelistBadlist` emits `SB-2` (-1000) and `drop_file`.
+- The file skips the `EXTRACT`, `CORE`, `SECONDARY` and `POST` stages.
+- File score -1000, verdict `safe`.
+
+With `deep_scan`, the file is not dropped. Every other service still runs and its scores are added to -1000, so a file with, say, 1450 from other heuristics would end at 450 (`suspicious`). If the hash is also on the badlist, the safelist is not consulted at all: `SB-1` (+1000) applies and nothing is dropped.
+
+---
+
+## 5. Service reference
+
+Source: `builtin_services()` in `crates/gantry-services/src/lib.rs` line 87, which returns **18** services, and each service's `spec()`.
+
+All built-in services are native (in-process); none is an "external worker" in the Assemblyline sense. When the server runs with `GANTRY_CDR_SANDBOX=true` (the default), `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `ProactiveDlp`, `VulnSbom` and `CdrSanitizer` are executed in a resource-limited child process. Their specs and scoring are unchanged.
+
+| # | Service | Stage | Accepts (regex on file type) | Rejects | Timeout (s) | What it does | Can score | External dependency |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `SafelistBadlist` | FILTER | `.*` | `empty\|metadata/.*` | 15 (cache disabled) | Looks up SHA-256, SHA-1 and MD5 in the badlist and safelist, and the file name as a `file.name.extracted` badlist tag. | Yes: `SB-1` +1000, `SB-2` -1000 | None (local datastore) |
+| 2 | `Extract` | EXTRACT | `archive/.*\|document/office/.*\|code/.*\|text/.*` | `empty\|metadata/.*` | 60 | Unpacks ZIP (including ZipCrypto with known passwords), GZIP, TAR and TAR.GZ. In code/text files, decodes Base64 blobs that turn out to be executables, archives, PDFs or scripts. OOXML documents are ZIPs, so their parts are extracted as child files. | Yes: `EXT-1..4` | None |
+| 3 | `Characterize` | CORE | `.*` | `empty\|metadata/.*` | 30 | Metadata, entropy histogram, byte distribution, extension-versus-type masquerading. | Yes: `CHAR-1`, `CHAR-2` | None |
+| 4 | `BinaryInspector` | CORE | `executable/.*` | `empty\|metadata/.*` | 45 | Parses PE, ELF and Mach-O: sections, entropy, RWX, packer names, imports, exports, imphash. | Yes: `BIN-1..4` | None |
+| 5 | `FrankenStrings` | CORE | `.*` | `empty\|metadata/.*` | 45 | Extracts ASCII and UTF-16LE strings, IOCs (URLs, public IPv4, domains, e-mails, registry keys, paths, wallets), PowerShell `-EncodedCommand` and Base64 payloads, single-byte XOR strings. | Yes: `FS-1..4` | None |
+| 6 | `YaraScanner` | CORE | `.*` | `empty\|metadata/.*` | 30 | Pure-Rust YARA engine running every `DEPLOYED` YARA signature visible at the submission's classification. | Yes: `YARA-1` (rule score), `YARA-2` (0) | None |
+| 7 | `ScriptDocAnalyzer` | CORE | `code/.*\|document/pdf\|document/office/.*\|document/odt/.*\|image/svg\|text/.*\|archive/apk\|archive/jar\|archive/zip` | `empty\|metadata/.*` | 45 | PDF active-content keywords, HTML/JavaScript obfuscation, script execution patterns, Office/ODF/RTF macro and DDE indicators. | Yes: `SCR-1..4` | None |
+| 8 | `ProactiveDlp` | CORE | `.*` | `empty\|image/.*\|audio/.*\|video/.*` | 15 | Secrets, financial identifiers, government IDs, PII and custom rules, with checksum and context validation. | Yes: `DLP-1..3` | None |
+| 9 | `VulnSbom` | CORE | `.*` | `empty\|image/.*\|audio/.*\|video/.*` | 20 | Builds a CycloneDX 1.5 SBOM from manifests, archives and PE version info, and matches components to advisories. | Yes: `VULN-1`, `VULN-2`; `VULN-3` is 0 | Optional: `GANTRY_OSV_BUNDLE_PATH` (offline bundle), `GANTRY_OSV_ONLINE=true` (OSV.dev) |
+| 10 | `ClamAV` | CORE | `.*` | `empty` | 30 | Streams the file to `clamd` over TCP (`zINSTREAM`). | Yes: `CLAMAV-1`, `CLAMAV-2` | `GANTRY_CLAMD_ADDR` or `CLAMD_ADDR` |
+| 11 | `IcapMultiAv` | CORE | `.*` | `empty` | 45 | Sends the file to one or more RFC 3507 ICAP antivirus servers in parallel and applies a consensus quorum. | Yes: `ICAPAV-1..3` | `GANTRY_ICAP_AV_ENDPOINTS` |
+| 12 | `MetaDefenderCore` | CORE | `.*` | `empty` | 45 | Submits the file to an on-premises OPSWAT MetaDefender Core and applies a consensus quorum. | Yes: `MDCORE-1..3` | `GANTRY_METADEFENDER_CORE_URL` |
+| 13 | `MicrosoftDefender` | CORE | `.*` | `empty` | 45 | Runs the local Microsoft Defender command-line scanner (`mdatp` or `MpCmdRun`). | Yes: `MDE-1`, `MDE-2` | `GANTRY_MDE_LOCAL_CMD` |
+| 14 | `MetaDefender` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against OPSWAT MetaDefender Cloud v4. | Yes: `MD-1`, `MD-2` | `GANTRY_METADEFENDER_API_KEY` (or service param `api_key`) |
+| 15 | `VirusTotal` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against VirusTotal v3. | Yes: `VT-1`, `VT-2` | `GANTRY_VT_API_KEY` (or service param `api_key`) |
+| 16 | `CapeSandbox` | SECONDARY | `.*` | `empty` | 120 | Looks up (optionally submits) the file in a CAPEv2 sandbox and maps its `malscore`. | Yes: `CAPE-1`, `CAPE-2` | `GANTRY_CAPE_URL` (or service param `url`) |
+| 17 | `MicrosoftDefenderCloud` | SECONDARY | `.*` | `empty\|metadata/.*` | 20 | Hash lookup against the Microsoft Defender for Endpoint API plus tenant prevalence. | Yes: `MDE-CLOUD-1..3` | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET` |
+| 18 | `CdrSanitizer` | POST | `document/office/.*\|document/odt/.*\|document/pdf\|document/rtf\|document/email\|text/csv\|code/html\|image/svg.*\|image/jpeg\|image/png\|image/gif\|image/bmp\|image/webp\|archive/zip\|archive/apk\|archive/jar` | `empty\|metadata/.*` | 60 | Content disarm and reconstruction under the built-in `default` CDR policy; scores what it had to remove. | Yes: `CDR-1..3` | Optional `GANTRY_DANGERZONE_CMD` (not used by the pipeline service, see section 9.4) |
+
+Notes:
+
+- Regexes are unanchored Rust regexes, so `accepts: executable/.*` matches any type containing `executable/`.
+- Admins can change `enabled`, `timeout`, `accepts`, `rejects`, `stage`, `disable_cache`, `config` and `submission_params` through `PUT /api/v4/service/{name}`. Changes are kept across restarts.
+- Service-level `submission_params` defaults: `SafelistBadlist.drop_safelisted` (true); `Extract.password` (empty) and `Extract.max_extracted` (50); `ProactiveDlp.policy_mode` (`default`); `ClamAV.fail_closed` (false); `IcapMultiAv.endpoints`, `fail_closed`, `min_consensus` (see section 11.2 for a caveat); `MetaDefenderCore.rule`, `min_consensus` (1), `fail_closed` (false); `MetaDefender` and `VirusTotal` `api_key`, `base_url`; `CapeSandbox.url`, `token`, `submit_on_miss` (false).
+
+---
+
+## 6. Heuristic reference
+
+This section lists all **50 heuristics registered by the 18 services**, plus **`BL-TAG`**, which the dispatcher adds and which is not registered as a definition. Scores shown are what the service emits. The "Cap" column is the registered `max_score`; the dispatcher caps a section score at that value. For every built-in heuristic the emitted score already equals the cap, except `EXT-3` (250, cap 500) and `YARA-1` (rule-defined, cap 2000).
+
+The "Signature keys" column lists the keys the heuristic records in its `signatures` map. These are the names to use for a `signature` safelist entry (section 10.3).
+
+The heuristic definitions also carry a `filetype` field. It is descriptive only; the dispatcher does not enforce it.
+
+### 6.1 Summary table
+
+| ID | Name | Service | Score | Cap | ATT&CK | Signature keys |
+| --- | --- | --- | --- | --- | --- | --- |
+| `SB-1` | Known Badlisted File | SafelistBadlist | +1000 | 1000 | none | `badlist.<entry id>` (hash) or `badlist.tag.<entry id>` (file name) |
+| `SB-2` | Known Safelisted File | SafelistBadlist | -1000 | none | none | `safelist.<entry id>` |
+| `EXT-1` | Encrypted / Password-Protected Archive | Extract | 100 | 100 | T1027 | `encrypted_archive` |
+| `EXT-2` | Archive Bomb / Excessive Compression Ratio | Extract | 500 | 500 | T1499 | `archive_bomb` |
+| `EXT-3` | Executable Inside Archive | Extract | 250 | 500 | T1027.009 | `executable_in_archive` |
+| `EXT-4` | Malformed or Evasive Archive Structure | Extract | 500 | 500 | T1027 | `malformed_evasive_archive` |
+| `CHAR-1` | High File Entropy | Characterize | 150 | 150 | T1027 | `high_entropy` |
+| `CHAR-2` | File Extension / Type Masquerading | Characterize | 300 | 300 | T1036 | `extension_mismatch` |
+| `BIN-1` | Packed / High-Entropy or RWX Binary Section | BinaryInspector | 300 | 300 | T1027.002 | `packed_or_rwx_section` |
+| `BIN-2` | Process Injection API Cluster | BinaryInspector | 500 | 500 | T1055 | each matched API name |
+| `BIN-3` | Persistence / Evasion / Credential Access APIs | BinaryInspector | 250 | 250 | T1622, T1003 | each matched API name |
+| `BIN-4` | Network / C2 APIs | BinaryInspector | 150 | 150 | T1071 | each matched API name |
+| `FS-1` | Embedded URLs / C2 Endpoints | FrankenStrings | 150 | 150 | T1071 | `embedded_url`, `embedded_ip` |
+| `FS-2` | Obfuscated Base64 / PowerShell Payload Decoded | FrankenStrings | 400 | 400 | T1027 | `base64_decoded` |
+| `FS-3` | XOR-Encoded Suspicious Strings Recovered | FrankenStrings | 500 | 500 | T1140 | `xor_decoded` |
+| `FS-4` | Suspicious Registry Persistence or Credential Path | FrankenStrings | 250 | 250 | T1547 | `persistence_or_cred_path` |
+| `YARA-1` | YARA Signature Match | YaraScanner | rule `meta.score` (default 500) | 2000 | rule `meta.mitre_attack` | `<signature source>.<rule name>`, e.g. `gantry_builtin.EICAR_Test_File` |
+| `YARA-2` | YARA Scan Truncated / Safety Limit Reached | YaraScanner | 0 | 0 | none | `yara_scan_truncated` |
+| `SCR-1` | Suspicious PDF Active Content | ScriptDocAnalyzer | 350 | 350 | T1204 | `JavaScript`, `JS`, `OpenAction`, `AA`, `Launch`, `EmbeddedFile`, `RichMedia`, `XFA` (those found) |
+| `SCR-2` | Obfuscated JavaScript / HTML | ScriptDocAnalyzer | 350 | 350 | T1059.007 | `eval(`, `unescape(`, `String.fromCharCode`, `atob(`, `document.write(`, `ActiveXObject`, `WScript.Shell`, `createObjectURL`, `hidden_iframe` |
+| `SCR-3` | Suspicious Shell / PowerShell / Python Execution | ScriptDocAnalyzer | 450 | 450 | T1059.001 | indicator labels, see 6.8 |
+| `SCR-4` | Office Macro / DDE Indicators | ScriptDocAnalyzer | 500 | 500 | T1566.001 | indicator labels, see 6.8 |
+| `DLP-1` | Proactive DLP: Secrets / Credentials Detected | ProactiveDlp | 450 | 450 | T1552.001 | DLP rule IDs (secret category) |
+| `DLP-2` | Proactive DLP: Regulated PII / Financial Data Detected | ProactiveDlp | 300 | 300 | T1005 | DLP rule IDs (financial, government ID, PII) |
+| `DLP-3` | Proactive DLP: Custom Policy Match | ProactiveDlp | 200 | 200 | T1005 | custom rule IDs and `DLP-INSPECTION-LIMIT` |
+| `VULN-1` | File-Based Vulnerability: Critical/High CVE Detected | VulnSbom | 700 | 700 | T1190 | advisory IDs |
+| `VULN-2` | File-Based Vulnerability: Medium/Low CVE Detected | VulnSbom | 250 | 250 | T1190 | advisory IDs |
+| `VULN-3` | Software Bill of Materials (SBOM) Extracted | VulnSbom | 0 | 0 | none | none |
+| `CLAMAV-1` | ClamAV Malware Signature Match | ClamAV | 1000 | 1000 | T1204 | ClamAV signature name |
+| `CLAMAV-2` | ClamAV Scanner Unavailable (Fail-Closed) | ClamAV | 1000 | 1000 | none | `clamd.unreachable` |
+| `ICAPAV-1` | ICAP Multi-AV Consensus Detection | IcapMultiAv | 1000 | 1000 | T1204 | `<engine>:<threat>` |
+| `ICAPAV-2` | ICAP Multi-AV Sub-Quorum Hit | IcapMultiAv | 500 | 500 | T1204 | `<engine>:<threat>` |
+| `ICAPAV-3` | ICAP Multi-AV Fail-Closed Outage | IcapMultiAv | 1000 | 1000 | none | `icap_av.fail_closed_outage` or `icap_av.invalid_config` |
+| `MDCORE-1` | MetaDefender Core Multi-AV Consensus Detection | MetaDefenderCore | 1000 | 1000 | T1204 | `<engine>.<threat>` |
+| `MDCORE-2` | MetaDefender Core Sub-Quorum AV Detection | MetaDefenderCore | 350 | 350 | T1204 | `<engine>.<threat>` |
+| `MDCORE-3` | MetaDefender Core Multi-AV Unavailable (Fail-Closed) | MetaDefenderCore | 1000 | 1000 | none | `metadefender_core.unavailable` |
+| `MDE-1` | Microsoft Defender Local Malware Detection | MicrosoftDefender | 1000 | 1000 | T1204 | threat names |
+| `MDE-2` | Microsoft Defender Local Scan Error (Fail-Closed) | MicrosoftDefender | 500 | 500 | none | none |
+| `MD-1` | MetaDefender Multi-AV High Consensus (>= 3 engines) | MetaDefender | 750 | 750 | T1204 | `<engine>.<threat>` |
+| `MD-2` | MetaDefender Multi-AV Low Consensus (1-2 engines) | MetaDefender | 300 | 300 | T1204 | `<engine>.<threat>` |
+| `VT-1` | VirusTotal High Malicious Consensus (>= 3 engines) | VirusTotal | 750 | 750 | T1204 | `<engine>.<result>` |
+| `VT-2` | VirusTotal Low Malicious Consensus (1-2 engines) | VirusTotal | 300 | 300 | T1204 | `<engine>.<result>` |
+| `CAPE-1` | CAPEv2 High Malscore (>= 6.0) | CapeSandbox | 800 | 800 | CAPE TTPs, else T1204 | CAPE signature names |
+| `CAPE-2` | CAPEv2 Moderate Malscore (>= 3.0) | CapeSandbox | 350 | 350 | CAPE TTPs, else T1204 | CAPE signature names |
+| `MDE-CLOUD-1` | MDE Cloud Confirmed Malware Determination | MicrosoftDefenderCloud | 900 | 900 | T1204 | determination label |
+| `MDE-CLOUD-2` | MDE Cloud Suspicious / Unwanted Software | MicrosoftDefenderCloud | 400 | 400 | none | determination label |
+| `MDE-CLOUD-3` | Suspicious/Malicious File Observed in Tenant MDE Fleet | MicrosoftDefenderCloud | 150 | 150 | T1082 | none |
+| `CDR-1` | Macro / Active Content Disarmed | CdrSanitizer | 200 | 200 | T1204.002 | CDR item codes |
+| `CDR-2` | External Link / OLE / Embedded Object Disarmed | CdrSanitizer | 150 | 150 | T1221 | CDR item codes |
+| `CDR-3` | Script / JavaScript Disarmed | CdrSanitizer | 200 | 200 | T1059.007 | CDR item codes |
+| `BL-TAG` | Badlisted IOC Tag Matched (dispatcher, not registered) | any service | +1000 | none | none | `badlist.tag.<entry id>` |
+
+### 6.2 SafelistBadlist (`SB-*`)
+
+Source: `crates/gantry-services/src/safelist_badlist.rs`. See section 10 for full behaviour.
+
+- `SB-1` fires when the file's SHA-256, SHA-1 or MD5 matches an enabled, unexpired badlist entry visible at the submission's classification, or when the file name matches a badlist entry of tag type `file.name.extracted`. Both can fire on one file (2000).
+- `SB-2` fires only when there is no badlist match and a hash matches the safelist.
+
+### 6.3 Extract (`EXT-*`)
+
+Source: `crates/gantry-services/src/extract.rs`.
+
+| ID | Trigger |
+| --- | --- |
+| `EXT-1` | A ZIP member is encrypted, or opening it reports a password is needed. Fires whether or not a password unlocked it. Passwords tried, in order: the `password` service param, `passwords` from submission data (up to 8 from the submit request), then `infected`, `malware`, `password`, `virus`, `1234`, `123456`, `infected123`, `pass`. At most 32 passwords and 128 decryption attempts. |
+| `EXT-2` | A member's declared or actual size exceeds 25 MiB; or it expands to at least 1 MiB at a ratio above 100:1; or total decompressed bytes exceed 100 MiB; or a GZIP stream expands beyond those limits. |
+| `EXT-3` | Any extracted member whose detected type starts with `executable/`, or whose name ends with `.exe .dll .scr .com .cpl .msi .bat .cmd .ps1 .vbs .vbe .js .jse .hta .wsf .elf .so .sh .jar .apk`. Also applies to Base64 payloads decoded from scripts. |
+| `EXT-4` | ZIP structural validation fails (bad or multiple EOCD, ZIP64 errors, central-directory bounds, duplicate entry names, multi-disk), a ZIP or TAR has more than 1024 entries, an entry header cannot be read, or an entry name is not valid UTF-8. |
+
+Other behaviour: path-traversal names and symlinks are sanitised and tagged `file.name.anomaly` but do not score on their own. The service extracts up to `max_extracted` members (default 50, clamped to 1..200). In `code/*` and `text/*` files it decodes Base64 runs of 48 or more characters and extracts them only if they decode to an executable, archive, PDF, or text containing `http://`, `https://`, `powershell`, `invoke-`, `iex`, `downloadstring`, `cmd.exe`, `/bin/sh`, `/bin/bash`, `wscript.shell`, `eval(`, `frombase64string` or `webclient`.
+
+### 6.4 Characterize (`CHAR-*`)
+
+Source: `crates/gantry-services/src/characterize.rs`.
+
+| ID | Trigger |
+| --- | --- |
+| `CHAR-1` | Whole-file Shannon entropy >= 7.2, file at least 256 bytes, and file type **not** one of: `archive/zip`, `archive/gzip`, `archive/7-zip`, `archive/rar`, `archive/bzip2`, `archive/xz`, `archive/apk`, `archive/jar`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `document/office/word`, `document/office/excel`, `document/office/powerpoint`. PDFs, OLE Office files, encrypted files and other compressed formats are not exempt. |
+| `CHAR-2` | Any of: the file name contains a Unicode bidirectional control character (U+202A..U+202E, U+2066..U+2069, U+061C, U+200E, U+200F); a double extension where the second-last part is `pdf doc docx xls xlsx ppt pptx txt jpg png` and the last is `exe scr com bat cmd ps1 vbs js hta pif`; or the extension contradicts the detected type (table below). Trailing dots and spaces are stripped first. |
+
+Extension expectations for `CHAR-2` (the detected type must start with one of the listed prefixes; types `unknown` and `empty` are never flagged):
+
+| Extension | Expected type prefix |
+| --- | --- |
+| `pdf` | `document/pdf` |
+| `doc`, `xls`, `ppt` | `document/office/ole`, `document/office/rtf` |
+| `docx` / `xlsx` / `pptx` | `document/office/word` / `excel` / `powerpoint`, or `archive/zip` |
+| `rtf` | `document/office/rtf` |
+| `zip`, `gz`/`tgz`, `tar`, `7z`, `rar` | `archive/zip`, `archive/gzip`, `archive/tar`, `archive/7-zip`, `archive/rar` |
+| `png`, `jpg`/`jpeg`, `gif` | `image/png`, `image/jpeg`, `image/gif` |
+| `exe`, `scr`, `com` | `executable/windows/pe` |
+| `dll` | `executable/windows/dll`, `executable/windows/pe` |
+| `elf`, `so` | `executable/linux/` |
+| `txt`, `log`, `csv`, `md` | `text/`, `code/` |
+| `html`, `htm` | `code/html`, `code/xml`, `text/` |
+| `js`, `ps1`, `py`, `sh`, `bat`/`cmd`, `vbs`, `json`, `xml` | `code/<language>` or `text/` |
+
+Byte-distribution anomalies (null padding, near-uniform distribution, low diversity) are reported in the metadata section but do not score.
+
+### 6.5 BinaryInspector (`BIN-*`)
+
+Source: `crates/gantry-services/src/binary_inspector.rs`. Runs only on `executable/*` types.
+
+| ID | Trigger |
+| --- | --- |
+| `BIN-1` | Any section that is both writable and executable; any executable section with entropy > 7.2 over at least 128 bytes; or a section name starting with `upx .aspack .adata .themida .vmp .mpress .enigma .nsp .petite mew .packed .fsg` (case-insensitive). Applies to PE, ELF and Mach-O (including fat binaries, up to 16 slices). |
+| `BIN-2` | At least one imported function whose name starts with (case-insensitive) `VirtualAllocEx`, `WriteProcessMemory`, `CreateRemoteThread`, `CreateRemoteThreadEx`, `NtUnmapViewOfSection`, `ZwUnmapViewOfSection`, `QueueUserAPC`, `SetThreadContext`, `NtWriteVirtualMemory`, `RtlCreateUserThread`, `ptrace`, `process_vm_writev`, `task_for_pid`, `mach_vm_write`. **One import is enough.** |
+| `BIN-3` | At least one import starting with `RegSetValueEx`, `RegCreateKeyEx`, `IsDebuggerPresent`, `CheckRemoteDebuggerPresent`, `NtQueryInformationProcess`, `OpenProcessToken`, `AdjustTokenPrivileges`, `MiniDumpWriteDump`, `CredEnumerate`, `LsaEnumerateLogonSessions`, `SetWindowsHookEx`. |
+| `BIN-4` | At least one import starting with `InternetOpen`, `InternetConnect`, `URLDownloadToFile`, `WSAStartup`, `HttpSendRequest`, `HttpOpenRequest`, `WinHttpConnect`, `WinHttpOpen`, `WinHttpSendRequest`. |
+
+Because these match on a single import, many legitimate Windows programs (installers, updaters, debuggers, anything using `RegSetValueEx` or WinHTTP) fire `BIN-3` and `BIN-4`.
+
+### 6.6 FrankenStrings (`FS-*`)
+
+Source: `crates/gantry-services/src/frankenstrings.rs`. Scans the first 8 MiB for strings of at least 5 characters (at most 4000 strings and 2 MiB of string data).
+
+| ID | Trigger |
+| --- | --- |
+| `FS-1` | At least one `http://` or `https://` URL, or one public routable IPv4 address, in the extracted strings, decoded Base64 or XOR-recovered text. Private, loopback, link-local, CGNAT and multicast ranges are excluded, as are addresses preceded by `v`/`V` and addresses of the form `N.0.x.0` with N <= 9. **There is no URL or domain allowlist**, so XML namespace URLs such as `http://schemas.openxmlformats.org/...` count. |
+| `FS-2` | A PowerShell `-e`/`-enc`/.../`-EncodedCommand` argument decodes to UTF-16LE or mostly-printable UTF-8 text; or a Base64 run of 24 or more characters (length divisible by 4, more than 6 distinct characters, not all hex) decodes to bytes starting with `MZ` or `\x7FELF`, or to text containing `http://`, `https://`, `powershell`, `invoke-`, `iex`, `downloadstring`, `cmd.exe`, `/bin/sh`, `/bin/bash`, `wscript`, `webclient`, `frombase64string`, `start-process`, `hklm\`, `hkcu\` or `eval(`. Decoded PowerShell and executables are also extracted as child files (up to 10). |
+| `FS-3` | In the first 2 MiB, some single-byte XOR key (1 to 255, excluding 0x20) turns bytes into `http://`, `https://`, `HTTP://`, `HTTPS://`, `cmd.exe`, `CMD.EXE`, `powershell`, `PowerShell` or the 4-byte PE header `MZ\x90\x00`. |
+| `FS-4` | A registry key containing `\CurrentVersion\Run`, `\RunOnce`, `\Winlogon`, `\Services\`, `\Image File Execution Options`, `\SAM\`, `\Security\`, `\Policies\`, `\AppInit_DLLs` or `\shell\open\command`; or a path containing `/etc/shadow`, `/etc/passwd`, `/.ssh/`, `/etc/cron`, `/etc/rc.local`, `\lsass.exe`, `\ntds.dit`, `\system32\config\sam`, `\Startup\`, `\Login Data` or `\Credentials\` (case-insensitive). |
+
+**Chance matches in `FS-3`.** Because the key is free, a 4-byte needle such as `MZ\x90\x00` matches random bytes with probability about 2^-24 per position. This is an estimate derived from the code, not a measurement: over the full 2 MiB window of high-entropy data (compressed or encrypted content) that gives roughly a 1 in 8 chance of a spurious `FS-3` (500). Check the XOR table: a single `MZ\x90\x00` hit with no readable strings is likely noise.
+
+### 6.7 YaraScanner (`YARA-*`)
+
+Source: `crates/gantry-services/src/yara_scanner.rs`. See section 7.
+
+- `YARA-1`: one section per matching rule. Score is the rule's `meta.score`: an integer clamped to 0..2000, a string that parses as an integer (also clamped), or 500 if missing or unparseable (`meta_score`, line 2496). ATT&CK IDs come from `meta.mitre_attack` (or `attack_id`, `mitre_attck`), separated by commas, spaces or semicolons. The section's classification is the signature's classification.
+- `YARA-2`: emitted (score 0) when the scan hit a safety limit: input over 32 MiB (only the first 32 MiB is scanned), the literal prefilter's 2,000,000-event cap, or a hex pattern's backtracking budget.
+
+### 6.8 ScriptDocAnalyzer (`SCR-*`)
+
+Source: `crates/gantry-services/src/script_doc.rs`. The service picks **one** path per file:
+
+1. If the type is `document/pdf` or the file starts with `%PDF-`: PDF analysis (`SCR-1` only).
+2. Else, if the type is `document/office/*`, `document/odt/*`, `archive/apk`, `archive/jar`, `archive/zip`, starts with the OLE2 magic, or looks like a ZIP: Office analysis (`SCR-4` only).
+3. Otherwise: HTML/JS analysis (`SCR-2`) if the type is `code/html`, `code/javascript` or `image/svg`, or the first 16 MiB (lower-cased) contains `<script`, `<iframe` or `<svg`; then script analysis (`SCR-3`) always.
+
+| ID | Trigger |
+| --- | --- |
+| `SCR-1` | In the first 16 MiB, read as lossy UTF-8, a **case-sensitive substring** count of `/JavaScript`, `/JS`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, `/RichMedia` or `/XFA` is at least 1. `/AcroForm` and `/URI` are listed in the table but never score. This includes bytes inside compressed streams and partial names (`/AA` also matches `/AAPL...`). |
+| `SCR-2` | Case-insensitive presence of `eval(`, `unescape(`, `String.fromCharCode`, `atob(`, `document.write(`, `ActiveXObject`, `WScript.Shell` or `createObjectURL`, or an `<iframe>` hidden by `display:none`, `visibility:hidden`, `width=0` or `height=0`. External `<script src>` alone does not score. |
+| `SCR-3` | Any of: `-enc`/`-encodedcommand` followed by 12+ Base64 characters; case-insensitive `invoke-expression`, `iex ` (with trailing space), `iex(`, `downloadstring`, `downloadfile`, `frombase64string`, `net.webclient`, `-windowstyle hidden`, `-executionpolicy bypass`, `/dev/tcp/`, `bash -i`, `certutil -urlcache`, `bitsadmin /transfer`, `mshta http`; `curl`/`wget ... \| sh`/`bash`; `nc -e` style; or Python `os.system(`, `subprocess.Popen/call/run(`, `exec(base64`, `eval(compile`. |
+| `SCR-4` | Any of these case-insensitive substrings in decompressed `.rels`, `.xml`, `vbaProject.bin`, `.bas`, `.xba`, `.py` or `.js` ZIP parts (up to 100 parts, 8 MiB) **or in the first 8 MiB of raw file bytes**: `vba`, `autoopen`, `auto_open`, `document_open`, `workbook_open`, `createobject("wscript.shell")`, `wscript.shell`, `ddeauto`, `\objdata`, `script:event-listener`, `office:scripts`, `vnd.sun.star.script:`. Also: a ZIP entry name containing `vbaProject.bin`; a `Basic/` or `Scripts/` directory; any `TargetMode="External"` relationship in `.rels`; any external `xlink:href` (`http`, `file`, `smb`) in ODF XML; a ZIP that fails structural validation; or any non-UTF-8 ZIP entry name. |
+
+**Chance matches in `SCR-1` and `SCR-4`.** These count raw substrings over compressed data. Estimates derived from the code, not measurements: a case-sensitive 3-byte name such as `/JS` or `/AA` occurs about once per 16 MiB of random data per name; the case-insensitive 3-byte `vba` occurs about once per 2 MiB. So an Office or ZIP file with a few MiB of compressed content has a substantial chance of an `SCR-4` (500) from `VBA` alone, and an image-heavy PDF has a real chance of `SCR-1`. The indicator table's `sample` column shows the bytes around the match; binary noise there means a chance match.
+
+`SCR-4` also fires on external template links (`TargetMode="External"`), which are common in benign Office documents (for example hyperlinks stored as external relationships).
+
+### 6.9 ProactiveDlp (`DLP-*`)
+
+Source: `crates/gantry-services/src/dlp.rs` (`build_dlp_service_output`, line 3503). See section 8 for rules.
+
+- `DLP-1` (450): at least one finding in the `secret` category.
+- `DLP-2` (300): at least one finding in `financial`, `government_id` or `pii`.
+- `DLP-3` (200): at least one finding in the `custom` category, which includes the fail-closed `DLP-INSPECTION-LIMIT` pseudo-rule.
+
+Findings with action `allow` are discarded and never score. Severity and the action taken (detect, redact, block) do not change the score.
+
+### 6.10 VulnSbom (`VULN-*`)
+
+Source: `crates/gantry-services/src/sbom_vuln.rs`.
+
+- Components come from `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `package.json`, `requirements.txt` (and `requirements-*.txt`, `*-requirements.txt`), `go.mod`, `pom.xml`, `pom.properties`, `META-INF/MANIFEST.MF`, `composer.lock`, the same inside ZIP/JAR/GZIP/TAR containers, PE `VS_VERSION_INFO`, and XML files that look like POMs.
+- Advisories come from a built-in offline database (21 advisories), an optional offline OSV bundle (`GANTRY_OSV_BUNDLE_PATH`, up to 32 MiB) and, only when `GANTRY_OSV_ONLINE=true` and the classification is not restricted, OSV.dev.
+- `VULN-1` (700) if any matched advisory is critical or high. Otherwise `VULN-2` (250) if any is medium or low. Advisories of unknown severity do not score.
+- `VULN-3` (0) marks the SBOM section.
+
+### 6.11 External engines
+
+`CLAMAV-*`, `ICAPAV-*`, `MDCORE-*`, `MDE-*`, `MD-*`, `VT-*`, `CAPE-*` and `MDE-CLOUD-*` are described in section 11.
+
+### 6.12 CdrSanitizer (`CDR-*`)
+
+See section 9. Each of `CDR-1`, `CDR-2` and `CDR-3` fires at most once per file, whatever the number of items.
+
+### 6.13 `BL-TAG` (dispatcher)
+
+Added by the dispatcher after any service's result contains a tag whose `(tag type, value)` matches an enabled, unexpired, visible badlist tag entry. Scores +1000, cannot be cancelled by any safelist, and is added **once per service result** that carried such a tag. If FrankenStrings and ScriptDocAnalyzer both tag the same badlisted URL on one file, that file receives 2000 from `BL-TAG`.
+
+---
+
+## 7. Built-in YARA rules and the YARA engine
+
+### 7.1 Built-in rules
+
+Source: `default_signatures()` in `crates/gantry-services/src/yara_scanner.rs` line 2684. There are **12** rules, all with signature source `gantry_builtin`, classification `TLP:CLEAR` and status `DEPLOYED`. They are written to the datastore at startup only if their signature ID is missing, so edits and status changes made by an administrator are kept.
+
+YARA rules run on **every file type** (`YaraScanner` accepts `.*`). Text strings without modifiers are ASCII, case-sensitive, and not word-bounded.
+
+| Signature ID | Rule | Score | ATT&CK | Matches when |
+| --- | --- | --- | --- | --- |
+| `gantry_eicar_test` | `EICAR_Test_File` | 1000 | T1204 | The EICAR test string is present and the file is smaller than 1 KB. |
+| `gantry_ps_download_cradle` | `PowerShell_Download_Cradle` | 600 | T1059.001, T1105 | (`Invoke-Expression` or `IEX`) and any of (`DownloadString`, `DownloadData`, `Invoke-WebRequest`, `Net.WebClient`); or `-EncodedCommand` and any of those download strings. All case-insensitive, ASCII or UTF-16LE. Note `IEX` is a bare 3-letter case-insensitive substring. |
+| `gantry_reverse_shell` | `Reverse_Shell_Patterns` | 750 | T1059.004, T1071 | (`/dev/tcp/` and `bash -i`), or `nc`/`ncat` `-...e /bin/sh` or `/bin/bash`, or (`socket.connect` and `os.dup2`), or `System.Net.Sockets.TCPClient` (case-insensitive). |
+| `gantry_pe_injection` | `Suspicious_PE_Injection_Strings` | 700 | T1055 | Bytes `4D 5A` (`MZ`) anywhere, and at least 2 of `VirtualAllocEx`, `WriteProcessMemory`, `CreateRemoteThread`, `NtUnmapViewOfSection`, `QueueUserAPC`. `MZ` is not tied to offset 0. |
+| `gantry_office_macro_autoopen` | `Office_Macro_AutoOpen` | 650 | T1566.001, T1059.005 | Any of `AutoOpen`, `Document_Open`, `Workbook_Open`, `Auto_Open` and any of `WScript.Shell`, `CreateObject`, `Shell(`, `powershell` (case-insensitive, ASCII or UTF-16LE). |
+| `gantry_webshell` | `Webshell_PHP_ASP_JSP` | 800 | T1059, T1190 | (`<?php` and `eval/assert/system/shell_exec/passthru($_POST/GET/REQUEST/COOKIE`), or `Runtime.getRuntime().exec(`, or `eval(Request.Item/Form/QueryString`. |
+| `gantry_cred_dumper` | `Credential_Dumper_Mimikatz_LSASS` | 900 | T1003.001 | Any of `sekurlsa::logonpasswords`, `lsadump::sam`, `gentilkiwi`, `mimikatz` (case-insensitive), or (`MiniDumpWriteDump` and `lsass.exe`). |
+| `gantry_ransomware_note` | `Ransomware_Note_Indicators` | 850 | T1486 | Any of `your files have been encrypted`, `all your files are encrypted`, `decrypt your files` and any of `bitcoin`, `tor browser`, `.onion`, `ransom` (case-insensitive). |
+| `gantry_pdf_js` | `Suspicious_PDF_JavaScript` | 500 | T1204.002, T1059.007 | `%PDF-` and any of (`/JavaScript`, `/JS`) and any of (`/OpenAction`, `/AA`, `/Launch`), as bytes anywhere in the file. |
+| `gantry_encoded_bash_dropper` | `Encoded_Bash_Dropper` | 600 | T1059.004, T1027 | `base64 -d \| sh/bash`, or `curl`/`wget` followed within 4 to 120 characters by `\| sh/bash`. |
+| `gantry_html_smuggling` | `HTML_Smuggling_Dropper` | 550 | T1027.006 | `atob(` and (`new Blob(` or `Uint8Array`) and `createObjectURL`. |
+| `gantry_amsi_etw_bypass` | `Windows_AMSI_ETW_Bypass` | 750 | T1562.001 | Any of `AmsiScanBuffer`, `amsiInitFailed` (case-insensitive), `System.Management.Automation.AmsiUtils` (case-insensitive), or `EtwEventWrite`. |
+
+Security tools, training material and documentation that quote these strings (for example a slide deck about Mimikatz, or the Windows SDK headers that name `AmsiScanBuffer`) will match.
+
+### 7.2 Which signatures run
+
+- Only signatures with status `DEPLOYED` and type `yara` (or empty type) are loaded. **`NOISY` and `DISABLED` both remove a rule from scanning** on `origin/main`; `NOISY` does not mean "run but score 0".
+- Signatures whose classification the submission or submitter cannot see are not run for that submission.
+- A signature whose source fails to parse is skipped entirely (all rules in it), with a warning in the server log. A rule whose condition fails to tokenise or evaluate is skipped at scan time, also with a warning. Neither shows up in the result.
+- The compiled rule set is cached by a fingerprint of the deployed signatures, so edits and status changes apply to the next scan without a restart.
+
+### 7.3 Supported YARA syntax (pure-Rust engine)
+
+This is a subset of YARA. Anything not listed is unsupported.
+
+**Rule structure**
+
+- `rule NAME : tag1 tag2 { meta: ... strings: ... condition: ... }`. `condition:` is required.
+- `private` and `global` prefixes are accepted and **ignored**: such rules behave as ordinary rules and are reported when they match.
+- `import` and `include` are not supported. A source containing them fails to parse ("expected 'rule'") and the whole signature is skipped.
+- Comments `//` and `/* */` are stripped.
+
+**Meta**
+
+- Values: quoted strings, `true`/`false`, integers, or any other bare token as a string.
+- Keys Gantry uses: `score` (0..2000, default 500), `mitre_attack` / `attack_id` / `mitre_attck`, `description`, and `implant` / `malware_family` / `family` (tag `attribution.implant`, defaulting to the rule name).
+
+**Text strings** `"..."`
+
+- Escapes: `\n`, `\r`, `\t`, `\\`, `\"`, `\xHH`; any other escaped character is taken literally.
+- Modifiers: `nocase`, `ascii`, `wide`, `fullword`. With neither `ascii` nor `wide`, `ascii` is assumed.
+- Unrecognised modifiers (`xor`, `base64`, `base64wide`, `private`) are **silently ignored**, so the string matches as plain text.
+
+**Hex strings** `{ ... }`
+
+- Bytes `4D`, wildcards `??`, nibble wildcards `4?` and `?D`, jumps `[n]`, `[n-m]` and `[n-]` (open-ended jumps become `[n-max(n,64)]`). Jumps are capped at 4096.
+- Alternation `( AA | BB )` and `~` negation are **not** supported; the signature fails to parse.
+
+**Regular expressions** `/.../`
+
+- Rust `regex` syntax, matched over bytes with Unicode disabled. No back-references or look-around.
+- Trailing flag `i` sets `nocase`; other flag letters are accepted and ignored. Modifiers `nocase` and `wide` work; `ascii` and `fullword` are accepted and ignored (no word boundary is enforced for regexes).
+- Each regex is limited to 512 KiB compiled size. Invalid or oversized regexes are skipped (the string never matches).
+
+**Conditions**
+
+- Boolean: `and`, `or`, `not`, parentheses, `true`, `false`.
+- Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` on integers.
+- `$a` (matched), `#a` (match count; at most 50 matches are recorded per string), `@a` (offset of the first match, or -1).
+- `any of`, `all of`, `none of`, `N of` followed by `them` or `( $a, $b, $prefix* )`.
+- `filesize`; integer literals in decimal or `0x` hex, with `KB` or `MB` suffixes.
+- `uint8(off)`, `uint16(off)`, `uint32(off)`, `uint16be(off)`, `uint32be(off)`; out-of-range reads return -1.
+- **Not supported:** `at`, `in (a..b)`, `for ... of`, `@a[i]`, `!a[i]`, `int8`/`int16`/`int32`, arithmetic and bitwise operators, `contains`, `matches`, `startswith`, `defined`, `entrypoint`, percentage quantifiers, modules (`pe`, `math`, `hash` and so on). Most of these cause a tokenise or evaluation error and the rule is skipped (for example `..`, `[`, `%`, `+` and `.` are rejected characters, and `for`, `entrypoint` or `int8(` are rejected identifiers).
+- **Silent exception:** the evaluator stops after the first complete expression and ignores any tokens left over. So `$a at 0` is evaluated as just `$a`, which makes the rule match more often than intended. Do not use `at` (use `@a == 0` instead) and keep conditions well-formed.
+
+**Limits** (constants at the top of `yara_scanner.rs`)
+
+| Limit | Value |
+| --- | --- |
+| Bytes scanned per file | 32 MiB |
+| Rules per signature source / per rule set | 500 / 5,000 |
+| Strings per rule / per rule set | 512 / 25,000 |
+| Text literal length | 65,536 bytes |
+| Regexes per rule / per rule set | 32 / 256 |
+| Hex tokens per pattern | 1,024 |
+| Matches recorded per string | 50 |
+| Condition tokens / nesting depth | 2,048 / 64 |
+| Literal prefilter events per scan | 2,000,000 |
+
+---
+
+## 8. Data loss prevention (DLP) rules and presets
+
+Source: `crates/gantry-services/src/dlp.rs`.
+
+### 8.1 What is scanned
+
+- **ZIP containers** (including OOXML and ODF): up to 512 entries and 16 MiB of decompressed data; XML parts are scanned as text, other parts as printable runs.
+- **PDF**: page text (up to 500 pages, 8 MiB), strings from the trailer and objects (metadata, annotations, forms), and printable runs of 6+ characters from **every decompressed stream** (up to 256 streams, 16 MiB total). This includes font programs and glyph-width arrays, which is a known source of false number matches.
+- **Text formats** (`text/*`, `code/*`, text BOMs, and several extensions): the decoded text.
+- **Everything else** (except images, audio and video, which the service rejects): printable runs of 6+ characters.
+
+Findings are de-duplicated by rule, location and masked value. Matched values are always masked in results (for example `4111****1111`; private keys become `[REDACTED PRIVATE KEY]`).
+
+### 8.2 Built-in rules
+
+Overlapping matches are resolved by priority (secrets 5, financial 4, government 3, custom 2, PII 1), then longer span, then earlier offset.
+
+| Rule ID | Name | Category | Severity | Scores as | Validation |
+| --- | --- | --- | --- | --- | --- |
+| `DLP-PEM-KEY` | PEM Private Key | secret | critical | `DLP-1` | `-----BEGIN (RSA\|EC\|OPENSSH\|DSA\|PGP )PRIVATE KEY-----` header. |
+| `DLP-AWS-KEY` | AWS Access Key ID | secret | critical | `DLP-1` | `AKIA` or `ASIA` plus 16 uppercase alphanumerics, alphanumeric boundary. |
+| `DLP-GITHUB-PAT` | GitHub Access Token | secret | critical | `DLP-1` | `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` plus 36 characters, or `github_pat_` plus 22 to 82. |
+| `DLP-STRIPE-KEY` | Stripe Live API Key | secret | critical | `DLP-1` | `sk_live_` or `rk_live_` plus 24+ characters. |
+| `DLP-GCP-KEY` | Google Cloud API Key | secret | high | `DLP-1` | `AIza` plus 35 characters. |
+| `DLP-SLACK-TOKEN` | Slack API Token | secret | high | `DLP-1` | `xoxb-`/`xoxa-`/`xoxp-`/`xoxr-`/`xoxs-` plus 10 to 48 characters. |
+| `DLP-JWT` | JSON Web Token (JWT) | secret | high | `DLP-1` | Three dot-separated Base64url segments, the first two starting `eyJ`. |
+| `DLP-CC-LUHN` | Payment Card Number (Luhn Verified) | financial | high | `DLP-2` | Visa, Mastercard (including 2-series), Amex, Discover, UnionPay prefixes; grouped or ungrouped; 13 to 19 digits; Luhn check; all-identical digits rejected. |
+| `DLP-IBAN` | International Bank Account Number (IBAN) | financial | high | `DLP-2` | ISO 13616 country length where known, at least 6 digits in the BBAN, ISO 7064 mod-97 = 1. |
+| `DLP-AU-ABN` | Australian Business Number (ABN) | financial | medium | `DLP-2` | 11 digits, mod-89 check, **and** a context keyword within 80 bytes before / 40 after: `abn`, `business number`, `australian business`. |
+| `DLP-AU-ACN` | Australian Company Number (ACN) | financial | medium | `DLP-2` | 9 digits, ASIC check digit, **and** context: `acn`, `arbn`, `asic`, `company number`. |
+| `DLP-AU-BSB` | Australian Bank-State-Branch (BSB) | financial | medium | `DLP-2` | `NNN-NNN` or `NNN NNN`, not starting `00`, not part of a longer space-grouped number, **and** context: `bsb`, `eft`, `bank state branch`, `direct debit`, `bank account`. |
+| `DLP-AU-MEDICARE` | Australian Medicare Number | government_id | high | `DLP-2` | 10 digits, first digit 2 to 6, weighted check digit, **and** context `medicare`. |
+| `DLP-US-SSN` | US Social Security Number | government_id | high | `DLP-2` | `NNN-NN-NNNN`, area not 000, 666 or 900+, group and serial not zero. **No context required.** |
+| `DLP-AU-TFN` | Australian Tax File Number (TFN) | government_id | high | `DLP-2` | 9 digits, ATO mod-11 weights, all-identical digits rejected. Context (`tfn`, `ato`, `tax file`, `tax_file`, `taxfile`, `australian taxation`) is required **only for unformatted** `NNNNNNNNN`. `NNN NNN NNN` and `NNN-NNN-NNN` need no context. |
+| `DLP-AU-PASSPORT` | Australian Passport Number | government_id | high | `DLP-2` | A prefix (`PA PB PC PD PE RA RB N E M L D C R`) plus 7 digits, **and** context: `passport`, `travel document`, `dfat`. |
+| `DLP-PII-EMAIL` | Email Address | pii | low | `DLP-2` | E-mail address pattern. Only when the PII action is not `allow`. |
+| `DLP-PII-PHONE` | Phone Number | pii | low | `DLP-2` | International, bracketed area code, `04xx xxx xxx`, or `xxx xxx xxxx` forms with 9 to 15 digits. Only when the PII action is not `allow`. |
+| `DLP-INSPECTION-LIMIT` | DLP Inspection Limit / Fail-Closed Block | custom | high | `DLP-3` | Not a pattern. Added only under an enforcing policy (any `block` or `redact` action) when content could not be fully inspected: too many ZIP entries, budget exhausted, unreadable entries, non-UTF-8 names, PDF size/page/stream limits, or the 8,192-match cap. |
+
+That is **18 pattern rules** plus the `DLP-INSPECTION-LIMIT` pseudo-rule.
+
+### 8.3 Presets
+
+| Preset | Secrets | Financial | Government ID | PII | Effect on scoring |
+| --- | --- | --- | --- | --- | --- |
+| `default` | detect | detect | detect | **allow** | E-mail and phone are never reported. |
+| `strict` | block | block | block | detect | E-mail and phone now produce `DLP-2` (300). Inspection limits produce `DLP-3` (200). |
+| `redact` | redact | redact | redact | redact | As `strict` for scoring; also produces a redacted supplementary copy. |
+
+Custom rules have their own action, are limited to 64 per policy and 4096-byte patterns, and are skipped if their action is `allow` or their regex fails to compile.
+
+### 8.4 Which policy the pipeline uses
+
+The `ProactiveDlp` service resolves its policy from its `policy_mode` parameter (`default`, `strict` or `redact`; any other value means `default`). The declared default is `default`. Per-submission overrides of `policy_mode` are not accepted; an administrator can change it through the service's `config` or `submission_params`. The pipeline service never reads an inline policy object, so **custom DLP rules and named stored DLP policies do not apply to pipeline scoring** on `origin/main`. Named policies are used by the gatekeeper, ingest and transfer routes.
+
+---
+
+## 9. Content disarm and reconstruction (CDR) catalogue and scoring
+
+Sources: `crates/gantry-models/src/cdr.rs` (catalogue and policy), `crates/gantry-services/src/cdr/mod.rs` (service and scoring, line 2014).
+
+### 9.1 How CDR results score
+
+1. `CdrSanitizer` runs in the `POST` stage under `CdrPolicy::preset_default()`.
+2. If the outcome is `clean` or `unsupported`, it returns nothing and scores 0.
+3. Otherwise every **sanitisation**, **remedy** and **issue** item is placed in one of three buckets by its `code` (table in 9.3). Items the policy allowed (`allowed_items` / `content_items`) are not scored.
+4. Each non-empty bucket adds its heuristic once: `CDR-1` 200, `CDR-2` 150, `CDR-3` 200. Maximum 550 per file.
+5. Codes not explicitly mapped fall through to `CDR-1`.
+6. A sanitised copy is attached as a supplementary file `sanitized_<name>` when the outcome is `sanitised`.
+
+### 9.2 Default CDR policy (what triggers items on benign files)
+
+`preset_default` sanitises everything except embedded images in PDF and OOXML, which are kept and cleanly re-encoded. In practice:
+
+- **PDFs:** `/Info` metadata (`PDF-META`), internal links (`PDF-GOTO`), signatures (`PDF-SIG`), external links (`PDF-URI`), unreachable objects or incremental updates (`PDF-PRUNE`), and re-encoded JPEG images (`PDF-IMAGE`) are all `CDR-2` items. Most real PDFs contain at least one, so **most PDFs score at least `CDR-2` (150)**, which on its own is a `suspicious` verdict.
+- **OOXML:** document properties (`OOXML-META`), comments, tracked changes, hidden data, field codes, fonts, signatures and external links are `CDR-2` items. Most real Office documents score at least 150.
+- **Images:** EXIF/XMP/ancillary metadata and re-encoding (`IMG-METADATA`, `IMG-EXIF`, `IMG-COM`, `IMG-REENCODE`) are `CDR-2` items, so a photo with EXIF data scores 150.
+
+Other presets (`strict`, `permissive`) exist, but the pipeline service always uses `default` (see 9.4).
+
+### 9.3 Permanent catalogue (64 items)
+
+The catalogue gives each finding a permanent numeric ID. The "Scores as" column shows how the code maps to a heuristic in the service.
+
+| ID | Code | Category | Risk | Description | Scores as |
+| --- | --- | --- | --- | --- | --- |
+| 1001 | `PDF-JS` | pdf.javascript | high | PDF JavaScript action or script payload | CDR-3 |
+| 1002 | `PDF-ACTION` | pdf.actions | high | Active PDF action (OpenAction, AA, Launch, SubmitForm, ImportData, RichMedia, GoToR) | CDR-2 |
+| 1003 | `PDF-ACROFORM` | pdf.acroform | high | Interactive PDF AcroForm or dynamic XFA form | CDR-1 |
+| 1004 | `PDF-EMBEDDED` | pdf.embedded_files | high | Embedded PDF file stream or file attachment | CDR-2 |
+| 1005 | `PDF-URI` | pdf.external_links | medium | External PDF URI hyperlink action | CDR-2 |
+| 1006 | `PDF-GOTO` | pdf.internal_hyperlinks | medium | Internal PDF GoTo hyperlink action | CDR-2 |
+| 1007 | `PDF-META` | pdf.metadata | medium | PDF document metadata (/Info dictionary or /Metadata XMP stream) | CDR-2 |
+| 1008 | `PDF-SIG` | pdf.digital_signatures | low | PDF digital signature (/Sig or /ByteRange) | CDR-2 |
+| 1009 | `PDF-IMAGE` | pdf.embedded_images | medium | Embedded PDF image XObject | CDR-2 |
+| 1010 | `PDF-PRUNE` | pdf.structure | low | Unreachable PDF objects or incremental updates stripped during rebuild | CDR-2 |
+| 1011 | `PDF-ENCRYPTED` | pdf.structure | high | Encrypted or password-protected PDF blocked | CDR-1 |
+| 1012 | `PDF-REPAIR` | pdf.structure | medium | Malformed PDF repaired via structural fallback | CDR-2; this code is never emitted on `origin/main` |
+| 1013 | `PDF-LIMIT` | pdf.value_outside_reasonable_limits | medium | PDF structural value outside reasonable limits | CDR-1 (fallback) |
+| 2001 | `OOXML-VBA` | ooxml.macros | high | OOXML VBA macro project or Excel 4.0 XLM macro | CDR-1 |
+| 2002 | `OOXML-ACTIVEX` | ooxml.activex | high | OOXML ActiveX control part or XML reference | CDR-1 |
+| 2003 | `OOXML-OLE` | ooxml.embedded_files | high | OOXML embedded file or OLE object package | CDR-2 |
+| 2004 | `OOXML-EXTREL` | ooxml.external_links | medium | OOXML external relationship, remote template, or external link | CDR-2 |
+| 2005 | `OOXML-INTLINK` | ooxml.internal_hyperlinks | medium | OOXML internal hyperlink or bookmark reference | CDR-2 |
+| 2006 | `OOXML-DDE` | ooxml.dde_connections | high | OOXML Dynamic Data Exchange (DDE) field or external data connection | CDR-1 |
+| 2007 | `OOXML-META` | ooxml.metadata | medium | OOXML document metadata (docProps/core.xml, app.xml, custom.xml) | CDR-2 |
+| 2008 | `OOXML-COMMENTS` | ooxml.review_comments | medium | OOXML document review comments | CDR-2 |
+| 2009 | `OOXML-TRACKED` | ooxml.tracked_changes | medium | OOXML tracked changes accepted into final document text | CDR-2 |
+| 2010 | `OOXML-HIDDEN` | ooxml.hidden_data | medium | OOXML hidden sheets, slides, or text unhidden | CDR-2 |
+| 2011 | `OOXML-SIG` | ooxml.digital_signatures | low | OOXML digital signature part (_xmlsignatures) | CDR-2 |
+| 2012 | `OOXML-FIELD` | ooxml.field_codes | medium | OOXML dynamic field code flattened to cached display text | CDR-2 |
+| 2013 | `OOXML-FONT` | ooxml.embedded_fonts | low | OOXML embedded font resource part | CDR-2 |
+| 2014 | `OOXML-IMAGE` | ooxml.embedded_images | medium | OOXML embedded media image part | CDR-2 |
+| 2015 | `OOXML-NONSPEC` | ooxml.structure | medium | Non-ECMA-376 unrecognised OOXML package part dropped | CDR-2 |
+| 2016 | `OOXML-EMBED-RECURSE` | ooxml.embedded_files | medium | Embedded OOXML package recursively sanitised | CDR-2 |
+| 2017 | `OOXML-MAXDEPTH` | ooxml.structure | high | Maximum embedded OOXML recursion depth exceeded | CDR-1 (fallback) |
+| 3001 | `HTML-SCRIPT` | html_svg.scripts | high | Executable &lt;script&gt; block in HTML or SVG | CDR-3 |
+| 3002 | `HTML-EMBED` | html_svg.embedded_objects | high | Embedded active container (iframe, object, embed, applet, foreignObject) | CDR-2 |
+| 3003 | `HTML-EVENT` | html_svg.event_handlers | high | Inline DOM on* event handler attribute | CDR-3 |
+| 3004 | `HTML-URI` | html_svg.external_uris | high | Executable or unsafe URI scheme (javascript:, vbscript:, data:text/html) | CDR-3 |
+| 3005 | `SVG-XXE` | html_svg.xml_entities | high | XML DTD or internal entity declaration | CDR-1 |
+| 4001 | `IMG-METADATA` | image.metadata | medium | Image metadata (EXIF, XMP, IPTC, comments, or ancillary chunks) | CDR-2 |
+| 4002 | `IMG-TRAILING` | image.trailing_data | high | Trailing polyglot data appended after image EOF or IEND marker | CDR-1 |
+| 4003 | `IMG-REENCODE` | image.structure | low | Image pixel buffer decoded and cleanly re-encoded | CDR-2 |
+| 4004 | `IMG-DIMLIMIT` | image.structure | high | Image dimension or pixel budget limit exceeded | CDR-1 |
+| 5001 | `ARCH-ZIPSLIP-NORM` | archive.unsafe_entry_paths | high | Unsafe archive entry path (Zip Slip) normalised | CDR-1 |
+| 5002 | `ARCH-ZIPSLIP-DENY` | archive.unsafe_entry_paths | high | Unsafe archive entry path (Zip Slip) disallowed | CDR-1 |
+| 5003 | `ARCH-EXEC` | archive.strip_executables | high | Executable archive member stripped or blocked | CDR-1 |
+| 5004 | `ARCH-PLACEHOLDER` | archive.on_disallowed_member | medium | Disallowed or failed archive member replaced with explanatory placeholder | CDR-1 |
+| 5005 | `ARCH-LIMIT` | archive.structure | high | Archive recursion depth, file count, nested archive count, or size limit exceeded | CDR-2 |
+| 5006 | `ARCH-MANIFEST` | archive.structure | low | Archive rebuild manifest.json written into reconstructed archive | CDR-2 |
+| 6001 | `EML-HEADER` | email.headers | medium | Sensitive or tracking email header scrubbed (X-Originating-IP, X-Mailer, Received) | CDR-1 (fallback) |
+| 6002 | `EML-HTML` | email.html_body | high | Active content sanitized in HTML or SVG email body part | CDR-1 (fallback) |
+| 6003 | `EML-ATTACH` | email.attachments | high | Email attachment recursively disarmed or replaced with placeholder | CDR-1 (fallback) |
+| 6004 | `EML-MALFORMED` | email.structure | high | Malformed or overly deep RFC 5322 MIME email container rejected | CDR-1 (fallback) |
+| 6005 | `CSV-FORMULA` | csv.formula_injection | high | CSV spreadsheet formula or DDE injection cell neutralized | CDR-1 (fallback) |
+| 6006 | `RTF-ACTIVE` | rtf.active_content | high | RTF embedded object, field, datastore, or active destination group stripped | CDR-1 (fallback) |
+| 6007 | `RTF-MALFORMED` | rtf.structure | high | Malformed, unbalanced, or overly deep RTF document rejected | CDR-1 (fallback) |
+| 6008 | `ODF-SCRIPT` | odf.scripts | high | OpenDocument Basic/Scripts part or XML script/event handler stripped | CDR-1 (fallback) |
+| 6009 | `ODF-EXTLINK` | odf.external_links | medium | OpenDocument external link or DDE source stripped | CDR-1 (fallback) |
+| 6010 | `ODF-META` | odf.metadata | low | OpenDocument metadata (meta.xml) scrubbed | CDR-1 (fallback) |
+| 6011 | `ODF-IMAGE` | odf.embedded_images | medium | OpenDocument embedded image pixel-re-encoded | CDR-1 (fallback) |
+| 6012 | `ODF-MALFORMED` | odf.structure | high | Malformed OpenDocument archive or Zip Slip path rejected | CDR-1 (fallback) |
+| 6013 | `CDR-WATERMARK` | cdr.watermark | low | Sanitization provenance watermark applied to reconstructed artifact | CDR-1 (fallback); this code is never emitted on `origin/main` |
+| 9001 | `SYS-TOOLARGE` | sys.limits | high | Input file exceeds maximum permitted byte size | CDR-1 (fallback) |
+| 9002 | `SYS-ZEROBYTES` | sys.limits | medium | Input file is zero bytes | CDR-1 (fallback) |
+| 9003 | `SYS-STREAMBOMB` | sys.limits | high | Decompression stream bomb or expansion ratio limit exceeded | CDR-1 (fallback) |
+| 9004 | `SYS-OBJLIMIT` | sys.limits | high | Document structural object count limit exceeded | CDR-1 (fallback) |
+| 9005 | `SYS-TIMEOUT` | sys.limits | high | Per-file CDR wall-clock timeout exceeded | CDR-1 (fallback) |
+| 9006 | `SYS-UNSUPPORTED` | sys.filetype | low | Unsupported file type passed through unmodified | CDR-1 (fallback) |
+
+### 9.4 Codes emitted outside the catalogue
+
+The engines emit many item codes that are not in the catalogue. Each is recorded with a catalogue item ID, often a related one, and sometimes an ID that the catalogue assigns to a different code (for example `ICS-ATTACH` uses 6013, which the catalogue assigns to `CDR-WATERMARK`; `EPUB-MALFORMED` uses 2011, the catalogue's `OOXML-SIG`). Analysts should rely on the **code**, not the numeric ID, when reading a CDR table. The scoring map is keyed on the code.
+
+Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) are reached in the pipeline only when the file type passes `CdrSanitizer`'s `accepts` regex (for example OLE2 Office files as `document/office/ole`, EPUB as `archive/zip`) or when the file is nested inside an archive or e-mail that CDR rebuilds recursively. A standalone `.ics`, `.json` or `.txt` file is not sent to `CdrSanitizer` at all.
+
+`CDR-PIXEL` is produced only by the optional Dangerzone hook (`GANTRY_DANGERZONE_CMD`) inside `disarm_bytes()`. The `CdrSanitizer` service calls `protect_bytes()` directly, so the hook does not affect pipeline scoring.
+
+| Code | Item ID(s) recorded | Scores as |
+| --- | --- | --- |
+| `ARCH-BOMB` | 9003 | CDR-1 (fallback) |
+| `ARCH-CORRUPT` | 5005 | CDR-1 (fallback) |
+| `ARCH-DECRYPTED` | 1011, 5005 | CDR-1 (fallback) |
+| `ARCH-DEPTH` | 5005 | CDR-1 (fallback) |
+| `ARCH-DISABLED` | 5005 | CDR-1 (fallback) |
+| `ARCH-DISALLOWED` | 5004 | CDR-1 |
+| `ARCH-DUPENTRY` | 5001, 5005 | CDR-2 |
+| `ARCH-ENCRYPTED` | 1011, 5005 | CDR-1 (fallback) |
+| `ARCH-ENTRIES` | 9004 | CDR-1 (fallback) |
+| `ARCH-MAXDEPTH` | 5005 | CDR-2 |
+| `ARCH-MAXFILES` | 5005 | CDR-2 |
+| `ARCH-MAXNESTED` | 5005 | CDR-1 (fallback) |
+| `ARCH-MEMBER-ALLOWED` | 5004 | CDR-1 (fallback) |
+| `ARCH-MEMBER-BLOCKED` | 5004 | CDR-1 (fallback) |
+| `ARCH-MEMBER-DISALLOWED` | 5004 | CDR-1 (fallback) |
+| `ARCH-MEMBER-DROPPED` | 5004 | CDR-1 |
+| `ARCH-POLYGLOT` | 5001 | CDR-1 (fallback) |
+| `ARCH-SUMMARY` | 5006 | CDR-1 (fallback) |
+| `ARCH-SYMLINK` | 5001, 5002 | CDR-1 (fallback) |
+| `ARCH-TARMETA` | 5006 | CDR-1 (fallback) |
+| `ARCH-UNSUPPORTED` | 5004 | CDR-1 (fallback) |
+| `ARCH-UNSUPPORTED-ALLOWED` | 5004 | CDR-1 (fallback) |
+| `ARCH-UNSUPPORTED-DROPPED` | 5004 | CDR-1 (fallback) |
+| `ARCH-ZIPBOMB` | 5005, 9003 | CDR-1 |
+| `ARCH-ZIPSLIP` | 5001, 5002 | CDR-1 |
+| `CDR-PIXEL` | none; produced only by the optional `GANTRY_DANGERZONE_CMD` hook in `disarm_bytes()`, not by the `CdrSanitizer` service path | CDR-1 |
+| `CSV-ENCODING` | 6005 | CDR-1 (fallback) |
+| `CSV-MALFORMED` | 6005 | CDR-1 (fallback) |
+| `CSV-NUL` | 6005 | CDR-1 (fallback) |
+| `EPUB-CHAPTER-BLOCKED` | 3001 | CDR-1 (fallback) |
+| `EPUB-CSS-ACTIVE` | 3001 | CDR-1 (fallback) |
+| `EPUB-DOCTYPE` | 3005 | CDR-1 (fallback) |
+| `EPUB-ENCRYPTED` | 1011 | CDR-1 (fallback) |
+| `EPUB-IMG-BLOCKED` | 4004 | CDR-1 (fallback) |
+| `EPUB-MALFORMED` | 2011 | CDR-1 (fallback) |
+| `EPUB-META` | 2007 | CDR-1 (fallback) |
+| `EPUB-REBUILD-FAIL` | 2011 | CDR-1 (fallback) |
+| `EPUB-REBUILT` | 2015 | CDR-1 (fallback) |
+| `EPUB-SCRIPT-ASSET` | 3001 | CDR-1 (fallback) |
+| `EPUB-TRAILING` | 5002 | CDR-1 (fallback) |
+| `EPUB-ZIPSLIP` | 5002 | CDR-1 (fallback) |
+| `HTML-APPLET` | 3002 | CDR-2 |
+| `HTML-BASE` | 3004 | CDR-1 (fallback) |
+| `HTML-ENCODING` | 3005 | CDR-1 (fallback) |
+| `HTML-IFRAME` | 3002 | CDR-2 |
+| `HTML-LINK` | 3004 | CDR-1 (fallback) |
+| `HTML-META-REFRESH` | 3004 | CDR-1 (fallback) |
+| `HTML-NESTING` | 3001 | CDR-1 (fallback) |
+| `HTML-OBJECT` | 3002 | CDR-2 |
+| `HTML-SRCDOC` | 3002 | CDR-1 (fallback) |
+| `HTML-STYLE` | 3001 | CDR-1 (fallback) |
+| `ICS-ATTACH` | 6013 | CDR-1 (fallback) |
+| `ICS-CTRL-BIDI` | 6011 | CDR-1 (fallback) |
+| `ICS-EXEC-URI` | 6015 | CDR-1 (fallback) |
+| `ICS-EXT-URI` | 6016 | CDR-1 (fallback) |
+| `ICS-HTML-ALT` | 6014 | CDR-1 (fallback) |
+| `ICS-MALFORMED` | 6010 | CDR-1 (fallback) |
+| `ICS-VALARM-PROCEDURE` | 6012 | CDR-1 (fallback) |
+| `ICS-XMETA` | 6017 | CDR-1 (fallback) |
+| `IMG-COM` | 4001 | CDR-2 |
+| `IMG-CORRUPT` | 4004 | CDR-1 |
+| `IMG-EXIF` | 4001 | CDR-2 |
+| `IMG-JPEG-SOF` | 4003 | CDR-1 (fallback) |
+| `IMG-META` | 4001 | CDR-1 (fallback) |
+| `IMG-PNG-IHDR` | 4003 | CDR-1 (fallback) |
+| `JSON-CANON` | 6205 | CDR-1 (fallback) |
+| `JSON-INVALID-UTF8` | 6201 | CDR-1 (fallback) |
+| `JSON-LIMIT` | 6203 | CDR-1 (fallback) |
+| `JSON-MALFORMED` | 6202 | CDR-1 (fallback) |
+| `JSON-REBUILD` | 6204 | CDR-1 (fallback) |
+| `MD-ACTIVE-LINK` | 6034 | CDR-1 (fallback) |
+| `MSG-ATTACH-DROPPED` | 5004 | CDR-1 (fallback) |
+| `MSG-ATTACH-EXEC` | 5003 | CDR-1 (fallback) |
+| `MSG-HTML-BLOCKED` | 3001 | CDR-1 (fallback) |
+| `ODF-FONT` | 6012 | CDR-1 (fallback) |
+| `ODF-MIMETYPE-NORM` | 6012 | CDR-1 (fallback) |
+| `ODF-NONSPEC` | 6012 | CDR-1 (fallback) |
+| `ODF-NORM-PATH` | 6012 | CDR-1 (fallback) |
+| `ODF-PARTS` | 6012 | CDR-1 (fallback) |
+| `ODF-POLYGLOT` | 6012 | CDR-1 (fallback) |
+| `ODF-SIG` | 6012 | CDR-1 (fallback) |
+| `OLE2-EMBEDDED` | 2003 | CDR-1 (fallback) |
+| `OLE2-ENCRYPTED` | 1011 | CDR-1 (fallback) |
+| `OLE2-MALFORMED` | 2011 | CDR-1 (fallback) |
+| `OLE2-META` | 2007 | CDR-1 (fallback) |
+| `OLE2-REBUILD-FAIL` | 2011 | CDR-1 (fallback) |
+| `OLE2-REBUILT` | 2015 | CDR-1 (fallback) |
+| `OLE2-VBA` | 2001 | CDR-1 (fallback) |
+| `OOXML-CONTENTTYPE` | 2001, 2015 | CDR-2 |
+| `OOXML-CORRUPT` | 2015 | CDR-1 (fallback) |
+| `OOXML-CUSTOMXML` | 2004 | CDR-2 |
+| `OOXML-DUPENTRY` | 2015 | CDR-2 |
+| `OOXML-ENCRYPTED` | 2015 | CDR-1 (fallback) |
+| `OOXML-EXTLINK` | 2004 | CDR-2 |
+| `OOXML-MALFORMED-XML` | 2015 | CDR-1 (fallback) |
+| `OOXML-NORM-PATH` | 2015 | CDR-1 (fallback) |
+| `OOXML-PARTS` | 2015 | CDR-1 (fallback) |
+| `OOXML-POLYGLOT` | 2015 | CDR-1 (fallback) |
+| `OOXML-REL-STRIP` | 2015 | CDR-2 |
+| `OOXML-SYMLINK` | 2015 | CDR-1 (fallback) |
+| `OOXML-XLM` | 2001 | CDR-1 |
+| `OOXML-XXE` | 2015 | CDR-1 (fallback) |
+| `OOXML-ZIPBOMB` | 9003, 9004 | CDR-1 |
+| `OOXML-ZIPSLIP` | 2015 | CDR-1 |
+| `PDF-AA` | 1002 | CDR-1 |
+| `PDF-DEPTH` | 1013 | CDR-1 (fallback) |
+| `PDF-EXTSTREAM` | 1004 | CDR-1 (fallback) |
+| `PDF-HEADER` | 1010 | CDR-1 (fallback) |
+| `PDF-HEXNAME` | none; listed in the scoring map but never emitted on `origin/main` | CDR-3 |
+| `PDF-LAUNCH` | 1002 | CDR-1 |
+| `PDF-MALFORMED` | 1012 | CDR-1 (fallback) |
+| `PDF-OPENACTION` | 1002 | CDR-1 |
+| `PDF-POLYGLOT` | 1012 | CDR-2 |
+| `PDF-RICHMEDIA` | 1002 | CDR-2 |
+| `PDF-STREAMS` | 1010 | CDR-1 (fallback) |
+| `PDF-TRAILER` | 1010 | CDR-1 (fallback) |
+| `PDF-XFA` | 1003 | CDR-1 |
+| `RTF-GROUPS` | 6006 | CDR-1 (fallback) |
+| `RTF-HEADER` | 6007 | CDR-1 (fallback) |
+| `SVG-ACTIVE` | 3002 | CDR-1 (fallback) |
+| `SVG-FOREIGNOBJECT` | 3002 | CDR-1 |
+| `SYS-POLYGLOT` | 9006 | CDR-1 (fallback) |
+| `SYS-ZIP-LIMIT` | 9004 | CDR-1 (fallback) |
+| `TXT-ANSI-ESCAPE` | 6033 | CDR-1 (fallback) |
+| `TXT-BIDI-TROJAN` | 6031 | CDR-1 (fallback) |
+| `TXT-INVALID-UTF8` | 6030 | CDR-1 (fallback) |
+| `TXT-INVISIBLE-STEGO` | 6032 | CDR-1 (fallback) |
+| `TXT-REBUILT` | 6035 | CDR-1 (fallback) |
+| `VCF-CTRL-BIDI` | 6021 | CDR-1 (fallback) |
+| `VCF-EXEC-URI` | 6023 | CDR-1 (fallback) |
+| `VCF-EXT-URI` | 6024 | CDR-1 (fallback) |
+| `VCF-MALFORMED` | 6020 | CDR-1 (fallback) |
+| `VCF-MEDIA` | 6022 | CDR-1 (fallback) |
+| `VCF-XMETA` | 6025 | CDR-1 (fallback) |
+| `XML-ATTR-CANON` | 6111 | CDR-1 (fallback) |
+| `XML-BOM` | 6103 | CDR-1 (fallback) |
+| `XML-CANON` | 6112 | CDR-1 (fallback) |
+| `XML-CDATA` | 6110 | CDR-1 (fallback) |
+| `XML-COMMENT` | 6109 | CDR-1 (fallback) |
+| `XML-CUSTOM-ENTITY` | 6108 | CDR-1 (fallback) |
+| `XML-EMPTY` | 6107 | CDR-1 (fallback) |
+| `XML-ENTITY` | 6107 | CDR-1 (fallback) |
+| `XML-INVALID-UTF8` | 6101 | CDR-1 (fallback) |
+| `XML-LIMIT` | 6106 | CDR-1 (fallback) |
+| `XML-MALFORMED` | 6107 | CDR-1 (fallback) |
+| `XML-PI` | 6105 | CDR-1 (fallback) |
+| `XML-REBUILD` | 6104 | CDR-1 (fallback) |
+| `XML-XXE-DTD` | 6102 | CDR-1 (fallback) |
+
+---
+
+## 10. Safelist and badlist
+
+Sources: `crates/gantry-services/src/safelist_badlist.rs`, `crates/gantry-core/src/dispatcher.rs` (`post_process_section_recursive`, line 2127), `crates/gantry-store/src/datastore.rs`.
+
+### 10.1 Entry types
+
+Each list entry has a type: `file` (hashes), `tag` (`tag.type` and `tag.value`), or `signature` (`signature.name`). Every entry has a classification, an `enabled` flag and an optional `expiry_ts`. Disabled or expired entries never match, and entries above the submission's classification or the submitter's clearance are ignored for that submission.
+
+### 10.2 File hash entries (`SB-1`, `SB-2`)
+
+- Matching uses only **SHA-256, SHA-1 and MD5**. The API accepts `ssdeep` and `tlsh` values in file entries, but the lookup never uses them, so an entry with only a fuzzy hash never matches.
+- The badlist is checked first (hash, then the file name as a `file.name.extracted` tag). If either matches, `SB-1` (+1000) is emitted and the safelist is not checked.
+- Otherwise, a safelist hash match emits `SB-2` (-1000). The file is dropped (remaining stages skipped) unless the submission has `deep_scan`, or `drop_safelisted` is false, or the submission has `ignore_filtering`.
+- `SafelistBadlist` disables caching, so list changes always apply to new submissions.
+
+### 10.3 Signature entries (zero a heuristic)
+
+A `signature` safelist entry zeroes a heuristic when **every** key in that heuristic's `signatures` map has a matching entry (exact, case-sensitive name) and none starts with `badlist.`. Signature keys for each heuristic are listed in section 6.1.
+
+- This is global: the entry applies to any heuristic, from any service, on any file, that records the same key.
+- A heuristic with several keys (for example `SCR-1` with both `JS` and `AA`) is only zeroed if all of its keys are safelisted.
+- Useful keys: `gantry_builtin.<RuleName>` for a built-in YARA rule; `high_entropy` (`CHAR-1`); `embedded_url` / `embedded_ip` (`FS-1`); CDR item codes such as `PDF-META`; DLP rule IDs such as `DLP-AU-TFN`.
+- Heuristics with no signature keys (`MDE-2`, `MDE-CLOUD-3`, `VULN-3`) cannot be zeroed this way.
+
+### 10.4 Tag entries
+
+- **Badlisted tags** produce `BL-TAG` (+1000) per service result. They are never suppressed by a safelist.
+- **Safelisted tags** are moved to `safelisted_tags` and shown as safe. If every tag in a section is safelisted, that section's positive heuristic score becomes 0. Sections carry many tags (FrankenStrings' IOC section includes URLs, IPs, domains, e-mails, registry keys, paths and cmdlets), so one tag entry rarely zeroes a heuristic on its own.
+
+### 10.5 Caching
+
+The result cache key includes a fingerprint of all enabled, unexpired badlist and safelist entries. Any list change therefore forces services to re-run for new submissions. Existing results are not re-scored.
+
+---
+
+## 11. External engines
+
+Sources: `clamav.rs`, `icap_av.rs`, `metadefender_core.rs`, `mde.rs`, `external_intel.rs` in `crates/gantry-services/src/`.
+
+### 11.1 Behaviour common to all connectors
+
+- **Not configured:** returns an empty result. No section, no score, no error. The result list simply has no entry for that engine.
+- **Unreachable or HTTP error:** by default (fail-open) also an empty result, except where noted below.
+- **Restricted classification:** cloud connectors (`MetaDefender`, `VirusTotal`, `CapeSandbox`, `MicrosoftDefenderCloud`) do not send anything when the file's classification is restricted for egress, and instead emit a section titled "... Outbound Lookup Blocked ..." with no score. On-premises connectors do the same only when the target is not loopback (`ClamAV`) or not a private address (`IcapMultiAv`, `MetaDefenderCore`). See section 12.2 for what "restricted" means.
+- **Hash-only lookups** (`MetaDefender`, `VirusTotal`, `MicrosoftDefenderCloud`, `CapeSandbox` without `submit_on_miss`) return nothing for files the service has never seen.
+
+### 11.2 Engine details
+
+| Engine | Configuration | Scoring | Failure behaviour |
+| --- | --- | --- | --- |
+| `ClamAV` | `GANTRY_CLAMD_ADDR` or `CLAMD_ADDR` (TCP). `GANTRY_CLAMAV_FAIL_CLOSED`, or `fail_closed` param. | Any `FOUND` result: `CLAMAV-1` 1000, tag `av.virus_name`. ClamAV PUA and `Heuristics.*` detections score the same 1000. | Unreachable with fail-closed: `CLAMAV-2` 1000. Otherwise empty. A `clamd` `ERROR` reply is recorded as a service error. Metadata and link-local targets are refused. |
+| `IcapMultiAv` | `GANTRY_ICAP_AV_ENDPOINTS` (comma-separated, optional `name=` prefix), `GANTRY_ICAP_AV_FAIL_CLOSED`, `GANTRY_ICAP_AV_MIN_CONSENSUS` (default 1). | A response with `X-Infection-Found`, `X-Virus-ID`, `X-Threat-Name`, `X-AV-Threat`, `X-Virus-Name` or `X-Violations-Found`, **or any HTTP 403**, counts as infected. Infected engines >= quorum: `ICAPAV-1` 1000. Fewer, but at least one: `ICAPAV-2` 500. | All engines clean or errored with fail-closed and at least one error: `ICAPAV-3` 1000. Invalid endpoint configuration with fail-closed: `ICAPAV-3` 1000. Restricted files are refused by non-private endpoints (counted as an error). |
+| `MetaDefenderCore` | `GANTRY_METADEFENDER_CORE_URL`, `_API_KEY`, `_RULE`, `_MIN_CONSENSUS` (default 1), `_FAIL_CLOSED`. Polls up to 30 times at 250 ms. | Engines reporting `scan_result_i` 1 (infected) or 2 (suspicious) count. Detected >= quorum: `MDCORE-1` 1000. Otherwise `MDCORE-2` 350. | Any failure with fail-closed (connection, HTTP error, bad response, poll timeout): `MDCORE-3` 1000. |
+| `MicrosoftDefender` (local) | `GANTRY_MDE_LOCAL_CMD`, `GANTRY_MDE_LOCAL_FAIL_CLOSED`, `GANTRY_MDE_LOCAL_TIMEOUT_SECS` (5..300, default 30). | Any threat: `MDE-1` 1000. | Error or timeout with fail-closed: `MDE-2` 500. |
+| `MetaDefender` (cloud) | `GANTRY_METADEFENDER_API_KEY` (or `_APIKEY`, or `api_key` param), `GANTRY_METADEFENDER_URL` (default `https://api.metadefender.com`). | Engines with `scan_result_i` 1 or 2, or any `threat_found`, count, as does `total_detected_avs` (the larger is used). >= 3: `MD-1` 750. 1 or 2: `MD-2` 300. | Always fail-open. |
+| `VirusTotal` | `GANTRY_VT_API_KEY` (or `_APIKEY`, or `api_key` param), `GANTRY_VT_URL`. | Uses `last_analysis_stats.malicious`. >= 3: `VT-1` 750. 1 or 2: `VT-2` 300. `suspicious` engines are listed but do not score. | Always fail-open. |
+| `CapeSandbox` | `GANTRY_CAPE_URL` (or `url` param), `GANTRY_CAPE_TOKEN`, `submit_on_miss` param (default false). | Searches for an existing task by SHA-256 and reads its report. `malscore >= 6.0`: `CAPE-1` 800. `>= 3.0`: `CAPE-2` 350. ATT&CK IDs from CAPE signatures. | Always fail-open. A newly submitted task scores nothing in the current submission. |
+| `MicrosoftDefenderCloud` | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET` (all three required), `GANTRY_MDE_API_URL` (default `https://au.api.security.microsoft.com`), `GANTRY_MDE_TOKEN_URL`. | `determinationType` `Malware`, `Ransomware`, `Phishing`, `MultiStagedAttack` or `Malicious`: `MDE-CLOUD-1` 900. `UnwantedSoftware`, `PUA`, `Suspicious` or `SecurityTesting`: `MDE-CLOUD-2` 400. Either, plus tenant prevalence > 0: also `MDE-CLOUD-3` 150. | HTTP 404 is treated as unknown (empty). Other HTTP errors and token failures are recorded as service errors. |
+
+Caveat on `IcapMultiAv` parameters: the service reads its declared parameters from a nested object keyed `IcapMultiAv` inside its effective parameters, not from the top-level `endpoints`, `fail_closed` and `min_consensus` parameters it declares. In practice configuration comes from the environment variables. This looks unintended.
+
+**Fail-closed changes scores, not just availability.** With fail-closed enabled, an outage of `ClamAV`, `IcapMultiAv` or `MetaDefenderCore` adds 1000 to every file it should have scanned, making every such file `highly_malicious`. `MicrosoftDefender` adds 500.
+
+---
+
+## 12. Classification (TLP / PSPF) and how it affects results
+
+Sources: `crates/gantry-markings`, `crates/gantry-services/src/external_intel.rs` (`is_tlp_red`, line 85), dispatcher.
+
+### 12.1 Schemes
+
+- **TLP 2.0** (default, `GANTRY_CLASSIFICATION_PRESET=tlp`): `TLP:CLEAR` 100, `TLP:GREEN` 110, `TLP:AMBER` 120, `TLP:AMBER+STRICT` 125, `TLP:RED` 130. The default classification of files and results is `TLP:CLEAR`.
+- **AU PSPF/ISM** (`GANTRY_CLASSIFICATION_PRESET=au_pspf_ism`): `OFFICIAL` 100, `OFFICIAL: Sensitive` 110, `PROTECTED` 120, `SECRET` 130, `TOP SECRET` 140, with caveats (`CABINET`, `NATIONAL CABINET`, `LEGAL PRIVILEGE`, `PERSONAL PRIVACY`) and dissemination groups (`AUSTEO`, `AGAO`, and others).
+
+### 12.2 Effects on detection and scoring
+
+| Effect | Rule |
+| --- | --- |
+| Egress guardrail | A classification is "restricted" if it is at or above `TLP:AMBER+STRICT` (TLP) or `PROTECTED` (PSPF), carries any required caveat or group, or is empty or unparseable. Restricted files are not sent to cloud engines, remote `clamd`, public ICAP or public MetaDefender Core endpoints, or OSV.dev. The engine therefore contributes no score. |
+| Signatures | YARA signatures whose classification the submission or submitter cannot see are not run. |
+| Lists | Badlist and safelist entries (and their source attributions) above the submission or submitter are ignored. |
+| Result classification | Each result is classified at the highest of: submission, file, the service's `default_result_classification`, any override from an external worker, and every section's classification (for example a YARA rule's classification). |
+| Visible score | Users who cannot see some results get a `max_score` and verdict recalculated from the results they can see (section 3.3). |
+| Cache | A result whose classification rose above the submission's classification is stored under a salted key and is not reused. |
+
+---
+
+## 13. Why did my file get this score?
+
+### 13.1 Step-by-step
+
+1. **Find the file that set the score.** `max_score` is the highest file score. Open `GET /api/v4/submission/full/{sid}` (or the file tree in the UI) and look at `per_file_scores`. The responsible file may be an extracted child, not the file you submitted.
+2. **List the heuristics on that file.** Each service result lists sections; each section may carry one heuristic with a score. The file score is the sum. The submission summary (`/api/v4/submission/summary/{sid}`) groups heuristics by their own verdict band and shows how many times each fired.
+3. **For each heuristic, read its trigger in section 6** and the section body (tables show offsets, samples, counts and masked values).
+4. **Look for double counting** of the same evidence (13.3).
+5. **Check for absent engines.** If you expected an AV opinion and there is no result from that engine, it was probably not configured, or the classification blocked egress.
+6. **Check for errors.** Timeouts and depth or file limits mean part of the file tree was not analysed. Errors do not change the score but explain gaps.
+7. **Check fail-closed sections** (`CLAMAV-2`, `ICAPAV-3`, `MDCORE-3`, `MDE-2`). They indicate an outage, not malware.
+
+### 13.2 Common false-positive sources on `origin/main`
+
+| Symptom | Likely cause | Evidence to look for |
+| --- | --- | --- |
+| Benign PDF is `suspicious` (150) | `CDR-2` from PDF metadata, links or signatures under the default CDR policy. | CDR table shows only `PDF-META`, `PDF-GOTO`, `PDF-SIG`, `PDF-URI`, `PDF-PRUNE`, `PDF-IMAGE`. |
+| Benign PDF is `malicious` or `highly_malicious` | Stacking of `YARA-1` `Suspicious_PDF_JavaScript` (500), `SCR-1` (350), `DLP-2` `DLP-AU-TFN` (300), `CHAR-1` (150), `CDR-2` (150). See 4.1. | Binary noise around `/JS` or `/AA` in the YARA and SCR-1 samples; DLP location `pdf:text`; entropy >= 7.2. |
+| Benign Office or ZIP file has `SCR-4` (500) | Chance `vba` substring in compressed bytes, or an external relationship in `.rels`. | SCR-4 table shows only `VBA` with a noisy sample, or `External Document Relationship` with an ordinary hyperlink. |
+| Office document children score `FS-1` (150), so the submission is at least `suspicious` | `Extract` unpacks OOXML parts as child files; FrankenStrings counts their XML namespace URLs as embedded URLs. Expected on most `.docx`, `.xlsx` and `.pptx` files. | `network.static.uri` tags such as `http://schemas.openxmlformats.org/...`. |
+| Large compressed or encrypted file has `FS-3` (500) | Chance single-byte XOR match of `MZ\x90\x00`. | One XOR hit for `MZ\x90\x00` and no readable decoded strings. |
+| Software or version strings produce `FS-1` | Dotted version numbers parsed as public IPv4 addresses. | `network.static.ip` values like `4.2.1.15`. |
+| Any document has `DLP-2` (300) | `DLP-AU-TFN` on a space- or hyphen-separated 9-digit group; `DLP-US-SSN` on `NNN-NN-NNNN` patterns (dates, reference numbers). Neither needs a context keyword. | DLP table rule IDs and masked values. |
+| Every document has `DLP-2` after a policy change | `ProactiveDlp` `policy_mode` set to `strict` or `redact`, which detects e-mail addresses and phone numbers. | Rule IDs `DLP-PII-EMAIL`, `DLP-PII-PHONE`. |
+| Photos are `suspicious` (150) | `CDR-2` from EXIF metadata and image re-encoding. | CDR table shows `IMG-EXIF`, `IMG-METADATA`, `IMG-REENCODE`. |
+| Legitimate Windows software has `BIN-3`/`BIN-4` (250/150) or `BIN-2` (500) | A single matching import such as `RegSetValueEx`, `WinHttpOpen` or `WriteProcessMemory` (debuggers, installers). | Import names in the section. |
+| High-entropy file has `CHAR-1` (150) | Encrypted, compressed or media content whose type is not in the exempt list (for example PDF, OLE Office files, encrypted blobs, audio and video). | Entropy value in the section. |
+| Security training material, scripts or documentation score highly | Built-in YARA rules and `SCR-3` match quoted strings (`mimikatz`, `IEX`, `AmsiScanBuffer`, `bash -i`). | YARA match snippets in prose. |
+| Everything is `highly_malicious` | An AV connector is down with fail-closed enabled; or an ICAP appliance returns 403 for a policy reason. | `CLAMAV-2`, `ICAPAV-3`, `MDCORE-3`; ICAP threat `ICAP-Blocked-403`. |
+| Score dropped to -1000 / file skipped | File hash is safelisted. | `SB-2` section; no other services ran. |
+| A colleague sees a different score | Clearance-based redaction recalculates the score from visible results. | Summary `filtered: true`. |
+
+### 13.3 Same evidence, several heuristics
+
+| Evidence | Heuristics that typically fire together | Combined |
+| --- | --- | --- |
+| PDF `/JS` + `/OpenAction` or `/AA` | `YARA-1` `Suspicious_PDF_JavaScript` 500, `SCR-1` 350, plus CDR: `PDF-JS` (`CDR-3` 200) and/or `PDF-OPENACTION`/`PDF-AA` (`CDR-1` 200) when the names are real PDF keys | up to 1250 |
+| PE importing injection APIs | `YARA-1` `Suspicious_PE_Injection_Strings` 700, `BIN-2` 500 | 1200 |
+| Office macro with auto-open | `YARA-1` `Office_Macro_AutoOpen` 650, `SCR-4` 500, `CDR-1` (`OOXML-VBA`) 200 | 1350 |
+| PowerShell download cradle | `YARA-1` `PowerShell_Download_Cradle` 600, `SCR-3` 450, plus `FS-2` 400 if encoded | 1050 to 1450 |
+| Reverse shell one-liner | `YARA-1` `Reverse_Shell_Patterns` 750, `SCR-3` 450 | 1200 |
+| `curl ... \| sh` | `YARA-1` `Encoded_Bash_Dropper` 600, `SCR-3` 450 | 1050 |
+| HTML smuggling | `YARA-1` `HTML_Smuggling_Dropper` 550, `SCR-2` 350, `CDR-3` (`HTML-SCRIPT`) 200 | 1100 |
+| Credential dumper | `YARA-1` `Credential_Dumper_Mimikatz_LSASS` 900, `BIN-3` (`MiniDumpWriteDump`) 250, `FS-4` (`\lsass.exe` in a path) 250 | up to 1400 |
+| Badlisted IOC tagged by two services | `BL-TAG` 1000 per service result | 2000 |
+
+For true positives this stacking is harmless (the file is malicious either way). For false positives it is why a single chance match can cross several verdict bands.
+
+### 13.4 How to tune
+
+| Goal | Method | Scope and cost |
+| --- | --- | --- |
+| Trust one specific file | Add its SHA-256 (or SHA-1/MD5) to the safelist. `SB-2` -1000 and the file is dropped. | That exact file only. Use an expiry where possible. A badlist match on the same file wins. |
+| Silence one built-in YARA rule | `PUT /api/v4/signature/change_status/{id}/NOISY` or `DISABLED` (admin). | All files. `NOISY` and `DISABLED` both stop the rule running on `origin/main`. |
+| Make a YARA rule stricter or score lower | Edit the signature (`PUT /api/v4/signature/{id}`): tighten the condition or lower `meta.score`. | All files. Built-in rules are not overwritten at restart once edited. |
+| Zero a heuristic everywhere for a given cause | Add a `signature` safelist entry for each signature key (section 6.1), for example `high_entropy`, `gantry_builtin.Suspicious_PDF_JavaScript`, `DLP-AU-TFN`, `PDF-META`. | Global, for every heuristic that records that key. Weigh the detection you lose. |
+| Ignore a known-good IOC | Add a `tag` safelist entry (for example `network.static.domain` = `schemas.openxmlformats.org`). | Moves the tag to safelisted. Only zeroes a heuristic when every tag in its section is safelisted. |
+| Stop a service scoring a file type | `PUT /api/v4/service/{name}` with a new `rejects` regex (for example add `\|document/pdf` to `Characterize`), or disable the service. | All submissions. The service also stops producing its informational sections for that type. |
+| Skip a service for one submission | Submit with `services.excluded` (or `selected`). | That submission only. |
+| Change DLP sensitivity | Set `ProactiveDlp` `policy_mode` through the service's `config` or `submission_params` (`default` does not report e-mail or phone). | All submissions. Custom rules cannot be applied to pipeline scoring on `origin/main`. |
+| Change what raises an alert | `GANTRY_ALERT_THRESHOLD` (default 500). For gatekeeper flows, the profile's `max_threat_score`. | Alerting and gating only. Verdict bands are fixed. |
+| Avoid outage-driven verdicts | Leave fail-closed off for AV connectors unless you want outages to block files. | All files scanned by that connector. |
+| Re-score after a tuning change | Resubmit. List changes already invalidate the cache. Use `ignore_cache` for changes the cache key does not cover. | That submission. |
+
+What you **cannot** do through the API on `origin/main`:
+
+- **Change a built-in heuristic's score.** Heuristic routes are read-only (`GET /api/v4/heuristic`, `GET /api/v4/heuristic/{id}`). Services emit hard-coded scores. The only stored values the dispatcher applies are the definition's `max_score` cap and whether its score is negative; there is no supported way to edit them.
+- **Use `signature_score_map`.** It is stored on heuristic definitions but the dispatcher never reads it.
+- **Change the CDR policy used for pipeline scoring.** `CdrSanitizer` always uses the built-in `default` policy. Stored CDR policies apply to ICAP, the CDR API, gatekeeper and transfer flows.
+
+---
+
+## 14. Source map
+
+| Topic | File (on `origin/main`) |
+| --- | --- |
+| Service list and order | `crates/gantry-services/src/lib.rs` (`builtin_services`, line 87) |
+| SDK, heuristic and section builders | `crates/gantry-services/src/sdk.rs` |
+| Pipeline, scoring, post-processing, summary | `crates/gantry-core/src/dispatcher.rs` |
+| Engine defaults (alert threshold, depth, limits) | `crates/gantry-core/src/config.rs`, `crates/gantry-server/src/config.rs` |
+| Verdict bands | `crates/gantry-models/src/common.rs` (`Verdict::from_score`, line 42) |
+| Section and score model | `crates/gantry-models/src/result.rs` |
+| Heuristic and signature models | `crates/gantry-models/src/detection.rs` |
+| Registry bootstrap (heuristics, signatures) | `crates/gantry-core/src/registry.rs` |
+| Service heuristics | `crates/gantry-services/src/{safelist_badlist,extract,characterize,binary_inspector,frankenstrings,yara_scanner,script_doc,dlp,sbom_vuln,clamav,icap_av,metadefender_core,mde,external_intel}.rs` |
+| CDR service and scoring map | `crates/gantry-services/src/cdr/mod.rs` (line 2014) |
+| CDR catalogue and policies | `crates/gantry-models/src/cdr.rs` |
+| Classification engine and presets | `crates/gantry-markings/src/{engine,config,pspf}.rs` |
+| List lookups | `crates/gantry-core/src/adapters.rs`, `crates/gantry-store/src/datastore.rs` |
+| Gatekeeper profiles | `crates/gantry-models/src/gatekeeper.rs` |
