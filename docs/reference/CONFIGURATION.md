@@ -884,8 +884,8 @@ Because `GANTRY_BIND` is `0.0.0.0:8080`, the first-boot rules for non-loopback b
 | `cap_drop` | `ALL` |
 | `ports` | `${GANTRY_BIND_HOST:-127.0.0.1}:${GANTRY_PORT:-8080}:8080` |
 | `volumes` | Named volume `gantry_data` mounted at `/data` |
-| `environment` | `GANTRY_BIND=0.0.0.0:8080`, `GANTRY_DATA_DIR=/data`, `GANTRY_ADMIN_PASSWORD=${GANTRY_ADMIN_PASSWORD:-gantry-admin}`, `GANTRY_NO_AUTH=${GANTRY_NO_AUTH:-false}`, `GANTRY_SERVICE_API_KEY=${GANTRY_SERVICE_API_KEY:-}`, `GANTRY_CORS_ORIGINS=${GANTRY_CORS_ORIGINS:-}`, `GANTRY_CDR_SANDBOX=${GANTRY_CDR_SANDBOX:-true}`, `GANTRY_LOG_FORMAT=${GANTRY_LOG_FORMAT:-pretty}`, `GANTRY_METRICS_PUBLIC=${GANTRY_METRICS_PUBLIC:-false}`, `RUST_LOG=${RUST_LOG:-info,gantry=info}` |
-| `healthcheck` | `curl -fsS http://127.0.0.1:8080/readyz` (overrides the image health check) |
+| `environment` | `GANTRY_BIND=0.0.0.0:8080`, `GANTRY_DATA_DIR=/data`, `GANTRY_ADMIN_PASSWORD=${GANTRY_ADMIN_PASSWORD:?set a strong admin password in GANTRY_ADMIN_PASSWORD}` (required), `GANTRY_NO_AUTH=${GANTRY_NO_AUTH:-false}`, `GANTRY_SERVICE_API_KEY=${GANTRY_SERVICE_API_KEY:-}`, `GANTRY_CORS_ORIGINS=${GANTRY_CORS_ORIGINS:-}`, `GANTRY_CDR_SANDBOX=${GANTRY_CDR_SANDBOX:-true}`, `GANTRY_LOG_FORMAT=${GANTRY_LOG_FORMAT:-pretty}`, `GANTRY_METRICS_PUBLIC=${GANTRY_METRICS_PUBLIC:-false}`, `RUST_LOG=${RUST_LOG:-info,gantry=info}` |
+| `healthcheck` | `["CMD", "/usr/local/bin/gantry", "--healthcheck", "http://127.0.0.1:8080/readyz"]`, the same built-in probe as the image |
 
 Compose-only interpolation variables (read by Docker Compose, not by Gantry):
 
@@ -894,11 +894,10 @@ Compose-only interpolation variables (read by Docker Compose, not by Gantry):
 | `GANTRY_BIND_HOST` | `127.0.0.1` | Host interface for the published port. |
 | `GANTRY_PORT` | `8080` | Host port. |
 
-Known problems with the shipped compose file, as the code stands:
+Notes on the shipped compose file:
 
-1. **With no `.env`, a new volume does not start.** The default `GANTRY_ADMIN_PASSWORD` is `gantry-admin` and `GANTRY_BIND` is `0.0.0.0:8080`, so first boot is refused (§3). This also applies with `GANTRY_NO_AUTH=true`, because the password check runs whenever a password is supplied. Set `GANTRY_ADMIN_PASSWORD` in `.env`.
-2. **The health check always fails** because the runtime image has no `curl`. Override it with the built-in probe (see §23).
-3. `RUST_LOG` is always set, so `GANTRY_LOG_LEVEL` is ignored (§2).
+1. **`GANTRY_ADMIN_PASSWORD` is required.** Without it, `docker compose` stops before starting the container with `set a strong admin password in GANTRY_ADMIN_PASSWORD`. This also applies with `GANTRY_NO_AUTH=true`. Set it in `.env`, and do not use `gantry-admin`: on the container's `0.0.0.0` bind Gantry refuses it on a new volume (§3).
+2. `RUST_LOG` is always set, so `GANTRY_LOG_LEVEL` is ignored (§2).
 
 The commented `worker-example` service uses its own variables (`SERVICE_API_HOST`, `SERVICE_API_KEY`, `SERVICE_NAME`, `CONTAINER_MODE`). These belong to the example worker image, not to Gantry.
 
@@ -1020,13 +1019,6 @@ services:
     secrets:
       - gantry_master_key
       - gantry_signing_key
-    # The shipped healthcheck uses curl, which the image does not contain.
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/gantry", "--healthcheck"]
-      interval: 30s
-      timeout: 5s
-      start_period: 10s
-      retries: 3
 
 secrets:
   gantry_master_key:

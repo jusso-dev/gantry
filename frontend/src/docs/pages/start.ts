@@ -143,7 +143,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Turn on two-factor authentication',
-            body: 'Go to Transfers → Folders & identity, click `Enroll TOTP MFA`, scan the QR code or enter the Base32 secret into your authenticator app, verify a 6-digit code, and store the single-use recovery codes offline.',
+            body: 'Go to Transfers → Folders & identity, click `Enroll TOTP MFA`, confirm your current password, scan the QR code or enter the Base32 secret into your authenticator app, verify a 6-digit code, and store the single-use recovery codes offline.',
             actionLabel: 'Open Transfers',
             actionTo: '/transfers',
           },
@@ -154,11 +154,6 @@ export const PAGES: DocPage[] = [
             actionTo: '/account',
           },
         ],
-        callout: {
-          tone: 'warn',
-          title: 'TOTP enrolment from the console currently fails when authentication is on',
-          body: 'The Transfers page does not send the `current_password` the server requires, so `Enroll TOTP MFA` and disabling MFA fail on a normal (authenticated) deployment. See Cross-domain transfers & external dropboxes for details.',
-        },
       },
     ],
   },

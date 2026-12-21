@@ -3,6 +3,7 @@ import { Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { signatureApi } from '../api/client';
 import type { Signature, SignatureStatus } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmModal, Modal } from '../components/Modal';
 
@@ -38,6 +39,9 @@ export function SignaturesPage() {
   const [items, setItems] = useState<Signature[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
+  // Creating, editing, re-statusing and deleting signatures are admin-only on the server.
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.is_admin);
 
   // Modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -165,14 +169,16 @@ export function SignaturesPage() {
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             Refresh
           </button>
-          <button
-            type="button"
-            onClick={openCreate}
-            className="g-btn-primary"
-          >
-            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-            New signature
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={openCreate}
+              className="g-btn-primary"
+            >
+              <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+              New signature
+            </button>
+          )}
         </div>
       </div>
 
@@ -203,21 +209,29 @@ export function SignaturesPage() {
                 <th className="px-4 py-2.5 font-medium">Type</th>
                 <th className="px-4 py-2.5 font-medium text-right">Hits</th>
                 <th className="px-4 py-2.5 font-medium text-right">Modified</th>
-                <th className="px-4 py-2.5 font-medium text-right">Actions</th>
+                {isAdmin && <th className="px-4 py-2.5 font-medium text-right">Actions</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
               {items.map((sig) => (
                 <tr key={sig.id} className="g-row-hover">
                   <td className="px-4 py-2.5 align-middle whitespace-nowrap">
-                    <button
-                      type="button"
-                      onClick={() => void handleCycleStatus(sig)}
-                      title="Click to cycle DEPLOYED -> NOISY -> DISABLED"
-                      className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold cursor-pointer transition-opacity duration-[140ms] hover:opacity-80 ${sigStatusClass(sig.status)}`}
-                    >
-                      {sig.status}
-                    </button>
+                    {isAdmin ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleCycleStatus(sig)}
+                        title="Click to cycle DEPLOYED -> NOISY -> DISABLED"
+                        className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold cursor-pointer transition-opacity duration-[140ms] hover:opacity-80 ${sigStatusClass(sig.status)}`}
+                      >
+                        {sig.status}
+                      </button>
+                    ) : (
+                      <span
+                        className={`px-2 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${sigStatusClass(sig.status)}`}
+                      >
+                        {sig.status}
+                      </span>
+                    )}
                   </td>
                   <td className="px-4 py-2.5 align-middle">
                     <div className="font-semibold text-[var(--color-ink)]">
@@ -241,6 +255,7 @@ export function SignaturesPage() {
                   <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                     {formatRelativeTime(sig.last_modified)}
                   </td>
+                  {isAdmin && (
                   <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-1">
                       <button
@@ -263,12 +278,18 @@ export function SignaturesPage() {
                       </button>
                     </div>
                   </td>
+                  )}
                 </tr>
               ))}
               {!loading && items.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-4 py-12 text-center text-[var(--color-muted)]">
-                    No signatures found. Click &ldquo;New signature&rdquo; to add a YARA rule.
+                  <td
+                    colSpan={isAdmin ? 7 : 6}
+                    className="px-4 py-12 text-center text-[var(--color-muted)]"
+                  >
+                    {isAdmin
+                      ? 'No signatures found. Click \u201cNew signature\u201d to add a YARA rule.'
+                      : 'No signatures found.'}
                   </td>
                 </tr>
               )}

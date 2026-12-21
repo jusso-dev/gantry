@@ -90,9 +90,7 @@ Gantry is designed to operate in fully disconnected or high-assurance networks w
 
 The bundled [`docker-compose.yml`](../docker-compose.yml) already hardens the container (`no-new-privileges:true`, `cap_drop: [ALL]`, `init: true`, `GANTRY_CDR_SANDBOX=true`, and localhost port binding).
 
-> **Two things to know about the shipped compose file:**
-> - It binds `0.0.0.0` inside the container and falls back to `GANTRY_ADMIN_PASSWORD=gantry-admin` when you do not set one. Gantry refuses that combination on a fresh volume, so you **must** set a strong `GANTRY_ADMIN_PASSWORD` (step 1 below) or the container will not start.
-> - Its health check runs `curl`, which the runtime image does not contain, so the container reports `unhealthy` even when Gantry is serving. Override it in `docker-compose.override.yml` with the built-in probe, as shown in step 2.
+> **`GANTRY_ADMIN_PASSWORD` is required.** The compose file binds `0.0.0.0` inside the container and has no default password: without `GANTRY_ADMIN_PASSWORD`, `docker compose` refuses to start with `set a strong admin password in GANTRY_ADMIN_PASSWORD`. Set a strong value in `.env` (step 1 below); `gantry-admin` is refused on a fresh volume. The health check uses the binary's built-in probe (`gantry --healthcheck http://127.0.0.1:8080/readyz`).
 
 1. Create a `.env` file alongside `docker-compose.yml` (keep permissions `chmod 600 .env`, never commit it):
 
@@ -125,9 +123,6 @@ services:
       GANTRY_ICAP_BIND: "0.0.0.0:1344"
       GANTRY_ICAP_POLICY: "default"
       GANTRY_API_RATE_LIMIT_RPM: "600"
-    # The shipped health check uses curl, which the image lacks; use the built-in probe.
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/gantry", "--healthcheck"]
 ```
 
 3. Build and start Gantry:
@@ -208,7 +203,7 @@ Gantry enforces role-based access control and **Separation of Duties** across cr
 **SoD Enforcement Rule:** A reviewer can **never** approve, remediate, or reject a quarantined transfer if their username matches either the transfer `submitter` or `sponsor` (case-insensitive) — **even if they are an administrator**. Always maintain at least two distinct accounts (`submitter` vs `approver`) for high-to-low workflows.
 
 **Assigning granular roles (`approver`, `auditor`, `submitter`):**
-The `/admin/users` UI creates standard `user` or `admin` accounts and cannot edit existing users (entering an existing username overwrites that account). To assign `approver` or `auditor` roles to a local account, call `POST /api/v4/user/{username}` as an admin (or map IdP groups automatically via OIDC `role_mappings` below). Removing a role, removing admin or lowering clearance revokes that user's sessions, API keys and shares:
+The `/admin/users` UI creates standard accounts (roles `submission_create`, `submission_view`, plus `administration` for administrators) and cannot edit existing users (an existing username is rejected with `User '<name>' already exists`). To assign `approver` or `auditor` roles to a local account, call `POST /api/v4/user/{username}` as an admin (or map IdP groups automatically via OIDC `role_mappings` below). Removing a role, removing admin or lowering clearance revokes that user's sessions, API keys and shares:
 
 ```bash
 curl -fsS -X POST "http://127.0.0.1:8080/api/v4/user/bob" \
@@ -228,10 +223,8 @@ curl -fsS -X POST "http://127.0.0.1:8080/api/v4/user/bob" \
 
 Each operator (especially `admin` and `approver` accounts) should enroll RFC 6238 TOTP MFA (compatible with 1Password, Microsoft Authenticator, Google Authenticator, and Authy):
 
-> **Known issue:** with authentication enabled, **Enroll TOTP MFA** on the Transfers page currently fails with `401 "current_password is required to start MFA enrollment"`, because the page does not send the current password. Until this is fixed, enrol through the API from a signed-in browser session (API keys are rejected), passing `current_password` in the `POST /api/v4/auth/mfa/enroll` body. See [Transfers known issues](reference/console/transfers.md#known-issues-observed-in-the-code).
-
 1. Open **Transfers → Folders & identity** (`/transfers`) and locate the **Two-factor authentication (TOTP)** panel (or call `POST /api/v4/auth/mfa/enroll`).
-2. Click **Enroll TOTP MFA** to generate a Base32 TOTP secret, `otpauth://` URI, and 8 single-use recovery codes.
+2. Click **Enroll TOTP MFA**, confirm your current password, and click **Generate secret** to generate a Base32 TOTP secret, `otpauth://` URI, and 8 single-use recovery codes.
 3. Scan or enter the secret in your authenticator app and store the **recovery codes** in a password manager / break-glass vault (they are only shown once).
 4. Enter the 6-digit code and click **Verify & activate** (`POST /api/v4/auth/mfa/verify`).
 5. Subsequent logins will return an MFA challenge requiring a 6-digit `totp_code` or single-use `recovery_code` (strictly rate-limited to 5 attempts per window).
@@ -393,13 +386,14 @@ To add organization-specific patterns (for example, Australian TFN/Medicare refe
 
 In **Gatekeeper → Threat feeds** (admin-only, `POST /api/v4/feeds/import`), Gantry ingests open-source threat intelligence with **zero paid API keys** and full offline/air-gap support.
 
-> **Known issue:** the console's **Import feed** button currently fails with `HTTP 422 Unprocessable Entity`, because the page sends the payload as `content` while the API requires `data`. Import through the API instead (see the example below, which sends `data`).
+In the console, choose a **Feed format**, paste the feed or click **Load from file**, then click **Import feed**. Through the API, send the feed text in `data` (see the example below).
 
 | Feed Kind (`kind`) | What It Imports | Target Store | Air-Gap Workflow |
 | :--- | :--- | :--- | :--- |
 | `malware_bazaar_sha256` | Abuse.ch **MalwareBazaar** SHA-256 CSV/text lists (or any exported SHA-256 hash list) | Local Badlist | Download on internet-connected staging host → transfer via approved media → paste/upload or `POST /api/v4/feeds/import` |
 | `threat_fox_ioc` | Abuse.ch **ThreatFox** JSON IOCs (domains, IPs, URLs, hashes). Also accepts normalized IOC JSON exported from **URLhaus**, **Feodo Tracker**, **OpenPhish**, or **CISA KEV** pipelines | Local Badlist | Stage JSON export → transfer across air gap → import via UI or API |
 | `yara_ruleset` | Community or internal `.yar` rule bundles | Local YARA Signature Store | Import `.yar` bundle → immediately compiled by `YaraScanner` |
+| `stix2` | **STIX 2.1** bundles (indicators with file hashes, IPs, domains, URLs) | Local Badlist | Export a bundle from your TIP → transfer via approved media → paste/upload or `POST /api/v4/feeds/import` |
 | `osv_advisory_bundle` | **OSV** JSON vulnerability advisory bundles for CycloneDX SBOM/CVE gating | Validated via API; persisted via `GANTRY_OSV_BUNDLE_PATH` | Place JSON bundle on disk (e.g. `/data/osv-bundle.json`) and set `GANTRY_OSV_BUNDLE_PATH=/data/osv-bundle.json` |
 
 > **Online OSV (Optional, Non-Air-Gapped):** Set `GANTRY_OSV_ONLINE=true` to allow `api.osv.dev` batch lookups for `SBOM & CVEs` (off by default; automatically skips `TLP:RED` files).

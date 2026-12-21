@@ -30,6 +30,9 @@ pub enum StoreError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     #[error("crypto error: {0}")]
     Crypto(String),
 }

@@ -414,12 +414,12 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
               cells: [
                 'POST',
                 '`/api/v4/auth/apikey`',
-                'Creates an API key for the caller. The raw key is returned once.',
+                'Creates an API key for the caller. The raw key is returned once. A name already in use returns 409.',
                 'User',
               ],
             },
             { cells: ['DELETE', '`/api/v4/auth/apikey/{name}`', 'Revokes one of the caller’s keys.', 'User'] },
-            { cells: ['GET', '`/api/v4/auth/mfa/status`', 'Caller’s MFA enrolment status.', 'User'] },
+            { cells: ['GET', '`/api/v4/auth/mfa/status`', 'Caller’s MFA enrolment status (`enabled`, `pending`, `enrolled_at`, `recovery_codes_remaining`).', 'User'] },
             {
               cells: [
                 'POST',
@@ -459,7 +459,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
               cells: [
                 'POST',
                 '`/api/v4/user/{username}`',
-                'Create a user (admin only) or update an existing user. Creating with an existing name replaces that user.',
+                'Create a user (admin only) or update an existing user. With `create_only: true`, an existing name returns 409 instead of updating.',
                 'Self or admin',
               ],
             },
@@ -875,9 +875,9 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
           ],
         },
         callout: {
-          tone: 'warn',
-          title: 'Feed import from the console currently fails',
-          body: 'The API requires the feed text in the `data` field. The Gatekeeper page in the console sends it as `content`, so importing a feed from the console fails. Calling `POST /api/v4/feeds/import` directly with `data` works.',
+          tone: 'info',
+          title: 'Feed text goes in `data`',
+          body: 'Send the feed text in the `data` field. For compatibility with older console builds, `content` is accepted as an alias for `data`.',
         },
       },
       {

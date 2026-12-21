@@ -17,7 +17,7 @@ How entries affect analysis (`crates/gantry-services/src/safelist_badlist.rs`, `
 Access:
 
 - Listing: any signed-in user (`GET /api/v4/badlist/`, `GET /api/v4/safelist/`), filtered to their clearance.
-- Add, enable/disable, remove: administrators only (`AdminUser`; API keys also need `E`/`C`). For non-admins the buttons and toggles still show, and every action fails with the toast `Administrator privileges required`.
+- Add, enable/disable, remove: administrators only (`AdminUser`; API keys also need `E`/`C`). Non-admins do not see **Add entry** or the Actions column, and the **Enabled** switch is shown but disabled (tooltip "Only administrators can change list entries").
 
 ## Layout
 
@@ -63,10 +63,10 @@ Title **Remove Badlist Entry** or **Remove Safelist Entry**. Message "Remove ent
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
 | **Refresh** | button | — | Failure: toast `Failed to load badlist` / `Failed to load safelist` or the server message | `GET /api/v4/<kind>/?rows=100` |
-| **Add entry** | button | — | — | Opens the dialog. |
+| **Add entry** | button (administrators only) | — | — | Opens the dialog. |
 | Filter | text | empty | — | Filters in the browser only. |
-| **Enabled** switch | toggle | the entry's current state | Non-admin: `Administrator privileges required`. Entry missing or not visible to you: `Badlist entry '<id>' not found`. | `PUT /api/v4/<kind>/enable/<id>/` with `{ "enabled": <bool> }`. Success toast: `Entry enabled` or `Entry disabled`. |
-| Delete | icon button | — | — | Opens the remove dialog. |
+| **Enabled** switch | toggle (disabled for non-admins) | the entry's current state | Admin rights removed after the page loaded: `Administrator privileges required`. Entry missing or not visible to you: `Badlist entry '<id>' not found`. | `PUT /api/v4/<kind>/enable/<id>/` with `{ "enabled": <bool> }`. Success toast: `Entry enabled` or `Entry disabled`. |
+| Delete | icon button (administrators only) | — | — | Opens the remove dialog. |
 
 ### Add entry dialog
 
@@ -77,7 +77,7 @@ Title **Remove Badlist Entry** or **Remove Safelist Entry**. Message "Remove ent
 | **Tag Type** | text | `network.static.domain` | Blank (with value blank or not): toast "Enter both tag type and tag value." | `tag.type`. Free text; must match the tag type that services emit exactly (e.g. `network.static.domain`, `network.static.ip`, `network.static.uri`, `file.name.extracted`). Matching is case-sensitive on the type. |
 | **Tag Value** | text | Empty. Placeholder `evil.example.com` | As above | `tag.value`. The entry ID is the SHA-256 of `"<type>: <value>"`. |
 | **Reason** | text | Empty. Placeholder `Analyst justification` | Over 512 bytes: `Source reason exceeds maximum length of 512 bytes` | Sent as `sources[0].reason[0]`. If blank: `Added manually to badlist` (or safelist). The source name is always your username, type `user`. |
-| **Add to Badlist** / **Add to Safelist** | button | — | Non-admin: `Administrator privileges required`. Classification problems: `Insufficient classification clearance`. Existing entry with the same ID but another type: `Cannot merge badlist entry with mismatched entry_type`. | `POST /api/v4/<kind>/` with `enabled: true`. |
+| **Add to Badlist** / **Add to Safelist** | button | — | Admin rights removed after the page loaded: `Administrator privileges required`. Classification problems: `Insufficient classification clearance`. Existing entry with the same ID but another type: `Cannot merge badlist entry with mismatched entry_type`. | `POST /api/v4/<kind>/` with `enabled: true`. |
 | **Cancel** | button | — | — | Closes the dialog; typed values are kept for next time. |
 
 Adding an entry whose ID already exists **merges** into it (`routes/lists.rs:330-366`):
@@ -98,7 +98,7 @@ There is no "already exists" error. The page never sends `classification`, so ne
 4. Click **Add to Badlist** (or **Add to Safelist**).
    - Success: toast `Added entry to Badlist`; the dialog closes and the table reloads.
    - Blank hash: toast "Enter a SHA256, SHA1, or MD5 hash."
-   - Not an admin: toast `Administrator privileges required`.
+   - Admin rights removed after the page loaded: toast `Administrator privileges required`.
 5. The entry applies to new analyses. Existing results are not re-scored; resubmit with **Ignore cache** to re-evaluate a file.
 
 ### Add an IOC tag
@@ -112,20 +112,20 @@ There is no "already exists" error. The page never sends `classification`, so ne
 
 ### Add a hash from a submission
 
-The file inspector on the submission detail page has **Badlist** and **Safelist** buttons that add the file's hashes ([submission-detail.md](submission-detail.md)). They are also admin-only on the server.
+The file inspector on the submission detail page has **Badlist** and **Safelist** buttons that add the file's hashes ([submission-detail.md](submission-detail.md)). They are shown only to administrators.
 
 ### Disable or re-enable an entry
 
 1. Click the **Enabled** switch on the row.
    - Success: toast `Entry disabled` or `Entry enabled`. The switch changes without reloading the table.
-   - Not an admin: toast `Administrator privileges required`; the switch does not change.
+   - Non-admins cannot use the switch (it is disabled).
 
 ### Remove an entry
 
 1. Click the bin icon on the row.
 2. Click **Remove entry**.
    - Success: toast `Removed entry from Badlist` (or Safelist); the table reloads.
-   - Not an admin: toast `Administrator privileges required`.
+   - Admin rights removed after the page loaded: toast `Administrator privileges required`.
 
 ## States
 
@@ -134,7 +134,7 @@ The file inspector on the submission detail page has **Badlist** and **Safelist*
 | Loading | **Refresh** icon spins |
 | Empty | "No badlist entries found." or "No safelist entries found." (also when the filter matches nothing) |
 | Error | Toast with the message, or `Failed to load <kind>`, `Failed to update entry`, `Failed to add to <kind>`, `Delete failed` |
-| Permission denied | Write actions by non-admins: toast `Administrator privileges required` |
+| Permission denied | Non-admins see no write controls; the **Enabled** switch is disabled |
 
 ## Related API endpoints
 

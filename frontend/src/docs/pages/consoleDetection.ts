@@ -1,7 +1,7 @@
 import type { DocPage } from '../types';
 
 const ADMIN_WRITE_NOTE =
-  'Pages under Detection render for every signed-in user. Write controls that are admin-only on the server are still shown to non-administrators on some pages; using them fails with the toast `Administrator privileges required`. With an API key, admin writes also need the `E` (or `C`) ACL.';
+  'Pages under Detection render for every signed-in user, but write controls that are admin-only on the server are hidden from non-administrators (on Badlist and Safelist the Enabled switch is shown but disabled). If your admin rights are removed while a page is open, writes fail with the toast `Administrator privileges required`. With an API key, admin writes also need the `E` (or `C`) ACL.';
 
 export const PAGES: DocPage[] = [
   // ---------------------------------------------------------------------------
@@ -534,7 +534,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'info',
           title: 'Read-only for non-administrators',
-          body: 'Unlike other Detection pages, Services hides the switch and Configure button from non-administrators, so they cannot trigger a 403 here. They see the banner "Read-only view — administrator privileges are required to toggle or reconfigure analysis services." and an `Enabled` / `Disabled` label per service.',
+          body: 'Like the other Detection pages, Services hides the switch and Configure button from non-administrators, so they cannot trigger a 403 here. They see the banner "Read-only view — administrator privileges are required to toggle or reconfigure analysis services." and an `Enabled` / `Disabled` label per service.',
         },
       },
       {
@@ -716,8 +716,8 @@ export const PAGES: DocPage[] = [
           'Any signed-in user can view signatures, filtered to their clearance. Create, edit, status change and delete are admin-only.',
         ],
         callout: {
-          tone: 'warn',
-          title: 'Admin buttons are shown to everyone',
+          tone: 'info',
+          title: 'Write controls are for administrators',
           body: ADMIN_WRITE_NOTE,
         },
       },
@@ -841,7 +841,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'If you are not an administrator',
-            body: 'All three actions fail with the toast `Administrator privileges required`.',
+            body: '**New signature**, the Actions column and the clickable status button are hidden; the status is shown as a plain badge.',
           },
         ],
       },
@@ -852,9 +852,9 @@ export const PAGES: DocPage[] = [
           headers: ['State', 'What you see'],
           rows: [
             { cells: ['Loading', '**Refresh** icon spins.'] },
-            { cells: ['Empty', '"No signatures found. Click “New signature” to add a YARA rule."'] },
+            { cells: ['Empty', 'Administrators: "No signatures found. Click “New signature” to add a YARA rule." Others: "No signatures found."'] },
             { cells: ['Error', 'Toast with the message, or `Failed to load signatures`, `Failed to save signature`, `Failed to change status`, `Delete failed`.'] },
-            { cells: ['Non-administrator write', 'Toast `Administrator privileges required`.'] },
+            { cells: ['Non-administrator', 'No write controls; status shown as a badge.'] },
           ],
         },
       },
@@ -998,8 +998,8 @@ export const PAGES: DocPage[] = [
           'Any signed-in user can view workflows they are cleared for. Create, edit, delete and **Run retroactively** are admin-only.',
         ],
         callout: {
-          tone: 'warn',
-          title: 'Admin buttons are shown to everyone',
+          tone: 'info',
+          title: 'Write controls are for administrators',
           body: ADMIN_WRITE_NOTE,
         },
       },
@@ -1132,7 +1132,7 @@ export const PAGES: DocPage[] = [
             { cells: ['Loading', '**Refresh** icon spins.'] },
             { cells: ['Empty', '"No triage workflows configured."'] },
             { cells: ['Error', 'Toast with the message, or `Failed to load workflows`, `Failed to save workflow`, `Retroactive run failed`, `Delete failed`.'] },
-            { cells: ['Non-administrator write', 'Toast `Administrator privileges required`.'] },
+            { cells: ['Non-administrator', '**Create workflow** and the Controls column are hidden.'] },
           ],
         },
         bullets: [
@@ -1179,8 +1179,8 @@ export const PAGES: DocPage[] = [
           ],
         },
         callout: {
-          tone: 'warn',
-          title: 'Admin buttons are shown to everyone',
+          tone: 'info',
+          title: 'Write controls are for administrators',
           body: ADMIN_WRITE_NOTE,
         },
       },
@@ -1302,17 +1302,17 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Add a hash from a submission',
-            body: 'The file inspector on a submission\'s detail page has **Badlist** and **Safelist** buttons that add that file\'s hashes. They are admin-only on the server.',
+            body: 'The file inspector on a submission\'s detail page has **Badlist** and **Safelist** buttons that add that file\'s hashes. They are shown only to administrators.',
             actionLabel: 'Open Submissions',
             actionTo: '/submissions',
           },
           {
             title: 'Disable or re-enable an entry',
-            body: 'Click the **Enabled** switch. Success: toast `Entry disabled` or `Entry enabled` and the switch changes without reloading. Not an admin: `Administrator privileges required` and the switch does not change.',
+            body: 'Click the **Enabled** switch. Success: toast `Entry disabled` or `Entry enabled` and the switch changes without reloading. For non-administrators the switch is disabled (tooltip "Only administrators can change list entries").',
           },
           {
             title: 'Remove an entry',
-            body: 'Click the bin, then **Remove entry**. Success: toast `Removed entry from Badlist` (or Safelist); the table reloads. Not an admin: `Administrator privileges required`.',
+            body: 'Click the bin, then **Remove entry**. Success: toast `Removed entry from Badlist` (or Safelist); the table reloads. Non-administrators do not see the bin.',
           },
         ],
       },
@@ -1325,7 +1325,7 @@ export const PAGES: DocPage[] = [
             { cells: ['Loading', '**Refresh** icon spins.'] },
             { cells: ['Empty', '"No badlist entries found." or "No safelist entries found." (also when the filter matches nothing).'] },
             { cells: ['Error', 'Toast with the message, or `Failed to load <kind>`, `Failed to update entry`, `Failed to add to <kind>`, `Delete failed`.'] },
-            { cells: ['Non-administrator write', 'Toast `Administrator privileges required`.'] },
+            { cells: ['Non-administrator', '**Add entry** and the Actions column are hidden; the Enabled switch is disabled.'] },
           ],
         },
         bullets: [

@@ -7,7 +7,7 @@
 This page manages the YARA rules stored in Gantry's signature table, which the built-in `YaraScanner` service compiles and runs. Only signatures with status `DEPLOYED` and type `yara` (or no type) go into the ruleset (`gantry-services/src/yara_scanner.rs:240-242`). `NOISY` and `DISABLED` rules are kept but do not run. Any change to a deployed rule changes the ruleset fingerprint, so the scanner rebuilds its cache.
 
 - Viewing: any signed-in user (`GET /api/v4/signature/`), filtered to their clearance.
-- Create, edit, change status, delete: administrators only (`AdminUser`; API keys also need `E`/`C`). For non-admins the buttons still show, and actions fail with the toast `Administrator privileges required`.
+- Create, edit, change status, delete: administrators only (`AdminUser`; API keys also need `E`/`C`). Non-admins do not see **New signature** or the Actions column (edit, delete), and the status is shown as a plain badge instead of a button.
 
 ## Layout
 
@@ -48,11 +48,11 @@ Title **Delete YARA Signature**, message "Permanently delete signature `<name>`?
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
 | **Refresh** | button | — | Toast `Failed to load signatures` or the server message | `GET /api/v4/signature/?query=<filter>&rows=100` |
-| **New signature** | button | — | — | Opens the dialog with defaults. |
+| **New signature** | button (administrators only) | — | — | Opens the dialog with defaults. |
 | Filter | text | empty | Bad syntax: error toast | Reloads from the server on every change. |
-| Status button | button (cycles) | the current status | Non-admin: `Administrator privileges required` | Next status: `DEPLOYED` → `NOISY` → `DISABLED` → `DEPLOYED`. Calls `PUT /api/v4/signature/change_status/<id>/<status>/`. Success toast: `<name> -> <STATUS>`. |
-| Edit | icon button | — | — | Opens the dialog with the rule's values. |
-| Delete | icon button | — | — | Opens the delete dialog. |
+| Status button | button (cycles; a plain badge for non-admins) | the current status | Admin rights removed after the page loaded: `Administrator privileges required` | Next status: `DEPLOYED` → `NOISY` → `DISABLED` → `DEPLOYED`. Calls `PUT /api/v4/signature/change_status/<id>/<status>/`. Success toast: `<name> -> <STATUS>`. |
+| Edit | icon button (administrators only) | — | — | Opens the dialog with the rule's values. |
+| Delete | icon button (administrators only) | — | — | Opens the delete dialog. |
 
 ### Create / Edit dialog
 
@@ -64,7 +64,7 @@ Title **Delete YARA Signature**, message "Permanently delete signature `<name>`?
 | **Description** | text | Empty. Placeholder `Short explanation of what this rule detects` | — | `description` (trimmed; on edit an empty value clears it). |
 | **YARA Rule Definition** | textarea | A sample rule `Custom_Suspicious_Rule` that matches the string `suspicious_marker` | Blank: same toast as Rule Name. Server checks (`routes/signature.rs:98-127`): over 256 KiB, `Signature body exceeds maximum size of 262144 bytes`; parse failure, `Invalid YARA signature syntax: <detail>`; no rule, `` YARA signature must define at least one `rule` block ``; over 64 rules, `YARA signature exceeds maximum of 64 rules per signature`; over 512 strings in total, `YARA signature exceeds maximum of 512 string definitions`. | `data`. Sent as typed (not trimmed). |
 | (hidden) | — | — | — | The page always sends `sig_type: "yara"` and `type: "yara"`. |
-| **Save signature** | button | — | Non-admin: `Administrator privileges required` | Create: `POST /api/v4/signature/`. The server sets the ID to `yara_<source>_<slugified name>_<8 hex>`, the author to you, `order` to 1 and classification to the unrestricted marking. Edit: `PUT /api/v4/signature/<id>/`. |
+| **Save signature** | button | — | Admin rights removed after the page loaded: `Administrator privileges required` | Create: `POST /api/v4/signature/`. The server sets the ID to `yara_<source>_<slugified name>_<8 hex>`, the author to you, `order` to 1 and classification to the unrestricted marking. Edit: `PUT /api/v4/signature/<id>/`. |
 | **Cancel** | button | — | — | Closes without saving. |
 
 ## User flows
@@ -78,7 +78,7 @@ Title **Delete YARA Signature**, message "Permanently delete signature `<name>`?
 5. Click **Save signature**.
    - Success: toast `Created signature <name>`; the dialog closes and the list reloads. Deployed rules apply to analyses from now on. Earlier results are not re-scanned; resubmit with **Ignore cache** to re-scan.
    - Syntax error: toast `Invalid YARA signature syntax: …`. The dialog stays open with your text.
-   - Not an admin: toast `Administrator privileges required`.
+   - Admin rights removed after the page loaded: toast `Administrator privileges required`.
 
 ### Edit a signature
 
@@ -93,23 +93,23 @@ Title **Delete YARA Signature**, message "Permanently delete signature `<name>`?
 1. Click the status button on the row. Each click moves to the next status: `DEPLOYED` → `NOISY` → `DISABLED` → `DEPLOYED`.
    - Success: toast `<name> -> <STATUS>`; the badge changes.
    - To jump straight to a particular status, use the edit dialog's **Status** select instead.
-   - Not an admin: toast `Administrator privileges required`.
+   - Admin rights removed after the page loaded: toast `Administrator privileges required`.
 
 ### Delete a signature
 
 1. Click the bin icon on the row.
 2. Click **Delete signature**.
    - Success: toast `Deleted <name>`; the list reloads.
-   - Not an admin: toast `Administrator privileges required`.
+   - Admin rights removed after the page loaded: toast `Administrator privileges required`.
 
 ## States
 
 | State | What is shown |
 | --- | --- |
 | Loading | **Refresh** icon spins |
-| Empty | "No signatures found. Click “New signature” to add a YARA rule." |
+| Empty | Administrators: "No signatures found. Click “New signature” to add a YARA rule." Others: "No signatures found." |
 | Error | Toast with the message, or `Failed to load signatures`, `Failed to save signature`, `Failed to change status`, `Delete failed` |
-| Permission denied | Write actions by non-admins: toast `Administrator privileges required` |
+| Permission denied | Non-admins see no write controls; status is a plain badge |
 
 ## Related API endpoints
 

@@ -286,11 +286,11 @@ The DLP tab has **no controls to create, edit or delete DLP policies**. The page
 | Control | Type | Options / default | Validation | Action / API |
 | --- | --- | --- | --- | --- |
 | `Check` | Button | Runs automatically when the tab mounts. Disabled and spinning while loading. | — | `GET /api/v4/intel/metadefender/status` (`CallerAuth`). |
-| `Feed format` (`#feed-kind`) | Select (admin only) | `MalwareBazaar SHA-256` (`malware_bazaar_sha256`, default), `ThreatFox IOC JSON` (`threat_fox_ioc`), `YARA Ruleset Bundle` (`yara_ruleset`), `OSV Advisory Bundle` (`osv_advisory_bundle`) | — | Changing the format resets `Source label` to that format's default and changes the textarea placeholder and the file `accept` list. The backend also accepts `stix2`, which the UI does not offer. |
-| `Source label` (`#feed-source`) | Text, placeholder `e.g. abuse.ch-malwarebazaar` | Per-format default: `abuse.ch-malwarebazaar`, `abuse.ch-threatfox`, `local-yara-bundle`, `osv-offline-bundle` | If empty, the UI sends the format default | Sent as `source`. |
-| `Load from file` | Ghost button opening a picker. `accept` is `.txt,.csv` (MalwareBazaar), `.json,.txt` (ThreatFox), `.yar,.yara,.txt` (YARA) or `.json` (OSV). | — | Read failure: toast `Failed to read selected feed file` | Reads the file as text into `Feed payload`. If `Source label` is empty, it is set to the file name. Toast: `Loaded "{name}" ({size}) into feed importer`. |
-| `Feed payload` (`#feed-content`) | Textarea, 6 rows, with a format-specific placeholder | Empty | Must not be blank, otherwise toast `Paste feed content or upload a feed file before importing.` | Sent as `content` (but see the problem below). |
-| `Import feed` | Submit button. Reads `Importing...` while running. | — | — | `POST /api/v4/feeds/import` (`AdminUser`), JSON body `{ kind, source, content }`. **The backend's `FeedImportRequest` requires a field named `data` and has no `content` alias** (`gatekeeper.rs:1040`), so this request fails deserialisation before the handler runs. The JSON extractor rejects it with a non-envelope 422 response, which `apiRequest` reports as `HTTP 422 Unprocessable Entity` (this status text was not checked at runtime). The success path, which would show toast `Imported {n} indicator(s) from "{source}" ({skipped} skipped)` and the summary, cannot be reached from the console as written. API clients that send `data` work. |
+| `Feed format` (`#feed-kind`) | Select (admin only) | `MalwareBazaar SHA-256` (`malware_bazaar_sha256`, default), `ThreatFox IOC JSON` (`threat_fox_ioc`), `YARA Ruleset Bundle` (`yara_ruleset`), `OSV Advisory Bundle` (`osv_advisory_bundle`), `STIX 2.1 Bundle` (`stix2`) | — | Changing the format resets `Source label` to that format's default and changes the textarea placeholder and the file `accept` list. |
+| `Source label` (`#feed-source`) | Text, placeholder `e.g. abuse.ch-malwarebazaar` | Per-format default: `abuse.ch-malwarebazaar`, `abuse.ch-threatfox`, `local-yara-bundle`, `osv-offline-bundle`, `stix2_bundle` | If empty, the UI sends the format default | Sent as `source`. |
+| `Load from file` | Ghost button opening a picker. `accept` is `.txt,.csv` (MalwareBazaar), `.json,.txt` (ThreatFox), `.yar,.yara,.txt` (YARA) or `.json` (OSV and STIX). | — | Read failure: toast `Failed to read selected feed file` | Reads the file as text into `Feed payload`. If `Source label` is empty, it is set to the file name. Toast: `Loaded "{name}" ({size}) into feed importer`. |
+| `Feed payload` (`#feed-content`) | Textarea, 6 rows, with a format-specific placeholder | Empty | Must not be blank, otherwise toast `Paste feed content or upload a feed file before importing.` | Sent as `data`. |
+| `Import feed` | Submit button. Reads `Importing...` while running. | — | — | `POST /api/v4/feeds/import` (`AdminUser`), JSON body `{ kind, source, data }`. Success: toast `Imported {n} indicator(s) from "{source}" ({skipped} skipped)` and the import summary. Failure: red error box and error toast with the server message. The server also accepts `content` as an alias for `data`. |
 | `Indicator type` | Segmented buttons, shown in upper case | `IP` (`ip`), `DOMAIN` (`domain`), `URL` (`url`), `HASH` (`hash`, default) | — | `ioc_type`. Changes the placeholder: `198.51.100.42`, `malicious.example.invalid`, `https://example.invalid/payload.bin`, or `44d88612fea8a8f36de82e1278abb02f (MD5 / SHA-1 / SHA-256)`. |
 | `TLP classification` (`#ioc-tlp`) | Select with a colour dot | `TLP:CLEAR` (default), `TLP:GREEN`, `TLP:AMBER`, `TLP:RED` | — | `classification`. `TLP:RED` shows the red guardrail banner. |
 | `Indicator value` (`#ioc-value`) | Text (monospace) | Empty | Blank: toast `Enter an IP, domain, URL, or file hash to look up.` Server rules are listed below the table. | `value`, trimmed. |
@@ -431,13 +431,13 @@ Server-side IOC validation, in `validate_and_normalize_ioc`:
 3. Optionally change `Source label`.
 4. Paste the feed into `Feed payload`, or click `Load from file` (toast `Loaded "{name}" ({size}) into feed importer`).
 5. Click `Import feed`.
-6. **Expected result per the backend** (reachable only through the API with a `data` field):
+6. On success, the toast and import summary appear:
    - MalwareBazaar, ThreatFox and STIX 2 entries are merged into the local badlist;
    - YARA rules are merged into the signature store;
    - OSV bundles are only validated. Import counts are reported, and the bundle must be placed at `GANTRY_OSV_BUNDLE_PATH` to persist.
 
    Up to 5,000 entries are imported by default (`max_entries` is clamped to 1–10,000; the UI cannot set it). Up to 50 error lines are kept. Re-imports keep existing disabled or expiry state, the higher classification, and signature status and statistics.
-7. **Actual console behaviour:** the request body uses `content`, not `data`, so the server rejects it before the handler runs. The red error box and an error toast show the failure (see [Threat feeds tab](#threat-feeds-tab-1) controls). Other failure paths, when the request is well formed:
+7. Failure paths (shown in the red error box and an error toast):
    - Blank payload (client side): toast `Paste feed content or upload a feed file before importing.`
    - Not an admin: 403 `Administrator privileges required`.
    - Empty `data` (server side): 400 `Threat feed 'data' payload cannot be empty`.
@@ -513,6 +513,6 @@ Server-side IOC validation, in `validate_and_normalize_ioc`:
 | PUT / DELETE | `/api/v4/dlp/policy/{name}` | `AdminUser` | Not used by this page |
 | POST | `/api/v4/dlp/scan` | `AuthUser` | `Scan & redact` / `Scan content` |
 | POST | `/api/v4/sbom/assess` | `AuthUser` | `Assess SBOM & CVEs` |
-| POST | `/api/v4/feeds/import` | `AdminUser` | `Import feed` (expects `data`, not `content`) |
+| POST | `/api/v4/feeds/import` | `AdminUser` | `Import feed` (payload in `data`; `content` accepted as an alias) |
 | GET | `/api/v4/intel/metadefender/status` | `CallerAuth` | MetaDefender panel, `Check` |
 | POST | `/api/v4/intel/ioc` | `AuthUser` | `Check reputation` |

@@ -17,7 +17,7 @@ Who can do what:
 | View the page, results, hex, strings, downloads, CDR preview, ontology | Any signed-in user whose classification clearance covers the submission/file | `AuthUser` + `ensure_accessible_or_not_found` — uncleared users get `404 "Submission '<sid>' not found"` / `"File '<sha256>' not found"` rather than 403 (`routes/submission.rs:65-82`, `routes/file.rs:427-440`) |
 | **Resubmit** | Any signed-in user cleared for the submission | `CallerAuth` (`routes/submission.rs:141-163`). Non-admins have privileged parameters (`service_spec`, `ignore_size`) stripped (`gantry-core/src/ingester.rs:758-761`) |
 | **Delete** | Administrators, or the original submitter | `"Only administrators or the submission owner may delete a submission"` (403) otherwise (`routes/submission.rs:179-183`) |
-| **Badlist** / **Safelist** quick add | Administrators only | `AdminUser` on `POST /api/v4/badlist` and `/api/v4/safelist`; non-admins receive `"Administrator privileges required"` (`crates/gantry-server/src/auth.rs:303-306`). The buttons are shown to every user. |
+| **Badlist** / **Safelist** quick add | Administrators only | `AdminUser` on `POST /api/v4/badlist` and `/api/v4/safelist`; non-admins receive `"Administrator privileges required"` (`crates/gantry-server/src/auth.rs:303-306`). The buttons are shown only to administrators. |
 
 When authenticated with an API key rather than a session, admin-only endpoints also require the `E` (or `C`) ACL.
 
@@ -78,7 +78,7 @@ When no file is selected: "Select a file in the File Tree to inspect analysis re
 | Verdict badge | Badge for the **sum** of all service scores for the selected file (`FileInspector.tsx:366`). This can differ from the file's score pill in the tree. |
 | File type | e.g. `document/pdf`. |
 | Magic | libmagic description, when available. |
-| Download and action buttons | **Raw**, **ZIP**, **CaRT**, **CDR Disarm**, **Badlist**, **Safelist** (see the controls reference). |
+| Download and action buttons | **Raw**, **ZIP**, **CaRT**, **CDR Disarm**, **Badlist**, **Safelist** (the last two for administrators only; see the controls reference). |
 
 #### Hash and entropy ledger
 
@@ -150,8 +150,8 @@ If no results exist for the file: "No service results recorded for this file yet
 | **ZIP** | Link | Tooltip "Download password-protected ZIP (password: infected)" | As **Raw** | `encoding=zip`; ZIP encrypted with ZipCrypto, password `infected`. |
 | **CaRT** | Link | Tooltip "Download CaRT neutered malware container" | As **Raw** | `encoding=cart`; CaRT v1 container (`<name>.cart`). |
 | **CDR Disarm** | Button → modal | Tooltip "Preview Content Disarm & Reconstruction (CDR) report and download clean copy" | Toast and in-modal error, fallback "Failed to analyze file for CDR disarmament" | `GET /api/v4/file/disarm/{sha256}/info/?name=<file name>`. Runs the file through the **default** CDR policy (`routes/file.rs:762-766`); see the CDR modal below. |
-| **Badlist** | Button → modal | — | See the list modal | Opens **Add File to Badlist**. |
-| **Safelist** | Button → modal | — | See the list modal | Opens **Add File to Safelist**. |
+| **Badlist** | Button → modal (administrators only) | — | See the list modal | Opens **Add File to Badlist**. |
+| **Safelist** | Button → modal (administrators only) | — | See the list modal | Opens **Add File to Safelist**. |
 | Hash copy buttons | Icon buttons | — | — | Copy SHA256, SHA1, MD5 or SSDEEP. |
 
 ### Badlist / Safelist modal
@@ -166,7 +166,7 @@ Explanatory text:
 | --- | --- | --- | --- | --- |
 | **Analyst Reason** | Text input | Empty; placeholder "e.g. Confirmed Emotet loader / Verified signed vendor binary" | Optional. If blank, the reason sent is `Added from file inspector (<file name or first 12 SHA-256 characters>)` | Sent as `sources[0].reason[0]`. |
 | **Cancel** | Button | — | — | Closes the modal. The reason text is kept for the next time the modal opens. |
-| **Confirm badlist** / **Confirm safelist** | Button (shows **Saving…**) | — | 403 "Administrator privileges required" for non-admins; 400 errors from list validation, e.g. "Too many sources in request (maximum …)". Toast fallback "Failed to add to <badlist/safelist>" | `POST /api/v4/badlist/` or `/api/v4/safelist/` with `{entry_type: "file", type: "file", hashes: {sha256, sha1, md5, ssdeep}, sources: [{name: "analyst", type: "user", reason: [...]}], enabled: true}` (`FileInspector.tsx:317-336`). The server replaces the source name `analyst` with the caller's username (`routes/lists.rs`). Success toast "Added <first 12 chars>… to <badlist/safelist>"; the modal closes and the reason is cleared. |
+| **Confirm badlist** / **Confirm safelist** | Button (shows **Saving…**) | — | 403 "Administrator privileges required" if your admin rights were removed after the page loaded; 400 errors from list validation, e.g. "Too many sources in request (maximum …)". Toast fallback "Failed to add to <badlist/safelist>" | `POST /api/v4/badlist/` or `/api/v4/safelist/` with `{entry_type: "file", type: "file", hashes: {sha256, sha1, md5, ssdeep}, sources: [{name: "analyst", type: "user", reason: [...]}], enabled: true}` (`FileInspector.tsx:317-336`). The server replaces the source name `analyst` with the caller's username (`routes/lists.rs`). Success toast "Added <first 12 chars>… to <badlist/safelist>"; the modal closes and the reason is cleared. |
 
 ### CDR modal
 
@@ -281,7 +281,7 @@ The page always applies the policy named `default` (or the built-in default pres
 2. Optionally enter an **Analyst Reason**.
 3. Click **Confirm badlist** / **Confirm safelist**.
    - Success: toast "Added <sha prefix>… to badlist" (or safelist); the entry is enabled immediately with the file's SHA-256, SHA-1, MD5 and SSDEEP.
-   - Failure: non-admins get the toast "Administrator privileges required"; validation errors are shown as a toast.
+   - Failure: validation errors are shown as a toast. (Non-admins do not see the buttons.)
 
 ### Resubmit
 
@@ -309,7 +309,7 @@ The page always applies the policy named `default` (or the built-in default pres
 | --- | --- |
 | Loading | Spinner with "Loading submission <sid>…" |
 | Error / not found | Red panel with the error text (e.g. `Submission '<sid>' not found`), or "Submission not found" if the response was empty, plus **Back to submissions**. |
-| Permission denied | No separate state. Uncleared users see the not-found panel (the server returns 404 to avoid revealing that the submission exists). Admin-only actions (**Badlist**, **Safelist**) and owner-only **Delete** fail with a toast. |
+| Permission denied | No separate state. Uncleared users see the not-found panel (the server returns 404 to avoid revealing that the submission exists). Admin-only **Badlist** and **Safelist** are hidden from non-admins; owner-only **Delete** fails with a toast. |
 | Analysing | **Analyzing** badge, `WS …` indicator, pulsing bar, 3-second polling. |
 | No detections | The **Detection summary** section is hidden. |
 | No file selected | "Select a file in the File Tree to inspect analysis results, hex bytes, and strings." |

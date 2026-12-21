@@ -617,7 +617,7 @@ curl -sS -b jar.txt -X POST "$GANTRY/api/v4/auth/logout"
 
 | Name | Type | Required | Default | Notes |
 |---|---|---|---|---|
-| `name` | string | yes | — | Trimmed. 1–128 bytes, no control characters. Minting a key with the name of an existing key **replaces** that key. |
+| `name` | string | yes | — | Trimmed. 1–128 bytes, no control characters. A name already used by one of your keys is rejected with 409; the existing key is unchanged. |
 | `acl` | string[] | no | `["R","W"]` | Each entry is trimmed and upper-cased, and must be `R`, `W`, `E` or `C`. Duplicates are removed. An empty or missing list gives the default. |
 
 **Privilege rules:**
@@ -635,6 +635,7 @@ curl -sS -b jar.txt -X POST "$GANTRY/api/v4/auth/logout"
 | 400 | `API key name must be at most 128 bytes without control characters` |
 | 400 | `Invalid API key ACL '<entry>'; expected one of: R, W, E, C` |
 | 401 | `Account is no longer active` (user was deleted or deactivated concurrently) |
+| 409 | `An API key named '<name>' already exists; delete it first or choose another name` |
 | 403 | `Administrator privileges with extended ('E') ACL are required to mint E/C API keys` |
 | 403 | `API key lacks required '<acl>' ACL to mint a key with that permission` |
 
@@ -763,6 +764,7 @@ The password hash is never serialised.
 | `is_active` | bool | No | `true` | Administrator only |
 | `groups` | string[] | No | `["USERS"]` | Administrator only |
 | `settings` | `UserSettings` | No | Defaults, with `classification` set to the user's clearance | Replaces the whole settings object. `ttl` is clamped. |
+| `create_only` | bool | No | `false` | When `true`, the request only creates: if the username already exists it fails with 409 `User '{u}' already exists` and nothing is changed. The console's Create user form sets it. |
 
 On update, administrator-only fields sent by a non-administrator are silently ignored.
 
@@ -787,6 +789,7 @@ On update, administrator-only fields sent by a non-administrator are silently ig
   - 401 `User account is disabled`
   - 409 `Account credentials changed concurrently; please re-authenticate and retry`
 - Create:
+  - 409 `User '{u}' already exists` (with `create_only: true`, or when another request created the same username first; the insert is atomic)
   - 409 `Username '{u}' was previously deleted and cannot be reused` (case-insensitive tombstone check)
   - 400 `Password is required when creating a new user`
 - Other:
@@ -798,10 +801,10 @@ On update, administrator-only fields sent by a non-administrator are silently ig
 - **Password verification limits.** Attempts are limited to 15 per 300 s per `pwchange:{lower-case username}`. The counter is cleared after a correct password. Argon2id work is gated by a non-blocking semaphore.
 - **`--no-auth`.** Skips `current_password` verification.
 - **ISM password policy.** When `GANTRY_ISM_PASSWORD_POLICY` is on, a passphrase of 14 or more characters is accepted. A password of 10–13 characters needs 3 of 4 character classes.
-- **Credential revocation.** The update runs in one IMMEDIATE transaction. If the account is deactivated, the password changes, admin is removed, any role is removed, or clearance is lowered, then the stored API keys are cleared. After commit, the following also happen: all API keys are revoked; **all sessions are deleted, including the caller's own**; shares created by the user are revoked; and the user's enabled workflows are disabled. All of these happen whenever any of those conditions is true, including a password change alone (see [Appendix B](#appendix-b-discrepancies-found-in-the-code-and-existing-docs)).
+- **Credential revocation.** The update runs in one IMMEDIATE transaction. If the account is deactivated, the password changes, admin is removed, any role is removed, or clearance is lowered, then the stored API keys are cleared. After commit, the following also happen: all API keys are revoked; all of the user's sessions are deleted, **except the caller's own session cookie when a user updates their own active account with a session** (so a self-service password change keeps you signed in); shares created by the user are revoked; and the user's enabled workflows are disabled. All of these happen whenever any of those conditions is true, including a password change alone (see [Appendix B](#appendix-b-discrepancies-found-in-the-code-and-existing-docs)).
 - **Audit actions:**
   - Failed `current_password` check: `user.password_change` with outcome `failure` and detail `{reason: "invalid_current_password"}`.
-  - Successful update: `user.password_change` if the password changed, otherwise `user.update`. Detail is `{is_admin, is_active, classification, sessions_revoked, api_keys_revoked, shares_and_workflows_revoked}`.
+  - Successful update: `user.password_change` if the password changed, otherwise `user.update`. Detail is `{is_admin, is_active, classification, sessions_revoked, current_session_kept, api_keys_revoked, shares_and_workflows_revoked}`.
   - Create: `user.create` with detail `{is_admin, is_active, classification, sessions_revoked: false}`.
 - **Username matching.** The handler does not check for a case-insensitive collision with an existing live username when creating a user.
 
@@ -867,6 +870,7 @@ curl -fsS -X POST https://gantry.example/api/v4/user/jsmith \
 | `enabled` | bool | `false` |
 | `enrolled_at` | RFC 3339 \| null | `null` |
 | `recovery_codes_remaining` | usize | `0` |
+| `pending` | bool | `false` |
 
 ### Request bodies
 
@@ -896,7 +900,7 @@ curl -fsS -X POST https://gantry.example/api/v4/user/jsmith \
 **Auth:** `AuthUser`. API keys need ACL `R`.
 **Purpose:** Returns the caller's MFA enrolment status.
 **Path parameters / Query parameters / Request body:** None.
-**Response:** `api_response` = `MfaStatusResponse`. With no record, `{enabled:false, enrolled_at:null, recovery_codes_remaining:0}`. A pending (unverified) enrolment shows `enabled:false` and `recovery_codes_remaining:8`.
+**Response:** `api_response` = `MfaStatusResponse`. With no record, `{enabled:false, enrolled_at:null, recovery_codes_remaining:0, pending:false}`. A pending (unverified) enrolment shows `enabled:false`, `pending:true` and `recovery_codes_remaining:8`.
 **Errors:** Standard auth errors.
 
 #### `POST /api/v4/auth/mfa/enroll`
@@ -960,7 +964,7 @@ curl -fsS -X POST https://gantry.example/api/v4/user/jsmith \
 
 **Request body:** `MfaCodeRequest`.
 
-**Response** (no-store): `api_response` = `{enabled:false, enrolled_at:null, recovery_codes_remaining:0}`.
+**Response** (no-store): `api_response` = `{enabled:false, enrolled_at:null, recovery_codes_remaining:0, pending:false}`.
 
 **Errors**
 
@@ -4319,7 +4323,7 @@ curl -sS -X POST "https://gantry.example/api/v4/sbom/assess" \
 |---|---|---|---|---|
 | `kind` | enum | yes | — | `malware_bazaar_sha256` \| `threat_fox_ioc` \| `yara_ruleset` \| `osv_advisory_bundle` \| `stix2` |
 | `source` | string | no | `malwarebazaar` / `threatfox` / `yara_feed` / `osv_bundle` / `stix2_bundle`, by kind | Provenance source name |
-| `data` | string | yes | — | Feed text. Must not be blank. |
+| `data` | string | yes | — | Feed text. Must not be blank. `content` is accepted as an alias. |
 | `max_entries` | usize | no | 5000 | Clamped to 1..10,000 |
 
 **What each `kind` does:**

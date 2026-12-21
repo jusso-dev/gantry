@@ -305,20 +305,20 @@ export const PAGES: DocPage[] = [
         id: 'totp',
         heading: '6. Two-factor authentication (TOTP)',
         callout: {
-          tone: 'warn',
-          title: 'TOTP enrol and disable currently fail when authentication is on',
-          body: 'The Transfers page does not send the `current_password` the server requires, so Enroll TOTP MFA fails with `401 "current_password is required to start MFA enrollment"` and Confirm disable fails with `401 "current_password is required to disable MFA"`. They work only when the server runs with `--no-auth`. There is no other console page for TOTP, so with `GANTRY_REQUIRE_MFA` set, reviewers cannot meet the MFA requirement through the console.',
+          tone: 'info',
+          title: 'Your password is required',
+          body: 'With authentication on, enrolling and disabling TOTP ask for your current password, which the page sends as `current_password`. With `--no-auth` no password field is shown.',
         },
         steps: [
           {
             title: 'Open Transfers → Folders & identity',
-            body: 'The Two-factor authentication (TOTP) section is available to every user. It shows "TOTP enabled" / `Protected` or "TOTP not enrolled" / `Not enabled`, and the remaining recovery codes.',
+            body: 'The Two-factor authentication (TOTP) section is available to every user. It shows "TOTP enabled" / `Protected`, "Verification pending" (a secret was issued but not verified) or "TOTP not enrolled" / `Not enabled`, and the remaining recovery codes.',
             actionLabel: 'Open Transfers',
             actionTo: '/transfers',
           },
           {
             title: 'Click Enroll TOTP MFA',
-            body: 'On success the Base32 secret, an `otpauth://` URI (issuer `Gantry`) and 8 recovery codes appear once. Copy them now. API keys cannot enrol; an already enabled account gets `409`.',
+            body: 'Enter your current password in "Confirm your current password" and click Generate secret. On success the Base32 secret, an `otpauth://` URI (issuer `Gantry`) and 8 recovery codes appear once. Copy them now. API keys cannot enrol; an already enabled account gets `409`; a wrong password gets `401 Invalid current password`.',
           },
           {
             title: 'Verify a 6-digit code',
@@ -326,7 +326,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Disable MFA if needed',
-            body: 'Click Disable MFA, enter a current 6-digit code or a recovery code, then Confirm disable. Other sessions are signed out.',
+            body: 'Click Disable MFA, enter a current 6-digit code or a recovery code and your current password, then Confirm disable. Other sessions are signed out. For a pending (unverified) enrolment, Confirm disable cancels it without a code or password.',
           },
         ],
       },
@@ -1004,9 +1004,9 @@ export const PAGES: DocPage[] = [
         id: 'totp-controls',
         heading: 'Two-factor authentication (TOTP): controls',
         callout: {
-          tone: 'warn',
-          title: 'Enrol and disable fail when authentication is on',
-          body: 'The page posts `{}` to `/api/v4/auth/mfa/enroll` and never sends `current_password` to `/api/v4/auth/mfa/disable`. The server requires it unless Gantry runs with `--no-auth`, so both fail with `401`. This is the only console page for TOTP; with `GANTRY_REQUIRE_MFA` set, reviewers cannot meet the requirement through the console.',
+          tone: 'info',
+          title: 'Password confirmation',
+          body: 'With authentication on, the page sends your current password as `current_password` to `/api/v4/auth/mfa/enroll` and to `/api/v4/auth/mfa/disable` (when MFA is enabled). With `--no-auth` the password fields are hidden and nothing is sent.',
         },
         table: {
           headers: ['Control', 'Values / default', 'What it does'],
@@ -1015,15 +1015,22 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Status line',
-                '"TOTP enabled" + `Protected`, or "TOTP not enrolled" + `Not enabled`',
-                'Also shows `Remaining recovery codes: <n>` and `Enrolled <timestamp>` when known.',
+                '"TOTP enabled" + `Protected`, "Verification pending" + `Not enabled`, or "TOTP not enrolled" + `Not enabled`',
+                'Pending comes from `pending: true` in the status response. Also shows `Remaining recovery codes: <n>` and `Enrolled <timestamp>` when known.',
               ],
             },
             {
               cells: [
-                'Enroll TOTP MFA',
-                'Shown when MFA is not enabled',
-                '`POST /api/v4/auth/mfa/enroll`. API keys rejected; `409` if already enabled; rate-limited to 5 attempts.',
+                'Enroll TOTP MFA / Re-enroll TOTP secret',
+                'Shown when MFA is not enabled; reads Re-enroll TOTP secret while verification is pending',
+                'With authentication on, reveals the password form. With `--no-auth`, calls `POST /api/v4/auth/mfa/enroll` directly.',
+              ],
+            },
+            {
+              cells: [
+                'Confirm your current password + Generate secret',
+                'Empty password; shown only with authentication on',
+                'Blank: "Enter your current password to start MFA enrollment." `POST /api/v4/auth/mfa/enroll` with `current_password`. API keys rejected; `409` if already enabled; `401 Invalid current password`; rate-limited to 5 attempts. Cancel hides the form and clears the password.',
               ],
             },
             { cells: ['Base32 secret + Copy', 'Shown once', 'Toast "Copied Base32 TOTP secret".'] },
@@ -1043,22 +1050,29 @@ export const PAGES: DocPage[] = [
                 '`POST /api/v4/auth/mfa/verify`. Errors: `MFA enrollment has not been started for this user`, `MFA is already enabled for this account`, `Invalid TOTP verification code`, `TOTP code has already been used; wait for the next 30-second window`, `429` too many attempts.',
               ],
             },
-            { cells: ['Disable MFA', 'Shown when MFA is enabled', 'Shows the disable form.'] },
+            { cells: ['Disable MFA', 'Shown when MFA is enabled or verification is pending', 'Shows the disable form.'] },
             {
               cells: [
                 'Confirm disable MFA (enter current 6-digit code or recovery code)',
-                'Empty',
-                'Six digits are sent as `totp_code`, anything else as `recovery_code`. Blank: "Enter a current 6-digit TOTP code or recovery code to disable MFA."',
+                'Empty. Reads "Cancel pending enrollment (no code required)" while verification is pending',
+                'Six digits are sent as `totp_code`, anything else as `recovery_code`. Blank with MFA enabled: "Enter a current 6-digit TOTP code or recovery code to disable MFA."',
+              ],
+            },
+            {
+              cells: [
+                'Current password',
+                'Empty; shown only when MFA is enabled and authentication is on',
+                'Blank: "Enter your current password to disable MFA." Sent as `current_password`.',
               ],
             },
             {
               cells: [
                 'Confirm disable',
                 '—',
-                '`POST /api/v4/auth/mfa/disable`. Errors include `current_password is required to disable MFA` and `429` too many attempts.',
+                '`POST /api/v4/auth/mfa/disable`. Toast "TOTP MFA has been disabled for your account." or, for a pending enrolment, "Pending TOTP enrollment cancelled." Errors include `Invalid current password`, `Valid totp_code or recovery_code is required to disable MFA` and `429` too many attempts.',
               ],
             },
-            { cells: ['Cancel', '—', 'Hides the disable form.'] },
+            { cells: ['Cancel', '—', 'Hides the disable form and clears the password.'] },
           ],
         },
       },
@@ -1066,7 +1080,7 @@ export const PAGES: DocPage[] = [
         id: 'totp-flow',
         heading: 'Flow: enrol and disable TOTP',
         steps: [
-          { title: 'Click Enroll TOTP MFA', body: 'Success toast: "MFA secret generated. Add it to your authenticator app and verify with a 6-digit code." With authentication on this currently fails with `401 "current_password is required to start MFA enrollment"`.' },
+          { title: 'Click Enroll TOTP MFA', body: 'With authentication on, enter your current password and click Generate secret. Success toast: "MFA secret generated. Add it to your authenticator app and verify with a 6-digit code."' },
           { title: 'Save the secret and recovery codes', body: 'The 1. Save secret and recovery codes block is shown once. Add the secret to your authenticator app and store the 8 codes offline.' },
           {
             title: 'Verify and activate',
@@ -1074,11 +1088,11 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Disable later if needed',
-            body: 'Click Disable MFA, enter a current code or recovery code, click Confirm disable. Toast "TOTP MFA has been disabled for your account."; other sessions are signed out. Currently fails with authentication on (see above).',
+            body: 'Click Disable MFA, enter a current code or recovery code and your current password, click Confirm disable. Toast "TOTP MFA has been disabled for your account."; other sessions are signed out.',
           },
         ],
         paragraphs: [
-          'The verify form appears only while the enrolment material from this browser session is on screen. After a reload, a pending enrolment shows as "TOTP not enrolled" and you must enrol again.',
+          'After a reload, a pending enrolment shows "Verification pending" with the verify form, so you can still finish with your authenticator app. The secret and recovery codes are not shown again; use Re-enroll TOTP secret to issue new ones, or Disable MFA to cancel the pending enrolment.',
         ],
       },
       {
@@ -1280,8 +1294,6 @@ export const PAGES: DocPage[] = [
           body: 'Plan around these until they are fixed.',
         },
         bullets: [
-          'TOTP enrol and disable fail with authentication on (missing `current_password`).',
-          '"Verification pending" and "Re-enroll TOTP secret" never appear: a pending enrolment shows "TOTP not enrolled", and `Remaining recovery codes` can read 8 alongside "TOTP not enrolled".',
           'Editing a connector drops fields the form does not show (`mft_config`, `retention_days`, `retention_purpose`) and rewrites any kind other than `scheduled_pull` (for example `sftp`, `s3`) to `watched_folder`.',
           'No automatic connector polling was found; sweeps run only via Sweep now or the API.',
           'Editing an OIDC provider resets hidden settings: `client_secret_env` is never returned, so `$GANTRY_OIDC_CLIENT_SECRET` is shown and saved; `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `userinfo_endpoint`, `allowed_tenant_ids` and `allow_jit_provisioning` are dropped.',

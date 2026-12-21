@@ -1269,7 +1269,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 '`Badlist` / `Safelist`',
-                'Administrators only (API keys need `E` or `C`). The buttons are shown to every user; others get `Administrator privileges required`.',
+                'Administrators only (API keys need `E` or `C`). The buttons are hidden from other users.',
               ],
             },
           ],
@@ -1658,8 +1658,8 @@ export const PAGES: DocPage[] = [
         heading: 'Known issues',
         callout: {
           tone: 'warn',
-          title: 'Display limits and admin-only buttons',
-          body: 'Only the first 14 heuristics are shown in the detection summary, with no way to see more. `Badlist` and `Safelist` are shown to every user but only administrators can save. The inspector’s verdict badge sums service scores and can differ from the file’s score in the tree. The progress bar does not show real progress.',
+          title: 'Display limits',
+          body: 'Only the first 14 heuristics are shown in the detection summary, with no way to see more. `Badlist` and `Safelist` are shown only to administrators. The inspector’s verdict badge sums service scores and can differ from the file’s score in the tree. The progress bar does not show real progress.',
         },
       },
     ],

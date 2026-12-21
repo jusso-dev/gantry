@@ -56,6 +56,12 @@ export function AccountPage() {
       toast.error('Select at least one permission (R, W, E).');
       return;
     }
+    if (profile?.api_keys && Object.prototype.hasOwnProperty.call(profile.api_keys, keyName.trim())) {
+      toast.error(
+        `An API key named "${keyName.trim()}" already exists. Revoke it first or choose another name.`
+      );
+      return;
+    }
     setCreating(true);
     try {
       const res = await authApi.createApiKey(keyName.trim(), acl);
@@ -109,7 +115,10 @@ export function AccountPage() {
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      toast.success('Password updated. All other active sessions have been revoked.');
+      toast.success(
+        'Password updated. Your other sessions and all of your API keys have been revoked.'
+      );
+      void loadProfile();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to update password');
     } finally {
