@@ -80,7 +80,8 @@ pub use tip::{
 };
 pub use yara_scanner::{
     compute_signatures_fingerprint, default_signatures, evaluate_rule, parse_yara_rules,
-    CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule, YaraScannerService,
+    superseded_builtin_signature_bodies, CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule,
+    YaraScannerService,
 };
 
 /// Instantiate all 17 built-in pure-Rust Gantry analysis services in pipeline stage order.
@@ -2243,5 +2244,116 @@ trailer\n\
             .unwrap();
         assert!(!clean_png.windows(4).any(|w| w == b"tEXt"));
         assert!(!clean_png.windows(11).any(|w| w == b"PNG_TRAILER"));
+    }
+
+    /// Benign multi-page document: internal page links, document metadata and a
+    /// high-entropy image stream - the shape of the GRiCk client playbook that was
+    /// scored `highly_malicious` by stacked CHAR-1 + CDR-2 heuristics.
+    fn benign_linked_pdf_with_image() -> Vec<u8> {
+        use lopdf::dictionary;
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        // Noisy pixels make a real, high-entropy JPEG so CDR decodes it and goes on to
+        // sanitise the document's links instead of rejecting the image.
+        let mut img = image::RgbImage::new(128, 128);
+        let mut x: u32 = 0x1234_5678;
+        for px in img.pixels_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *px = image::Rgb([(x >> 24) as u8, (x >> 16) as u8, (x >> 8) as u8]);
+        }
+        let mut noise = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut noise, image::ImageFormat::Jpeg).unwrap();
+        let noise = noise.into_inner();
+        let image = doc.add_object(lopdf::Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 128, "Height" => 128,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode",
+            },
+            noise,
+        ));
+        let mut kids = Vec::new();
+        let mut page_ids = Vec::new();
+        for _ in 0..2 {
+            let content = doc.add_object(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"q 128 0 0 128 0 0 cm /Im0 Do Q".to_vec(),
+            ));
+            let id = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => image } },
+            });
+            kids.push(id.into());
+            page_ids.push(id);
+        }
+        let link = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Link",
+            "Rect" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+            "Dest" => vec![page_ids[1].into(), "Fit".into()],
+        });
+        if let Ok(lopdf::Object::Dictionary(p)) = doc.get_object_mut(page_ids[0]) {
+            p.set("Annots", vec![link.into()]);
+        }
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => kids, "Count" => 2,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        let info = doc.add_object(dictionary! {
+            "Title" => lopdf::Object::string_literal("Client Demo Playbook"),
+            "Producer" => lopdf::Object::string_literal("Typst 0.13"),
+        });
+        doc.trailer.set("Root", catalog);
+        doc.trailer.set("Info", info);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn benign_image_pdf_is_not_scored_by_entropy_or_cdr_hygiene() {
+        let pdf = benign_linked_pdf_with_image();
+        let req = make_request(
+            "GRiCk-Client-Demo-Playbook.pdf",
+            pdf,
+            Arc::new(NoopListLookup),
+            Arc::new(DefaultSignatureProvider),
+            false,
+        );
+        assert_eq!(req.file_info.file_type, "document/pdf");
+
+        let ch = CharacterizeService::new().execute(&req).await.unwrap();
+        assert_eq!(ch.total_score(), 0, "CHAR-1 must not fire on PDFs");
+
+        let cdr = CdrSanitizerService::new().execute(&req).await.unwrap();
+        // The rebuild must succeed (supplementary clean PDF) and must have processed the
+        // internal link, so a rejected document cannot satisfy the zero-score assertion.
+        assert_eq!(
+            cdr.extracted.len(),
+            1,
+            "expected a sanitised supplementary PDF"
+        );
+        assert!(cdr.extracted[0].is_supplementary);
+        let report = disarm_bytes(&benign_linked_pdf_with_image(), "document/pdf", "p.pdf");
+        assert!(
+            report.disarmed_items.iter().any(|i| i.code == "PDF-GOTO"),
+            "fixture must exercise internal-link sanitisation: {:?}",
+            report.disarmed_items
+        );
+        let heur: Vec<_> = cdr
+            .sections
+            .iter()
+            .filter_map(|s| s.heuristic.as_ref().map(|h| h.heur_id.clone()))
+            .collect();
+        assert_eq!(cdr.total_score(), 0, "unexpected CDR heuristics {heur:?}");
+        // The sanitization table still records what was rebuilt.
+        assert!(cdr
+            .sections
+            .iter()
+            .any(|s| s.title_text.starts_with("CDR Sanitization Report")));
     }
 }

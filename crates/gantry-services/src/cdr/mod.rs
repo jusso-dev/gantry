@@ -2010,7 +2010,16 @@ impl GantryService for CdrSanitizerService {
         let mut cdr2_sigs: BTreeMap<String, u32> = BTreeMap::new();
         let mut cdr3_sigs: BTreeMap<String, u32> = BTreeMap::new();
 
+        // Issue items record blocked/high-risk content; only remedies and sanitisations of
+        // routine document hygiene are exempt from scoring below.
+        let issue_ptrs: std::collections::HashSet<*const CdrReportItem> = analysis
+            .issue_items
+            .iter()
+            .map(|i| i as *const CdrReportItem)
+            .collect();
+
         for item in &all_items {
+            let is_issue = issue_ptrs.contains(&(*item as *const CdrReportItem));
             match item.code.as_str() {
                 "OOXML-VBA"
                 | "OOXML-XLM"
@@ -2063,11 +2072,6 @@ impl GantryService for CdrSanitizerService {
                 | "PDF-ACTION"
                 | "PDF-POLYGLOT"
                 | "PDF-URI"
-                | "PDF-GOTO"
-                | "PDF-META"
-                | "PDF-SIG"
-                | "PDF-IMAGE"
-                | "PDF-PRUNE"
                 | "PDF-REPAIR"
                 | "HTML-IFRAME"
                 | "HTML-OBJECT"
@@ -2086,6 +2090,14 @@ impl GantryService for CdrSanitizerService {
                 }
                 "PDF-JS" | "PDF-HEXNAME" | "HTML-SCRIPT" | "HTML-EVENT" | "HTML-URI" => {
                     *cdr3_sigs.entry(item.code.clone()).or_insert(0) += 1;
+                }
+                // Normal document hygiene: internal page links, document metadata, signatures,
+                // embedded images and unreachable objects pruned during rebuild. Still listed in
+                // the sanitization table, but present in nearly every benign PDF, so not scored
+                // unless recorded as a blocked issue (e.g. a JBIG2/JPX/Crypt image).
+                "PDF-GOTO" | "PDF-META" | "PDF-SIG" | "PDF-IMAGE" | "PDF-PRUNE" if !is_issue => {}
+                "PDF-GOTO" | "PDF-META" | "PDF-SIG" | "PDF-IMAGE" | "PDF-PRUNE" => {
+                    *cdr2_sigs.entry(item.code.clone()).or_insert(0) += 1;
                 }
                 _ => {
                     *cdr1_sigs.entry(item.code.clone()).or_insert(0) += 1;
