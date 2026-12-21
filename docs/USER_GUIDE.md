@@ -49,16 +49,16 @@ If you are opening Gantry for the first time, start here. Pick what you are tryi
 
 We strongly recommend turning on TOTP 2FA — especially if you approve quarantined transfers or handle sensitive files.
 
-> **Known issue:** when Gantry runs with authentication enabled (the normal case), **Enroll TOTP MFA** currently fails with the error `current_password is required to start MFA enrollment`, because the page does not send your current password. Ask your administrator to enrol you through the API until this is fixed. The steps below describe the intended flow.
-
 1. In the left sidebar, go to **Sanitize & transfer → Transfers** (`/transfers`).
 2. Click the **Folders & identity** tab at the top.
-3. In the **Two-factor authentication (TOTP)** panel, click **Enroll TOTP MFA**.
+3. In the **Two-factor authentication (TOTP)** panel, click **Enroll TOTP MFA**, enter your current password under **Confirm your current password**, and click **Generate secret**.
 4. Under **1. Save secret and recovery codes**:
    - Add the **Base32 secret** (click **Copy**) or **Provisioning URI** (`otpauth://...`, click **Copy URI**) into your authenticator app.
    - **Important:** Click **Copy all codes** and save the **8 single-use recovery codes** offline (in a password manager or printed in a locked safe). **They are shown only once.** If you lose your authenticator device and do not have a recovery code, an administrator will need to reset your MFA (this is done through the API; there is no button for it in the console).
 5. Under **2. Verify 6-digit authenticator code**, enter the 6-digit code now showing in your authenticator app and click **Verify & activate**.
 6. Your status will update to **TOTP enabled** · **Protected**, and Gantry will show how many recovery codes remain.
+
+If you reload the page before verifying, the panel shows **Verification pending** and still lets you enter a code. To turn MFA off later, click **Disable MFA** and enter a current code (or a recovery code) and your current password.
 
 ### 1.3 Account Settings, Theme, Password & API Keys
 
@@ -70,10 +70,10 @@ Go to **System → Account** (`/account`), or click your name in the top-right c
   - Click the **sun / moon icon** in the top-right bar from any page in Gantry.
 - **Changing your password**:
   1. In the **Change password** panel, enter your **Current Password**, **New Password** (minimum 8 characters), and **Confirm New Password**.
-  2. Click **Update password**. Despite the on-screen message, Gantry revokes **all** your sessions, including the one you are using, and **all** your API keys (it also revokes external shares you created and disables workflows you created). Reload the page, sign in with the new password, and create new API keys if you need them.
+  2. Click **Update password**. You stay signed in on this browser, but Gantry signs out your other sessions and revokes **all** your API keys (it also revokes external shares you created and disables workflows you created). Create new API keys if you need them.
 - **Creating an API key** (for CLI tools, CI/CD pipelines, or MCP clients):
   1. In the **API keys** panel, enter a descriptive **Key Name** (for example `ci_scanner` or `mcp_agent_key`).
-  2. Toggle the **ACL Permissions** the key needs (`R` and `W` are on by default). Use a name that is not already in the table: reusing a name silently replaces the old key.
+  2. Toggle the **ACL Permissions** the key needs (`R` and `W` are on by default). Use a name that is not already in the table: a name in use is refused, so revoke the old key first if you want to reuse it.
      - **R** — Read (view submissions, alerts, reports)
      - **W** — Write (submit files, clean files, update alerts)
      - **E** — Extended: allows every request type (read and write) and, for administrators only, admin endpoints. Only administrators can create keys with `E`.
@@ -187,7 +187,7 @@ A file's score is the sum of every heuristic that fired on it, and the submissio
      - **ZIP** — Download inside a password-protected ZIP (password: `infected`) for safe transport.
      - **CaRT** — Download as a neutered `.cart` malware container that cannot accidentally execute.
      - **CDR Disarm** — Preview a CDR report and download a cleaned copy right from the investigation.
-     - **Badlist** / **Safelist** — *(Administrators only; other users see the buttons but get `Administrator privileges required`.)* Click either button, type a short reason, and save to add the file's hashes to Gantry's **Badlist** (always flag as malicious in future scans) or **Safelist** (mark as trusted/benign).
+     - **Badlist** / **Safelist** — *(Administrators only; other users do not see these buttons.)* Click either button, type a short reason, and save to add the file's hashes to Gantry's **Badlist** (always flag as malicious in future scans) or **Safelist** (mark as trusted/benign).
    - **Four inspection tabs**:
      - **Analysis Results**: Collapsible cards for each service (sorted highest score first), including any **Extracted Files** (click a filename to jump straight to it) and **Supplementary Artifacts** you can download.
      - **Hex Viewer**: Inspect raw hexadecimal bytes and ASCII side-by-side in 2 KB chunks using **Previous 2 KB** and **Next 2 KB**.
@@ -278,7 +278,7 @@ Use the **SBOM & CVEs** tab to inspect third-party software packages, archives, 
      > **Privacy guarantee:** When **TLP:RED** is selected, Gantry makes no external query at all and returns `Blocked Tlp` straight away. In this case it does **not** check your local badlist either, so to look up a TLP:RED indicator locally use **Search** instead.
    - Paste the indicator into **Indicator value** and click **Check reputation**.
    - Review the verdict, provider, detection ratio, and threat categories.
-3. *(Administrators only)* The **Threat feed importer** on the bottom-left is meant to load offline MalwareBazaar, ThreatFox, YARA, and OSV bundles into Gantry's local datastore. **Known issue:** its **Import feed** button currently fails with `HTTP 422 Unprocessable Entity`; administrators should import feeds through the API (see the [Administrator Guide](ADMIN_GUIDE.md)).
+3. *(Administrators only)* The **Threat feed importer** on the bottom-left loads offline MalwareBazaar, ThreatFox, YARA, OSV and STIX 2.1 bundles into Gantry's local datastore. Choose a **Feed format**, paste the feed or click **Load from file**, then click **Import feed**; an import summary shows what was imported and skipped.
 
 ---
 

@@ -49,13 +49,7 @@ Exact routes for every page are listed in [Navigation and app shell](console/nav
 
 Writing every flow from the code surfaced behaviour that contradicts the console labels or the guides. Each reference page notes the issues for its area. The most significant are tracked here so they can be fixed in code:
 
-- **Threat feed import fails from the console:** Gatekeeper sends the feed as `content`, but the API requires `data` (`GatekeeperPage.tsx` vs `routes/gatekeeper.rs`).
-- **TOTP enrol and disable fail from the Transfers page when authentication is on:** the page does not send the required `current_password`.
-- **Changing your password signs you out everywhere:** it revokes all your sessions, including the current one, and all your API keys, although the message says only other sessions are revoked.
-- **Creating a user or API key with an existing name silently replaces it.**
-- **The shipped `docker-compose.yml` refuses to start on a fresh volume**, because it defaults the admin password to `gantry-admin` while binding `0.0.0.0`. Its health check also calls `curl`, which the runtime image does not contain.
 - **`GANTRY_ADMIN_PASSWORD` has no `gantry-admin` default in current code:** if unset on a loopback bind, a random password is written to `bootstrap-admin-password.txt` in the data directory; on any other bind Gantry refuses to start. Older text describing a `gantry-admin` default is out of date.
-- **Admin-only controls are shown to non-admin users** on Services, Signatures, Workflows and Badlist/Safelist; they fail with `Administrator privileges required`.
 - **SSO cannot be started from the browser:** the sign-in page has no SSO button, and the authorise endpoint returns JSON instead of redirecting.
 
 See each page for the full list and source references.

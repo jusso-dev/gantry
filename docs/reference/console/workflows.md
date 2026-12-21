@@ -7,7 +7,7 @@
 A workflow is a saved Lucene query over **alerts**, together with actions to apply to every alert it matches: add labels, set priority, set status. Enabled workflows run automatically against each new alert. They can also be run **retroactively** against existing alerts.
 
 - Viewing (`GET /api/v4/workflow/`): any signed-in user. Only workflows the user is cleared for are listed.
-- Create, edit, delete, **Run retroactively**: administrators only (`AdminUser`). With an API key, the key also needs the `E` (or `C`) ACL. A non-admin who clicks these buttons gets the toast `Administrator privileges required`; the buttons are not hidden.
+- Create, edit, delete, **Run retroactively**: administrators only (`AdminUser`). With an API key, the key also needs the `E` (or `C`) ACL. Non-admins do not see **Create workflow** or the **Controls** column.
 
 ## Layout
 
@@ -24,7 +24,7 @@ Title **Alert triage workflows**, subtitle "Automated alert labeling, priority, 
 | **State** | **Active** (enabled) or **Paused** (disabled) |
 | **Hits** | `hit_count`: how many times the workflow has changed an alert |
 | **Last seen** | Relative time of the last change it made |
-| **Controls** | **Run retroactively** (shows **Running…** while running), edit (pencil, tooltip `Edit workflow`), delete (bin, tooltip `Delete workflow`) |
+| **Controls** (administrators only) | **Run retroactively** (shows **Running…** while running), edit (pencil, tooltip `Edit workflow`), delete (bin, tooltip `Delete workflow`) |
 
 Order is the server default, `last_edit DESC`, up to 100 rows. There is no filter, sort or paging.
 
@@ -51,10 +51,10 @@ Title **Delete Triage Workflow**, message "Permanently delete workflow `<name>`?
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
 | **Refresh** | button | — | Failure: toast `Failed to load workflows` or the server message | `GET /api/v4/workflow/` |
-| **Create workflow** | button | — | — | Opens the dialog with defaults (below). |
-| **Run retroactively** | button | — | Non-admin: `Administrator privileges required`. Invalid workflow classification: `workflow '<id>' has missing or invalid classification '<c>'`. | `POST /api/v4/workflow/<id>/run/` |
-| Edit (pencil) | icon button | — | — | Opens the dialog with the workflow's values. |
-| Delete (bin) | icon button | — | — | Opens the delete dialog. |
+| **Create workflow** | button (administrators only) | — | — | Opens the dialog with defaults (below). |
+| **Run retroactively** | button (administrators only) | — | Admin rights removed after the page loaded: `Administrator privileges required`. Invalid workflow classification: `workflow '<id>' has missing or invalid classification '<c>'`. | `POST /api/v4/workflow/<id>/run/` |
+| Edit (pencil) | icon button (administrators only) | — | — | Opens the dialog with the workflow's values. |
+| Delete (bin) | icon button (administrators only) | — | — | Opens the delete dialog. |
 
 ### Create / Edit dialog
 
@@ -66,7 +66,7 @@ Title **Delete Triage Workflow**, message "Permanently delete workflow `<name>`?
 | **Set Priority** | select | Create: `HIGH`. Options: **No change** (`""`), `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` | — | `priority`. **No change** sends `null`. |
 | **Set Status** | select | Create: `MALICIOUS`. Options: **No change** (`""`), `ASSESS`, `TRIAGED`, `MALICIOUS`, `NON-MALICIOUS` | — | `status`. **No change** sends `null`. |
 | **Workflow enabled for incoming alerts** | checkbox | ticked | — | `enabled` |
-| **Save workflow** | button | — | Non-admin: `Administrator privileges required`. Create with an existing ID: `Workflow '<id>' already exists` (the page never sends an ID). | Create: `POST /api/v4/workflow/`; the server assigns `wf-<uuid>` and records you as creator. Edit: `PUT /api/v4/workflow/<id>/`. |
+| **Save workflow** | button | — | Admin rights removed after the page loaded: `Administrator privileges required`. Create with an existing ID: `Workflow '<id>' already exists` (the page never sends an ID). | Create: `POST /api/v4/workflow/`; the server assigns `wf-<uuid>` and records you as creator. Edit: `PUT /api/v4/workflow/<id>/`. |
 | **Cancel** | button | — | — | Closes without saving. |
 
 Create defaults: a new workflow pre-fills `score:>=500`, label `TRIAGED`, priority `HIGH`, status `MALICIOUS`. **Saved unchanged, it marks every alert scoring 500 or more as malicious.** Review these values before saving.
@@ -104,13 +104,13 @@ From `crates/gantry-core/src/workflow.rs`:
    - Success: toast `Created workflow "<name>"`; the dialog closes and the table reloads. From now on it applies to new alerts.
    - Missing name or query: toast "Workflow name and query are required."
    - Bad query: toast with the parser message.
-   - Not an admin: toast `Administrator privileges required`.
+   - Admin rights removed after the page loaded: toast `Administrator privileges required`.
 
 ### Apply a workflow to existing alerts
 
 1. Click **Run retroactively** on the row.
    - Success: toast `Workflow "<name>" ran retroactively: <matched> matched, <updated> updated`, and the table reloads. *matched* is alerts matching the query; *updated* is those actually changed.
-   - Not an admin: toast `Administrator privileges required`.
+   - Admin rights removed after the page loaded: toast `Administrator privileges required`.
    - This runs even if the workflow is **Paused**.
 
 ### Edit a workflow
@@ -131,7 +131,7 @@ From `crates/gantry-core/src/workflow.rs`:
 1. Click the bin icon.
 2. Click **Delete workflow**.
    - Success: toast `Deleted workflow "<name>"`. Changes it already made to alerts are kept.
-   - Not an admin: toast `Administrator privileges required`.
+   - Admin rights removed after the page loaded: toast `Administrator privileges required`.
 
 ## States
 
@@ -140,7 +140,7 @@ From `crates/gantry-core/src/workflow.rs`:
 | Loading | **Refresh** icon spins |
 | Empty | "No triage workflows configured." |
 | Error | Toast with the message, or `Failed to load workflows` / `Failed to save workflow` / `Retroactive run failed` / `Delete failed` |
-| Permission denied | Write actions by non-admins: toast `Administrator privileges required` |
+| Permission denied | Non-admins see no **Create workflow** button and no **Controls** column |
 
 ## Related API endpoints
 

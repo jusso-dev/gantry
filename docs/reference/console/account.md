@@ -58,18 +58,19 @@ The active button is highlighted. The choice is saved in the browser's `localSto
 
 All three fields and the button are disabled in `--no-auth` mode.
 
-What a successful password change does on the server (`routes/user.rs:300-342`):
+What a successful password change does on the server (`routes/user.rs`):
 
-- deletes **all** your sessions, including the one you are using;
+- keeps the browser session that made the change, so you stay signed in;
+- deletes all your other sessions;
 - deletes **all** your API keys.
 
-The success toast says "Password updated. All other active sessions have been revoked." That understates it: your current session also ends. The page keeps showing until the next API call fails. Reload and sign in again with the new password, then create new API keys if you need them.
+The success toast says "Password updated. Your other sessions and all of your API keys have been revoked." Create new API keys if you need them. The audit entry `user.password_change` records `current_session_kept: true`.
 
 ### API keys
 
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
-| **Key Name** | text | Empty. Placeholder `e.g. mcp_agent_key` | Blank: toast "Enter an API key name." Server: over 128 bytes or containing control characters, `API key name must be at most 128 bytes without control characters`. | Sent as `name` (trimmed). |
+| **Key Name** | text | Empty. Placeholder `e.g. mcp_agent_key` | Blank: toast "Enter an API key name." Name already in the table: toast "An API key named "<name>" already exists. Revoke it first or choose another name." Server: name in use, 409 `An API key named '<name>' already exists; delete it first or choose another name`; over 128 bytes or containing control characters, `API key name must be at most 128 bytes without control characters`. | Sent as `name` (trimmed). |
 | **ACL Permissions** | three toggles: `R`, `W`, `E` | `R` and `W` on | None selected: toast "Select at least one permission (R, W, E)." `E` as a non-admin: `Administrator privileges with extended ('E') ACL are required to mint E/C API keys`. | Sent as `acl`. |
 | **Generate key** | submit | Shows **Generating…** while running | Server errors as a toast, or `Failed to create API key` | `POST /api/v4/auth/apikey/` |
 | **Revoke** | button per row | — | — | Opens the revoke dialog. |
@@ -85,7 +86,7 @@ What each ACL allows (`crates/gantry-server/src/auth.rs:78-112, 295-317`):
 
 A key acts as your user, with your clearance. A key without `R` cannot even list submissions.
 
-**Reusing a key name replaces the old key without warning.** The server overwrites any existing key with that name (`datastore.rs:3551`), so the old secret stops working at once. The page shows no warning.
+**Key names must be unique.** A name already in use is refused (by the page, and by the server with 409); the existing key keeps working. Revoke it first to reuse the name.
 
 ### API Key Created — Copy Now dialog
 
@@ -102,14 +103,14 @@ Message: "Revoke API key `<name>`? Any CLI, CI pipeline, or MCP integration usin
 1. Open **Account** (nav **System → Account**, or the user menu → **Account & API keys**).
 2. Enter **Current Password**, **New Password** and **Confirm New Password**.
 3. Click **Update password**.
-   - Success: toast "Password updated. All other active sessions have been revoked." All your sessions, including this one, and all your API keys are revoked. Reload and sign in with the new password.
+   - Success: toast "Password updated. Your other sessions and all of your API keys have been revoked." You stay signed in here; your other sessions and all your API keys are revoked.
    - Wrong current password: toast `Current password is incorrect`.
    - Mismatch, too short, or blank: browser toasts as listed above.
    - ISM policy on and password too weak: toast starting `ISM-0421 password policy requires …`.
 
 ### Create an API key
 
-1. In **API keys**, enter a **Key Name** that is not already in the table (reusing a name replaces that key).
+1. In **API keys**, enter a **Key Name** that is not already in the table (a name in use is refused).
 2. Set **ACL Permissions**: `R` for read-only, `R` + `W` to submit and triage, and add `E` for admin endpoints (administrators only).
 3. Click **Generate key**.
    - Success: toast `API key "<name>" generated`, and the **API Key Created — Copy Now** dialog opens.
@@ -143,6 +144,6 @@ Message: "Revoke API key `<name>`? Any CLI, CI pipeline, or MCP integration usin
 
 - `GET /api/v4/user/{username}/`: own profile, including API key names and ACLs; key hashes are never returned (auth: self, or admin).
 - `POST /api/v4/user/{username}/`: change password with `{ current_password, password }` (auth: self, or admin).
-- `POST /api/v4/auth/apikey/`: create a key `{ name, acl }`; returns `{ apikey, name, acl }` once (auth: any signed-in user; `E`/`C` need an effective admin).
+- `POST /api/v4/auth/apikey/`: create a key `{ name, acl }`; returns `{ apikey, name, acl }` once; 409 if the name is in use (auth: any signed-in user; `E`/`C` need an effective admin).
 - `DELETE /api/v4/auth/apikey/{name}/`: revoke (auth: any signed-in user for their own keys; a lower-privilege key cannot revoke a higher-privilege key).
 - `GET /api/v4/user/whoami/`: profile fields shown in **Operator profile**.

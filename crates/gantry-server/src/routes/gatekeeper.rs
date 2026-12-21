@@ -1037,6 +1037,8 @@ pub struct FeedImportRequest {
     pub kind: ThreatFeedKind,
     #[serde(default)]
     pub source: Option<String>,
+    /// Raw feed payload. `content` is accepted as an alias for older console builds.
+    #[serde(alias = "content")]
     pub data: String,
     #[serde(default)]
     pub max_entries: Option<usize>,

@@ -1226,6 +1226,52 @@ mod tests {
     }
 
     #[test]
+    fn create_user_and_add_api_key_reject_duplicates() {
+        let db = Datastore::in_memory().unwrap();
+        let mut user = gantry_models::User {
+            username: "dup".to_string(),
+            name: "Original".to_string(),
+            email: None,
+            classification: "TLP:CLEAR".to_string(),
+            roles: vec!["submission_view".to_string()],
+            is_admin: false,
+            is_active: true,
+            password_hash: hash_password("StrongPassword123!").unwrap(),
+            api_keys: BTreeMap::new(),
+            settings: gantry_models::UserSettings::default(),
+            groups: vec![],
+            created: Utc::now(),
+            last_login: None,
+        };
+        db.create_user(&user).unwrap();
+
+        // A second create with the same username must not overwrite the account.
+        user.name = "Overwritten".to_string();
+        let err = db.create_user(&user).unwrap_err();
+        assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+        assert_eq!(db.get_user("dup").unwrap().unwrap().name, "Original");
+
+        let key = |hash: &str| ApiKeyRecord {
+            name: "ci".to_string(),
+            acl: vec!["R".to_string()],
+            key_hash: hash_api_key(hash),
+            created: Utc::now(),
+            last_used: None,
+            expiry_ts: None,
+        };
+        assert!(db
+            .add_user_api_key("dup", "ci", key("first-raw-key"))
+            .unwrap());
+        // Re-using a key name must fail instead of silently replacing the existing key.
+        let err = db
+            .add_user_api_key("dup", "ci", key("second-raw-key"))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+        assert!(db.find_user_by_api_key("first-raw-key").unwrap().is_some());
+        assert!(db.find_user_by_api_key("second-raw-key").unwrap().is_none());
+    }
+
+    #[test]
     fn hashed_sessions_indexed_api_keys_debounced_last_used_audit_log_and_siem_sinks() {
         let db = Datastore::in_memory().unwrap();
 

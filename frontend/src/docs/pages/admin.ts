@@ -64,7 +64,7 @@ export const PAGES: DocPage[] = [
         id: 'deploy-docker',
         heading: 'Deploy with Docker Compose',
         paragraphs: [
-          'The shipped `docker-compose.yml` publishes the port on `127.0.0.1:8080` by default (`GANTRY_BIND_HOST`, `GANTRY_PORT`) and binds Gantry to `0.0.0.0:8080` inside the container, so the non-loopback first-boot rules apply. Put the settings in a `.env` file (mode `0600`) and an override file.',
+          'The shipped `docker-compose.yml` publishes the port on `127.0.0.1:8080` by default (`GANTRY_BIND_HOST`, `GANTRY_PORT`) and binds Gantry to `0.0.0.0:8080` inside the container, so the non-loopback first-boot rules apply. `GANTRY_ADMIN_PASSWORD` is required: without it `docker compose` refuses to start with `set a strong admin password in GANTRY_ADMIN_PASSWORD`. The health check uses the built-in `gantry --healthcheck` probe. Put the settings in a `.env` file (mode `0600`) and, for extra settings, an override file.',
         ],
         code: {
           label: 'Minimal production .env and override (from the Configuration reference)',
@@ -83,12 +83,6 @@ services:
     environment:
       GANTRY_CLASSIFICATION_PRESET: "tlp"   # or au_pspf_ism
       GANTRY_COOKIE_SECURE: "true"
-    healthcheck:
-      test: ["CMD", "/usr/local/bin/gantry", "--healthcheck"]
-      interval: 30s
-      timeout: 5s
-      start_period: 10s
-      retries: 3
 
 # then
 docker compose up -d --build
@@ -96,8 +90,8 @@ docker exec gantry /usr/local/bin/gantry --healthcheck`,
         },
         callout: {
           tone: 'warn',
-          title: 'Known problems with the shipped docker-compose.yml',
-          body: 'With no `.env`, a fresh volume does not start: the compose file defaults `GANTRY_ADMIN_PASSWORD` to `gantry-admin` while binding `0.0.0.0`, which Gantry refuses. Its health check calls `curl`, which the runtime image does not contain, so it always fails; override it with `gantry --healthcheck` as above. `RUST_LOG` is always set, so `GANTRY_LOG_LEVEL` has no effect in the container.',
+          title: 'Log level in the container',
+          body: '`RUST_LOG` is always set by the compose file, so `GANTRY_LOG_LEVEL` has no effect in the container. Set `RUST_LOG` instead.',
         },
       },
       {
@@ -106,13 +100,13 @@ docker exec gantry /usr/local/bin/gantry --healthcheck`,
         steps: [
           {
             title: 'Create operator accounts (System → Users)',
-            body: 'Set each user’s username, display name, email, password and maximum classification clearance, and tick `Grant Administrator privileges` only for administrators. The page assigns only `admin`/`user`; the `approver` and `auditor` roles used by cross-domain transfers must be added through the API (`POST /api/v4/user/{username}` with `roles`). Keep submitters and approvers separate.',
+            body: 'Set each user’s username, display name, email, password and maximum classification clearance, and tick `Grant Administrator privileges` only for administrators. The page assigns `submission_create` and `submission_view` (plus `administration` for administrators); the `approver` and `auditor` roles used by cross-domain transfers must be added through the API (`POST /api/v4/user/{username}` with `roles`). Keep submitters and approvers separate.',
             actionLabel: 'Open Users',
             actionTo: '/admin/users',
           },
           {
-            title: 'Check the username is new before clicking Create user',
-            body: 'Creating a user with an existing username silently overwrites that account (name, email, password, clearance and roles) and revokes its sessions and API keys. The page still shows `Created user {username}`.',
+            title: 'Usernames must be new',
+            body: 'Create user never overwrites an existing account. If the username is taken, the page shows `User \'{username}\' already exists` (HTTP 409) and nothing changes.',
           },
           {
             title: 'Tune CDR policies (Sanitize & transfer → Policies)',

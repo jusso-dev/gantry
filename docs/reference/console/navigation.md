@@ -60,7 +60,7 @@ All routes from `App.tsx:109-158`, in source order.
 | `/docs`, `/docs/:slug` | Knowledge Centre | public | [docs-page.md](docs-page.md) |
 | `/share/:token` | External share recipient page | public | [public-share.md](public-share.md) |
 
-Only `/admin/users` is guarded in the browser. Other pages whose writes are admin-only on the server (Services, Signatures, Workflows, Badlist, Safelist, SIEM sinks on Status) render for every user; their write calls fail with `403 Administrator privileges required`, which appears as an error toast. Each page reference lists which controls are affected.
+Only `/admin/users` is guarded as a route in the browser. Other pages render for every user. Services, Signatures, Workflows, Badlist, Safelist and the file inspector hide their admin-only write controls from non-admins (on Badlist and Safelist the **Enabled** switch is shown but disabled). The SIEM sinks section on Status still renders for every user; its write calls fail with `403 Administrator privileges required`, which appears as an error toast. Each page reference lists which controls are affected.
 
 ### Admin-only route guard
 

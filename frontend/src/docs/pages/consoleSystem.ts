@@ -119,9 +119,9 @@ export const PAGES: DocPage[] = [
           'Only `/admin/users` is guarded in the browser. A non-administrator who opens it sees a panel headed Access restricted with `403`, the heading Administrator access required, the text "This page is restricted to administrator accounts." and a Back to overview button.',
         ],
         callout: {
-          tone: 'warn',
-          title: 'Admin-only controls are shown to everyone',
-          body: 'Services, Signatures, Workflows, Badlist, Safelist and the SIEM sinks on System status render for every user, including their write controls. For a non-administrator those writes fail with `403 Administrator privileges required`, shown as an error toast.',
+          tone: 'info',
+          title: 'Admin-only controls are hidden from other users',
+          body: 'Services, Signatures, Workflows, Badlist, Safelist and the file inspector render for every user, but only administrators see their write controls (on Badlist and Safelist the Enabled switch is shown but disabled). The SIEM sinks on System status still render for every user; for a non-administrator those writes fail with `403 Administrator privileges required`, shown as an error toast.',
         },
       },
       {
@@ -1489,7 +1489,7 @@ export const PAGES: DocPage[] = [
         heading: 'Purpose and access',
         paragraphs: [
           'Users is the only user-management screen in the console. It is for administrators only: the Users item (under System) and Users & roles in the user menu are shown only to administrators, and the route shows an Access restricted panel to anyone else. Every API call on the page also requires an administrator on the server; an API key needs the `E` or `C` ACL.',
-          'The page does not edit an existing user, change another user’s password, disable or re-enable a user, assign roles other than administrator or user, set groups, or reset MFA. The API supports all of these; see Tasks without console controls below.',
+          'The page does not edit an existing user, change another user’s password, disable or re-enable a user, assign roles beyond the defaults, set groups, or reset MFA. The API supports all of these; see Tasks without console controls below.',
         ],
       },
       {
@@ -1507,7 +1507,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Roles',
-                'An admin badge (shield icon) when the user is an administrator, then each other role (for example `user`, `administration`, `approver`).',
+                'An admin badge (shield icon) when the user is an administrator, then each other role except `administration` (for example `submission_create`, `submission_view`, `approver`).',
               ],
             },
             { cells: ['Status', '`Active` (green) or `Disabled` (red).'] },
@@ -1539,7 +1539,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Username',
                 'Empty; placeholder `jdoe`',
-                'Required: toast "Username and password are required." Max 256 bytes. A username that was deleted before cannot be reused: `Username \'{name}\' was previously deleted and cannot be reused`. An existing username is not rejected (see the warning).',
+                'Required: toast "Username and password are required." Max 256 bytes. A username that was deleted before cannot be reused: `Username \'{name}\' was previously deleted and cannot be reused`. An existing username is rejected with `User \'{name}\' already exists` (409).',
               ],
             },
             { cells: ['Full Name', 'Empty; placeholder `Jane Doe`', 'Blank uses the username.'] },
@@ -1568,22 +1568,22 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Grant Administrator privileges',
                 'Unchecked',
-                'Sets administrator rights. Roles become `admin`, `user` when checked, or `user` when not.',
+                'Sets administrator rights. Roles become `administration`, `submission_create`, `submission_view` when checked, or `submission_create`, `submission_view` when not.',
               ],
             },
             {
               cells: [
                 'Create user',
                 'Disabled while saving',
-                'Calls `POST /api/v4/user/{username}/`. Success: toast `Created user {username}`, the dialog closes and the table reloads (audit `user.create`). Failure: toast with the server message or `Failed to create user`; the dialog stays open.',
+                'Calls `POST /api/v4/user/{username}/` with `create_only: true`. Success: toast `Created user {username}`, the dialog closes and the table reloads (audit `user.create`). Failure: toast with the server message or `Failed to create user`; the dialog stays open.',
               ],
             },
           ],
         },
         callout: {
-          tone: 'warn',
-          title: 'An existing username is silently overwritten',
-          body: 'Create user is an upsert. If the username already exists, the server updates that account instead of reporting a conflict: it replaces the name, email, password, clearance, administrator flag and roles, and sets it active. Because the password changes, all that user’s sessions and API keys are revoked; reduced rights also revoke their shares and disable their workflows. The page still says `Created user {username}`. Check the table first.',
+          tone: 'info',
+          title: 'Existing usernames are rejected',
+          body: 'Create user sends `create_only: true`, so the server never overwrites an existing account. If the username is taken, the toast shows `User \'{username}\' already exists` (HTTP 409), the dialog stays open and nothing changes.',
         },
       },
       {
@@ -1644,7 +1644,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Click Create user',
-            body: 'Success: toast `Created user {username}`; the row shows `Active`, the clearance badge, its roles, and the creation time under Last login. Failure: "Username and password are required.", an ISM-0421 password policy message, or `Username \'{name}\' was previously deleted and cannot be reused`.',
+            body: 'Success: toast `Created user {username}`; the row shows `Active`, the clearance badge, its roles, and the creation time under Last login. Failure: "Username and password are required.", an ISM-0421 password policy message, `User \'{name}\' already exists`, or `Username \'{name}\' was previously deleted and cannot be reused`.',
           },
         ],
       },
@@ -1708,7 +1708,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'info',
           title: 'Which roles matter',
-          body: 'The server checks the role names `approver` and `auditor` (cross-domain transfer review and audit). Administrator rights come from the administrator flag, not a role name; `admin`, `user` and `administration` are labels only.',
+          body: 'The server checks the role names `approver` and `auditor` (cross-domain transfer review and audit). Administrator rights come from the administrator flag; `administration` is also implied by it. `submission_create`, `submission_view` and the other `*_view`/`*_manage` names are stored labels.',
         },
       },
       {
@@ -1735,7 +1735,7 @@ export const PAGES: DocPage[] = [
         bullets: [
           '`GET /api/v4/user/list`: all users (administrator session, or administrator API key with `E` or `C`).',
           '`GET /api/v4/user/{username}`: one user (administrator, or the user themself).',
-          '`POST /api/v4/user/{username}`: create or update (upsert). Creating or changing another user requires an administrator; others may update only their own name, email, password (with `current_password`) and settings.',
+          '`POST /api/v4/user/{username}`: create or update (upsert). With `create_only: true` it only creates and returns 409 if the user exists. Creating or changing another user requires an administrator; others may update only their own name, email, password (with `current_password`) and settings.',
           '`DELETE /api/v4/user/{username}`: delete; you cannot delete yourself (administrators).',
           '`DELETE /api/v4/user/{username}/mfa`: reset MFA (administrators; no console control).',
           '`GET` / `POST /api/v4/user/settings/{username}`: submission defaults (administrator or self).',
@@ -1827,8 +1827,8 @@ export const PAGES: DocPage[] = [
         },
         callout: {
           tone: 'warn',
-          title: 'Changing your password signs you out everywhere and revokes all API keys',
-          body: 'The toast says "Password updated. All other active sessions have been revoked.", but the server deletes all your sessions, including the one you are using, and all your API keys. The page stays visible until the next call fails. Reload, sign in with the new password, and create new API keys if you need them.',
+          title: 'Changing your password revokes your API keys',
+          body: 'The toast says "Password updated. Your other sessions and all of your API keys have been revoked." You stay signed in on this browser; every other session is signed out and every API key you own stops working. Create new API keys if you need them.',
         },
       },
       {
@@ -1844,7 +1844,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Key Name',
                 'Empty; placeholder `e.g. mcp_agent_key`',
-                'Blank: "Enter an API key name." Over 128 bytes or with control characters: `API key name must be at most 128 bytes without control characters`. Sent trimmed.',
+                'Blank: "Enter an API key name." Over 128 bytes or with control characters: `API key name must be at most 128 bytes without control characters`. Sent trimmed. A name already in your table: "An API key named \"<name>\" already exists. Revoke it first or choose another name." (the server also returns 409).',
               ],
             },
             {
@@ -1883,9 +1883,9 @@ export const PAGES: DocPage[] = [
           ],
         },
         callout: {
-          tone: 'warn',
-          title: 'Reusing a key name replaces the old key without warning',
-          body: 'The server overwrites any existing key with the same name, so the old secret stops working at once. Check the table before you generate a key.',
+          tone: 'info',
+          title: 'Key names must be unique',
+          body: 'A name already in the table is refused: the page shows "An API key named \"{name}\" already exists. Revoke it first or choose another name." and the server returns 409 `An API key named \'{name}\' already exists; delete it first or choose another name`. The existing key keeps working.',
         },
       },
       {
@@ -1909,7 +1909,7 @@ export const PAGES: DocPage[] = [
           { title: 'Fill in the three fields', body: 'Current Password, New Password and Confirm New Password.' },
           {
             title: 'Click Update password',
-            body: 'Success: all your sessions (including this one) and all your API keys are revoked; reload and sign in with the new password. Wrong current password: `Current password is incorrect`. Mismatch, too short or blank: the browser toasts above. Weak password under the ISM policy: a toast starting `ISM-0421 password policy requires …`.',
+            body: 'Success: toast "Password updated. Your other sessions and all of your API keys have been revoked." You stay signed in here; other sessions and all your API keys are revoked. Wrong current password: `Current password is incorrect`. Mismatch, too short or blank: the browser toasts above. Weak password under the ISM policy: a toast starting `ISM-0421 password policy requires …`.',
           },
         ],
       },
@@ -1919,7 +1919,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Enter a new Key Name',
-            body: 'Use a name that is not already in the table; reusing a name replaces that key.',
+            body: 'Use a name that is not already in the table; a name in use is refused and the existing key is left alone.',
           },
           {
             title: 'Set ACL Permissions',

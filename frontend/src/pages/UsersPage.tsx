@@ -9,6 +9,10 @@ import { useToast } from '../context/ToastContext';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { ConfirmModal, Modal } from '../components/Modal';
 
+// Role names the backend understands (see gantry-models ROLE_* constants and the seeded admin).
+const ADMIN_ROLE = 'administration';
+const BASE_USER_ROLES = ['submission_create', 'submission_view'];
+
 export function UsersPage() {
   const { user: currentUser } = useAuth();
   const toast = useToast();
@@ -84,7 +88,9 @@ export function UsersPage() {
         classification,
         is_admin: isAdmin,
         is_active: true,
-        roles: isAdmin ? ['admin', 'user'] : ['user'],
+        roles: isAdmin ? [ADMIN_ROLE, ...BASE_USER_ROLES] : [...BASE_USER_ROLES],
+        // Never overwrite an existing account from the create form; the server returns 409.
+        create_only: true,
       });
       toast.success(`Created user ${username.trim()}`);
       closeCreateModal();
@@ -186,7 +192,7 @@ export function UsersPage() {
                         </span>
                       )}
                       {(u.roles ?? [])
-                        .filter((r) => r !== 'admin')
+                        .filter((r) => r !== ADMIN_ROLE && r !== 'admin')
                         .map((r) => (
                           <span
                             key={r}

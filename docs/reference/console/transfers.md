@@ -249,19 +249,21 @@ If the clipboard write fails: "Clipboard write blocked by browser permissions."
 | Control | Type | Options/default | Validation | Action/API |
 | --- | --- | --- | --- | --- |
 | **Refresh** | Button | — | — | `GET /api/v4/auth/mfa/status` |
-| Status line | Display | "TOTP enabled" + `Protected`, or "TOTP not enrolled" + `Not enabled`; `Remaining recovery codes: <n>`; `Enrolled <timestamp>` when known | — | — |
-| **Enroll TOTP MFA** | Primary button, shown when MFA is not enabled | — | Backend: API keys rejected; `409` if MFA already enabled; rate-limited (5 attempts); requires `current_password` unless the server runs with `--no-auth` | `POST /api/v4/auth/mfa/enroll` with body `{}`. See the known issue below: the page never sends `current_password`. |
+| Status line | Display | "TOTP enabled" + `Protected`, "Verification pending" + `Not enabled` (status response has `pending: true`), or "TOTP not enrolled" + `Not enabled`; `Remaining recovery codes: <n>`; `Enrolled <timestamp>` when known | — | — |
+| **Enroll TOTP MFA** / **Re-enroll TOTP secret** | Primary button, shown when MFA is not enabled; reads **Re-enroll TOTP secret** while verification is pending | — | — | With authentication on, toggles the password form below. With `--no-auth`, calls `POST /api/v4/auth/mfa/enroll` with body `{}` directly. |
+| **Confirm your current password** + **Generate secret** | Password field and submit button, shown only with authentication on | Empty | UI: blank → "Enter your current password to start MFA enrollment." Backend: API keys rejected; `409` if MFA already enabled; `401 "Invalid current password"`; rate-limited (5 attempts) | `POST /api/v4/auth/mfa/enroll` body `{"current_password":"…"}`. **Cancel** hides the form and clears the password. |
 | Base32 secret + **Copy** | Display + button | — | — | Copies the secret; toast "Copied Base32 TOTP secret" |
 | Provisioning URI + **Copy URI** | Display + button | `otpauth://` URI, issuer `Gantry` | — | Copies; toast "Copied otpauth:// URI" |
 | Recovery codes (shown once) + **Copy all codes** | 8 codes + button | — | — | Copies codes one per line; toast "Copied all recovery codes" |
 | **2. Verify 6-digit authenticator code** | Text, numeric, max 6, placeholder `000000`; non-digits are stripped as you type | Empty | UI: "Enter a valid 6-digit TOTP authenticator code." Backend: `400 "MFA enrollment has not been started for this user"`, `409 "MFA is already enabled for this account"`, `401 "Invalid TOTP verification code"`, `401 "TOTP code has already been used; wait for the next 30-second window"`, `429 "Too many MFA verification attempts; please wait before retrying"` | — |
 | **Verify & activate** | Submit button | — | As above | `POST /api/v4/auth/mfa/verify` body `{"totp_code":"123456"}` |
-| **Disable MFA** | Danger button, shown when MFA is enabled | — | — | Toggles the disable form |
-| **Confirm disable MFA (enter current 6-digit code or recovery code)** | Text, placeholder "6-digit TOTP or recovery code" | Empty | UI: blank → "Enter a current 6-digit TOTP code or recovery code to disable MFA." Six digits are sent as `totp_code`, anything else as `recovery_code`. Backend (MFA enabled): requires `current_password` unless `--no-auth` (`401 "current_password is required to disable MFA"`, `401 "Invalid current password"`); `401 "Valid totp_code or recovery_code is required to disable MFA"`; `429 "Too many MFA disable attempts; please wait before retrying"` | — |
-| **Confirm disable** | Danger submit | — | As above | `POST /api/v4/auth/mfa/disable` |
-| **Cancel** | Button | — | — | Hides the disable form |
+| **Disable MFA** | Danger button, shown when MFA is enabled or verification is pending | — | — | Toggles the disable form |
+| **Confirm disable MFA (enter current 6-digit code or recovery code)** | Text, placeholder "6-digit TOTP or recovery code". Label reads "Cancel pending enrollment (no code required)" while verification is pending | Empty | UI (MFA enabled): blank → "Enter a current 6-digit TOTP code or recovery code to disable MFA." Six digits are sent as `totp_code`, anything else as `recovery_code`. Backend (MFA enabled): `401 "Valid totp_code or recovery_code is required to disable MFA"`; `429 "Too many MFA disable attempts; please wait before retrying"` | — |
+| **Current password** | Password field, shown only when MFA is enabled and authentication is on | Empty | UI: blank → "Enter your current password to disable MFA." Backend: `401 "Invalid current password"` | Sent as `current_password` |
+| **Confirm disable** | Danger submit | — | As above | `POST /api/v4/auth/mfa/disable`. Toast "TOTP MFA has been disabled for your account." or, for a pending enrolment, "Pending TOTP enrollment cancelled." |
+| **Cancel** | Button | — | — | Hides the disable form and clears the password |
 
-The verify form appears only while enrolment material from this browser session is on screen. After a page reload, a pending (unverified) enrolment is shown as "TOTP not enrolled", and you must enrol again.
+After a page reload, a pending (unverified) enrolment shows "Verification pending" with the verify form, so you can still finish it. The secret and recovery codes are not shown again; use **Re-enroll TOTP secret** to issue new ones, or **Disable MFA** to cancel the pending enrolment.
 
 **Watched folders (admin)**
 
@@ -466,20 +468,18 @@ The backend also revokes a share automatically after 10 failed passphrase attemp
 ### 14. Enrol TOTP MFA
 
 1. Open **Folders & identity**.
-2. In **Two-factor authentication (TOTP)**, click **Enroll TOTP MFA**.
+2. In **Two-factor authentication (TOTP)**, click **Enroll TOTP MFA**. With authentication on, enter your password in **Confirm your current password** and click **Generate secret**.
 3. On success: toast "MFA secret generated. Add it to your authenticator app and verify with a 6-digit code." The **1. Save secret and recovery codes** block shows the Base32 secret, the provisioning URI and 8 recovery codes. Copy them now; they are not shown again.
 4. Enter the current code under **2. Verify 6-digit authenticator code** and click **Verify & activate**.
 5. On success: toast "TOTP MFA verified and activated." Status becomes "TOTP enabled" / `Protected`. The backend also revokes all of your API keys, deletes all your sessions and issues a new session cookie.
 
-With authentication enabled, step 2 currently fails with `401 "current_password is required to start MFA enrollment"`; see known issues.
-
 ### 15. Disable TOTP MFA
 
 1. Click **Disable MFA**.
-2. Enter a current 6-digit code or a recovery code and click **Confirm disable**.
+2. Enter a current 6-digit code or a recovery code and, with authentication on, your **Current password**, then click **Confirm disable**.
 3. On success: toast "TOTP MFA has been disabled for your account."; other sessions are signed out.
 
-With authentication enabled this currently fails with `401 "current_password is required to disable MFA"`; see known issues.
+For a pending (unverified) enrolment, **Confirm disable** cancels it without a code or password (toast "Pending TOTP enrollment cancelled.").
 
 ### 16. Add a watched folder (administrators)
 
@@ -534,7 +534,7 @@ Diode bundle packaging/ingest, structured-payload validation, signed release rec
 - External shares: "Loading external shares…".
 - Connectors: "Loading connectors…".
 - TOTP, SSO and directory: only the Refresh/Reload icon spins.
-- Buttons that send requests show a spinner and are disabled while the request runs (**Submit transfer**, decision buttons, **Download**, **Create share & generate token**, **Revoke**, **Sweep now**, delete icons, the various Save buttons, **Verify & activate**, **Confirm disable**). **Enroll TOTP MFA** is disabled while enrolling.
+- Buttons that send requests show a spinner and are disabled while the request runs (**Submit transfer**, decision buttons, **Download**, **Create share & generate token**, **Revoke**, **Sweep now**, delete icons, the various Save buttons, **Verify & activate**, **Confirm disable**). **Enroll TOTP MFA** and **Generate secret** are disabled while enrolling.
 
 ### Empty states
 
@@ -569,16 +569,14 @@ Diode bundle packaging/ingest, structured-payload validation, signed release rec
 
 These are behaviours of the current code, not intended usage:
 
-1. **TOTP enrol and disable fail when authentication is on.** The page posts `{}` to `/api/v4/auth/mfa/enroll` and never sends `current_password` to `/api/v4/auth/mfa/disable`; the backend requires it unless the server runs with `--no-auth`. Only `TransfersPage.tsx` calls these endpoints, so there is no other UI to enrol. Combined with `GANTRY_REQUIRE_MFA`, reviewers cannot meet the MFA requirement through the console.
-2. **"Verification pending" and "Re-enroll TOTP secret" never appear.** The page sets `enrolled` equal to `enabled`, so a pending enrolment looks like "TOTP not enrolled" after a reload, and `Remaining recovery codes` can read 8 while showing "TOTP not enrolled".
-3. **Urgent override checkbox is offered to non-admin approvers**, but any review with it ticked fails with 403.
-4. **Partial-quorum approvals show a "approved and released" toast** even though the item stays `pending_review` until enough distinct approvers have approved.
-5. **Callback URL placeholder uses a forbidden host.** `*.internal` hosts are always rejected by the backend.
-6. **Editing a connector can drop fields.** The page keeps only the fields it shows; `mft_config`, `retention_days` and `retention_purpose` are lost on save, and any kind other than `scheduled_pull` (for example `sftp`, `s3`) is rewritten to `watched_folder`.
-7. **Editing an OIDC provider resets hidden settings.** The backend never returns `client_secret_env` in the list, so the page shows `$GANTRY_OIDC_CLIENT_SECRET` for every provider and saves that default on edit. `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `userinfo_endpoint`, `allowed_tenant_ids` and `allow_jit_provisioning` are also dropped on save.
-8. **No automatic connector polling found.** `poll_interval_secs` is stored, but no server task that runs connectors on a schedule was found (`is_connector_due` is only referenced by tests). Sweeps appear to run only via **Sweep now**.
-9. **No LDAP client found.** The directory configuration is stored and returned, but no code that connects to the directory or syncs users was found in the server crates.
-10. Upper-case connector or provider IDs created through the API are lower-cased by the page on save, which creates a new record instead of updating the original.
+1. **Urgent override checkbox is offered to non-admin approvers**, but any review with it ticked fails with 403.
+2. **Partial-quorum approvals show a "approved and released" toast** even though the item stays `pending_review` until enough distinct approvers have approved.
+3. **Callback URL placeholder uses a forbidden host.** `*.internal` hosts are always rejected by the backend.
+4. **Editing a connector can drop fields.** The page keeps only the fields it shows; `mft_config`, `retention_days` and `retention_purpose` are lost on save, and any kind other than `scheduled_pull` (for example `sftp`, `s3`) is rewritten to `watched_folder`.
+5. **Editing an OIDC provider resets hidden settings.** The backend never returns `client_secret_env` in the list, so the page shows `$GANTRY_OIDC_CLIENT_SECRET` for every provider and saves that default on edit. `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `userinfo_endpoint`, `allowed_tenant_ids` and `allow_jit_provisioning` are also dropped on save.
+6. **No automatic connector polling found.** `poll_interval_secs` is stored, but no server task that runs connectors on a schedule was found (`is_connector_due` is only referenced by tests). Sweeps appear to run only via **Sweep now**.
+7. **No LDAP client found.** The directory configuration is stored and returned, but no code that connects to the directory or syncs users was found in the server crates.
+8. Upper-case connector or provider IDs created through the API are lower-cased by the page on save, which creates a new record instead of updating the original.
 
 ## Related API endpoints
 

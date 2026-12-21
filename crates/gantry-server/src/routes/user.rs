@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
+use axum::http::{header::COOKIE, HeaderMap};
 use axum::Json;
 use chrono::Utc;
 use gantry_models::{User, UserSettings};
@@ -8,7 +9,7 @@ use gantry_store::{hash_password, verify_password, StoreError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{AdminUser, CallerAuth};
+use crate::auth::{extract_session_cookie, AdminUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
@@ -86,6 +87,10 @@ pub struct SaveUserRequest {
     pub groups: Option<Vec<String>>,
     #[serde(default)]
     pub settings: Option<UserSettings>,
+    /// When `true`, the request only creates a new account and fails with 409 Conflict if the
+    /// username already exists (the console's "Create user" form sets this).
+    #[serde(default)]
+    pub create_only: bool,
 }
 
 /// `POST /api/v4/user/{username}`
@@ -93,6 +98,7 @@ pub async fn save_user(
     State(state): State<AppState>,
     caller: CallerAuth,
     Path(username): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<SaveUserRequest>,
 ) -> ApiResult<ApiJson<Value>> {
     let uname = username.trim();
@@ -132,6 +138,9 @@ pub async fn save_user(
         return Err(ApiError::Unauthorized(
             "Account is no longer active".to_string(),
         ));
+    }
+    if existing.is_some() && req.create_only {
+        return Err(ApiError::Conflict(format!("User '{uname}' already exists")));
     }
 
     if let Some(existing_snapshot) = existing {
@@ -334,9 +343,24 @@ pub async fn save_user(
             return Err(ApiError::NotFound(format!("User '{uname}' not found")));
         };
 
+        // A user changing their own password from the console keeps the browser session that
+        // made the change; every other session and all API keys are still revoked.
+        let keep_session = if caller.is_session_cookie
+            && caller.user.username == updated_user.username
+            && updated_user.is_active
+        {
+            headers
+                .get(COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_session_cookie)
+        } else {
+            None
+        };
         if revoked_credentials {
             let _ = state.db().revoke_all_user_api_keys(&updated_user.username);
-            let _ = state.db().delete_user_sessions(&updated_user.username);
+            let _ = state
+                .db()
+                .delete_user_sessions_except(&updated_user.username, keep_session.as_deref());
             let _ = state.db().revoke_shares_for_creator(&updated_user.username);
             disable_workflows_for_user(&state, &updated_user.username);
         }
@@ -356,6 +380,7 @@ pub async fn save_user(
                 "is_active": updated_user.is_active,
                 "classification": updated_user.classification,
                 "sessions_revoked": revoked_credentials,
+                "current_session_kept": revoked_credentials && keep_session.is_some(),
                 "api_keys_revoked": revoked_credentials,
                 "shares_and_workflows_revoked": revoked_shares_and_workflows,
             }),
@@ -432,7 +457,8 @@ pub async fn save_user(
         last_login: None,
     };
 
-    state.db().put_user(&user)?;
+    // Insert-only so a concurrent create of the same username cannot overwrite the account.
+    state.db().create_user(&user)?;
     let _ = state.db().append_audit_log(
         &caller.user.username,
         "user.create",

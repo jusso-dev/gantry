@@ -152,16 +152,16 @@ Build and launch the multi-stage container image (single non-root Debian runtime
 
 ```bash
 # Authenticated mode (username: admin). A strong password is required: the shipped
-# compose file binds 0.0.0.0 inside the container and otherwise falls back to
-# "gantry-admin", which Gantry refuses on a fresh volume.
+# compose file binds 0.0.0.0 inside the container and refuses to start without
+# GANTRY_ADMIN_PASSWORD ("gantry-admin" is also refused on a fresh volume).
 GANTRY_ADMIN_PASSWORD='a-long-random-password' docker compose up --build
 
-# Or passwordless local lab mode on a custom host port (a non-default
-# GANTRY_ADMIN_PASSWORD is still needed to seed a fresh volume)
+# Or passwordless local lab mode on a custom host port (the compose file still
+# requires a non-default GANTRY_ADMIN_PASSWORD)
 GANTRY_PORT=8080 GANTRY_NO_AUTH=true GANTRY_ADMIN_PASSWORD='any-non-default-value' docker compose up --build
 ```
 
-> **Health check caveat:** the shipped `docker-compose.yml` health check calls `curl`, which the runtime image does not contain, so the container reports `unhealthy` even when Gantry is serving. Override it with the built-in probe (`["CMD", "/usr/local/bin/gantry", "--healthcheck"]`); see [Configuration Reference](docs/reference/CONFIGURATION.md).
+The compose health check uses the binary's built-in probe (`/usr/local/bin/gantry --healthcheck http://127.0.0.1:8080/readyz`); see [Configuration Reference](docs/reference/CONFIGURATION.md).
 
 See [docker-compose.yml](docker-compose.yml) for the commented `worker-example` template showing how to attach external containerized analyzers alongside Gantry.
 
