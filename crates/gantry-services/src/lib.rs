@@ -2253,14 +2253,19 @@ trailer\n\
         use lopdf::dictionary;
         let mut doc = lopdf::Document::with_version("1.7");
         let pages_id = doc.new_object_id();
-        let mut noise = Vec::with_capacity(64 * 1024);
+        // Noisy pixels make a real, high-entropy JPEG so CDR decodes it and goes on to
+        // sanitise the document's links instead of rejecting the image.
+        let mut img = image::RgbImage::new(128, 128);
         let mut x: u32 = 0x1234_5678;
-        for _ in 0..64 * 1024 {
+        for px in img.pixels_mut() {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
-            noise.push((x >> 24) as u8);
+            *px = image::Rgb([(x >> 24) as u8, (x >> 16) as u8, (x >> 8) as u8]);
         }
+        let mut noise = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut noise, image::ImageFormat::Jpeg).unwrap();
+        let noise = noise.into_inner();
         let image = doc.add_object(lopdf::Stream::new(
             dictionary! {
                 "Type" => "XObject", "Subtype" => "Image", "Width" => 128, "Height" => 128,
@@ -2325,6 +2330,20 @@ trailer\n\
         assert_eq!(ch.total_score(), 0, "CHAR-1 must not fire on PDFs");
 
         let cdr = CdrSanitizerService::new().execute(&req).await.unwrap();
+        // The rebuild must succeed (supplementary clean PDF) and must have processed the
+        // internal link, so a rejected document cannot satisfy the zero-score assertion.
+        assert_eq!(
+            cdr.extracted.len(),
+            1,
+            "expected a sanitised supplementary PDF"
+        );
+        assert!(cdr.extracted[0].is_supplementary);
+        let report = disarm_bytes(&benign_linked_pdf_with_image(), "document/pdf", "p.pdf");
+        assert!(
+            report.disarmed_items.iter().any(|i| i.code == "PDF-GOTO"),
+            "fixture must exercise internal-link sanitisation: {:?}",
+            report.disarmed_items
+        );
         let heur: Vec<_> = cdr
             .sections
             .iter()

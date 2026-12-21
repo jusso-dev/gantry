@@ -177,6 +177,8 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn count_pdf_name_tokens(data: &[u8], streams: &[(usize, usize)], kw: &[u8]) -> usize {
     let mut count = 0usize;
     let mut pos = 0usize;
+    // Hits and `streams` (sorted, non-overlapping) both ascend, so one cursor keeps this linear.
+    let mut range = 0usize;
     while let Some(rel) = find_bytes(&data[pos..], kw) {
         let at = pos + rel;
         let after = at + kw.len();
@@ -184,7 +186,10 @@ fn count_pdf_name_tokens(data: &[u8], streams: &[(usize, usize)], kw: &[u8]) -> 
         if after < data.len() && !is_pdf_name_terminator(data[after]) {
             continue;
         }
-        if streams.iter().any(|&(s, e)| at >= s && at < e) {
+        while range < streams.len() && streams[range].1 <= at {
+            range += 1;
+        }
+        if range < streams.len() && streams[range].0 <= at {
             continue;
         }
         count += 1;
@@ -194,12 +199,24 @@ fn count_pdf_name_tokens(data: &[u8], streams: &[(usize, usize)], kw: &[u8]) -> 
 
 /// Count PDF name keys/values across every parsed object, including objects packed inside
 /// compressed object streams (`/ObjStm`) and names written with `#xx` escapes.
+///
+/// Returns `None` (incomplete) when the document fails to parse, when any object the
+/// cross-reference table places in an object stream was not loaded (the lenient loader can
+/// drop a malformed `/ObjStm`), or when the traversal limit is reached. Callers then keep the
+/// raw byte scan over stream bodies, so a partially parsed PDF cannot hide keys (fail closed).
 fn count_parsed_pdf_names(data: &[u8]) -> Option<BTreeMap<Vec<u8>, usize>> {
     let opts = lopdf::LoadOptions {
         max_decompressed_size: Some(64 * 1024 * 1024),
         ..Default::default()
     };
     let doc = lopdf::Document::load_mem_with_options(data, opts).ok()?;
+    let objstm_members_loaded = doc.reference_table.entries.iter().all(|(num, entry)| {
+        !matches!(entry, lopdf::xref::XrefEntry::Compressed { .. })
+            || doc.objects.contains_key(&(*num, 0))
+    });
+    if !objstm_members_loaded {
+        return None;
+    }
     let mut counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
     let mut stack: Vec<&lopdf::Object> = doc.objects.values().collect();
     stack.extend(doc.trailer.iter().map(|(_, v)| v));
@@ -207,7 +224,7 @@ fn count_parsed_pdf_names(data: &[u8]) -> Option<BTreeMap<Vec<u8>, usize>> {
     while let Some(obj) = stack.pop() {
         visited += 1;
         if visited > 1_000_000 {
-            break;
+            return None;
         }
         let dict = match obj {
             lopdf::Object::Name(n) => {
@@ -1081,6 +1098,76 @@ mod pdf_token_tests {
         // Truncated/garbled structure: stream bodies are not discounted.
         let pdf = b"%PDF-1.7\n1 0 obj\n<< /Length 9 >>\nstream\n/JS (x) /AA <<>>\nendstream";
         assert_eq!(score(pdf), 350);
+    }
+
+    /// Hand-built PDF with an xref stream that places object 4 inside an uncompressed object
+    /// stream (object 3). `objstm_body` is the object stream's raw (uncompressed) content and
+    /// `objstm_dict_extra` is appended to its dictionary.
+    fn pdf_with_objstm(objstm_dict_extra: &str, objstm_body: &str) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        let mut push = |out: &mut Vec<u8>, body: String| {
+            offsets.push(out.len());
+            out.extend_from_slice(body.as_bytes());
+        };
+        push(
+            &mut out,
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /OpenAction 4 0 R >>\nendobj\n".into(),
+        );
+        push(
+            &mut out,
+            "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n".into(),
+        );
+        push(
+            &mut out,
+            format!(
+                "3 0 obj\n<< /Type /ObjStm /N 1 {objstm_dict_extra} /Length {} >>\nstream\n{objstm_body}\nendstream\nendobj\n",
+                objstm_body.len()
+            ),
+        );
+        let xref_off = out.len();
+        // Rows: type(1) field2(2) field3(1); obj 0 free, 1-3 in-file, 4 in objstm 3 index 0, 5 xref.
+        let mut rows: Vec<u8> = vec![0, 0, 0, 0];
+        for off in &offsets {
+            rows.extend_from_slice(&[1, (*off >> 8) as u8, *off as u8, 0]);
+        }
+        rows.extend_from_slice(&[2, 0, 3, 0]);
+        rows.extend_from_slice(&[1, (xref_off >> 8) as u8, xref_off as u8, 0]);
+        out.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /XRef /Size 6 /W [1 2 1] /Root 1 0 R /Length {} >>\nstream\n",
+                rows.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&rows);
+        out.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_off}\n%%EOF").as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn javascript_in_well_formed_uncompressed_object_stream_is_detected() {
+        let pdf = pdf_with_objstm("/First 4", "4 0 << /S /JavaScript /JS (app.alert(1)) >>");
+        assert!(
+            count_parsed_pdf_names(&pdf).is_some(),
+            "well-formed fixture must parse fully"
+        );
+        assert_eq!(score(&pdf), 350);
+    }
+
+    #[test]
+    fn dropped_object_stream_is_reported_incomplete_and_scanned_raw() {
+        // Missing `/First`: the lenient loader drops the object stream but the document still
+        // loads. The parse must be reported incomplete so stream bodies keep their raw scan.
+        let pdf = pdf_with_objstm("", "4 0 << /S /JavaScript /JS (app.alert(1)) >>");
+        assert!(
+            lopdf::Document::load_mem(&pdf).is_ok(),
+            "fixture must still load leniently"
+        );
+        assert!(count_parsed_pdf_names(&pdf).is_none());
+        assert_eq!(score(&pdf), 350);
     }
 
     #[test]

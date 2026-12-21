@@ -1928,26 +1928,66 @@ fn collect_pdf_object_strings(
     }
 }
 
-/// Streams whose decoded bytes are PDF syntax or binary rather than document text:
-/// object streams (their members are already parsed into `doc.objects` and walked for
-/// strings), cross-reference streams, image XObjects and embedded font programs. Their
-/// printable runs are integer arrays (glyph widths, offsets) that spuriously satisfy
-/// checksum-validated ID rules such as `123 456 782`-formatted TFNs.
-fn is_non_text_pdf_stream(dict: &lopdf::Dictionary) -> bool {
-    let name_is = |key: &[u8], vals: &[&[u8]]| {
-        dict.get(key)
+/// IDs of streams whose decoded bytes are PDF syntax or binary rather than document text,
+/// established from their document role rather than from keys they carry:
+/// - embedded font programs: streams referenced from a `/FontDescriptor`'s
+///   `/FontFile`, `/FontFile2` or `/FontFile3` entry;
+/// - image XObjects: `/Type /XObject` (or untyped) streams with `/Subtype /Image`;
+/// - cross-reference streams (`/Type /XRef`);
+/// - object streams (`/Type /ObjStm`), but only when every object the xref table places
+///   in them was loaded into `doc.objects`, so their members are walked for strings.
+///
+/// Printable runs from these streams are integer arrays (glyph widths, offsets) that
+/// spuriously satisfy checksum-validated ID rules such as `123 456 782`-formatted TFNs.
+/// Anything not positively identified (metadata, attachments, content) is still scanned.
+fn non_text_pdf_stream_ids(doc: &lopdf::Document) -> std::collections::HashSet<lopdf::ObjectId> {
+    let mut ids = std::collections::HashSet::new();
+    let name_of = |d: &lopdf::Dictionary, key: &[u8]| -> Option<Vec<u8>> {
+        d.get(key)
             .ok()
             .and_then(|o| o.as_name().ok())
-            .is_some_and(|n| vals.contains(&n))
+            .map(|n| n.to_vec())
     };
-    name_is(b"Type", &[b"ObjStm", b"XRef"])
-        || name_is(
-            b"Subtype",
-            &[b"Image", b"Type1C", b"CIDFontType0C", b"OpenType"],
-        )
-        || dict.has(b"Length1")
-        || dict.has(b"Length2")
-        || dict.has(b"Length3")
+
+    // Objects the xref table says live in each object stream.
+    let mut objstm_members: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (num, entry) in &doc.reference_table.entries {
+        if let lopdf::xref::XrefEntry::Compressed { container, .. } = entry {
+            objstm_members.entry(*container).or_default().push(*num);
+        }
+    }
+
+    for (id, obj) in &doc.objects {
+        match obj {
+            lopdf::Object::Stream(stream) => {
+                let ty = name_of(&stream.dict, b"Type");
+                let subtype = name_of(&stream.dict, b"Subtype");
+                let is_image = subtype.as_deref() == Some(b"Image".as_slice())
+                    && matches!(ty.as_deref(), None | Some(b"XObject"));
+                let is_xref = ty.as_deref() == Some(b"XRef".as_slice());
+                let is_loaded_objstm = ty.as_deref() == Some(b"ObjStm".as_slice())
+                    && objstm_members.get(&id.0).is_some_and(|members| {
+                        members.iter().all(|n| doc.objects.contains_key(&(*n, 0)))
+                    });
+                if is_image || is_xref || is_loaded_objstm {
+                    ids.insert(*id);
+                }
+            }
+            lopdf::Object::Dictionary(dict)
+                if name_of(dict, b"Type").as_deref() == Some(b"FontDescriptor".as_slice()) =>
+            {
+                for key in [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"] {
+                    if let Ok(lopdf::Object::Reference(r)) = dict.get(key) {
+                        if matches!(doc.objects.get(r), Some(lopdf::Object::Stream(_))) {
+                            ids.insert(*r);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
 }
 
 fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
@@ -2019,7 +2059,8 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
 
                 let mut decompressed_budget = MAX_PDF_DECOMPRESSED_BYTES;
                 let mut streams_processed = 0usize;
-                for obj in doc.objects.values() {
+                let skip_streams = non_text_pdf_stream_ids(&doc);
+                for (obj_id, obj) in &doc.objects {
                     if text_budget > 0 && visited_objs < 4096 {
                         collect_pdf_object_strings(
                             obj,
@@ -2030,7 +2071,7 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
                         );
                     }
                     if let lopdf::Object::Stream(stream) = obj {
-                        if is_non_text_pdf_stream(&stream.dict) {
+                        if skip_streams.contains(obj_id) {
                             continue;
                         }
                         if streams_processed >= MAX_PDF_STREAMS {
@@ -4182,18 +4223,29 @@ mod tests {
         assert_eq!(rep_pdf.findings[0].location, "pdf:text");
     }
 
-    #[test]
-    fn pdf_font_and_object_stream_integers_are_not_scanned_as_tfns() {
-        // GRiCk playbook false positive: glyph-width arrays such as `[591 607 610]` in a
-        // compressed object stream passed the 3-3-3 TFN format + mod-11 checksum.
+    fn pdf_tfn_test_doc(
+        font_file_dict: lopdf::Dictionary,
+        font_body: &str,
+        metadata: Option<&str>,
+        use_object_streams: bool,
+    ) -> Vec<u8> {
         use lopdf::dictionary;
-        let widths = "[684 312 576 591 607 610 628 534] [367 367 210 210]";
         let mut doc = lopdf::Document::with_version("1.7");
         let pages_id = doc.new_object_id();
         let font_file = doc.add_object(lopdf::Stream::new(
-            dictionary! { "Length1" => 64, "Subtype" => "Type1C" },
-            widths.as_bytes().to_vec(),
+            font_file_dict,
+            font_body.as_bytes().to_vec(),
         ));
+        let descriptor = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Demo",
+            "FontFile3" => font_file,
+        });
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Demo",
+            "FontDescriptor" => descriptor,
+            "Widths" => vec![684.into(), 312.into(), 576.into()],
+        });
         let content = doc.add_object(lopdf::Stream::new(
             lopdf::Dictionary::new(),
             b"BT /F1 12 Tf (Playbook overview) Tj ET".to_vec(),
@@ -4202,7 +4254,7 @@ mod tests {
             "Type" => "Page",
             "Parent" => pages_id,
             "Contents" => content,
-            "FontFile3" => font_file,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
         });
         doc.objects.insert(
             pages_id,
@@ -4212,23 +4264,78 @@ mod tests {
                 "Count" => 1,
             }),
         );
-        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        let mut catalog = dictionary! { "Type" => "Catalog", "Pages" => pages_id };
+        if let Some(xmp) = metadata {
+            // Textual XMP metadata that happens to carry a font-like `/Length1` key.
+            let meta = doc.add_object(lopdf::Stream::new(
+                dictionary! { "Type" => "Metadata", "Subtype" => "XML", "Length1" => 0 },
+                xmp.as_bytes().to_vec(),
+            ));
+            catalog.set("Metadata", meta);
+        }
+        let catalog_id = doc.add_object(catalog);
         doc.trailer.set("Root", catalog_id);
         let mut pdf = Vec::new();
-        doc.save_to(&mut pdf).unwrap();
+        if use_object_streams {
+            let opts = lopdf::SaveOptions::builder()
+                .use_object_streams(true)
+                .use_xref_streams(true)
+                .compression_level(6)
+                .build();
+            doc.save_with_options(&mut pdf, opts).unwrap();
+        } else {
+            doc.save_to(&mut pdf).unwrap();
+        }
+        pdf
+    }
 
-        let rep = scan_bytes_dlp(
-            &pdf,
+    fn tfn_findings(pdf: &[u8]) -> Vec<DlpFinding> {
+        scan_bytes_dlp(
+            pdf,
             "document/pdf",
             "playbook.pdf",
             &DlpPolicy::preset_default(),
-        );
-        assert!(
-            rep.findings.iter().all(|f| f.rule_id != "DLP-AU-TFN"),
-            "font program integers must not be reported as TFNs: {:?}",
-            rep.findings
-        );
-        // Sanity: the same digits in real page text are still caught.
+        )
+        .findings
+        .into_iter()
+        .filter(|f| f.rule_id == "DLP-AU-TFN")
+        .collect()
+    }
+
+    #[test]
+    fn pdf_font_and_object_stream_integers_are_not_scanned_as_tfns() {
+        // GRiCk playbook false positive: glyph-width arrays such as `[591 607 610]` in a font
+        // program / compressed object stream passed the 3-3-3 TFN format + mod-11 checksum.
+        use lopdf::dictionary;
+        let widths = "[684 312 576 591 607 610 628 534] [367 367 210 210]";
+        for objstm in [false, true] {
+            let pdf = pdf_tfn_test_doc(dictionary! { "Subtype" => "Type1C" }, widths, None, objstm);
+            let hits = tfn_findings(&pdf);
+            assert!(
+                hits.is_empty(),
+                "font program integers must not be reported as TFNs (objstm={objstm}): {hits:?}"
+            );
+        }
+        // Sanity: the same digits are a checksum-valid TFN.
         assert!(au_tfn_valid("591607610"));
+    }
+
+    #[test]
+    fn pdf_textual_metadata_with_font_like_keys_is_still_scanned() {
+        // A `/Length1` key alone must not cause a textual stream to be skipped.
+        use lopdf::dictionary;
+        let xmp =
+            "<x:xmpmeta><dc:description>Employee TFN: 123 456 782</dc:description></x:xmpmeta>";
+        let pdf = pdf_tfn_test_doc(
+            dictionary! { "Subtype" => "Type1C" },
+            "[684 312 576]",
+            Some(xmp),
+            false,
+        );
+        assert_eq!(
+            tfn_findings(&pdf).len(),
+            1,
+            "TFN in XMP metadata must be detected"
+        );
     }
 }
