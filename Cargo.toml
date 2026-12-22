@@ -61,7 +61,7 @@ md-5 = "0.11"
 hex = "0.4"
 base64 = "0.22"
 argon2 = "0.6"
-rand = "0.8"
+rand = "0.10"
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
 ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
 aws-lc-rs = "1.20"
