@@ -1098,6 +1098,14 @@ impl Datastore {
                 restrict_dir_mode_0700(parent);
             }
         }
+        // Switch a new database to WAL on one connection first. The change needs an exclusive lock
+        // and ignores `busy_timeout`, so pool connections doing it together fail with "locked".
+        rusqlite::Connection::open(path)?.pragma_update_and_check(
+            None,
+            "journal_mode",
+            "WAL",
+            |_| Ok(()),
+        )?;
         let manager = SqliteConnectionManager::file(path).with_init(|conn| {
             conn.execute_batch(
                 "PRAGMA busy_timeout = 5000;
@@ -3293,16 +3301,24 @@ impl Datastore {
             return Ok(None);
         }
 
+        let mut any_hash = format!("({})", conds.join(" OR "));
+        // MD5 and SHA-1 collisions can be made on purpose. When an allowlist entry also has a
+        // SHA-256 it must match, or a benign file would vouch for its malicious twin.
+        if table == "safelist" {
+            if let Some(s) = sha256.map(str::trim).filter(|s| !s.is_empty()) {
+                any_hash.push_str(" AND COALESCE(hash_sha256, '') IN ('', ?)");
+                binds.push(SqlValue::Text(s.to_ascii_lowercase()));
+            }
+        }
         let now = fmt_dt(Utc::now());
         binds.push(SqlValue::Text(now));
 
         let sql = format!(
             "SELECT data FROM {table}
              WHERE enabled = 1
-               AND ({})
+               AND {any_hash}
                AND (expiry_ts IS NULL OR expiry_ts > ?)
-             LIMIT 1",
-            conds.join(" OR ")
+             LIMIT 1"
         );
         let conn = self.conn()?;
         let param_refs: Vec<&dyn ToSql> = binds.iter().map(|v| v as &dyn ToSql).collect();
@@ -5121,6 +5137,23 @@ impl Datastore {
             }
         }
 
+        let mut approved_shas: BTreeSet<String> = BTreeSet::new();
+        for sha in &target_shas {
+            let approved_elsewhere: bool = tx.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM transfer_quarantine
+                     WHERE status = 'approved_released' AND id <> ?1
+                       AND (json_extract(data, '$.sha256') = ?2
+                            OR json_extract(data, '$.clean_sha256') = ?2)
+                 )",
+                params![quarantine_id, sha],
+                |r| r.get(0),
+            )?;
+            if approved_elsewhere {
+                approved_shas.insert(sha.clone());
+            }
+        }
+
         let active_shares: Vec<(String, String)> = {
             let mut stmt = tx.prepare("SELECT id, data FROM external_shares WHERE revoked = 0")?;
             let mapped =
@@ -5134,11 +5167,14 @@ impl Datastore {
                 continue;
             };
             let matches_direct_qid = share.quarantine_id.as_deref() == Some(quarantine_id);
-            let matches_sha = share
-                .file_sha256
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .is_some_and(|s| target_shas.contains(&s));
+            // A share that names its own approval stands or falls with that item. Matching by hash is
+            // only for shares without one, and not when another approval covers the same file.
+            let matches_sha = share.quarantine_id.is_none()
+                && share
+                    .file_sha256
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .is_some_and(|s| target_shas.contains(&s) && !approved_shas.contains(&s));
             let matches_upload = share
                 .uploaded_files
                 .iter()
@@ -6220,6 +6256,7 @@ impl Datastore {
         })?;
 
         let mut expected_prev = AUDIT_GENESIS_HASH.to_string();
+        let mut last_id: Option<i64> = None;
         let mut total_entries: u64 = 0;
         let mut verified_entries: u64 = 0;
         let mut first_broken_id: Option<i64> = None;
@@ -6232,31 +6269,47 @@ impl Datastore {
             total_entries += 1;
 
             if first_broken_id.is_none() {
-                if prev_hash != expected_prev {
+                let recomputed = compute_audit_entry_hash(
+                    &prev_hash,
+                    &ts_s,
+                    &actor,
+                    &action,
+                    &target,
+                    &outcome,
+                    &detail_json,
+                );
+                let step_ok = crate::filestore::audit_chain_step_valid_bytes(
+                    last_id.is_some(),
+                    last_id.unwrap_or(0),
+                    id,
+                    prev_hash.as_bytes(),
+                    expected_prev.as_bytes(),
+                    entry_hash.as_bytes(),
+                    recomputed.as_bytes(),
+                );
+                if !step_ok {
                     first_broken_id = Some(id);
-                    first_error = Some(format!(
-                        "Hash chain link broken at audit entry id={id}: prev_hash mismatch (expected {expected_prev}, found {prev_hash})"
-                    ));
-                } else {
-                    let recomputed = compute_audit_entry_hash(
-                        &prev_hash,
-                        &ts_s,
-                        &actor,
-                        &action,
-                        &target,
-                        &outcome,
-                        &detail_json,
-                    );
-                    if entry_hash != recomputed {
-                        first_broken_id = Some(id);
+                    if let Some(prev_i) = last_id {
+                        if id <= prev_i {
+                            first_error = Some(format!(
+                                "Audit entry sequence out of order at id={id} (previous id={prev_i})"
+                            ));
+                        }
+                    }
+                    if first_error.is_none() && prev_hash != expected_prev {
+                        first_error = Some(format!(
+                            "Hash chain link broken at audit entry id={id}: prev_hash mismatch (expected {expected_prev}, found {prev_hash})"
+                        ));
+                    } else if first_error.is_none() {
                         first_error = Some(format!(
                             "Audit entry tampered at id={id}: entry_hash mismatch (expected {recomputed}, found {entry_hash})"
                         ));
-                    } else {
-                        verified_entries += 1;
-                        expected_prev = entry_hash.clone();
-                        head_hash = entry_hash;
                     }
+                } else {
+                    verified_entries += 1;
+                    last_id = Some(id);
+                    expected_prev = entry_hash.clone();
+                    head_hash = entry_hash;
                 }
             }
         }

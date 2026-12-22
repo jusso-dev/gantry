@@ -35,6 +35,7 @@ impl HousekeepingHandle {
     }
 }
 
+// TRUSTED: cancels and aborts the background housekeeping Tokio task on drop; never touched by verified directional/SSRF predicates.
 impl Drop for HousekeepingHandle {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);

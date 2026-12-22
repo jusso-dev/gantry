@@ -812,7 +812,7 @@ async fn run_parser_in_sandbox(
     cmd.arg("--parser-worker").env_clear();
     let mut allowed_env: Vec<&str> = vec!["PATH", "RUST_LOG"];
     if service_name == "VulnSbom" {
-        allowed_env.push("GANTRY_VULN_DB_PATH");
+        allowed_env.push("GANTRY_OSV_BUNDLE_PATH");
     }
     for var in allowed_env {
         if let Ok(val) = std::env::var(var) {

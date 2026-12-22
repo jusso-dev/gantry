@@ -16,6 +16,8 @@ use crate::state::AppState;
 const MAX_USERNAME_BYTES: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 1024;
 
+static ADMIN_CHANGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn clamp_user_settings(mut settings: UserSettings) -> UserSettings {
     settings.ttl = settings.ttl.clamp(1, 365);
     settings
@@ -239,6 +241,25 @@ pub async fn save_user(
         let mut revoked_shares_and_workflows = false;
         let mut race_abort_reason: Option<&'static str> = None;
 
+        // Serialise changes that can remove an administrator, so two of them cannot each see the
+        // other as the one that remains.
+        let _admin_guard = ADMIN_CHANGE_LOCK.lock().await;
+        if req_is_admin == Some(false) || req_is_active == Some(false) {
+            let users = state.db().list_users()?;
+            let is_active_admin = |u: &User| u.is_admin && u.is_active;
+            let target_is_admin = users
+                .iter()
+                .any(|u| u.username == uname && is_active_admin(u));
+            let another_remains = users
+                .iter()
+                .any(|u| u.username != uname && is_active_admin(u));
+            if target_is_admin && !another_remains {
+                return Err(ApiError::Conflict(
+                    "This is the only active administrator; promote another user first".to_string(),
+                ));
+            }
+        }
+
         let updated_opt = state
             .db()
             .update_existing_user_atomic(uname, |u| {
@@ -315,8 +336,7 @@ pub async fn save_user(
                     // cannot survive deactivation, password reset, demotion, or clearance downgrade.
                     u.api_keys.clear();
                     revoked_credentials = true;
-                    revoked_shares_and_workflows =
-                        deactivated || admin_removed || roles_removed || clearance_lowered;
+                    revoked_shares_and_workflows = true;
                 }
 
                 Ok(())
@@ -459,6 +479,7 @@ pub async fn delete_user(
             "You cannot delete your own account".to_string(),
         ));
     }
+    let _admin_guard = ADMIN_CHANGE_LOCK.lock().await;
     let deleted = state.db().delete_user(&username)?;
     if !deleted {
         return Err(ApiError::NotFound(format!("User '{username}' not found")));

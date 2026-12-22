@@ -84,15 +84,65 @@ pub fn load_http_tls_acceptor(
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
-/// Axum `Listener` wrapping a `TcpListener` with `tokio-rustls` TLS 1.3 / mTLS termination.
+/// Handshakes allowed to be in progress at once. Further clients wait in the TCP backlog.
+const MAX_PENDING_TLS_HANDSHAKES: usize = 256;
+
+/// Axum `Listener` wrapping a `TcpListener` with `tokio-rustls` TLS / mTLS termination.
+///
+/// Each handshake runs in its own task. Awaiting it inside `accept` would let one client that
+/// connects and stays silent hold up every other new connection.
 pub struct RustlsTcpListener {
-    inner: TcpListener,
-    acceptor: TlsAcceptor,
+    local_addr: std::io::Result<SocketAddr>,
+    ready: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    accept_task: tokio::task::JoinHandle<()>,
 }
 
 impl RustlsTcpListener {
     pub fn new(inner: TcpListener, acceptor: TlsAcceptor) -> Self {
-        Self { inner, acceptor }
+        let local_addr = inner.local_addr();
+        let (tx, ready) = tokio::sync::mpsc::channel(32);
+        let accept_task = tokio::spawn(async move {
+            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_TLS_HANDSHAKES));
+            loop {
+                let Ok(permit) = slots.clone().acquire_owned().await else {
+                    return;
+                };
+                let (tcp, peer) = match inner.accept().await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!(error = %err, "HTTPS TCP accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let acceptor = acceptor.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = tcp.set_nodelay(true);
+                    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                        Ok(Ok(tls_stream)) => {
+                            let _ = tx.send((tls_stream, peer)).await;
+                        }
+                        Ok(Err(err)) => {
+                            warn!(peer = %peer, error = %err, "HTTPS TLS/mTLS handshake rejected");
+                        }
+                        Err(_) => warn!(peer = %peer, "HTTPS TLS handshake timed out"),
+                    }
+                });
+            }
+        });
+        Self {
+            local_addr,
+            ready,
+            accept_task,
+        }
+    }
+}
+
+impl Drop for RustlsTcpListener {
+    fn drop(&mut self) {
+        self.accept_task.abort();
     }
 }
 
@@ -101,30 +151,18 @@ impl Listener for RustlsTcpListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (tcp, peer) = match self.inner.accept().await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    warn!(error = %err, "HTTPS TCP accept error");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            };
-            let _ = tcp.set_nodelay(true);
-            match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, self.acceptor.accept(tcp)).await {
-                Ok(Ok(tls_stream)) => return (tls_stream, peer),
-                Ok(Err(err)) => {
-                    warn!(peer = %peer, error = %err, "HTTPS TLS/mTLS handshake rejected");
-                }
-                Err(_) => {
-                    warn!(peer = %peer, "HTTPS TLS handshake timed out");
-                }
-            }
+        match self.ready.recv().await {
+            Some(pair) => pair,
+            // The accept task only ends when this listener is dropped.
+            None => std::future::pending().await,
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.inner.local_addr()
+        match &self.local_addr {
+            Ok(addr) => Ok(*addr),
+            Err(err) => Err(std::io::Error::new(err.kind(), err.to_string())),
+        }
     }
 }
 
@@ -156,5 +194,51 @@ pub async fn run_healthcheck(target_url: &str) -> anyhow::Result<()> {
             target_url,
             resp.status().as_u16()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream as Client;
+
+    /// A client that connects and says nothing must not delay anyone else's connection.
+    #[tokio::test]
+    async fn silent_client_does_not_block_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+        let made = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+            ])
+            .args(["-nodes", "-days", "2", "-subj", "/CN=localhost", "-keyout"])
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let acceptor = load_http_tls_acceptor(&cert, &key, None).unwrap();
+        let inner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = inner.local_addr().unwrap();
+        let mut listener = RustlsTcpListener::new(inner, acceptor);
+
+        let _silent = Client::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let http = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let request =
+            tokio::spawn(async move { http.get(format!("https://{addr}/")).send().await });
+        tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("a silent client held up the next connection");
+        request.abort();
     }
 }

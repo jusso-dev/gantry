@@ -67,11 +67,22 @@ pub fn is_restricted_for_egress(classification: &str, engine: &ClassificationEng
         OUTBOUND_BLOCK_LEVEL
     };
     match engine.parts(classification) {
-        Ok(parts) => {
-            parts.level >= threshold || !parts.required.is_empty() || !parts.groups.is_empty()
-        }
+        Ok(parts) => gantry_markings::parts_restricted_for_egress(&parts, threshold),
         Err(_) => true,
     }
+}
+
+/// The built-in TLP 2.0 and AU PSPF/ISM engines, in that order.
+pub(crate) fn builtin_marking_engines(
+) -> (&'static ClassificationEngine, &'static ClassificationEngine) {
+    static TLP_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
+    static PSPF_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
+    let tlp = TLP_ENGINE.get_or_init(ClassificationEngine::default);
+    let pspf = PSPF_ENGINE.get_or_init(|| {
+        ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
+            .expect("built-in AU PSPF/ISM config must be valid")
+    });
+    (tlp, pspf)
 }
 
 /// Returns `true` when the classification is restricted for outbound transmission:
@@ -86,13 +97,7 @@ pub fn is_tlp_red(classification: &str) -> bool {
     if classification.trim().is_empty() {
         return true;
     }
-    static TLP_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
-    static PSPF_ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
-    let tlp = TLP_ENGINE.get_or_init(ClassificationEngine::default);
-    let pspf = PSPF_ENGINE.get_or_init(|| {
-        ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
-            .expect("built-in AU PSPF/ISM config must be valid")
-    });
+    let (tlp, pspf) = builtin_marking_engines();
 
     if is_pspf_preset_active() {
         if pspf.parts(classification).is_ok() {

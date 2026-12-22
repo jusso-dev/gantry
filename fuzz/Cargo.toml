@@ -1,0 +1,71 @@
+[package]
+name = "gantry-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+gantry-markings = { path = "../crates/gantry-markings" }
+gantry-models = { path = "../crates/gantry-models" }
+gantry-core = { path = "../crates/gantry-core" }
+gantry-services = { path = "../crates/gantry-services" }
+
+[[bin]]
+name = "fuzz_pdf_cdr"
+path = "fuzz_targets/fuzz_pdf_cdr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ooxml_cdr"
+path = "fuzz_targets/fuzz_ooxml_cdr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_html_svg_cdr"
+path = "fuzz_targets/fuzz_html_svg_cdr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_image_cdr"
+path = "fuzz_targets/fuzz_image_cdr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_archive_cdr"
+path = "fuzz_targets/fuzz_archive_cdr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_decrypt"
+path = "fuzz_targets/fuzz_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_structured_data"
+path = "fuzz_targets/fuzz_structured_data.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_markings_parser"
+path = "fuzz_targets/fuzz_markings_parser.rs"
+test = false
+doc = false
+bench = false

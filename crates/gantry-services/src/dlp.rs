@@ -595,7 +595,7 @@ fn patterns() -> &'static DlpPatterns {
         gcp_key: Regex::new(r"AIza[0-9A-Za-z_-]{35}").unwrap(),
         slack_token: Regex::new(r"xox[baprs]-[0-9A-Za-z-]{10,48}").unwrap(),
         pem_key: Regex::new(
-            r"(?s)-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----(?:.*?-----END (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----)?",
+            r"(?s)-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----)?",
         )
         .unwrap(),
         jwt: Regex::new(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
@@ -713,6 +713,37 @@ fn is_token_boundary(text: &str, start: usize, end: usize, extra_disallowed: &[u
         .map(|b| !b.is_ascii_alphanumeric() && !extra_disallowed.contains(&b))
         .unwrap_or(true);
     before_ok && after_ok
+}
+
+fn digits_of(s: &str) -> String {
+    s.chars().filter(char::is_ascii_digit).collect()
+}
+
+/// Matches that pass `accept`. After a rejected match the search resumes one character later, not
+/// after its end: in `1990 123 456 782` the pattern first takes `990 123 456`, which must not hide
+/// the real number that starts inside it.
+fn find_accepted<'t>(
+    re: &Regex,
+    text: &'t str,
+    accept: impl Fn(&regex::Match<'t>) -> bool,
+) -> Vec<regex::Match<'t>> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let Some(m) = re.find_at(text, at) {
+        if accept(&m) {
+            at = m.end().max(m.start() + 1);
+            out.push(m);
+            if out.len() > MAX_SPAN_MATCHES_PER_SCAN {
+                break;
+            }
+        } else {
+            at = next_char_boundary(text, m.start() + 1);
+        }
+        if at > text.len() {
+            break;
+        }
+    }
+    out
 }
 
 fn build_context_window(prefix_context: &str, text: &str, start: usize, end: usize) -> String {
@@ -860,6 +891,13 @@ fn scan_text_spans(
         let action = policy.secrets_action;
 
         for m in pat.pem_key.find_iter(text) {
+            // Without an END line the key body lies outside this match (Word stores one line per
+            // paragraph), so redacting would release it. Block instead.
+            let action = if action == DlpAction::Redact && !m.as_str().contains("-----END") {
+                DlpAction::Block
+            } else {
+                action
+            };
             push_span!(SpanMatch {
                 start: m.start(),
                 end: m.end(),
@@ -986,7 +1024,9 @@ fn scan_text_spans(
     if !cap_reached && policy.financial_action != DlpAction::Allow {
         let action = policy.financial_action;
 
-        for m in pat.credit_card.find_iter(text) {
+        for m in find_accepted(&pat.credit_card, text, |m| {
+            is_alnum_boundary(text, m.start(), m.end()) && luhn_valid(&digits_of(m.as_str()))
+        }) {
             if !is_alnum_boundary(text, m.start(), m.end()) {
                 continue;
             }
@@ -1049,7 +1089,9 @@ fn scan_text_spans(
         }
 
         if !cap_reached {
-            for m in pat.au_abn.find_iter(text) {
+            for m in find_accepted(&pat.au_abn, text, |m| {
+                is_alnum_boundary(text, m.start(), m.end()) && au_abn_valid(&digits_of(m.as_str()))
+            }) {
                 if !is_alnum_boundary(text, m.start(), m.end()) {
                     continue;
                 }
@@ -1074,7 +1116,10 @@ fn scan_text_spans(
         }
 
         if !cap_reached {
-            for m in pat.au_acn.find_iter(text) {
+            for m in find_accepted(&pat.au_acn, text, |m| {
+                is_token_boundary(text, m.start(), m.end(), b"-")
+                    && au_acn_valid(&digits_of(m.as_str()))
+            }) {
                 if !is_token_boundary(text, m.start(), m.end(), b"-") {
                     continue;
                 }
@@ -1141,7 +1186,9 @@ fn scan_text_spans(
     if !cap_reached && policy.gov_id_action != DlpAction::Allow {
         let action = policy.gov_id_action;
 
-        for m in pat.au_medicare.find_iter(text) {
+        for m in find_accepted(&pat.au_medicare, text, |m| {
+            is_alnum_boundary(text, m.start(), m.end()) && au_medicare_valid(&digits_of(m.as_str()))
+        }) {
             if !is_alnum_boundary(text, m.start(), m.end()) {
                 continue;
             }
@@ -1190,7 +1237,10 @@ fn scan_text_spans(
         }
 
         if !cap_reached {
-            for m in pat.au_tfn.find_iter(text) {
+            for m in find_accepted(&pat.au_tfn, text, |m| {
+                is_token_boundary(text, m.start(), m.end(), b"-")
+                    && au_tfn_valid(&digits_of(m.as_str()))
+            }) {
                 if !is_token_boundary(text, m.start(), m.end(), b"-") {
                     continue;
                 }
@@ -4155,5 +4205,24 @@ mod tests {
         assert_eq!(rep_pdf.total_matches, 1);
         assert_eq!(rep_pdf.findings[0].rule_id, "DLP-AWS-KEY");
         assert_eq!(rep_pdf.findings[0].location, "pdf:text");
+    }
+
+    #[test]
+    fn number_that_follows_other_digits_is_still_found() {
+        let policy = DlpPolicy {
+            pii_action: DlpAction::Block,
+            financial_action: DlpAction::Block,
+            ..DlpPolicy::default()
+        };
+        for (text, rule) in [
+            ("born 1990 123 456 782 tfn", "DLP-AU-TFN"),
+            ("ref 5500 4111 1111 1111 1111", "DLP-CC-LUHN"),
+        ] {
+            let report = scan_bytes_dlp(text.as_bytes(), "text/plain", "a.txt", &policy);
+            assert!(
+                report.findings.iter().any(|f| f.rule_id == rule),
+                "{text}: {report:?}"
+            );
+        }
     }
 }

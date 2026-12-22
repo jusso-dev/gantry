@@ -1,3 +1,6 @@
+#[cfg(verus_only)]
+mod verus_specs;
+
 pub mod adapters;
 pub mod alerter;
 pub mod config;
@@ -49,11 +52,13 @@ pub use marking_detector::{
     MipSensitivityLabel,
 };
 pub use mft_connectors::{
-    build_s3_sigv4_headers, is_allowed_mft_secret_env, is_connector_due, resolve_mft_secret,
-    s3_delete_object, s3_get_object, s3_list_objects, s3_put_object, sftp_pull_file,
-    sftp_push_file, sharepoint_acquire_token, sharepoint_download_item, sharepoint_list_files,
-    sharepoint_upload_item, smb_push_file, validate_mft_config, RemoteMftObject,
-    MAX_MFT_OBJECT_BYTES, MAX_MFT_SWEEP_ITEMS,
+    azure_blob_delete_object, azure_blob_get_object, azure_blob_list_objects,
+    azure_blob_put_object, azure_blob_resolve_auth, build_azure_shared_key_auth,
+    build_s3_sigv4_headers, is_allowed_mft_secret_env, is_connector_due, local_name_for_remote,
+    resolve_azure_outbound_target, resolve_mft_secret, s3_delete_object, s3_get_object,
+    s3_list_objects, s3_put_object, sftp_pull_file, sftp_push_file, sharepoint_acquire_token,
+    sharepoint_download_item, sharepoint_list_files, sharepoint_upload_item, smb_push_file,
+    validate_mft_config, AzureBlobAuth, RemoteMftObject, MAX_MFT_OBJECT_BYTES, MAX_MFT_SWEEP_ITEMS,
 };
 pub use notifications::{
     remediation_steps_for_reasons, send_smtp_notification, spawn_transfer_notification,

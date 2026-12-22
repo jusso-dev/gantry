@@ -361,56 +361,212 @@ fn deterministic_stix_uuid(namespace: &str, seed: &str) -> String {
     )
 }
 
+/// TLP 2.0 marking for data that leaves in a STIX bundle or MISP event.
+///
+/// The classification is parsed, not searched for words, so every spelling of a level
+/// (`OFFICIAL: Sensitive`, `O:S`, `OS`) gets the same marking. One that cannot be parsed is marked
+/// RED: TLP:CLEAR tells the recipient the data may be published.
 fn stix_tlp_marking_for_classification(classification: &str) -> (&'static str, &'static str) {
-    let upper = classification.trim().to_ascii_uppercase();
-    if upper.contains("RED") || upper.contains("TOP SECRET") || upper.contains("SECRET") {
-        (STIX_TLP_RED_ID, "red")
-    } else if upper.contains("AMBER+STRICT") || upper.contains("PROTECTED") {
-        (STIX_TLP_AMBER_STRICT_ID, "amber+strict")
-    } else if upper.contains("AMBER") || upper.contains("OFFICIAL:SENSITIVE") {
-        (STIX_TLP_AMBER_ID, "amber")
-    } else if upper.contains("GREEN") {
-        (STIX_TLP_GREEN_ID, "green")
-    } else {
-        (STIX_TLP_CLEAR_ID, "clear")
+    const CLEAR: (&str, &str) = (STIX_TLP_CLEAR_ID, "clear");
+    const GREEN: (&str, &str) = (STIX_TLP_GREEN_ID, "green");
+    const AMBER: (&str, &str) = (STIX_TLP_AMBER_ID, "amber");
+    const AMBER_STRICT: (&str, &str) = (STIX_TLP_AMBER_STRICT_ID, "amber+strict");
+    const RED: (&str, &str) = (STIX_TLP_RED_ID, "red");
+
+    let trimmed = classification.trim();
+    if trimmed.is_empty() {
+        return RED;
     }
+    let (tlp, pspf) = crate::external_intel::builtin_marking_engines();
+    // PSPF lists TLP names as aliases of its own levels, so TLP markings go to the TLP engine first.
+    let is_tlp = trimmed
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("TLP:"));
+    let as_tlp = || {
+        tlp.parts(trimmed).ok().map(|p| {
+            let marking = match p.level {
+                ..=100 => CLEAR,
+                101..=110 => GREEN,
+                111..=120 => AMBER,
+                121..=125 => AMBER_STRICT,
+                _ => RED,
+            };
+            (p, marking)
+        })
+    };
+    let as_pspf = || {
+        pspf.parts(trimmed).ok().map(|p| {
+            let marking = match p.level {
+                // Not CLEAR: OFFICIAL information is not approved for publication by default.
+                ..=100 => GREEN,
+                101..=110 => AMBER,
+                111..=120 => AMBER_STRICT,
+                _ => RED,
+            };
+            (p, marking)
+        })
+    };
+    let parsed = if is_tlp {
+        as_tlp().or_else(as_pspf)
+    } else {
+        as_pspf().or_else(as_tlp)
+    };
+    let Some((parts, marking)) = parsed else {
+        return RED;
+    };
+    // TLP has no equivalent of CABINET, AUSTEO and other caveats. Do not let one drop out silently.
+    let has_caveat =
+        !(parts.required.is_empty() && parts.groups.is_empty() && parts.subgroups.is_empty());
+    if has_caveat && marking != RED {
+        AMBER_STRICT
+    } else {
+        marking
+    }
+}
+
+/// Markings that carry no classification: copyright statements, and the Permissible Actions
+/// Protocol, which limits what may be done with an indicator rather than who may see it.
+fn is_unclassified_marking(definition_type: &str, label: &str) -> bool {
+    let kind = definition_type.trim().to_ascii_lowercase();
+    matches!(kind.as_str(), "statement" | "pap")
+        || label.trim().to_ascii_uppercase().starts_with("PAP:")
+}
+
+/// Whether `label` is a TLP or PSPF classification.
+fn is_known_classification(label: &str) -> bool {
+    let (tlp, pspf) = crate::external_intel::builtin_marking_engines();
+    !label.trim().is_empty() && (tlp.parts(label).is_ok() || pspf.parts(label).is_ok())
+}
+
+/// TLP label for a classification written in any supported scheme, or `TLP:RED` if it cannot be
+/// read. Used to store imported data when the active scheme has no such level.
+pub fn tlp_label_for_classification(classification: &str) -> String {
+    let (_, name) = stix_tlp_marking_for_classification(classification);
+    format!("TLP:{}", name.to_ascii_uppercase())
+}
+
+/// Classification of an imported object, from every marking it carries.
+struct ImportedMarking {
+    classification: String,
+    /// The object was marked, but with something Gantry does not understand.
+    unreadable: bool,
+}
+
+/// The strictest of `labels`. One that cannot be read counts as `TLP:RED`, because the sender marked
+/// the object for a reason. `fallback` applies only to objects with no marking at all.
+fn strictest_marking<'a>(
+    labels: impl IntoIterator<Item = &'a str>,
+    fallback: &str,
+) -> ImportedMarking {
+    let rank = |label: &str| match stix_tlp_marking_for_classification(label).1 {
+        "clear" => 0,
+        "green" => 1,
+        "amber" => 2,
+        "amber+strict" => 3,
+        _ => 4,
+    };
+    let mut best: Option<(i32, String)> = None;
+    let mut unreadable = false;
+    for label in labels {
+        let label = if is_known_classification(label) {
+            label.trim().to_ascii_uppercase()
+        } else {
+            unreadable = true;
+            "TLP:RED".to_string()
+        };
+        let level = rank(&label);
+        if best.as_ref().is_none_or(|(top, _)| level > *top) {
+            best = Some((level, label));
+        }
+    }
+    ImportedMarking {
+        classification: best.map_or_else(|| fallback.to_string(), |(_, label)| label),
+        unreadable,
+    }
+}
+
+/// Add `entry`, or, if the batch already has it, raise the stored one to the stricter of the two
+/// classifications. Returns whether it was new.
+fn add_or_raise(
+    entries: &mut Vec<BadlistEntry>,
+    seen: &mut BTreeSet<String>,
+    entry: BadlistEntry,
+) -> bool {
+    if seen.insert(entry.id.clone()) {
+        entries.push(entry);
+        return true;
+    }
+    if let Some(have) = entries.iter_mut().find(|e| e.id == entry.id) {
+        let both = [have.classification.as_str(), entry.classification.as_str()];
+        let strictest = strictest_marking(both, &have.classification).classification;
+        for source in &mut have.sources {
+            source.classification.clone_from(&strictest);
+        }
+        have.classification = strictest;
+    }
+    false
+}
+
+fn unreadable_marking_note(count: usize) -> String {
+    format!("{count} item(s) carried a marking Gantry could not read and were stored as TLP:RED")
+}
+
+/// What a `marking-definition` in the same bundle says.
+enum StixMarkingDef {
+    Label(String),
+    /// Says nothing about who may see the object.
+    Unclassified,
+}
+
+fn read_stix_marking_def(obj: &Value) -> StixMarkingDef {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let kind = text(obj.get("definition_type"));
+    let name = text(obj.get("name"));
+    // TLP 2.0 definitions put the level in an extension, TLP 1.0 ones in `definition.tlp`.
+    let tlp = obj
+        .get("extensions")
+        .and_then(Value::as_object)
+        .and_then(|exts| exts.values().find_map(|e| e.get("tlp_2_0")))
+        .or_else(|| obj.pointer("/definition/tlp"))
+        .and_then(Value::as_str);
+    if let Some(level) = tlp {
+        let level = level.trim().to_ascii_uppercase();
+        let level = level.strip_prefix("TLP:").unwrap_or(&level);
+        return StixMarkingDef::Label(format!("TLP:{level}"));
+    }
+    if is_unclassified_marking(&kind, &name) || obj.pointer("/definition/statement").is_some() {
+        return StixMarkingDef::Unclassified;
+    }
+    StixMarkingDef::Label(name)
 }
 
 fn classification_from_stix_markings(
     marking_refs: &[String],
-    marking_defs: &HashMap<String, String>,
+    marking_defs: &HashMap<String, StixMarkingDef>,
     fallback: &str,
-) -> String {
-    let mut highest_rank = -1i32;
-    let mut chosen: Option<&'static str> = None;
-
+) -> ImportedMarking {
+    let mut labels: Vec<&str> = Vec::new();
+    let mut has_unknown_ref = false;
     for r in marking_refs {
-        let lower = r.trim().to_ascii_lowercase();
-        let mapped = match lower.as_str() {
-            STIX_TLP_RED_ID | STIX_TLP1_RED_ID => Some((4, "TLP:RED")),
-            STIX_TLP_AMBER_STRICT_ID => Some((3, "TLP:AMBER+STRICT")),
-            STIX_TLP_AMBER_ID | STIX_TLP1_AMBER_ID => Some((2, "TLP:AMBER")),
-            STIX_TLP_GREEN_ID | STIX_TLP1_GREEN_ID => Some((1, "TLP:GREEN")),
-            STIX_TLP_CLEAR_ID | STIX_TLP1_WHITE_ID => Some((0, "TLP:CLEAR")),
-            _ => marking_defs.get(r).and_then(|tlp| match tlp.as_str() {
-                "red" => Some((4, "TLP:RED")),
-                "amber+strict" => Some((3, "TLP:AMBER+STRICT")),
-                "amber" => Some((2, "TLP:AMBER")),
-                "green" => Some((1, "TLP:GREEN")),
-                "clear" | "white" => Some((0, "TLP:CLEAR")),
-                _ => None,
-            }),
-        };
-        if let Some((rank, label)) = mapped {
-            if rank > highest_rank {
-                highest_rank = rank;
-                chosen = Some(label);
-            }
+        match r.trim().to_ascii_lowercase().as_str() {
+            STIX_TLP_RED_ID | STIX_TLP1_RED_ID => labels.push("TLP:RED"),
+            STIX_TLP_AMBER_STRICT_ID => labels.push("TLP:AMBER+STRICT"),
+            STIX_TLP_AMBER_ID | STIX_TLP1_AMBER_ID => labels.push("TLP:AMBER"),
+            STIX_TLP_GREEN_ID | STIX_TLP1_GREEN_ID => labels.push("TLP:GREEN"),
+            STIX_TLP_CLEAR_ID | STIX_TLP1_WHITE_ID => labels.push("TLP:CLEAR"),
+            _ => match marking_defs.get(r) {
+                Some(StixMarkingDef::Label(label)) => labels.push(label),
+                Some(StixMarkingDef::Unclassified) => {}
+                None => has_unknown_ref = true,
+            },
         }
     }
-    chosen
-        .map(str::to_string)
-        .unwrap_or_else(|| fallback.to_string())
+    // Senders often leave the definition of a copyright statement out of the bundle. That is only a
+    // problem when nothing else says how the object is classified.
+    if has_unknown_ref && labels.is_empty() {
+        labels.push("");
+    }
+    strictest_marking(labels, fallback)
 }
 
 fn is_valid_hex(s: &str, expected_len: usize) -> bool {
@@ -618,24 +774,11 @@ pub fn parse_stix_bundle_to_badlist(
     };
 
     // Pass 1: collect custom marking-definition objects so TLP references resolve accurately.
-    let mut marking_defs: HashMap<String, String> = HashMap::new();
+    let mut marking_defs: HashMap<String, StixMarkingDef> = HashMap::new();
     for obj in &objects {
         if obj.get("type").and_then(Value::as_str) == Some("marking-definition") {
             if let Some(id) = obj.get("id").and_then(Value::as_str) {
-                if let Some(tlp) = obj
-                    .get("definition")
-                    .and_then(|d| d.get("tlp"))
-                    .and_then(Value::as_str)
-                    .or_else(|| obj.get("name").and_then(Value::as_str))
-                {
-                    marking_defs.insert(
-                        id.to_string(),
-                        tlp.trim()
-                            .trim_start_matches("TLP:")
-                            .trim_start_matches("tlp:")
-                            .to_ascii_lowercase(),
-                    );
-                }
+                marking_defs.insert(id.to_string(), read_stix_marking_def(obj));
             }
         }
     }
@@ -643,7 +786,8 @@ pub fn parse_stix_bundle_to_badlist(
     let mut entries: Vec<BadlistEntry> = Vec::new();
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut skipped = 0usize;
-    let errors: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut unreadable = 0usize;
 
     for obj in &objects {
         if entries.len() >= cap {
@@ -661,8 +805,9 @@ pub fn parse_stix_bundle_to_badlist(
                     .collect()
             })
             .unwrap_or_default();
-        let cls =
+        let marking =
             classification_from_stix_markings(&marking_refs, &marking_defs, default_classification);
+        let cls = marking.classification;
 
         let mut extracted: Vec<BadlistEntry> = Vec::new();
         match obj_type {
@@ -763,12 +908,14 @@ pub fn parse_stix_bundle_to_badlist(
                 skipped += 1;
                 break;
             }
-            if seen_ids.insert(entry.id.clone()) {
-                entries.push(entry);
-            } else {
+            unreadable += usize::from(marking.unreadable);
+            if !add_or_raise(&mut entries, &mut seen_ids, entry) {
                 skipped += 1;
             }
         }
+    }
+    if unreadable > 0 {
+        errors.push(unreadable_marking_note(unreadable));
     }
 
     (entries, skipped, errors)
@@ -1404,7 +1551,7 @@ pub async fn sync_tip_connector(
                                 pattern_type
                                 x_opencti_score
                                 confidence
-                                objectMarking { definition }
+                                objectMarking { definition_type definition }
                             }
                         }
                     }
@@ -1435,6 +1582,7 @@ pub async fn sync_tip_connector(
             let mut entries = Vec::new();
             let mut seen = BTreeSet::new();
             let mut skipped = 0usize;
+            let mut unreadable = 0usize;
 
             for edge in &edges {
                 let Some(node) = edge.get("node") else {
@@ -1450,29 +1598,35 @@ pub async fn sync_tip_connector(
                     .get("x_opencti_score")
                     .and_then(Value::as_i64)
                     .unwrap_or(50);
-                let cls = node
+                let text = |m: &Value, key: &str| {
+                    m.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+                };
+                let labels: Vec<String> = node
                     .get("objectMarking")
                     .and_then(Value::as_array)
-                    .and_then(|arr| {
-                        arr.iter()
-                            .filter_map(|m| m.get("definition").and_then(Value::as_str))
-                            .find(|d| d.to_ascii_uppercase().starts_with("TLP:"))
-                            .map(|d| d.to_ascii_uppercase())
-                    })
-                    .unwrap_or_else(|| cfg.default_classification.clone());
+                    .into_iter()
+                    .flatten()
+                    .map(|m| (text(m, "definition_type"), text(m, "definition")))
+                    .filter(|(kind, label)| !is_unclassified_marking(kind, label))
+                    .map(|(_, label)| label)
+                    .collect();
+                let marking = strictest_marking(
+                    labels.iter().map(String::as_str),
+                    &cfg.default_classification,
+                );
+                let cls = marking.classification;
                 let reason = format!("OpenCTI (score={score}): {name}");
                 let parsed = parse_stix_pattern_to_badlist(pattern, &source_name, &reason, &cls);
                 if parsed.is_empty() {
                     skipped += 1;
                 } else {
+                    unreadable += usize::from(marking.unreadable);
                     for e in parsed {
                         if entries.len() >= cap {
                             skipped += 1;
                             break;
                         }
-                        if seen.insert(e.id.clone()) {
-                            entries.push(e);
-                        } else {
+                        if !add_or_raise(&mut entries, &mut seen, e) {
                             skipped += 1;
                         }
                     }
@@ -1483,7 +1637,10 @@ pub async fn sync_tip_connector(
                 entries,
                 raw_objects_seen,
                 skipped,
-                errors: Vec::new(),
+                errors: (unreadable > 0)
+                    .then(|| unreadable_marking_note(unreadable))
+                    .into_iter()
+                    .collect(),
             })
         }
         TipKind::Misp => {
@@ -1493,6 +1650,8 @@ pub async fn sync_tip_connector(
                 "to_ids": 1,
                 "type": ["sha256", "md5", "sha1", "domain", "ip-dst", "ip-src", "url"],
                 "limit": cap.min(10_000),
+                // Off by default in MISP. Without it a `tlp:red` set on the event is not returned.
+                "includeEventTags": true,
             });
             if !cfg.filter_tags.is_empty() {
                 payload["tags"] = json!(cfg.filter_tags);
@@ -1527,6 +1686,7 @@ pub fn parse_misp_attributes_response(
     let mut seen = BTreeSet::new();
     let mut skipped = 0usize;
     let mut errors = Vec::new();
+    let mut unreadable = 0usize;
 
     for attr in attrs {
         if entries.len() >= max_entries {
@@ -1553,16 +1713,15 @@ pub fn parse_misp_attributes_response(
             .or_else(|| attr.get("comment").and_then(Value::as_str))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("MISP IOC");
-        let cls = attr
-            .get("Tag")
-            .and_then(Value::as_array)
-            .and_then(|tags| {
-                tags.iter()
-                    .filter_map(|t| t.get("name").and_then(Value::as_str))
-                    .find(|n| n.to_ascii_lowercase().starts_with("tlp:"))
-                    .map(|n| n.to_ascii_uppercase())
-            })
-            .unwrap_or_else(|| default_classification.to_string());
+        let tag_names = [attr.get("Tag"), attr.pointer("/Event/Tag")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .filter(|n| n.trim().to_ascii_lowercase().starts_with("tlp:"));
+        let marking = strictest_marking(tag_names, default_classification);
+        let cls = marking.classification;
         let reason = format!("MISP ({attr_type}): {event_info}");
 
         let entry = match attr_type.as_str() {
@@ -1608,9 +1767,8 @@ pub fn parse_misp_attributes_response(
 
         match entry {
             Some(e) => {
-                if seen.insert(e.id.clone()) {
-                    entries.push(e);
-                } else {
+                unreadable += usize::from(marking.unreadable);
+                if !add_or_raise(&mut entries, &mut seen, e) {
                     skipped += 1;
                 }
             }
@@ -1625,6 +1783,9 @@ pub fn parse_misp_attributes_response(
         }
     }
 
+    if unreadable > 0 {
+        errors.push(unreadable_marking_note(unreadable));
+    }
     Ok(TipSyncBatch {
         entries,
         raw_objects_seen: attrs.len(),
@@ -2116,5 +2277,116 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn exported_tlp_marking_never_understates_the_classification() {
+        for (classification, want) in [
+            ("TLP:CLEAR", "clear"),
+            ("TLP:GREEN", "green"),
+            ("TLP:AMBER", "amber"),
+            ("TLP:AMBER+STRICT", "amber+strict"),
+            ("TLP:RED", "red"),
+            ("OFFICIAL", "green"),
+            ("O", "green"),
+            // Every spelling, including the canonical one, which used to be exported as CLEAR.
+            ("OFFICIAL: Sensitive", "amber"),
+            ("OFFICIAL:SENSITIVE", "amber"),
+            ("O:S", "amber"),
+            ("OS", "amber"),
+            ("PROTECTED", "amber+strict"),
+            ("P", "amber+strict"),
+            ("SECRET", "red"),
+            ("TOP SECRET", "red"),
+            ("TS", "red"),
+            ("OFFICIAL: Sensitive//PERSONAL PRIVACY", "amber+strict"),
+            ("OFFICIAL: Sensitive//AUSTEO", "amber+strict"),
+            ("SECRET//AUSTEO", "red"),
+            ("", "red"),
+            ("SOMETHING ELSE", "red"),
+        ] {
+            let got = stix_tlp_marking_for_classification(classification).1;
+            assert_eq!(got, want, "{classification:?}");
+        }
+    }
+
+    #[test]
+    fn imported_stix_marking_is_never_understated() {
+        let red2 = "marking-definition--00000000-0000-4000-8000-000000000001";
+        let copyright = "marking-definition--00000000-0000-4000-8000-000000000002";
+        let national = "marking-definition--00000000-0000-4000-8000-000000000003";
+        let foreign = "marking-definition--00000000-0000-4000-8000-000000000004";
+        let missing = "marking-definition--00000000-0000-4000-8000-000000000005";
+        let import = |refs: Vec<&str>| {
+            let bundle = json!({ "type": "bundle", "objects": [
+                { "type": "marking-definition", "id": red2, "name": "TLP:RED",
+                  "extensions": { "extension-definition--60a3c5c5-0d10-413e-aab3-9e08dde9e88d":
+                      { "extension_type": "property-extension", "tlp_2_0": "red" } } },
+                { "type": "marking-definition", "id": copyright, "definition_type": "statement",
+                  "definition": { "statement": "Copyright 2026" } },
+                { "type": "marking-definition", "id": national, "name": "OFFICIAL: Sensitive" },
+                { "type": "marking-definition", "id": foreign, "name": "COSMIC EYES" },
+                { "type": "ipv4-addr", "id": "ipv4-addr--1", "value": "198.51.100.42",
+                  "object_marking_refs": refs },
+            ]});
+            let (entries, _, notes) =
+                parse_stix_bundle_to_badlist(&bundle.to_string(), "t", "TLP:CLEAR", 10);
+            (entries[0].classification.clone(), !notes.is_empty())
+        };
+        let ok = |c: &str| (c.to_string(), false);
+        let unreadable = ("TLP:RED".to_string(), true);
+        assert_eq!(import(vec![]), ok("TLP:CLEAR"));
+        assert_eq!(import(vec![red2]), ok("TLP:RED"));
+        assert_eq!(import(vec![copyright]), ok("TLP:CLEAR"));
+        assert_eq!(import(vec![national]), ok("OFFICIAL: SENSITIVE"));
+        assert_eq!(
+            import(vec![STIX_TLP_GREEN_ID, STIX_TLP_AMBER_ID]),
+            ok("TLP:AMBER")
+        );
+        assert_eq!(import(vec![STIX_TLP_GREEN_ID, missing]), ok("TLP:GREEN"));
+        assert_eq!(import(vec![foreign]), unreadable);
+        assert_eq!(import(vec![STIX_TLP_GREEN_ID, foreign]), unreadable);
+        assert_eq!(import(vec![missing]), unreadable);
+    }
+
+    #[test]
+    fn imported_misp_marking_uses_the_strictest_tag_on_attribute_or_event() {
+        let attr = |value: &str, tags: &[&str], event_tags: &[&str]| {
+            let names = |t: &[&str]| t.iter().map(|n| json!({ "name": n })).collect::<Vec<_>>();
+            json!({ "type": "domain", "value": value, "Tag": names(tags),
+                    "Event": { "info": "e", "Tag": names(event_tags) } })
+        };
+        let import = |attrs: Vec<Value>| {
+            let body = json!({ "response": { "Attribute": attrs } });
+            parse_misp_attributes_response(&body, "t", "TLP:CLEAR", 10).unwrap()
+        };
+        for (tags, event_tags, want) in [
+            (&[][..], &[][..], "TLP:CLEAR"),
+            (&["tlp:white"], &[], "TLP:WHITE"),
+            (&["tlp:green", "tlp:red"], &[], "TLP:RED"),
+            (&[], &["tlp:amber"], "TLP:AMBER"),
+            (&["tlp:clear"], &["tlp:amber+strict"], "TLP:AMBER+STRICT"),
+            (&["tlp:unclear"], &[], "TLP:RED"),
+            (&["osint:source"], &[], "TLP:CLEAR"),
+        ] {
+            let batch = import(vec![attr("a.example", tags, event_tags)]);
+            assert_eq!(
+                batch.entries[0].classification, want,
+                "{tags:?} {event_tags:?}"
+            );
+            assert_eq!(batch.errors.is_empty(), tags != ["tlp:unclear"]);
+        }
+        // The same indicator in two events keeps the stricter marking, in either order.
+        for order in [["tlp:green", "tlp:red"], ["tlp:red", "tlp:green"]] {
+            let batch = import(
+                order
+                    .iter()
+                    .map(|t| attr("a.example", &[*t], &[]))
+                    .collect(),
+            );
+            assert_eq!(batch.entries.len(), 1);
+            assert_eq!(batch.entries[0].classification, "TLP:RED");
+            assert_eq!(batch.entries[0].sources[0].classification, "TLP:RED");
+        }
     }
 }

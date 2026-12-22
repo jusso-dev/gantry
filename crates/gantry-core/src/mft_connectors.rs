@@ -44,6 +44,27 @@ pub fn is_allowed_mft_secret_env(var_name: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Azure bearer and SAS credentials travel in the request itself, so plain HTTP is only allowed
+/// to this machine (Azurite, tests).
+fn ensure_azure_transport(endpoint: &str) -> Result<()> {
+    let Some(rest) = endpoint.trim().strip_prefix("http://") else {
+        return Ok(());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !is_loopback {
+        bail!("AzureBlob requires https:// for any host other than localhost");
+    }
+    Ok(())
+}
+
 /// Load a secret strictly from an allowlisted `GANTRY_MFT_*` environment variable.
 pub fn resolve_mft_secret(cfg: &MftEndpointConfig) -> Result<Option<String>> {
     let Some(ref env_name) = cfg
@@ -96,6 +117,10 @@ pub fn validate_mft_config(kind: ConnectorKind, cfg: &MftEndpointConfig) -> Resu
         if path_opt.contains("..") || path_opt.chars().any(char::is_control) {
             bail!("MFT remote path must not contain '..' traversal or control characters");
         }
+        // `smbclient -c` splits on `;` and runs `!` as a local shell command.
+        if kind == ConnectorKind::Smb && path_opt.contains(['"', ';', '!', '`', '|']) {
+            bail!("SMB remote path must not contain any of: \" ; ! ` |");
+        }
     }
     match kind {
         ConnectorKind::S3 => {
@@ -110,6 +135,21 @@ pub fn validate_mft_config(kind: ConnectorKind, cfg: &MftEndpointConfig) -> Resu
                 .is_none()
             {
                 bail!("S3 connector requires 'bucket_or_drive' (S3 bucket name)");
+            }
+        }
+        ConnectorKind::AzureBlob => {
+            if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+                bail!("AzureBlob endpoint must be an https:// (or local http://) Storage Blob URL");
+            }
+            ensure_azure_transport(endpoint)?;
+            if cfg
+                .bucket_or_drive
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                bail!("AzureBlob connector requires 'bucket_or_drive' (Azure Blob container name)");
             }
         }
         ConnectorKind::Sharepoint => {
@@ -358,64 +398,144 @@ pub async fn s3_list_objects(
         bail!("S3 ListObjectsV2 returned HTTP {}", resp.status());
     }
     let xml = resp.text().await.context("failed reading S3 XML listing")?;
-    Ok(parse_s3_list_xml(&xml))
+    parse_s3_list_xml(&xml)
 }
 
-/// Extract `<Contents><Key>...</Key><Size>...</Size></Contents>` entries from S3 ListObjectsV2 XML.
-fn parse_s3_list_xml(xml: &str) -> Vec<RemoteMftObject> {
+/// Read `<item><key>..</key><size>..</size></item>` entries from an object-store listing.
+///
+/// Text and entity references arrive as separate events, so the key is accumulated rather than
+/// overwritten: `R&amp;D.pdf` must yield `R&D.pdf`, never `D.pdf`. A malformed listing is an
+/// error, because a partial one could name the wrong object.
+fn parse_object_listing(
+    xml: &str,
+    item_tag: &str,
+    key_tag: &str,
+    size_tag: &str,
+) -> Result<Vec<RemoteMftObject>> {
+    use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut in_contents = false;
+    let mut in_item = false;
     let mut cur_tag = String::new();
-    let mut cur_key: Option<String> = None;
-    let mut cur_size: Option<u64> = None;
+    let mut key = String::new();
+    let mut key_is_encoded = false;
+    let mut size = String::new();
     let mut out = Vec::new();
-
     loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) => {
+        match reader
+            .read_event()
+            .context("malformed object listing XML")?
+        {
+            Event::Start(e) => {
                 let name = e.local_name().as_ref().to_string();
-                if name == "Contents" {
-                    in_contents = true;
-                    cur_key = None;
-                    cur_size = None;
-                } else if in_contents {
+                if name == item_tag {
+                    in_item = true;
+                    key.clear();
+                    size.clear();
+                    key_is_encoded = false;
+                } else if in_item {
+                    if name == key_tag {
+                        key_is_encoded = e.attributes().flatten().any(|a| {
+                            let k: &str = a.key.as_ref();
+                            let v: &str = a.value.as_ref();
+                            k == "Encoded" && v == "true"
+                        });
+                    }
                     cur_tag = name;
                 }
             }
-            Ok(quick_xml::events::Event::Text(e)) => {
-                if in_contents {
-                    let t = e.xml_content(quick_xml::XmlVersion::default());
-                    if cur_tag == "Key" {
-                        cur_key = Some(t.into_owned());
-                    } else if cur_tag == "Size" {
-                        cur_size = t.trim().parse::<u64>().ok();
-                    }
+            Event::Text(e) if in_item => {
+                let t = e.xml_content(quick_xml::XmlVersion::default());
+                if cur_tag == key_tag {
+                    key.push_str(&t);
+                } else if cur_tag == size_tag {
+                    size.push_str(&t);
                 }
             }
-            Ok(quick_xml::events::Event::End(e)) => {
+            Event::GeneralRef(r) if in_item && cur_tag == key_tag => {
+                let name: &str = r.as_ref();
+                match r.resolve_char_ref().context("bad character reference")? {
+                    Some(ch) => key.push(ch),
+                    None => key.push_str(
+                        quick_xml::escape::resolve_predefined_entity(name)
+                            .ok_or_else(|| anyhow::anyhow!("unknown entity '&{name};'"))?,
+                    ),
+                }
+            }
+            Event::End(e) => {
                 let name = e.local_name().as_ref().to_string();
-                if name == "Contents" {
-                    in_contents = false;
-                    if let Some(key) = cur_key.take() {
-                        if !key.ends_with('/') {
-                            let filename = sanitize_leaf_filename(&key);
-                            out.push(RemoteMftObject {
-                                remote_key: key,
-                                filename,
-                                size: cur_size,
-                            });
+                cur_tag.clear();
+                if name == item_tag {
+                    in_item = false;
+                    let mut remote_key = std::mem::take(&mut key);
+                    if key_is_encoded {
+                        remote_key = percent_decode_utf8(&remote_key)?;
+                    }
+                    if !remote_key.is_empty() && !remote_key.ends_with('/') {
+                        out.push(RemoteMftObject {
+                            filename: sanitize_leaf_filename(&remote_key),
+                            remote_key,
+                            size: size.trim().parse::<u64>().ok(),
+                        });
+                        if out.len() >= MAX_MFT_SWEEP_ITEMS {
+                            break;
                         }
                     }
-                } else {
-                    cur_tag.clear();
                 }
             }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            Event::Eof => {
+                if in_item {
+                    bail!("object listing XML ended inside <{item_tag}>");
+                }
+                break;
+            }
             _ => {}
         }
     }
-    out
+    Ok(out)
+}
+
+fn percent_decode_utf8(raw: &str) -> Result<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = raw
+                .get(i + 1..i + 3)
+                .ok_or_else(|| anyhow::anyhow!("truncated percent-encoding in object name"))?;
+            out.push(u8::from_str_radix(hex, 16).context("bad percent-encoding in object name")?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).context("object name is not valid UTF-8")
+}
+
+fn parse_s3_list_xml(xml: &str) -> Result<Vec<RemoteMftObject>> {
+    parse_object_listing(xml, "Contents", "Key", "Size")
+}
+
+/// Refuse object keys with `.` or `..` segments. URL normalisation would resolve them, so a
+/// request could address a different object or container than the one that was listed.
+fn ensure_plain_object_key(key: &str) -> Result<()> {
+    if key.split('/').any(|seg| seg == "." || seg == "..") {
+        bail!("object key '{key}' contains a dot segment and cannot be addressed safely");
+    }
+    Ok(())
+}
+
+/// Local filename for a pulled object. Objects can share a leaf name (`a/r.pdf`, `b/r.pdf`) or
+/// differ only in characters that sanitising removes, so those get a prefix derived from the key.
+pub fn local_name_for_remote(obj: &RemoteMftObject, taken: bool) -> String {
+    let leaf = obj.remote_key.rsplit('/').next().unwrap_or_default();
+    if !taken && leaf == obj.filename {
+        obj.filename.clone()
+    } else {
+        let digest = sha256_hex_bytes(obj.remote_key.as_bytes());
+        format!("{}_{}", &digest[..12], obj.filename)
+    }
 }
 
 /// Download a single S3 object with bounded size check (`MAX_MFT_OBJECT_BYTES`).
@@ -425,6 +545,7 @@ pub async fn s3_get_object(
     secret_key: &str,
     key: &str,
 ) -> Result<Vec<u8>> {
+    ensure_plain_object_key(key)?;
     let endpoint = cfg.endpoint.trim().trim_end_matches('/');
     let host = s3_host_from_endpoint(endpoint)?;
     let bucket = cfg
@@ -483,6 +604,7 @@ pub async fn s3_put_object(
     key: &str,
     bytes: &[u8],
 ) -> Result<()> {
+    ensure_plain_object_key(key)?;
     let endpoint = cfg.endpoint.trim().trim_end_matches('/');
     let host = s3_host_from_endpoint(endpoint)?;
     let bucket = cfg
@@ -536,6 +658,7 @@ pub async fn s3_delete_object(
     secret_key: &str,
     key: &str,
 ) -> Result<()> {
+    ensure_plain_object_key(key)?;
     let endpoint = cfg.endpoint.trim().trim_end_matches('/');
     let host = s3_host_from_endpoint(endpoint)?;
     let bucket = cfg
@@ -731,6 +854,25 @@ pub async fn sharepoint_download_item(
         .send()
         .await
         .context("SharePoint download request failed")?;
+    // Graph answers `/content` with a redirect to a short-lived pre-authenticated URL. The shared
+    // client never follows redirects, so follow this one hop here, without the bearer token.
+    if resp.status().is_redirection() {
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| anyhow::anyhow!("SharePoint redirect without a Location header"))?
+            .to_string();
+        if !location.starts_with("https://") && !location.starts_with(&format!("{base}/")) {
+            bail!("SharePoint redirected the download to a non-HTTPS URL");
+        }
+        resp = http
+            .get(&location)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .context("SharePoint redirected download failed")?;
+    }
     if !resp.status().is_success() {
         bail!("SharePoint Graph download returned HTTP {}", resp.status());
     }
@@ -925,6 +1067,7 @@ pub async fn smb_push_file(
     };
 
     struct TempAuthFile(std::path::PathBuf);
+    // TRUSTED: best-effort removal of a temporary SMB auth file on scope exit; never touched by verified directional/SSRF predicates.
     impl Drop for TempAuthFile {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
@@ -984,6 +1127,462 @@ pub async fn smb_push_file(
     Ok(())
 }
 
+// ============================================================================
+// 5. Azure Blob Storage Pure-Rust Client (Managed Identity + SharedKey + SAS)
+// ============================================================================
+
+const AZURE_STORAGE_API_VERSION: &str = "2021-12-02";
+const AZURE_IMDS_TOKEN_URL: &str =
+    "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/";
+
+/// Resolved authentication mechanism for Azure Blob Storage requests.
+#[derive(Debug, Clone)]
+pub enum AzureBlobAuth {
+    /// OAuth2 Bearer token acquired from Azure VM Managed Identity (IMDS) or Entra ID.
+    Bearer(String),
+    /// Shared Access Signature query string (without leading `?`).
+    Sas(String),
+    /// Storage Account SharedKey (HMAC-SHA256 over canonicalized Azure REST headers/resource).
+    SharedKey { account: String, key: Vec<u8> },
+}
+
+fn parse_http_endpoint(raw: &str) -> anyhow::Result<(String, String, String)> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        bail!("HTTP endpoint must start with http:// or https://");
+    };
+    let (host, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    if host.trim().is_empty() {
+        bail!("HTTP endpoint missing host");
+    }
+    Ok((scheme.to_string(), host.trim().to_string(), path))
+}
+
+fn extract_azure_account_name(endpoint: &str) -> String {
+    let (_, host, _) = parse_http_endpoint(endpoint).unwrap_or_default();
+    let bare = host.split(':').next().unwrap_or(&host);
+    bare.split('.').next().unwrap_or(bare).to_string()
+}
+
+/// Resolve Azure Blob Storage authentication from `cfg` + optional `GANTRY_MFT_*` secret.
+///
+/// - When `secret_opt` is `None`/empty: acquires an OAuth2 Bearer token from Azure VM
+///   Instance Metadata Service (IMDS) Managed Identity (zero stored storage keys!).
+/// - When `secret_opt` starts with `Bearer `: uses the provided Bearer token.
+/// - When `secret_opt` contains `sv=` and `sig=`: uses it as a SAS token.
+/// - Otherwise: decodes base64 Storage Account SharedKey for HMAC-SHA256 signing.
+pub async fn azure_blob_resolve_auth(
+    http: &reqwest::Client,
+    cfg: &MftEndpointConfig,
+    secret_opt: Option<&str>,
+) -> anyhow::Result<AzureBlobAuth> {
+    if let Some(raw) = secret_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(tok) = raw.strip_prefix("Bearer ").map(str::trim) {
+            return Ok(AzureBlobAuth::Bearer(tok.to_string()));
+        }
+        if raw.contains("sv=") && raw.contains("sig=") {
+            return Ok(AzureBlobAuth::Sas(raw.trim_start_matches('?').to_string()));
+        }
+        use base64::Engine as _;
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(raw)
+            .context("AzureBlob SharedKey secret must be valid base64")?;
+        let account = cfg
+            .username_or_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| extract_azure_account_name(&cfg.endpoint));
+        return Ok(AzureBlobAuth::SharedKey { account, key });
+    }
+
+    // Zero-secret Azure Managed Identity via fixed IMDS endpoint (optional user-assigned client_id).
+    let mut url = cfg
+        .token_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(AZURE_IMDS_TOKEN_URL)
+        .to_string();
+    if let Some(cid) = cfg
+        .username_or_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        url.push_str(&format!("{sep}client_id={}", uri_encode_aws(cid, true)));
+    }
+
+    let resp = http
+        .get(&url)
+        .header("Metadata", "true")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .context("Azure IMDS Managed Identity token request failed")?;
+    if !resp.status().is_success() {
+        bail!("Azure IMDS token endpoint returned HTTP {}", resp.status());
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .context("invalid JSON from Azure IMDS token endpoint")?;
+    let tok = body
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Azure IMDS response missing access_token"))?;
+    Ok(AzureBlobAuth::Bearer(tok.to_string()))
+}
+
+/// Compute Azure Storage REST `SharedKey` Authorization header (API `2021-12-02`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_azure_shared_key_auth(
+    method: &str,
+    content_length: Option<usize>,
+    content_type: &str,
+    x_ms_headers: &[(&str, &str)],
+    account: &str,
+    key: &[u8],
+    canonical_path: &str,
+    canonical_query: &[(&str, &str)],
+) -> String {
+    use base64::Engine as _;
+    let cl_str = content_length
+        .filter(|&n| n > 0)
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+
+    let mut hdrs: Vec<(String, String)> = x_ms_headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    hdrs.sort_by(|a, b| a.0.cmp(&b.0));
+    let canon_hdrs: String = hdrs.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+
+    let mut qparams: Vec<(String, String)> = canonical_query
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+        .collect();
+    qparams.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut canon_res = format!("/{account}{canonical_path}");
+    for (k, v) in &qparams {
+        canon_res.push('\n');
+        canon_res.push_str(k);
+        canon_res.push(':');
+        canon_res.push_str(v);
+    }
+
+    let string_to_sign =
+        format!("{method}\n\n\n{cl_str}\n\n{content_type}\n\n\n\n\n\n\n{canon_hdrs}{canon_res}");
+    let mac = hmac_sha256_raw(key, string_to_sign.as_bytes());
+    let sig = base64::engine::general_purpose::STANDARD.encode(mac);
+    format!("SharedKey {account}:{sig}")
+}
+
+fn parse_azure_list_blobs_xml(xml: &str) -> Result<Vec<RemoteMftObject>> {
+    parse_object_listing(xml, "Blob", "Name", "Content-Length")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_azure_auth(
+    mut req: reqwest::RequestBuilder,
+    method: &str,
+    auth: &AzureBlobAuth,
+    content_length: Option<usize>,
+    content_type: &str,
+    extra_x_ms: &[(&str, &str)],
+    canonical_path: &str,
+    canonical_query: &[(&str, &str)],
+) -> reqwest::RequestBuilder {
+    let x_ms_date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    req = req
+        .header("x-ms-version", AZURE_STORAGE_API_VERSION)
+        .header("x-ms-date", &x_ms_date);
+    for (k, v) in extra_x_ms {
+        req = req.header(*k, *v);
+    }
+    match auth {
+        AzureBlobAuth::Bearer(tok) => req.header("Authorization", format!("Bearer {tok}")),
+        AzureBlobAuth::Sas(_) => req,
+        AzureBlobAuth::SharedKey { account, key } => {
+            let mut all_x_ms: Vec<(&str, &str)> = vec![
+                ("x-ms-date", x_ms_date.as_str()),
+                ("x-ms-version", AZURE_STORAGE_API_VERSION),
+            ];
+            all_x_ms.extend_from_slice(extra_x_ms);
+            let auth_hdr = build_azure_shared_key_auth(
+                method,
+                content_length,
+                content_type,
+                &all_x_ms,
+                account,
+                key,
+                canonical_path,
+                canonical_query,
+            );
+            req.header("Authorization", auth_hdr)
+        }
+    }
+}
+
+/// List blobs in an Azure Storage container under `cfg.remote_inbound_path`.
+pub async fn azure_blob_list_objects(
+    http: &reqwest::Client,
+    cfg: &MftEndpointConfig,
+    auth: &AzureBlobAuth,
+) -> anyhow::Result<Vec<RemoteMftObject>> {
+    validate_mft_config(ConnectorKind::AzureBlob, cfg)?;
+    let container = cfg
+        .bucket_or_drive
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("AzureBlob container name required"))?;
+    let base = cfg.endpoint.trim().trim_end_matches('/');
+    let prefix = cfg.remote_inbound_path.trim().trim_start_matches('/');
+
+    let mut q_pairs: Vec<(&str, String)> = vec![
+        ("comp", "list".to_string()),
+        ("maxresults", MAX_MFT_SWEEP_ITEMS.to_string()),
+        ("restype", "container".to_string()),
+    ];
+    if !prefix.is_empty() {
+        q_pairs.push(("prefix", prefix.to_string()));
+    }
+    let mut query_str = q_pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={}", uri_encode_aws(v, true)))
+        .collect::<Vec<_>>()
+        .join("&");
+    if let AzureBlobAuth::Sas(ref sas) = auth {
+        query_str.push('&');
+        query_str.push_str(sas);
+    }
+
+    let url = format!("{base}/{container}?{query_str}");
+    let canon_path = format!("/{container}");
+    let canon_q: Vec<(&str, &str)> = q_pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let req = apply_azure_auth(
+        http.get(&url).timeout(Duration::from_secs(20)),
+        "GET",
+        auth,
+        None,
+        "",
+        &[],
+        &canon_path,
+        &canon_q,
+    );
+    let resp = req
+        .send()
+        .await
+        .context("AzureBlob ListBlobs request failed")?;
+    if !resp.status().is_success() {
+        bail!("AzureBlob ListBlobs returned HTTP {}", resp.status());
+    }
+    let xml = resp
+        .text()
+        .await
+        .context("failed reading AzureBlob ListBlobs XML")?;
+    parse_azure_list_blobs_xml(&xml)
+}
+
+/// Download a single blob from Azure Blob Storage with `MAX_MFT_OBJECT_BYTES` bound.
+pub async fn azure_blob_get_object(
+    http: &reqwest::Client,
+    cfg: &MftEndpointConfig,
+    auth: &AzureBlobAuth,
+    blob_name: &str,
+) -> anyhow::Result<Vec<u8>> {
+    ensure_plain_object_key(blob_name)?;
+    validate_mft_config(ConnectorKind::AzureBlob, cfg)?;
+    let container = cfg
+        .bucket_or_drive
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("AzureBlob container name required"))?;
+    let base = cfg.endpoint.trim().trim_end_matches('/');
+    let encoded_blob = uri_encode_aws(blob_name.trim_start_matches('/'), false);
+    let mut url = format!("{base}/{container}/{encoded_blob}");
+    if let AzureBlobAuth::Sas(ref sas) = auth {
+        url.push('?');
+        url.push_str(sas);
+    }
+    let canon_path = format!("/{container}/{encoded_blob}");
+    let req = apply_azure_auth(
+        http.get(&url).timeout(Duration::from_secs(30)),
+        "GET",
+        auth,
+        None,
+        "",
+        &[],
+        &canon_path,
+        &[],
+    );
+    let mut resp = req
+        .send()
+        .await
+        .context("AzureBlob GetBlob request failed")?;
+    if !resp.status().is_success() {
+        bail!("AzureBlob GetBlob returned HTTP {}", resp.status());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > MAX_MFT_OBJECT_BYTES {
+            bail!("AzureBlob object exceeds {MAX_MFT_OBJECT_BYTES}-byte limit");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Resolve outbound Azure Blob `(base_url, container, blob_key)` supporting both:
+/// - Cross-account HACE URL: `https://<high-account>.blob.core.windows.net/<container>[/<prefix>]`
+/// - Same-account prefix: `<prefix>` (writes into `cfg.bucket_or_drive`)
+pub fn resolve_azure_outbound_target(
+    cfg: &MftEndpointConfig,
+    out_target: &str,
+    out_name: &str,
+) -> anyhow::Result<(String, String, String)> {
+    let trimmed = out_target.trim().trim_end_matches('/');
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let (scheme, host, path) = parse_http_endpoint(trimmed)?;
+        let path_clean = path.trim_matches('/');
+        let (container, prefix) = match path_clean.split_once('/') {
+            Some((c, p)) => (c.trim(), p.trim_matches('/')),
+            None => (path_clean, ""),
+        };
+        if container.is_empty() {
+            bail!("AzureBlob cross-account remote_outbound_path must include a container name");
+        }
+        let key = if prefix.is_empty() {
+            out_name.to_string()
+        } else {
+            format!("{prefix}/{out_name}")
+        };
+        Ok((format!("{scheme}://{host}"), container.to_string(), key))
+    } else {
+        let container = cfg
+            .bucket_or_drive
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("AzureBlob container name required"))?;
+        let base = cfg.endpoint.trim().trim_end_matches('/').to_string();
+        let prefix = trimmed.trim_matches('/');
+        let key = if prefix.is_empty() {
+            out_name.to_string()
+        } else {
+            format!("{prefix}/{out_name}")
+        };
+        Ok((base, container.to_string(), key))
+    }
+}
+
+/// Upload a cleaned file to Azure Blob Storage (`PutBlob`, `x-ms-blob-type: BlockBlob`).
+/// Supports cross-account HACE release targets when `out_target` is an `https://` Blob URL.
+pub async fn azure_blob_put_object(
+    http: &reqwest::Client,
+    cfg: &MftEndpointConfig,
+    auth: &AzureBlobAuth,
+    out_target: &str,
+    out_name: &str,
+    data: &[u8],
+) -> anyhow::Result<()> {
+    validate_mft_config(ConnectorKind::AzureBlob, cfg)?;
+    let (base, container, blob_key) = resolve_azure_outbound_target(cfg, out_target, out_name)?;
+    ensure_plain_object_key(&blob_key)?;
+    ensure_azure_transport(&base)?;
+    if matches!(auth, AzureBlobAuth::Sas(_))
+        && !base.eq_ignore_ascii_case(cfg.endpoint.trim().trim_end_matches('/'))
+    {
+        bail!("a SAS token for the source account cannot be sent to a different storage account");
+    }
+    let encoded_blob = uri_encode_aws(blob_key.trim_start_matches('/'), false);
+    let mut url = format!("{base}/{container}/{encoded_blob}");
+    if let AzureBlobAuth::Sas(ref sas) = auth {
+        url.push('?');
+        url.push_str(sas);
+    }
+    let canon_path = format!("/{container}/{encoded_blob}");
+    let content_type = "application/octet-stream";
+    let req = apply_azure_auth(
+        http.put(&url)
+            .header("Content-Type", content_type)
+            .header("Content-Length", data.len().to_string())
+            .body(data.to_vec())
+            .timeout(Duration::from_secs(30)),
+        "PUT",
+        auth,
+        Some(data.len()),
+        content_type,
+        &[("x-ms-blob-type", "BlockBlob")],
+        &canon_path,
+        &[],
+    );
+    let resp = req
+        .send()
+        .await
+        .context("AzureBlob PutBlob request failed")?;
+    if !resp.status().is_success() {
+        bail!("AzureBlob PutBlob returned HTTP {}", resp.status());
+    }
+    Ok(())
+}
+
+/// Delete a processed inbound blob from Azure Blob Storage (`DeleteBlob`).
+pub async fn azure_blob_delete_object(
+    http: &reqwest::Client,
+    cfg: &MftEndpointConfig,
+    auth: &AzureBlobAuth,
+    blob_name: &str,
+) -> anyhow::Result<()> {
+    ensure_plain_object_key(blob_name)?;
+    validate_mft_config(ConnectorKind::AzureBlob, cfg)?;
+    let container = cfg
+        .bucket_or_drive
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("AzureBlob container name required"))?;
+    let base = cfg.endpoint.trim().trim_end_matches('/');
+    let encoded_blob = uri_encode_aws(blob_name.trim_start_matches('/'), false);
+    let mut url = format!("{base}/{container}/{encoded_blob}");
+    if let AzureBlobAuth::Sas(ref sas) = auth {
+        url.push('?');
+        url.push_str(sas);
+    }
+    let canon_path = format!("/{container}/{encoded_blob}");
+    let req = apply_azure_auth(
+        http.delete(&url).timeout(Duration::from_secs(20)),
+        "DELETE",
+        auth,
+        None,
+        "",
+        &[],
+        &canon_path,
+        &[],
+    );
+    let resp = req
+        .send()
+        .await
+        .context("AzureBlob DeleteBlob request failed")?;
+    if !resp.status().is_success() {
+        bail!("AzureBlob DeleteBlob returned HTTP {}", resp.status());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,6 +1612,54 @@ mod tests {
     }
 
     #[test]
+    fn listing_keeps_entities_and_encoded_names_and_rejects_truncated_xml() {
+        let s3 = "<R><Contents><Key>in/R&amp;D &#233;.pdf</Key><Size>5</Size></Contents></R>";
+        let got = parse_s3_list_xml(s3).unwrap();
+        assert_eq!(got[0].remote_key, "in/R&D é.pdf");
+        assert_eq!(got[0].size, Some(5));
+        let az = "<E><Blobs><Blob><Name Encoded=\"true\">a%26b.txt</Name></Blob></Blobs></E>";
+        assert_eq!(
+            parse_azure_list_blobs_xml(az).unwrap()[0].remote_key,
+            "a&b.txt"
+        );
+        assert!(parse_s3_list_xml("<R><Contents><Key>a").is_err());
+        assert!(ensure_plain_object_key("a/../b").is_err());
+    }
+
+    #[test]
+    fn pulled_objects_never_share_a_local_name() {
+        let obj = |k: &str| RemoteMftObject {
+            remote_key: k.to_string(),
+            filename: sanitize_leaf_filename(k),
+            size: None,
+        };
+        assert_eq!(local_name_for_remote(&obj("a/r.pdf"), false), "r.pdf");
+        assert_ne!(
+            local_name_for_remote(&obj("a/r.pdf"), true),
+            local_name_for_remote(&obj("b/r.pdf"), true)
+        );
+        assert_ne!(
+            local_name_for_remote(&obj("é.pdf"), false),
+            local_name_for_remote(&obj("ü.pdf"), false)
+        );
+    }
+
+    #[test]
+    fn refuses_cleartext_azure_and_smb_command_injection() {
+        let mut cfg = MftEndpointConfig {
+            endpoint: "http://acct.blob.core.windows.net".to_string(),
+            bucket_or_drive: Some("inbound".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_mft_config(ConnectorKind::AzureBlob, &cfg).is_err());
+        cfg.endpoint = "http://127.0.0.1:10000".to_string();
+        assert!(validate_mft_config(ConnectorKind::AzureBlob, &cfg).is_ok());
+        cfg.endpoint = "//fs/share".to_string();
+        cfg.remote_outbound_path = Some("x\"; put /etc/passwd p; put \"y".to_string());
+        assert!(validate_mft_config(ConnectorKind::Smb, &cfg).is_err());
+    }
+
+    #[test]
     fn parses_s3_list_objects_v2_xml_and_computes_sigv4() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
@@ -1020,7 +1667,7 @@ mod tests {
           <Contents><Key>inbound/report.pdf</Key><Size>1234</Size></Contents>
           <Contents><Key>inbound/sub/data.csv</Key><Size>56</Size></Contents>
         </ListBucketResult>"#;
-        let items = parse_s3_list_xml(xml);
+        let items = parse_s3_list_xml(xml).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].remote_key, "inbound/report.pdf");
         assert_eq!(items[0].filename, "report.pdf");
@@ -1153,6 +1800,97 @@ mod tests {
             .unwrap();
         assert_eq!(sp_bytes, b"sp-bytes!");
         sharepoint_upload_item(&http, &sp_cfg, &token, "brief.txt", &sp_bytes)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn azure_blob_xml_imds_and_cross_account_roundtrip() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <EnumerationResults>
+          <Blobs>
+            <Blob><Name>drop/report.pdf</Name><Properties><Content-Length>2048</Content-Length></Properties></Blob>
+            <Blob><Name>drop/</Name><Properties><Content-Length>0</Content-Length></Properties></Blob>
+          </Blobs>
+        </EnumerationResults>"#;
+        let parsed = parse_azure_list_blobs_xml(xml).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].remote_key, "drop/report.pdf");
+        assert_eq!(parsed[0].filename, "report.pdf");
+        assert_eq!(parsed[0].size, Some(2048));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let (status, ct, body) = if first.starts_with("GET /imds/token") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"access_token":"mock-azure-mi-jwt","expires_in":"3600"}"#,
+                        )
+                    } else if first.starts_with("GET /inbound?comp=list") {
+                        (
+                            "200 OK",
+                            "application/xml",
+                            "<EnumerationResults><Blobs><Blob><Name>hace.txt</Name><Properties><Content-Length>9</Content-Length></Properties></Blob></Blobs></EnumerationResults>",
+                        )
+                    } else if first.starts_with("GET /inbound/hace.txt") {
+                        ("200 OK", "application/octet-stream", "hace-data")
+                    } else if first.starts_with("PUT /released/clean_hace.txt") {
+                        ("201 Created", "text/plain", "")
+                    } else if first.starts_with("DELETE /inbound/hace.txt") {
+                        ("202 Accepted", "text/plain", "")
+                    } else {
+                        ("404 Not Found", "text/plain", "not found")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let az_cfg = MftEndpointConfig {
+            endpoint: format!("http://{addr}"),
+            token_endpoint: Some(format!("http://{addr}/imds/token")),
+            bucket_or_drive: Some("inbound".to_string()),
+            remote_inbound_path: String::new(),
+            remote_outbound_path: Some(format!("http://{addr}/released")),
+            ..Default::default()
+        };
+        let auth = azure_blob_resolve_auth(&http, &az_cfg, None).await.unwrap();
+        let blobs = azure_blob_list_objects(&http, &az_cfg, &auth)
+            .await
+            .unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0].filename, "hace.txt");
+        let bytes = azure_blob_get_object(&http, &az_cfg, &auth, &blobs[0].remote_key)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hace-data");
+        azure_blob_put_object(
+            &http,
+            &az_cfg,
+            &auth,
+            az_cfg.remote_outbound_path.as_deref().unwrap(),
+            "clean_hace.txt",
+            &bytes,
+        )
+        .await
+        .unwrap();
+        azure_blob_delete_object(&http, &az_cfg, &auth, &blobs[0].remote_key)
             .await
             .unwrap();
     }

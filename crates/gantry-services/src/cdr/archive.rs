@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read, Write};
 use std::time::Instant;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::{Compression, GzBuilder};
 use gantry_identify::{identify_bytes_with_name, open_zip_validated};
 use gantry_models::{
@@ -92,10 +92,57 @@ fn is_executable_member(file_type: &str, member_path: &str, member_bytes: &[u8])
         .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace() || c.is_control())
         .to_ascii_lowercase();
     const EXEC_EXTS: &[&str] = &[
-        ".exe", ".dll", ".scr", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".hta", ".msi",
-        ".pif", ".lnk", ".elf", ".so", ".dylib", ".js", ".jse", ".wsf", ".wsh", ".cpl", ".jar",
-        ".apk", ".sh", ".chm", ".iso", ".img", ".vhd", ".reg", ".url", ".scf", ".xll", ".wll",
-        ".msc", ".msp", ".mst", ".app", ".command", ".dmg", ".pkg",
+        ".exe",
+        ".dll",
+        ".scr",
+        ".com",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".vbs",
+        ".vbe",
+        ".hta",
+        ".msi",
+        ".pif",
+        ".lnk",
+        ".url",
+        ".website",
+        ".scf",
+        ".library-ms",
+        ".search-ms",
+        ".searchconnector-ms",
+        ".settingcontent-ms",
+        ".appref-ms",
+        ".chm",
+        ".iqy",
+        ".slk",
+        ".elf",
+        ".so",
+        ".dylib",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".cpl",
+        ".jar",
+        ".apk",
+        ".sh",
+        ".chm",
+        ".iso",
+        ".img",
+        ".vhd",
+        ".reg",
+        ".url",
+        ".scf",
+        ".xll",
+        ".wll",
+        ".msc",
+        ".msp",
+        ".mst",
+        ".app",
+        ".command",
+        ".dmg",
+        ".pkg",
     ];
     EXEC_EXTS.iter().any(|ext| trimmed.ends_with(ext))
 }
@@ -273,7 +320,26 @@ fn normalise_unsafe_path(raw: &str, seen_lower: &BTreeSet<String>) -> String {
     dedup_archive_path(&base, seen_lower)
 }
 
-fn dedup_archive_path(candidate: &str, seen_lower: &BTreeSet<String>) -> String {
+/// Output path for a sanitised member. CDR reports an ASCII-only filename, so `報告.txt` and
+/// `計画.txt` would both become `__.txt`. Keep the archive's own (already safe) name unless
+/// sanitising really changed it, for example to a new extension.
+pub(super) fn output_member_path(
+    member_path: &str,
+    sanitized_filename: &str,
+    taken_lower: &BTreeSet<String>,
+) -> String {
+    let base = member_path.rsplit('/').next().unwrap_or(member_path);
+    let candidate = if sanitized_filename.is_empty()
+        || sanitized_filename == super::sanitize_filename_component(base)
+    {
+        member_path.to_string()
+    } else {
+        replace_member_basename(member_path, sanitized_filename)
+    };
+    dedup_archive_path(&candidate, taken_lower)
+}
+
+pub(super) fn dedup_archive_path(candidate: &str, seen_lower: &BTreeSet<String>) -> String {
     if !seen_lower.contains(&candidate.to_ascii_lowercase()) {
         return candidate.to_string();
     }
@@ -1849,7 +1915,7 @@ pub(crate) fn detect_tar_archive_kind(
             return Some(true);
         }
         // Probe first 512 bytes of gzip stream to see if it decompresses to a POSIX USTAR TAR header.
-        let mut dec = GzDecoder::new(Cursor::new(bytes));
+        let mut dec = MultiGzDecoder::new(Cursor::new(bytes));
         let mut hdr = [0u8; 512];
         if dec.read_exact(&mut hdr).is_ok() && &hdr[257..262] == b"ustar" {
             return Some(true);
@@ -2028,7 +2094,7 @@ pub(crate) fn protect_tar_archive(
 
     // Bounded GZIP gunzipping when compressed
     let tar_buf: Vec<u8> = if is_gzipped {
-        let mut dec = GzDecoder::new(Cursor::new(bytes));
+        let mut dec = MultiGzDecoder::new(Cursor::new(bytes));
         let mut raw = Vec::new();
         let cap = max_total_bytes.saturating_add(1);
         if let Err(err) = dec.by_ref().take(cap).read_to_end(&mut raw) {
@@ -2205,6 +2271,12 @@ pub(crate) fn protect_tar_archive(
 
     let mut seen_names_lower: BTreeSet<String> = BTreeSet::new();
     let mut seen_output_lower: BTreeSet<String> = BTreeSet::new();
+    // Names already written. Gantry adds its own `manifest.json`, so a member of that name (every
+    // `docker save` archive has one) must be renamed rather than collide with it.
+    let mut written_tar_paths: BTreeSet<String> = BTreeSet::new();
+    if policy.archive.write_manifest {
+        written_tar_paths.insert("manifest.json".to_string());
+    }
     let mut rebuilt_entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut archive_members: Vec<ArchiveMemberReport> = Vec::new();
     let mut manifest = ArchiveManifest::default();
@@ -2285,6 +2357,11 @@ pub(crate) fn protect_tar_archive(
 
         // Skip benign directory entries (files carry their full paths)
         if entry_type.is_dir() {
+            continue;
+        }
+
+        // `git archive` writes a comment in a PAX global header. It is metadata, not a file.
+        if entry_type.is_pax_global_extensions() {
             continue;
         }
 
@@ -2587,8 +2664,12 @@ pub(crate) fn protect_tar_archive(
                         ));
                     }
                 }
-                let final_path =
-                    replace_member_basename(&target_path, &child_report.sanitized_filename);
+                let final_path = output_member_path(
+                    &target_path,
+                    &child_report.sanitized_filename,
+                    &written_tar_paths,
+                );
+                written_tar_paths.insert(final_path.to_ascii_lowercase());
                 seen_output_lower.insert(final_path.to_ascii_lowercase());
                 rebuilt_entries.push((final_path.clone(), clean_bytes));
                 manifest.rebuilt.push(ArchiveManifestEntry {

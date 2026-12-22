@@ -172,6 +172,303 @@ fn parse_message(bytes: &[u8]) -> Result<ParsedMessage<'_>, &'static str> {
     })
 }
 
+/// Parse one part of a multipart body. Unlike a top-level message, a part may have no header block
+/// at all (RFC 2046 §5.1) or no body.
+fn parse_body_part(bytes: &[u8]) -> Result<ParsedMessage<'_>, &'static str> {
+    for blank in [&b"\r\n"[..], &b"\n"[..]] {
+        if let Some(body) = bytes.strip_prefix(blank) {
+            return Ok(ParsedMessage {
+                headers: Vec::new(),
+                body,
+            });
+        }
+    }
+    if bytes.is_empty() {
+        return Ok(ParsedMessage {
+            headers: Vec::new(),
+            body: &[],
+        });
+    }
+    if find_header_body_split(bytes).is_none() {
+        let mut head = bytes;
+        while let Some(rest) = head
+            .strip_suffix(b"\n")
+            .or_else(|| head.strip_suffix(b"\r"))
+        {
+            head = rest;
+        }
+        return Ok(ParsedMessage {
+            headers: parse_headers(head, true)?,
+            body: &[],
+        });
+    }
+    parse_message(bytes)
+}
+
+fn percent_decode(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Decode RFC 2047 encoded words (`=?utf-8?B?...?=`) inside a parameter value.
+fn decode_encoded_words(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("=?") {
+        let mut fields = rest[start + 2..].splitn(4, '?');
+        let (Some(_cs), Some(enc), Some(text), Some(tail)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            break;
+        };
+        let Some(after) = tail.strip_prefix('=') else {
+            break;
+        };
+        let decoded = match enc {
+            "B" | "b" => base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .unwrap_or_default(),
+            "Q" | "q" => decode_quoted_printable(text.replace('_', " ").as_bytes()),
+            _ => break,
+        };
+        out.push_str(&rest[..start]);
+        out.push_str(&String::from_utf8_lossy(&decoded));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Every filename a mail client could show for `key`, most preferred first: the RFC 2231 form
+/// (`filename*`, or `filename*0` continuations), then the plain one.
+fn param_name_candidates(params: &[(String, String)], key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let decode_ext = |v: &str| -> String {
+        let encoded = v.splitn(3, '\'').nth(2).unwrap_or(v);
+        String::from_utf8_lossy(&percent_decode(encoded)).into_owned()
+    };
+    if let Some(v) = get_param(params, &format!("{key}*")) {
+        out.push(decode_ext(v));
+    }
+    let mut joined = String::new();
+    let mut extended = false;
+    for n in 0..64 {
+        if let Some(v) = get_param(params, &format!("{key}*{n}*")) {
+            extended = true;
+            joined.push_str(v);
+        } else if let Some(v) = get_param(params, &format!("{key}*{n}")) {
+            joined.push_str(v);
+        } else {
+            break;
+        }
+    }
+    if !joined.is_empty() {
+        out.push(if extended {
+            decode_ext(&joined)
+        } else {
+            joined
+        });
+    }
+    if let Some(v) = get_param(params, key) {
+        out.push(decode_encoded_words(v));
+    }
+    out.retain(|n| !n.trim().is_empty());
+    out
+}
+
+/// Distinct attachment names declared by a part, `Content-Disposition` first.
+fn declared_part_names(ct: &[(String, String)], cd: &[(String, String)]) -> Vec<String> {
+    let mut names = param_name_candidates(cd, "filename");
+    names.extend(param_name_candidates(ct, "name"));
+    let mut seen = BTreeSet::new();
+    names.retain(|n| seen.insert(sanitize_filename_component(n).to_ascii_lowercase()));
+    names
+}
+
+/// True when a part labelled `text/plain` actually holds a binary or container format.
+fn is_disguised_binary(bytes: &[u8]) -> bool {
+    const MAGIC: [&[u8]; 9] = [
+        b"MZ\x90\0",
+        b"\x7fELF",
+        b"PK\x03\x04",
+        b"%PDF-",
+        b"\xD0\xCF\x11\xE0",
+        b"{\\rtf",
+        b"\xCF\xFA\xED\xFE",
+        b"Rar!",
+        b"7z\xBC\xAF",
+    ];
+    MAGIC.iter().any(|m| bytes.starts_with(m))
+        || (bytes.contains(&0)
+            && !bytes.starts_with(&[0xFF, 0xFE])
+            && !bytes.starts_with(&[0xFE, 0xFF]))
+}
+
+/// One decoded, non-container part of an email.
+#[derive(Debug, Clone)]
+pub struct MimeLeaf {
+    pub name: String,
+    pub content_type: String,
+    /// The part is message text (no filename, not an attachment), not a file.
+    pub is_body_text: bool,
+    /// The part declares different filenames in different headers.
+    pub conflicting_names: bool,
+    /// Transfer-decoded bytes. HTML, and text in a known charset, is also converted to UTF-8.
+    pub bytes: Vec<u8>,
+}
+
+const MAX_MIME_WALK_DEPTH: u32 = 16;
+
+/// Decode every leaf of an email, at any nesting depth, in document order.
+pub fn collect_mime_leaves(raw: &[u8]) -> Result<Vec<MimeLeaf>, &'static str> {
+    let mut leaves = Vec::new();
+    walk_mime(raw, true, 0, &mut |leaf| {
+        leaves.push(leaf);
+        None
+    })?;
+    Ok(leaves)
+}
+
+/// Rebuild an email with some leaves replaced, indexed as in [`collect_mime_leaves`]. Parts that
+/// are not replaced keep their original bytes.
+pub fn replace_mime_leaves(
+    raw: &[u8],
+    replacements: &std::collections::BTreeMap<usize, Vec<u8>>,
+) -> Result<Vec<u8>, &'static str> {
+    let mut idx = 0usize;
+    let rebuilt = walk_mime(raw, true, 0, &mut |_| {
+        idx += 1;
+        replacements.get(&(idx - 1)).cloned()
+    })?;
+    Ok(rebuilt.unwrap_or_else(|| raw.to_vec()))
+}
+
+fn walk_mime(
+    raw: &[u8],
+    is_message: bool,
+    depth: u32,
+    visit: &mut dyn FnMut(MimeLeaf) -> Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    if depth > MAX_MIME_WALK_DEPTH {
+        return Err("MIME nesting too deep");
+    }
+    let parsed = if is_message {
+        parse_message(raw)?
+    } else {
+        parse_body_part(raw)?
+    };
+    let mut headers = parsed.headers;
+    let (mut ct, ct_params) = parse_mime_header_params_strict(
+        find_header(&headers, "content-type").unwrap_or("text/plain"),
+        true,
+    )?;
+    if ct.is_empty() {
+        ct = "text/plain".to_string();
+    }
+    let (disposition, cd_params) = parse_mime_header_params_strict(
+        find_header(&headers, "content-disposition").unwrap_or(""),
+        false,
+    )?;
+    let (cte, _) = parse_mime_header_params_strict(
+        find_header(&headers, "content-transfer-encoding").unwrap_or(""),
+        false,
+    )?;
+
+    if ct.starts_with("multipart/") {
+        let boundary = get_param(&ct_params, "boundary").ok_or("multipart without a boundary")?;
+        let (preamble, parts) = split_multipart_body(parsed.body, boundary)?;
+        let mut rebuilt = Vec::with_capacity(parts.len());
+        let mut changed = false;
+        for part in parts {
+            let new = walk_mime(part, false, depth + 1, visit)?;
+            changed |= new.is_some();
+            rebuilt.push(new.unwrap_or_else(|| part.to_vec()));
+        }
+        return Ok(changed.then(|| {
+            rebuild_multipart(&mut headers, &ct, &ct_params, boundary, &preamble, &rebuilt)
+        }));
+    }
+
+    let decoded = decode_transfer_encoding(parsed.body, &cte)?;
+    if ct == "message/rfc822" {
+        return Ok(walk_mime(&decoded, true, depth + 1, visit)?.map(|inner| {
+            set_or_replace_header(
+                &mut headers,
+                "Content-Transfer-Encoding",
+                "8bit".to_string(),
+            );
+            serialize_message(&headers, &inner)
+        }));
+    }
+
+    let is_html = matches!(
+        ct.as_str(),
+        "text/html" | "application/xhtml+xml" | "image/svg+xml"
+    );
+    let charset = get_param(&ct_params, "charset");
+    let mut is_utf8_text = is_html;
+    let bytes = if is_html {
+        transcode_mime_charset_to_utf8(decoded, charset)?.0
+    } else if ct == "text/plain" {
+        // Plain text cannot run, so an unknown charset is passed on as it is.
+        match transcode_mime_charset_to_utf8(decoded.clone(), charset) {
+            Ok((text, _)) => {
+                is_utf8_text = true;
+                text
+            }
+            Err(_) => decoded,
+        }
+    } else {
+        decoded
+    };
+    let names = declared_part_names(&ct_params, &cd_params);
+    let is_body_text = names.is_empty()
+        && disposition != "attachment"
+        && (is_html || (ct == "text/plain" && !is_disguised_binary(&bytes)));
+    let name = match names.first() {
+        Some(n) => n.clone(),
+        None if ct == "text/html" => "body.html".to_string(),
+        None if ct == "text/plain" => "body.txt".to_string(),
+        None => format!("attachment.{}", infer_extension_for_mime(&ct)),
+    };
+    let leaf = MimeLeaf {
+        name,
+        content_type: ct.clone(),
+        is_body_text,
+        conflicting_names: names.len() > 1,
+        bytes,
+    };
+    let Some(new_body) = visit(leaf) else {
+        return Ok(None);
+    };
+    if is_utf8_text {
+        let updated = format_content_type_with_param(&ct, &ct_params, "charset", "utf-8");
+        set_or_replace_header(&mut headers, "Content-Type", updated);
+    }
+    set_or_replace_header(
+        &mut headers,
+        "Content-Transfer-Encoding",
+        "base64".to_string(),
+    );
+    Ok(Some(serialize_message(
+        &headers,
+        &encode_base64_wrapped(&new_body),
+    )))
+}
+
 /// Detect whether `bytes` looks like an RFC 5322 `.eml` email message.
 ///
 /// Requires a valid ASCII/UTF-8 header block before `\r\n\r\n` or `\n\n` and at least
@@ -634,6 +931,41 @@ fn generate_safe_boundary(
     }
 }
 
+/// Serialise a multipart entity from rebuilt parts.
+///
+/// Always uses a fresh non-colliding boundary, so sanitising cannot expose attacker-controlled
+/// `--{boundary}` delimiters inside child parts.
+fn rebuild_multipart(
+    headers: &mut Vec<ParsedHeader>,
+    content_type: &str,
+    ct_params: &[(String, String)],
+    boundary: &str,
+    preamble: &[u8],
+    parts: &[Vec<u8>],
+) -> Vec<u8> {
+    let safe_boundary = generate_safe_boundary(boundary, preamble, parts);
+    let updated_ct =
+        format_content_type_with_param(content_type, ct_params, "boundary", &safe_boundary);
+    set_or_replace_header(headers, "Content-Type", updated_ct);
+
+    let mut body_out = Vec::new();
+    if !preamble.is_empty() {
+        body_out.extend_from_slice(preamble);
+        body_out.extend_from_slice(b"\r\n");
+    }
+    for part in parts {
+        body_out.extend_from_slice(b"--");
+        body_out.extend_from_slice(safe_boundary.as_bytes());
+        body_out.extend_from_slice(b"\r\n");
+        body_out.extend_from_slice(part);
+        body_out.extend_from_slice(b"\r\n");
+    }
+    body_out.extend_from_slice(b"--");
+    body_out.extend_from_slice(safe_boundary.as_bytes());
+    body_out.extend_from_slice(b"--\r\n");
+    serialize_message(headers, &body_out)
+}
+
 fn format_content_type_with_param(
     media_type: &str,
     existing_params: &[(String, String)],
@@ -657,6 +989,19 @@ fn format_content_type_with_param(
         out.push_str(&format!("; {replace_key}=\"{safe_v}\""));
     }
     out
+}
+
+/// Windows-1252 byte to character. Mail labelled ISO-8859-1 is read the same way, as clients do.
+fn cp1252_char(b: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    match b {
+        0x80..=0x9F => HIGH[(b - 0x80) as usize],
+        _ => b as char,
+    }
 }
 
 fn decode_utf16_for_email(bytes: &[u8], little_endian: bool) -> Result<Vec<u8>, &'static str> {
@@ -696,7 +1041,7 @@ fn transcode_mime_charset_to_utf8(
             if std::str::from_utf8(&decoded).is_ok() {
                 Ok((decoded, false))
             } else {
-                let s: String = decoded.iter().map(|&b| b as char).collect();
+                let s: String = decoded.iter().map(|&b| cp1252_char(b)).collect();
                 Ok((s.into_bytes(), true))
             }
         }
@@ -763,10 +1108,57 @@ fn is_executable_attachment(
 
     let lower = filename.to_ascii_lowercase();
     const EXEC_EXTS: &[&str] = &[
-        ".exe", ".dll", ".scr", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".hta", ".msi",
-        ".pif", ".lnk", ".elf", ".so", ".dylib", ".js", ".jse", ".wsf", ".wsh", ".cpl", ".jar",
-        ".apk", ".sh", ".chm", ".iso", ".img", ".vhd", ".reg", ".url", ".scf", ".xll", ".wll",
-        ".msc", ".msp", ".mst", ".app", ".command", ".dmg", ".pkg",
+        ".exe",
+        ".dll",
+        ".scr",
+        ".com",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".vbs",
+        ".vbe",
+        ".hta",
+        ".msi",
+        ".pif",
+        ".lnk",
+        ".url",
+        ".website",
+        ".scf",
+        ".library-ms",
+        ".search-ms",
+        ".searchconnector-ms",
+        ".settingcontent-ms",
+        ".appref-ms",
+        ".chm",
+        ".iqy",
+        ".slk",
+        ".elf",
+        ".so",
+        ".dylib",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".cpl",
+        ".jar",
+        ".apk",
+        ".sh",
+        ".chm",
+        ".iso",
+        ".img",
+        ".vhd",
+        ".reg",
+        ".url",
+        ".scf",
+        ".xll",
+        ".wll",
+        ".msc",
+        ".msp",
+        ".mst",
+        ".app",
+        ".command",
+        ".dmg",
+        ".pkg",
     ];
     if EXEC_EXTS.iter().any(|ext| lower.ends_with(ext)) {
         return true;
@@ -957,7 +1349,11 @@ fn process_mime_entity(
         return Err(());
     }
 
-    let parsed = match parse_message(raw_entity) {
+    let parsed = match if is_top_level {
+        parse_message(raw_entity)
+    } else {
+        parse_body_part(raw_entity)
+    } {
         Ok(m) => m,
         Err(err) => {
             ctx.collector.record_issue(
@@ -1146,30 +1542,17 @@ fn process_mime_entity(
             return Ok((raw_entity.to_vec(), false));
         }
 
-        // Always generate a fresh non-colliding boundary on reconstruction so sanitization
-        // cannot expose attacker-controlled `--{boundary}` delimiters inside child parts.
-        let safe_boundary = generate_safe_boundary(boundary, &preamble, &rebuilt_parts);
-        let updated_ct =
-            format_content_type_with_param(&content_type, &ct_params, "boundary", &safe_boundary);
-        set_or_replace_header(&mut kept_headers, "Content-Type", updated_ct);
-
-        let mut body_out = Vec::with_capacity(parsed.body.len() + 256);
-        if !preamble.is_empty() {
-            body_out.extend_from_slice(&preamble);
-            body_out.extend_from_slice(b"\r\n");
-        }
-        for part in &rebuilt_parts {
-            body_out.extend_from_slice(b"--");
-            body_out.extend_from_slice(safe_boundary.as_bytes());
-            body_out.extend_from_slice(b"\r\n");
-            body_out.extend_from_slice(part);
-            body_out.extend_from_slice(b"\r\n");
-        }
-        body_out.extend_from_slice(b"--");
-        body_out.extend_from_slice(safe_boundary.as_bytes());
-        body_out.extend_from_slice(b"--\r\n");
-
-        return Ok((serialize_message(&kept_headers, &body_out), true));
+        return Ok((
+            rebuild_multipart(
+                &mut kept_headers,
+                &content_type,
+                &ct_params,
+                boundary,
+                &preamble,
+                &rebuilt_parts,
+            ),
+            true,
+        ));
     }
 
     // Determine whether this leaf entity is an inline HTML/SVG body or an attachment/binary part.
@@ -1315,7 +1698,12 @@ fn process_mime_entity(
     }
 
     // 3. Inline plain text body (untouched for fidelity and Pass-2 idempotency)
-    if is_plain_text && !explicit_attachment {
+    let mut part_names = declared_part_names(&ct_params, &cd_params);
+    let is_body_text = is_plain_text
+        && !explicit_attachment
+        && part_names.is_empty()
+        && decode_transfer_encoding(parsed.body, &cte).is_ok_and(|d| !is_disguised_binary(&d));
+    if is_body_text {
         if entity_modified {
             return Ok((serialize_message(&kept_headers, parsed.body), true));
         }
@@ -1323,11 +1711,40 @@ fn process_mime_entity(
     }
 
     // 4. Attachment or non-plain-text binary/document/nested-email part
-    let raw_att_name = get_param(&cd_params, "filename")
-        .or_else(|| get_param(&ct_params, "name"))
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("attachment.{}", infer_extension_for_mime(&content_type)));
-    let safe_att_name = sanitize_filename_component(&raw_att_name);
+    if part_names.is_empty() {
+        part_names.push(format!(
+            "attachment.{}",
+            infer_extension_for_mime(&content_type)
+        ));
+    }
+    let safe_att_name = sanitize_filename_component(&part_names[0]);
+    // Clients disagree on which of several names wins, so keep only the one inspected here.
+    if part_names.len() > 1 {
+        ctx.collector.record_remedy(
+            6003,
+            "EML-ATTACH",
+            "email.attachments",
+            format!("{location_prefix}/{safe_att_name}"),
+            format!("Attachment declared conflicting filenames; kept only '{safe_att_name}'"),
+            "high",
+        );
+        set_or_replace_header(
+            &mut kept_headers,
+            "Content-Type",
+            format!("{content_type}; name=\"{safe_att_name}\""),
+        );
+        let kind = if disposition.is_empty() {
+            "attachment"
+        } else {
+            disposition.as_str()
+        };
+        set_or_replace_header(
+            &mut kept_headers,
+            "Content-Disposition",
+            format!("{kind}; filename=\"{safe_att_name}\""),
+        );
+        entity_modified = true;
+    }
 
     let decoded_raw = match decode_transfer_encoding(parsed.body, &cte) {
         Ok(d) => d,
@@ -1403,7 +1820,14 @@ fn process_mime_entity(
     }
 
     // Enforce `policy.archive.strip_executables` on email attachments (magic bytes, MIME, extension, type)
-    if is_executable_attachment(&ident.file_type, &safe_att_name, &content_type, &decoded) {
+    if part_names.iter().any(|name| {
+        is_executable_attachment(
+            &ident.file_type,
+            &sanitize_filename_component(name),
+            &content_type,
+            &decoded,
+        )
+    }) {
         let strip_exec = ctx.collector.apply(
             ctx.policy.archive.strip_executables,
             5003,
@@ -1515,6 +1939,34 @@ fn process_mime_entity(
             } else {
                 disposition.as_str()
             };
+
+            // RFC 2046 forbids base64 on message/rfc822, and some clients refuse to open it.
+            if final_mime == "message/rfc822" {
+                set_or_replace_header(
+                    &mut kept_headers,
+                    "Content-Transfer-Encoding",
+                    "8bit".to_string(),
+                );
+                return Ok((serialize_message(&kept_headers, &final_att_bytes), true));
+            }
+            // An invitation is only recognised with its `method` parameter and as an inline part.
+            if final_mime == "text/calendar" && !explicit_attachment {
+                let method = get_param(&ct_params, "method")
+                    .map(|m| format!("; method={}", sanitize_filename_component(m)))
+                    .unwrap_or_default();
+                set_or_replace_header(
+                    &mut kept_headers,
+                    "Content-Type",
+                    format!("text/calendar; charset=\"utf-8\"{method}"),
+                );
+                set_or_replace_header(
+                    &mut kept_headers,
+                    "Content-Transfer-Encoding",
+                    "base64".to_string(),
+                );
+                let encoded = encode_base64_wrapped(&final_att_bytes);
+                return Ok((serialize_message(&kept_headers, &encoded), true));
+            }
 
             let ct_val = if is_html_or_svg {
                 format!("{final_mime}; charset=\"utf-8\"; name=\"{final_att_name}\"")

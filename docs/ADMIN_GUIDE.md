@@ -119,7 +119,7 @@ services:
 3. Build and start Gantry:
 
 ```bash
-docker compose up -d --build
+GANTRY_ADMIN_PASSWORD='choose-a-strong-password' docker compose up -d --build
 ```
 
 Data persists in the named Docker volume `gantry_data` mounted at `/data` (`/data/gantry.db`, `/data/filestore/`, and `/data/transfers/`).
@@ -470,7 +470,7 @@ All 16 built-in services register automatically on startup. External connectors 
 
 | Service | Environment Variable(s) | Egress / `TLP:RED` Safety |
 | :--- | :--- | :--- |
-| **`ClamAV`** | `GANTRY_CLAMD_ADDR=127.0.0.1:3310` (alias `CLAMD_ADDR`) | Local TCP `zINSTREAM\0` (64 KiB chunks) — safe for air-gapped networks |
+| **`ClamAV`** | `GANTRY_CLAMD_ADDR=127.0.0.1:3310` (alias `CLAMD_ADDR`) | TCP `zINSTREAM\0` (64 KiB chunks) — safe for air-gapped networks. Scans files of every classification when clamd is on this host or a private network address. A clamd on a public address never receives restricted files (`TLP:AMBER+STRICT`, `TLP:RED`, `PROTECTED` and above) |
 | **`MicrosoftDefender`** | `GANTRY_MDE_LOCAL_CMD=/usr/bin/mdatp` (or `MpCmdRun.exe`), optional `GANTRY_MDE_LOCAL_FAIL_CLOSED=true` | On-prem local MDE AV engine alongside ClamAV + YARA — **air-gap safe** |
 | **`MicrosoftDefenderCloud`** | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET`, optional `GANTRY_MDE_API_URL` (default `https://au.api.security.microsoft.com`) | Entra ID OAuth2 (`File.Read.All`) file reputation + fleet prevalence; **strictly blocks `TLP:RED` / `PROTECTED+`** |
 | **`MDE Indicators` Sink** | `GANTRY_MDE_INDICATOR_PUSH=true`, `GANTRY_MDE_INDICATOR_ACTION=Block\|BlockAndRemediate\|Warn\|Audit` (or configure in **Status → Add sink**) | Entra ID OAuth2 (`Ti.ReadWrite.All`) closed-loop SHA-256 push to `POST /api/indicators`; **strictly blocks `TLP:RED` / `PROTECTED+`** |
@@ -621,7 +621,8 @@ curl -fsS http://127.0.0.1:8080/readyz
 | :--- | :--- | :--- | :--- |
 | `--bind` | `GANTRY_BIND` | `127.0.0.1:8080` | HTTP / WebSocket bind address (`0.0.0.0:8080` in Docker) |
 | `--data-dir` | `GANTRY_DATA_DIR` | `./data` | Storage directory for `gantry.db`, `filestore/`, and `transfers/` |
-| `--admin-password` | `GANTRY_ADMIN_PASSWORD` | `gantry-admin` | Initial password for seeded `admin` user (first boot only) |
+| `--admin-password` | `GANTRY_ADMIN_PASSWORD` | *(random, written to a file on loopback; required otherwise)* | Initial password for seeded `admin` user (first boot only) |
+| `--smtp-allowed-domains` | `GANTRY_SMTP_ALLOWED_DOMAINS` | *(any)* | Comma-separated recipient domains the SMTP gateway accepts. Set it unless only trusted hosts can reach the listener |
 | `--no-auth` | `GANTRY_NO_AUTH` | `false` | Local single-user lab mode (**never enable in production**) |
 | `--classification-preset` | `GANTRY_CLASSIFICATION_PRESET` | `tlp` | Classification scheme: `tlp` (TLP 2.0) or `au_pspf_ism` (`au-pspf-ism`) |
 | `--cdr-sandbox` | `GANTRY_CDR_SANDBOX` | `true` | Isolate Deep CDR (`--cdr-worker`) and all 5 untrusted triage parsers (`--parser-worker`) with Linux `seccomp-bpf` + `setrlimit` + cleared env |

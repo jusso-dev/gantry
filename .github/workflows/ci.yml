@@ -71,6 +71,8 @@ jobs:
     needs: frontend
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -104,24 +106,126 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install cargo-audit
+      - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@b00ea5b4d72ce7e657612f87c742b6e82b664733 # cargo-audit
         with:
-          tool: cargo-audit
+          tool: cargo-audit,cargo-deny
 
       - name: Run cargo audit
         run: cargo audit --deny warnings --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2024-0449
 
+      - name: Run cargo deny (licenses, bans, sources, advisories)
+        run: cargo deny check
+
+  formal_verification:
+    name: Formal Verification (PDD Kit / Verus)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "24"
+
+      - name: Install PDD Kit CLI (pinned)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/githubnext/pdd-kit/fd7472f9494c26d4740a4e9cecfbd58fe9e36091/scripts/install.sh | bash -s -- --version 0.0.15 --minimal
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned Verus and Rust archives
+        run: |
+          pdd-kit tool verus install
+          if command -v rustup >/dev/null 2>&1; then
+            for dir in "$HOME/.pdd-kit/tools/rust"/*; do
+              [ -d "$dir" ] || continue
+              rust_channel="$(basename "$dir")"
+              rustup toolchain install "$rust_channel" --profile minimal --component rust-src
+              break
+            done
+          fi
+
+      - name: Check committed trust-gate is current
+        run: pdd-kit tool verus trust-gate --check
+
+      - name: Verify Verus crates and check trust accounts
+        run: |
+          set -eu
+          top="$(pwd)"
+          list="$(mktemp)"
+          stripped="$(mktemp)"
+          trap 'rm -f "$list" "$stripped"' EXIT
+          tracked() {
+            git ls-files -z -- "$@" > "$list" || { printf 'git could not list tracked files\n' >&2; exit 1; }
+            tr -d '\n' < "$list" > "$stripped"
+            cmp -s "$stripped" "$list" || { printf 'tracked filename contains newline\n' >&2; exit 1; }
+            tr '\000' '\n' < "$list"
+          }
+          manifests="$(tracked 'Cargo.toml' '*/Cargo.toml')"
+          sources="$(tracked '*.rs')"
+          crates=''
+          while IFS= read -r manifest; do
+            [ -n "$manifest" ] || continue
+            if grep -q -e '^\[package\.metadata\.verus\]' -- "$manifest"; then
+              crates="$crates$(dirname -- "$manifest")
+          "
+            fi
+          done <<EOF
+          $manifests
+          EOF
+          unchecked=''
+          while IFS= read -r file; do
+            [ -n "$file" ] || continue
+            if grep -Eq -e 'verus!|vstd::' -- "$file"; then
+              dir="$(dirname -- "$file")"
+              owner=''
+              while :; do
+                if [ "$dir" = . ]; then manifest=Cargo.toml; else manifest="$dir/Cargo.toml"; fi
+                if printf '%s\n' "$manifests" | grep -qxF -e "$manifest"; then owner="$dir"; break; fi
+                [ "$dir" != . ] || break
+                dir="$(dirname -- "$dir")"
+              done
+              [ -n "$owner" ] && printf '%s\n' "$crates" | grep -qxF -e "$owner" || unchecked="$unchecked  $file
+          "
+            fi
+          done <<EOF
+          $sources
+          EOF
+          [ -z "$unchecked" ] || { printf 'Verus code outside a crate with [package.metadata.verus]:\n%s' "$unchecked" >&2; exit 1; }
+          while IFS= read -r crate; do
+            [ -n "$crate" ] || continue
+            echo "== $crate"
+            (
+              cd "./$crate"
+              if [ -s trusted.txt ]; then
+                node "$top/.github/pdd-kit/trust-gate.mjs" verus --crate . --expect trusted.txt
+              else
+                node "$top/.github/pdd-kit/trust-gate.mjs" verus --crate .
+              fi
+            )
+          done <<EOF
+          $crates
+          EOF
+
   docker:
     name: Docker Build & Live Smoke Test
     runs-on: ubuntu-latest
-    needs: [frontend, rust]
+    needs: [frontend, rust, formal_verification]
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -169,3 +273,42 @@ jobs:
             echo "ERROR: CSP still references fonts.googleapis.com"
             exit 1
           fi
+
+          # Verify real Linux kernel seccomp-bpf lockdown & SIGSYS kill probes in Distroless runtime
+          docker exec gantry-ci-smoke /usr/local/bin/gantry --sandbox-selftest | grep -q '"seccomp_supported":true'
+          for probe in open socket exec; do
+            set +e
+            docker exec gantry-ci-smoke /usr/local/bin/gantry --sandbox-selftest --sandbox-selftest-probe "$probe" >/dev/null 2>&1
+            rc=$?
+            set -e
+            test "$rc" -eq 159
+          done
+
+      - name: Scan Distroless container image with Trivy (HIGH/CRITICAL gate)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: gantry:ci-smoke
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Generate CycloneDX SBOM for Distroless container image
+        uses: anchore/sbom-action@9f7302141466aa6482940f15371237e9d9f4c34a # v0.19.0
+        with:
+          image: gantry:ci-smoke
+          format: cyclonedx-json
+          output-file: gantry-sbom.cdx.json
+
+      - name: Upload CycloneDX SBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gantry-cyclonedx-sbom
+          path: gantry-sbom.cdx.json
+          retention-days: 14
+
+      - name: Attest SLSA Build Provenance for SBOM (main pushes)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: gantry-sbom.cdx.json

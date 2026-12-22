@@ -1,0 +1,26 @@
+# Real Head-to-Head Market CDR & Metadata Benchmark Container
+# Compares Gantry Deep CDR live against:
+#   1. MAT2 (Metadata Anonymisation Toolkit) — both head-to-head and as a leak oracle (`mat2 --show`)
+#   2. Dangerzone-style Pixel-Flattening CDR (`pdftoppm` rasterization -> raw RGB -> `img2pdf`)
+#   3. Independent inspectors (`qpdf`, `exiftool`, `olevba`, `xmllint`, `pdftotext`, Pillow)
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       python3 \
+       python3-pip \
+       python3-pil \
+       python3-requests \
+       mat2 \
+       qpdf \
+       poppler-utils \
+       libimage-exiftool-perl \
+       libxml2-utils \
+       img2pdf \
+    && pip3 install --no-cache-dir --break-system-packages oletools \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /benchmark
+COPY scripts/benchmark-market-cdr.py /benchmark/benchmark-market-cdr.py
+
+ENTRYPOINT ["python3", "/benchmark/benchmark-market-cdr.py"]

@@ -295,14 +295,7 @@ pub async fn sync_tip_connector_route(
     let mut errors = batch.errors;
 
     for mut entry in batch.entries {
-        if let Ok(norm) = state
-            .markings()
-            .normalize_classification(&entry.classification, true)
-        {
-            entry.classification = norm;
-        } else {
-            entry.classification = state.markings().unrestricted().to_string();
-        }
+        super::gatekeeper::settle_imported_classification(&state, &mut entry);
         if state
             .ensure_accessible(&admin, &entry.classification)
             .is_err()
@@ -310,7 +303,11 @@ pub async fn sync_tip_connector_route(
             skipped += 1;
             continue;
         }
-        match state.db().put_badlist(&entry) {
+        // Merge rather than overwrite: an analyst may have raised the classification, disabled the
+        // entry as a false positive, or added sources.
+        let stored = super::gatekeeper::merge_imported_badlist_entry(&state, &admin, &entry)
+            .and_then(|merged| Ok(state.db().put_badlist(&merged)?));
+        match stored {
             Ok(()) => imported += 1,
             Err(e) => {
                 skipped += 1;
@@ -449,7 +446,11 @@ pub async fn export_submission_stix(
         .db()
         .get_submission(sid.trim())?
         .ok_or_else(|| ApiError::NotFound(format!("Submission '{sid}' not found")))?;
-    state.ensure_accessible(&user, &submission.classification)?;
+    state.ensure_accessible_or_not_found(
+        &user,
+        &submission.classification,
+        &format!("Submission '{sid}'"),
+    )?;
 
     let results = state.db().get_results_batch(&submission.results)?;
     let (bundle, _) = build_stix_bundle_for_submission(&submission, &results);
@@ -472,7 +473,7 @@ pub async fn export_alert_stix(
         .db()
         .get_alert(id.trim())?
         .ok_or_else(|| ApiError::NotFound(format!("Alert '{id}' not found")))?;
-    state.ensure_accessible(&user, &alert.classification)?;
+    state.ensure_accessible_or_not_found(&user, &alert.classification, &format!("Alert '{id}'"))?;
 
     let (bundle, _) = build_stix_bundle_for_alert(&alert);
     let mut resp = (StatusCode::OK, Json(bundle)).into_response();

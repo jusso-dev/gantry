@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Globe, Lock, RefreshCw, Settings2 } from 'lucide-react';
-import { serviceApi } from '../api/client';
-import type { ServiceSpec, ServiceStage } from '../api/types';
+import { Link } from 'react-router-dom';
+import { Globe, Lock, RefreshCw, Settings2, Shield } from 'lucide-react';
+import { serviceApi, systemApi } from '../api/client';
+import type { AvEngineSummaryItem, AvHealthResponse, ServiceSpec, ServiceStage } from '../api/types';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { Modal } from '../components/Modal';
@@ -13,6 +14,7 @@ export function ServicesPage() {
   const isAdmin = Boolean(user?.is_admin);
   const toast = useToast();
   const [services, setServices] = useState<ServiceSpec[]>([]);
+  const [avHealth, setAvHealth] = useState<AvHealthResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState<ServiceSpec | null>(null);
   const [timeoutVal, setTimeoutVal] = useState(60);
@@ -24,14 +26,26 @@ export function ServicesPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await serviceApi.all();
+      const [list, av] = await Promise.all([
+        serviceApi.all(),
+        systemApi.avHealth().catch(() => null),
+      ]);
       setServices(list ?? []);
+      setAvHealth(av);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to load services');
     } finally {
       setLoading(false);
     }
   }, [toast]);
+
+  const avEngineByService = useMemo(() => {
+    const map = new Map<string, AvEngineSummaryItem>();
+    for (const eng of avHealth?.engines ?? []) {
+      map.set(eng.service_name, eng);
+    }
+    return map;
+  }, [avHealth]);
 
   useEffect(() => {
     void load();
@@ -127,6 +141,29 @@ export function ServicesPage() {
         </div>
       </div>
 
+      {avHealth?.summary && (
+        <div className="g-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3" data-testid="services-av-summary">
+          <div className="flex items-center gap-2.5 text-xs">
+            <Shield className="w-4 h-4 text-[var(--color-accent)] shrink-0" strokeWidth={1.75} />
+            <div>
+              <span className="font-semibold text-[var(--color-ink)]">
+                Configured AV &amp; Threat Engines:{' '}
+                {avHealth.summary.configured_engines} / {avHealth.summary.total_engines}
+              </span>
+              <span className="text-[var(--color-muted)] ml-2">
+                ({(avHealth.engines ?? [])
+                  .filter((e) => e.configured)
+                  .map((e) => e.display_name)
+                  .join(', ') || 'None'})
+              </span>
+            </div>
+          </div>
+          <Link to="/status" className="g-btn-secondary h-7 px-2.5 text-[11px]">
+            Inspect &amp; Test Engines →
+          </Link>
+        </div>
+      )}
+
       {!isAdmin && (
         <div className="g-surface-inset px-4 py-2.5 flex items-center gap-2 text-xs text-[var(--color-ink-2)]">
           <Lock className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
@@ -187,6 +224,26 @@ export function ServicesPage() {
                               Ext
                             </span>
                           )}
+                          {(() => {
+                            const av = avEngineByService.get(svc.name);
+                            if (!av) return null;
+                            const badge =
+                              av.status === 'healthy'
+                                ? { label: 'Configured · Active', cls: 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]' }
+                                : av.status === 'configured'
+                                  ? { label: 'Configured', cls: 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]' }
+                                  : av.status === 'unreachable'
+                                    ? { label: 'Unreachable', cls: 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]' }
+                                    : { label: 'Not Configured (No-op)', cls: 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]' };
+                            return (
+                              <span
+                                title={av.detail}
+                                className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${badge.cls}`}
+                              >
+                                {badge.label}
+                              </span>
+                            );
+                          })()}
                         </div>
                         <div className="text-[11px] text-[var(--color-muted)] mt-0.5">
                           {svc.category}
@@ -297,6 +354,26 @@ export function ServicesPage() {
                                 Ext
                               </span>
                             )}
+                            {(() => {
+                              const av = avEngineByService.get(svc.name);
+                              if (!av) return null;
+                              const badge =
+                                av.status === 'healthy'
+                                  ? { label: 'Configured · Active', cls: 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]' }
+                                  : av.status === 'configured'
+                                    ? { label: 'Configured', cls: 'border-[var(--color-teal-rule)] bg-[var(--color-teal-soft)] text-[var(--color-teal)]' }
+                                    : av.status === 'unreachable'
+                                      ? { label: 'Unreachable', cls: 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]' }
+                                      : { label: 'Not Configured (No-op)', cls: 'border-[var(--color-rule)] bg-[var(--color-paper-inset)] text-[var(--color-muted)]' };
+                              return (
+                                <span
+                                  title={av.detail}
+                                  className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold ${badge.cls}`}
+                                >
+                                  {badge.label}
+                                </span>
+                              );
+                            })()}
                           </div>
                           <div className="text-[11px] text-[var(--color-muted)] mt-0.5">
                             {svc.category}

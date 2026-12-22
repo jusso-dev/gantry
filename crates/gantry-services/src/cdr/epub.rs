@@ -61,8 +61,35 @@ fn fail_epub(
 
 fn is_dangerous_epub_asset(norm: &str) -> bool {
     const BAD_EXTS: &[&str] = &[
-        ".js", ".mjs", ".cjs", ".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".sh", ".swf",
-        ".jar", ".class", ".wasm", ".msi", ".scr", ".hta", ".lnk",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".exe",
+        ".dll",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".vbs",
+        ".sh",
+        ".swf",
+        ".jar",
+        ".class",
+        ".wasm",
+        ".msi",
+        ".scr",
+        ".hta",
+        ".lnk",
+        ".url",
+        ".website",
+        ".scf",
+        ".library-ms",
+        ".search-ms",
+        ".searchconnector-ms",
+        ".settingcontent-ms",
+        ".appref-ms",
+        ".chm",
+        ".iqy",
+        ".slk",
     ];
     BAD_EXTS.iter().any(|ext| norm.ends_with(ext))
 }

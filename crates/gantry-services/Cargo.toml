@@ -29,6 +29,7 @@ flate2.workspace = true
 tar.workspace = true
 bzip2.workspace = true
 lzma-rs.workspace = true
+lzma-rust2.workspace = true
 sevenz-rust2.workspace = true
 zstd.workspace = true
 cfb.workspace = true

@@ -174,6 +174,8 @@ pub(crate) fn protect_xml(
     let mut cdata_flattened: u32 = 0;
     let mut pis_stripped: u32 = 0;
     let mut attrs_reordered: u32 = 0;
+    let mut browser_ns = false;
+    let mut browser_active = false;
 
     loop {
         if collector.disallowed {
@@ -248,6 +250,21 @@ pub(crate) fn protect_xml(
                 }
             }
             Ok(Event::Start(ref e)) => {
+                if elements_seen == 0 && is_single_file_office_root(e) {
+                    collector.record_issue(
+                        6109,
+                        "XML-OFFICE",
+                        "xml.office_document",
+                        safe_name,
+                        "Office document saved as a single XML file can carry macros and embedded objects that the XML engine does not inspect; save it as DOCX, XLSX or ODF",
+                        "high",
+                        ProcessingResultCode::BlockedByCdr,
+                    );
+                    break;
+                }
+                let (ns, active) = browser_markup_flags(e);
+                browser_ns |= ns;
+                browser_active |= active;
                 depth += 1;
                 elements_seen += 1;
                 if depth > MAX_XML_DEPTH || elements_seen > policy.sys.max_object_count {
@@ -292,6 +309,21 @@ pub(crate) fn protect_xml(
                 }
             }
             Ok(Event::Empty(ref e)) => {
+                if elements_seen == 0 && is_single_file_office_root(e) {
+                    collector.record_issue(
+                        6109,
+                        "XML-OFFICE",
+                        "xml.office_document",
+                        safe_name,
+                        "Office document saved as a single XML file can carry macros and embedded objects that the XML engine does not inspect; save it as DOCX, XLSX or ODF",
+                        "high",
+                        ProcessingResultCode::BlockedByCdr,
+                    );
+                    break;
+                }
+                let (ns, active) = browser_markup_flags(e);
+                browser_ns |= ns;
+                browser_active |= active;
                 elements_seen += 1;
                 if depth + 1 > MAX_XML_DEPTH || elements_seen > policy.sys.max_object_count {
                     collector.record_issue(
@@ -365,7 +397,9 @@ pub(crate) fn protect_xml(
                     );
                     break;
                 };
-                if unescaped.trim().is_empty() {
+                // Drop indentation, but keep a space between inline elements or entities.
+                if unescaped.is_empty() || (unescaped.trim().is_empty() && unescaped.contains('\n'))
+                {
                     continue;
                 }
                 let norm = unescaped.replace("\r\n", "\n").replace('\r', "\n");
@@ -387,12 +421,19 @@ pub(crate) fn protect_xml(
             }
             Ok(Event::GeneralRef(ref r)) => {
                 let name: &str = r.as_ref();
-                let resolved = match name {
-                    "amp" => "&",
-                    "lt" => "<",
-                    "gt" => ">",
-                    "quot" => "\"",
-                    "apos" => "'",
+                let mut char_buf = [0u8; 4];
+                let numeric = r
+                    .resolve_char_ref()
+                    .ok()
+                    .flatten()
+                    .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'));
+                let resolved: &str = match (name, numeric) {
+                    (_, Some(ch)) => ch.encode_utf8(&mut char_buf),
+                    ("amp", _) => "&",
+                    ("lt", _) => "<",
+                    ("gt", _) => ">",
+                    ("quot", _) => "\"",
+                    ("apos", _) => "'",
                     _ => {
                         collector.record_issue(
                             6108,
@@ -427,6 +468,20 @@ pub(crate) fn protect_xml(
                 break;
             }
         }
+    }
+
+    // Data in XML may hold XHTML fragments (Atom feeds do), but script in one runs when the file is
+    // opened in a browser.
+    if browser_ns && browser_active && !collector.disallowed {
+        collector.record_issue(
+            6110,
+            "XML-ACTIVE-MARKUP",
+            "xml.active_content",
+            safe_name,
+            "XML contains XHTML/SVG markup with script, event handlers or active elements",
+            "high",
+            ProcessingResultCode::BlockedByCdr,
+        );
     }
 
     if elements_seen == 0 && !collector.disallowed {
@@ -541,6 +596,101 @@ pub(crate) fn protect_xml(
         None,
     );
     (report, Some(rebuilt))
+}
+
+/// Whether an element declares a namespace that browsers render, and whether it is or carries
+/// something that runs script there.
+fn browser_markup_flags(e: &BytesStart<'_>) -> (bool, bool) {
+    let mut ns = false;
+    let qname = e.local_name();
+    let local: &str = qname.as_ref();
+    let mut active = matches!(
+        local.to_ascii_lowercase().as_str(),
+        "script" | "iframe" | "object" | "embed" | "handler" | "foreignobject"
+    );
+    for attr in e.attributes().flatten() {
+        let key: &str = attr.key.as_ref();
+        let Ok(value) = attr.normalized_value(XmlVersion::default()) else {
+            continue;
+        };
+        if key == "xmlns" || key.starts_with("xmlns:") {
+            ns |= matches!(
+                value.as_ref(),
+                "http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg"
+            );
+        }
+        let attr_local = key.rsplit(':').next().unwrap_or(key).to_ascii_lowercase();
+        active |= (attr_local.len() > 2 && attr_local.starts_with("on"))
+            || (matches!(
+                attr_local.as_str(),
+                "href" | "src" | "action" | "formaction"
+            ) && super::html_svg::is_script_uri(&value));
+    }
+    (ns, active)
+}
+
+/// Root elements of Word 2003 XML, Excel 2003 XML, Flat OPC and Flat ODF.
+fn is_single_file_office_root(e: &BytesStart<'_>) -> bool {
+    let qname = e.name();
+    let name: &str = qname.as_ref();
+    let own_ns_key = match name.split_once(':') {
+        Some((prefix, _)) => format!("xmlns:{prefix}"),
+        None => "xmlns".to_string(),
+    };
+    e.attributes().flatten().any(|attr| {
+        let key: &str = attr.key.as_ref();
+        key == own_ns_key
+            && attr.normalized_value(XmlVersion::default()).is_ok_and(|v| {
+                matches!(
+                    v.as_ref(),
+                    "http://schemas.microsoft.com/office/word/2003/wordml"
+                        | "urn:schemas-microsoft-com:office:spreadsheet"
+                        | "http://schemas.microsoft.com/office/2006/xmlPackage"
+                        | "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                )
+            })
+    })
+}
+
+/// Swap each number too precise for a double for a placeholder string, so canonicalising cannot
+/// round it. Returns the rewritten text and the original tokens.
+fn shield_precise_numbers(text: &str, tag: &str) -> (String, Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    let mut copied = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
+                {
+                    i += 1;
+                }
+                let token = &text[start..i];
+                let digits = token.bytes().filter(u8::is_ascii_digit).count();
+                let fits_integer = token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok();
+                if digits > 15 && !fits_integer && serde_json::from_str::<Value>(token).is_ok() {
+                    out.push_str(&text[copied..start]);
+                    out.push_str(&format!("\"{tag}{}\"", tokens.len()));
+                    tokens.push(token.to_string());
+                    copied = i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    (out, tokens)
 }
 
 fn rebuild_canonical_tag(
@@ -668,7 +818,12 @@ pub(crate) fn protect_json(
         );
     };
 
-    let parsed: Value = match serde_json::from_str(text) {
+    let shield_tag = format!(
+        "gantry-number-{}-",
+        original_sha256.get(..32).unwrap_or("0")
+    );
+    let (shielded, precise_numbers) = shield_precise_numbers(text, &shield_tag);
+    let parsed: Value = match serde_json::from_str(&shielded) {
         Ok(v) => v,
         Err(err) => {
             collector.record_issue(
@@ -741,8 +896,13 @@ pub(crate) fn protect_json(
     };
 
     collector.object_count = nodes_seen.max(1);
-    let rebuilt = match serde_json::to_vec(&canonical) {
-        Ok(b) => b,
+    let rebuilt = match serde_json::to_string(&canonical) {
+        Ok(mut json) => {
+            for (n, token) in precise_numbers.iter().enumerate() {
+                json = json.replacen(&format!("\"{shield_tag}{n}\""), token, 1);
+            }
+            json.into_bytes()
+        }
         Err(err) => {
             collector.record_issue(
                 6204,

@@ -506,7 +506,7 @@ pub async fn ingest(
         let score = event.scan.score;
         let cls = normalized_classification;
         let sandbox = state.cdr_sandbox;
-        let eval = evaluate_gatekeeper_with_cdr(
+        let mut eval = evaluate_gatekeeper_with_cdr(
             &gk_bytes,
             &fname,
             score,
@@ -519,6 +519,9 @@ pub async fn ingest(
             },
         )
         .await;
+        if let Some(reason) = event.scan.incomplete_reason() {
+            super::gatekeeper::block_incomplete_scan(&mut eval, reason);
+        }
 
         let sanitized_b64 = if eval.decision.allowed {
             eval.output_bytes

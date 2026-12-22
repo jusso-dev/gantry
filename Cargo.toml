@@ -9,6 +9,7 @@ members = [
     "crates/gantry-services",
     "crates/gantry-server",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -76,6 +77,7 @@ flate2 = "1"
 tar = "0.4"
 bzip2 = "0.6"
 lzma-rs = "0.3"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 sevenz-rust2 = "0.28"
 zstd = "0.14"
 cfb = "0.17"

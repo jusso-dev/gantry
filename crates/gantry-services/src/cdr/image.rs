@@ -662,9 +662,15 @@ fn encode_clean_image(
     let mut out = BoundedCursor::new(max_out_bytes);
     let res = match format {
         SupportedImageFormat::Jpeg => {
-            let rgb = dyn_img.into_rgb8();
+            let is_gray = !dyn_img.color().has_color();
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
-            enc.encode_image(&rgb)
+            // Keep grayscale as one component. A PDF that embeds the image declares its colour
+            // space separately, and three components under `/DeviceGray` are unreadable.
+            if is_gray {
+                enc.encode_image(&dyn_img.into_luma8())
+            } else {
+                enc.encode_image(&dyn_img.into_rgb8())
+            }
         }
         SupportedImageFormat::Png => dyn_img.write_to(&mut out, ImageFormat::Png),
         SupportedImageFormat::Gif => {
@@ -786,6 +792,7 @@ fn inspect_and_strip_tiff(
     let mut highest_referenced_end: usize = 8;
     let mut meta_tags_found: u32 = 0;
     let mut total_entries: usize = 0;
+    let mut page_count: u32 = 0;
 
     while ifd_offset != 0 {
         if is_timed_out(started, policy) {
@@ -858,6 +865,7 @@ fn inspect_and_strip_tiff(
             return None;
         }
 
+        let mut is_thumbnail = false;
         let mut strip_offsets: Vec<usize> = Vec::new();
         let mut strip_counts: Vec<usize> = Vec::new();
         for i in 0..(entry_count as usize) {
@@ -916,6 +924,16 @@ fn inspect_and_strip_tiff(
                 }
             }
 
+            // NewSubfileType bit 0 marks a reduced-size copy of another page.
+            if tag == 254 {
+                let flags = if little_endian || unit_size == 4 {
+                    val_or_off
+                } else {
+                    val_or_off >> 16
+                };
+                is_thumbnail = flags & 1 == 1;
+            }
+
             // Sensitive metadata / non-pixel TIFF tags:
             // 270 ImageDescription, 271 Make, 272 Model, 305 Software, 306 DateTime,
             // 315 Artist, 316 HostComputer, 700 XMP, 33432 Copyright, 33723 IPTC,
@@ -943,7 +961,25 @@ fn inspect_and_strip_tiff(
             highest_referenced_end = highest_referenced_end.max(off.saturating_add(*cnt));
         }
 
+        if !is_thumbnail {
+            page_count += 1;
+        }
         ifd_offset = read_u32(ifd_end - 4).unwrap_or(0) as usize;
+    }
+
+    // Re-encoding keeps the first page only. Refuse, rather than hand back a scanned document with
+    // its other pages missing.
+    if page_count > 1 {
+        collector.record_issue(
+            4005,
+            "IMG-MULTIPAGE",
+            "image.structure",
+            "image/tiff",
+            format!("TIFF has {page_count} pages, which cannot be rebuilt without losing all but the first; convert it to PDF"),
+            "medium",
+            ProcessingResultCode::BlockedByCdr,
+        );
+        return None;
     }
 
     collector.object_count = total_entries.max(1);
@@ -1184,7 +1220,10 @@ fn inspect_and_strip_jpeg(
             if policy.image.metadata == PolicyAction::Disallow {
                 break;
             }
-            if policy.image.metadata == PolicyAction::Allow {
+            // The Adobe segment says how colours are encoded, so the decoder needs it. The clean
+            // file is encoded afresh from pixels and does not contain it.
+            let is_adobe_transform = marker == 0xEE && seg_data[2..].starts_with(b"Adobe");
+            if policy.image.metadata == PolicyAction::Allow || is_adobe_transform {
                 out.extend_from_slice(&[0xFF, marker]);
                 out.extend_from_slice(seg_data);
             }
@@ -2185,6 +2224,7 @@ fn inspect_and_strip_webp(
     let mut seen_singleton_chunks: BTreeSet<[u8; 4]> = BTreeSet::new();
     let mut meta_agg = MetaAggregator::new();
 
+    let mut animation_frames = 0u32;
     while pos + 8 <= riff_end {
         if chunk_count.is_multiple_of(1024) && is_timed_out(started, policy) {
             collector.record_issue(
@@ -2293,6 +2333,20 @@ fn inspect_and_strip_webp(
                 chunks_kept.extend_from_slice(raw_chunk);
             }
             continue;
+        }
+
+        if fourcc == b"ANMF" {
+            animation_frames += 1;
+            if animation_frames == 2 {
+                collector.record_remedy(
+                    4003,
+                    "IMG-ANIMATION",
+                    "image.structure",
+                    "webp/ANMF",
+                    "Animated WebP reduced to its first frame",
+                    "low",
+                );
+            }
         }
 
         // Reject duplicate singleton WebP chunks (e.g. duplicate VP8/VP8L/VP8X/ALPH/ANIM)

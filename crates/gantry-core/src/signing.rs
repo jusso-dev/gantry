@@ -25,6 +25,7 @@ pub struct AgencySigningKey {
     public_pem: String,
 }
 
+// TRUSTED: intentionally redacts private signing key material from Debug formatting; never called by verified directional/SSRF predicates.
 impl std::fmt::Debug for AgencySigningKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgencySigningKey")
@@ -194,6 +195,9 @@ pub struct ReleaseReceiptManifest {
     pub transfer_id: String,
     #[serde(default)]
     pub sequence_number: Option<u64>,
+    /// Diode channel the bundle was sealed for, so it cannot be replayed on another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
     pub filename: String,
     pub input_sha256: String,
     pub output_sha256: String,
@@ -325,6 +329,7 @@ mod tests {
             schema_version: "1.0".to_string(),
             transfer_id: "tx-001".to_string(),
             sequence_number: Some(42),
+            channel_id: None,
             filename: "brief.pdf".to_string(),
             input_sha256: "a".repeat(64),
             output_sha256: out_sha,

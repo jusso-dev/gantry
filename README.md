@@ -140,18 +140,18 @@ GANTRY_ADMIN_PASSWORD="change-this-password" \
   ./target/release/gantry --bind 0.0.0.0:8080 --data-dir ./data
 ```
 
-> **Note:** On first boot with an empty database, Gantry creates the `admin` user (default dev password: `gantry-admin`, logged at startup). Authenticate via session cookie (`POST /api/v4/auth/login/`), `X-User` + `X-Apikey` headers, or `Authorization: Bearer <apikey>`.
+> **Note:** On first boot with an empty database, Gantry creates the `admin` user with `GANTRY_ADMIN_PASSWORD`. If that is unset on a loopback bind, it generates a random password and writes it to `bootstrap-admin-password.txt` (mode 0600) in the data directory; on any other bind it refuses to start. Authenticate via session cookie (`POST /api/v4/auth/login/`), `X-User` + `X-Apikey` headers, or `Authorization: Bearer <apikey>`.
 
 ### Option 2: Docker Compose
 
 Build and launch the multi-stage container image (single non-root Debian runtime image with healthchecks and persistent volume):
 
 ```bash
-# Default authenticated mode (username: admin, password: gantry-admin)
-docker compose up --build
+# Authenticated mode (username: admin)
+GANTRY_ADMIN_PASSWORD='choose-a-strong-password' docker compose up --build
 
 # Or passwordless local lab mode on a custom host port
-GANTRY_PORT=8080 GANTRY_NO_AUTH=true docker compose up --build
+GANTRY_ADMIN_PASSWORD=unused-in-lab-mode GANTRY_NO_AUTH=true docker compose up --build
 ```
 
 See [docker-compose.yml](docker-compose.yml) for the commented `worker-example` template showing how to attach external containerized analyzers alongside Gantry.
@@ -175,7 +175,7 @@ cd frontend && npm run dev
 | :--- | :--- | :--- | :--- |
 | `--bind` | `GANTRY_BIND` | `127.0.0.1:8080` (`0.0.0.0:8080` in Docker) | HTTP & WebSocket bind address |
 | `--data-dir` | `GANTRY_DATA_DIR` | `./data` (`/data` in Docker) | Directory for `gantry.db` (SQLite WAL) and `filestore/` |
-| `--admin-password` | `GANTRY_ADMIN_PASSWORD` | `gantry-admin` | Bootstrap password for the initial `admin` account |
+| `--admin-password` | `GANTRY_ADMIN_PASSWORD` | *(random, written to a file on loopback; required otherwise)* | Bootstrap password for the initial `admin` account |
 | `--no-auth` | `GANTRY_NO_AUTH` | `false` | Local lab mode — auto-authenticates all requests as `admin` |
 | `--static-dir` | `GANTRY_STATIC_DIR` | *(embedded)* | Optional filesystem directory overriding embedded `frontend/dist` |
 | `--alert-threshold` | `GANTRY_ALERT_THRESHOLD` | `500` | Minimum submission score that automatically generates an alert |

@@ -563,7 +563,7 @@ pub async fn evaluate(
         }
     };
 
-    let threat_score = if should_scan {
+    let (threat_score, scan_incomplete) = if should_scan {
         let opts = IngressOptions {
             filename: final_filename.clone(),
             source: Some(format!("gatekeeper:{}", profile.name)),
@@ -581,9 +581,9 @@ pub async fn evaluate(
                 Some(&user.classification),
             )
             .await?;
-        scan_event.scan.score
+        (scan_event.scan.score, scan_event.scan.incomplete_reason())
     } else {
-        0
+        (0, None)
     };
 
     // Route Stage 4 Deep CDR through the isolated CDR sandbox worker whenever --cdr-sandbox is
@@ -602,6 +602,10 @@ pub async fn evaluate(
         },
     )
     .await;
+
+    if let Some(reason) = scan_incomplete {
+        block_incomplete_scan(&mut eval, reason);
+    }
 
     if !should_scan {
         for stage in &mut eval.decision.stages {
@@ -629,6 +633,23 @@ pub async fn evaluate(
         "sbom": eval.sbom_report,
         "output_base64": eval.output_bytes.map(|b| STANDARD.encode(b)),
     }))
+}
+
+/// Turn a Gatekeeper result into a block when the malware scan did not cover the whole file. A low
+/// score from a partial scan is not evidence that the file is clean.
+pub(crate) fn block_incomplete_scan(eval: &mut gantry_core::GatekeeperEvalOutput, reason: String) {
+    for stage in &mut eval.decision.stages {
+        if stage.stage == "malware_scan" {
+            stage.status = "error".to_string();
+            stage.detail.clone_from(&reason);
+        }
+    }
+    eval.decision.allowed = false;
+    if eval.decision.final_action != gantry_models::GatekeeperAction::Block {
+        eval.decision.final_action = gantry_models::GatekeeperAction::Quarantine;
+    }
+    eval.decision.blocked_reasons.push(reason);
+    eval.output_bytes = None;
 }
 
 // ============================================================================
@@ -1042,10 +1063,29 @@ pub struct FeedImportRequest {
     pub max_entries: Option<usize>,
 }
 
+/// Express an imported entry's classification in the active scheme. If the scheme has no such level
+/// the TLP equivalent is used, and if that fails too the most restricted level, never the least.
+pub(crate) fn settle_imported_classification(state: &AppState, entry: &mut BadlistEntry) {
+    let settle = |raw: &str| {
+        let markings = state.markings();
+        markings
+            .normalize_classification(raw, true)
+            .or_else(|_| {
+                let tlp = gantry_services::tlp_label_for_classification(raw);
+                markings.normalize_classification(&tlp, true)
+            })
+            .unwrap_or_else(|_| markings.restricted().to_string())
+    };
+    entry.classification = settle(&entry.classification);
+    for source in &mut entry.sources {
+        source.classification = settle(&source.classification);
+    }
+}
+
 /// Merge an incoming threat-feed badlist entry with any existing row so feed syncs never
 /// re-enable disabled false positives, downgrade classifications, clear expiries, or wipe
 /// existing provenance sources (X-b539b287d9).
-fn merge_imported_badlist_entry(
+pub(crate) fn merge_imported_badlist_entry(
     state: &AppState,
     admin: &User,
     incoming: &BadlistEntry,
@@ -1224,8 +1264,9 @@ pub async fn import_feed(
                     max_entries,
                 );
             skipped = parsed_skipped;
-            for entry in &entries {
-                match merge_imported_badlist_entry(&state, &admin, entry)
+            for mut entry in entries {
+                settle_imported_classification(&state, &mut entry);
+                match merge_imported_badlist_entry(&state, &admin, &entry)
                     .and_then(|merged| state.db().put_badlist(&merged).map_err(ApiError::from))
                 {
                     Ok(()) => imported += 1,
@@ -1701,13 +1742,37 @@ pub async fn lookup_ioc(
     ok(res)
 }
 
-/// `GET /api/v4/av/health` — Unified Multi-AV Engine Health & Definition Freshness probe
-/// covering ClamAV (`zVERSION` age + fail-closed status), on-prem OPSWAT MetaDefender Core
-/// (`/stat/engines` pool), and local Microsoft Defender (`mdatp`).
+fn redact_secret_hint(_secret: &str) -> String {
+    "key set".to_string()
+}
+
+/// Build the standard 68-byte inert EICAR test string dynamically at runtime so no
+/// raw EICAR signature ever resides verbatim in Gantry's source tree or binary.
+fn build_inert_eicar_bytes() -> Vec<u8> {
+    let p1 = b"X5O!P%@AP[4\\PZX54(P^)";
+    let p2 = b"7CC)7}$EICAR-STANDARD";
+    let p3 = b"-ANTIVIRUS-TEST-FILE!$H+H*";
+    let mut out = Vec::with_capacity(p1.len() + p2.len() + p3.len());
+    out.extend_from_slice(p1);
+    out.extend_from_slice(p2);
+    out.extend_from_slice(p3);
+    out
+}
+
+/// `GET /api/v4/av/health` — Unified Multi-AV & Threat Intelligence Engine Health probe
+/// covering built-in YARA, ClamAV (`clamd`), local Microsoft Defender (`mdatp`/`MpCmdRun`),
+/// Microsoft Defender Cloud API, on-prem OPSWAT MetaDefender Core, commercial ICAP Multi-AV,
+/// MetaDefender Cloud v4, and VirusTotal v3.
 pub async fn av_health(
-    State(_state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    State(state): State<AppState>,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<Value>> {
+    let db = state.db().clone();
+    let yara_rule_count =
+        tokio::task::spawn_blocking(move || db.system_counts().map(|c| c.signatures).unwrap_or(0))
+            .await
+            .unwrap_or(0);
+
     let clamd_addr = std::env::var("GANTRY_CLAMD_ADDR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -1813,18 +1878,713 @@ pub async fn av_health(
     )
     .await;
 
+    let mde_local_snap = gantry_services::check_mde_local_health().await;
+    let mde_local_fc = gantry_services::mde_local_fail_closed();
+    let mde_cloud_snap = gantry_services::mde_cloud_status();
+    let mde_indicator_sinks = state
+        .engine
+        .sinks()
+        .status()
+        .into_iter()
+        .filter(|s| s.kind == "mde_indicators")
+        .collect::<Vec<_>>();
+    let mde_indicator_sinks_count = mde_indicator_sinks.len();
+    let mde_indicator_sinks_enabled = mde_indicator_sinks.iter().filter(|s| s.enabled).count();
+
+    let md_cloud_key = std::env::var("GANTRY_METADEFENDER_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let vt_key = std::env::var("GANTRY_VT_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
     let any_fail_closed_degraded =
         (clamav_snap.configured && clamav_snap.fail_closed && !clamav_snap.reachable)
             || (md_core_snap.configured && md_core_snap.fail_closed && !md_core_snap.reachable)
             || (icap_av_snap.configured
                 && icap_av_snap.fail_closed
-                && icap_av_snap.unreachable_engines > 0);
+                && icap_av_snap.unreachable_engines > 0)
+            || (mde_local_snap.configured && mde_local_fc && !mde_local_snap.healthy);
+
+    let clamav_state = if !clamav_snap.configured {
+        "unconfigured"
+    } else if clamav_snap.reachable {
+        "healthy"
+    } else {
+        "unreachable"
+    };
+    let mde_local_state = if !mde_local_snap.configured {
+        "unconfigured"
+    } else if mde_local_snap.healthy {
+        "healthy"
+    } else {
+        "unreachable"
+    };
+    let mde_cloud_state = if mde_cloud_snap.configured {
+        "configured"
+    } else {
+        "unconfigured"
+    };
+    let md_core_state = if !md_core_snap.configured {
+        "unconfigured"
+    } else if md_core_snap.reachable {
+        "healthy"
+    } else {
+        "unreachable"
+    };
+    let icap_av_state = if !icap_av_snap.configured {
+        "unconfigured"
+    } else if icap_av_snap.unreachable_engines == 0 && icap_av_snap.reachable_engines > 0 {
+        "healthy"
+    } else {
+        "unreachable"
+    };
+
+    let engines = vec![
+        json!({
+            "id": "yara",
+            "service_name": "YaraScanner",
+            "display_name": "Built-in YARA Scanner",
+            "category": "Antivirus",
+            "mode": "local_builtin",
+            "configured": true,
+            "reachable": true,
+            "fail_closed": true,
+            "status": "healthy",
+            "detail": format!("{yara_rule_count} active YARA signature rule(s) in pure-Rust engine"),
+            "env_hint": "Always active (manage rules in Signatures)",
+            "testable": true,
+        }),
+        json!({
+            "id": "clamav",
+            "service_name": "ClamAV",
+            "display_name": "ClamAV (clamd INSTREAM)",
+            "category": "Antivirus",
+            "mode": "local_tcp",
+            "configured": clamav_snap.configured,
+            "reachable": clamav_snap.reachable,
+            "fail_closed": clamav_snap.fail_closed,
+            "status": clamav_state,
+            "detail": if clamav_snap.configured {
+                if clamav_snap.reachable {
+                    format!(
+                        "{} · {} (DB v{}{})",
+                        clamav_snap.endpoint.as_deref().unwrap_or("clamd"),
+                        clamav_snap.engine_version.as_deref().unwrap_or("ClamAV"),
+                        clamav_snap
+                            .signature_db_version
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "?".to_string()),
+                        clamav_snap
+                            .signature_age_hours
+                            .map(|h| format!(", {h:.1}h old"))
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "{} unreachable: {}",
+                        clamav_snap.endpoint.as_deref().unwrap_or("clamd"),
+                        clamav_snap.error.as_deref().unwrap_or("connection failed")
+                    )
+                }
+            } else {
+                "Not configured (no-op at scan time)".to_string()
+            },
+            "env_hint": "GANTRY_CLAMD_ADDR (+ GANTRY_CLAMAV_FAIL_CLOSED=true)",
+            "testable": true,
+        }),
+        json!({
+            "id": "mde_local",
+            "service_name": "MicrosoftDefender",
+            "display_name": "Microsoft Defender Local (mdatp / MpCmdRun)",
+            "category": "Antivirus",
+            "mode": "local_cli",
+            "configured": mde_local_snap.configured,
+            "reachable": mde_local_snap.healthy,
+            "fail_closed": mde_local_fc,
+            "status": mde_local_state,
+            "detail": if mde_local_snap.configured {
+                if mde_local_snap.healthy {
+                    format!(
+                        "{} · engine {} · defs {}",
+                        mde_local_snap.command.as_deref().unwrap_or("mdatp"),
+                        mde_local_snap.engine_version.as_deref().unwrap_or("ok"),
+                        mde_local_snap.definitions_version.as_deref().unwrap_or("current")
+                    )
+                } else {
+                    format!(
+                        "{} unhealthy: {}",
+                        mde_local_snap.command.as_deref().unwrap_or("mdatp"),
+                        mde_local_snap.error.as_deref().unwrap_or("health check failed")
+                    )
+                }
+            } else {
+                "Not configured (no-op at scan time)".to_string()
+            },
+            "env_hint": "GANTRY_MDE_LOCAL_CMD (+ GANTRY_MDE_LOCAL_FAIL_CLOSED=true)",
+            "testable": true,
+        }),
+        json!({
+            "id": "mde_cloud",
+            "service_name": "MicrosoftDefenderCloud",
+            "display_name": "Microsoft Defender Cloud API (Entra ID)",
+            "category": "External Intel",
+            "mode": "cloud_api",
+            "configured": mde_cloud_snap.configured,
+            "reachable": Value::Null,
+            "fail_closed": false,
+            "status": mde_cloud_state,
+            "detail": if mde_cloud_snap.configured {
+                format!(
+                    "{} · tenant {} · {} indicator sink(s) · TLP:RED/PROTECTED+ blocked",
+                    mde_cloud_snap.api_url,
+                    mde_cloud_snap.tenant_id_hint.as_deref().unwrap_or("configured"),
+                    mde_indicator_sinks_enabled
+                )
+            } else {
+                format!(
+                    "Not configured (default geo endpoint: {})",
+                    mde_cloud_snap.api_url
+                )
+            },
+            "env_hint": "GANTRY_MDE_TENANT_ID, GANTRY_MDE_CLIENT_ID, GANTRY_MDE_CLIENT_SECRET",
+            "testable": true,
+        }),
+        json!({
+            "id": "metadefender_core",
+            "service_name": "MetaDefenderCore",
+            "display_name": "OPSWAT MetaDefender Core (On-Prem Multi-AV)",
+            "category": "Antivirus",
+            "mode": "onprem_api",
+            "configured": md_core_snap.configured,
+            "reachable": md_core_snap.reachable,
+            "fail_closed": md_core_snap.fail_closed,
+            "status": md_core_state,
+            "detail": if md_core_snap.configured {
+                if md_core_snap.reachable {
+                    format!(
+                        "{} · {}/{} engines active (min consensus {})",
+                        md_core_snap.endpoint.as_deref().unwrap_or("MetaDefender Core"),
+                        md_core_snap.active_engines,
+                        md_core_snap.total_engines,
+                        md_core_snap.min_consensus
+                    )
+                } else {
+                    format!(
+                        "{} unreachable: {}",
+                        md_core_snap.endpoint.as_deref().unwrap_or("MetaDefender Core"),
+                        md_core_snap.error.as_deref().unwrap_or("connection failed")
+                    )
+                }
+            } else {
+                "Not configured (no-op at scan time)".to_string()
+            },
+            "env_hint": "GANTRY_METADEFENDER_CORE_URL (+ GANTRY_METADEFENDER_CORE_API_KEY)",
+            "testable": true,
+        }),
+        json!({
+            "id": "icap_multi_av",
+            "service_name": "IcapMultiAv",
+            "display_name": "Commercial ICAP Multi-AV Pool",
+            "category": "Antivirus",
+            "mode": "onprem_icap",
+            "configured": icap_av_snap.configured,
+            "reachable": icap_av_snap.configured && icap_av_snap.unreachable_engines == 0 && icap_av_snap.reachable_engines > 0,
+            "fail_closed": icap_av_snap.fail_closed,
+            "status": icap_av_state,
+            "detail": if icap_av_snap.configured {
+                format!(
+                    "{}/{} ICAP AV engine(s) reachable (min consensus {})",
+                    icap_av_snap.reachable_engines,
+                    icap_av_snap.total_engines,
+                    icap_av_snap.min_consensus
+                )
+            } else {
+                "Not configured (no-op at scan time)".to_string()
+            },
+            "env_hint": "GANTRY_ICAP_AV_ENDPOINTS (e.g. eset=icap://host:1344/avscan)",
+            "testable": true,
+        }),
+        json!({
+            "id": "metadefender_cloud",
+            "service_name": "MetaDefender",
+            "display_name": "OPSWAT MetaDefender Cloud v4",
+            "category": "External Intel",
+            "mode": "cloud_api",
+            "configured": md_cloud_key.is_some(),
+            "reachable": Value::Null,
+            "fail_closed": false,
+            "status": if md_cloud_key.is_some() { "configured" } else { "unconfigured" },
+            "detail": if let Some(ref k) = md_cloud_key {
+                format!("Hash reputation API key configured ({}) · TLP:RED/PROTECTED+ blocked", redact_secret_hint(k))
+            } else {
+                "Not configured (no outbound lookups)".to_string()
+            },
+            "env_hint": "GANTRY_METADEFENDER_API_KEY",
+            "testable": true,
+        }),
+        json!({
+            "id": "virustotal",
+            "service_name": "VirusTotal",
+            "display_name": "VirusTotal v3",
+            "category": "External Intel",
+            "mode": "cloud_api",
+            "configured": vt_key.is_some(),
+            "reachable": Value::Null,
+            "fail_closed": false,
+            "status": if vt_key.is_some() { "configured" } else { "unconfigured" },
+            "detail": if let Some(ref k) = vt_key {
+                format!("Hash reputation API key configured ({}) · TLP:RED/PROTECTED+ blocked", redact_secret_hint(k))
+            } else {
+                "Not configured (no outbound lookups)".to_string()
+            },
+            "env_hint": "GANTRY_VT_API_KEY",
+            "testable": true,
+        }),
+    ];
+
+    let configured_engines = engines
+        .iter()
+        .filter(|e| {
+            e.get("configured")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
+        .count();
+    let active_healthy_engines = engines
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.get("status").and_then(|v| v.as_str()),
+                Some("healthy" | "configured")
+            )
+        })
+        .count();
+    let degraded_engines = engines
+        .iter()
+        .filter(|e| e.get("status").and_then(|v| v.as_str()) == Some("unreachable"))
+        .count();
+
+    // Endpoints, command paths, probe errors and key fragments describe the defences, so only
+    // administrators see them.
+    if !caller.is_effective_admin() {
+        let mut engines = engines;
+        for engine in &mut engines {
+            let detail = match engine.get("status").and_then(Value::as_str) {
+                Some("healthy" | "configured") => "Active",
+                Some("unreachable") => "Unavailable",
+                _ => "Not configured",
+            };
+            engine["detail"] = json!(detail);
+            engine["env_hint"] = json!("");
+        }
+        return ok(json!({
+            "status": if any_fail_closed_degraded { "degraded_fail_closed" } else { "ok" },
+            "checked_at": Utc::now().to_rfc3339(),
+            "summary": {
+                "total_engines": engines.len(),
+                "configured_engines": configured_engines,
+                "active_healthy_engines": active_healthy_engines,
+                "degraded_engines": degraded_engines,
+            },
+            "engines": engines,
+        }));
+    }
 
     ok(json!({
         "status": if any_fail_closed_degraded { "degraded_fail_closed" } else { "ok" },
         "checked_at": Utc::now().to_rfc3339(),
+        "summary": {
+            "total_engines": engines.len(),
+            "configured_engines": configured_engines,
+            "active_healthy_engines": active_healthy_engines,
+            "degraded_engines": degraded_engines,
+        },
+        "engines": engines,
+        "yara": {
+            "configured": true,
+            "reachable": true,
+            "builtin": true,
+            "rule_count": yara_rule_count,
+        },
         "clamav": clamav_snap,
+        "mde_local": {
+            "configured": mde_local_snap.configured,
+            "command": mde_local_snap.command,
+            "healthy": mde_local_snap.healthy,
+            "fail_closed": mde_local_fc,
+            "licensed": mde_local_snap.licensed,
+            "real_time_protection_enabled": mde_local_snap.real_time_protection_enabled,
+            "engine_version": mde_local_snap.engine_version,
+            "definitions_version": mde_local_snap.definitions_version,
+            "definitions_status": mde_local_snap.definitions_status,
+            "definitions_updated": mde_local_snap.definitions_updated,
+            "error": mde_local_snap.error,
+        },
+        "mde_cloud": {
+            "configured": mde_cloud_snap.configured,
+            "api_url": mde_cloud_snap.api_url,
+            "tenant_id_hint": mde_cloud_snap.tenant_id_hint,
+            "indicator_sinks_count": mde_indicator_sinks_count,
+            "indicator_sinks_enabled": mde_indicator_sinks_enabled,
+        },
         "metadefender_core": md_core_snap,
         "icap_multi_av": icap_av_snap,
+        "metadefender_cloud": {
+            "configured": md_cloud_key.is_some(),
+            "endpoint": "https://api.metadefender.com/v4",
+            "key_hint": md_cloud_key.as_deref().map(redact_secret_hint),
+        },
+        "virustotal": {
+            "configured": vt_key.is_some(),
+            "endpoint": "https://www.virustotal.com/api/v3",
+            "key_hint": vt_key.as_deref().map(redact_secret_hint),
+        },
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AvTestRequest {
+    pub engine: String,
+}
+
+/// `POST /api/v4/av/test` — Live connectivity & detection self-test for any AV or
+/// threat intelligence engine (Admin-only, audited).
+pub async fn av_test(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Json(req): Json<AvTestRequest>,
+) -> ApiResult<ApiJson<Value>> {
+    let engine = req.engine.trim().to_ascii_lowercase();
+    let start = std::time::Instant::now();
+
+    let (configured, test_ok, message, details) = match engine.as_str() {
+        "yara" => {
+            let db = state.db().clone();
+            let rule_count = tokio::task::spawn_blocking(move || {
+                db.system_counts().map(|c| c.signatures).unwrap_or(0)
+            })
+            .await
+            .unwrap_or(0);
+            (
+                true,
+                true,
+                format!(
+                    "Built-in pure-Rust YARA scanner active with {rule_count} signature rule(s)."
+                ),
+                json!({ "rule_count": rule_count }),
+            )
+        }
+        "clamav" => {
+            let addr = std::env::var("GANTRY_CLAMD_ADDR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("CLAMD_ADDR")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            match addr {
+                None => (
+                    false,
+                    false,
+                    "ClamAV is not configured (set GANTRY_CLAMD_ADDR, e.g. clamav:3310)."
+                        .to_string(),
+                    json!({}),
+                ),
+                Some(ref endpoint) => {
+                    let health = gantry_services::check_clamd_health(endpoint, false).await;
+                    if !health.reachable {
+                        (
+                            true,
+                            false,
+                            format!(
+                                "ClamAV at {endpoint} unreachable: {}",
+                                health.error.as_deref().unwrap_or("connection failed")
+                            ),
+                            json!({ "health": health }),
+                        )
+                    } else {
+                        let eicar = build_inert_eicar_bytes();
+                        match gantry_services::scan_clamd_tcp(endpoint, &eicar).await {
+                            Ok(gantry_services::ClamScanOutcome::Found(sig)) => (
+                                true,
+                                true,
+                                format!("ClamAV reachable and live EICAR zINSTREAM probe detected '{sig}'."),
+                                json!({ "detected_signature": sig, "health": health }),
+                            ),
+                            Ok(gantry_services::ClamScanOutcome::Clean) => (
+                                true,
+                                true,
+                                "ClamAV reachable and responded to zINSTREAM probe (note: EICAR returned clean).".to_string(),
+                                json!({ "health": health }),
+                            ),
+                            Ok(gantry_services::ClamScanOutcome::Error(err)) => (
+                                true,
+                                false,
+                                format!("ClamAV zINSTREAM probe error: {err}"),
+                                json!({ "health": health }),
+                            ),
+                            Err(err) => (
+                                true,
+                                false,
+                                format!("ClamAV zINSTREAM probe failed: {err}"),
+                                json!({ "health": health }),
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+        "mde_local" => {
+            let cmd = std::env::var("GANTRY_MDE_LOCAL_CMD")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            match cmd {
+                None => (
+                    false,
+                    false,
+                    "Local Microsoft Defender is not configured (set GANTRY_MDE_LOCAL_CMD, e.g. /usr/bin/mdatp).".to_string(),
+                    json!({}),
+                ),
+                Some(ref cmd_path) => {
+                    let health = gantry_services::check_mde_local_health().await;
+                    let eicar = build_inert_eicar_bytes();
+                    match gantry_services::scan_bytes_mde_local(
+                        cmd_path,
+                        &eicar,
+                        std::time::Duration::from_secs(20),
+                    )
+                    .await
+                    {
+                        Ok(gantry_services::MdeLocalScanOutcome::Detected(threats)) => (
+                            true,
+                            true,
+                            format!(
+                                "Local Microsoft Defender ({cmd_path}) active; live EICAR scan detected {}.",
+                                threats.join(", ")
+                            ),
+                            json!({ "threats": threats, "health": health }),
+                        ),
+                        Ok(gantry_services::MdeLocalScanOutcome::Clean) => (
+                            true,
+                            health.healthy,
+                            format!(
+                                "Local Microsoft Defender ({cmd_path}) executed cleanly (healthy={}).",
+                                health.healthy
+                            ),
+                            json!({ "health": health }),
+                        ),
+                        Ok(gantry_services::MdeLocalScanOutcome::Error(err)) => (
+                            true,
+                            false,
+                            format!("Local Microsoft Defender scan returned error: {err}"),
+                            json!({ "health": health }),
+                        ),
+                        Err(err) => (
+                            true,
+                            false,
+                            format!("Local Microsoft Defender scan failed: {err}"),
+                            json!({ "health": health }),
+                        ),
+                    }
+                }
+            }
+        }
+        "mde_cloud" => {
+            let res = gantry_services::test_mde_cloud_connection().await;
+            (
+                res.configured,
+                res.reachable,
+                res.message.clone(),
+                serde_json::to_value(&res).unwrap_or_else(|_| json!({})),
+            )
+        }
+        "metadefender_core" => {
+            let url = std::env::var("GANTRY_METADEFENDER_CORE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let key = std::env::var("GANTRY_METADEFENDER_CORE_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            match url {
+                None => (
+                    false,
+                    false,
+                    "MetaDefender Core is not configured (set GANTRY_METADEFENDER_CORE_URL)."
+                        .to_string(),
+                    json!({}),
+                ),
+                Some(ref endpoint) => {
+                    let snap = gantry_services::check_metadefender_core_health(
+                        endpoint,
+                        key.as_deref(),
+                        false,
+                        1,
+                    )
+                    .await;
+                    let msg = if snap.reachable {
+                        format!(
+                            "MetaDefender Core reachable at {endpoint} with {}/{} active AV engine(s).",
+                            snap.active_engines, snap.total_engines
+                        )
+                    } else {
+                        format!(
+                            "MetaDefender Core unreachable at {endpoint}: {}",
+                            snap.error.as_deref().unwrap_or("connection failed")
+                        )
+                    };
+                    (true, snap.reachable, msg, json!({ "health": snap }))
+                }
+            }
+        }
+        "icap_multi_av" => {
+            let raw = std::env::var("GANTRY_ICAP_AV_ENDPOINTS")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            if raw.is_none() {
+                (
+                    false,
+                    false,
+                    "ICAP Multi-AV is not configured (set GANTRY_ICAP_AV_ENDPOINTS).".to_string(),
+                    json!({}),
+                )
+            } else {
+                let snap = gantry_services::check_icap_av_health(raw.as_deref(), false, 1).await;
+                let ok_flag = snap.reachable_engines > 0 && snap.unreachable_engines == 0;
+                let msg = format!(
+                    "{}/{} configured ICAP AV engine(s) responded to OPTIONS probe.",
+                    snap.reachable_engines, snap.total_engines
+                );
+                (true, ok_flag, msg, json!({ "health": snap }))
+            }
+        }
+        "metadefender_cloud" => {
+            let key = std::env::var("GANTRY_METADEFENDER_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            match key {
+                None => (
+                    false,
+                    false,
+                    "MetaDefender Cloud is not configured (set GANTRY_METADEFENDER_API_KEY)."
+                        .to_string(),
+                    json!({}),
+                ),
+                Some(ref api_key) => {
+                    match gantry_services::fetch_metadefender_status(
+                        api_key,
+                        "https://api.metadefender.com",
+                    )
+                    .await
+                    {
+                        Ok(snap) => {
+                            let ok_flag = snap.reachable && snap.error.is_none();
+                            let msg = if ok_flag {
+                                format!(
+                                    "MetaDefender Cloud API key verified (license: {}).",
+                                    snap.license_type
+                                )
+                            } else {
+                                format!(
+                                    "MetaDefender Cloud check failed: {}",
+                                    snap.error.as_deref().unwrap_or("unreachable")
+                                )
+                            };
+                            (
+                                true,
+                                ok_flag,
+                                msg,
+                                serde_json::to_value(&snap).unwrap_or_else(|_| json!({})),
+                            )
+                        }
+                        Err(err) => (
+                            true,
+                            false,
+                            format!("MetaDefender Cloud request failed: {err}"),
+                            json!({}),
+                        ),
+                    }
+                }
+            }
+        }
+        "virustotal" => {
+            let key = std::env::var("GANTRY_VT_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            match key {
+                None => (
+                    false,
+                    false,
+                    "VirusTotal v3 is not configured (set GANTRY_VT_API_KEY).".to_string(),
+                    json!({}),
+                ),
+                Some(ref api_key) => {
+                    const EICAR_SHA256: &str =
+                        "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
+                    let url = format!("https://www.virustotal.com/api/v3/files/{EICAR_SHA256}");
+                    match reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(10))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                    {
+                        Ok(client) => {
+                            match client.get(&url).header("x-apikey", api_key).send().await {
+                                Ok(resp) => {
+                                    let code = resp.status().as_u16();
+                                    let ok_flag = code == 200 || code == 404;
+                                    let msg = if ok_flag {
+                                        format!("VirusTotal v3 API key verified (HTTP {code} on EICAR hash lookup).")
+                                    } else {
+                                        format!("VirusTotal v3 returned HTTP {code}.")
+                                    };
+                                    (true, ok_flag, msg, json!({ "http_status": code }))
+                                }
+                                Err(err) => (
+                                    true,
+                                    false,
+                                    format!("VirusTotal v3 request failed: {err}"),
+                                    json!({}),
+                                ),
+                            }
+                        }
+                        Err(err) => (
+                            true,
+                            false,
+                            format!("Failed to build HTTP client: {err}"),
+                            json!({}),
+                        ),
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "Unknown AV/intel engine '{other}'; expected yara, clamav, mde_local, mde_cloud, metadefender_core, icap_multi_av, metadefender_cloud, or virustotal"
+            )));
+        }
+    };
+
+    let latency_ms = start.elapsed().as_millis() as u64;
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "av.engine.test",
+        &engine,
+        if test_ok { "success" } else { "failed" },
+        json!({
+            "configured": configured,
+            "ok": test_ok,
+            "latency_ms": latency_ms,
+        }),
+    );
+
+    ok(json!({
+        "engine": engine,
+        "configured": configured,
+        "ok": test_ok,
+        "latency_ms": latency_ms,
+        "message": message,
+        "details": details,
     }))
 }
