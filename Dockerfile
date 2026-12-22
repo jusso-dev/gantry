@@ -38,7 +38,7 @@ RUN if [ -n "$CARGO_FEATURES" ]; then \
 # ==============================================================================
 # Stage 3: Zero-shell Distroless non-root runtime image (minimal CVE surface)
 # ==============================================================================
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 
 LABEL org.opencontainers.image.title="Gantry" \
       org.opencontainers.image.description="Automated file triage, Zero-Trust CDR sanitization, and malware analysis pipeline in a single Rust binary" \

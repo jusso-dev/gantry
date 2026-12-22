@@ -106,7 +106,7 @@ To verify every runtime layer alongside the Verus proofs, Gantry ships an exhaus
 
 ### Supporting Infrastructure Stack (`docker-compose.assurance.yml`)
 
-Gantry's production container (`Dockerfile`) runs on **shell-less Google Distroless** (`gcr.io/distroless/cc-debian12:nonroot`, `UID 65532`). Multi-container testing supports Mailpit (SMTP), RustFS (S3 MFT), ClamAV (`--profile av`), **Squid Proxy -> Gantry ICAP** real-world interop (`--profile interop`), and the **Independent External Oracle** (`--profile oracle`):
+Gantry's production container (`Dockerfile`) runs on **shell-less Google Distroless** (`gcr.io/distroless/cc-debian13:nonroot`, `UID 65532`). Multi-container testing supports Mailpit (SMTP), RustFS (S3 MFT), ClamAV (`--profile av`), **Squid Proxy -> Gantry ICAP** real-world interop (`--profile interop`), and the **Independent External Oracle** (`--profile oracle`):
 
 ```bash
 # Core Distroless stack + Squid Proxy ICAP interop:
