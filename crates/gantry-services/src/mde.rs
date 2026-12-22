@@ -279,6 +279,16 @@ pub fn parse_mdatp_scan_output(
         });
     }
 
+    // `mdatp` exits 0 with "0 file(s) scanned" when it skipped the file.
+    let scanned_nothing = combined.to_ascii_lowercase().lines().any(|l| {
+        l.split_once("file(s) scanned")
+            .and_then(|(before, _)| before.split_whitespace().last())
+            .is_some_and(|n| n == "0")
+    });
+    if scanned_nothing {
+        return MdeLocalScanOutcome::Error("scanner reported 0 files scanned".to_string());
+    }
+
     MdeLocalScanOutcome::Clean
 }
 
@@ -373,7 +383,10 @@ pub fn parse_mdatp_health_json(raw: &str, command: String) -> MdeLocalHealth {
     health.real_time_protection_enabled = val
         .get("realTimeProtectionEnabled")
         .or_else(|| val.get("real_time_protection_enabled"))
-        .and_then(|v| v.as_bool());
+        .and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.get("value").and_then(|inner| inner.as_bool()))
+        });
     health.engine_version = val
         .get("engineVersion")
         .or_else(|| val.get("engine_version"))
@@ -525,10 +538,7 @@ impl MicrosoftDefenderService {
         if let Some(b) = self.fail_closed {
             return b;
         }
-        std::env::var("GANTRY_MDE_LOCAL_FAIL_CLOSED")
-            .ok()
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false)
+        mde_local_fail_closed()
     }
 
     fn resolve_timeout(&self) -> Duration {
@@ -540,7 +550,9 @@ impl MicrosoftDefenderService {
                     .and_then(|v| v.trim().parse::<u64>().ok())
             })
             .unwrap_or(DEFAULT_LOCAL_TIMEOUT_SECS)
-            .clamp(5, 300);
+            // Stay below the 45 s service limit. If the dispatcher stopped the scan first, a hung
+            // daemon would never reach the fail-closed branch.
+            .clamp(5, 40);
         Duration::from_secs(secs)
     }
 }
@@ -557,7 +569,7 @@ impl GantryService for MicrosoftDefenderService {
             ".*",
             Some("empty"),
             45,
-            false,
+            true,
             Vec::new(),
             vec![
                 heuristic_def(
@@ -705,12 +717,39 @@ struct MdeCloudConfig {
     token_url: String,
 }
 
+/// Return whether `GANTRY_MDE_LOCAL_FAIL_CLOSED` is enabled in the environment.
+pub fn mde_local_fail_closed() -> bool {
+    std::env::var("GANTRY_MDE_LOCAL_FAIL_CLOSED")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Summary of Microsoft Defender Cloud configuration status (secrets never exposed).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MdeCloudStatus {
     pub configured: bool,
     pub api_url: String,
     pub tenant_id_hint: Option<String>,
+}
+
+/// Live connectivity & OAuth2 probe result for Microsoft Defender for Endpoint Cloud API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MdeCloudTestResult {
+    pub configured: bool,
+    pub reachable: bool,
+    pub token_acquired: bool,
+    pub api_status: Option<u16>,
+    pub api_url: String,
+    pub tenant_id_hint: Option<String>,
+    pub determination: Option<String>,
+    pub latency_ms: u64,
+    pub message: String,
 }
 
 pub fn mde_cloud_status() -> MdeCloudStatus {
@@ -953,6 +992,162 @@ impl MicrosoftDefenderCloudService {
         ));
         Ok(token)
     }
+
+    /// Perform a live Entra ID OAuth2 token exchange + hash-only MDE API reachability probe
+    /// using the well-known inert EICAR SHA-256 digest (`275a021b...`). Never uploads file bytes.
+    pub async fn probe_connection(&self) -> MdeCloudTestResult {
+        const EICAR_SHA256: &str =
+            "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
+        let start = Instant::now();
+        let status = mde_cloud_status();
+
+        let Some(cfg) = self.resolve_config() else {
+            return MdeCloudTestResult {
+                configured: false,
+                reachable: false,
+                token_acquired: false,
+                api_status: None,
+                api_url: status.api_url,
+                tenant_id_hint: status.tenant_id_hint,
+                determination: None,
+                latency_ms: start.elapsed().as_millis() as u64,
+                message: "MDE Cloud API is not configured (set GANTRY_MDE_TENANT_ID, GANTRY_MDE_CLIENT_ID, and GANTRY_MDE_CLIENT_SECRET).".to_string(),
+            };
+        };
+
+        let tenant_hint = if cfg.tenant_id.len() > 8 {
+            Some(format!(
+                "{}…{}",
+                &cfg.tenant_id[..4],
+                &cfg.tenant_id[cfg.tenant_id.len() - 4..]
+            ))
+        } else {
+            Some("configured".to_string())
+        };
+
+        // Always evict cached token on an explicit connectivity test so credentials are freshly validated.
+        self.evict_cached_token().await;
+        let token = match self.get_bearer_token(&cfg).await {
+            Ok(tok) => tok,
+            Err(err) => {
+                return MdeCloudTestResult {
+                    configured: true,
+                    reachable: false,
+                    token_acquired: false,
+                    api_status: None,
+                    api_url: cfg.api_url,
+                    tenant_id_hint: tenant_hint,
+                    determination: None,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    message: format!("Entra ID OAuth2 token request failed: {err}"),
+                };
+            }
+        };
+
+        let client = match self.build_client(&cfg.api_url).await {
+            Ok(c) => c,
+            Err(err) => {
+                return MdeCloudTestResult {
+                    configured: true,
+                    reachable: false,
+                    token_acquired: true,
+                    api_status: None,
+                    api_url: cfg.api_url,
+                    tenant_id_hint: tenant_hint,
+                    determination: None,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    message: format!("MDE API URL rejected by SSRF/TLS policy: {err}"),
+                };
+            }
+        };
+
+        let url = format!("{}/api/files/{EICAR_SHA256}", cfg.api_url);
+        match client
+            .get(&url)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header(ACCEPT, "application/json")
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if code == 200 || code == 404 {
+                    let det = if code == 200 {
+                        read_json_bounded(resp).await.and_then(|v| {
+                            let dt = v.get("determinationType").and_then(|s| s.as_str())?;
+                            let dv = v
+                                .get("determinationValue")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("");
+                            Some(if dv.is_empty() {
+                                dt.to_string()
+                            } else {
+                                format!("{dt} ({dv})")
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let msg = match &det {
+                        Some(d) => format!(
+                            "Entra ID token acquired and MDE API responded HTTP {code} (EICAR probe determination: {d})."
+                        ),
+                        None => format!(
+                            "Entra ID token acquired and MDE API responded HTTP {code} (authenticated and reachable)."
+                        ),
+                    };
+                    MdeCloudTestResult {
+                        configured: true,
+                        reachable: true,
+                        token_acquired: true,
+                        api_status: Some(code),
+                        api_url: cfg.api_url,
+                        tenant_id_hint: tenant_hint,
+                        determination: det,
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        message: msg,
+                    }
+                } else {
+                    let hint = if code == 401 || code == 403 {
+                        " Ensure the Entra ID app registration has WindowsDefenderATP 'File.Read.All' application permission with admin consent."
+                    } else {
+                        ""
+                    };
+                    MdeCloudTestResult {
+                        configured: true,
+                        reachable: false,
+                        token_acquired: true,
+                        api_status: Some(code),
+                        api_url: cfg.api_url,
+                        tenant_id_hint: tenant_hint,
+                        determination: None,
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        message: format!(
+                            "Entra ID token acquired, but MDE API returned HTTP {code}.{hint}"
+                        ),
+                    }
+                }
+            }
+            Err(err) => MdeCloudTestResult {
+                configured: true,
+                reachable: false,
+                token_acquired: true,
+                api_status: None,
+                api_url: cfg.api_url,
+                tenant_id_hint: tenant_hint,
+                determination: None,
+                latency_ms: start.elapsed().as_millis() as u64,
+                message: format!("Entra ID token acquired, but MDE API request failed: {err}"),
+            },
+        }
+    }
+}
+
+/// Probe live Microsoft Defender for Endpoint Cloud API connectivity using `GANTRY_MDE_*` env vars.
+pub async fn test_mde_cloud_connection() -> MdeCloudTestResult {
+    MicrosoftDefenderCloudService::new()
+        .probe_connection()
+        .await
 }
 
 #[async_trait]
@@ -1251,8 +1446,27 @@ Threat name: Virus:DOS/EICAR_Test_File
         assert!(h.configured);
         assert!(h.healthy);
         assert_eq!(h.licensed, Some(true));
+        assert_eq!(h.real_time_protection_enabled, Some(true));
         assert_eq!(h.engine_version.as_deref(), Some("1.1.24090.11"));
         assert_eq!(h.definitions_version.as_deref(), Some("1.419.512.0"));
+
+        // Real macOS/Linux `mdatp health --output json` wraps booleans in `{value, displayValue, isManaged}`
+        // and `definitionsStatus` in `{"$type": "upToDate"}`.
+        let real_mdatp = r#"{
+            "healthy": true,
+            "licensed": true,
+            "realTimeProtectionEnabled": {"displayValue": true, "isManaged": false, "value": true},
+            "engineVersion": "1.1.26110.2000",
+            "definitionsVersion": "1.467.102.0",
+            "definitionsStatus": {"$type": "upToDate"},
+            "definitionsUpdated": "1797807572236"
+        }"#;
+        let h2 = parse_mdatp_health_json(real_mdatp, "/usr/local/bin/mdatp".to_string());
+        assert!(h2.healthy);
+        assert_eq!(h2.licensed, Some(true));
+        assert_eq!(h2.real_time_protection_enabled, Some(true));
+        assert_eq!(h2.definitions_status.as_deref(), Some("upToDate"));
+        assert_eq!(h2.definitions_version.as_deref(), Some("1.467.102.0"));
     }
 
     fn make_test_req(
@@ -1577,6 +1791,17 @@ Threat name: Virus:DOS/EICAR_Test_File
             .sections
             .iter()
             .any(|s| s.title_text.contains("Trojan:Test")));
+
+        // Verify live probe_connection() acquires a fresh token and parses determination.
+        let probe = svc.probe_connection().await;
+        assert!(probe.configured);
+        assert!(probe.token_acquired);
+        assert!(probe.reachable);
+        assert_eq!(probe.api_status, Some(200));
+        assert_eq!(
+            probe.determination.as_deref(),
+            Some("Malware (Trojan:Test)")
+        );
 
         server.abort();
     }

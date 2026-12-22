@@ -495,13 +495,16 @@ Source: `crates/gantry-server/src/smtp_gateway.rs`, `crates/gantry-server/src/ma
 | `--smtp-bind` | `GANTRY_SMTP_BIND` | Socket address | Unset (gateway off) | Address for the SMTP relay listener. |
 | `--smtp-upstream` | `GANTRY_SMTP_UPSTREAM` | `host:port` | Unset | Smart host to which clean or rebuilt messages are forwarded. |
 | `--smtp-policy` | `GANTRY_SMTP_POLICY` | Directional transfer policy name | `external-exchange` | Directional policy applied to each message. |
+| `--smtp-allowed-domains` | `GANTRY_SMTP_ALLOWED_DOMAINS` | Comma-separated domains | *(any)* | Recipient domains the gateway accepts. |
 
 Behaviour:
 
 - The gateway starts only if `--smtp-bind` is non-empty after trimming. Each message and attachment goes through decryption, marking detection, Deep CDR, and the Gatekeeper DLP pipeline. Messages that fail policy are quarantined in the transfer queue, audited, and rejected with `550 5.7.1`.
-- **`--smtp-upstream` unset:** messages that pass are accepted, audited (`smtp.gateway.forward`), and **not relayed anywhere**.
+- **`--smtp-upstream` is required** with `--smtp-bind`. Gantry refuses to start without it, because accepted mail could not be delivered.
+- Every MIME part is inspected at any nesting depth, and file parts also get a malware scan. Messages that cannot be parsed are quarantined. A bare line feed in message data ends the session with `550 5.5.2`.
+- **`--smtp-allowed-domains` (`GANTRY_SMTP_ALLOWED_DOMAINS`)** is a comma-separated list of recipient domains. Other recipients get `550 5.7.1`. When unset, Gantry relays to any domain and logs a warning on a non-loopback bind.
 - Forwarding to the upstream uses plain SMTP (`EHLO gantry.local`) with a 15-second connect timeout. No STARTTLS or SMTP AUTH support exists in the gateway code, on either the listening or the forwarding side.
-- **`--smtp-policy` is not validated at start-up.** At message time Gantry looks for the name in the database, then in the built-in policies, then falls back to `external-exchange`. A misspelt name silently uses `external-exchange`. Built-in names: `one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`.
+- **`--smtp-policy` must name an existing policy.** If it does not, Gantry logs a warning at start-up and defers all mail with `451` until the policy exists. Built-in names: `one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`.
 - The Gatekeeper profile is fixed to `email-gateway` and is not configurable. If it is missing from the database the built-in profile is used. Its CDR policy is the profile's `cdr_policy_name`.
 - Limits (fixed in code): 64 concurrent connections, 25 MiB per message, 100 recipients, 60-second I/O timeout.
 - CDR runs under `--cdr-sandbox`.

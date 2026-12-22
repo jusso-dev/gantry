@@ -32,6 +32,9 @@ services:
       # Set to "true" to expose Prometheus /metrics without admin auth (internal scrape networks only)
       GANTRY_METRICS_PUBLIC: "${GANTRY_METRICS_PUBLIC:-false}"
       RUST_LOG: "${RUST_LOG:-info,gantry=info}"
+    # The image runs as UID 65532. A volume created by an older image (UID 10001) needs one
+    # ownership change first:
+    #   docker run --rm -v gantry_gantry_data:/data alpine chown -R 65532:65532 /data
     volumes:
       - gantry_data:/data
     healthcheck:

@@ -1836,6 +1836,7 @@ impl SinkEntry {
     }
 }
 
+// TRUSTED: cancels and stops a SIEM sink's background delivery task on drop; never touched by verified directional/SSRF predicates.
 impl Drop for SinkEntry {
     fn drop(&mut self) {
         self.cancel_and_stop();
@@ -1863,6 +1864,7 @@ impl SinkHandle {
     }
 }
 
+// TRUSTED: signals shutdown and aborts the SIEM listener Tokio task on drop; never touched by verified directional/SSRF predicates.
 impl Drop for SinkHandle {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
@@ -1888,6 +1890,7 @@ impl Default for SinkManager {
     }
 }
 
+// TRUSTED: shuts down all background SIEM sink worker tasks on drop; never touched by verified directional/SSRF predicates.
 impl Drop for SinkManager {
     fn drop(&mut self) {
         self.shutdown();
@@ -2985,6 +2988,14 @@ async fn deliver_to_sink_with_opts(
                     let body = read_error_body_bounded(resp).await;
                     return Err(CoreError::Internal(format!(
                         "elastic _bulk returned HTTP {status}: {body}"
+                    )));
+                }
+                // `_bulk` answers 200 even when it rejects the document, and says so in the body.
+                let body = read_error_body_bounded(resp).await;
+                let compact_body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+                if compact_body.contains("\"errors\":true") {
+                    return Err(CoreError::Internal(format!(
+                        "elastic _bulk rejected the event: {body}"
                     )));
                 }
             }

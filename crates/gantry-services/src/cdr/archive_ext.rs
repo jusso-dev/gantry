@@ -6,22 +6,22 @@
 //! - Single-file GZIP (`.gz` wrapping non-TAR files like `.pdf.gz`, `.json.gz`, `.xml.gz`)
 
 use std::collections::BTreeSet;
-use std::io::{BufReader, Cursor, Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::time::Instant;
 
-use bzip2::read::BzDecoder;
+use bzip2::read::MultiBzDecoder;
 use bzip2::write::BzEncoder;
 use bzip2::Compression as BzCompression;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::{Compression as GzCompression, GzBuilder};
 use gantry_identify::identify_bytes_with_name;
 use gantry_models::{
     ArchiveManifest, ArchiveManifestEntry, ArchiveMemberReport, CdrAnalysisReport, CdrOutcome,
     CdrPolicy, PolicyAction, ProcessingResultCode,
 };
-use sevenz_rust2::{ArchiveEntry, ArchiveReader, ArchiveWriter, Password};
+use sevenz_rust2::{Archive, ArchiveEntry, ArchiveWriter, BlockDecoder, Password};
 
-use super::archive::protect_tar_archive;
+use super::archive::{dedup_archive_path, output_member_path, protect_tar_archive};
 use super::{
     is_timed_out, is_zip_slip_path, make_item, protect_bytes_with_budget, sha256_hex,
     ReportCollector, MIN_ZIP_EXPANSION_FLOOR_BYTES,
@@ -97,6 +97,9 @@ pub(crate) fn detect_stream_codec(
     None
 }
 
+/// Largest XZ dictionary accepted, in KiB. `xz -9` needs 64 MiB.
+const MAX_XZ_DECODER_KIB: u32 = 128 * 1024;
+
 fn decompress_bounded(
     bytes: &[u8],
     codec: StreamCodec,
@@ -107,7 +110,7 @@ fn decompress_bounded(
     let mut out = Vec::new();
     let res: Result<(), String> = match codec {
         StreamCodec::Gzip => {
-            let mut dec = GzDecoder::new(Cursor::new(bytes));
+            let mut dec = MultiGzDecoder::new(Cursor::new(bytes));
             dec.by_ref()
                 .take(cap)
                 .read_to_end(&mut out)
@@ -115,33 +118,21 @@ fn decompress_bounded(
                 .map_err(|e| e.to_string())
         }
         StreamCodec::Bzip2 => {
-            let mut dec = BzDecoder::new(Cursor::new(bytes));
+            let mut dec = MultiBzDecoder::new(Cursor::new(bytes));
             dec.by_ref()
                 .take(cap)
                 .read_to_end(&mut out)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
+        // Streams block by block with a dictionary limit. `lzma_rs` buffers a whole block in memory
+        // before any size check can run.
         StreamCodec::Xz => {
-            let mut br = BufReader::new(Cursor::new(bytes));
-            let mut limited = LimitedWriter::new(Vec::new(), max_bytes as usize);
-            match lzma_rs::xz_decompress(&mut br, &mut limited) {
-                Ok(()) => {
-                    out = limited.into_inner();
-                    Ok(())
-                }
-                Err(e) => {
-                    if limited.exceeded {
-                        return Err((
-                            9003,
-                            "ARCH-BOMB",
-                            format!("XZ decompressed stream exceeded {max_bytes}-byte limit"),
-                            ProcessingResultCode::ExceededArchiveSize,
-                        ));
-                    }
-                    Err(e.to_string())
-                }
-            }
+            lzma_rust2::XzReader::new_mem_limit(Cursor::new(bytes), true, MAX_XZ_DECODER_KIB)
+                .take(cap)
+                .read_to_end(&mut out)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         }
         StreamCodec::Zstd => match zstd::stream::read::Decoder::new(Cursor::new(bytes)) {
             Ok(mut dec) => dec
@@ -217,44 +208,6 @@ fn compress_canonical(data: &[u8], codec: StreamCodec) -> Result<Vec<u8>, String
         StreamCodec::Zstd => {
             zstd::stream::encode_all(Cursor::new(data), 3).map_err(|e| e.to_string())
         }
-    }
-}
-
-struct LimitedWriter {
-    buf: Vec<u8>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl LimitedWriter {
-    fn new(buf: Vec<u8>, limit: usize) -> Self {
-        Self {
-            buf,
-            limit,
-            exceeded: false,
-        }
-    }
-
-    fn into_inner(self) -> Vec<u8> {
-        self.buf
-    }
-}
-
-impl Write for LimitedWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len().saturating_add(data.len()) > self.limit {
-            self.exceeded = true;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "decompressed output limit exceeded",
-            ));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -538,8 +491,32 @@ fn is_exec_member_7z(file_type: &str, path: &str, bytes: &[u8]) -> bool {
     }
     let lower = path.to_ascii_lowercase();
     const BAD: &[&str] = &[
-        ".exe", ".dll", ".scr", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".hta", ".msi", ".lnk",
-        ".sh", ".jar", ".apk", ".js",
+        ".exe",
+        ".dll",
+        ".scr",
+        ".com",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".vbs",
+        ".hta",
+        ".msi",
+        ".lnk",
+        ".url",
+        ".website",
+        ".scf",
+        ".library-ms",
+        ".search-ms",
+        ".searchconnector-ms",
+        ".settingcontent-ms",
+        ".appref-ms",
+        ".chm",
+        ".iqy",
+        ".slk",
+        ".sh",
+        ".jar",
+        ".apk",
+        ".js",
     ];
     BAD.iter().any(|ext| lower.ends_with(ext))
 }
@@ -599,12 +576,16 @@ pub(crate) fn protect_7z_archive(
     *nested_archives += 1;
     let mem_limit_kb = (policy.archive.max_uncompressed_bytes / 1024).max(16 * 1024) as usize;
     let mut decrypted_7z_with_user_password = false;
-    let mut reader = match ArchiveReader::new_with_memory_limit(
-        Cursor::new(bytes),
-        Password::empty(),
+    // Parse with `Archive::read_with_memory_limit` + single-threaded `BlockDecoder` (`thread_count = 1`)
+    // rather than `ArchiveReader::new_with_memory_limit`, which calls `std::thread::available_parallelism()`
+    // and triggers `openat("/proc/self/cgroup")` inside strict Linux `seccomp-bpf` CDR workers.
+    let mut active_password = Password::empty();
+    let archive = match Archive::read_with_memory_limit(
+        &mut Cursor::new(bytes),
+        &active_password,
         mem_limit_kb,
     ) {
-        Ok(r) => r,
+        Ok(a) => a,
         Err(initial_err) => {
             let mut opened = None;
             for candidate in policy
@@ -614,18 +595,18 @@ pub(crate) fn protect_7z_archive(
                 .filter(|s| !s.is_empty())
                 .take(8)
             {
-                if let Ok(r) = ArchiveReader::new_with_memory_limit(
-                    Cursor::new(bytes),
-                    Password::from(candidate),
-                    mem_limit_kb,
-                ) {
+                let pw = Password::from(candidate);
+                if let Ok(a) =
+                    Archive::read_with_memory_limit(&mut Cursor::new(bytes), &pw, mem_limit_kb)
+                {
                     decrypted_7z_with_user_password = true;
-                    opened = Some(r);
+                    active_password = pw;
+                    opened = Some(a);
                     break;
                 }
             }
             match opened {
-                Some(r) => r,
+                Some(a) => a,
                 None => {
                     let msg = initial_err.to_string();
                     let is_encrypted = msg.to_ascii_lowercase().contains("password")
@@ -683,7 +664,7 @@ pub(crate) fn protect_7z_archive(
         );
     }
 
-    let entry_count = reader.archive().files.len();
+    let entry_count = archive.files.len();
     if entry_count > policy.archive.max_files || entry_count > policy.sys.max_object_count {
         collector.record_issue(
             9004,
@@ -721,56 +702,131 @@ pub(crate) fn protect_7z_archive(
     let mut extracted: Vec<(String, Vec<u8>)> = Vec::new();
     let mut abort_err: Option<(u32, &'static str, String, ProcessingResultCode)> = None;
 
-    let read_res = reader.for_each_entries(|entry, r| {
-        if is_timed_out(started, policy) {
-            abort_err = Some((
-                9005,
-                "SYS-TIMEOUT",
-                "7z archive CDR timed out".to_string(),
-                ProcessingResultCode::TimeoutExceeded,
-            ));
-            return Ok(false);
+    // `7z a -p` leaves file names readable, so the archive opens without a password and only the
+    // first encrypted block shows that one is needed. Find the password that decodes it.
+    if !decrypted_7z_with_user_password && !archive.blocks.is_empty() {
+        let first_block_opens = |pw: &Password| {
+            let mut cursor = Cursor::new(bytes);
+            BlockDecoder::new_with_memory_limit(1, mem_limit_kb, 0, &archive, pw, &mut cursor)
+                .for_each_entries(&mut |_: &ArchiveEntry, r: &mut dyn Read| {
+                    std::io::copy(
+                        &mut r.take(policy.sys.max_stream_bytes),
+                        &mut std::io::sink(),
+                    )?;
+                    Ok(false)
+                })
+                .is_ok()
+        };
+        let candidates = policy
+            .decryption_passwords
+            .iter()
+            .filter(|p| !p.is_empty())
+            .take(8);
+        if policy.decryption_passwords.iter().any(|p| !p.is_empty())
+            && !first_block_opens(&active_password)
+        {
+            for candidate in candidates {
+                let pw = Password::from(candidate.as_str());
+                if first_block_opens(&pw) {
+                    active_password = pw;
+                    collector.record_remedy(
+                        1011,
+                        "ARCH-DECRYPTED",
+                        "archive.structure",
+                        safe_name,
+                        "Decrypted password-protected 7z archive using caller-supplied password for deep CDR",
+                        "medium",
+                    );
+                    break;
+                }
+            }
         }
-        if entry.is_directory {
-            return Ok(true);
-        }
-        let remaining = max_total.saturating_sub(*shared_uncompressed);
-        let cap = remaining.min(policy.sys.max_stream_bytes).saturating_add(1);
-        let mut buf = Vec::new();
-        if let Err(e) = r.take(cap).read_to_end(&mut buf) {
-            abort_err = Some((
-                5005,
-                "ARCH-CORRUPT",
-                format!("Failed to decompress 7z member '{}': {e}", entry.name),
-                ProcessingResultCode::Rejected,
-            ));
-            return Ok(false);
-        }
-        *shared_uncompressed = shared_uncompressed.saturating_add(buf.len() as u64);
-        if *shared_uncompressed > max_total || buf.len() as u64 > policy.sys.max_stream_bytes {
-            abort_err = Some((
-                9003,
-                "ARCH-BOMB",
-                format!("7z uncompressed size exceeded policy limit ({max_total} bytes)"),
-                ProcessingResultCode::ExceededArchiveSize,
-            ));
-            return Ok(false);
-        }
-        if *shared_uncompressed > MIN_ZIP_EXPANSION_FLOOR_BYTES {
-            let ratio = (*shared_uncompressed as f64) / (bytes.len().max(1) as f64);
-            if ratio > max_ratio {
+    }
+
+    let read_res: Result<(), sevenz_rust2::Error> = (|| {
+        let mut cursor = Cursor::new(bytes);
+        let mut handle_entry = |entry: &ArchiveEntry,
+                                r: &mut dyn Read|
+         -> Result<bool, sevenz_rust2::Error> {
+            if is_timed_out(started, policy) {
                 abort_err = Some((
-                    9003,
-                    "ARCH-BOMB",
-                    format!("7z expansion ratio ({ratio:.1}x) exceeded limit ({max_ratio:.1}x)"),
-                    ProcessingResultCode::ExceededArchiveExpansionFactor,
+                    9005,
+                    "SYS-TIMEOUT",
+                    "7z archive CDR timed out".to_string(),
+                    ProcessingResultCode::TimeoutExceeded,
                 ));
                 return Ok(false);
             }
+            if entry.is_directory {
+                return Ok(true);
+            }
+            let remaining = max_total.saturating_sub(*shared_uncompressed);
+            let cap = remaining.min(policy.sys.max_stream_bytes).saturating_add(1);
+            let mut buf = Vec::new();
+            if let Err(e) = r.take(cap).read_to_end(&mut buf) {
+                abort_err = Some((
+                    5005,
+                    "ARCH-CORRUPT",
+                    format!("Failed to decompress 7z member '{}': {e}", entry.name),
+                    ProcessingResultCode::Rejected,
+                ));
+                return Ok(false);
+            }
+            *shared_uncompressed = shared_uncompressed.saturating_add(buf.len() as u64);
+            if *shared_uncompressed > max_total || buf.len() as u64 > policy.sys.max_stream_bytes {
+                abort_err = Some((
+                    9003,
+                    "ARCH-BOMB",
+                    format!("7z uncompressed size exceeded policy limit ({max_total} bytes)"),
+                    ProcessingResultCode::ExceededArchiveSize,
+                ));
+                return Ok(false);
+            }
+            if *shared_uncompressed > MIN_ZIP_EXPANSION_FLOOR_BYTES {
+                let ratio = (*shared_uncompressed as f64) / (bytes.len().max(1) as f64);
+                if ratio > max_ratio {
+                    abort_err = Some((
+                        9003,
+                        "ARCH-BOMB",
+                        format!(
+                            "7z expansion ratio ({ratio:.1}x) exceeded limit ({max_ratio:.1}x)"
+                        ),
+                        ProcessingResultCode::ExceededArchiveExpansionFactor,
+                    ));
+                    return Ok(false);
+                }
+            }
+            extracted.push((entry.name.clone(), buf));
+            Ok(true)
+        };
+
+        for block_index in 0..archive.blocks.len() {
+            let block_dec = BlockDecoder::new_with_memory_limit(
+                1,
+                mem_limit_kb,
+                block_index,
+                &archive,
+                &active_password,
+                &mut cursor,
+            );
+            let cont = block_dec.for_each_entries(&mut handle_entry)?;
+            if !cont {
+                return Ok(());
+            }
         }
-        extracted.push((entry.name.clone(), buf));
-        Ok(true)
-    });
+        // Handle zero-stream / empty entries not backed by a compression block.
+        for file_index in 0..archive.files.len() {
+            if archive.stream_map.file_block_index[file_index].is_none() {
+                let file = &archive.files[file_index];
+                let empty_reader: &mut dyn Read = &mut ([0u8; 0].as_slice());
+                let cont = handle_entry(file, empty_reader)?;
+                if !cont {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    })();
 
     if let Some((id, code, msg, rc)) = abort_err {
         collector.record_issue(id, code, "archive.structure", safe_name, msg, "high", rc);
@@ -842,6 +898,7 @@ pub(crate) fn protect_7z_archive(
     collector.object_count = extracted.len().max(1);
     let mut rebuilt_entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+    let mut output_paths: BTreeSet<String> = BTreeSet::new();
     let mut archive_members: Vec<ArchiveMemberReport> = Vec::new();
     let mut manifest = ArchiveManifest::default();
 
@@ -883,9 +940,20 @@ pub(crate) fn protect_7z_archive(
                 effective_name = sanitize_member_path(&orig_name);
             }
         }
-        if !seen_paths.insert(effective_name.to_ascii_lowercase()) {
-            continue;
+        // Keep both files when names collide or differ only in case, under distinct names.
+        let unique_name = dedup_archive_path(&effective_name, &seen_paths);
+        if unique_name != effective_name {
+            collector.record_remedy(
+                5006,
+                "ARCH-DUPLICATE",
+                "archive.structure",
+                &effective_name,
+                format!("Renamed duplicate 7z member '{effective_name}' to '{unique_name}'"),
+                "medium",
+            );
+            effective_name = unique_name;
         }
+        seen_paths.insert(effective_name.to_ascii_lowercase());
 
         let ident = identify_bytes_with_name(&member_bytes, Some(&effective_name));
         if is_exec_member_7z(&ident.file_type, &effective_name, &member_bytes) {
@@ -969,17 +1037,9 @@ pub(crate) fn protect_7z_archive(
                         collector.push_sanitisation_item(item);
                     }
                 }
-                let final_name = if !sub_rep.sanitized_filename.is_empty()
-                    && sub_rep.sanitized_filename != effective_name
-                {
-                    if let Some((dir, _)) = effective_name.rsplit_once('/') {
-                        format!("{dir}/{}", sub_rep.sanitized_filename)
-                    } else {
-                        sub_rep.sanitized_filename.clone()
-                    }
-                } else {
-                    effective_name.clone()
-                };
+                let final_name =
+                    output_member_path(&effective_name, &sub_rep.sanitized_filename, &output_paths);
+                output_paths.insert(final_name.to_ascii_lowercase());
                 manifest.rebuilt.push(ArchiveManifestEntry {
                     filename: final_name.clone(),
                     original_filename: orig_name,

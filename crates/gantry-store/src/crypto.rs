@@ -18,6 +18,29 @@ use zeroize::Zeroizing;
 
 use crate::error::{StoreError, StoreResult};
 
+/// Whether this binary was compiled with the AWS-LC FIPS 140-3 cryptographic module (`--features fips`).
+pub const fn is_fips_mode() -> bool {
+    cfg!(feature = "fips")
+}
+
+/// Report the active external/local custody source for the AES-256-GCM at-rest master key
+/// without ever revealing key material.
+pub fn master_key_custody_source() -> &'static str {
+    if std::env::var("GANTRY_MASTER_KEY")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        "env"
+    } else if std::env::var("GANTRY_MASTER_KEY_FILE")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        "external_file"
+    } else {
+        "data_dir"
+    }
+}
+
 const STRING_ENVELOPE_PREFIX: &str = "enc:v1:";
 const BLOB_MAGIC: &[u8; 5] = b"GNTE1";
 const BLOB_KEY_ID_LEN: usize = 8;
@@ -110,6 +133,17 @@ impl AtRestCipher {
         if let Ok(path_str) = std::env::var("GANTRY_MASTER_KEY_FILE") {
             let trimmed = path_str.trim();
             if !trimmed.is_empty() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(trimmed)?.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        return Err(StoreError::Crypto(format!(
+                            "Refusing to load GANTRY_MASTER_KEY_FILE '{trimmed}' with overly permissive mode {:04o} (expected 0600 or 0400)",
+                            mode
+                        )));
+                    }
+                }
                 let content = std::fs::read_to_string(trimmed)?;
                 return Ok(Some(Self::parse_key_material(&content)?));
             }

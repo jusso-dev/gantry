@@ -197,6 +197,14 @@ pub struct ServicePatch {
     pub submission_params: Option<Vec<ServiceParam>>,
 }
 
+/// The dispatcher treats a pattern it cannot compile as "no match", which would silently turn a
+/// scanner off (`accepts`) or drop an exclusion (`rejects`).
+fn ensure_valid_regex(field: &str, pattern: &str) -> ApiResult<()> {
+    regex::Regex::new(pattern)
+        .map(|_| ())
+        .map_err(|e| ApiError::BadRequest(format!("Invalid '{field}' regex: {e}")))
+}
+
 /// `PUT /api/v4/service/{name}`
 pub async fn update_service(
     State(state): State<AppState>,
@@ -228,10 +236,12 @@ pub async fn update_service(
                 "Service 'accepts' regex cannot be empty".to_string(),
             ));
         }
+        ensure_valid_regex("accepts", trimmed)?;
         spec.accepts = trimmed.to_string();
     }
     if let Some(rejects) = patch.rejects {
         let trimmed = rejects.trim();
+        ensure_valid_regex("rejects", trimmed)?;
         spec.rejects = if trimmed.is_empty() {
             None
         } else {

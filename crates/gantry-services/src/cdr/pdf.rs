@@ -313,6 +313,45 @@ fn disallowed_pdf_result(
     )
 }
 
+/// Visit the marker segments before the first scan: `(marker, start, end)`, `start` at the `0xFF`.
+fn jpeg_header_segments(jpeg: &[u8]) -> Vec<(u8, usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 2usize;
+    while let Some(head) = jpeg.get(pos..pos + 4) {
+        if head[0] != 0xFF {
+            break;
+        }
+        if head[1] == 0xFF {
+            pos += 1;
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+        let end = pos + 2 + len;
+        if head[1] == 0xDA || len < 2 || end > jpeg.len() {
+            break;
+        }
+        out.push((head[1], pos, end));
+        pos = end;
+    }
+    out
+}
+
+fn jpeg_component_count(jpeg: &[u8]) -> Option<u8> {
+    jpeg_header_segments(jpeg)
+        .into_iter()
+        .find(|(m, _, _)| matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF))
+        .and_then(|(_, start, _)| jpeg.get(start + 9).copied())
+}
+
+fn jpeg_without_app1(mut jpeg: Vec<u8>) -> Vec<u8> {
+    for (marker, start, end) in jpeg_header_segments(&jpeg).into_iter().rev() {
+        if marker == 0xE1 {
+            jpeg.drain(start..end);
+        }
+    }
+    jpeg
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn protect_pdf(
     bytes: &[u8],
@@ -1383,6 +1422,12 @@ fn protect_pdf_lopdf(
                     );
                 };
 
+                // Viewers ignore EXIF orientation inside a PDF, so it must not be applied here:
+                // that would swap the sides of an image whose size the PDF declares.
+                let had_exif = jpeg_bytes.len();
+                let jpeg_bytes = jpeg_without_app1(jpeg_bytes);
+                let had_exif = jpeg_bytes.len() != had_exif;
+                let is_cmyk = jpeg_component_count(&jpeg_bytes) == Some(4);
                 let img_sha = sha256_hex(&jpeg_bytes);
                 let (img_rep, img_out) = protect_image(
                     &jpeg_bytes,
@@ -1426,10 +1471,22 @@ fn protect_pdf_lopdf(
                     stream
                         .dict
                         .set("Length", Object::Integer(clean_jpeg.len() as i64));
+                    // These described the old filter chain.
+                    stream.dict.remove(b"DecodeParms");
+                    stream.dict.remove(b"DP");
+                    if is_cmyk {
+                        // The pixels are RGB now, so the declared colour space must be too.
+                        stream
+                            .dict
+                            .set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+                        stream.dict.remove(b"CS");
+                        stream.dict.remove(b"Decode");
+                        stream.dict.remove(b"D");
+                    }
                     stream.content = clean_jpeg;
                 }
 
-                if img_rep.outcome == CdrOutcome::Sanitised {
+                if img_rep.outcome == CdrOutcome::Sanitised || had_exif {
                     collector.record_remedy(
                         1009,
                         "PDF-IMAGE",

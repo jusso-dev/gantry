@@ -18,7 +18,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::external_intel::{build_pinned_http_client, is_tlp_red};
-use crate::yara_scanner::{parse_yara_rules, MetaValue};
+use crate::yara_scanner::{check_rule_condition, parse_yara_rules, MetaValue};
 
 const MD_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FEED_ERRORS: usize = 50;
@@ -1047,6 +1047,11 @@ pub fn parse_yara_bundle(
         };
 
         for rule in parsed {
+            if let Err(e) = check_rule_condition(&rule) {
+                skipped += 1;
+                push_capped_error(&mut errors, e);
+                continue;
+            }
             if !seen_names.insert(rule.name.clone()) {
                 skipped += 1;
                 continue;

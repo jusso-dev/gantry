@@ -170,6 +170,7 @@ pub fn pack_diode_bundle(
 
     let safe_name = sanitize_diode_entry_name(&manifest.filename);
     manifest.sequence_number = Some(sequence_number);
+    manifest.channel_id = Some(channel_id.to_string());
     manifest.output_size_bytes = file_bytes.len() as u64;
 
     let receipt = sign_release_receipt(signing_key, manifest, Some(file_bytes))
@@ -249,8 +250,7 @@ pub fn verify_and_unpack_diode_bundle(
     }
 
     let mut manifest_bytes: Option<Vec<u8>> = None;
-    let mut payload_entry: Option<(String, Vec<u8>)> = None;
-    let mut detached_sig_bytes: Option<String> = None;
+    let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -272,22 +272,26 @@ pub fn verify_and_unpack_diode_bundle(
 
         if name == "manifest.signed.json" {
             manifest_bytes = Some(buf);
-        } else if name.ends_with(".sig") {
-            detached_sig_bytes = Some(String::from_utf8_lossy(&buf).trim().to_string());
-        } else if payload_entry.is_none() {
-            payload_entry = Some((name, buf));
-        } else {
-            bail!("Diode bundle contains unexpected extra file entry '{name}'");
+        } else if entries.insert(name.clone(), buf).is_some() {
+            bail!("Diode bundle repeats entry '{name}'");
         }
     }
-
+    // The signed manifest decides which entry is the payload. An unsigned ZIP name must not be
+    // able to rename it (`x.txt` to `x.hta`) or pass it off as the signature.
     let manifest_raw = manifest_bytes
         .ok_or_else(|| anyhow::anyhow!("Diode bundle missing manifest.signed.json"))?;
-    let (payload_filename, payload_bytes) =
-        payload_entry.ok_or_else(|| anyhow::anyhow!("Diode bundle missing payload file"))?;
-
     let receipt: SignedReleaseReceipt =
         serde_json::from_slice(&manifest_raw).context("malformed manifest.signed.json")?;
+    let payload_filename = sanitize_diode_entry_name(&receipt.manifest.filename);
+    let payload_bytes = entries.remove(&payload_filename).ok_or_else(|| {
+        anyhow::anyhow!("Diode bundle missing payload '{payload_filename}' named in its manifest")
+    })?;
+    let detached_sig_bytes = entries
+        .remove(&format!("{payload_filename}.sig"))
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string());
+    if let Some(extra) = entries.keys().next() {
+        bail!("Diode bundle contains unexpected extra file entry '{extra}'");
+    }
     let seq = receipt
         .manifest
         .sequence_number
@@ -651,22 +655,24 @@ pub async fn receive_diode_bundle_udp_fec(
 
         if n >= DIODE_UDP_FEC_HEADER_LEN && &buf[0..4] == DIODE_UDP_FEC_MAGIC {
             let seq = u64::from_be_bytes(buf[4..12].try_into().unwrap());
-            let total_bytes = u32::from_be_bytes(buf[12..16].try_into().unwrap()) as usize;
+            let total_bytes_u32 = u32::from_be_bytes(buf[12..16].try_into().unwrap());
+            let total_bytes = total_bytes_u32 as usize;
             let total_chunks = u32::from_be_bytes(buf[16..20].try_into().unwrap());
             let group_sz = u32::from_be_bytes(buf[20..24].try_into().unwrap());
             let idx = u32::from_be_bytes(buf[24..28].try_into().unwrap());
             let flags = buf[28];
-            let plen = u16::from_be_bytes(buf[30..32].try_into().unwrap()) as usize;
+            let plen_u16 = u16::from_be_bytes(buf[30..32].try_into().unwrap());
+            let plen = plen_u16 as usize;
 
-            if total_bytes == 0
-                || total_bytes > 8 * 1024 * 1024
-                || total_chunks == 0
-                || total_chunks > 8192
-                || group_sz == 0
-                || group_sz > MAX_DIODE_FEC_GROUP_SIZE
-                || plen > DIODE_UDP_CHUNK_BYTES
-                || DIODE_UDP_FEC_HEADER_LEN + plen > n
-            {
+            if !crate::directional::validate_diode_fec_frame_header(
+                n,
+                total_bytes_u32,
+                total_chunks,
+                group_sz,
+                idx,
+                flags,
+                plen_u16,
+            ) {
                 continue;
             }
             match active_seq {
@@ -787,6 +793,7 @@ mod tests {
             schema_version: "1.0".to_string(),
             transfer_id: "tx-diode-1".to_string(),
             sequence_number: None,
+            channel_id: None,
             filename: filename.to_string(),
             input_sha256: sha.clone(),
             output_sha256: sha,

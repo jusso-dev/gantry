@@ -199,7 +199,7 @@ interface MfaEnrollResponse {
 interface WatchedFolderConnector {
   id: string;
   name: string;
-  kind: 'watched_folder' | 'scheduled_pull';
+  kind: 'watched_folder' | 'scheduled_pull' | 'sftp' | 'smb' | 's3' | 'azure_blob' | 'sharepoint';
   enabled: boolean;
   watch_subdir: string;
   output_subdir: string;
@@ -612,10 +612,19 @@ function normalizeMfaStatus(raw: unknown): MfaStatus {
 function normalizeConnector(raw: unknown, defaultCls = 'TLP:CLEAR'): WatchedFolderConnector {
   const o = asRecord(raw);
   const rawKind = asString(o.kind, 'watched_folder');
+  const validKinds = new Set([
+    'watched_folder',
+    'scheduled_pull',
+    'sftp',
+    'smb',
+    's3',
+    'azure_blob',
+    'sharepoint',
+  ]);
   return {
     id: asString(o.id, ''),
     name: asString(o.name, asString(o.id, 'Unnamed Connector')),
-    kind: rawKind === 'scheduled_pull' ? 'scheduled_pull' : 'watched_folder',
+    kind: (validKinds.has(rawKind) ? rawKind : 'watched_folder') as WatchedFolderConnector['kind'],
     enabled: asBoolean(o.enabled, true),
     watch_subdir: asString(o.watch_subdir, 'inbox'),
     output_subdir: asString(o.output_subdir, 'released'),

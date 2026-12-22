@@ -296,20 +296,46 @@ cargo test -p gantry-core
 cargo audit --deny warnings --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2024-0449
 ```
 
-### Docker Build Verification
+### Formal Verification Checks (PDD Kit / Verus)
+
+Five high-assurance security boundaries across `gantry-markings`, `gantry-models`, `gantry-store`, and `gantry-core` are formally verified in place using [PDD Kit](https://github.com/githubnext/pdd-kit) and Verus (configured in `.pdd-kit/backends.json`, documented in [docs/ASSURANCE.md](docs/ASSURANCE.md), and gated in CI via `.github/pdd-kit/trust-gate.mjs`).
+
+```bash
+# 1. Install PDD Kit once (or run `pdd-kit setup` to integrate with supported coding agents)
+curl -fsSL https://raw.githubusercontent.com/githubnext/pdd-kit/main/scripts/install.sh | bash -s -- --minimal
+
+# 2. Inspect pinned tool versions and install the Verus backend
+pdd-kit tool verus knowledge crates/gantry-markings/src/engine.rs
+pdd-kit tool verus install
+
+# 3. Run the standalone CI trust gate across all verified crates
+for crate in crates/gantry-markings crates/gantry-models crates/gantry-store crates/gantry-core; do
+  node .github/pdd-kit/trust-gate.mjs verus --crate "$crate"
+done
+
+# 4. Run the unified High-Assurance E2E Suite (Verus + 100-file CDR + 100-file L2H/H2L + live sandbox/ICAP/SMTP + Playwright UI)
+./scripts/run-assurance-suite.sh --strict --with-ui
+```
+
+### Docker Build & Supporting Infrastructure Verification
 
 ```bash
 docker build -t gantry:dev .
 GANTRY_ADMIN_PASSWORD='a-long-random-password' docker compose up --build
+
+# Full high-assurance supporting stack (Gantry + Mailpit SMTP sink + RustFS S3 MFT + ClamAV)
+GANTRY_CLAMD_ADDR=clamav:3310 GANTRY_CLAMAV_FAIL_CLOSED=true \
+  docker compose -p gantry-assurance -f docker-compose.assurance.yml --profile av up -d --build
 ```
 
-The compose file binds `0.0.0.0` inside the container, so a fresh volume refuses to start without a strong `GANTRY_ADMIN_PASSWORD`. Its health check calls `curl`, which the runtime image lacks, so the container shows `unhealthy` even when Gantry is serving; check `http://127.0.0.1:8080/readyz` from the host instead.
+The compose file binds `0.0.0.0` inside the container, so a fresh volume refuses to start without a strong `GANTRY_ADMIN_PASSWORD`.
 
 ---
 
 ## Pull Request Checklist
 
 - [ ] `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass cleanly.
+- [ ] `node .github/pdd-kit/trust-gate.mjs verus --crate <crate>` ends with `trust account: justified` for all verified crates (`gantry-markings`, `gantry-models`, `gantry-store`, `gantry-core`) if modified (see [docs/ASSURANCE.md](docs/ASSURANCE.md)).
 - [ ] `cargo test --workspace` passes with new unit/integration tests covering your changes (including Pass-1/Pass-2 idempotency tests for CDR changes).
 - [ ] `cargo audit --deny warnings` and `npm audit --audit-level=high` report zero unaddressed advisories.
 - [ ] `npx tsc --noEmit` and `npm run build` succeed in `frontend/` if UI files were modified (with zero external CDN/font dependencies).

@@ -154,57 +154,49 @@ pub async fn add_labels(
     Path(alert_id): Path<String>,
     Json(req): Json<AddLabelsRequest>,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut alert = state
-        .db()
-        .get_alert(&alert_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state
-        .ensure_accessible(&user, &alert.classification)
-        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-
-    let mut incoming = req.labels;
-    if let Some(single) = req.label {
-        incoming.push(single);
-    }
-    if incoming.len() > MAX_LABELS_PER_REQUEST {
-        return Err(ApiError::BadRequest(format!(
-            "Too many labels in a single request (maximum {MAX_LABELS_PER_REQUEST})"
-        )));
-    }
-
-    let mut added = Vec::new();
-    for raw in incoming {
-        let lbl = raw.trim();
-        if lbl.is_empty() {
-            continue;
+    edit_alert(&state, &user, &alert_id, |alert| {
+        let mut incoming = req.labels;
+        if let Some(single) = req.label {
+            incoming.push(single);
         }
-        if lbl.len() > MAX_LABEL_LEN {
+        if incoming.len() > MAX_LABELS_PER_REQUEST {
             return Err(ApiError::BadRequest(format!(
-                "Alert label exceeds maximum length of {MAX_LABEL_LEN} bytes"
+                "Too many labels in a single request (maximum {MAX_LABELS_PER_REQUEST})"
             )));
         }
-        if !alert.labels.iter().any(|existing| existing == lbl) {
-            alert.labels.push(lbl.to_string());
-            added.push(lbl.to_string());
-        }
-    }
 
-    if !added.is_empty() {
-        alert.events.push(AlertEvent {
-            entity_type: "user".to_string(),
-            entity_id: user.username.clone(),
-            entity_name: user.name.clone(),
-            ts: Utc::now(),
-            labels: added,
-            labels_removed: Vec::new(),
-            status: None,
-            priority: None,
-        });
-        state.db().put_alert(&alert)?;
-        state
-            .events()
-            .publish_live(LiveEvent::AlertUpdated(Box::new(alert)));
-    }
+        let mut added = Vec::new();
+        for raw in incoming {
+            let lbl = raw.trim();
+            if lbl.is_empty() {
+                continue;
+            }
+            if lbl.len() > MAX_LABEL_LEN {
+                return Err(ApiError::BadRequest(format!(
+                    "Alert label exceeds maximum length of {MAX_LABEL_LEN} bytes"
+                )));
+            }
+            if !alert.labels.iter().any(|existing| existing == lbl) {
+                alert.labels.push(lbl.to_string());
+                added.push(lbl.to_string());
+            }
+        }
+
+        if !added.is_empty() {
+            alert.events.push(AlertEvent {
+                entity_type: "user".to_string(),
+                entity_id: user.username.clone(),
+                entity_name: user.name.clone(),
+                ts: Utc::now(),
+                labels: added,
+                labels_removed: Vec::new(),
+                status: None,
+                priority: None,
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
 
     ok(json!({ "success": true }))
 }
@@ -215,32 +207,24 @@ pub async fn remove_label(
     AuthUser(user): AuthUser,
     Path((alert_id, label)): Path<(String, String)>,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut alert = state
-        .db()
-        .get_alert(&alert_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state
-        .ensure_accessible(&user, &alert.classification)
-        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-
-    let before = alert.labels.len();
-    alert.labels.retain(|existing| existing != &label);
-    if alert.labels.len() != before {
-        alert.events.push(AlertEvent {
-            entity_type: "user".to_string(),
-            entity_id: user.username.clone(),
-            entity_name: user.name.clone(),
-            ts: Utc::now(),
-            labels: Vec::new(),
-            labels_removed: vec![label],
-            status: None,
-            priority: None,
-        });
-        state.db().put_alert(&alert)?;
-        state
-            .events()
-            .publish_live(LiveEvent::AlertUpdated(Box::new(alert)));
-    }
+    edit_alert(&state, &user, &alert_id, |alert| {
+        let before = alert.labels.len();
+        alert.labels.retain(|existing| existing != &label);
+        if alert.labels.len() != before {
+            alert.events.push(AlertEvent {
+                entity_type: "user".to_string(),
+                entity_id: user.username.clone(),
+                entity_name: user.name.clone(),
+                ts: Utc::now(),
+                labels: Vec::new(),
+                labels_removed: vec![label],
+                status: None,
+                priority: None,
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
 
     ok(json!({ "success": true }))
 }
@@ -257,30 +241,22 @@ pub async fn set_priority(
     Path(alert_id): Path<String>,
     Json(req): Json<SetPriorityRequest>,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut alert = state
-        .db()
-        .get_alert(&alert_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state
-        .ensure_accessible(&user, &alert.classification)
-        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
+    edit_alert(&state, &user, &alert_id, |alert| {
+        alert.priority = Some(req.priority);
+        alert.events.push(AlertEvent {
+            entity_type: "user".to_string(),
+            entity_id: user.username.clone(),
+            entity_name: user.name.clone(),
+            ts: Utc::now(),
+            labels: Vec::new(),
+            labels_removed: Vec::new(),
+            status: None,
+            priority: Some(req.priority),
+        });
 
-    alert.priority = Some(req.priority);
-    alert.events.push(AlertEvent {
-        entity_type: "user".to_string(),
-        entity_id: user.username.clone(),
-        entity_name: user.name.clone(),
-        ts: Utc::now(),
-        labels: Vec::new(),
-        labels_removed: Vec::new(),
-        status: None,
-        priority: Some(req.priority),
-    });
+        Ok(true)
+    })?;
 
-    state.db().put_alert(&alert)?;
-    state
-        .events()
-        .publish_live(LiveEvent::AlertUpdated(Box::new(alert)));
     ok(json!({ "success": true }))
 }
 
@@ -296,30 +272,22 @@ pub async fn set_status(
     Path(alert_id): Path<String>,
     Json(req): Json<SetStatusRequest>,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut alert = state
-        .db()
-        .get_alert(&alert_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state
-        .ensure_accessible(&user, &alert.classification)
-        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
+    edit_alert(&state, &user, &alert_id, |alert| {
+        alert.status = Some(req.status);
+        alert.events.push(AlertEvent {
+            entity_type: "user".to_string(),
+            entity_id: user.username.clone(),
+            entity_name: user.name.clone(),
+            ts: Utc::now(),
+            labels: Vec::new(),
+            labels_removed: Vec::new(),
+            status: Some(req.status),
+            priority: None,
+        });
 
-    alert.status = Some(req.status);
-    alert.events.push(AlertEvent {
-        entity_type: "user".to_string(),
-        entity_id: user.username.clone(),
-        entity_name: user.name.clone(),
-        ts: Utc::now(),
-        labels: Vec::new(),
-        labels_removed: Vec::new(),
-        status: Some(req.status),
-        priority: None,
-    });
+        Ok(true)
+    })?;
 
-    state.db().put_alert(&alert)?;
-    state
-        .events()
-        .publish_live(LiveEvent::AlertUpdated(Box::new(alert)));
     ok(json!({ "success": true }))
 }
 
@@ -329,71 +297,114 @@ pub async fn set_verdict(
     AuthUser(user): AuthUser,
     Path((alert_id, verdict)): Path<(String, String)>,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut alert = state
-        .db()
-        .get_alert(&alert_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state
-        .ensure_accessible(&user, &alert.classification)
-        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
+    edit_alert(&state, &user, &alert_id, |alert| {
+        apply_verdict_vote(&user.username, alert, &verdict)?;
+        Ok(true)
+    })
+    .and_then(|alert| record_submission_vote(&state, &user, &alert.sid, &verdict))?;
 
-    apply_verdict_vote(&state, &user, &mut alert, &verdict)?;
-    state.db().put_alert(&alert)?;
-    state
-        .events()
-        .publish_live(LiveEvent::AlertUpdated(Box::new(alert)));
     ok(json!({ "success": true }))
 }
 
-fn apply_verdict_vote(
+/// Apply `edit` to an alert inside one write transaction, so concurrent edits by other analysts are
+/// kept. `edit` returns whether anything changed.
+pub(crate) fn edit_alert(
     state: &AppState,
     user: &gantry_models::User,
-    alert: &mut Alert,
-    verdict: &str,
-) -> ApiResult<()> {
-    let username = &user.username;
+    alert_id: &str,
+    edit: impl FnOnce(&mut Alert) -> ApiResult<bool>,
+) -> ApiResult<Alert> {
+    let not_found = || ApiError::NotFound(format!("Alert '{alert_id}' not found"));
+    let mut refused = None;
+    let mut changed = false;
+    let result = state.db().update_alert_atomic(alert_id, |alert| {
+        let outcome = state
+            .ensure_accessible(user, &alert.classification)
+            .map_err(|_| not_found())
+            .and_then(|()| edit(alert));
+        match outcome {
+            Ok(c) => {
+                changed = c;
+                Ok(c)
+            }
+            Err(err) => {
+                refused = Some(err);
+                Err(gantry_store::StoreError::InvalidKey("refused".to_string()))
+            }
+        }
+    });
+    if let Some(err) = refused {
+        return Err(err);
+    }
+    let alert = result?.ok_or_else(not_found)?;
+    if changed {
+        state
+            .events()
+            .publish_live(LiveEvent::AlertUpdated(Box::new(alert.clone())));
+    }
+    Ok(alert)
+}
+
+fn is_malicious_verdict(verdict: &str) -> ApiResult<bool> {
     match verdict.trim().to_ascii_lowercase().as_str() {
-        "malicious" => {
-            alert.verdict_non_malicious.retain(|u| u != username);
-            if !alert.verdict_malicious.iter().any(|u| u == username) {
-                alert.verdict_malicious.push(username.to_string());
-            }
-            if let Ok(Some(mut sub)) = state.db().get_submission(&alert.sid) {
-                if state.ensure_accessible(user, &sub.classification).is_ok() {
-                    sub.verdict_votes.non_malicious.retain(|u| u != username);
-                    if !sub.verdict_votes.malicious.iter().any(|u| u == username) {
-                        sub.verdict_votes.malicious.push(username.to_string());
-                    }
-                    let _ = state.db().put_submission(&sub);
-                }
-            }
-            Ok(())
-        }
-        "non_malicious" | "non-malicious" => {
-            alert.verdict_malicious.retain(|u| u != username);
-            if !alert.verdict_non_malicious.iter().any(|u| u == username) {
-                alert.verdict_non_malicious.push(username.to_string());
-            }
-            if let Ok(Some(mut sub)) = state.db().get_submission(&alert.sid) {
-                if state.ensure_accessible(user, &sub.classification).is_ok() {
-                    sub.verdict_votes.malicious.retain(|u| u != username);
-                    if !sub
-                        .verdict_votes
-                        .non_malicious
-                        .iter()
-                        .any(|u| u == username)
-                    {
-                        sub.verdict_votes.non_malicious.push(username.to_string());
-                    }
-                    let _ = state.db().put_submission(&sub);
-                }
-            }
-            Ok(())
-        }
+        "malicious" => Ok(true),
+        "non_malicious" | "non-malicious" => Ok(false),
         other => Err(ApiError::BadRequest(format!(
             "Invalid verdict '{other}'; expected 'malicious' or 'non_malicious'"
         ))),
     }
+}
+
+fn cast_vote(username: &str, votes_for: &mut Vec<String>, votes_against: &mut Vec<String>) {
+    votes_against.retain(|u| u != username);
+    if !votes_for.iter().any(|u| u == username) {
+        votes_for.push(username.to_string());
+    }
+}
+
+fn apply_verdict_vote(username: &str, alert: &mut Alert, verdict: &str) -> ApiResult<()> {
+    let (mal, non) = (
+        &mut alert.verdict_malicious,
+        &mut alert.verdict_non_malicious,
+    );
+    if is_malicious_verdict(verdict)? {
+        cast_vote(username, mal, non);
+    } else {
+        cast_vote(username, non, mal);
+    }
+    Ok(())
+}
+
+/// Mirror an alert vote onto its submission, if that still exists and the user may see it.
+fn record_submission_vote(
+    state: &AppState,
+    user: &gantry_models::User,
+    sid: &str,
+    verdict: &str,
+) -> ApiResult<()> {
+    let malicious = is_malicious_verdict(verdict)?;
+    let Some(mut sub) = state.db().get_submission(sid)? else {
+        return Ok(());
+    };
+    if state.ensure_accessible(user, &sub.classification).is_err() {
+        return Ok(());
+    }
+    let votes = &mut sub.verdict_votes;
+    if malicious {
+        cast_vote(
+            &user.username,
+            &mut votes.malicious,
+            &mut votes.non_malicious,
+        );
+    } else {
+        cast_vote(
+            &user.username,
+            &mut votes.non_malicious,
+            &mut votes.malicious,
+        );
+    }
+    state.db().update_submission_if_exists(&sub)?;
+    Ok(())
 }
 
 /// `POST /api/v4/alert/ownership/{alert_id}`
@@ -402,30 +413,21 @@ pub async fn claim_ownership(
     AuthUser(user): AuthUser,
     Path(alert_id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    let mut alert = state
-        .db()
-        .get_alert(&alert_id)?
-        .ok_or_else(|| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
-    state
-        .ensure_accessible(&user, &alert.classification)
-        .map_err(|_| ApiError::NotFound(format!("Alert '{alert_id}' not found")))?;
+    edit_alert(&state, &user, &alert_id, |alert| {
+        alert.owner = Some(user.username.clone());
+        alert.events.push(AlertEvent {
+            entity_type: "user".to_string(),
+            entity_id: user.username.clone(),
+            entity_name: user.name.clone(),
+            ts: Utc::now(),
+            labels: Vec::new(),
+            labels_removed: Vec::new(),
+            status: None,
+            priority: None,
+        });
 
-    alert.owner = Some(user.username.clone());
-    alert.events.push(AlertEvent {
-        entity_type: "user".to_string(),
-        entity_id: user.username.clone(),
-        entity_name: user.name.clone(),
-        ts: Utc::now(),
-        labels: Vec::new(),
-        labels_removed: Vec::new(),
-        status: None,
-        priority: None,
-    });
-
-    state.db().put_alert(&alert)?;
-    state
-        .events()
-        .publish_live(LiveEvent::AlertUpdated(Box::new(alert)));
+        Ok(true)
+    })?;
 
     ok(json!({
         "success": true,
@@ -565,72 +567,72 @@ pub async fn batch_alerts(
         if trimmed_id.is_empty() || !seen_ids.insert(trimmed_id) {
             continue;
         }
-        let Some(mut alert) = state.db().get_alert(trimmed_id)? else {
-            continue;
-        };
-        if state
-            .ensure_accessible(&user, &alert.classification)
-            .is_err()
-        {
-            continue;
-        }
-
         let mut changed = false;
-        let mut event = AlertEvent {
-            entity_type: "user".to_string(),
-            entity_id: user.username.clone(),
-            entity_name: user.name.clone(),
-            ts: Utc::now(),
-            labels: Vec::new(),
-            labels_removed: Vec::new(),
-            status: None,
-            priority: None,
-        };
+        let edited = edit_alert(&state, &user, trimmed_id, |alert| {
+            let mut event = AlertEvent {
+                entity_type: "user".to_string(),
+                entity_id: user.username.clone(),
+                entity_name: user.name.clone(),
+                ts: Utc::now(),
+                labels: Vec::new(),
+                labels_removed: Vec::new(),
+                status: None,
+                priority: None,
+            };
 
-        match &parsed_action {
-            ParsedBatchAction::Status(status) => {
-                alert.status = Some(*status);
-                event.status = Some(*status);
-                changed = true;
-            }
-            ParsedBatchAction::Priority(priority) => {
-                alert.priority = Some(*priority);
-                event.priority = Some(*priority);
-                changed = true;
-            }
-            ParsedBatchAction::AddLabels(labels) => {
-                for lbl in labels {
-                    if !alert.labels.iter().any(|e| e == lbl) {
-                        alert.labels.push(lbl.clone());
-                        event.labels.push(lbl.clone());
+            match &parsed_action {
+                ParsedBatchAction::Status(status) => {
+                    alert.status = Some(*status);
+                    event.status = Some(*status);
+                    changed = true;
+                }
+                ParsedBatchAction::Priority(priority) => {
+                    alert.priority = Some(*priority);
+                    event.priority = Some(*priority);
+                    changed = true;
+                }
+                ParsedBatchAction::AddLabels(labels) => {
+                    for lbl in labels {
+                        if !alert.labels.iter().any(|e| e == lbl) {
+                            alert.labels.push(lbl.clone());
+                            event.labels.push(lbl.clone());
+                            changed = true;
+                        }
+                    }
+                }
+                ParsedBatchAction::RemoveLabel(lbl) => {
+                    let before = alert.labels.len();
+                    alert.labels.retain(|e| e != lbl);
+                    if alert.labels.len() != before {
+                        event.labels_removed.push(lbl.clone());
                         changed = true;
                     }
                 }
-            }
-            ParsedBatchAction::RemoveLabel(lbl) => {
-                let before = alert.labels.len();
-                alert.labels.retain(|e| e != lbl);
-                if alert.labels.len() != before {
-                    event.labels_removed.push(lbl.clone());
+                ParsedBatchAction::Ownership => {
+                    alert.owner = Some(user.username.clone());
+                    changed = true;
+                }
+                ParsedBatchAction::Verdict(vd) => {
+                    apply_verdict_vote(&user.username, alert, vd)?;
                     changed = true;
                 }
             }
-            ParsedBatchAction::Ownership => {
-                alert.owner = Some(user.username.clone());
-                changed = true;
-            }
-            ParsedBatchAction::Verdict(vd) => {
-                apply_verdict_vote(&state, &user, &mut alert, vd)?;
-                changed = true;
-            }
-        }
 
+            if changed {
+                alert.events.push(event);
+            }
+            Ok(changed)
+        });
+        let alert = match edited {
+            Ok(alert) => alert,
+            // Missing and inaccessible alerts are skipped, as a batch may contain stale IDs.
+            Err(ApiError::NotFound(_)) => continue,
+            Err(err) => return Err(err),
+        };
         if changed {
-            alert.events.push(event);
-            state.db().put_alert(&alert)?;
-            state
-                .events()
-                .publish_live(LiveEvent::AlertUpdated(Box::new(alert)));
+            if let ParsedBatchAction::Verdict(vd) = &parsed_action {
+                record_submission_vote(&state, &user, &alert.sid, vd)?;
+            }
             updated += 1;
         }
     }

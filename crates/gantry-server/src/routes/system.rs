@@ -667,6 +667,8 @@ pub async fn system_status(
             "uptime_secs": state.engine.uptime_secs(),
             "sandbox_mode": crate::seccomp::seccomp_mode_label(state.cdr_sandbox),
             "seccomp_supported": crate::seccomp::is_seccomp_supported(),
+            "fips_mode": gantry_store::is_fips_mode(),
+            "master_key_custody": gantry_store::master_key_custody_source(),
             "metrics": {
                 "active_submissions": active_submissions,
                 "external_queue_depth": external_queue_depth,

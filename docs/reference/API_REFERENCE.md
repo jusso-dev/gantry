@@ -5032,7 +5032,7 @@ Source: `crates/gantry-server/src/routes/transfers.rs`, with models in `crates/g
 | `mip_label_map` | object (string → string) | `{}` | Maps MIP label GUID or name to a PSPF/TLP level. |
 | `rms_encrypted_policy` | string | `"hold"` | The doc comment says `"hold"` or `"block"`. The value is not validated on PUT. |
 | `decryption_passwords` | string[] | `[]` | Passwords tried on encrypted ZIP/PDF files. Redacted for non-admins on list. |
-| `structured_schema_name` | string \| null | `null` | Structured-data schema name. |
+| `structured_schema_name` | string \| null | `null` | Not supported. A non-empty value is rejected with 400. |
 | `updated_at` | RFC 3339 datetime | now | Set by the server on PUT. |
 
 Preset values that differ from the serde defaults:
@@ -8436,7 +8436,7 @@ The MAIL and RCPT state is reset after every DATA outcome.
 From `process_and_relay_message`, `:442-763`.
 
 1. **Resolve policies.**
-   - The directional policy is looked up in the datastore by `GANTRY_SMTP_POLICY`. If that fails, the built-in of that name is used. If that fails too, the server **quietly falls back** to the built-in `external-exchange`.
+   - The directional policy is looked up in the datastore by `GANTRY_SMTP_POLICY`. If that fails, the built-in of that name is used. If that fails too, the message is deferred with `451`.
    - The Gatekeeper profile `email-gateway` is resolved the same way.
    - The CDR policy is `profile.cdr_policy_name` from the datastore, or else `CdrPolicy::default()` (`preset_default`).
    - The DLP policy is `profile.dlp_policy_name`, or else the default.
@@ -8887,7 +8887,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 - **SMTP attachment coverage.** The module doc (`smtp_gateway.rs:3-5`) says "every … MIME attachment" is inspected. Two gaps:
   - Only top-level parts with `filename=` or `name=` are inspected; nested multiparts are not descended into (`:539-565`).
   - Quoted-printable bodies are not decoded before inspection (`:424-429, 569-579`).
-- **SMTP policy fallback.** An unknown `GANTRY_SMTP_POLICY` (and an unknown Gatekeeper profile) quietly falls back to `external-exchange` / `email-gateway` (`smtp_gateway.rs:449-476`). ICAP instead refuses to start when its policy is unknown (`main.rs:289-304`). The help text at `config.rs:103` does not mention the fallback.
 - **SMTP metrics never exposed.** `SmtpGatewayMetrics` and `SmtpGatewayStatus` exist (`smtp_gateway.rs:71-114`), but nothing serves them through an API or `/metrics` (`main.rs:378`).
 - **8BITMIME not preserved.** `8BITMIME` is advertised (`smtp_gateway.rs:229`), but the multipart rebuild and the upstream relay go through `String::from_utf8_lossy` (`:541, 711, 912`). Non-UTF-8 8-bit content, and non-base64 binary attachments, can be changed.
 - **SIZE checked late.** `SIZE` is advertised (`smtp_gateway.rs:229`), but the `SIZE=` parameter on `MAIL FROM` is ignored. Oversize mail is only rejected (`552`) after the whole DATA phase has been received (`:294-309`).

@@ -245,6 +245,8 @@ where
                     Err(err) => {
                         warn!(error = %err, "ICAP accept error");
                         metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                        // Descriptor exhaustion fails instantly; do not spin on it.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
                 };
@@ -2036,6 +2038,11 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPar
     let Some(first_pos) = find_subslice(body, delim) else {
         return Err("missing opening multipart boundary".to_string());
     };
+    // Servers skip text before the first boundary and after the last. Refuse both, because a file
+    // hidden there would be accepted by the server without being inspected here.
+    if !body[..first_pos].iter().all(u8::is_ascii_whitespace) {
+        return Err("unexpected data before the first multipart boundary".to_string());
+    }
 
     let mut cursor = first_pos + delim.len();
     let mut parts = Vec::new();
@@ -2043,6 +2050,12 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPar
     loop {
         if cursor + 2 <= body.len() && &body[cursor..cursor + 2] == b"--" {
             // Reached closing `--boundary--`
+            if parts.is_empty() {
+                return Err("multipart upload contains no parts".to_string());
+            }
+            if !body[cursor + 2..].iter().all(u8::is_ascii_whitespace) {
+                return Err("unexpected data after the closing multipart boundary".to_string());
+            }
             return Ok(parts);
         }
 
@@ -2081,14 +2094,14 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPar
         let body_start = cursor + hdr_end + sep_len;
 
         // Locate next boundary (`\r\n--boundary` or `\n--boundary`)
-        let crlf_delim = format!("\r\n--{boundary}");
         let lf_delim = format!("\n--{boundary}");
         let after_hdrs = &body[body_start..];
         let (part_body_len, next_cursor) =
-            if let Some(p) = find_subslice(after_hdrs, crlf_delim.as_bytes()) {
-                (p, body_start + p + crlf_delim.len())
-            } else if let Some(p) = find_subslice(after_hdrs, lf_delim.as_bytes()) {
-                (p, body_start + p + lf_delim.len())
+            // Take the nearest boundary with either line ending. Looking for `\r\n` first would skip
+            // one written with `\n` and swallow the part behind it.
+            if let Some(p) = find_subslice(after_hdrs, lf_delim.as_bytes()) {
+                let has_cr = p > 0 && after_hdrs[p - 1] == b'\r';
+                (p - usize::from(has_cr), body_start + p + lf_delim.len())
             } else {
                 return Err("missing closing multipart boundary".to_string());
             };

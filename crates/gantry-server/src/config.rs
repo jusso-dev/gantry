@@ -103,6 +103,10 @@ pub struct ServerConfig {
     /// Directional policy applied by the native SMTP Email Gateway (default: `external-exchange`).
     #[arg(long, env = "GANTRY_SMTP_POLICY", default_value = "external-exchange")]
     pub smtp_policy: String,
+    /// Comma-separated recipient domains the SMTP gateway accepts mail for. When unset it relays
+    /// to any domain, so set it unless only trusted hosts can reach the listener.
+    #[arg(long, env = "GANTRY_SMTP_ALLOWED_DOMAINS")]
+    pub smtp_allowed_domains: Option<String>,
 
     /// Optional comma-separated list of allowed CORS origins (empty = same-origin only).
     #[arg(long, env = "GANTRY_CORS_ORIGINS")]

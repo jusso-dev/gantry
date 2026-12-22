@@ -1,3 +1,6 @@
+#[cfg(verus_only)]
+mod verus_specs;
+
 pub mod crypto;
 pub mod datastore;
 pub mod error;
@@ -11,7 +14,9 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use gantry_markings::ClassificationEngine;
 
-pub use crypto::{is_encrypted_blob, is_encrypted_string, AtRestCipher};
+pub use crypto::{
+    is_encrypted_blob, is_encrypted_string, is_fips_mode, master_key_custody_source, AtRestCipher,
+};
 pub use datastore::{
     all_schemas, compute_audit_entry_hash, hash_api_key, hash_password, redact_analysis_result,
     redact_list_sources, schema_for_index, search_fields_metadata, verify_password,
@@ -114,9 +119,19 @@ impl Storage {
 
     /// Delete expired database records and remove any expired file blobs from the filestore.
     pub async fn purge_expired(&self, now: DateTime<Utc>) -> StoreResult<ExpiryReport> {
-        let report = self.db.delete_expired(now)?;
-        for sha256 in &report.expired_file_sha256s {
-            let _ = self.filestore.delete(sha256).await;
+        let mut report = self.db.delete_expired(now)?;
+        let mut candidates = self.filestore.take_deferred_deletes();
+        candidates.extend(report.expired_file_sha256s.drain(..));
+        for sha256 in candidates {
+            // Something may have started using the blob since the query ran.
+            if self.db.is_blob_referenced(&sha256)? {
+                continue;
+            }
+            if self.filestore.delete_unless_recent(&sha256).await? {
+                report.expired_file_sha256s.push(sha256);
+            } else {
+                self.filestore.defer_delete(sha256);
+            }
         }
         Ok(report)
     }
@@ -968,6 +983,7 @@ mod tests {
             })
             .unwrap();
 
+        storage.filestore.forget_recent_puts();
         let report = storage.purge_expired(now).await.unwrap();
         assert_eq!(report.submissions, 1);
         assert_eq!(report.files, 1);
@@ -1410,5 +1426,21 @@ mod tests {
             .search_submissions("*", 0, 50, None, Some("TLP:RED"), Some(&markings))
             .unwrap();
         assert_eq!(red_res.total, 2);
+    }
+
+    #[tokio::test]
+    async fn housekeeping_leaves_a_blob_that_was_just_stored() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path(), ClassificationEngine::default()).unwrap();
+        let sha = sample_sha256('a');
+        // A blob is stored before the row that references it exists.
+        storage.filestore.put(&sha, b"in flight").await.unwrap();
+        storage.filestore.defer_delete(sha.clone());
+        storage.purge_expired(Utc::now()).await.unwrap();
+        assert!(storage.filestore.exists(&sha).await.unwrap());
+        // It is still collected later if nothing came to use it.
+        storage.filestore.forget_recent_puts();
+        storage.purge_expired(Utc::now()).await.unwrap();
+        assert!(!storage.filestore.exists(&sha).await.unwrap());
     }
 }

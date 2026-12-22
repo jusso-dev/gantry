@@ -828,6 +828,44 @@ export interface MdeSystemStatus {
   indicator_sinks_enabled: number;
 }
 
+export type AvEngineStatus = 'healthy' | 'configured' | 'unreachable' | 'unconfigured';
+
+export interface AvEngineSummaryItem {
+  id: string;
+  service_name: string;
+  display_name: string;
+  category: string;
+  mode: string;
+  configured: boolean;
+  reachable: boolean | null;
+  fail_closed: boolean;
+  status: AvEngineStatus;
+  detail: string;
+  env_hint: string;
+  testable: boolean;
+}
+
+export interface AvHealthResponse {
+  status: 'ok' | 'degraded_fail_closed' | string;
+  checked_at: string;
+  summary: {
+    total_engines: number;
+    configured_engines: number;
+    active_healthy_engines: number;
+    degraded_engines: number;
+  };
+  engines: AvEngineSummaryItem[];
+}
+
+export interface AvTestResponse {
+  engine: string;
+  configured: boolean;
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
 export type SinkKind =
   | 'cef_syslog'
   | 'sentinel_webhook'

@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Adversarial review fixes (December 2026).** Each was reproduced against a running server where possible, and the main ones have regression tests (`review_regressions.rs`, `review_regressions_e2e.rs`).
+  - **Scan pipeline:** a scan that failed, timed out or skipped content is now reported (`scan.failed_services`) and holds the file instead of counting as clean. Inline scans no longer skip archive members whose parent was cached. The Extract service unpacks 7z, bzip2, xz and zstd. Antivirus verdicts are never cached.
+  - **Transfers:** a blocked file that arrived encrypted can no longer be approved and downloaded raw. Receipt bundles and diode packages apply the same release checks as downloads. Diode ingest scans the payload, keeps held payloads and does not use up a sequence number on a bad request.
+  - **Connectors:** remote files are deleted only after a durable local write. Objects with equal names no longer overwrite each other. Failed pushes are reported as `delivery_failed` and retried. Files approved later are delivered. Each automatic release is recorded.
+  - **SMTP gateway:** every MIME part is inspected at any depth. Bare line feeds, unparseable messages and mail with no configured upstream are refused. New `GANTRY_SMTP_ALLOWED_DOMAINS`.
+  - **CDR:** closed bypasses in HTML, RTF, CSV, EML, MSG, ICS, Markdown, legacy Office and single-file Office XML, and fixed damage to accented CSVs, grayscale and CMYK scans in PDFs, non-ASCII TAR members, empty archive members, long JSON numbers and XML spacing. Multi-page TIFFs are refused rather than cut to one page.
+  - **Threat-intel export:** `OFFICIAL: Sensitive` is exported to STIX and MISP as `TLP:AMBER`, and `OFFICIAL` as `TLP:GREEN`, not `TLP:CLEAR`. Caveats raise the marking to at least `TLP:AMBER+STRICT`, and an unrecognised classification is marked `TLP:RED`.
+  - **Threat-intel import:** an item is stored at the strictest marking it carries, including MISP event tags, TLP 2.0 STIX definitions and PSPF names. One that cannot be read is stored as `TLP:RED` and counted in the sync result, not stored at the lowest level.
+  - **Accounts and server:** the last active administrator cannot be removed, a deleted `admin` is not recreated while another administrator exists, and one silent TLS client no longer blocks new HTTPS connections.
+
+### Changed
+- ClamAV on a private network address now scans restricted files too. Public addresses are still refused them.
+- `structured_schema_name` on transfer policies is rejected, because nothing ever enforced it.
+- `docker-compose.yml` requires `GANTRY_ADMIN_PASSWORD`. Volumes made by images that ran as UID 10001 need `chown -R 65532:65532`.
+- `--smtp-bind` requires `--smtp-upstream`, and `--tls-client-ca` requires a certificate and key.
+
 ### Changed
 - Relicensed the repository from MIT to the **Apache License 2.0** (`LICENSE`, `NOTICE`, workspace `Cargo.toml` manifests, `frontend/package.json`, OpenAPI 3.1.0 specification, `Dockerfile` OCI labels, and documentation).
 

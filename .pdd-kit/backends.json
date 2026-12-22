@@ -1,0 +1,11 @@
+{
+  "languages": {
+    "rust": "verus"
+  },
+  "units": {
+    "crates/gantry-markings/": "verus",
+    "crates/gantry-models/": "verus",
+    "crates/gantry-store/": "verus",
+    "crates/gantry-core/": "verus"
+  }
+}

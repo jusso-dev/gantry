@@ -10,8 +10,9 @@ use gantry_markings::ClassificationEngine;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
 use gantry_server::{
     build_router, cdr_sandbox, load_http_tls_acceptor, load_icap_tls_acceptor, run_healthcheck,
-    seccomp, serve_icap_with_tls, serve_smtp_gateway, AppState, IcapMetrics, IcapRuntimeConfig,
-    RustlsTcpListener, ServerConfig, SmtpGatewayConfig, SmtpGatewayMetrics, TlsPeerAddr,
+    seccomp, serve_icap_with_tls, serve_smtp_gateway_with_engine, AppState, IcapMetrics,
+    IcapRuntimeConfig, RustlsTcpListener, ServerConfig, SmtpGatewayConfig, SmtpGatewayMetrics,
+    TlsPeerAddr,
 };
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
 use gantry_services::{
@@ -163,12 +164,20 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         .context("failed to verify classification preset compatibility with datastore")?;
 
     let is_loopback_bind = bind_addr_is_loopback(&cfg.bind);
-    if storage
+    let admin_missing = storage
         .db
         .get_user("admin")
         .context("failed to check administrator account")?
-        .is_none()
-    {
+        .is_none();
+    // Someone deleted `admin` on purpose if another administrator remains. Recreating it would
+    // bring back an account with a known name and the bootstrap password.
+    let other_admin_active = storage
+        .db
+        .list_users()
+        .context("failed to list administrator accounts")?
+        .iter()
+        .any(|u| u.is_admin && u.is_active);
+    if admin_missing && !other_admin_active {
         let configured_pw = cfg
             .admin_password
             .as_deref()
@@ -371,23 +380,56 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let smtp_upstream = cfg
+            .smtp_upstream
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if smtp_upstream.is_none() {
+            anyhow::bail!(
+                "--smtp-bind requires --smtp-upstream; without it accepted mail could not be delivered"
+            );
+        }
+        let smtp_policy_exists = storage_for_smtp
+            .db
+            .get_directional_policy(&cfg.smtp_policy)?
+            .is_some()
+            || gantry_models::DirectionalPolicy::builtins()
+                .iter()
+                .any(|p| p.name == cfg.smtp_policy);
+        if !smtp_policy_exists {
+            warn!(
+                policy = %cfg.smtp_policy,
+                "configured --smtp-policy does not exist yet; the SMTP gateway defers all mail (451) until it is created"
+            );
+        }
+        let allowed_recipient_domains: Vec<String> = cfg
+            .smtp_allowed_domains
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(|d| d.trim().trim_start_matches('@').to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+        if allowed_recipient_domains.is_empty() && !bind_addr_is_loopback(smtp_bind) {
+            warn!(
+                "SMTP gateway will relay to ANY recipient domain; set GANTRY_SMTP_ALLOWED_DOMAINS unless only trusted hosts can reach it"
+            );
+        }
         let smtp_listener = TcpListener::bind(smtp_bind)
             .await
             .with_context(|| format!("failed to bind SMTP Email Gateway on {smtp_bind}"))?;
         let mut smtp_shutdown_rx = shutdown_tx.subscribe();
         let smtp_metrics = Arc::new(SmtpGatewayMetrics::new());
         let smtp_cfg = SmtpGatewayConfig {
-            upstream: cfg
-                .smtp_upstream
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            upstream: smtp_upstream.map(str::to_string),
             directional_policy: cfg.smtp_policy.clone(),
             gatekeeper_profile: "email-gateway".to_string(),
             target_classification: String::new(),
             cdr_sandbox: cfg.cdr_sandbox,
+            allowed_recipient_domains,
         };
+        let smtp_engine = engine.clone();
         Some(tokio::spawn(async move {
             let shutdown_fut = async move {
                 while !*smtp_shutdown_rx.borrow() {
@@ -396,9 +438,10 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     }
                 }
             };
-            if let Err(err) = serve_smtp_gateway(
+            if let Err(err) = serve_smtp_gateway_with_engine(
                 smtp_listener,
                 storage_for_smtp,
+                Some(smtp_engine),
                 smtp_metrics,
                 smtp_cfg,
                 shutdown_fut,
@@ -429,6 +472,11 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         ),
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!("Both --tls-cert and --tls-key must be provided together");
+        }
+        (None, None) if cfg.tls_client_ca.is_some() => {
+            anyhow::bail!(
+                "--tls-client-ca requires --tls-cert and --tls-key; without them mTLS would be silently off"
+            );
         }
         (None, None) => None,
     };

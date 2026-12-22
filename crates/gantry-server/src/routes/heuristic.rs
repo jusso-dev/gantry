@@ -56,6 +56,10 @@ pub async fn get_heuristic(
         .db()
         .get_heuristic(&id)?
         .ok_or_else(|| ApiError::NotFound(format!("Heuristic '{id}' not found")))?;
-    state.ensure_accessible(&user, &heur.classification)?;
+    state.ensure_accessible_or_not_found(
+        &user,
+        &heur.classification,
+        &format!("Heuristic '{id}'"),
+    )?;
     ok(heur)
 }

@@ -207,6 +207,11 @@ async fn resolve_validated_icap_addr(ep: &IcapAvEndpoint) -> anyhow::Result<(Soc
 }
 
 async fn read_icap_header_block(stream: &mut TcpStream) -> anyhow::Result<String> {
+    Ok(read_icap_header_and_rest(stream).await?.0)
+}
+
+/// Read the ICAP header block, plus whatever arrived after it.
+async fn read_icap_header_and_rest(stream: &mut TcpStream) -> anyhow::Result<(String, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     loop {
@@ -220,13 +225,36 @@ async fn read_icap_header_block(stream: &mut TcpStream) -> anyhow::Result<String
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let header_bytes = &buf[..pos];
-            return Ok(String::from_utf8_lossy(header_bytes).into_owned());
+            return Ok((
+                String::from_utf8_lossy(header_bytes).into_owned(),
+                buf[pos + 4..].to_vec(),
+            ));
         }
     }
     if buf.is_empty() {
         bail!("ICAP server closed connection with empty response");
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    // A cut-off header may be missing the very line that reports an infection.
+    bail!("ICAP server closed the connection before the response header was complete");
+}
+
+/// Status of the HTTP response an ICAP server returned in place of the file. Appliances that send
+/// no threat header still say "blocked" by swapping in a 403 page.
+async fn read_encapsulated_status(stream: &mut TcpStream, mut buf: Vec<u8>) -> Option<u16> {
+    let mut tmp = [0u8; 512];
+    while !buf.contains(&b'\n') && buf.len() < 1024 {
+        match stream.read(&mut tmp).await {
+            Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+            _ => break,
+        }
+    }
+    let line_end = buf.iter().position(|&b| b == b'\n')?;
+    let line = String::from_utf8_lossy(&buf[..line_end]);
+    let mut words = line.split_whitespace();
+    if !words.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    words.next()?.parse().ok()
 }
 
 fn parse_icap_headers(raw: &str) -> (u16, String, Vec<(String, String)>) {
@@ -494,9 +522,10 @@ pub async fn scan_icap_av_endpoint(
     .await
     .map_err(|_| anyhow!("ICAP RESPMOD write timed out for '{}'", ep.raw_uri))??;
 
-    let raw_resp_hdr = tokio::time::timeout(ICAP_IO_TIMEOUT, read_icap_header_block(&mut stream))
-        .await
-        .map_err(|_| anyhow!("ICAP RESPMOD read timed out for '{}'", ep.raw_uri))??;
+    let (raw_resp_hdr, after_header) =
+        tokio::time::timeout(ICAP_IO_TIMEOUT, read_icap_header_and_rest(&mut stream))
+            .await
+            .map_err(|_| anyhow!("ICAP RESPMOD read timed out for '{}'", ep.raw_uri))??;
 
     let latency_ms = started.elapsed().as_millis() as u64;
     let (code, status_line, headers) = parse_icap_headers(&raw_resp_hdr);
@@ -513,8 +542,33 @@ pub async fn scan_icap_av_endpoint(
     match code {
         204 => Ok(IcapAvScanOutcome::Clean { istag, latency_ms }),
         200 => {
-            // 200 OK without X-Infection-Found / X-Virus-ID / X-Violations-Found means clean modified/passed response
-            Ok(IcapAvScanOutcome::Clean { istag, latency_ms })
+            // No threat header: either the file passed, or the reply carries a block page.
+            let has_http_reply = get_header(&headers, "encapsulated")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("res-hdr"));
+            if !has_http_reply {
+                return Ok(IcapAvScanOutcome::Clean { istag, latency_ms });
+            }
+            let status = tokio::time::timeout(
+                ICAP_IO_TIMEOUT,
+                read_encapsulated_status(&mut stream, after_header),
+            )
+            .await
+            .ok()
+            .flatten();
+            match status {
+                Some(s) if (200..300).contains(&s) => {
+                    Ok(IcapAvScanOutcome::Clean { istag, latency_ms })
+                }
+                Some(s) => Ok(IcapAvScanOutcome::Infected {
+                    threat: format!("ICAP-Block-Page-{s}"),
+                    istag,
+                    latency_ms,
+                }),
+                None => bail!(
+                    "ICAP AV endpoint '{}' returned 200 without a readable encapsulated response",
+                    ep.raw_uri
+                ),
+            }
         }
         403 => Ok(IcapAvScanOutcome::Infected {
             threat: format!("ICAP-Blocked-403 ({status_line})"),
@@ -555,7 +609,7 @@ impl GantryService for IcapMultiAvService {
             ".*",
             Some("empty"),
             45,
-            false,
+            true,
             vec![
                 param_def("endpoints", ServiceParamType::Str, serde_json::json!("")),
                 param_def(
@@ -612,10 +666,15 @@ impl GantryService for IcapMultiAvService {
         }
 
         let mut rb = ResultBuilder::new();
-        let svc_params = req.service_params.get(SERVICE_NAME);
+        // The dispatcher passes this service's settings as a flat map.
+        let nested = req.service_params.get(SERVICE_NAME);
+        let setting = |key: &str| {
+            nested
+                .and_then(|m| m.get(key))
+                .or_else(|| req.service_params.get(key))
+        };
 
-        let endpoints_raw = svc_params
-            .and_then(|m| m.get("endpoints"))
+        let endpoints_raw = setting("endpoints")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -631,16 +690,17 @@ impl GantryService for IcapMultiAvService {
             return Ok(ServiceOutput::default());
         };
 
-        let fail_closed = svc_params
-            .and_then(|m| m.get("fail_closed"))
+        // The flat map always holds the declared defaults, so an unchanged default must not hide
+        // the environment variable.
+        let fail_closed = setting("fail_closed")
             .and_then(|v| v.as_bool())
-            .or_else(|| env_bool("GANTRY_ICAP_AV_FAIL_CLOSED"))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || env_bool("GANTRY_ICAP_AV_FAIL_CLOSED").unwrap_or(false);
 
-        let min_consensus = svc_params
-            .and_then(|m| m.get("min_consensus"))
+        let min_consensus = setting("min_consensus")
             .and_then(|v| v.as_u64())
             .map(|v| v as u32)
+            .filter(|&v| v > 1)
             .or_else(|| {
                 std::env::var("GANTRY_ICAP_AV_MIN_CONSENSUS")
                     .ok()
@@ -754,7 +814,7 @@ impl GantryService for IcapMultiAvService {
                 sec = sec.tag("av.virus_name", threat);
             }
             rb.add_section(sec);
-        } else if infected_count > 0 {
+        } else if infected_count > 0 && !(fail_closed && !errors.is_empty()) {
             let summary = infected
                 .iter()
                 .map(|(e, t, _)| format!("{e}:{t}"))

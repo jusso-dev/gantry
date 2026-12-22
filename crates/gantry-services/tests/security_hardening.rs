@@ -241,8 +241,8 @@ async fn ssrf_redirects_disabled_response_capped_tlp_and_metadata_blocked() {
     let md_file = MetaDefenderService::with_config("k", "file:///etc/passwd");
     assert!(md_file.execute(&req_clear).await.is_err());
 
-    // 1e. TLP:A+S, TLP:R, and unparseable classification block remote ClamAV (non-loopback)
-    let remote_clam = ClamAvService::with_addr("10.255.255.1:3310");
+    // 1e. TLP:A+S, TLP:R, and unparseable classification block ClamAV outside the private network
+    let remote_clam = ClamAvService::with_addr("9.9.9.9:3310");
     for cls in [
         "TLP:AMBER+STRICT",
         "TLP:A+S",

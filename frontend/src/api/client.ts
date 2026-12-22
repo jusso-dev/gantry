@@ -8,6 +8,8 @@ import type {
   AnalysisResult,
   ApiEnvelope,
   AuditLogEntry,
+  AvHealthResponse,
+  AvTestResponse,
   CdrCatalogueEntry,
   CdrPolicy,
   CdrProtectResponse,
@@ -462,6 +464,12 @@ export const systemApi = {
   status: () => apiRequest<SystemStatusResponse>('/api/v4/system/status/'),
   icap: () => apiRequest<IcapStatus>('/api/v4/system/icap/'),
   mde: () => apiRequest<MdeSystemStatus>('/api/v4/system/mde/'),
+  avHealth: () => apiRequest<AvHealthResponse>('/api/v4/av/health'),
+  avTest: (engine: string) =>
+    apiRequest<AvTestResponse>('/api/v4/av/test', {
+      method: 'POST',
+      body: { engine },
+    }),
   classification: () => apiRequest<Record<string, unknown>>('/api/v4/system/classification/'),
   configuration: () => apiRequest<Record<string, unknown>>('/api/v4/help/configuration/'),
   sinks: () => apiRequest<SinkStatus[]>('/api/v4/system/sinks/'),

@@ -87,6 +87,7 @@ pub fn api_router() -> Router<AppState> {
             get(gatekeeper::metadefender_status),
         )
         .route("/api/v4/av/health", get(gatekeeper::av_health))
+        .route("/api/v4/av/test", post(gatekeeper::av_test))
         .route("/api/v4/intel/ioc", post(gatekeeper::lookup_ioc))
         // Threat Intelligence Platforms (OpenCTI, MISP, TAXII 2.1 / STIX 2.1)
         .route(

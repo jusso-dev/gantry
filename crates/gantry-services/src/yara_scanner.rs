@@ -795,7 +795,7 @@ impl CompiledYaraRuleset {
                 string_order: &compiled.string_order,
                 matches: &match_map,
             };
-            match eval.parse_or() {
+            match eval.parse_condition() {
                 Ok(val) if val.as_bool() => {
                     let mut flat = Vec::new();
                     for (id, hits) in match_map {
@@ -1988,6 +1988,7 @@ enum CondTok {
     StringWild(String),   // $prefix*
     StringCount(String),  // #a
     StringOffset(String), // @a
+    DotDot,               // range separator
     Ident(String),        // uint16, uint32, etc.
 }
 
@@ -2020,6 +2021,10 @@ fn tokenize_condition(cond: &str) -> Result<Vec<CondTok>, String> {
             b',' => {
                 toks.push(CondTok::Comma);
                 i += 1;
+            }
+            b'.' if i + 1 < len && bytes[i + 1] == b'.' => {
+                toks.push(CondTok::DotDot);
+                i += 2;
             }
             b'=' if i + 1 < len && bytes[i + 1] == b'=' => {
                 toks.push(CondTok::Eq);
@@ -2211,6 +2216,47 @@ impl<'a> CondEval<'a> {
         Ok(())
     }
 
+    /// Evaluate the whole condition. Stopping early would silently drop the rest of the rule:
+    /// `$mz at 0 and $evil` would become just `$mz`.
+    fn parse_condition(&mut self) -> Result<EvalVal, String> {
+        let val = self.parse_or()?;
+        match self.peek() {
+            None => Ok(val),
+            Some(tok) => Err(format!("unsupported syntax at {tok:?} in condition")),
+        }
+    }
+
+    /// Handle `at <offset>` and `in (<from>..<to>)` after a string.
+    fn parse_string_position(&mut self, id: &str) -> Result<Option<bool>, String> {
+        let word = match self.peek() {
+            Some(CondTok::Ident(w)) if w == "at" || w == "in" => w.as_str(),
+            _ => return Ok(None),
+        };
+        self.next();
+        let (from, to) = if word == "at" {
+            let at = self.parse_primary()?.as_int();
+            (at, at)
+        } else {
+            if !matches!(self.next(), Some(CondTok::LParen)) {
+                return Err("expected '(' after 'in'".to_string());
+            }
+            let from = self.parse_primary()?.as_int();
+            if !matches!(self.next(), Some(CondTok::DotDot)) {
+                return Err("expected '..' in range".to_string());
+            }
+            let to = self.parse_primary()?.as_int();
+            if !matches!(self.next(), Some(CondTok::RParen)) {
+                return Err("expected ')' after range".to_string());
+            }
+            (from, to)
+        };
+        let hit = self
+            .matches
+            .get(id)
+            .is_some_and(|v| v.iter().any(|m| (from..=to).contains(&(m.offset() as i64))));
+        Ok(Some(hit))
+    }
+
     fn parse_or(&mut self) -> Result<EvalVal, String> {
         self.enter_depth()?;
         let res = (|| {
@@ -2364,6 +2410,9 @@ impl<'a> CondEval<'a> {
             CondTok::False => Ok(EvalVal::Bool(false)),
             CondTok::Filesize => Ok(EvalVal::Int(self.original_file_len as i64)),
             CondTok::StringRef(id) => {
+                if let Some(hit) = self.parse_string_position(id)? {
+                    return Ok(EvalVal::Bool(hit));
+                }
                 let hit = self
                     .matches
                     .get(id.as_str())
@@ -2432,6 +2481,26 @@ impl<'a> CondEval<'a> {
     }
 }
 
+/// Check that this engine can evaluate the rule's condition, so an unsupported rule is refused when
+/// it is added rather than failing quietly on every scan.
+pub fn check_rule_condition(rule: &YaraRule) -> Result<(), String> {
+    let toks = tokenize_condition(&rule.condition)?;
+    let order: Vec<String> = rule.strings.iter().map(|d| d.id.clone()).collect();
+    let no_matches = BTreeMap::new();
+    let mut eval = CondEval {
+        toks: &toks,
+        pos: 0,
+        depth: 0,
+        data: &[],
+        original_file_len: 0,
+        string_order: &order,
+        matches: &no_matches,
+    };
+    eval.parse_condition()
+        .map(|_| ())
+        .map_err(|e| format!("rule '{}': {e}", rule.name))
+}
+
 /// Evaluate a single parsed `YaraRule` against `data`, returning `Some(RuleMatch)` if matched.
 pub fn evaluate_rule(rule: &YaraRule, data: &[u8]) -> Result<Option<RuleMatch>, String> {
     let scan_data = if data.len() > MAX_YARA_SCAN_BYTES {
@@ -2464,7 +2533,7 @@ pub fn evaluate_rule(rule: &YaraRule, data: &[u8]) -> Result<Option<RuleMatch>, 
         string_order: &order,
         matches: &match_map,
     };
-    let result = eval.parse_or()?.as_bool();
+    let result = eval.parse_condition()?.as_bool();
     if result {
         let mut flat = Vec::new();
         for (id, hits) in match_map {
@@ -3602,6 +3671,32 @@ rule Wide_Odd_Offset {
         assert!(compiled.scan(b"needle_0").is_empty());
         // 2 unique strings match -> fires!
         assert_eq!(compiled.scan(b"needle_0 needle_1").len(), 1);
+    }
+
+    #[test]
+    fn whole_condition_is_evaluated_and_unsupported_syntax_is_refused() {
+        let rule = |cond: &str| {
+            parse_yara_rules(&format!(
+                "rule r {{ strings: $mz = \"MZ\" $evil = \"evil\" condition: {cond} }}"
+            ))
+            .unwrap()
+            .remove(0)
+        };
+        let hit = |cond: &str, data: &[u8]| evaluate_rule(&rule(cond), data).unwrap().is_some();
+        // Used to evaluate as just `$mz`.
+        assert!(!hit("$mz at 0 and $evil", b"MZ plain"));
+        assert!(hit("$mz at 0 and $evil", b"MZ evil"));
+        assert!(!hit("$mz at 0", b"xxMZ"));
+        assert!(hit("$evil in (2..10)", b"MZ evil"));
+        assert!(!hit("($evil in (0..2))", b"MZ evil"));
+        assert!(check_rule_condition(&rule("$mz at 0 and #evil > 1")).is_ok());
+        for bad in [
+            "$mz and pe.is_pe",
+            "for any i in (1..2) : ( $mz )",
+            "$mz $evil",
+        ] {
+            assert!(check_rule_condition(&rule(bad)).is_err(), "{bad}");
+        }
     }
 
     fn pdf_js_rule(body: &str) -> YaraRule {

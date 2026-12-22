@@ -466,7 +466,7 @@ impl GantryService for MetaDefenderCoreService {
             ".*",
             Some("empty"),
             45,
-            false,
+            true,
             vec![
                 param_def("rule", ServiceParamType::Str, serde_json::json!("")),
                 param_def("min_consensus", ServiceParamType::Int, serde_json::json!(1)),
@@ -762,6 +762,26 @@ impl GantryService for MetaDefenderCoreService {
 
         if detected_count == 0 && !hits.is_empty() {
             detected_count = hits.len() as u64;
+        }
+
+        // 0 is "no threat found" and 7 "skipped, allowlisted". Every other result with no detection
+        // (failed, not scanned, unknown, archive limits exceeded) means there is no verdict.
+        let overall = scan_results
+            .get("scan_all_result_i")
+            .and_then(Value::as_i64);
+        if detected_count == 0 && matches!(overall, Some(1 | 2 | 4 | 6 | 8)) {
+            detected_count = 1;
+        }
+        if detected_count == 0 && (total_avs == 0 || !matches!(overall, None | Some(0 | 7))) {
+            let label = scan_results
+                .get("scan_all_result_a")
+                .and_then(Value::as_str)
+                .unwrap_or("no engine results");
+            let reason = format!("scan gave no verdict: {label} ({total_avs} engines)");
+            if fail_closed {
+                return Ok(fail_closed_output(&base_url, &reason));
+            }
+            return Err(anyhow::anyhow!("MetaDefender Core {reason}"));
         }
 
         let mut out = ResultBuilder::new();

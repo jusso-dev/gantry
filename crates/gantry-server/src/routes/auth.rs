@@ -34,7 +34,15 @@ impl<S: Send + Sync> FromRequestParts<S> for MaybePeerIp {
         let ip = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip());
+            .map(|ci| ci.0.ip())
+            // The native TLS listener records the peer under its own type. Without this every
+            // HTTPS client shares one login rate-limit bucket.
+            .or_else(|| {
+                parts
+                    .extensions
+                    .get::<ConnectInfo<crate::TlsPeerAddr>>()
+                    .map(|ci| ci.0 .0.ip())
+            });
         Ok(MaybePeerIp(ip))
     }
 }
@@ -443,6 +451,17 @@ pub async fn create_apikey(
             if !caller.allows_acl(req_acl) {
                 return Err(ApiError::Forbidden(format!(
                     "API key lacks required '{req_acl}' ACL to mint a key with that permission"
+                )));
+            }
+        }
+    }
+
+    // Creating a key replaces one with the same name, so it needs the same authority as revoking it.
+    if caller.is_api_key() {
+        if let Some(existing) = caller.user.api_keys.get(name) {
+            if existing.acl.iter().any(|a| !caller.allows_acl(a)) {
+                return Err(ApiError::Conflict(format!(
+                    "An API key named '{name}' with broader permissions already exists"
                 )));
             }
         }

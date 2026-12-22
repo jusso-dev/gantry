@@ -37,7 +37,8 @@ pub use icap::{
     IcapStatus, IcapTlsConfig,
 };
 pub use smtp_gateway::{
-    serve_smtp_gateway, SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus,
+    serve_smtp_gateway, serve_smtp_gateway_with_engine, SmtpGatewayConfig, SmtpGatewayMetrics,
+    SmtpGatewayStatus,
 };
 pub use state::{AppState, IcapRuntimeConfig};
 pub use tls::{load_http_tls_acceptor, run_healthcheck, RustlsTcpListener, TlsPeerAddr};

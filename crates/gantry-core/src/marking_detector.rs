@@ -307,6 +307,22 @@ pub fn inspect_file_markings_and_keywords(
     }
     report.detected_caveats = found_caveats.into_iter().collect();
 
+    // A releasability caveat narrows who may receive the file even when the level is unchanged,
+    // so one that the submitter did not declare is an under-declared marking.
+    if policy.enforce_content_marking_match {
+        let declared_upper = declared_classification.to_ascii_uppercase();
+        for cav in ["AUSTEO", "AGAO", "REL TO", "EYES ONLY"] {
+            let declared = declared_upper.contains(cav)
+                || (cav == "REL TO" && declared_upper.contains("//REL"));
+            if !declared && report.detected_caveats.iter().any(|c| c == cav) {
+                report.exceeds_declared_classification = true;
+                report.hold_reasons.push(format!(
+                    "Embedded releasability caveat '{cav}' is missing from declared classification '{declared_classification}'"
+                ));
+            }
+        }
+    }
+
     let mut seen_kw = BTreeSet::new();
     report
         .dirty_word_hits
@@ -359,11 +375,13 @@ fn extract_any_file(
         if depth == 0 {
             *format_out = "eml".to_string();
         }
+        warn_if_text_truncated(bytes, filename, warnings);
         extract_eml_segments(bytes, segments);
     } else {
         if depth == 0 {
             *format_out = "text".to_string();
         }
+        warn_if_text_truncated(bytes, filename, warnings);
         let text = decode_text_utf8_or_utf16(&bytes[..bytes.len().min(MAX_EXTRACTED_TEXT_BYTES)]);
         if !text.trim().is_empty() {
             segments.push(ExtractedSegment {
@@ -376,6 +394,35 @@ fn extract_any_file(
             });
         }
     }
+}
+
+fn warn_if_text_truncated(bytes: &[u8], filename: &str, warnings: &mut Vec<String>) {
+    if bytes.len() > MAX_EXTRACTED_TEXT_BYTES {
+        warnings.push(format!(
+            "'{filename}' exceeded text extraction cap ({MAX_EXTRACTED_TEXT_BYTES} bytes); held for review"
+        ));
+    }
+}
+
+/// OOXML parts that never carry document text. Everything else under `word/`, `xl/` and `ppt/`
+/// is inspected, because the main part can have any name (`word/document2.xml`).
+fn is_ooxml_formatting_part(lower: &str) -> bool {
+    let leaf = lower.rsplit('/').next().unwrap_or(lower);
+    lower.contains("/theme/")
+        || lower.contains("/_rels/")
+        || matches!(
+            leaf,
+            "styles.xml"
+                | "stylewitheffects.xml"
+                | "settings.xml"
+                | "websettings.xml"
+                | "fonttable.xml"
+                | "numbering.xml"
+                | "calcchain.xml"
+                | "tablestyles.xml"
+                | "presprops.xml"
+                | "viewprops.xml"
+        )
 }
 
 fn decode_text_utf8_or_utf16(bytes: &[u8]) -> String {
@@ -790,18 +837,11 @@ fn extract_zip_or_office_container(
                     || lower == "docprops/custom.xml"
                     || lower == "docprops/app.xml"
                     || lower == "docmetadata/labelinfo.xml"
-                    || lower == "word/document.xml"
-                    || lower == "word/footnotes.xml"
-                    || lower == "word/endnotes.xml"
-                    || lower == "word/comments.xml"
-                    || (lower.starts_with("word/header") && lower.ends_with(".xml"))
-                    || (lower.starts_with("word/footer") && lower.ends_with(".xml"))
-                    || lower == "xl/sharedstrings.xml"
-                    || (lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml"))
-                    || (lower.starts_with("ppt/slides/slide") && lower.ends_with(".xml"))
-                    || (lower.starts_with("ppt/slidemasters/") && lower.ends_with(".xml"))
-                    || (lower.starts_with("ppt/slidelayouts/") && lower.ends_with(".xml"))
-                    || (lower.starts_with("ppt/notesslides/") && lower.ends_with(".xml"))
+                    || (["word/", "xl/", "ppt/"]
+                        .iter()
+                        .any(|d| lower.starts_with(d))
+                        && lower.ends_with(".xml")
+                        && !is_ooxml_formatting_part(&lower))
             };
             if !interesting {
                 continue;
@@ -1308,7 +1348,8 @@ fn contains_word_token(haystack: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = idx + 1;
+        // Step over one whole character: `idx + 1` can land inside a multi-byte one and panic.
+        start = idx + needle.chars().next().map_or(1, char::len_utf8);
     }
     false
 }

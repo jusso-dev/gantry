@@ -7,7 +7,13 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Enables AWS-LC FIPS 140-3 validated cryptographic module for Defence/FedRAMP builds.
+fips = ["aws-lc-rs/fips"]
+
 [dependencies]
+vstd = "=0.0.0-2026-11-29-0413"
 gantry-models = { workspace = true }
 gantry-markings = { workspace = true }
 
@@ -32,3 +38,9 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(pdd_refute, values(any()))'] }

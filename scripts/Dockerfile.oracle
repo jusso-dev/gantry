@@ -1,0 +1,18 @@
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        python3-pil \
+        qpdf \
+        poppler-utils \
+        libimage-exiftool-perl \
+        libxml2-utils \
+    && pip3 install --no-cache-dir --break-system-packages oletools \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /oracle
+COPY scripts/cdr-external-oracle.py /oracle/cdr-external-oracle.py
+
+ENTRYPOINT ["python3", "/oracle/cdr-external-oracle.py"]

@@ -21,6 +21,10 @@ use std::sync::Arc;
 
 use gantry_models::Signature;
 
+/// `temp_data` key a service sets when it could not look at all of its input. The dispatcher records
+/// it as an error, so the scan is reported as incomplete rather than clean.
+pub const SCAN_INCOMPLETE_KEY: &str = "scan_incomplete";
+
 pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
     apply_image_watermark, apply_pdf_watermark, disarm_bytes, protect_bytes, CdrReport,
@@ -45,9 +49,10 @@ pub use icap_av::{
     IcapAvScanOutcome, IcapMultiAvService,
 };
 pub use mde::{
-    check_mde_local_health, mde_cloud_status, parse_mdatp_health_json, parse_mdatp_scan_output,
-    scan_bytes_mde_local, MdeCloudStatus, MdeLocalHealth, MdeLocalScanOutcome,
-    MicrosoftDefenderCloudService, MicrosoftDefenderService,
+    check_mde_local_health, mde_cloud_status, mde_local_fail_closed, parse_mdatp_health_json,
+    parse_mdatp_scan_output, scan_bytes_mde_local, test_mde_cloud_connection, MdeCloudStatus,
+    MdeCloudTestResult, MdeLocalHealth, MdeLocalScanOutcome, MicrosoftDefenderCloudService,
+    MicrosoftDefenderService,
 };
 pub use metadefender_core::{
     check_metadefender_core_health, MetaDefenderCoreEngineHit, MetaDefenderCoreEngineInfo,
@@ -74,14 +79,14 @@ pub use tip::{
     build_stix_bundle_for_alert, build_stix_bundle_for_submission, build_tip_http_client,
     lookup_tip_ioc, parse_misp_attributes_response, parse_stix_bundle_to_badlist,
     parse_stix_pattern_to_badlist, push_submission_to_tip, sync_tip_connector, test_tip_connector,
-    TipConnectorConfig, TipConnectorPublic, TipKind, TipPushResult, TipSyncBatch, TipSyncSummary,
-    TipTestResult, STIX_TLP_AMBER_ID, STIX_TLP_AMBER_STRICT_ID, STIX_TLP_CLEAR_ID,
-    STIX_TLP_GREEN_ID, STIX_TLP_RED_ID,
+    tlp_label_for_classification, TipConnectorConfig, TipConnectorPublic, TipKind, TipPushResult,
+    TipSyncBatch, TipSyncSummary, TipTestResult, STIX_TLP_AMBER_ID, STIX_TLP_AMBER_STRICT_ID,
+    STIX_TLP_CLEAR_ID, STIX_TLP_GREEN_ID, STIX_TLP_RED_ID,
 };
 pub use yara_scanner::{
-    compute_signatures_fingerprint, default_signatures, evaluate_rule, parse_yara_rules,
-    superseded_builtin_signature_bodies, CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule,
-    YaraScannerService,
+    check_rule_condition, compute_signatures_fingerprint, default_signatures, evaluate_rule,
+    parse_yara_rules, superseded_builtin_signature_bodies, CompiledYaraRuleset, RuleMatch,
+    StringMatch, YaraRule, YaraScannerService,
 };
 
 /// Instantiate all 17 built-in pure-Rust Gantry analysis services in pipeline stage order.

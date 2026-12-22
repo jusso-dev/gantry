@@ -4,9 +4,449 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use vstd::prelude::*;
 
 use crate::common::default_classification;
 use crate::user::User;
+
+verus! {
+
+/// Maximum supported distinct human approvals required for N-of-M quorum release.
+pub const MAX_REQUIRED_APPROVALS: u32 = 10;
+
+/// Lowercase a single ASCII byte (`'A'..='Z'` -> `'a'..='z'`), leaving all other bytes unchanged.
+pub open spec fn ascii_lower_spec(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        (b + 32u8) as u8
+    } else {
+        b
+    }
+}
+
+/// Formal specification of ASCII case-insensitive equality over two byte sequences.
+pub open spec fn ascii_eq_ignore_case_spec(a: Seq<u8>, b: Seq<u8>) -> bool {
+    a.len() == b.len()
+        && forall|i: int|
+            0 <= i < a.len() ==> ascii_lower_spec(#[trigger] a[i]) == ascii_lower_spec(b[i])
+}
+
+/// Formal specification of Separation of Duties (SoD) over trimmed identity byte slices:
+/// both submitter and reviewer must be non-empty and must not match ASCII case-insensitively.
+pub open spec fn identities_satisfy_sod_spec(submitter: Seq<u8>, reviewer: Seq<u8>) -> bool {
+    submitter.len() > 0 && reviewer.len() > 0 && !ascii_eq_ignore_case_spec(submitter, reviewer)
+}
+
+/// Formal specification of clamped N-of-M human quorum count (`1..=MAX_REQUIRED_APPROVALS`).
+pub open spec fn clamp_required_approvals_spec(raw: u32) -> u32 {
+    if raw < 1u32 {
+        1u32
+    } else if raw > MAX_REQUIRED_APPROVALS {
+        MAX_REQUIRED_APPROVALS
+    } else {
+        raw
+    }
+}
+
+/// Formal specification of quorum satisfaction: collected distinct approvals meet the clamped target.
+pub open spec fn quorum_satisfied_spec(collected: u32, required_raw: u32) -> bool {
+    collected >= clamp_required_approvals_spec(required_raw)
+}
+
+/// Proof: clamped quorum count always lies strictly within `[1, MAX_REQUIRED_APPROVALS]`, so
+/// misconfigured policies (`0` or oversized) can never bypass human review or exceed bounds.
+pub proof fn lemma_clamped_quorum_in_bounds(raw: u32)
+    ensures
+        1u32 <= clamp_required_approvals_spec(raw)
+            && clamp_required_approvals_spec(raw) <= MAX_REQUIRED_APPROVALS,
+{
+}
+
+/// Proof: zero collected approvals can never satisfy any transfer quorum, regardless of `required_raw`.
+pub proof fn lemma_zero_approvals_never_satisfies_quorum(required_raw: u32)
+    ensures
+        !quorum_satisfied_spec(0u32, required_raw),
+{
+}
+
+/// Proof: Separation of Duties is strictly irreflexive — no identity can ever approve its own transfer.
+pub proof fn lemma_sod_irreflexive(id: Seq<u8>)
+    ensures
+        !identities_satisfy_sod_spec(id, id),
+{
+}
+
+/// Proof: Separation of Duties is symmetric (`sod(a, b) <==> sod(b, a)`).
+pub proof fn lemma_sod_symmetric(a: Seq<u8>, b: Seq<u8>)
+    ensures
+        identities_satisfy_sod_spec(a, b) <==> identities_satisfy_sod_spec(b, a),
+{
+    assert(ascii_eq_ignore_case_spec(a, b) <==> ascii_eq_ignore_case_spec(b, a)) by {
+        if ascii_eq_ignore_case_spec(a, b) {
+            assert forall|i: int| 0 <= i < b.len() implies ascii_lower_spec(#[trigger] b[i])
+                == ascii_lower_spec(a[i]) by {
+                assert(ascii_lower_spec(a[i]) == ascii_lower_spec(b[i]));
+            };
+        }
+        if ascii_eq_ignore_case_spec(b, a) {
+            assert forall|i: int| 0 <= i < a.len() implies ascii_lower_spec(#[trigger] a[i])
+                == ascii_lower_spec(b[i]) by {
+                assert(ascii_lower_spec(b[i]) == ascii_lower_spec(a[i]));
+            };
+        }
+    };
+}
+
+#[allow(clippy::manual_range_contains)]
+fn ascii_lower_byte(b: u8) -> (lower: u8)
+    ensures
+        // Converts ASCII uppercase A..=Z to a..=z and preserves all other bytes.
+        lower == ascii_lower_spec(b),
+{
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+/// Compare two byte slices for ASCII case-insensitive equality.
+pub fn ascii_eq_ignore_case_bytes(a: &[u8], b: &[u8]) -> (eq: bool)
+    ensures
+        // Returns true iff a and b have equal length and match byte-for-byte ignoring ASCII case.
+        eq == ascii_eq_ignore_case_spec(a@, b@),
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            // Loop index stays within bounds of both slices.
+            i <= a.len(),
+            a.len() == b.len(),
+            // All prior bytes matched case-insensitively.
+            forall|k: int|
+                0 <= k < i ==> ascii_lower_spec(#[trigger] a@[k]) == ascii_lower_spec(b@[k]),
+        decreases a.len() - i,
+    {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Check whether trimmed submitter and reviewer identities satisfy Separation of Duties.
+pub fn identities_satisfy_sod_bytes(submitter: &[u8], reviewer: &[u8]) -> (ok: bool)
+    ensures
+        // Holds iff both identities are non-empty and distinct ignoring ASCII case.
+        ok == identities_satisfy_sod_spec(submitter@, reviewer@),
+{
+    if submitter.is_empty() || reviewer.is_empty() {
+        return false;
+    }
+    !ascii_eq_ignore_case_bytes(submitter, reviewer)
+}
+
+/// Clamp a policy's `required_approvals` into `[1, MAX_REQUIRED_APPROVALS]`.
+#[allow(clippy::manual_clamp)]
+pub fn clamp_required_approvals(raw: u32) -> (clamped: u32)
+    ensures
+        // Clamped value equals the specification and always lies in 1..=MAX_REQUIRED_APPROVALS.
+        clamped == clamp_required_approvals_spec(raw),
+        1u32 <= clamped && clamped <= MAX_REQUIRED_APPROVALS,
+{
+    if raw < 1u32 {
+        1u32
+    } else if raw > MAX_REQUIRED_APPROVALS {
+        MAX_REQUIRED_APPROVALS
+    } else {
+        raw
+    }
+}
+
+/// Returns `true` iff `collected` distinct human approvals meet the clamped quorum target.
+pub fn quorum_satisfied(collected: u32, required_raw: u32) -> (met: bool)
+    ensures
+        // Quorum holds iff collected meets the clamped approval threshold (never satisfied at 0).
+        met == quorum_satisfied_spec(collected, required_raw),
+        collected == 0u32 ==> !met,
+{
+    collected >= clamp_required_approvals(required_raw)
+}
+
+// =============================================================================
+// A6: Archive Member Path Confinement (Zip-Slip Guard)
+// =============================================================================
+
+/// Whether `b` is a POSIX or Windows path separator (`/` or `\`).
+pub open spec fn is_path_sep_spec(b: u8) -> bool {
+    b == b'/' || b == b'\\'
+}
+
+/// Whether `b` is an ASCII letter (`A-Z` or `a-z`).
+pub open spec fn is_ascii_alpha_spec(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+/// Whether `b` is an ASCII control character (`0x00..=0x1F` or `0x7F`, including NUL).
+pub open spec fn is_control_byte_spec(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7Fu8
+}
+
+/// Whether `s` contains any ASCII control byte (including NUL).
+pub open spec fn has_control_byte_spec(s: Seq<u8>) -> bool {
+    exists|i: int| 0 <= i < s.len() && is_control_byte_spec(#[trigger] s[i])
+}
+
+/// Whether `s` contains a Windows drive/stream separator sequence (`:\` or `:/`).
+pub open spec fn has_colon_sep_spec(s: Seq<u8>) -> bool {
+    exists|i: int|
+        0 <= i && i + 1 < s.len() && (#[trigger] s[i]) == b':' && is_path_sep_spec(s[i + 1])
+}
+
+/// Effective path length after stripping a single trailing `/` (directory entry marker).
+pub open spec fn effective_path_len_spec(s: Seq<u8>) -> int {
+    if s.len() > 0 && s[s.len() - 1] == b'/' {
+        s.len() - 1
+    } else {
+        s.len() as int
+    }
+}
+
+/// Whether segment `s[start..end]` is empty, `.`, `..`, or a Windows drive prefix (`C:...`).
+pub open spec fn segment_is_unsafe_spec(s: Seq<u8>, start: int, end: int) -> bool {
+    let seg_len = end - start;
+    seg_len <= 0
+        || (seg_len == 1 && s[start] == b'.')
+        || (seg_len == 2 && s[start] == b'.' && s[start + 1] == b'.')
+        || (seg_len >= 2 && is_ascii_alpha_spec(s[start]) && s[start + 1] == b':')
+}
+
+/// Whether `s[0..lim]` contains any unsafe path segment bounded by start/end or path separators.
+pub open spec fn has_unsafe_segment_spec(s: Seq<u8>, lim: int) -> bool {
+    exists|start: int, end: int|
+        0 <= start && start <= end && end <= lim
+            && (start == 0 || is_path_sep_spec(s[start - 1]))
+            && (end == lim || is_path_sep_spec(s[end]))
+            && (forall|k: int| start <= k < end ==> !is_path_sep_spec(#[trigger] s[k]))
+            && segment_is_unsafe_spec(s, start, end)
+}
+
+/// Formal specification of archive Zip-Slip path rejection.
+pub open spec fn is_zip_slip_path_spec(s: Seq<u8>) -> bool {
+    s.len() == 0
+        || is_path_sep_spec(s[0])
+        || has_control_byte_spec(s)
+        || has_colon_sep_spec(s)
+        || effective_path_len_spec(s) == 0
+        || has_unsafe_segment_spec(s, effective_path_len_spec(s))
+}
+
+/// Proof: every archive member path accepted by `!is_zip_slip_path_spec(s)` is non-empty,
+/// relative (no leading `/` or `\`), contains zero NUL or ASCII control bytes, contains no
+/// `:\` or `:/` sequences, and contains no empty, `.`, `..`, or Windows drive-letter segments.
+pub proof fn lemma_accepted_archive_path_is_confined(s: Seq<u8>)
+    requires
+        !is_zip_slip_path_spec(s),
+    ensures
+        s.len() > 0,
+        !is_path_sep_spec(s[0]),
+        forall|i: int| 0 <= i < s.len() ==> (#[trigger] s[i]) != 0u8 && !is_control_byte_spec(s[i]),
+        !has_colon_sep_spec(s),
+        effective_path_len_spec(s) > 0,
+        !has_unsafe_segment_spec(s, effective_path_len_spec(s)),
+{
+}
+
+#[allow(clippy::manual_range_contains)]
+fn is_ascii_alpha_byte(b: u8) -> (ok: bool)
+    ensures
+        ok == is_ascii_alpha_spec(b),
+{
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+}
+
+fn is_path_sep_byte(b: u8) -> (ok: bool)
+    ensures
+        ok == is_path_sep_spec(b),
+{
+    b == b'/' || b == b'\\'
+}
+
+fn is_control_byte(b: u8) -> (ok: bool)
+    ensures
+        ok == is_control_byte_spec(b),
+{
+    b < 0x20u8 || b == 0x7Fu8
+}
+
+/// Returns `true` iff `bytes` is a Zip-Slip, absolute, control-character, or drive-prefixed
+/// archive member path that must be rejected.
+pub fn is_zip_slip_path_bytes(bytes: &[u8]) -> (rejected: bool)
+    ensures
+        // Returns true iff the archive member path violates confinement rules.
+        rejected == is_zip_slip_path_spec(bytes@),
+{
+    if bytes.is_empty() || is_path_sep_byte(bytes[0]) {
+        return true;
+    }
+
+    let mut i: usize = 0;
+    while i < bytes.len()
+        invariant
+            i <= bytes.len(),
+            forall|k: int| 0 <= k < i ==> !is_control_byte_spec(#[trigger] bytes@[k]),
+            forall|k: int|
+                0 <= k < i && k + 1 < bytes.len() ==> !((#[trigger] bytes@[k]) == b':'
+                    && is_path_sep_spec(bytes@[k + 1])),
+        decreases bytes.len() - i,
+    {
+        if is_control_byte(bytes[i]) {
+            proof {
+                assert(has_control_byte_spec(bytes@));
+            }
+            return true;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b':' && is_path_sep_byte(bytes[i + 1]) {
+            proof {
+                assert(has_colon_sep_spec(bytes@));
+            }
+            return true;
+        }
+        i += 1;
+    }
+    proof {
+        assert(!has_control_byte_spec(bytes@));
+        assert(!has_colon_sep_spec(bytes@));
+    }
+
+    let lim: usize = if bytes[bytes.len() - 1] == b'/' {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    if lim == 0 {
+        return true;
+    }
+
+    let mut seg_start: usize = 0;
+    while seg_start <= lim
+        invariant
+            bytes.len() > 0,
+            !is_path_sep_spec(bytes@[0]),
+            !has_control_byte_spec(bytes@),
+            !has_colon_sep_spec(bytes@),
+            lim > 0 && lim <= bytes.len(),
+            lim as int == effective_path_len_spec(bytes@),
+            seg_start <= lim,
+            seg_start == 0 || is_path_sep_spec(bytes@[seg_start - 1]),
+            forall|st: int, en: int|
+                0 <= st && st < seg_start && st <= en && en <= lim
+                    && (st == 0 || is_path_sep_spec(bytes@[st - 1]))
+                    && (en == lim || is_path_sep_spec(bytes@[en]))
+                    && (forall|k: int| st <= k < en ==> !is_path_sep_spec(#[trigger] bytes@[k]))
+                    ==> !segment_is_unsafe_spec(bytes@, st, en),
+        decreases (lim + 1) - seg_start,
+    {
+        let mut seg_end: usize = seg_start;
+        while seg_end < lim && !is_path_sep_byte(bytes[seg_end])
+            invariant
+                seg_start <= seg_end && seg_end <= lim,
+                lim <= bytes.len(),
+                forall|k: int| seg_start <= k < seg_end ==> !is_path_sep_spec(#[trigger] bytes@[k]),
+            decreases lim - seg_end,
+        {
+            seg_end += 1;
+        }
+
+        let seg_len = seg_end - seg_start;
+        let bad_seg = seg_len == 0
+            || (seg_len == 1 && bytes[seg_start] == b'.')
+            || (seg_len == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.')
+            || (seg_len >= 2
+                && is_ascii_alpha_byte(bytes[seg_start])
+                && bytes[seg_start + 1] == b':');
+        if bad_seg {
+            proof {
+                assert(segment_is_unsafe_spec(bytes@, seg_start as int, seg_end as int));
+                assert(has_unsafe_segment_spec(bytes@, lim as int));
+            }
+            return true;
+        }
+
+        if seg_end == lim {
+            proof {
+                assert(!has_unsafe_segment_spec(bytes@, lim as int)) by {
+                    if has_unsafe_segment_spec(bytes@, lim as int) {
+                        let (st, en) = choose|st: int, en: int|
+                            0 <= st && st <= en && en <= lim
+                                && (st == 0 || is_path_sep_spec(bytes@[st - 1]))
+                                && (en == lim || is_path_sep_spec(bytes@[en]))
+                                && (forall|k: int|
+                                    st <= k < en ==> !is_path_sep_spec(#[trigger] bytes@[k]))
+                                && segment_is_unsafe_spec(bytes@, st, en);
+                        if st < seg_start as int {
+                            assert(!segment_is_unsafe_spec(bytes@, st, en));
+                        } else if st == seg_start as int {
+                            assert(en == seg_end as int);
+                            assert(!segment_is_unsafe_spec(bytes@, st, en));
+                        } else {
+                            // st > seg_start ==> st - 1 >= seg_start, so bytes@[st - 1] cannot be a sep
+                            assert(st - 1 >= seg_start as int && st - 1 < lim as int);
+                            assert(!is_path_sep_spec(bytes@[st - 1]));
+                        }
+                    }
+                };
+            }
+            return false;
+        }
+
+        // Advance past separator at `seg_end` (`seg_end < lim`, so `seg_end + 1 <= lim`).
+        let ghost prev_start: int = seg_start as int;
+        let ghost sep_pos: int = seg_end as int;
+        seg_start = seg_end + 1;
+        proof {
+            assert forall|st: int, en: int|
+                0 <= st && st < seg_start && st <= en && en <= lim
+                    && (st == 0 || is_path_sep_spec(bytes@[st - 1]))
+                    && (en == lim || is_path_sep_spec(bytes@[en]))
+                    && (forall|k: int| st <= k < en ==> !is_path_sep_spec(#[trigger] bytes@[k]))
+                implies !segment_is_unsafe_spec(bytes@, st, en) by {
+                if st < prev_start {
+                    assert(!segment_is_unsafe_spec(bytes@, st, en));
+                } else if st == prev_start {
+                    // Since bytes@[sep_pos] is a separator and no byte in [prev_start..sep_pos) is,
+                    // any valid segment starting at prev_start must end at sep_pos.
+                    assert(en <= sep_pos) by {
+                        if en > sep_pos {
+                            assert(st <= sep_pos && sep_pos < en);
+                            assert(!is_path_sep_spec(bytes@[sep_pos]));
+                        }
+                    };
+                    assert(en == sep_pos) by {
+                        if en < sep_pos {
+                            assert(en < lim as int);
+                            assert(is_path_sep_spec(bytes@[en]));
+                            assert(prev_start <= en && en < sep_pos);
+                            assert(!is_path_sep_spec(bytes@[en]));
+                        }
+                    };
+                    assert(!segment_is_unsafe_spec(bytes@, st, en));
+                } else {
+                    // prev_start < st <= sep_pos ==> prev_start <= st - 1 < sep_pos
+                    assert(prev_start <= st - 1 && st - 1 < sep_pos);
+                    assert(!is_path_sep_spec(bytes@[st - 1]));
+                }
+            };
+        }
+    }
+
+    true
+}
+
+} // verus!
 
 // =============================================================================
 // 1. Separation of Duties & Granular RBAC Helpers
@@ -60,7 +500,7 @@ pub fn check_separation_of_duties(submitter: &str, reviewer: &str) -> Result<(),
     if rev.is_empty() {
         return Err("Separation of duties violation: reviewer identity is required".to_string());
     }
-    if sub.eq_ignore_ascii_case(rev) {
+    if !identities_satisfy_sod_bytes(sub.as_bytes(), rev.as_bytes()) {
         return Err(format!(
             "Separation of duties violation: reviewer '{rev}' cannot approve or review their own transfer"
         ));
@@ -106,9 +546,6 @@ impl fmt::Display for TransferDirection {
         f.write_str(self.as_str())
     }
 }
-
-/// Maximum supported distinct human approvals required for N-of-M quorum release.
-pub const MAX_REQUIRED_APPROVALS: u32 = 10;
 
 fn default_required_approvals() -> u32 {
     1
@@ -473,7 +910,7 @@ pub struct TransferQuarantineItem {
 impl TransferQuarantineItem {
     /// Clamped quorum count (`1..=MAX_REQUIRED_APPROVALS`).
     pub fn effective_required_approvals(&self) -> u32 {
-        self.required_approvals.clamp(1, MAX_REQUIRED_APPROVALS)
+        clamp_required_approvals(self.required_approvals)
     }
 
     /// Distinct reviewer usernames (preserving first-seen casing, deduplicated case-insensitively)
@@ -528,6 +965,7 @@ pub enum ConnectorKind {
     Sftp,
     Smb,
     S3,
+    AzureBlob,
     Sharepoint,
 }
 
@@ -540,6 +978,7 @@ impl ConnectorKind {
             ConnectorKind::Sftp => "sftp",
             ConnectorKind::Smb => "smb",
             ConnectorKind::S3 => "s3",
+            ConnectorKind::AzureBlob => "azure_blob",
             ConnectorKind::Sharepoint => "sharepoint",
         }
     }
@@ -1114,4 +1553,112 @@ mod tests {
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::byte_char_slices)]
+mod spots {
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    /// pdd_spot: clamping 0 required approvals raises quorum to 1, and 99 clamps to MAX_REQUIRED_APPROVALS.
+    #[test]
+    fn spot_quorum_clamp_bounds() {
+        let low = clamp_required_approvals(0);
+        let high = clamp_required_approvals(99);
+        let exact = clamp_required_approvals(3);
+        runtime_assert(low == 1 && high == MAX_REQUIRED_APPROVALS && exact == 3);
+    }
+
+    /// pdd_refute: zero approvals can never satisfy quorum even if policy configured 0.
+    #[cfg(pdd_refute = "zero_approvals_satisfies_quorum")]
+    #[test]
+    fn refute_zero_approvals_satisfies_quorum() {
+        let met = quorum_satisfied(0, 0);
+        runtime_assert(met);
+    }
+
+    /// pdd_spot: distinct non-empty identities satisfy Separation of Duties.
+    #[test]
+    fn spot_sod_distinct_identities() {
+        let sub: [u8; 5] = [b'a', b'l', b'i', b'c', b'e'];
+        let rev: [u8; 3] = [b'b', b'o', b'b'];
+        let ok = identities_satisfy_sod_bytes(&sub, &rev);
+        runtime_assert(ok);
+    }
+
+    /// pdd_spot: case-variant self-approval is rejected by Separation of Duties.
+    #[test]
+    fn spot_sod_rejects_case_variant_self_approval() {
+        let sub: [u8; 5] = [b'A', b'l', b'i', b'c', b'e'];
+        let rev: [u8; 5] = [b'a', b'l', b'i', b'c', b'e'];
+        let ok = identities_satisfy_sod_bytes(&sub, &rev);
+        proof {
+            assert(ascii_eq_ignore_case_spec(sub@, rev@));
+        }
+        runtime_assert(!ok);
+    }
+
+    /// pdd_refute: self-approval with differing ASCII case must never pass SoD.
+    #[cfg(pdd_refute = "sod_allows_self_approval")]
+    #[test]
+    fn refute_sod_allows_self_approval() {
+        let sub: [u8; 5] = [b'A', b'l', b'i', b'c', b'e'];
+        let rev: [u8; 5] = [b'A', b'L', b'I', b'C', b'E'];
+        let ok = identities_satisfy_sod_bytes(&sub, &rev);
+        runtime_assert(ok);
+    }
+
+    /// pdd_spot: clean relative archive paths are accepted while Zip-Slip paths are rejected.
+    #[test]
+    fn spot_zip_slip_safe_and_traversal() {
+        let safe: [u8; 12] = [
+            b'd', b'o', b'c', b's', b'/', b'a', b'b', b'c', b'.', b'p', b'd', b'f',
+        ];
+        let trav: [u8; 6] = [b'.', b'.', b'/', b'e', b't', b'c'];
+        let abs_p: [u8; 4] = [b'/', b'e', b't', b'c'];
+        let win_d: [u8; 6] = [b'C', b':', b'\\', b'a', b'.', b't'];
+        let r_safe = is_zip_slip_path_bytes(&safe);
+        let r_trav = is_zip_slip_path_bytes(&trav);
+        let r_abs = is_zip_slip_path_bytes(&abs_p);
+        let r_win = is_zip_slip_path_bytes(&win_d);
+        proof {
+            assert(segment_is_unsafe_spec(trav@, 0, 2));
+            assert(has_unsafe_segment_spec(trav@, 6));
+            assert(win_d@[1] == b':' && is_path_sep_spec(win_d@[2]));
+            assert(has_colon_sep_spec(win_d@));
+        }
+        runtime_assert(!r_safe && r_trav && r_abs && r_win);
+    }
+
+    /// pdd_refute: parent-directory traversal ("../etc") must never be accepted in an archive.
+    #[cfg(pdd_refute = "zip_slip_traversal_accepted")]
+    #[test]
+    fn refute_zip_slip_traversal_accepted() {
+        let trav: [u8; 6] = [b'.', b'.', b'/', b'e', b't', b'c'];
+        let rej = is_zip_slip_path_bytes(&trav);
+        runtime_assert(!rej);
+    }
+
+    /// pdd_refute: absolute archive path ("/etc/passwd") must never be accepted.
+    #[cfg(pdd_refute = "zip_slip_absolute_accepted")]
+    #[test]
+    fn refute_zip_slip_absolute_accepted() {
+        let abs_p: [u8; 4] = [b'/', b'e', b't', b'c'];
+        let rej = is_zip_slip_path_bytes(&abs_p);
+        runtime_assert(!rej);
+    }
+
+    /// pdd_refute: Windows drive path ("C:\\evil") must never be accepted.
+    #[cfg(pdd_refute = "zip_slip_drive_accepted")]
+    #[test]
+    fn refute_zip_slip_drive_accepted() {
+        let win_d: [u8; 6] = [b'C', b':', b'\\', b'a', b'.', b't'];
+        let rej = is_zip_slip_path_bytes(&win_d);
+        runtime_assert(!rej);
+    }
+
+    } // verus!
 }

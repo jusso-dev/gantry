@@ -13,6 +13,7 @@ mod pdf;
 pub mod watermark;
 mod xml_json;
 
+pub use email::{collect_mime_leaves, replace_mime_leaves, MimeLeaf};
 pub use watermark::{apply_image_watermark, apply_pdf_watermark};
 
 use std::collections::BTreeMap;
@@ -777,27 +778,7 @@ pub(crate) fn canonicalize_zip_rel_path(raw: &str) -> String {
 /// Permits a single trailing `/` on standard ZIP directory entries (e.g. `word/`), while
 /// rejecting double slashes (`word//`) and backslash directory separators (`word\`).
 pub(crate) fn is_zip_slip_path(name: &str) -> bool {
-    if name.is_empty()
-        || name.starts_with('/')
-        || name.starts_with('\\')
-        || name.bytes().any(|b| b < 0x20 || b == 0x7F)
-        || name.contains(":\\")
-        || name.contains(":/")
-    {
-        return true;
-    }
-    let check_path = name.strip_suffix('/').unwrap_or(name);
-    if check_path.is_empty() {
-        return true;
-    }
-    check_path.split(['/', '\\']).any(|seg| {
-        seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || (seg.len() >= 2
-                && seg.as_bytes()[0].is_ascii_alphabetic()
-                && seg.as_bytes()[1] == b':')
-    })
+    gantry_models::is_zip_slip_path_bytes(name.as_bytes())
 }
 
 fn matches_any_ext(lower_name: &str, exts: &[&str]) -> bool {
@@ -1022,6 +1003,27 @@ pub(crate) fn protect_bytes_with_budget(
     let original_sha256 = sha256_hex(bytes);
 
     // Per-file resource limit guards
+    // An empty archive member or attachment (`__init__.py`, `.gitkeep`) holds nothing to disarm.
+    if bytes.is_empty() && depth > 0 {
+        let report = ReportCollector::new().into_report(
+            CdrOutcome::Clean,
+            policy,
+            "empty-file",
+            file_type,
+            filename,
+            safe_name,
+            default_mime_for_type(file_type, filename),
+            0,
+            0,
+            &original_sha256,
+            original_sha256.clone(),
+            "empty input",
+            started,
+            Vec::new(),
+            None,
+        );
+        return (report, Some(Vec::new()));
+    }
     if bytes.is_empty() {
         let mut collector = ReportCollector::new();
         collector.record_issue(
@@ -1531,6 +1533,22 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
+    // A file named `.csv` opens in a spreadsheet whatever its first bytes are, so its cells must
+    // always be checked for formulas.
+    let is_csv_by_name = is_explicit_csv_or_tsv(file_type, &lower_name);
+    if is_csv_by_name && csv_rtf::looks_like_rtf(bytes) {
+        return reject_polyglot(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+            "Rejected cross-format polyglot: explicit CSV/TSV input starts with an RTF header",
+        );
+    }
+
     if csv_rtf::looks_like_rtf(bytes)
         || matches!(file_type, "document/rtf" | "document/office/rtf")
         || lower_name.ends_with(".rtf")
@@ -1546,7 +1564,7 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    if calendar_text::looks_like_ics(bytes, file_type, &lower_name) {
+    if !is_csv_by_name && calendar_text::looks_like_ics(bytes, file_type, &lower_name) {
         return calendar_text::protect_ics(
             bytes,
             file_type,
@@ -1558,7 +1576,7 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    if calendar_text::looks_like_vcf(bytes, file_type, &lower_name) {
+    if !is_csv_by_name && calendar_text::looks_like_vcf(bytes, file_type, &lower_name) {
         return calendar_text::protect_vcf(
             bytes,
             file_type,
@@ -1570,7 +1588,10 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    if email::looks_like_eml(bytes) || file_type == "document/email" || lower_name.ends_with(".eml")
+    if !is_csv_by_name
+        && (email::looks_like_eml(bytes)
+            || file_type == "document/email"
+            || lower_name.ends_with(".eml"))
     {
         return email::protect_eml(
             bytes,
@@ -1587,7 +1608,7 @@ pub(crate) fn protect_bytes_with_budget(
 
     // Check explicit CSV/TSV types BEFORE loose HTML/SVG content heuristics so an attacker
     // cannot bypass CSV formula neutralization by embedding `<html>` or `<svg>` inside a cell.
-    if is_explicit_csv_or_tsv(file_type, &lower_name) {
+    if is_csv_by_name {
         if html_svg::looks_like_html(bytes) || html_svg::looks_like_svg(bytes) {
             return reject_polyglot(
                 bytes,
@@ -1613,6 +1634,22 @@ pub(crate) fn protect_bytes_with_budget(
         }
     }
 
+    // Markdown may contain HTML, but the HTML engine does not know Markdown link syntax.
+    let is_markdown = file_type == "text/markdown"
+        || lower_name.ends_with(".md")
+        || lower_name.ends_with(".markdown");
+    if is_markdown && std::str::from_utf8(bytes).is_ok() {
+        return calendar_text::protect_plain_text(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
     let is_svg_content = html_svg::looks_like_svg(bytes);
     let is_svg =
         file_type.starts_with("image/svg") || lower_name.ends_with(".svg") || is_svg_content;
@@ -1636,7 +1673,9 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    let is_html_content = html_svg::looks_like_html(bytes);
+    let is_explicit_xml = matches!(file_type, "text/xml" | "application/xml" | "code/xml")
+        || lower_name.ends_with(".xml");
+    let is_html_content = !is_explicit_xml && html_svg::looks_like_html(bytes);
     let is_html = file_type == "code/html"
         || lower_name.ends_with(".html")
         || lower_name.ends_with(".htm")

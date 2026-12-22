@@ -122,6 +122,20 @@ fn strip_ansi_and_invisible(input: &str) -> (String, u32, u32, u32) {
             i += 1;
             continue;
         }
+        // Zero-width joiners shape Persian and Indic text and hold emoji sequences together, so
+        // keep one that sits between two non-ASCII characters.
+        let joins_text = matches!(ch, '\u{200C}' | '\u{200D}')
+            && i > 0
+            && [i.checked_sub(1), Some(i + 1)].into_iter().all(|n| {
+                n.and_then(|n| chars.get(n)).is_some_and(|c| {
+                    !c.is_ascii() && !is_invisible_stego_char(*c) && !is_bidi_control(*c)
+                })
+            });
+        if joins_text {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
         if is_invisible_stego_char(ch) {
             invisible_count += 1;
             i += 1;
@@ -160,6 +174,88 @@ fn rfc_prop_name_upper(line: &str) -> String {
     // Strip optional vCard group prefix (`item1.URL` -> `URL`)
     let prop = before_semi.rsplit('.').next().unwrap_or(before_semi);
     prop.trim().to_ascii_uppercase()
+}
+
+/// Value of a content line: the text after the first colon that is not inside a quoted parameter.
+fn rfc_prop_value(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (i, b) in line.bytes().enumerate() {
+        match b {
+            b'"' => in_quotes = !in_quotes,
+            b':' if !in_quotes => return &line[i + 1..],
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// Decide whether one iCalendar property is removed. A property can carry a URI in its parameters
+/// (`ALTREP="javascript:..."`) as well as its value, so the whole line is checked. The caller must
+/// stop if this leaves `collector.disallowed` set.
+fn should_strip_ics_property(
+    collector: &mut ReportCollector,
+    policy: &CdrPolicy,
+    prop: &str,
+    line: &str,
+    scope: &str,
+) -> bool {
+    let mut strip = false;
+    let mut check = |action, id, code: &str, cat: &str, desc: String, risk: &str| {
+        if !strip && !collector.disallowed {
+            strip = collector.apply(action, id, code, cat, format!("{scope}/{prop}"), desc, risk);
+        }
+    };
+    if prop == "ATTACH" {
+        check(
+            policy.ooxml.embedded_files,
+            6013,
+            "ICS-ATTACH",
+            "ics.attachments",
+            format!("Stripped ATTACH property from {scope}"),
+            "high",
+        );
+    }
+    if prop == "X-ALT-DESC" {
+        check(
+            policy.html_svg.scripts,
+            6014,
+            "ICS-HTML-ALT",
+            "ics.active_content",
+            "Stripped X-ALT-DESC HTML description payload from iCalendar".to_string(),
+            "high",
+        );
+    }
+    if contains_exec_uri(line) {
+        check(
+            policy.html_svg.external_uris,
+            6015,
+            "ICS-EXEC-URI",
+            "ics.active_content",
+            format!("Stripped executable URI in iCalendar property '{prop}'"),
+            "high",
+        );
+    }
+    if matches!(prop, "URL" | "IMAGE" | "SOURCE" | "CONFERENCE") {
+        check(
+            policy.ooxml.external_links,
+            6016,
+            "ICS-EXT-URI",
+            "ics.external_links",
+            format!("Stripped external URI property '{prop}' from iCalendar"),
+            "medium",
+        );
+    }
+    if prop.starts_with("X-") {
+        check(
+            policy.ooxml.metadata,
+            6017,
+            "ICS-XMETA",
+            "ics.metadata",
+            format!("Stripped vendor metadata header '{prop}' from iCalendar"),
+            "low",
+        );
+    }
+    strip
 }
 
 fn contains_exec_uri(val: &str) -> bool {
@@ -275,30 +371,22 @@ pub(crate) fn protect_ics(
 
     collector.object_count = lines.len().max(1);
     let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
-    let mut in_valarm = false;
-    let mut valarm_buf: Vec<String> = Vec::new();
-    let mut valarm_is_procedure = false;
+    // Lines of the alarm being read. It is kept or dropped as a whole once its action is known.
+    let mut alarm: Option<Vec<String>> = None;
+    let mut alarm_runs_program = false;
 
     for line in lines {
         let prop = rfc_prop_name_upper(&line);
-        let value = line.split_once(':').map(|(_, v)| v).unwrap_or("");
-
         if line.eq_ignore_ascii_case("BEGIN:VALARM") {
-            in_valarm = true;
-            valarm_buf.clear();
-            valarm_is_procedure = false;
-            valarm_buf.push(line);
+            alarm = Some(vec![line]);
+            alarm_runs_program = false;
             continue;
         }
-        if in_valarm {
-            if prop == "ACTION" && value.trim().eq_ignore_ascii_case("PROCEDURE") {
-                valarm_is_procedure = true;
-            }
-            if line.eq_ignore_ascii_case("END:VALARM") {
-                valarm_buf.push(line);
-                in_valarm = false;
-                if valarm_is_procedure {
-                    let strip = collector.apply(
+        if line.eq_ignore_ascii_case("END:VALARM") {
+            if let Some(mut lines) = alarm.take() {
+                lines.push(line);
+                let strip = alarm_runs_program
+                    && collector.apply(
                         policy.html_svg.scripts,
                         6012,
                         "ICS-VALARM-PROCEDURE",
@@ -307,242 +395,73 @@ pub(crate) fn protect_ics(
                         "Stripped executable VALARM ACTION:PROCEDURE block from iCalendar",
                         "high",
                     );
-                    if collector.disallowed {
-                        return (
-                            collector.into_report(
-                                CdrOutcome::Disallowed,
-                                policy,
-                                "ics-cdr",
-                                file_type,
-                                original_filename,
-                                safe_name.to_string(),
-                                "text/calendar".to_string(),
-                                bytes.len(),
-                                0,
-                                original_sha256,
-                                String::new(),
-                                "signature match",
-                                started,
-                                Vec::new(),
-                                None,
-                            ),
-                            None,
-                        );
-                    }
-                    if !strip {
-                        out_lines.append(&mut valarm_buf);
-                    } else {
-                        valarm_buf.clear();
-                    }
-                } else {
-                    out_lines.append(&mut valarm_buf);
+                if collector.disallowed {
+                    break;
                 }
-            } else if prop != "ATTACH" {
-                valarm_buf.push(line);
-            } else {
-                let _ = collector.apply(
-                    policy.ooxml.embedded_files,
-                    6013,
-                    "ICS-ATTACH",
-                    "ics.attachments",
-                    "VALARM/ATTACH",
-                    "Stripped ATTACH property inside VALARM",
-                    "high",
-                );
+                if !strip {
+                    out_lines.append(&mut lines);
+                }
+                continue;
             }
+        }
+        if alarm.is_some()
+            && prop == "ACTION"
+            && rfc_prop_value(&line)
+                .trim()
+                .eq_ignore_ascii_case("PROCEDURE")
+        {
+            alarm_runs_program = true;
+        }
+        let scope = if alarm.is_some() {
+            "VALARM"
+        } else {
+            "VCALENDAR"
+        };
+        let strip = should_strip_ics_property(&mut collector, policy, &prop, &line, scope);
+        if collector.disallowed {
+            break;
+        }
+        if strip {
             continue;
         }
-
-        // Strip embedded/external ATTACH payloads
-        if prop == "ATTACH" {
-            let strip = collector.apply(
-                policy.ooxml.embedded_files,
-                6013,
-                "ICS-ATTACH",
-                "ics.attachments",
-                "VCALENDAR/ATTACH",
-                "Stripped ATTACH property from iCalendar",
-                "high",
-            );
-            if collector.disallowed {
-                return (
-                    collector.into_report(
-                        CdrOutcome::Disallowed,
-                        policy,
-                        "ics-cdr",
-                        file_type,
-                        original_filename,
-                        safe_name.to_string(),
-                        "text/calendar".to_string(),
-                        bytes.len(),
-                        0,
-                        original_sha256,
-                        String::new(),
-                        "signature match",
-                        started,
-                        Vec::new(),
-                        None,
-                    ),
-                    None,
-                );
-            }
-            if strip {
-                continue;
-            }
+        match alarm.as_mut() {
+            Some(lines) => lines.push(line),
+            None => out_lines.push(line),
         }
-
-        // Strip HTML alt descriptions (common Outlook/calendar XSS vector)
-        if prop == "X-ALT-DESC" {
-            let strip = collector.apply(
-                policy.html_svg.scripts,
-                6014,
-                "ICS-HTML-ALT",
-                "ics.active_content",
-                "VCALENDAR/X-ALT-DESC",
-                "Stripped X-ALT-DESC HTML description payload from iCalendar",
-                "high",
-            );
-            if collector.disallowed {
-                return (
-                    collector.into_report(
-                        CdrOutcome::Disallowed,
-                        policy,
-                        "ics-cdr",
-                        file_type,
-                        original_filename,
-                        safe_name.to_string(),
-                        "text/calendar".to_string(),
-                        bytes.len(),
-                        0,
-                        original_sha256,
-                        String::new(),
-                        "signature match",
-                        started,
-                        Vec::new(),
-                        None,
-                    ),
-                    None,
-                );
-            }
-            if strip {
-                continue;
-            }
-        }
-
-        // Strip executable URIs anywhere, and external URL/IMAGE/SOURCE/CONFERENCE properties
-        if contains_exec_uri(value) {
-            let strip = collector.apply(
-                policy.html_svg.external_uris,
-                6015,
-                "ICS-EXEC-URI",
-                "ics.active_content",
-                &prop,
-                format!("Stripped executable URI in iCalendar property '{prop}'"),
-                "high",
-            );
-            if collector.disallowed {
-                return (
-                    collector.into_report(
-                        CdrOutcome::Disallowed,
-                        policy,
-                        "ics-cdr",
-                        file_type,
-                        original_filename,
-                        safe_name.to_string(),
-                        "text/calendar".to_string(),
-                        bytes.len(),
-                        0,
-                        original_sha256,
-                        String::new(),
-                        "signature match",
-                        started,
-                        Vec::new(),
-                        None,
-                    ),
-                    None,
-                );
-            }
-            if strip {
-                continue;
-            }
-        }
-
-        if matches!(prop.as_str(), "URL" | "IMAGE" | "SOURCE" | "CONFERENCE") {
-            let strip = collector.apply(
-                policy.ooxml.external_links,
-                6016,
-                "ICS-EXT-URI",
-                "ics.external_links",
-                &prop,
-                format!("Stripped external URI property '{prop}' from iCalendar"),
-                "medium",
-            );
-            if collector.disallowed {
-                return (
-                    collector.into_report(
-                        CdrOutcome::Disallowed,
-                        policy,
-                        "ics-cdr",
-                        file_type,
-                        original_filename,
-                        safe_name.to_string(),
-                        "text/calendar".to_string(),
-                        bytes.len(),
-                        0,
-                        original_sha256,
-                        String::new(),
-                        "signature match",
-                        started,
-                        Vec::new(),
-                        None,
-                    ),
-                    None,
-                );
-            }
-            if strip {
-                continue;
-            }
-        }
-
-        // Strip vendor X-* metadata/tracking headers when metadata stripping is enabled
-        if prop.starts_with("X-") {
-            let strip = collector.apply(
-                policy.ooxml.metadata,
-                6017,
-                "ICS-XMETA",
-                "ics.metadata",
-                &prop,
-                format!("Stripped vendor metadata header '{prop}' from iCalendar"),
-                "low",
-            );
-            if collector.disallowed {
-                return (
-                    collector.into_report(
-                        CdrOutcome::Disallowed,
-                        policy,
-                        "ics-cdr",
-                        file_type,
-                        original_filename,
-                        safe_name.to_string(),
-                        "text/calendar".to_string(),
-                        bytes.len(),
-                        0,
-                        original_sha256,
-                        String::new(),
-                        "signature match",
-                        started,
-                        Vec::new(),
-                        None,
-                    ),
-                    None,
-                );
-            }
-            if strip {
-                continue;
-            }
-        }
-
-        out_lines.push(line);
+    }
+    // An alarm that never ends swallows everything after it, including the end of the calendar.
+    if alarm.is_some() && !collector.disallowed {
+        collector.record_issue(
+            6010,
+            "ICS-MALFORMED",
+            "ics.structure",
+            safe_name,
+            "Malformed iCalendar: VALARM block is not closed",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+    }
+    if collector.disallowed {
+        return (
+            collector.into_report(
+                CdrOutcome::Disallowed,
+                policy,
+                "ics-cdr",
+                file_type,
+                original_filename,
+                safe_name.to_string(),
+                "text/calendar".to_string(),
+                bytes.len(),
+                0,
+                original_sha256,
+                String::new(),
+                "signature match",
+                started,
+                Vec::new(),
+                None,
+            ),
+            None,
+        );
     }
 
     let mut rebuilt = out_lines.join("\r\n");
@@ -680,7 +599,6 @@ pub(crate) fn protect_vcf(
 
     for line in lines {
         let prop = rfc_prop_name_upper(&line);
-        let value = line.split_once(':').map(|(_, v)| v).unwrap_or("");
 
         // Strip embedded binary / remote media properties (SSRF & polyglot vector)
         if matches!(prop.as_str(), "PHOTO" | "LOGO" | "SOUND" | "KEY") {
@@ -720,7 +638,7 @@ pub(crate) fn protect_vcf(
             }
         }
 
-        if contains_exec_uri(value) {
+        if contains_exec_uri(&line) {
             let strip = collector.apply(
                 policy.html_svg.external_uris,
                 6023,
@@ -958,68 +876,90 @@ pub(crate) fn protect_plain_text(
         );
     }
 
-    // For Markdown, neutralize `javascript:` / `vbscript:` / `data:text/html` links and raw `<script>` tags
+    // For Markdown, drop lines with script or frame tags and neutralise links that run script. A
+    // link target can hide the scheme behind entities (`javascript&colon;`), so it is decoded.
     if is_md {
-        let lower = cleaned.to_ascii_lowercase();
-        if lower.contains("javascript:")
-            || lower.contains("vbscript:")
-            || lower.contains("data:text/html")
-            || lower.contains("<script")
-            || lower.contains("<iframe")
-        {
-            let mut safe_lines = Vec::new();
-            let mut stripped_md = 0u32;
-            for line in cleaned.split('\n') {
-                let ll = line.to_ascii_lowercase();
-                if ll.contains("<script") || ll.contains("</script") || ll.contains("<iframe") {
-                    stripped_md += 1;
-                    continue;
-                }
-                let mut l = line.to_string();
-                for pat in ["javascript:", "vbscript:", "data:text/html"] {
-                    while let Some(pos) = l.to_ascii_lowercase().find(pat) {
-                        l.replace_range(pos..pos + pat.len(), "blocked:");
-                        stripped_md += 1;
-                    }
-                }
-                safe_lines.push(l);
+        static ACTIVE_TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static LINK_TARGET: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        static EVENT_ATTR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let active_tag = ACTIVE_TAG.get_or_init(|| {
+            regex::Regex::new(r"(?i)</?(?:script|iframe|object|embed)\b").expect("static regex")
+        });
+        let link_target = LINK_TARGET.get_or_init(|| {
+            regex::Regex::new(r#"(?i)(\]\(\s*<?|\]:\s*<?|<|(?:href|src)\s*=\s*["']?)([^\s)>"']+)"#)
+                .expect("static regex")
+        });
+        let event_attr = EVENT_ATTR.get_or_init(|| {
+            regex::Regex::new(
+                r#"(?i)(<[a-z][^<>]*?)[\s/"']on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)"#,
+            )
+            .expect("static regex")
+        });
+        let mut stripped_md = 0u32;
+        let mut safe_lines: Vec<String> = Vec::new();
+        for line in cleaned.split('\n') {
+            if active_tag.is_match(line) {
+                stripped_md = stripped_md.saturating_add(1);
+                continue;
             }
-            if stripped_md > 0 {
-                let _ = collector.apply_count(
-                    policy.html_svg.external_uris,
-                    6034,
-                    "MD-ACTIVE-LINK",
-                    "html.javascript_uris",
-                    safe_name,
-                    format!(
-                        "Neutralized {stripped_md} active HTML/script/URI payload(s) in Markdown"
-                    ),
-                    "high",
-                    stripped_md,
-                );
-                if collector.disallowed {
-                    return (
-                        collector.into_report(
-                            CdrOutcome::Disallowed,
-                            policy,
-                            "text-cdr",
-                            file_type,
-                            original_filename,
-                            safe_name.to_string(),
-                            mime.to_string(),
-                            bytes.len(),
-                            0,
-                            original_sha256,
-                            String::new(),
-                            "extension / metadata",
-                            started,
-                            Vec::new(),
-                            None,
-                        ),
+            let fixed = link_target
+                .replace_all(line, |caps: &regex::Captures<'_>| {
+                    if super::html_svg::is_script_uri(&caps[2]) {
+                        stripped_md = stripped_md.saturating_add(1);
+                        format!("{}#blocked", &caps[1])
+                    } else {
+                        caps[0].to_string()
+                    }
+                })
+                .into_owned();
+            safe_lines.push(fixed);
+        }
+        // Tags may span lines, so handlers are removed from the whole text. Each pass removes one
+        // handler per tag.
+        let mut safe_text = safe_lines.join("\n");
+        for _ in 0..32 {
+            let next = event_attr.replace_all(&safe_text, "$1").into_owned();
+            if next == safe_text {
+                break;
+            }
+            stripped_md = stripped_md.saturating_add(1);
+            safe_text = next;
+        }
+        if stripped_md > 0 {
+            let strip = collector.apply_count(
+                policy.html_svg.external_uris,
+                6034,
+                "MD-ACTIVE-LINK",
+                "html.javascript_uris",
+                safe_name,
+                format!("Neutralized {stripped_md} active HTML/script/URI payload(s) in Markdown"),
+                "high",
+                stripped_md,
+            );
+            if collector.disallowed {
+                return (
+                    collector.into_report(
+                        CdrOutcome::Disallowed,
+                        policy,
+                        "text-cdr",
+                        file_type,
+                        original_filename,
+                        safe_name.to_string(),
+                        mime.to_string(),
+                        bytes.len(),
+                        0,
+                        original_sha256,
+                        String::new(),
+                        "extension / metadata",
+                        started,
+                        Vec::new(),
                         None,
-                    );
-                }
-                cleaned = safe_lines.join("\n");
+                    ),
+                    None,
+                );
+            }
+            if strip {
+                cleaned = safe_text;
             }
         }
     }

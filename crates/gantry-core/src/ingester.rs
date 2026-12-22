@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use dashmap::DashMap;
+use futures::FutureExt;
 use gantry_identify::identify_bytes_with_name;
 use gantry_markings::ClassificationEngine;
 use gantry_models::{
@@ -47,6 +48,7 @@ impl SubmissionSlotGuard {
     }
 }
 
+// TRUSTED: decrements the active submission concurrency counter on drop unless disarmed; never touched by verified directional/SSRF predicates.
 impl Drop for SubmissionSlotGuard {
     fn drop(&mut self) {
         if !self.released {
@@ -63,6 +65,7 @@ struct InflightTaskCleanup {
     waiter: Arc<Notify>,
 }
 
+// TRUSTED: decrements inflight counters and wakes waiters on drop; never touched by verified directional/SSRF predicates.
 impl Drop for InflightTaskCleanup {
     fn drop(&mut self) {
         self.active_counter.fetch_sub(1, Ordering::AcqRel);
@@ -951,13 +954,16 @@ impl GantryEngine {
                 return;
             }
 
-            let result = dispatcher
-                .dispatch_submission_with_cancel(
-                    sub_for_task.clone(),
-                    prefetched_blobs,
-                    Some(cancel_flag.clone()),
-                )
-                .await;
+            // A panic anywhere in dispatch must still finish the submission as `Error`; otherwise it
+            // stays in `submitted` until the next restart.
+            let result = std::panic::AssertUnwindSafe(dispatcher.dispatch_submission_with_cancel(
+                sub_for_task.clone(),
+                prefetched_blobs,
+                Some(cancel_flag.clone()),
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(CoreError::Service("dispatch panicked".to_string())));
 
             if let Err(err) = result {
                 error!(sid = %sid_task, error = %err, "fatal error while dispatching submission");
