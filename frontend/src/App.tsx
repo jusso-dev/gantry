@@ -10,7 +10,6 @@ import { AccountPage } from './pages/AccountPage';
 import { AlertsPage } from './pages/AlertsPage';
 import { CleanFilePage } from './pages/CleanFilePage';
 import { DashboardPage } from './pages/DashboardPage';
-import { DocsPage } from './pages/DocsPage';
 import { GatekeeperPage } from './pages/GatekeeperPage';
 import { HeuristicsPage } from './pages/HeuristicsPage';
 import { ListsPage } from './pages/ListsPage';
@@ -27,6 +26,14 @@ import { SubmitPage } from './pages/SubmitPage';
 import { TransfersPage } from './pages/TransfersPage';
 import { UsersPage } from './pages/UsersPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
+
+// The Knowledge Centre carries several hundred KB of documentation text, so it loads on demand.
+const DocsPage = React.lazy(() => import('./pages/DocsPage').then((m) => ({ default: m.DocsPage })));
+const docsElement = (
+  <React.Suspense fallback={<div className="min-h-screen bg-[var(--color-paper)]" />}>
+    <DocsPage />
+  </React.Suspense>
+);
 
 function AdminRoute({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
@@ -152,8 +159,8 @@ export function App() {
           <BrowserRouter>
             <ErrorBoundary>
               <Routes>
-                <Route path="/docs" element={<DocsPage />} />
-                <Route path="/docs/:slug" element={<DocsPage />} />
+                <Route path="/docs" element={docsElement} />
+                <Route path="/docs/:slug" element={docsElement} />
                 <Route path="/share/:token" element={<PublicSharePage />} />
                 <Route path="*" element={<AuthGate />} />
               </Routes>

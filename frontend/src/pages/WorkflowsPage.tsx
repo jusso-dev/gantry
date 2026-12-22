@@ -3,11 +3,15 @@ import { Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { workflowApi } from '../api/client';
 import type { AlertPriority, AlertStatus, Workflow } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmModal, Modal } from '../components/Modal';
 
 export function WorkflowsPage() {
   const toast = useToast();
+  // Creating, editing, deleting and running workflows are admin-only on the server.
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.is_admin);
   const [items, setItems] = useState<Workflow[]>([]);
   const [loading, setLoading] = useState(true);
   const [runningId, setRunningId] = useState<string | null>(null);
@@ -152,14 +156,16 @@ export function WorkflowsPage() {
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             Refresh
           </button>
-          <button
-            type="button"
-            onClick={openCreate}
-            className="g-btn-primary"
-          >
-            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-            Create workflow
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={openCreate}
+              className="g-btn-primary"
+            >
+              <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+              Create workflow
+            </button>
+          )}
         </div>
       </div>
 
@@ -173,7 +179,7 @@ export function WorkflowsPage() {
                 <th className="px-4 py-2.5 font-medium">State</th>
                 <th className="px-4 py-2.5 font-medium text-right">Hits</th>
                 <th className="px-4 py-2.5 font-medium text-right">Last seen</th>
-                <th className="px-4 py-2.5 font-medium text-right">Controls</th>
+                {isAdmin && <th className="px-4 py-2.5 font-medium text-right">Controls</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
@@ -231,6 +237,7 @@ export function WorkflowsPage() {
                     <td className="px-4 py-3 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                       {formatRelativeTime(wf.last_seen)}
                     </td>
+                    {isAdmin && (
                     <td className="px-4 py-3 align-middle text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
                         <button
@@ -263,12 +270,16 @@ export function WorkflowsPage() {
                         </button>
                       </div>
                     </td>
+                    )}
                   </tr>
                 );
               })}
               {!loading && items.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-12 text-center text-[var(--color-muted)]">
+                  <td
+                    colSpan={isAdmin ? 6 : 5}
+                    className="px-4 py-12 text-center text-[var(--color-muted)]"
+                  >
                     No triage workflows configured.
                   </td>
                 </tr>

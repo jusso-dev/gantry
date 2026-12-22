@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -523,29 +523,38 @@ async fn live_cdr_rebuild_and_transfer_to_splunk_sentinel_retry_cef_ecs_and_tls_
         assert_eq!(recs[0][0]["Metadata"]["sanitized_sha256"], san_sha);
     }
 
-    let sinks_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/api/v4/system/sinks")
-                .header(header::COOKIE, &cookie)
-                .body(axum::body::Body::empty())
+    // The mock sees the request before Gantry sees the reply and counts it, so allow a moment.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let sentinel_stat = loop {
+        let sinks_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v4/system/sinks")
+                    .header(header::COOKIE, &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sinks_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(sinks_resp.into_body(), 1024 * 1024)
+                .await
                 .unwrap(),
         )
-        .await
         .unwrap();
-    let sinks_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(sinks_resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let sinks_arr = sinks_json["api_response"].as_array().unwrap();
-    let sentinel_stat = sinks_arr
-        .iter()
-        .find(|s| s["id"] == "siem-sentinel")
-        .expect("sentinel sink status");
+        let sinks_arr = sinks_json["api_response"].as_array().unwrap();
+        let stat = sinks_arr
+            .iter()
+            .find(|s| s["id"] == "siem-sentinel")
+            .expect("sentinel sink status")
+            .clone();
+        if stat["sent_count"].as_u64().unwrap() >= 1 || Instant::now() >= deadline {
+            break stat;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert!(sentinel_stat["sent_count"].as_u64().unwrap() >= 1);
     assert!(sentinel_stat["retried_count"].as_u64().unwrap() >= 1);
 

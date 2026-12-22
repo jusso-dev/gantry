@@ -3356,8 +3356,31 @@ impl Datastore {
     // ------------------------------------------------------------------------
 
     pub fn put_user(&self, user: &User) -> StoreResult<()> {
+        self.write_user(user, true)
+    }
+
+    /// Insert a brand-new user. Fails with [`StoreError::Conflict`] when the username already
+    /// exists, so a "create" can never silently overwrite an existing account.
+    pub fn create_user(&self, user: &User) -> StoreResult<()> {
+        self.write_user(user, false)
+    }
+
+    fn write_user(&self, user: &User, upsert: bool) -> StoreResult<()> {
         let mut conn = self.conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !upsert {
+            let exists: i64 = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
+                params![user.username],
+                |r| r.get(0),
+            )?;
+            if exists != 0 {
+                return Err(StoreError::Conflict(format!(
+                    "User '{}' already exists",
+                    user.username
+                )));
+            }
+        }
         let data = serde_json::to_string(user)?;
         // Persist password_hash and api_key key_hashes out-of-band because
         // `gantry_models::User` intentionally marks both `#[serde(skip_serializing)]`.
@@ -3540,7 +3563,8 @@ impl Datastore {
     }
 
     /// Atomically add an API key to an existing active user inside an IMMEDIATE transaction.
-    /// Returns `Ok(false)` if the user does not exist or is inactive.
+    /// Returns `Ok(false)` if the user does not exist or is inactive, and
+    /// [`StoreError::Conflict`] if the user already has a key with that name.
     pub fn add_user_api_key(
         &self,
         username: &str,
@@ -3564,6 +3588,11 @@ impl Datastore {
             return Ok(false);
         }
         let mut user = hydrate_user(&d, ph, &kh)?;
+        if user.api_keys.contains_key(key_name) {
+            return Err(StoreError::Conflict(format!(
+                "An API key named '{key_name}' already exists; delete it first or choose another name"
+            )));
+        }
         user.api_keys.insert(key_name.to_string(), key.clone());
         let data = serde_json::to_string(&user)?;
         let key_hashes: BTreeMap<String, String> = user

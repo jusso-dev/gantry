@@ -4723,6 +4723,7 @@ pub async fn mfa_status(
             enabled: rec.enabled,
             enrolled_at: rec.enrolled_at,
             recovery_codes_remaining: rec.recovery_hashes.len(),
+            pending: !rec.enabled,
         },
         None => MfaStatusResponse::default(),
     };
@@ -4920,6 +4921,7 @@ pub async fn mfa_verify(
         enabled: activated.enabled,
         enrolled_at: activated.enrolled_at,
         recovery_codes_remaining: activated.recovery_hashes.len(),
+        pending: false,
     })?;
     if let Some(session) = rotated_session {
         let secure_attr = if request_is_https(&headers, &state) {

@@ -94,10 +94,6 @@ fn truncate_str(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
-fn count_case_sensitive(haystack: &str, needle: &str) -> usize {
-    haystack.matches(needle).count()
-}
-
 fn count_case_insensitive(haystack_lower: &str, needle_lower: &str) -> usize {
     haystack_lower.matches(needle_lower).count()
 }
@@ -123,10 +119,146 @@ fn snippet_around_lower(haystack: &str, haystack_lower: &str, needle_lower: &str
         .collect()
 }
 
+/// PDF whitespace and delimiter bytes that terminate a name token (ISO 32000-1 §7.2.2).
+fn is_pdf_name_terminator(b: u8) -> bool {
+    matches!(
+        b,
+        b'\0'
+            | b'\t'
+            | b'\n'
+            | 0x0C
+            | b'\r'
+            | b' '
+            | b'('
+            | b')'
+            | b'<'
+            | b'>'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'/'
+            | b'%'
+    )
+}
+
+/// Byte ranges of `stream ... endstream` bodies, which hold opaque (usually compressed)
+/// data. Keyword hits inside them are coincidental byte sequences, not PDF syntax.
+fn pdf_stream_body_ranges(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = find_bytes(&data[pos..], b"stream") {
+        let kw = pos + rel;
+        let after = kw + b"stream".len();
+        pos = after;
+        // Skip the tail of `endstream`; a body starts only after `stream` + CRLF or LF.
+        if kw >= 3 && &data[kw - 3..kw] == b"end" {
+            continue;
+        }
+        let body = match data.get(after..after + 2) {
+            Some(b"\r\n") => after + 2,
+            _ if data.get(after) == Some(&b'\n') => after + 1,
+            _ => continue,
+        };
+        let end = find_bytes(&data[body..], b"endstream")
+            .map(|r| body + r)
+            .unwrap_or(data.len());
+        ranges.push((body, end));
+        pos = end;
+    }
+    ranges
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Count `kw` (e.g. `/JS`) as a complete PDF name token outside stream bodies.
+fn count_pdf_name_tokens(data: &[u8], streams: &[(usize, usize)], kw: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    // Hits and `streams` (sorted, non-overlapping) both ascend, so one cursor keeps this linear.
+    let mut range = 0usize;
+    while let Some(rel) = find_bytes(&data[pos..], kw) {
+        let at = pos + rel;
+        let after = at + kw.len();
+        pos = at + 1;
+        if after < data.len() && !is_pdf_name_terminator(data[after]) {
+            continue;
+        }
+        while range < streams.len() && streams[range].1 <= at {
+            range += 1;
+        }
+        if range < streams.len() && streams[range].0 <= at {
+            continue;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Count PDF name keys/values across every parsed object, including objects packed inside
+/// compressed object streams (`/ObjStm`) and names written with `#xx` escapes.
+///
+/// Returns `None` (incomplete) when the document fails to parse, when any object the
+/// cross-reference table places in an object stream was not loaded (the lenient loader can
+/// drop a malformed `/ObjStm`), or when the traversal limit is reached. Callers then keep the
+/// raw byte scan over stream bodies, so a partially parsed PDF cannot hide keys (fail closed).
+fn count_parsed_pdf_names(data: &[u8]) -> Option<BTreeMap<Vec<u8>, usize>> {
+    let opts = lopdf::LoadOptions {
+        max_decompressed_size: Some(64 * 1024 * 1024),
+        ..Default::default()
+    };
+    let doc = lopdf::Document::load_mem_with_options(data, opts).ok()?;
+    let objstm_members_loaded = doc.reference_table.entries.iter().all(|(num, entry)| {
+        !matches!(entry, lopdf::xref::XrefEntry::Compressed { .. })
+            || doc.objects.contains_key(&(*num, 0))
+    });
+    if !objstm_members_loaded {
+        return None;
+    }
+    let mut counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+    let mut stack: Vec<&lopdf::Object> = doc.objects.values().collect();
+    stack.extend(doc.trailer.iter().map(|(_, v)| v));
+    let mut visited = 0usize;
+    while let Some(obj) = stack.pop() {
+        visited += 1;
+        if visited > 1_000_000 {
+            return None;
+        }
+        let dict = match obj {
+            lopdf::Object::Name(n) => {
+                *counts.entry(n.clone()).or_default() += 1;
+                continue;
+            }
+            lopdf::Object::Array(arr) => {
+                stack.extend(arr.iter());
+                continue;
+            }
+            lopdf::Object::Dictionary(d) => d,
+            lopdf::Object::Stream(s) => &s.dict,
+            _ => continue,
+        };
+        for (k, v) in dict.iter() {
+            *counts.entry(k.clone()).or_default() += 1;
+            stack.push(v);
+        }
+    }
+    Some(counts)
+}
+
 fn analyze_pdf(data: &[u8], out: &mut ResultBuilder) {
     let bounded = &data[..data.len().min(MAX_RAW_TEXT_SCAN_BYTES)];
     let text = String::from_utf8_lossy(bounded);
     let lower = text.to_ascii_lowercase();
+    let parsed = count_parsed_pdf_names(bounded);
+    // Only discount hits inside stream bodies when the structure parsed, so a malformed
+    // PDF cannot hide real keys from both passes (fail closed).
+    let streams = if parsed.is_some() {
+        pdf_stream_body_ranges(bounded)
+    } else {
+        Vec::new()
+    };
     let keywords: &[(&str, bool, &str)] = &[
         ("/JavaScript", true, "active_script"),
         ("/JS", true, "active_script"),
@@ -145,7 +277,15 @@ fn analyze_pdf(data: &[u8], out: &mut ResultBuilder) {
     let mut sigs = BTreeMap::new();
 
     for &(kw, is_active, cat) in keywords {
-        let count = count_case_sensitive(&text, kw);
+        // Raw token scan catches malformed PDFs lopdf cannot parse; the parsed count
+        // catches keys hidden in compressed object streams or `#xx`-escaped names.
+        let raw = count_pdf_name_tokens(bounded, &streams, kw.as_bytes());
+        let structural = parsed
+            .as_ref()
+            .and_then(|c| c.get(kw.trim_start_matches('/').as_bytes()))
+            .copied()
+            .unwrap_or(0);
+        let count = raw.max(structural);
         if count > 0 {
             if is_active {
                 active_hits += count;
@@ -854,4 +994,185 @@ fn run_script_doc_blocking(data: &[u8], ftype: &str) -> ServiceOutput {
     }
 
     out.build()
+}
+
+#[cfg(test)]
+mod pdf_token_tests {
+    use lopdf::dictionary;
+
+    use super::*;
+
+    fn score(data: &[u8]) -> i32 {
+        run_script_doc_blocking(data, "document/pdf").total_score()
+    }
+
+    /// Minimal valid PDF whose single page carries an opaque (binary) content stream.
+    fn pdf_with_stream_body(body: &[u8]) -> Vec<u8> {
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let content_id =
+            doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), body.to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn js_and_aa_bytes_inside_stream_data_are_not_active_content() {
+        // Reproduces the GRiCk playbook false positive: `/JS` and `/AA` occurred by chance
+        // inside compressed image data and scored SCR-1 (350).
+        let mut noise = vec![0x8Fu8, 0x02, 0xE1];
+        noise.extend_from_slice(b"\x9c/JSc^N6\xff\x01/AA\xd6_k'_\x00");
+        noise.extend_from_slice(&[0xA7; 64]);
+        assert_eq!(score(&pdf_with_stream_body(&noise)), 0);
+    }
+
+    #[test]
+    fn real_javascript_action_is_still_detected() {
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>\nendobj\n%%EOF";
+        assert_eq!(score(pdf), 350);
+    }
+
+    #[test]
+    fn javascript_hidden_in_object_stream_is_detected() {
+        // Keys packed inside a compressed /ObjStm never appear as raw bytes; the parsed
+        // structure pass must still see them.
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let js_id = doc.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => lopdf::Object::string_literal("app.alert(1)"),
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "AA" => dictionary! { "O" => js_id },
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut out = Vec::new();
+        let opts = lopdf::SaveOptions::builder()
+            .use_object_streams(true)
+            .use_xref_streams(true)
+            .compression_level(6)
+            .build();
+        doc.save_with_options(&mut out, opts).unwrap();
+        assert!(
+            find_bytes(&out, b"/JS").is_none(),
+            "fixture must hide /JS from raw bytes"
+        );
+        assert_eq!(score(&out), 350);
+    }
+
+    #[test]
+    fn unparseable_pdf_fails_closed() {
+        // Truncated/garbled structure: stream bodies are not discounted.
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Length 9 >>\nstream\n/JS (x) /AA <<>>\nendstream";
+        assert_eq!(score(pdf), 350);
+    }
+
+    /// Hand-built PDF with an xref stream that places object 4 inside an uncompressed object
+    /// stream (object 3). `objstm_body` is the object stream's raw (uncompressed) content and
+    /// `objstm_dict_extra` is appended to its dictionary.
+    fn pdf_with_objstm(objstm_dict_extra: &str, objstm_body: &str) -> Vec<u8> {
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        let mut push = |out: &mut Vec<u8>, body: String| {
+            offsets.push(out.len());
+            out.extend_from_slice(body.as_bytes());
+        };
+        push(
+            &mut out,
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /OpenAction 4 0 R >>\nendobj\n".into(),
+        );
+        push(
+            &mut out,
+            "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n".into(),
+        );
+        push(
+            &mut out,
+            format!(
+                "3 0 obj\n<< /Type /ObjStm /N 1 {objstm_dict_extra} /Length {} >>\nstream\n{objstm_body}\nendstream\nendobj\n",
+                objstm_body.len()
+            ),
+        );
+        let xref_off = out.len();
+        // Rows: type(1) field2(2) field3(1); obj 0 free, 1-3 in-file, 4 in objstm 3 index 0, 5 xref.
+        let mut rows: Vec<u8> = vec![0, 0, 0, 0];
+        for off in &offsets {
+            rows.extend_from_slice(&[1, (*off >> 8) as u8, *off as u8, 0]);
+        }
+        rows.extend_from_slice(&[2, 0, 3, 0]);
+        rows.extend_from_slice(&[1, (xref_off >> 8) as u8, xref_off as u8, 0]);
+        out.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /XRef /Size 6 /W [1 2 1] /Root 1 0 R /Length {} >>\nstream\n",
+                rows.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&rows);
+        out.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_off}\n%%EOF").as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn javascript_in_well_formed_uncompressed_object_stream_is_detected() {
+        let pdf = pdf_with_objstm("/First 4", "4 0 << /S /JavaScript /JS (app.alert(1)) >>");
+        assert!(
+            count_parsed_pdf_names(&pdf).is_some(),
+            "well-formed fixture must parse fully"
+        );
+        assert_eq!(score(&pdf), 350);
+    }
+
+    #[test]
+    fn dropped_object_stream_is_reported_incomplete_and_scanned_raw() {
+        // Missing `/First`: the lenient loader drops the object stream but the document still
+        // loads. The parse must be reported incomplete so stream bodies keep their raw scan.
+        let pdf = pdf_with_objstm("", "4 0 << /S /JavaScript /JS (app.alert(1)) >>");
+        assert!(
+            lopdf::Document::load_mem(&pdf).is_ok(),
+            "fixture must still load leniently"
+        );
+        assert!(count_parsed_pdf_names(&pdf).is_none());
+        assert_eq!(score(&pdf), 350);
+    }
+
+    #[test]
+    fn longer_names_sharing_a_prefix_are_not_counted() {
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /JSONData (x) /AAPL 1 >>\nendobj\n%%EOF";
+        assert_eq!(score(pdf), 0);
+    }
 }

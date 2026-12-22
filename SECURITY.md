@@ -23,7 +23,7 @@ Gantry is currently in pre-1.0 development (`0.1.x`). Security fixes are applied
 
 Submit a private report directly through GitHub Security Advisories:
 
-- **URL:** <https://github.com/jusso-dev/gantry/security/advisories/new>
+- **URL:** <https://github.com/yumaitau/gantry/security/advisories/new>
 
 This creates an encrypted, private discussion with the maintainers where we can triage, collaborate on a fix, and request a CVE if warranted.
 
@@ -87,7 +87,7 @@ Vulnerabilities in Gantry's codebase or default container packaging, including:
 The following are considered deployment misconfigurations rather than vulnerabilities in Gantry itself:
 
 - Exposing `--no-auth` / `GANTRY_NO_AUTH=true` to untrusted networks.
-- Running in production with the default development password (`gantry-admin`).
+- Running in production with a weak or well-known `GANTRY_ADMIN_PASSWORD` (for example `gantry-admin`, which Gantry already refuses on non-loopback binds), or leaving a generated `bootstrap-admin-password.txt` unrotated in the data directory.
 - Running without TLS termination on untrusted networks (or without `GANTRY_COOKIE_SECURE=true` / `X-Forwarded-Proto: https`).
 - Disabling `--cdr-sandbox` when processing untrusted files at scale, or relaxing `SysPolicyLimits` to unsafe values.
 - Exposing `/metrics` via `--metrics-public` on public networks.

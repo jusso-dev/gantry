@@ -172,7 +172,8 @@ type ThreatFeedKind =
   | 'malware_bazaar_sha256'
   | 'threat_fox_ioc'
   | 'yara_ruleset'
-  | 'osv_advisory_bundle';
+  | 'osv_advisory_bundle'
+  | 'stix2';
 
 interface ThreatFeedSyncSummary {
   kind: ThreatFeedKind;
@@ -261,6 +262,12 @@ const FEED_KIND_META: Record<
     label: 'OSV Advisory Bundle',
     defaultSource: 'osv-offline-bundle',
     placeholder: '[{"id":"CVE-2021-44228","ecosystem":"Maven","package":"org.apache.logging.log4j:log4j-core","affected_lt":"2.17.0","severity":"critical","summary":"Log4Shell RCE"}]',
+    accept: '.json',
+  },
+  stix2: {
+    label: 'STIX 2.1 Bundle',
+    defaultSource: 'stix2_bundle',
+    placeholder: '{"type":"bundle","id":"bundle--...","objects":[{"type":"indicator","pattern":"[file:hashes.\'SHA-256\' = \'44d88612...\']","pattern_type":"stix"}]}',
     accept: '.json',
   },
 };
@@ -2696,7 +2703,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
         body: {
           kind: feedKind,
           source: feedSource.trim() || FEED_KIND_META[feedKind].defaultSource,
-          content: feedContent,
+          data: feedContent,
         },
       });
       setSyncSummary(summary);

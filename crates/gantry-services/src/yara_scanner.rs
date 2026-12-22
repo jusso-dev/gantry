@@ -2726,6 +2726,83 @@ impl GantryService for YaraScannerService {
     }
 }
 
+/// Original `Suspicious_PDF_JavaScript` body. It matched the bare 3-byte tokens `/JS` and
+/// `/AA`, which occur by chance inside compressed image/font streams of large PDFs, so
+/// benign documents scored 500. Kept so stored copies can be upgraded in place.
+const PDF_JS_RULE_V1: &str = r#"
+rule Suspicious_PDF_JavaScript : pdf javascript {
+    meta:
+        description = "PDF document with embedded JavaScript and automatic action trigger"
+        author = "Gantry"
+        score = 500
+        mitre_attack = "T1204.002, T1059.007"
+        implant = "PDF-ActiveContent"
+    strings:
+        $pdf = "%PDF-" ascii
+        $js1 = "/JavaScript" ascii
+        $js2 = "/JS" ascii
+        $act1 = "/OpenAction" ascii
+        $act2 = "/AA" ascii
+        $act3 = "/Launch" ascii
+    condition:
+        $pdf and any of ($js*) and any of ($act*)
+}
+"#;
+
+/// Second shipped body: required value syntax after each key, but only whitespace as a
+/// separator, so PDF comments between tokens (valid syntax) evaded it.
+const PDF_JS_RULE_V2: &str = r#"
+rule Suspicious_PDF_JavaScript : pdf javascript {
+    meta:
+        description = "PDF document with embedded JavaScript and automatic action trigger"
+        author = "Gantry"
+        score = 500
+        mitre_attack = "T1204.002, T1059.007"
+        implant = "PDF-ActiveContent"
+    strings:
+        $pdf = "%PDF-" ascii
+        $js1 = /\/S\s*\/JavaScript[\s\/>]/ ascii
+        $js2 = /\/JS\s*(\(|<[0-9A-Fa-f\s]|[0-9]+\s+[0-9]+\s+R)/ ascii
+        $act1 = /\/OpenAction\s*(\[|<<|[0-9]+\s+[0-9]+\s+R)/ ascii
+        $act2 = /\/AA\s*(<<|[0-9]+\s+[0-9]+\s+R)/ ascii
+        $act3 = /\/S\s*\/Launch[\s\/>]/ ascii
+    condition:
+        $pdf and any of ($js*) and any of ($act*)
+}
+"#;
+
+/// Current body. Requires each key to be followed by the value syntax it takes in a real PDF object
+/// (string, hex string, dictionary, array or indirect reference), not just the name bytes,
+/// allowing PDF whitespace or `%` comments between tokens.
+const PDF_JS_RULE_V3: &str = r#"
+rule Suspicious_PDF_JavaScript : pdf javascript {
+    meta:
+        description = "PDF document with embedded JavaScript and automatic action trigger"
+        author = "Gantry"
+        score = 500
+        mitre_attack = "T1204.002, T1059.007"
+        implant = "PDF-ActiveContent"
+    strings:
+        $pdf = "%PDF-" ascii
+        $js1 = /\/S(\s|%[^\r\n]*[\r\n])*\/JavaScript[\s\/>%]/ ascii
+        $js2 = /\/JS(\s|%[^\r\n]*[\r\n])*(\(|<[0-9A-Fa-f\s]|[0-9]+(\s|%[^\r\n]*[\r\n])+[0-9]+(\s|%[^\r\n]*[\r\n])+R)/ ascii
+        $act1 = /\/OpenAction(\s|%[^\r\n]*[\r\n])*(\[|<<|[0-9]+(\s|%[^\r\n]*[\r\n])+[0-9]+(\s|%[^\r\n]*[\r\n])+R)/ ascii
+        $act2 = /\/AA(\s|%[^\r\n]*[\r\n])*(<<|[0-9]+(\s|%[^\r\n]*[\r\n])+[0-9]+(\s|%[^\r\n]*[\r\n])+R)/ ascii
+        $act3 = /\/S(\s|%[^\r\n]*[\r\n])*\/Launch[\s\/>%]/ ascii
+    condition:
+        $pdf and any of ($js*) and any of ($act*)
+}
+"#;
+
+/// `(signature id, superseded rule body)` pairs. A stored built-in whose body still equals a
+/// superseded version is replaced with the current body on startup; edited copies are kept.
+pub fn superseded_builtin_signature_bodies() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("gantry_pdf_js", PDF_JS_RULE_V1),
+        ("gantry_pdf_js", PDF_JS_RULE_V2),
+    ]
+}
+
 fn builtin_signature_timestamp() -> DateTime<Utc> {
     static BUILTIN_TS: OnceLock<DateTime<Utc>> = OnceLock::new();
     *BUILTIN_TS.get_or_init(Utc::now)
@@ -2945,25 +3022,7 @@ rule Ransomware_Note_Indicators : ransomware {
             "gantry_pdf_js",
             "Suspicious_PDF_JavaScript",
             "Detects PDF files combining embedded JavaScript with automatic execution triggers.",
-            r#"
-rule Suspicious_PDF_JavaScript : pdf javascript {
-    meta:
-        description = "PDF document with embedded JavaScript and automatic action trigger"
-        author = "Gantry"
-        score = 500
-        mitre_attack = "T1204.002, T1059.007"
-        implant = "PDF-ActiveContent"
-    strings:
-        $pdf = "%PDF-" ascii
-        $js1 = "/JavaScript" ascii
-        $js2 = "/JS" ascii
-        $act1 = "/OpenAction" ascii
-        $act2 = "/AA" ascii
-        $act3 = "/Launch" ascii
-    condition:
-        $pdf and any of ($js*) and any of ($act*)
-}
-"#,
+            PDF_JS_RULE_V3,
         ),
         make_builtin_sig(
             "gantry_encoded_bash_dropper",
@@ -3638,5 +3697,56 @@ rule Wide_Odd_Offset {
         ] {
             assert!(check_rule_condition(&rule(bad)).is_err(), "{bad}");
         }
+    }
+
+    fn pdf_js_rule(body: &str) -> YaraRule {
+        parse_yara_rules(body).unwrap().remove(0)
+    }
+
+    #[test]
+    fn pdf_js_rule_ignores_bare_name_bytes_in_binary_data() {
+        // GRiCk playbook false positive: `/AA` and `/JS` appeared by chance in Flate data.
+        let data = b"%PDF-1.7\n5 0 obj\n<< /Length 40 /Filter /FlateDecode >>\nstream\n\x9c\xe6'/AA\xd6_k\x9e\xff w/JSc^N6 Hn\nendstream\nendobj\n%%EOF";
+        assert!(evaluate_rule(&pdf_js_rule(PDF_JS_RULE_V1), data)
+            .unwrap()
+            .is_some());
+        assert!(evaluate_rule(&pdf_js_rule(PDF_JS_RULE_V2), data)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn pdf_js_rule_still_matches_real_actions() {
+        let cases: &[&[u8]] = &[
+            b"%PDF-1.7\n<< /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>",
+            b"%PDF-1.7\n<< /AA << /O 7 0 R >> >> 7 0 obj << /S/JavaScript/JS 8 0 R >>",
+            b"%PDF-1.7\n<< /OpenAction [3 0 R /Fit] /Names << /JS <6170702e616c657274> >> >>",
+            // PDF comments are valid token separators.
+            b"%PDF-1.7\n<< /OpenAction%c\n2 0 R >> 2 0 obj << /S%c\n/JavaScript /JS%c\n(app.alert(1)) >>",
+            b"%PDF-1.7\n<< /AA%c\n<< /O 7 0 R >> >> 7 0 obj << /S /JavaScript /JS 8%c\n0 R >>",
+        ];
+        let rule = pdf_js_rule(PDF_JS_RULE_V3);
+        for c in cases {
+            assert!(
+                evaluate_rule(&rule, c).unwrap().is_some(),
+                "{}",
+                String::from_utf8_lossy(c)
+            );
+        }
+    }
+
+    #[test]
+    fn superseded_pdf_js_body_is_the_rule_shipped_before_v2() {
+        let current = default_signatures()
+            .into_iter()
+            .find(|s| s.id == "gantry_pdf_js")
+            .unwrap();
+        assert_eq!(current.data, PDF_JS_RULE_V3.trim());
+        assert!(superseded_builtin_signature_bodies()
+            .iter()
+            .any(|(id, body)| *id == "gantry_pdf_js" && body.trim() == PDF_JS_RULE_V1.trim()));
+        assert!(superseded_builtin_signature_bodies()
+            .iter()
+            .any(|(id, body)| *id == "gantry_pdf_js" && body.trim() == PDF_JS_RULE_V2.trim()));
     }
 }

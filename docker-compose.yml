@@ -16,8 +16,9 @@ services:
     environment:
       GANTRY_BIND: "0.0.0.0:8080"
       GANTRY_DATA_DIR: "/data"
-      # Required. The container binds to 0.0.0.0, where Gantry refuses the default dev password.
-      GANTRY_ADMIN_PASSWORD: "${GANTRY_ADMIN_PASSWORD:?set GANTRY_ADMIN_PASSWORD to a strong password}"
+      # Required: the container binds 0.0.0.0, so the server refuses to seed the admin account
+      # on a fresh volume without a strong password (the factory default is rejected).
+      GANTRY_ADMIN_PASSWORD: "${GANTRY_ADMIN_PASSWORD:?set a strong admin password in GANTRY_ADMIN_PASSWORD}"
       # Set to "true" for passwordless single-analyst local lab mode
       GANTRY_NO_AUTH: "${GANTRY_NO_AUTH:-false}"
       # Optional shared secret for external workers (/api/v1/service/*)
@@ -37,14 +38,8 @@ services:
     volumes:
       - gantry_data:/data
     healthcheck:
-      # The runtime image has no shell or curl.
-      test:
-        [
-          "CMD",
-          "/usr/local/bin/gantry",
-          "--healthcheck",
-          "http://127.0.0.1:8080/readyz",
-        ]
+      # The runtime image has no shell utilities such as curl; use the binary's built-in probe.
+      test: ["CMD", "/usr/local/bin/gantry", "--healthcheck", "http://127.0.0.1:8080/readyz"]
       interval: 30s
       timeout: 5s
       start_period: 10s

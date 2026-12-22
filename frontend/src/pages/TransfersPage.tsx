@@ -594,9 +594,11 @@ function normalizeExternalShare(raw: unknown): ExternalShare {
 function normalizeMfaStatus(raw: unknown): MfaStatus {
   const o = asRecord(raw);
   const enabled = asBoolean(o.enabled, false);
+  // `pending` is true when a secret was issued by /mfa/enroll but not yet verified.
+  const pending = !enabled && asBoolean(o.pending, false);
   return {
     enabled,
-    enrolled: enabled,
+    enrolled: enabled || pending,
     verified: enabled,
     remaining_recovery_codes: asNumber(
       o.recovery_codes_remaining,
@@ -3019,11 +3021,17 @@ function IdentityAndConnectorsTab({
   defaultClassification: string;
 }) {
   const toast = useToast();
+  const { user } = useAuth();
+  // With authentication on, the server requires the account password to enrol or disable MFA.
+  const passwordRequired = !user?.no_auth;
 
   // ---- Section A: Self-Service TOTP MFA ----
   const [mfaStatus, setMfaStatus] = useState<MfaStatus | null>(null);
   const [loadingMfa, setLoadingMfa] = useState(false);
   const [enrollingMfa, setEnrollingMfa] = useState(false);
+  const [showEnrollForm, setShowEnrollForm] = useState(false);
+  const [enrollPassword, setEnrollPassword] = useState('');
+  const [disablePassword, setDisablePassword] = useState('');
   const [enrollment, setEnrollment] = useState<MfaEnrollResponse | null>(null);
   const [verifyCode, setVerifyCode] = useState('');
   const [verifyingMfa, setVerifyingMfa] = useState(false);
@@ -3132,10 +3140,18 @@ function IdentityAndConnectorsTab({
   }, [isAdmin, loadMfaStatus, loadConnectors, loadSsoProviders, loadDirectoryConfig]);
 
   // ---- Section A Handlers ----
-  const handleEnrollMfa = async () => {
+  const handleEnrollMfa = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (passwordRequired && !enrollPassword) {
+      toast.error('Enter your current password to start MFA enrollment.');
+      return;
+    }
     setEnrollingMfa(true);
     try {
-      const raw = await apiRequest<unknown>('/api/v4/auth/mfa/enroll', { method: 'POST', body: {} });
+      const raw = await apiRequest<unknown>('/api/v4/auth/mfa/enroll', {
+        method: 'POST',
+        body: passwordRequired ? { current_password: enrollPassword } : {},
+      });
       const o = asRecord(raw);
       const enrolled: MfaEnrollResponse = {
         secret: asString(o.secret_b32, asString(o.secret, asString(o.base32_secret, ''))),
@@ -3143,6 +3159,8 @@ function IdentityAndConnectorsTab({
         recovery_codes: asStringArray(o.recovery_codes),
       };
       setEnrollment(enrolled);
+      setEnrollPassword('');
+      setShowEnrollForm(false);
       toast.success('MFA secret generated. Add it to your authenticator app and verify with a 6-digit code.');
       await loadMfaStatus();
     } catch (err) {
@@ -3179,22 +3197,38 @@ function IdentityAndConnectorsTab({
   const handleDisableMfa = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = disableCode.trim();
-    if (!trimmed) {
+    // A pending (unverified) enrollment can be cancelled without a code or password.
+    const mfaActive = Boolean(mfaStatus?.enabled);
+    if (mfaActive && !trimmed) {
       toast.error('Enter a current 6-digit TOTP code or recovery code to disable MFA.');
+      return;
+    }
+    if (passwordRequired && mfaActive && !disablePassword) {
+      toast.error('Enter your current password to disable MFA.');
       return;
     }
     setDisablingMfa(true);
     try {
       const digitsOnly = trimmed.replace(/\s+/g, '');
-      const body = /^\d{6}$/.test(digitsOnly)
-        ? { totp_code: digitsOnly }
-        : { recovery_code: trimmed };
+      const body: Record<string, string> = !trimmed
+        ? {}
+        : /^\d{6}$/.test(digitsOnly)
+          ? { totp_code: digitsOnly }
+          : { recovery_code: trimmed };
+      if (passwordRequired && mfaActive && disablePassword) {
+        body.current_password = disablePassword;
+      }
       await apiRequest<unknown>('/api/v4/auth/mfa/disable', {
         method: 'POST',
         body,
       });
-      toast.success('TOTP MFA has been disabled for your account.');
+      toast.success(
+        mfaActive
+          ? 'TOTP MFA has been disabled for your account.'
+          : 'Pending TOTP enrollment cancelled.'
+      );
       setDisableCode('');
+      setDisablePassword('');
       setShowDisableForm(false);
       setEnrollment(null);
       await loadMfaStatus();
@@ -3494,7 +3528,9 @@ function IdentityAndConnectorsTab({
               {!mfaStatus?.enabled && (
                 <button
                   type="button"
-                  onClick={() => void handleEnrollMfa()}
+                  onClick={() =>
+                    passwordRequired ? setShowEnrollForm((v) => !v) : void handleEnrollMfa()
+                  }
                   disabled={enrollingMfa}
                   className="g-btn-primary h-8 text-xs"
                 >
@@ -3519,6 +3555,47 @@ function IdentityAndConnectorsTab({
               )}
             </div>
           </div>
+
+          {/* Password confirmation before a new TOTP secret is issued */}
+          {showEnrollForm && passwordRequired && !mfaStatus?.enabled && (
+            <form
+              onSubmit={(e) => void handleEnrollMfa(e)}
+              className="pt-4 border-t border-[var(--color-rule)] flex flex-wrap items-end gap-3"
+            >
+              <div className="flex-1 min-w-[220px] space-y-1">
+                <label className="block text-xs font-medium text-[var(--color-ink-2)]">
+                  Confirm your current password
+                </label>
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={enrollPassword}
+                  onChange={(e) => setEnrollPassword(e.target.value)}
+                  className="g-input text-xs max-w-[260px]"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <button type="submit" disabled={enrollingMfa} className="g-btn-primary h-9">
+                  {enrollingMfa ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
+                  ) : (
+                    <KeyRound className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  )}
+                  Generate secret
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowEnrollForm(false);
+                    setEnrollPassword('');
+                  }}
+                  className="g-btn-secondary h-9"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
 
           {/* Enrollment Material (Base32 Secret, otpauth:// URI, Recovery Codes) */}
           {enrollment && (
@@ -3648,7 +3725,9 @@ function IdentityAndConnectorsTab({
             >
               <div className="flex-1 min-w-[220px] space-y-1">
                 <label className="block text-xs font-semibold text-[var(--verdict-critical)]">
-                  Confirm disable MFA (enter current 6-digit code or recovery code)
+                  {mfaStatus?.enabled
+                    ? 'Confirm disable MFA (enter current 6-digit code or recovery code)'
+                    : 'Cancel pending enrollment (no code required)'}
                 </label>
                 <input
                   type="text"
@@ -3658,6 +3737,20 @@ function IdentityAndConnectorsTab({
                   className="g-input font-mono text-xs max-w-[260px]"
                 />
               </div>
+              {passwordRequired && mfaStatus?.enabled && (
+                <div className="min-w-[200px] space-y-1">
+                  <label className="block text-xs font-semibold text-[var(--verdict-critical)]">
+                    Current password
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    value={disablePassword}
+                    onChange={(e) => setDisablePassword(e.target.value)}
+                    className="g-input text-xs max-w-[220px]"
+                  />
+                </div>
+              )}
               <div className="flex items-center gap-2">
                 <button type="submit" disabled={disablingMfa} className="g-btn-danger h-9">
                   {disablingMfa ? (
@@ -3669,7 +3762,10 @@ function IdentityAndConnectorsTab({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowDisableForm(false)}
+                  onClick={() => {
+                    setShowDisableForm(false);
+                    setDisablePassword('');
+                  }}
                   className="g-btn-secondary h-9"
                 >
                   Cancel

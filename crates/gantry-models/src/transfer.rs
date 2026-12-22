@@ -1181,6 +1181,9 @@ pub struct MfaStatusResponse {
     pub enrolled_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub recovery_codes_remaining: usize,
+    /// `true` when a secret has been issued by `/mfa/enroll` but not yet confirmed via `/mfa/verify`.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 /// Enterprise SSO (OIDC / OAuth2 / SAML) identity provider configuration.

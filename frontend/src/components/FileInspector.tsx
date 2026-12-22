@@ -28,6 +28,7 @@ import type {
   FileStringsResponse,
 } from '../api/types';
 import { bytesToSize, formatRelativeTime, getFileTypeLabel } from '../lib/format';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { CopyButton } from './CopyButton';
 import { EntropyBar } from './Charts';
@@ -220,6 +221,9 @@ export function FileInspector({
   onSelectFile?: (sha256: string) => void;
 }) {
   const toast = useToast();
+  // Adding to the badlist/safelist is admin-only on the server.
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.is_admin);
   const [tab, setTab] = useState<InspectorTab>('results');
 
   // Hex state
@@ -439,28 +443,32 @@ export function FileInspector({
               <ShieldCheck className="w-3.5 h-3.5" style={{ color: 'var(--color-accent)' }} />
               CDR Disarm
             </button>
-            <button
-              type="button"
-              onClick={() => setListModal('badlist')}
-              className="g-btn-secondary h-8 px-2.5 text-xs"
-            >
-              <ShieldBan
-                className="w-3.5 h-3.5"
-                style={{ color: 'var(--verdict-malicious)' }}
-              />
-              Badlist
-            </button>
-            <button
-              type="button"
-              onClick={() => setListModal('safelist')}
-              className="g-btn-secondary h-8 px-2.5 text-xs"
-            >
-              <ShieldCheck
-                className="w-3.5 h-3.5"
-                style={{ color: 'var(--verdict-safe)' }}
-              />
-              Safelist
-            </button>
+            {isAdmin && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setListModal('badlist')}
+                  className="g-btn-secondary h-8 px-2.5 text-xs"
+                >
+                  <ShieldBan
+                    className="w-3.5 h-3.5"
+                    style={{ color: 'var(--verdict-malicious)' }}
+                  />
+                  Badlist
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setListModal('safelist')}
+                  className="g-btn-secondary h-8 px-2.5 text-xs"
+                >
+                  <ShieldCheck
+                    className="w-3.5 h-3.5"
+                    style={{ color: 'var(--verdict-safe)' }}
+                  />
+                  Safelist
+                </button>
+              </>
+            )}
           </div>
         </div>
 

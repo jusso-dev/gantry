@@ -30,7 +30,7 @@ Mail Gateway / Exchange Receive Connector (or M365 Power Automate)
 ### Three Ways to Connect Exchange & Email
 1. **Exchange On-Premises / Exchange Online Smart-Host Relay (Postfix / Haraka / Python SMTP Bridge):**  
    Route inbound mail from your Exchange Online Partner Connector or on-premises Receive Connector through a lightweight SMTP relay bridge (working reference implementation included in `ExchangeGantryRelay` inside [`scripts/integration-proof.py`](../scripts/integration-proof.py)):
-   - Calls `POST /api/v4/cdr/protect/?policy=default&include_file=true` on `.eml` and every attachment.
+   - Calls `POST /api/v4/cdr/protect/?policy=default` on `.eml` and every attachment (the JSON response carries the rebuilt file as `sanitized_base64`; use `format=binary` to receive the bytes directly).
    - Evaluates rebuilt attachments against `POST /api/v4/gatekeeper/evaluate` (`profile: "email-gateway"`) and email text bodies against `POST /api/v4/dlp/scan`.
    - Rejects DLP/policy violations with `SMTP 550 5.7.1` before Exchange accepts the message, or delivers the clean rebuilt attachments into Exchange.
 2. **Existing Secure Email Gateway with ICAP (Proofpoint, Clearswift, Cisco ESA, Squid/Proxy Mail Bridge):**  
@@ -38,7 +38,7 @@ Mail Gateway / Exchange Receive Connector (or M365 Power Automate)
    - `icap://<gantry-host>:1344/respmod?policy=strict`
 3. **Microsoft 365 Shared Intake Mailboxes (`grants@`, `submissions@`, `enquiries@`):**  
    Use a **Power Automate** or **Azure Logic App** flow triggered on *"When a new email arrives in a shared mailbox"*:
-   - HTTP POST each attachment to `POST https://<gantry>/api/v4/cdr/protect/?policy=default&include_file=true` (or `POST /api/v4/transfer/submit` when two-person human approval is required).
+   - HTTP POST each attachment to `POST https://<gantry>/api/v4/cdr/protect/?policy=default&format=binary` (or `POST /api/v4/transfer/submit` when two-person human approval is required).
    - Write the clean rebuilt attachment directly into SharePoint / Teams and log the Gantry audit ID.
 
 ---
@@ -46,14 +46,14 @@ Mail Gateway / Exchange Receive Connector (or M365 Power Automate)
 ## Example 2: Connecting SFTP & Managed File Transfer Tools
 
 ### Where Gantry Sits
-You do **not** need to ask external suppliers or partner agencies to change their SFTP client. Partners keep using **OpenSSH `sftp`, WinSCP, FileZilla, SFTPGo, GoAnywhere, MOVEit, or AWS Transfer Family**. Gantry watches the SFTP landing folder automatically using its built-in **Watched Folder Connector**.
+You do **not** need to ask external suppliers or partner agencies to change their SFTP client. Partners keep using **OpenSSH `sftp`, WinSCP, FileZilla, SFTPGo, GoAnywhere, MOVEit, or AWS Transfer Family**. Gantry processes the SFTP landing folder using its built-in **Watched Folder Connector**. In this release a sweep runs only when triggered (**Sweep now** in the console, or `POST /api/v4/transfer/connectors/{id}/run` from a scheduler such as cron or a systemd timer); `poll_interval_secs` is stored but no scheduled polling task runs it.
 
 ```
 External Partner (WinSCP / FileZilla / OpenSSH sftp / Partner Script)
       │  Uploads untrusted files via SFTP (port 22)
       ▼
 SFTP Server Landing Directory  (/data/transfers/sftp-in)
-      │  Gantry Watched Folder Connector picks up & deletes dirty original
+      │  Gantry Watched Folder Connector sweep picks up & deletes dirty original
       ▼
 ┌────────────────────────────────────────────────────────────────┐
 │  Gantry (Watched Folder Connector + Deep CDR + DLP)            │
@@ -86,6 +86,7 @@ Mount your SFTP server's chroot intake directory to `/data/transfers/sftp-in` (k
 
 - **Works with any SFTP server:** OpenSSH (`atmoz/sftp`, Linux `sshd`), SFTPGo, AWS Transfer Family (EFS mount), Azure Blob SFTP (blobfuse mount), or on-premises Windows/Linux MFT servers sharing an NFS/SMB mount.
 - **Zero dirty leftovers:** `delete_source_after_ingest: true` removes the untrusted upload immediately after Gantry ingests it.
+- **Triggering sweeps:** call `POST /api/v4/transfer/connectors/sftp-intake/run` (admin, up to 32 files per sweep) on a schedule; the proof script below does exactly this.
 
 ---
 
