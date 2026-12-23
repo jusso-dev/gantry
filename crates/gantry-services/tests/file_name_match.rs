@@ -303,6 +303,9 @@ fn a_message_that_hides_a_part_after_its_end_marker_is_refused() {
         format!("--B\r\n{plain}--B--\r\n--B\r\n{part}--B--\r\n"),
         format!("--B\r\r\n{part}--B\r\n{plain}--B--\r\n"),
         format!("--B\r\n{plain}--B--\x0b\r\n--B\r\n{part}--B--\r\n"),
+        format!("--B\r.\n{part}--B\r\n{plain}--B--\r\n"),
+        format!("note\r--B\n{part}--B\r\n{plain}--B--\r\n"),
+        format!("--B x\r\n{part}--B\r\n{plain}--B--\r\n"),
         format!("--B\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n{plain}--B--\r\n--B\r\n{part}--B--\r\n"),
     ] {
         let message = format!("{head}{body}");

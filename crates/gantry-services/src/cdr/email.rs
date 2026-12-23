@@ -823,19 +823,17 @@ fn serialize_message(headers: &[ParsedHeader], body: &[u8]) -> Vec<u8> {
 
 /// Split a `multipart/*` body cleanly by RFC 2046 `--{boundary}` / `--{boundary}--` markers
 /// in a single O(1)-auxiliary-memory streaming pass (avoiding per-line span allocation DoS).
-/// True when mail programs could disagree on whether `line` separates two parts. Some ignore control
-/// characters after a boundary, and some do not.
+/// True when mail programs could disagree on whether `line`, which is not a valid boundary, separates
+/// two parts. Some end a line at a lone carriage return, and some ignore whatever follows a boundary
+/// after white space or a control character.
 fn is_unclear_boundary(line: &[u8], delim: &[u8]) -> bool {
-    let Some(rest) = line.strip_prefix(delim) else {
-        return false;
-    };
-    let ignorable = |b: &u8| b.is_ascii_whitespace() || b.is_ascii_control();
-    let end = rest
-        .iter()
-        .rposition(|b| !ignorable(b))
-        .map_or(0, |i| i + 1);
-    let start = rest.iter().position(|b| !ignorable(b)).unwrap_or(end);
-    matches!(&rest[start..end], b"" | b"--")
+    line.split(|&b| b == b'\r').any(|line| {
+        line.strip_prefix(delim).is_some_and(|rest| {
+            let rest = rest.strip_prefix(b"--").unwrap_or(rest);
+            rest.first()
+                .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        })
+    })
 }
 
 fn split_multipart_body<'a>(
