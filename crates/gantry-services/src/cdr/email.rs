@@ -823,6 +823,21 @@ fn serialize_message(headers: &[ParsedHeader], body: &[u8]) -> Vec<u8> {
 
 /// Split a `multipart/*` body cleanly by RFC 2046 `--{boundary}` / `--{boundary}--` markers
 /// in a single O(1)-auxiliary-memory streaming pass (avoiding per-line span allocation DoS).
+/// True when mail programs could disagree on whether `line` separates two parts. Some ignore control
+/// characters after a boundary, and some do not.
+fn is_unclear_boundary(line: &[u8], delim: &[u8]) -> bool {
+    let Some(rest) = line.strip_prefix(delim) else {
+        return false;
+    };
+    let ignorable = |b: &u8| b.is_ascii_whitespace() || b.is_ascii_control();
+    let end = rest
+        .iter()
+        .rposition(|b| !ignorable(b))
+        .map_or(0, |i| i + 1);
+    let start = rest.iter().position(|b| !ignorable(b)).unwrap_or(end);
+    matches!(&rest[start..end], b"" | b"--")
+}
+
 fn split_multipart_body<'a>(
     body: &'a [u8],
     boundary: &str,
@@ -864,15 +879,22 @@ fn split_multipart_body<'a>(
 
         let line = &body[line_start..content_end];
         let line_trimmed = trim_trailing_lwsp(line);
-        if line_trimmed == close_bytes {
+        let is_boundary = line_trimmed == close_bytes || line_trimmed == delim_bytes;
+        if !is_boundary && is_unclear_boundary(line, delim_bytes) {
+            return Err("MIME boundary line is malformed");
+        }
+        // Mail programs that carry on after the closing boundary would show parts that were never
+        // inspected.
+        if saw_close && line_trimmed == delim_bytes {
+            return Err("MIME parts continue after the closing boundary");
+        }
+        if line_trimmed == close_bytes && !saw_close {
             if let Some(pstart) = current_start {
                 let pend = strip_single_trailing_crlf(body, pstart, line_start);
                 parts.push(&body[pstart..pend]);
             }
             saw_close = true;
-            break;
-        }
-        if line_trimmed == delim_bytes {
+        } else if line_trimmed == delim_bytes {
             if let Some(pstart) = current_start {
                 if parts.len() >= MAX_MIME_PARTS {
                     return Err("MIME part count exceeds safety limit");

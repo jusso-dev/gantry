@@ -291,3 +291,34 @@ fn quotes_inside_an_attachment_name_do_not_hide_what_it_is() {
         assert!(!text.contains("gantry-test"), "{name}: {text}");
     }
 }
+
+/// Mail programs that carry on after the end marker would show a part that nobody checked.
+#[test]
+fn a_message_that_hides_a_part_after_its_end_marker_is_refused() {
+    let policy = CdrPolicy::preset_default();
+    let part = "Content-Type: text/html\r\n\r\n<script>gantry-test</script>\r\n";
+    let plain = "Content-Type: text/plain\r\n\r\nhi\r\n";
+    let head = "From: a@example.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n";
+    for body in [
+        format!("--B\r\n{plain}--B--\r\n--B\r\n{part}--B--\r\n"),
+        format!("--B\r\r\n{part}--B\r\n{plain}--B--\r\n"),
+        format!("--B\r\n{plain}--B--\x0b\r\n--B\r\n{part}--B--\r\n"),
+        format!("--B\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n{plain}--B--\r\n--B\r\n{part}--B--\r\n"),
+    ] {
+        let message = format!("{head}{body}");
+        let (_, out) = protect_bytes(message.as_bytes(), "document/email", "m.eml", &policy);
+        assert!(out.is_none(), "{body:?}");
+        assert!(collect_mime_leaves(message.as_bytes()).is_err(), "{body:?}");
+    }
+    // A longer boundary that starts the same way, text after the end, and a doubled end marker are
+    // all found in ordinary mail.
+    for body in [
+        format!("--B\r\nContent-Type: multipart/mixed; boundary=B1\r\n\r\n--B1\r\n{plain}--B1--\r\n\r\n--B--\r\n"),
+        format!("--B\r\n{plain}--B--\r\nSent to the list.\r\n"),
+        format!("--B\r\n{plain}--B--\r\n--B--\r\n"),
+    ] {
+        let message = format!("{head}{body}");
+        let (_, out) = protect_bytes(message.as_bytes(), "document/email", "m.eml", &policy);
+        assert!(out.is_some(), "{body:?}");
+    }
+}

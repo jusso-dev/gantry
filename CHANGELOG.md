@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Web pages that contain an `<svg>` element are cleaned as HTML, not as SVG.
   - ICAP checks every name in `Content-Disposition`, and refuses a body whose name and `Content-Type` need different cleaning or whose headers contradict each other. A body with no `Content-Type` that starts with markup is cleaned as a web page.
   - An attached message named after its subject, such as `Fwd: plan.xlsx`, is renamed to end in `.eml`.
+  - Attachment names are judged without quotes inside them, so `a.b"at"` counts as `a.bat`.
+  - An email with parts after its closing boundary, or with a boundary line that mail programs read differently, is refused. Those parts were delivered without being checked.
   - Fixed a crash in the SVG engine on a malformed processing instruction.
   - **Behaviour change:** web pages named `.doc` or `.xls`, web archives (`.mht`), and text formats with an unfamiliar extension are no longer released.
 - **Adversarial review fixes (December 2026).** Each was reproduced against a running server where possible, and the main ones have regression tests (`review_regressions.rs`, `review_regressions_e2e.rs`).
