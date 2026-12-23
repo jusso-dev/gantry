@@ -201,10 +201,23 @@ fn text_samples(text: &str) -> Vec<Sample> {
     samples
 }
 
-/// `text` in a PDF. Kept apart because text that spells out a malware signature is not malware
-/// once it is only words on a page.
-fn pdf_samples(text: &str) -> Vec<Sample> {
+/// `text` that can be read on screen but not by searching the file. Kept apart because text that
+/// spells out a malware signature is not malware once it is only words on a page.
+fn displayed_samples(text: &str) -> Vec<Sample> {
+    let (start, end) = text.split_at(text.len().min(2));
+    let codes: String = text.bytes().map(|b| format!("&#{b};")).collect();
     [
+        (
+            "partly bold web page",
+            "figures.html",
+            html(&format!("<b>{start}</b>{end}")),
+        ),
+        ("web page in character codes", "figures.html", html(&codes)),
+        (
+            "web page with invisible characters",
+            "figures.html",
+            html(&format!("{start}\u{200B}{end}")),
+        ),
         ("PDF", "figures.pdf", pdf(text)),
         (
             "PDF in a zip",
@@ -781,7 +794,7 @@ fn hazards() -> Vec<Hazard> {
         samples: samples.concat(),
         needs_transfer_policy,
     };
-    let documents = |text| vec![text_samples(text), pdf_samples(text)];
+    let documents = |text| vec![text_samples(text), displayed_samples(text)];
     let marking = [documents("PROTECTED"), vec![name_samples("PROTECTED")]].concat();
     vec![
         hazard("Known malware", vec![text_samples(EICAR)], false),
@@ -839,7 +852,7 @@ struct Observed {
 async fn observe(entry: Entry) -> Observed {
     let mut gantry = Gantry::start(entry).await;
     let mut refused = Vec::new();
-    for sample in [text_samples(HARMLESS), pdf_samples(HARMLESS)].concat() {
+    for sample in [text_samples(HARMLESS), displayed_samples(HARMLESS)].concat() {
         if gantry.send(&sample).await.is_none() {
             refused.push(sample.wrapping);
         }
@@ -886,7 +899,7 @@ fn render(observed: &[Observed]) -> String {
             }
         }
     }
-    let harmless = text_samples(HARMLESS).len() + pdf_samples(HARMLESS).len();
+    let harmless = text_samples(HARMLESS).len() + displayed_samples(HARMLESS).len();
     table.push_str("\n| *Harmless files delivered* |");
     for path in observed {
         table.push_str(&format!(" {}/{harmless} |", harmless - path.refused.len()));
@@ -900,7 +913,7 @@ fn render(observed: &[Observed]) -> String {
          **Documents tried:** {}, {}.\n\n\
          **Files that cannot be read:** {}.\n",
         wrappings(text_samples("")),
-        wrappings(pdf_samples("")),
+        wrappings(displayed_samples("")),
         wrappings(unreadable_samples()),
     )
 }

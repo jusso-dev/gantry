@@ -50,7 +50,7 @@ gantry \
 - **What is checked:** Every upload (`REQMOD`), including text typed into a form. A file is blocked if it is marked above the destination, or contains a caveat or dirty word from the policy. If the policy requires clean DLP, sensitive data also blocks it.
 - **Destination:** Defaults to the lowest classification, which is the strictest.
 - **Products that send outbound files as `RESPMOD`,** as the GoAnywhere and MOVEit setups below do, must add `outbound=true` to the service address, for example `respmod?policy=strict&outbound=true`. Otherwise Gantry treats the file as a download. If no upload policy is set, Gantry refuses these requests.
-- **Blocked files are not held for approval,** because the sender is waiting for an answer. The response gives the reason (`ICAP-UPLOAD-POLICY`), and the audit log records it as `icap.upload` with the client address, user, and destination if the proxy sends them (`X-Client-IP`, `X-Authenticated-User`).
+- **Blocked files are not held for approval,** because the sender is waiting for an answer. The response gives the reason (`ICAP-UPLOAD-POLICY`), and the audit log records it as `icap.upload` with the client address, user, and destination if the proxy sends them (`X-Client-IP`, and `X-Authenticated-User` or `X-Client-Username`).
 - **Not checked:** the page address and headers of a request, and ordinary downloads.
 - **Your proxy must inspect HTTPS.** Uploads it cannot decrypt never reach Gantry.
 
@@ -106,8 +106,12 @@ Add the following to `squid.conf` to sanitise web downloads (`RESPMOD`) and file
 ```squid
 icap_enable on
 icap_send_client_ip on
+icap_send_client_username on
 icap_preview_enable off
 icap_service_failure_limit -1
+
+# Gantry cannot inspect compressed pages, so ask web sites not to compress them.
+request_header_access Accept-Encoding deny all
 
 # Use icaps://...:11344/respmod?policy=strict when TLS is enabled
 icap_service gantry_resp respmod_precache bypass=0 icap://127.0.0.1:1344/respmod?policy=strict
@@ -118,6 +122,31 @@ adaptation_access gantry_req  allow all
 ```
 
 Setting `bypass=0` guarantees Squid fails closed if the CDR gateway is unreachable.
+
+This is the strictest setup, meant for fetching documents rather than browsing. The `strict` policy blocks any page that contains a script, and Gantry blocks every download it cannot rebuild, including style sheets, scripts and fonts. Most web sites will not work.
+
+### If people need to browse normal web sites
+
+1. Change `policy=strict` to `policy=default` on the `gantry_resp` line. Gantry then removes scripts from pages instead of blocking the page.
+2. Let the parts of a page skip Gantry by putting these lines **before** `adaptation_access gantry_resp allow all`:
+
+```squid
+# squid-browsing
+acl page_part rep_mime_type -i ^text/css ^(text|application)/(x-)?javascript ^application/json ^font/ ^application/(x-)?font
+acl saved_file rep_header Content-Disposition -i attachment
+adaptation_access gantry_resp deny page_part !saved_file
+reply_header_add X-Content-Type-Options nosniff page_part
+```
+
+Pages still lose the scripts written inside them, so sites that depend on those will not work fully.
+
+**This is a trade-off.** Page parts are not scanned, and a hostile site chooses the type it declares. `nosniff` stops browsers treating them as anything else, but use this only where browsers are isolated or patched promptly. Files sent as downloads still go through Gantry.
+
+### What happens to uploads
+
+- **Forms and JSON:** Typed text is passed on unchanged once checked. This includes percent-encoded, JSON-escaped and Base64 text. A file inside the text, such as a Base64 document in JSON, is passed on only if it needs no rebuilding.
+- **Other request types** are blocked if Gantry cannot rebuild them.
+- **Encrypted or otherwise encoded text** cannot be read, so it is not caught.
 
 ---
 

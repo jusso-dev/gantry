@@ -11,6 +11,7 @@ const MAX_SANITISE_PASSES: usize = 16;
 
 struct InlinePatterns {
     dangerous_uri_inline: Regex,
+    plain_html_doctype: Regex,
 }
 
 fn inline_patterns() -> &'static InlinePatterns {
@@ -18,6 +19,12 @@ fn inline_patterns() -> &'static InlinePatterns {
     P.get_or_init(|| InlinePatterns {
         dangerous_uri_inline: Regex::new(r#"(?i)\b(?:javascript|vbscript|livescript)\s*:"#)
             .unwrap(),
+        plain_html_doctype: Regex::new(concat!(
+            r#"(?i)^<!doctype\s+html(?:\s+system\s+["']about:legacy-compat["']"#,
+            r#"|\s+public\s+["']-//(?:W3C|IETF)//DTD [\w .]+//EN["']"#,
+            r#"(?:\s*["']https?://www\.w3\.org/[\w./-]*["'])?)?\s*>$"#,
+        ))
+        .unwrap(),
     })
 }
 
@@ -885,6 +892,12 @@ fn sanitize_pass(
                 || head_upper.starts_with("NOTATION")
             {
                 let end = find_doctype_end(src, lt);
+                // Nearly every web page starts with one of these. They define nothing.
+                if inline_patterns().plain_html_doctype.is_match(&src[lt..end]) {
+                    out.push_str(&src[lt..end]);
+                    i = end;
+                    continue;
+                }
                 c.doctype_cnt = c.doctype_cnt.saturating_add(1);
                 if !strip_xml_entities {
                     out.push_str(&src[lt..end]);

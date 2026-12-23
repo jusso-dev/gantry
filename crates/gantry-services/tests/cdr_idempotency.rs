@@ -573,6 +573,34 @@ fn html_and_svg_rebuild_fidelity_and_strict_idempotency() {
 }
 
 #[test]
+fn ordinary_doctypes_are_kept_and_ones_that_define_entities_are_not() {
+    let strict = CdrPolicy::preset_strict();
+    let page = |doctype: &str| format!("{doctype}<html><body><p>Hello</p></body></html>");
+    for doctype in [
+        "<!DOCTYPE html>",
+        "<!doctype HTML >",
+        r#"<!DOCTYPE html SYSTEM "about:legacy-compat">"#,
+        r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN">"#,
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\"\n \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">",
+    ] {
+        for policy in [&strict, &CdrPolicy::preset_default()] {
+            let (report, _) = protect_bytes(page(doctype).as_bytes(), "code/html", "a.html", policy);
+            assert_eq!(report.outcome, CdrOutcome::Clean, "{doctype}");
+        }
+    }
+    for doctype in [
+        r#"<!DOCTYPE html [<!ENTITY x SYSTEM "file:///etc/passwd">]>"#,
+        r#"<!DOCTYPE html SYSTEM "http://evil.example/x.dtd">"#,
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org.evil.example/x.dtd">"#,
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/x.dtd" [<!ENTITY x "y">]>"#,
+        "<!DOCTYPE svg>",
+    ] {
+        let (report, _) = protect_bytes(page(doctype).as_bytes(), "code/html", "a.html", &strict);
+        assert_eq!(report.outcome, CdrOutcome::Disallowed, "{doctype}");
+    }
+}
+
+#[test]
 fn all_five_image_formats_pixel_reencode_and_strict_idempotency() {
     let policy = CdrPolicy::preset_default();
 

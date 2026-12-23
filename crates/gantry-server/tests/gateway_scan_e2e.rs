@@ -299,7 +299,7 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
         let tag = if method == "REQMOD" { "req" } else { "res" };
         let request = format!(
             "{method} icap://{addr}/check{query} ICAP/1.0\r\nHost: {addr}\r\nAllow: 204\r\n\
-             X-Client-IP: 192.0.2.7\r\nConnection: close\r\n\
+             X-Client-IP: 192.0.2.7\r\nX-Client-Username: alice\r\nConnection: close\r\n\
              Encapsulated: {tag}-hdr=0, {tag}-body={}\r\n\r\n{http}{:x}\r\n{body}\r\n0\r\n\r\n",
             http.len(),
             body.len()
@@ -378,18 +378,80 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
     let status = metrics.snapshot(true, None, String::new());
     assert_eq!(status.upload_blocked_count, 5);
 
+    // Requests that a web site's own pages send.
+    let typed = |content_type: &str| {
+        format!(
+            "POST /post HTTP/1.1\r\nHost: paste.example\r\nContent-Type: {content_type}\r\n\r\n"
+        )
+    };
+    let (login, json) = (
+        typed("application/x-www-form-urlencoded"),
+        typed("application/json"),
+    );
+    let encoded = |bytes: String| STANDARD.encode(bytes);
+    let pdf = format!(r#"{{"file":"{}"}}"#, encoded("%PDF-1.7 broken".into()));
+    let red = format!(r#"{{"file":"{}"}}"#, encoded(page("TLP:RED")));
+    let virus = json!({ "file": EICAR }).to_string();
+    for (http, body, code) in [
+        (&login, "user=a&secret=b&note=BMW+%3C3", None),
+        (&json, r#"{"html":"<p>Hi <b>there</b></p>"}"#, None),
+        (&json, r#"{"file":"dG9rZW4gdG9rZW4gdG9rZW4="}"#, None),
+        (&login, "note=TLP%3ARED", Some("ICAP-UPLOAD-POLICY")),
+        (&json, r#"{"a":"TLP\u003aRED"}"#, Some("ICAP-UPLOAD-POLICY")),
+        (
+            &json,
+            r#"{"a":"TLP:<b>RED</b>"}"#,
+            Some("ICAP-UPLOAD-POLICY"),
+        ),
+        (&json, &red, Some("ICAP-UPLOAD-POLICY")),
+        (&json, &pdf, Some("403 Forbidden")),
+        (
+            &json,
+            r#"{"a":"<p onclick='x()'>Hi</p>"}"#,
+            Some("ICAP-FILE-IN-TEXT"),
+        ),
+        (&json, r#"{"a":"#, Some("ICAP-UNSUPPORTED-FORMAT")),
+        (&json, &virus, Some("ICAP-MALWARE")),
+        (
+            &typed("application/x-protobuf"),
+            "ping",
+            Some("ICAP-UNSUPPORTED-FORMAT"),
+        ),
+    ] {
+        let reply = send(&addr, "REQMOD", "", http, body).await;
+        match code {
+            None => assert!(reply.starts_with("ICAP/1.0 204"), "{body}: {reply}"),
+            Some(code) => assert!(reply.contains(code), "{body}: {reply}"),
+        }
+    }
+    // Typed fields are not mistaken for files, but nothing may sit outside the form's parts.
+    for ok in ["BMW, a < b", &"word ".repeat(2000)] {
+        let reply = send(&addr, "REQMOD", "", form, &field(ok)).await;
+        assert!(reply.starts_with("ICAP/1.0 204"), "{reply}");
+    }
+    for bad in [
+        format!("TLP:RED\r\n{}", field("Hello")),
+        format!("{}TLP:RED", field("Hello")),
+    ] {
+        let reply = send(&addr, "REQMOD", "", form, &bad).await;
+        assert!(reply.contains("ICAP-MULTIPART-INVALID"), "{reply}");
+    }
+    let field_name = field("Hello").replace("\"text\"", "\"TLP:RED\"");
+    let reply = send(&addr, "REQMOD", "", form, &field_name).await;
+    assert!(refused(&reply), "{reply}");
+
     let (entries, _) = h
         .state
         .db()
-        .list_audit_logs(10, 0, Some("icap.upload"))
+        .list_audit_logs(50, 0, Some("icap.upload"))
         .unwrap();
-    assert_eq!(entries.len(), 5);
-    let first = &entries[4];
+    let first = entries.last().unwrap();
     assert_eq!(
         (first.target.as_str(), first.outcome.as_str()),
         ("figures.html", "blocked")
     );
     assert_eq!(first.detail["origin"]["client_ip"], "192.0.2.7");
+    assert_eq!(first.detail["origin"]["user"], "alice");
     assert_eq!(first.detail["origin"]["destination"], "paste.example");
 
     // Without an upload policy, a request for outbound checks is refused rather than waved through.

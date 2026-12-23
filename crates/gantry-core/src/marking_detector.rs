@@ -18,7 +18,10 @@ use std::sync::OnceLock;
 
 use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
-use gantry_services::{decode_encoded_words, extract_mime_parts, MimePartKind};
+use gantry_services::{
+    decode_encoded_words, extract_mime_parts, visible_html_text, without_invisible_characters,
+    MimePartKind,
+};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
@@ -26,6 +29,8 @@ use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 const MAX_EXTRACTED_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Text that needs no unpacking is already in memory, so more of it can be read.
+const MAX_PLAIN_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CONTAINER_ENTRIES: usize = 512;
 const MAX_ZIP_RECURSION_DEPTH: usize = 3;
 
@@ -182,6 +187,19 @@ fn inspect(
             &mut mip_raw_props,
             &mut inspection_warnings,
         );
+    }
+
+    // Read web pages and HTML email as they look on screen, as well as in their raw form.
+    for i in 0..segments.len() {
+        if let Some(text) = without_invisible_characters(&segments[i].text) {
+            segments[i].text = text;
+        }
+        if let Some(text) = visible_html_text(&segments[i].text) {
+            segments.push(ExtractedSegment {
+                source: segments[i].source.clone(),
+                text,
+            });
+        }
     }
 
     if policy.enforce_content_marking_match {
@@ -428,7 +446,12 @@ fn extract_any_file(
         if depth == 0 {
             *format_out = "text".to_string();
         }
-        let text = decode_text_utf8_or_utf16(&bytes[..bytes.len().min(MAX_EXTRACTED_TEXT_BYTES)]);
+        if bytes.len() > MAX_PLAIN_TEXT_BYTES {
+            warnings.push(format!(
+                "'{filename}' has more text than can be inspected ({MAX_PLAIN_TEXT_BYTES} bytes); held for review"
+            ));
+        }
+        let text = decode_text_utf8_or_utf16(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)]);
         if !text.trim().is_empty() {
             segments.push(ExtractedSegment {
                 source: if depth == 0 {
@@ -544,7 +567,7 @@ fn extract_eml_segments(
     mip_raw_props: &mut Vec<(String, String, String)>,
     warnings: &mut Vec<String>,
 ) {
-    let cap = bytes.len().min(MAX_EXTRACTED_TEXT_BYTES);
+    let cap = bytes.len().min(MAX_PLAIN_TEXT_BYTES);
     let raw = String::from_utf8_lossy(&bytes[..cap]);
     let split = raw
         .find("\r\n\r\n")
@@ -600,7 +623,7 @@ fn extract_eml_segments(
         Ok(parts) => parts,
         Err(err) => {
             // Text that merely resembles an email is fully covered by the raw body.
-            if filename.to_ascii_lowercase().ends_with(".eml") {
+            if filename.to_ascii_lowercase().ends_with(".eml") || bytes.len() > cap {
                 warnings.push(format!(
                     "Email '{filename}' could not be decoded for protective marking inspection: {err}"
                 ));
@@ -688,6 +711,7 @@ fn extract_pdf_segments(
 
         let mut xmp_text = String::new();
         let mut page_text = String::new();
+        let mut unread_pages = false;
         for (&_obj_id, obj) in &doc.objects {
             if let lopdf::Object::Stream(ref stream) = obj {
                 let Ok(decoded) = stream.decompressed_content().or_else(|_| Ok::<_, ()>(stream.content.clone())) else {
@@ -696,7 +720,9 @@ fn extract_pdf_segments(
                 let text = String::from_utf8_lossy(&decoded);
                 if text.contains("xmpmeta") || text.contains("MSIP_Label_") || text.contains("rdf:RDF") {
                     extract_xml_mip_and_text("pdf:xmp", &text, &mut xmp_text, mip_props);
-                } else if page_text.len() < MAX_EXTRACTED_TEXT_BYTES {
+                } else if page_text.len() >= MAX_EXTRACTED_TEXT_BYTES {
+                    unread_pages = true;
+                } else {
                     let extracted = extract_pdf_text_operators(&text);
                     if !extracted.is_empty() {
                         page_text.push_str(&extracted);
@@ -704,6 +730,11 @@ fn extract_pdf_segments(
                     }
                 }
             }
+        }
+        if unread_pages {
+            warnings.push(format!(
+                "PDF text exceeds what can be inspected ({MAX_EXTRACTED_TEXT_BYTES} bytes); held for review"
+            ));
         }
         if !xmp_text.trim().is_empty() {
             segments.push(ExtractedSegment {
@@ -1423,6 +1454,25 @@ mod tests {
 
     fn au_engine() -> ClassificationEngine {
         ClassificationEngine::new(au_pspf_ism_config()).unwrap()
+    }
+
+    #[test]
+    fn long_text_is_checked_to_the_end_or_held() {
+        let markings = au_engine();
+        let mut policy = DirectionalPolicy::preset_external_exchange();
+        policy.enforce_content_marking_match = true;
+        let inspect = |bytes: &[u8]| {
+            inspect_file_markings_and_keywords(
+                bytes, "a.txt", "OFFICIAL", "OFFICIAL", &policy, &markings,
+            )
+        };
+        let mut text = "word ".repeat(1_200_000);
+        assert!(text.len() > MAX_EXTRACTED_TEXT_BYTES);
+        assert!(inspect(text.as_bytes()).hold_reasons.is_empty());
+        text.push_str("PROTECTED");
+        assert!(!inspect(text.as_bytes()).hold_reasons.is_empty());
+        let too_long = vec![b' '; MAX_PLAIN_TEXT_BYTES + 1];
+        assert!(inspect(&too_long).hold_reasons[0].contains("more text than can be inspected"));
     }
 
     #[test]

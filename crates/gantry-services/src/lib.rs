@@ -12,6 +12,7 @@ pub mod sbom_vuln;
 pub mod script_doc;
 pub mod sdk;
 pub mod threat_feeds;
+pub mod visible_text;
 pub mod yara_scanner;
 
 use std::sync::Arc;
@@ -58,6 +59,7 @@ pub use threat_feeds::{
     lookup_metadefender_ioc, parse_malwarebazaar_sha256_feed, parse_threatfox_json_feed,
     parse_yara_bundle,
 };
+pub use visible_text::{visible_html_text, without_invisible_characters};
 pub use yara_scanner::{
     compute_signatures_fingerprint, default_signatures, evaluate_rule, parse_yara_rules,
     CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule, YaraScannerService,

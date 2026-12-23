@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Files containing a password-protected archive are always held** unless a policy password opens it, even where a Gatekeeper profile sets `encrypted_archive_action` to `allow`. Their contents cannot be scanned.
 - **Diode ingest now enforces the receiving side's transfer policy,** including its DLP, CDR, and approval rules. Bundles that were accepted before may be held.
 - **A transfer is held if the DLP check could not finish,** for example on a very large document.
+- **Files over 32 MB of plain text, and PDFs with over 4 MB of text, are held for a marking check.** Previously only the first 4 MB was checked, without saying so.
 - **ICAP traffic is malware-scanned by default.** Set `sys.icap_malware_scan: false` on a CDR policy to opt out.
 
 ### Fixed
@@ -30,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Malware attached to an uploaded email file, or in UTF-16 text, was not seen by YARA or the hash lists. Contents of OpenDocument files were not unpacked for scanning.
 - Archives that Gantry accepts but cannot open, such as 7z and RAR, and password-protected archives inside other files counted as fully scanned.
 - DLP did not look inside archives within archives, documents within archives, or encoded email parts.
+- Protective markings, caveats, dirty words, and DLP matches in web pages and HTML email were missed when formatting, character codes, or invisible characters broke up the text, as in `PROT<b>ECTED</b>`.
+- Web pages starting with `<!DOCTYPE html>` were blocked as an XXE attack by the `strict` CDR policy, and lost that line under `default`, which changed how they display.
+- ICAP uploads:
+  - Login forms, JSON, and plain-text requests were always blocked. Their text is now checked, including percent-encoded, escaped, and Base64 text, and files inside it.
+  - Form fields that were long, contained `<`, or began with "BM" were mistaken for files and blocked.
+  - Content outside the parts of a form, and the names of form fields, passed without being checked.
+  - The audit log did not record the user name that Squid sends.
+- The Squid configuration in the ICAP guide blocked most web pages. It has been corrected and tested with Squid 7.8.
 - Diode ingest ignored DLP findings and did not report which cleaned file it stored. The response now includes `clean_sha256`.
 - S3 connectors deleted the remote object even when saving it locally had failed, let same-named objects overwrite each other, and misread keys containing `&`.
 - SFTP and SMB connectors could push files but not pull them, and the container image lacked the commands they need.

@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+use crate::icap_text::{is_markup, RequestText};
 use crate::MAX_BODY_SIZE_BYTES;
 
 const ICAP_ISTAG: &str = "\"GANTRY-0.1.0\"";
@@ -31,7 +32,8 @@ const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const ICAP_SCAN_TIMEOUT_SECS: u64 = 20;
 const MAX_MULTIPART_PARTS: usize = 64;
 const MAX_MULTIPART_PART_HEADER_BYTES: usize = 16 * 1024;
-const MAX_PLAIN_FORM_FIELD_BYTES: usize = 4 * 1024;
+/// Files inside the text of one request, such as a Base64 value in JSON.
+const MAX_FILES_IN_TEXT: usize = 64;
 
 /// Atomic runtime counters for the built-in RFC 3507 ICAP server.
 #[derive(Debug, Default)]
@@ -694,18 +696,42 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     );
     let file_type_arg = authoritative_ft.unwrap_or("").to_string();
 
-    let inspected = inspect_object(
-        engine,
-        metrics,
-        &policy,
-        policy_source,
-        &body,
-        file_type_arg,
-        &filename,
-        cdr_sandbox,
-        upload.as_ref(),
-    )
-    .await;
+    // Forms and JSON sent to a web site are text, with nothing to rebuild.
+    let request_text = if is_respmod {
+        None
+    } else {
+        target_hdr_bytes
+            .and_then(|h| extract_http_header(h, "content-type"))
+            .and_then(|ct| RequestText::parse(&ct, &body))
+    };
+    let inspected = match request_text {
+        Some(text) => {
+            inspect_text(
+                engine,
+                metrics,
+                &policy,
+                policy_source,
+                &text,
+                cdr_sandbox,
+                upload.as_ref(),
+            )
+            .await
+        }
+        None => {
+            inspect_object(
+                engine,
+                metrics,
+                &policy,
+                policy_source,
+                &body,
+                file_type_arg,
+                &filename,
+                cdr_sandbox,
+                upload.as_ref(),
+            )
+            .await
+        }
+    };
 
     let Inspected {
         mut report,
@@ -815,41 +841,144 @@ async fn inspect_object(
         }
     }
 
-    let block = |item_id, code: &str, description: String| Inspected {
-        report: build_icap_disallowed_report(
-            &policy.name,
-            policy_source,
-            filename,
-            body,
-            item_id,
-            code,
-            description,
-        ),
-        output: None,
-        engines: String::new(),
-    };
-    if scan.known_malware || (!rejected && scan.hold_reason.is_none() && scan.score >= threshold) {
-        metrics
-            .malware_blocked_count
-            .fetch_add(1, Ordering::Relaxed);
-        return Ok(block(
-            9014,
-            "ICAP-MALWARE",
-            format!("Malware scan blocked this file (score {})", scan.score),
-        ));
-    }
-    if !rejected {
-        if let Some(reason) = scan.hold_reason {
-            metrics
-                .scan_incomplete_count
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(block(9015, "ICAP-SCAN-INCOMPLETE", reason));
-        }
+    if let Some((item_id, code, reason)) = scan_refusal(metrics, &scan, threshold, rejected) {
+        return Ok(Inspected {
+            report: build_icap_disallowed_report(
+                &policy.name,
+                policy_source,
+                filename,
+                body,
+                item_id,
+                code,
+                reason,
+            ),
+            output: None,
+            engines: String::new(),
+        });
     }
     Ok(Inspected {
         engines: scan.completed_engines().join(", "),
         report,
         output,
+    })
+}
+
+/// Why the malware scan blocks an object, if it does. An object that disarming has already
+/// `rejected` keeps that reason unless it is known malware.
+fn scan_refusal(
+    metrics: &IcapMetrics,
+    scan: &ReleaseScan,
+    threshold: i32,
+    rejected: bool,
+) -> Option<(u32, &'static str, String)> {
+    if scan.known_malware || (!rejected && scan.hold_reason.is_none() && scan.score >= threshold) {
+        metrics
+            .malware_blocked_count
+            .fetch_add(1, Ordering::Relaxed);
+        let reason = format!("Malware scan blocked this file (score {})", scan.score);
+        return Some((9014, "ICAP-MALWARE", reason));
+    }
+    let reason = scan.hold_reason.clone().filter(|_| !rejected)?;
+    metrics
+        .scan_incomplete_count
+        .fetch_add(1, Ordering::Relaxed);
+    Some((9015, "ICAP-SCAN-INCOMPLETE", reason))
+}
+
+/// Check text sent to a web site, and any files inside it.
+///
+/// The request is passed on exactly as sent or not at all: taking something out of a file inside
+/// it would break the form or JSON around the file.
+async fn inspect_text(
+    engine: &GantryEngine,
+    metrics: &IcapMetrics,
+    policy: &CdrPolicy,
+    policy_source: &str,
+    request: &RequestText,
+    cdr_sandbox: bool,
+    upload: Option<&UploadRules>,
+) -> anyhow::Result<Inspected> {
+    const NAME: &str = "form text";
+    let text = request.text.as_bytes();
+    let block = |item_id, code: &str, reason: String| Inspected {
+        report: build_icap_disallowed_report(
+            &policy.name,
+            policy_source,
+            NAME,
+            text,
+            item_id,
+            code,
+            reason,
+        ),
+        output: None,
+        engines: String::new(),
+    };
+
+    if let Some(rules) = upload {
+        if let Some(reason) = rules.violation(engine, metrics, NAME, text).await? {
+            return Ok(block(9016, "ICAP-UPLOAD-POLICY", reason));
+        }
+    }
+    if request.files.len() > MAX_FILES_IN_TEXT {
+        let reason = format!("The request has more than {MAX_FILES_IN_TEXT} files inside its text");
+        return Ok(block(9017, "ICAP-FILE-IN-TEXT", reason));
+    }
+    for (bytes, file_type) in &request.files {
+        let name = match *file_type {
+            "code/html" => "pasted.html",
+            _ => "pasted.bin",
+        };
+        let mut found = inspect_object(
+            engine,
+            metrics,
+            policy,
+            policy_source,
+            bytes,
+            file_type.to_string(),
+            name,
+            cdr_sandbox,
+            upload,
+        )
+        .await?;
+        match found.report.outcome {
+            CdrOutcome::Clean => {}
+            CdrOutcome::Sanitised => {
+                let reason = "The request has a file inside its text that would need rebuilding, \
+                              which is only possible for files uploaded separately";
+                return Ok(block(9017, "ICAP-FILE-IN-TEXT", reason.to_string()));
+            }
+            CdrOutcome::Disallowed | CdrOutcome::Unsupported => {
+                if found.report.outcome == CdrOutcome::Unsupported {
+                    convert_unsupported_to_disallowed(&mut found.report);
+                }
+                return Ok(found);
+            }
+        }
+    }
+
+    let mut engines = String::new();
+    if policy.sys.icap_malware_scan && !text.is_empty() {
+        let scan = scan_object(engine, text, NAME).await;
+        let threshold = engine.config().alert_threshold;
+        if let Some((item_id, code, reason)) = scan_refusal(metrics, &scan, threshold, false) {
+            return Ok(block(item_id, code, reason));
+        }
+        engines = scan.completed_engines().join(", ");
+    }
+    Ok(Inspected {
+        report: build_icap_clean_or_sanitised_report(
+            CdrOutcome::Clean,
+            &policy.name,
+            policy_source,
+            "text-check",
+            NAME,
+            text.len(),
+            text.len(),
+            0,
+            Vec::new(),
+        ),
+        output: None,
+        engines,
     })
 }
 
@@ -889,7 +1018,11 @@ impl UploadRules {
             )
         };
         let (client_ip, user): (Option<String>, Option<String>) =
-            (header("x-client-ip"), header("x-authenticated-user"));
+            // Squid sends the user as `X-Client-Username`; most other proxies do not.
+            (
+                header("x-client-ip"),
+                header("x-authenticated-user").or_else(|| header("x-client-username")),
+            );
         Ok(Self {
             policy,
             dlp,
@@ -1039,6 +1172,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
     let mut last_engine = "multipart-cdr".to_string();
     let mut last_result_code = 0u16;
     let mut scan_engines = String::new();
+    let mut form_text = RequestText::default();
 
     for part in &mut parts {
         // Reject non-identity Content-Transfer-Encoding inside multipart parts (fail closed).
@@ -1062,6 +1196,9 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             }
         }
 
+        // The names of fields and files leave with the form too.
+        form_text.push(&String::from_utf8_lossy(&part.raw_headers));
+
         let part_cd_filename = extract_content_disposition_filename_from_block(&part.raw_headers);
         let part_ct = extract_header_from_block(&part.raw_headers, "content-type");
         let part_ct_meta = part_ct.as_deref().and_then(classify_content_type);
@@ -1071,35 +1208,15 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             continue;
         }
 
-        // Inspect all parts that carry a filename, carry an explicit Content-Type, or contain
-        // binary / document / markup / large content (ordinary short plain-text form fields pass through).
-        let is_file_or_active_part = part_cd_filename.is_some()
-            || part_ct.is_some()
-            || part.body.len() > MAX_PLAIN_FORM_FIELD_BYTES
-            || part.body.contains(&0u8)
-            || part.body.contains(&b'<')
-            || has_document_or_binary_magic(&part.body);
-
-        if !is_file_or_active_part {
-            // Text typed or pasted into a form needs no rebuilding, but it can still be a leak.
-            if let Some(rules) = upload {
-                let field = rules
-                    .violation(engine, metrics, "form text", &part.body)
-                    .await?;
-                if let Some(reason) = field {
-                    let report = build_icap_disallowed_report(
-                        &policy.name,
-                        policy_source,
-                        "form text",
-                        &part.body,
-                        9016,
-                        "ICAP-UPLOAD-POLICY",
-                        reason,
-                    );
-                    write_disallowed_response(writer, metrics, &report).await?;
-                    return Ok(());
-                }
-            }
+        // Typed fields are checked together after the loop. Anything else is a file, as is typed
+        // text containing markup, because here it can be rebuilt.
+        let typed = match part_cd_filename {
+            Some(_) => None,
+            None => RequestText::parse(part_ct.as_deref().unwrap_or("text/plain"), &part.body),
+        };
+        let markup = std::str::from_utf8(&part.body).is_ok_and(is_markup);
+        if let Some(typed) = typed.filter(|_| !markup) {
+            form_text.append(typed);
             continue;
         }
 
@@ -1123,8 +1240,9 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             return Ok(());
         }
 
-        let authoritative_ft =
-            part_ct_meta.and_then(|(_, ft)| if ft == "text/plain" { None } else { Some(ft) });
+        let authoritative_ft = part_ct_meta
+            .and_then(|(_, ft)| if ft == "text/plain" { None } else { Some(ft) })
+            .or((markup && part_cd_filename.is_none()).then_some("code/html"));
         let part_filename = part_cd_filename.unwrap_or_else(|| {
             part_ct_meta
                 .map(|(ext, _)| format!("upload.{ext}"))
@@ -1180,6 +1298,30 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
                 write_disallowed_response(writer, metrics, &report).await?;
                 return Ok(());
             }
+        }
+    }
+
+    match inspect_text(
+        engine,
+        metrics,
+        policy,
+        policy_source,
+        &form_text,
+        cdr_sandbox,
+        upload,
+    )
+    .await
+    {
+        Ok(found) if found.report.outcome == CdrOutcome::Clean => {
+            if scan_engines.is_empty() {
+                scan_engines = found.engines;
+            }
+        }
+        Ok(found) => return write_disallowed_response(writer, metrics, &found.report).await,
+        Err(err) => {
+            metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+            warn!(error = %err, "ICAP form text check failed");
+            return write_simple_icap_error(writer, "500 Internal Server Error").await;
         }
     }
 
@@ -2293,19 +2435,6 @@ fn extract_content_disposition_filename_from_block(raw_headers: &[u8]) -> Option
     parse_content_disposition_filename_value(&cd)
 }
 
-fn has_document_or_binary_magic(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"PK\x03\x04")
-        || bytes.starts_with(b"PK\x05\x06")
-        || bytes.starts_with(b"%PDF-")
-        || bytes.starts_with(b"{\\rtf")
-        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"\xFF\xD8\xFF")
-        || bytes.starts_with(b"GIF8")
-        || bytes.starts_with(b"BM")
-        || bytes.starts_with(b"RIFF")
-        || bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
-}
-
 fn is_multipart_form_data(content_type_header: &str) -> bool {
     content_type_header
         .split(';')
@@ -2360,6 +2489,11 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPar
     let Some(first_pos) = find_subslice(body, delim) else {
         return Err("missing opening multipart boundary".to_string());
     };
+    // Anything outside the parts would be passed on without being checked.
+    let blank = |bytes: &[u8]| bytes.iter().all(u8::is_ascii_whitespace);
+    if !blank(&body[..first_pos]) {
+        return Err("content before the first multipart boundary".to_string());
+    }
 
     let mut cursor = first_pos + delim.len();
     let mut parts = Vec::new();
@@ -2367,6 +2501,9 @@ fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPar
     loop {
         if cursor + 2 <= body.len() && &body[cursor..cursor + 2] == b"--" {
             // Reached closing `--boundary--`
+            if !blank(&body[cursor + 2..]) {
+                return Err("content after the closing multipart boundary".to_string());
+            }
             return Ok(parts);
         }
 

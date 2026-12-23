@@ -8,6 +8,7 @@ pub mod connector_scheduler;
 pub mod enterprise_auth;
 pub mod error;
 pub mod icap;
+mod icap_text;
 pub mod response;
 pub mod routes;
 pub mod seccomp;

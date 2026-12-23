@@ -17,6 +17,7 @@ use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
 };
+use crate::visible_text::{visible_html_text, without_invisible_characters};
 
 const SERVICE_NAME: &str = "ProactiveDlp";
 const SERVICE_VERSION: &str = "0.1.0";
@@ -2747,6 +2748,39 @@ fn scan_email_parts(
     }
 }
 
+/// Scan text as a browser would show it, and report anything the scan of `source` missed because
+/// markup, character codes, or invisible characters broke it up. Returns whether any of that
+/// should be redacted, which cannot be done in place.
+fn scan_displayed_text(
+    name: &str,
+    source: &str,
+    found: &[SpanMatch],
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) -> bool {
+    let cleaned = without_invisible_characters(source);
+    let Some(shown) = visible_html_text(cleaned.as_deref().unwrap_or(source)).or(cleaned) else {
+        return false;
+    };
+    let (mut spans, cap_hit) = scan_text_spans(&shown, "", policy, custom_rules);
+    if cap_hit {
+        collector.record_inspection_failure(
+            name,
+            "DLP span match cap exceeded in displayed text",
+            policy.is_enforcing(),
+        );
+    }
+    spans.retain(|span| {
+        let already_found = found
+            .iter()
+            .any(|f| f.rule_id == span.rule_id && f.masked_match == span.masked_match);
+        !(already_found && source.contains(&shown[span.start..span.end]))
+    });
+    collector.record_spans(name, &spans);
+    spans.iter().any(|span| span.action == DlpAction::Redact)
+}
+
 fn scan_zip_member_bytes(
     name: &str,
     buf: &[u8],
@@ -2796,6 +2830,7 @@ fn scan_zip_member_bytes(
             );
         }
         collector.record_spans(name, &spans);
+        scan_displayed_text(name, &text, &spans, policy, custom_rules, collector);
     } else {
         let printable = extract_printable_runs(buf, MAX_ZIP_TOTAL_BYTES);
         if !printable.is_empty() {
@@ -2976,6 +3011,7 @@ pub fn scan_bytes_dlp(
             collector.record_inspection_failure("body", "DLP span match cap exceeded", enforcing);
         }
         collector.record_spans("body", &spans);
+        scan_displayed_text("body", &text, &spans, policy, &custom_rules, &mut collector);
         return collector.into_report();
     }
 
@@ -3337,6 +3373,13 @@ pub fn redact_bytes_dlp(
             collector.record_inspection_failure("body", "DLP span match cap exceeded", enforcing);
         }
         collector.record_spans("body", &spans);
+        if scan_displayed_text("body", &text, &spans, policy, &custom_rules, &mut collector) {
+            collector.record_inspection_failure(
+                "body",
+                "Sensitive content broken up by markup cannot be redacted; failing closed",
+                true,
+            );
+        }
 
         if collector.blocked {
             let report = collector.into_report();
