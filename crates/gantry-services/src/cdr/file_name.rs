@@ -235,7 +235,9 @@ fn is_unseen(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{00AD}'
+            // Not allowed in Windows file names, and some programs leave it out.
+            '"'
+                | '\u{00AD}'
                 | '\u{061C}'
                 | '\u{180E}'
                 | '\u{200B}'..='\u{200F}'
@@ -349,6 +351,7 @@ mod tests {
             "a.bat\0.txt",
             "a.b\u{200b}at",
             "a.bat\u{202e}",
+            "a.b\"at",
         ] {
             assert!(runs_code(name), "{name:?} runs a batch file");
             assert!(

@@ -293,6 +293,11 @@ fn param_name_candidates(params: &[(String, String)], key: &str) -> Vec<String> 
 fn declared_part_names(ct: &[(String, String)], cd: &[(String, String)]) -> Vec<String> {
     let mut names = param_name_candidates(cd, "filename");
     names.extend(param_name_candidates(ct, "name"));
+    // A quote cannot be part of a Windows file name, and some programs simply leave it out, so
+    // `a.b"at` has to be judged as `a.bat`.
+    for name in &mut names {
+        name.retain(|c| c != '"');
+    }
     let mut seen = BTreeSet::new();
     names.retain(|n| seen.insert(sanitize_filename_component(n).to_ascii_lowercase()));
     names
@@ -576,13 +581,11 @@ fn parse_mime_header_params_strict(
                 escaped = true;
             } else if ch == '"' {
                 in_quotes = false;
-                current.push(ch);
             } else {
                 current.push(ch);
             }
         } else if ch == '"' {
             in_quotes = true;
-            current.push(ch);
         } else if ch == '(' || ch == ')' {
             return Err("RFC 5322 comment (CFWS) not permitted in structural MIME header");
         } else if ch == ';' {
@@ -631,11 +634,8 @@ fn parse_mime_header_params_strict(
         if !seen_keys.insert(key.clone()) {
             return Err("duplicate MIME header parameter");
         }
-        let mut val = v.trim().to_string();
-        if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
-            val = val[1..val.len() - 1].to_string();
-        }
-        params.push((key, val));
+        // Quotes may surround any part of a value: `a.b"at"` names the file `a.bat`.
+        params.push((key, v.trim().to_string()));
     }
     Ok((main, params))
 }
@@ -980,16 +980,16 @@ fn format_content_type_with_param(
     let mut replaced = false;
     for (k, v) in existing_params {
         if k.eq_ignore_ascii_case(replace_key) {
-            let safe_v = sanitize_header_value(replace_val).replace('"', "");
+            let safe_v = sanitize_header_value(replace_val).replace(['"', '\\'], "_");
             out.push_str(&format!("; {replace_key}=\"{safe_v}\""));
             replaced = true;
         } else {
-            let safe_v = sanitize_header_value(v).replace('"', "");
+            let safe_v = sanitize_header_value(v).replace(['"', '\\'], "_");
             out.push_str(&format!("; {k}=\"{safe_v}\""));
         }
     }
     if !replaced {
-        let safe_v = sanitize_header_value(replace_val).replace('"', "");
+        let safe_v = sanitize_header_value(replace_val).replace(['"', '\\'], "_");
         out.push_str(&format!("; {replace_key}=\"{safe_v}\""));
     }
     out

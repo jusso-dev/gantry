@@ -278,3 +278,16 @@ fn an_unfinished_processing_instruction_does_not_crash_the_svg_engine() {
         }
     }
 }
+
+#[test]
+fn quotes_inside_an_attachment_name_do_not_hide_what_it_is() {
+    let policy = CdrPolicy::preset_default();
+    for name in ["a.b\"at\"", "\"a.b\\\"at\"", "\"a\".bat"] {
+        let message = format!(
+            "From: a@example.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment; filename={name}\r\n\r\n{EMAIL}echo gantry-test\r\n--B--\r\n"
+        );
+        let (_, out) = protect_bytes(message.as_bytes(), "document/email", "m.eml", &policy);
+        let text = String::from_utf8(out.unwrap_or_default()).unwrap();
+        assert!(!text.contains("gantry-test"), "{name}: {text}");
+    }
+}
