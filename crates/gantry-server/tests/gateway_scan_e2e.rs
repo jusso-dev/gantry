@@ -19,8 +19,11 @@ use gantry_core::{
     ScanScope,
 };
 use gantry_markings::ClassificationEngine;
-use gantry_models::{CdrPolicy, TransferConnector, TransferQuarantineItem};
-use gantry_server::{build_router, serve_icap, spawn_connector_scheduler, AppState, IcapMetrics};
+use gantry_models::{CdrPolicy, DirectionalPolicy, TransferConnector, TransferQuarantineItem};
+use gantry_server::{
+    build_router, serve_icap, serve_icap_with_options, spawn_connector_scheduler, AppState,
+    IcapMetrics, IcapOptions, IcapUploadPolicy,
+};
 use gantry_services::ClamAvService;
 use gantry_store::Storage;
 use serde_json::{json, Value};
@@ -258,6 +261,152 @@ async fn icap_blocks_malware_and_failed_scans_unless_the_policy_opts_out() {
     assert_eq!(status.malware_blocked_count, 1);
     assert_eq!(status.scan_incomplete_count, 1);
     assert_eq!(status.disallowed_count, 2);
+}
+
+#[tokio::test]
+async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbound() {
+    let h = Harness::new();
+    let mut policy = DirectionalPolicy::preset_external_exchange();
+    policy.name = "web-uploads".to_string();
+    policy.is_builtin = false;
+    policy.dirty_words = vec!["Project Falcon".to_string()];
+    h.state.db().put_directional_policy(&policy).unwrap();
+    let start = |upload_policy: Option<&str>| {
+        let options = IcapOptions {
+            default_policy: "default".to_string(),
+            upload_policy: upload_policy.map(|name| IcapUploadPolicy {
+                policy: name.to_string(),
+                target_classification: "TLP:GREEN".to_string(),
+            }),
+            ..Default::default()
+        };
+        let engine = h.state.engine.clone();
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let metrics = Arc::new(IcapMetrics::new());
+            tokio::spawn(serve_icap_with_options(
+                listener,
+                engine,
+                metrics.clone(),
+                options,
+                std::future::pending(),
+            ));
+            (addr, metrics)
+        }
+    };
+    async fn send(addr: &str, method: &str, query: &str, http: &str, body: &str) -> String {
+        let tag = if method == "REQMOD" { "req" } else { "res" };
+        let request = format!(
+            "{method} icap://{addr}/check{query} ICAP/1.0\r\nHost: {addr}\r\nAllow: 204\r\n\
+             X-Client-IP: 192.0.2.7\r\nConnection: close\r\n\
+             Encapsulated: {tag}-hdr=0, {tag}-body={}\r\n\r\n{http}{:x}\r\n{body}\r\n0\r\n\r\n",
+            http.len(),
+            body.len()
+        );
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.unwrap();
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+    let put =
+        "PUT /figures.html HTTP/1.1\r\nHost: paste.example\r\nContent-Type: text/html\r\n\r\n";
+    let form = "POST /post HTTP/1.1\r\nHost: paste.example\r\n\
+        Content-Type: multipart/form-data; boundary=F\r\n\r\n";
+    let download = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n";
+    let page = |text: &str| format!("<html><body><p>{text}</p></body></html>");
+    let field = |text: &str| {
+        format!("--F\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\n{text}\r\n--F--\r\n")
+    };
+
+    let (addr, metrics) = start(Some("web-uploads")).await;
+    let refused = |reply: &str| reply.contains("ICAP-UPLOAD-POLICY") && reply.contains("403");
+    for (what, method, query, http, body) in [
+        ("raw upload", "REQMOD", "", put, page("TLP:RED")),
+        (
+            "text typed in a form",
+            "REQMOD",
+            "",
+            form,
+            field("TLP:RED plan"),
+        ),
+        (
+            "dirty word",
+            "REQMOD",
+            "",
+            form,
+            field("about project falcon"),
+        ),
+        (
+            "marked outbound",
+            "RESPMOD",
+            "?outbound=true",
+            download,
+            page("TLP:RED"),
+        ),
+        (
+            "with a CDR policy",
+            "RESPMOD",
+            "?policy=strict&outbound=true",
+            download,
+            page("TLP:AMBER"),
+        ),
+    ] {
+        let reply = send(&addr, method, query, http, &body).await;
+        assert!(refused(&reply), "{what}: {reply}");
+    }
+    for (what, method, http, body) in [
+        ("harmless upload", "REQMOD", put, page("Figures")),
+        ("harmless form", "REQMOD", form, field("Hello")),
+        (
+            "marked no higher than the destination",
+            "REQMOD",
+            put,
+            page("TLP:GREEN"),
+        ),
+        (
+            "download",
+            "RESPMOD",
+            download,
+            page("TLP:RED and Project Falcon"),
+        ),
+    ] {
+        let reply = send(&addr, method, "", http, &body).await;
+        assert!(reply.starts_with("ICAP/1.0 204"), "{what}: {reply}");
+    }
+    let status = metrics.snapshot(true, None, String::new());
+    assert_eq!(status.upload_blocked_count, 5);
+
+    let (entries, _) = h
+        .state
+        .db()
+        .list_audit_logs(10, 0, Some("icap.upload"))
+        .unwrap();
+    assert_eq!(entries.len(), 5);
+    let first = &entries[4];
+    assert_eq!(
+        (first.target.as_str(), first.outcome.as_str()),
+        ("figures.html", "blocked")
+    );
+    assert_eq!(first.detail["origin"]["client_ip"], "192.0.2.7");
+    assert_eq!(first.detail["origin"]["destination"], "paste.example");
+
+    // Without an upload policy, a request for outbound checks is refused rather than waved through.
+    let (addr, _) = start(None).await;
+    let reply = send(
+        &addr,
+        "RESPMOD",
+        "?outbound=true",
+        download,
+        &page("Figures"),
+    )
+    .await;
+    assert!(reply.starts_with("ICAP/1.0 404"), "{reply}");
+    // A policy that has since been deleted blocks uploads.
+    let (addr, _) = start(Some("deleted")).await;
+    let reply = send(&addr, "REQMOD", "", put, &page("Figures")).await;
+    assert!(reply.starts_with("ICAP/1.0 500"), "{reply}");
 }
 
 // ---------------------------------------------------------------------------------------------

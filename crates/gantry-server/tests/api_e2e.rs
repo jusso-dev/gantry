@@ -2932,6 +2932,7 @@ async fn cdr_policies_sync_protect_openapi_mcp_and_live_icap_server() {
             enabled: true,
             bind: Some(icap_addr.to_string()),
             default_policy: "default".to_string(),
+            upload_policy: None,
         },
         icap_metrics.clone(),
     );

@@ -565,6 +565,19 @@ export function StatusPage() {
           </div>
         </div>
 
+        {icap?.enabled && (
+          <p
+            role={icap.upload_policy ? undefined : 'alert'}
+            className={`px-4 py-2.5 border-b border-[var(--color-rule)] text-xs ${
+              icap.upload_policy ? 'text-[var(--color-ink-2)]' : 'text-[var(--verdict-critical)]'
+            }`}
+          >
+            {icap.upload_policy
+              ? `Uploads must satisfy the "${icap.upload_policy.policy}" transfer policy for ${icap.upload_policy.target_classification}. ${icap.upload_blocked_count.toLocaleString()} blocked.`
+              : 'Uploads are not checked for protective markings, caveats, dirty words, or DLP, so ICAP will not stop marked files leaving. Set --icap-upload-policy to check them.'}
+          </p>
+        )}
+
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)] bg-[var(--color-paper-2)]">
           <div className="px-4 py-3">
             <div className="text-[11px] font-medium text-[var(--color-muted)]">

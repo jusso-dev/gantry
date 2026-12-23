@@ -116,6 +116,10 @@ flowchart LR
     - *Attack:* A remote party picks a file name that injects `sftp` or `smbclient` commands, swaps a file during download, or relies on a local write failure so that Gantry deletes the only copy.
     - *Invariant:* Names that could be read as quoting, globbing, or command separators are refused (`mft_connectors.rs`); remote files are deleted only after an fsynced local write (`connector_pull.rs`); scheduled runs name the administrator who saved the connector as sponsor, which blocks self-approval.
 
+13. **Marked or sensitive files uploaded to a website or partner through the proxy**
+    - *Attack:* An insider or a compromised workstation uploads a `PROTECTED` document, pastes its text into a form, or sends it through a transfer product that labels outbound files as downloads.
+    - *Invariant:* With `--icap-upload-policy` set, every `REQMOD` body, form field, and service marked `outbound=true` must satisfy the transfer policy before it is rebuilt or passed on (`UploadRules` in `icap.rs`), and refusals are audited. Without it, startup and the status page warn that uploads are not checked. Verified by `assurance_matrix` and `gateway_scan_e2e`.
+
 ---
 
 ## 5. Compact STRIDE Summary

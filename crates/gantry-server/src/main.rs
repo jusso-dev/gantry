@@ -10,8 +10,9 @@ use gantry_markings::ClassificationEngine;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
 use gantry_server::{
     build_router, cdr_sandbox, connector_scheduler, load_icap_tls_acceptor, seccomp,
-    serve_icap_with_tls, serve_smtp_gateway, spawn_connector_scheduler, AppState, IcapMetrics,
-    IcapRuntimeConfig, ServerConfig, SmtpGatewayConfig, SmtpGatewayMetrics,
+    serve_icap_with_options, serve_smtp_gateway, spawn_connector_scheduler, AppState, IcapMetrics,
+    IcapOptions, IcapRuntimeConfig, IcapUploadPolicy, ServerConfig, SmtpGatewayConfig,
+    SmtpGatewayMetrics,
 };
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
 use gantry_services::{
@@ -283,6 +284,28 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 cfg.icap_policy
             );
         }
+        let upload_policy = match cfg.icap_upload_policy.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => {
+                if engine.db().get_directional_policy(name)?.is_none() {
+                    anyhow::bail!("configured --icap-upload-policy '{name}' does not exist");
+                }
+                let target = match cfg.icap_upload_classification.as_deref().map(str::trim) {
+                    Some(raw) if !raw.is_empty() => engine
+                        .markings()
+                        .normalize_classification(raw, true)
+                        .context("invalid --icap-upload-classification")?,
+                    _ => engine.markings().unrestricted().to_string(),
+                };
+                Some(IcapUploadPolicy {
+                    policy: name.to_string(),
+                    target_classification: target,
+                })
+            }
+            _ => {
+                warn!("ICAP uploads are not checked for protective markings, caveats, dirty words, or DLP. Set --icap-upload-policy before relying on ICAP to stop files leaving");
+                None
+            }
+        };
         let icap_tls_acceptor = match (cfg.icap_tls_cert.as_ref(), cfg.icap_tls_key.as_ref()) {
             (Some(cert), Some(key)) => Some(
                 load_icap_tls_acceptor(cert, key)
@@ -299,8 +322,12 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         let icap_local = icap_listener.local_addr()?.to_string();
         let mut icap_shutdown_rx = shutdown_tx.subscribe();
         let metrics_clone = icap_metrics.clone();
-        let default_policy = cfg.icap_policy.clone();
-        let icap_cdr_sandbox = cfg.cdr_sandbox;
+        let icap_options = IcapOptions {
+            default_policy: cfg.icap_policy.clone(),
+            cdr_sandbox: cfg.cdr_sandbox,
+            tls_acceptor: icap_tls_acceptor,
+            upload_policy: upload_policy.clone(),
+        };
         let icap_engine = engine.clone();
 
         let handle = tokio::spawn(async move {
@@ -311,13 +338,11 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     }
                 }
             };
-            if let Err(err) = serve_icap_with_tls(
+            if let Err(err) = serve_icap_with_options(
                 icap_listener,
                 icap_engine,
                 metrics_clone,
-                default_policy,
-                icap_cdr_sandbox,
-                icap_tls_acceptor,
+                icap_options,
                 shutdown_fut,
             )
             .await
@@ -331,6 +356,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 enabled: true,
                 bind: Some(icap_local),
                 default_policy: cfg.icap_policy.clone(),
+                upload_policy,
             },
             Some(handle),
         )
@@ -340,6 +366,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 enabled: false,
                 bind: None,
                 default_policy: cfg.icap_policy.clone(),
+                upload_policy: None,
             },
             None,
         )

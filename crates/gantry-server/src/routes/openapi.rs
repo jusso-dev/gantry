@@ -1362,6 +1362,14 @@ fn component_schemas() -> Value {
                 "disallowed_count": { "type": "integer" },
                 "malware_blocked_count": { "type": "integer" },
                 "scan_incomplete_count": { "type": "integer" },
+                "upload_blocked_count": { "type": "integer" },
+                "upload_policy": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "policy": { "type": "string" },
+                        "target_classification": { "type": "string" }
+                    }
+                },
                 "errors_count": { "type": "integer" },
                 "default_policy": { "type": "string" }
             }

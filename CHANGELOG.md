@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Relicensed the repository from MIT to the **Apache License 2.0** (`LICENSE`, `NOTICE`, workspace `Cargo.toml` manifests, `frontend/package.json`, OpenAPI 3.1.0 specification, `Dockerfile` OCI labels, and documentation).
 
 ### Added
+- `--icap-upload-policy` and `--icap-upload-classification`, which block files leaving through ICAP that are marked above the destination or contain caveats, dirty words, or sensitive data. Startup and the status page warn if ICAP is on without them. Services marked `outbound=true` are checked the same way.
 - An assurance matrix that sends each kind of prohibited content through every entry path, published in `docs/ASSURANCE_MATRIX.md` and checked on every test run.
 - One release scan shared by every entry path, with per-engine evidence on quarantine items, audit entries, and ICAP responses.
 - A connector scheduler with retry backoff, visible errors, and protection against partial and repeated files.

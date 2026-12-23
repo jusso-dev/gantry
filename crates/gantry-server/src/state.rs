@@ -12,7 +12,7 @@ use tokio::sync::Semaphore;
 
 use crate::enterprise_auth::ApiRateLimiter;
 use crate::error::ApiError;
-use crate::icap::{IcapMetrics, IcapStatus};
+use crate::icap::{IcapMetrics, IcapStatus, IcapUploadPolicy};
 
 /// Default session cookie duration in seconds (24 hours).
 pub const DEFAULT_SESSION_DURATION_SECS: i64 = 86_400;
@@ -35,6 +35,7 @@ pub struct IcapRuntimeConfig {
     pub enabled: bool,
     pub bind: Option<String>,
     pub default_policy: String,
+    pub upload_policy: Option<IcapUploadPolicy>,
 }
 
 impl Default for IcapRuntimeConfig {
@@ -43,6 +44,7 @@ impl Default for IcapRuntimeConfig {
             enabled: false,
             bind: None,
             default_policy: "default".to_string(),
+            upload_policy: None,
         }
     }
 }
@@ -244,11 +246,14 @@ impl AppState {
     }
 
     pub fn icap_status(&self) -> IcapStatus {
-        self.icap_metrics.snapshot(
-            self.icap_config.enabled,
-            self.icap_config.bind.clone(),
-            self.icap_config.default_policy.clone(),
-        )
+        IcapStatus {
+            upload_policy: self.icap_config.upload_policy.clone(),
+            ..self.icap_metrics.snapshot(
+                self.icap_config.enabled,
+                self.icap_config.bind.clone(),
+                self.icap_config.default_policy.clone(),
+            )
+        }
     }
 
     pub fn storage(&self) -> &Storage {

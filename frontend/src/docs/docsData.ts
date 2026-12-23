@@ -716,6 +716,7 @@ rsync -a /data/filestore/ /backups/filestore/`,
         heading: 'RFC 3507 ICAP gateway (proxies & mail relays)',
         paragraphs: [
           'ICAP traffic is malware-scanned as well as disarmed. If a configured antivirus engine is down, files are blocked rather than passed. A CDR policy can opt out of scanning under Engine resource limits.',
+          'To stop marked or sensitive files leaving, also set `--icap-upload-policy <transfer-policy>` and `--icap-upload-classification <destination>`. Without them, uploads are only scanned and disarmed. For file transfer products that send outbound files as RESPMOD, add `outbound=true` to the service address.',
           'Enable Gantry’s pure-Rust ICAP CDR server with `--icap-bind 0.0.0.0:1344 --icap-policy default`. Point Squid, Envoy, F5, or your mail gateway at:',
         ],
         code: {

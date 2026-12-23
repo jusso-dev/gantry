@@ -5,8 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gantry_core::{GantryEngine, ReleaseScan, ReleaseScanRequest, ScanScope};
-use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem};
+use gantry_core::{
+    evaluate_directional_transfer, inspect_file_markings_and_keywords, GantryEngine, ReleaseScan,
+    ReleaseScanRequest, ScanScope,
+};
+use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem, DirectionalPolicy};
+use gantry_services::dlp::{scan_bytes_dlp, DlpPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -41,6 +45,8 @@ pub struct IcapMetrics {
     /// Files blocked because the malware scan could not finish. Also counted as disallowed. A
     /// rising count usually means an antivirus engine is down.
     pub scan_incomplete_count: AtomicU64,
+    /// Outbound files refused by the upload policy. Also counted as disallowed.
+    pub upload_blocked_count: AtomicU64,
     pub errors_count: AtomicU64,
 }
 
@@ -64,8 +70,10 @@ impl IcapMetrics {
             disallowed_count: self.disallowed_count.load(Ordering::Relaxed),
             malware_blocked_count: self.malware_blocked_count.load(Ordering::Relaxed),
             scan_incomplete_count: self.scan_incomplete_count.load(Ordering::Relaxed),
+            upload_blocked_count: self.upload_blocked_count.load(Ordering::Relaxed),
             errors_count: self.errors_count.load(Ordering::Relaxed),
             default_policy,
+            upload_policy: None,
         }
     }
 }
@@ -83,8 +91,13 @@ pub struct IcapStatus {
     pub malware_blocked_count: u64,
     #[serde(default)]
     pub scan_incomplete_count: u64,
+    #[serde(default)]
+    pub upload_blocked_count: u64,
     pub errors_count: u64,
     pub default_policy: String,
+    /// `None` means uploads are not checked for markings, caveats, dirty words, or DLP.
+    #[serde(default)]
+    pub upload_policy: Option<IcapUploadPolicy>,
 }
 
 /// Start the pure-Rust RFC 3507 ICAP CDR server on `listener` until `shutdown` resolves.
@@ -98,7 +111,11 @@ pub async fn serve_icap<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    serve_icap_with_sandbox(listener, engine, metrics, default_policy, false, shutdown).await
+    let options = IcapOptions {
+        default_policy,
+        ..Default::default()
+    };
+    serve_icap_with_options(listener, engine, metrics, options, shutdown).await
 }
 
 /// TLS certificate & private key paths for ICAPS (ICAP over TLS, RFC 3507 / port 11344).
@@ -147,38 +164,32 @@ pub fn load_icap_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Resu
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
-/// Start the pure-Rust RFC 3507 ICAP CDR server with configurable out-of-process CDR worker isolation.
-pub async fn serve_icap_with_sandbox<F>(
-    listener: TcpListener,
-    engine: GantryEngine,
-    metrics: Arc<IcapMetrics>,
-    default_policy: String,
-    cdr_sandbox: bool,
-    shutdown: F,
-) -> anyhow::Result<()>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    serve_icap_with_tls(
-        listener,
-        engine,
-        metrics,
-        default_policy,
-        cdr_sandbox,
-        None,
-        shutdown,
-    )
-    .await
+/// Which rules outbound files must satisfy, and where they are going.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcapUploadPolicy {
+    /// Transfer policy supplying the caveats, dirty words, and DLP requirement to enforce.
+    pub policy: String,
+    /// Classification of the destination. Anything marked higher is blocked.
+    pub target_classification: String,
 }
 
-/// Start the pure-Rust RFC 3507 ICAP / ICAPS (TLS) CDR server on `listener` until `shutdown` resolves.
-pub async fn serve_icap_with_tls<F>(
+/// How the ICAP server treats traffic.
+#[derive(Clone, Default)]
+pub struct IcapOptions {
+    /// CDR policy for requests without `?policy=`.
+    pub default_policy: String,
+    pub cdr_sandbox: bool,
+    pub tls_acceptor: Option<TlsAcceptor>,
+    /// Without this, uploads are scanned and rebuilt but not checked for markings or DLP.
+    pub upload_policy: Option<IcapUploadPolicy>,
+}
+
+/// Start the pure-Rust RFC 3507 ICAP / ICAPS (TLS) server on `listener` until `shutdown` resolves.
+pub async fn serve_icap_with_options<F>(
     listener: TcpListener,
     engine: GantryEngine,
     metrics: Arc<IcapMetrics>,
-    default_policy: String,
-    cdr_sandbox: bool,
-    tls_acceptor: Option<TlsAcceptor>,
+    options: IcapOptions,
     shutdown: F,
 ) -> anyhow::Result<()>
 where
@@ -186,13 +197,14 @@ where
 {
     let local_addr = listener.local_addr()?;
     let semaphore = Arc::new(Semaphore::new(ICAP_MAX_CONNECTIONS));
-    let default_policy = Arc::new(default_policy);
-    let tls_enabled = tls_acceptor.is_some();
+    let options = Arc::new(options);
+    let tls_enabled = options.tls_acceptor.is_some();
 
     info!(
         bind = %local_addr,
-        default_policy = %default_policy,
-        cdr_sandbox,
+        default_policy = %options.default_policy,
+        upload_policy = ?options.upload_policy,
+        cdr_sandbox = options.cdr_sandbox,
         tls = tls_enabled,
         max_connections = ICAP_MAX_CONNECTIONS,
         "Gantry RFC 3507 ICAP/ICAPS CDR server listening"
@@ -234,20 +246,18 @@ where
 
                 let engine = engine.clone();
                 let metrics = metrics.clone();
-                let default_policy = default_policy.clone();
-                let tls_opt = tls_acceptor.clone();
+                let options = options.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Some(acceptor) = tls_opt {
+                    if let Some(ref acceptor) = options.tls_acceptor {
                         match tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream)).await {
                             Ok(Ok(tls_stream)) => {
                                 if let Err(err) = handle_connection(
                                     tls_stream,
                                     engine,
                                     metrics.clone(),
-                                    &default_policy,
-                                    cdr_sandbox,
+                                    &options,
                                 )
                                 .await
                                 {
@@ -267,8 +277,7 @@ where
                         stream,
                         engine,
                         metrics.clone(),
-                        &default_policy,
-                        cdr_sandbox,
+                        &options,
                     )
                     .await
                     {
@@ -286,8 +295,7 @@ async fn handle_connection<S>(
     stream: S,
     engine: GantryEngine,
     metrics: Arc<IcapMetrics>,
-    default_policy: &str,
-    cdr_sandbox: bool,
+    options: &IcapOptions,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -371,7 +379,7 @@ where
 
                 let (policy_name, is_explicit_policy) = match extract_policy_param(&parsed.uri) {
                     PolicyQueryParam::Explicit(p) => (p, true),
-                    PolicyQueryParam::Absent => (default_policy.to_string(), false),
+                    PolicyQueryParam::Absent => (options.default_policy.clone(), false),
                     PolicyQueryParam::InvalidEmpty => {
                         metrics.errors_count.fetch_add(1, Ordering::Relaxed);
                         write_simple_icap_error(&mut write_half, "404 Service Not Found").await?;
@@ -393,7 +401,7 @@ where
                         &policy_name,
                         is_explicit_policy,
                         is_respmod,
-                        cdr_sandbox,
+                        options,
                     ),
                 )
                 .await
@@ -422,8 +430,9 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     policy_name: &str,
     is_explicit_policy: bool,
     is_respmod: bool,
-    cdr_sandbox: bool,
+    options: &IcapOptions,
 ) -> anyhow::Result<()> {
+    let cdr_sandbox = options.cdr_sandbox;
     let allow_204 = parsed.allow_204();
     let target_hdr_tag = if is_respmod { "res-hdr" } else { "req-hdr" };
     let target_body_tag = if is_respmod { "res-body" } else { "req-body" };
@@ -571,6 +580,33 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
             }
         };
 
+    // Uploads, and downloads that the proxy marks as outbound, must satisfy the upload policy.
+    let marked_outbound = is_marked_outbound(&parsed.uri);
+    let upload = match (&options.upload_policy, !is_respmod || marked_outbound) {
+        (Some(settings), true) => {
+            let http_host = effective_req_hdr
+                .as_deref()
+                .and_then(|h| extract_http_header(h, "host"));
+            match UploadRules::load(engine, settings, parsed, http_host) {
+                Ok(rules) => Some(rules),
+                Err(err) => {
+                    metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                    warn!(error = %err, "ICAP upload policy could not be loaded");
+                    write_simple_icap_error(writer, "500 Internal Server Error").await?;
+                    return Ok(());
+                }
+            }
+        }
+        // The proxy asked for checks that this server is not set up to make.
+        (None, true) if marked_outbound => {
+            metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+            warn!("ICAP request marked outbound, but no upload policy is configured");
+            write_simple_icap_error(writer, "404 Service Not Found").await?;
+            return Ok(());
+        }
+        _ => None,
+    };
+
     // 5. Fail closed on compressed HTTP Content-Encoding (gzip/br/deflate/zstd/etc.) so
     //    compressed payloads cannot evade CDR inspection.
     if let Some(hdr) = target_hdr_bytes {
@@ -640,6 +676,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                     policy_source,
                     allow_204 && !req_range_stripped,
                     cdr_sandbox,
+                    upload.as_ref(),
                 )
                 .await;
             }
@@ -666,6 +703,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         file_type_arg,
         &filename,
         cdr_sandbox,
+        upload.as_ref(),
     )
     .await;
 
@@ -724,7 +762,25 @@ async fn inspect_object(
     file_type: String,
     filename: &str,
     cdr_sandbox: bool,
+    upload: Option<&UploadRules>,
 ) -> anyhow::Result<Inspected> {
+    if let Some(rules) = upload {
+        if let Some(reason) = rules.violation(engine, metrics, filename, body).await? {
+            return Ok(Inspected {
+                report: build_icap_disallowed_report(
+                    &policy.name,
+                    policy_source,
+                    filename,
+                    body,
+                    9016,
+                    "ICAP-UPLOAD-POLICY",
+                    reason,
+                ),
+                output: None,
+                engines: String::new(),
+            });
+        }
+    }
     let disarm = crate::cdr_sandbox::protect_bytes_with_isolation(
         body.to_vec(),
         file_type,
@@ -797,6 +853,126 @@ async fn inspect_object(
     })
 }
 
+/// The upload policy as it applies to one ICAP request.
+struct UploadRules {
+    policy: DirectionalPolicy,
+    dlp: DlpPolicy,
+    target_classification: String,
+    /// Who sent the request and where to, as reported by the proxy, for the audit log.
+    origin: serde_json::Value,
+}
+
+impl UploadRules {
+    fn load(
+        engine: &GantryEngine,
+        settings: &IcapUploadPolicy,
+        request: &ParsedIcapRequest,
+        http_host: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let policy = engine
+            .db()
+            .get_directional_policy(&settings.policy)?
+            .ok_or_else(|| anyhow::anyhow!("transfer policy '{}' not found", settings.policy))?;
+        // The built-in DLP policy is stored only once an administrator has changed it.
+        let dlp = match engine.db().get_dlp_policy_json("default")? {
+            Some(stored) => serde_json::from_value(stored)?,
+            None => DlpPolicy::preset_default(),
+        };
+        let header = |name: &str| {
+            let value = request.headers.get(name)?;
+            Some(
+                value
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(256)
+                    .collect(),
+            )
+        };
+        let (client_ip, user): (Option<String>, Option<String>) =
+            (header("x-client-ip"), header("x-authenticated-user"));
+        Ok(Self {
+            policy,
+            dlp,
+            target_classification: settings.target_classification.clone(),
+            origin: json!({ "client_ip": client_ip, "user": user, "destination": http_host }),
+        })
+    }
+
+    /// Why `bytes` may not leave, or `None` if it may. Records refusals in the audit log.
+    async fn violation(
+        &self,
+        engine: &GantryEngine,
+        metrics: &IcapMetrics,
+        filename: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<Option<String>> {
+        let (policy, dlp, target) = (
+            self.policy.clone(),
+            self.dlp.clone(),
+            self.target_classification.clone(),
+        );
+        let (markings, name, content) = (
+            engine.markings().clone(),
+            filename.to_string(),
+            bytes.to_vec(),
+        );
+        let reasons = tokio::task::spawn_blocking(move || {
+            // An upload carries no declared classification to compare with, only a destination.
+            let undeclared = markings.restricted();
+            let report = inspect_file_markings_and_keywords(
+                &content, &name, undeclared, &target, &policy, &markings,
+            );
+            let findings = scan_bytes_dlp(&content, "", &name, &dlp);
+            let source = match report.highest_detected_marking {
+                Some(ref found) => markings
+                    .max_classification(&target, found)
+                    .unwrap_or_else(|_| found.clone()),
+                None => target.clone(),
+            };
+            // CDR has its own verdict on ICAP, so only the rest of the policy is judged here.
+            let decision = evaluate_directional_transfer(
+                &markings,
+                &policy,
+                &source,
+                &target,
+                true,
+                findings.blocked || findings.truncated || !findings.findings.is_empty(),
+            );
+            let mut reasons = report.hold_reasons;
+            // Nobody can approve an upload while the sender's browser waits. The reasons already
+            // found explain the refusal better than the policy's general ones.
+            if reasons.is_empty() && (!decision.allowed || decision.requires_human_approval) {
+                reasons.extend(decision.reasons);
+            }
+            if reasons.is_empty() && report.block_recommended {
+                reasons.push("The transfer policy blocks this file".to_string());
+            }
+            reasons
+        })
+        .await?;
+        if reasons.is_empty() {
+            return Ok(None);
+        }
+
+        metrics.upload_blocked_count.fetch_add(1, Ordering::Relaxed);
+        engine.db().append_audit_log(
+            "icap",
+            "icap.upload",
+            filename,
+            "blocked",
+            json!({
+                "sha256": hex::encode(Sha256::digest(bytes)),
+                "size": bytes.len(),
+                "policy": self.policy.name,
+                "target_classification": self.target_classification,
+                "origin": self.origin,
+                "reasons": reasons,
+            }),
+        )?;
+        Ok(Some(reasons.join("; ")))
+    }
+}
+
 async fn scan_object(engine: &GantryEngine, bytes: &[u8], filename: &str) -> ReleaseScan {
     engine
         .scan_for_release(ReleaseScanRequest {
@@ -824,6 +1000,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
     policy_source: &'static str,
     allow_204: bool,
     cdr_sandbox: bool,
+    upload: Option<&UploadRules>,
 ) -> anyhow::Result<()> {
     let Some(boundary) = extract_multipart_boundary(content_type_header) else {
         let report = build_icap_disallowed_report(
@@ -904,6 +1081,25 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             || has_document_or_binary_magic(&part.body);
 
         if !is_file_or_active_part {
+            // Text typed or pasted into a form needs no rebuilding, but it can still be a leak.
+            if let Some(rules) = upload {
+                let field = rules
+                    .violation(engine, metrics, "form text", &part.body)
+                    .await?;
+                if let Some(reason) = field {
+                    let report = build_icap_disallowed_report(
+                        &policy.name,
+                        policy_source,
+                        "form text",
+                        &part.body,
+                        9016,
+                        "ICAP-UPLOAD-POLICY",
+                        reason,
+                    );
+                    write_disallowed_response(writer, metrics, &report).await?;
+                    return Ok(());
+                }
+            }
             continue;
         }
 
@@ -944,6 +1140,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             authoritative_ft.unwrap_or("").to_string(),
             &part_filename,
             cdr_sandbox,
+            upload,
         )
         .await;
 
@@ -1782,6 +1979,18 @@ enum PolicyQueryParam {
     Absent,
     InvalidEmpty,
     Explicit(String),
+}
+
+/// Whether the proxy marked this service as carrying outbound files with `?outbound=true`.
+///
+/// File transfer products often submit files for sending in RESPMOD, which otherwise looks like a
+/// download.
+fn is_marked_outbound(uri: &str) -> bool {
+    let query = uri.split_once('?').map_or("", |(_, query)| query);
+    query.split('&').any(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, "true"));
+        key.eq_ignore_ascii_case("outbound") && !value.eq_ignore_ascii_case("false")
+    })
 }
 
 fn extract_policy_param(uri: &str) -> PolicyQueryParam {

@@ -801,6 +801,9 @@ export interface IcapStatus {
   disallowed_count: number;
   malware_blocked_count: number;
   scan_incomplete_count: number;
+  upload_blocked_count: number;
+  /** Null when uploads are not checked for markings, caveats, dirty words, or DLP. */
+  upload_policy: { policy: string; target_classification: string } | null;
   errors_count: number;
   default_policy: string;
 }

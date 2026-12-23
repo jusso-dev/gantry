@@ -523,6 +523,7 @@ Gantry includes a pure-Rust RFC 3507 ICAP CDR server supporting `OPTIONS`, `RESP
    - `icap://<gantry-host>:1344/respmod?policy=strict` *(web downloads / inbound attachments)*
    - `icap://<gantry-host>:1344/reqmod?policy=default` *(uploads / outbound traffic)*
    - *Note:* Passing an unknown `?policy=` name fails closed rather than silently falling back.
+   - **To stop marked or sensitive files leaving,** add `--icap-upload-policy <transfer-policy>` and `--icap-upload-classification <destination>`. Without them, uploads are only scanned and rebuilt. See [Checking outbound files](ICAP_MFT_INTEROP.md#checking-outbound-files).
 3. Gantry emits standard ICAP response headers on every transaction:
    - `X-Gantry-CDR-Outcome`: `clean` | `sanitised` | `disallowed`
    - `X-Gantry-CDR-Policy`, `X-Gantry-CDR-Engine`, `X-Gantry-Result-Code`, `X-Gantry-CDR-Sanitised-Count`
@@ -657,6 +658,8 @@ curl -fsS http://127.0.0.1:8080/readyz
 | `--service-api-key` | `GANTRY_SERVICE_API_KEY` | *(admin only)* | Shared secret for external workers calling `/api/v1/service/*` |
 | `--icap-bind` | `GANTRY_ICAP_BIND` | *(disabled)* | Optional RFC 3507 ICAP TCP bind address (e.g. `0.0.0.0:1344`) |
 | `--icap-policy` | `GANTRY_ICAP_POLICY` | `default` | Default CDR policy for ICAP requests without `?policy=` |
+| `--icap-upload-policy` | `GANTRY_ICAP_UPLOAD_POLICY` | *(not checked)* | Transfer policy whose markings, caveats, dirty words, and DLP rules apply to files leaving through ICAP |
+| `--icap-upload-classification` | `GANTRY_ICAP_UPLOAD_CLASSIFICATION` | *(lowest level)* | Classification of where ICAP uploads go; files marked higher are blocked |
 | `--alert-threshold` | `GANTRY_ALERT_THRESHOLD` | `500` | Minimum submission score that auto-generates an alert |
 | `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | `600` | Per-principal/IP API rate limit per minute (`0` disables) |
 | `--callback-secret` | `GANTRY_CALLBACK_SECRET` | *(unsigned)* | HMAC-SHA256 signing secret for transfer status webhooks |

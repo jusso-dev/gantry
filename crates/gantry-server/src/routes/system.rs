@@ -289,6 +289,12 @@ pub async fn prometheus_metrics(
         "gantry_icap_scan_blocks_total{{cause=\"scan_incomplete\"}} {}\n",
         icap.scan_incomplete_count
     ));
+    out.push_str("# HELP gantry_icap_upload_policy_blocks_total Outbound files ICAP refused under the upload policy. Also counted as disallowed.\n");
+    out.push_str("# TYPE gantry_icap_upload_policy_blocks_total counter\n");
+    out.push_str(&format!(
+        "gantry_icap_upload_policy_blocks_total {}\n",
+        icap.upload_blocked_count
+    ));
 
     out.push_str("# HELP gantry_siem_sink_events_total SIEM sink delivery counters.\n");
     out.push_str("# TYPE gantry_siem_sink_events_total counter\n");

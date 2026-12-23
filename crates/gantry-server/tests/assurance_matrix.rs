@@ -21,8 +21,8 @@ use gantry_core::{pack_diode_bundle, AgencySigningKey, GantryEngine, ReleaseRece
 use gantry_markings::{au_pspf_ism_config, ClassificationEngine};
 use gantry_models::DirectionalPolicy;
 use gantry_server::{
-    build_router, serve_icap, serve_smtp_gateway, AppState, IcapMetrics, SmtpGatewayConfig,
-    SmtpGatewayMetrics,
+    build_router, serve_icap_with_options, serve_smtp_gateway, AppState, IcapMetrics, IcapOptions,
+    IcapUploadPolicy, SmtpGatewayConfig, SmtpGatewayMetrics,
 };
 use gantry_services::{extract_mime_parts, ClamAvService, MimePartKind};
 use gantry_store::Storage;
@@ -315,17 +315,19 @@ enum Entry {
     Connector,
     Email,
     Diode,
-    Icap,
+    IcapUpload,
+    IcapDownload,
     IngestApi,
 }
 
-const ENTRIES: [Entry; 7] = [
+const ENTRIES: [Entry; 8] = [
     Entry::Transfer,
     Entry::Share,
     Entry::Connector,
     Entry::Email,
     Entry::Diode,
-    Entry::Icap,
+    Entry::IcapUpload,
+    Entry::IcapDownload,
     Entry::IngestApi,
 ];
 
@@ -394,14 +396,22 @@ impl Gantry {
                     .await;
                 assert_eq!(status, StatusCode::OK, "{reply}");
             }
-            Entry::Icap => {
+            Entry::IcapUpload | Entry::IcapDownload => {
+                let options = IcapOptions {
+                    default_policy: "default".to_string(),
+                    upload_policy: Some(IcapUploadPolicy {
+                        policy: POLICY.to_string(),
+                        target_classification: "OFFICIAL".to_string(),
+                    }),
+                    ..Default::default()
+                };
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 self.address = listener.local_addr().unwrap().to_string();
-                tokio::spawn(serve_icap(
+                tokio::spawn(serve_icap_with_options(
                     listener,
                     self.state.engine.clone(),
                     Arc::new(IcapMetrics::new()),
-                    "default".to_string(),
+                    options,
                     std::future::pending(),
                 ));
             }
@@ -498,7 +508,8 @@ impl Gantry {
                 assert_eq!(status, StatusCode::OK, "{reply}");
                 decode(&reply["sanitized_base64"])
             }
-            Entry::Icap => self.send_icap(sample).await,
+            Entry::IcapDownload => self.send_icap_download(sample).await,
+            Entry::IcapUpload => self.send_icap_upload(sample).await,
             Entry::Email => self.send_email(sample).await,
         }
     }
@@ -565,20 +576,44 @@ impl Gantry {
         .bundle_bytes
     }
 
-    async fn send_icap(&self, sample: &Sample) -> Option<Vec<u8>> {
+    async fn send_icap_download(&self, sample: &Sample) -> Option<Vec<u8>> {
         let http = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
              Content-Disposition: attachment; filename=\"{}\"\r\n\r\n",
             sample.name
         );
-        let mut request = format!(
-            "RESPMOD icap://gantry/respmod ICAP/1.0\r\nHost: gantry\r\nAllow: 204\r\n\
-             Connection: close\r\nEncapsulated: res-hdr=0, res-body={}\r\n\r\n{http}{:x}\r\n",
-            http.len(),
-            sample.bytes.len()
+        self.icap("RESPMOD", "res", &http, &sample.bytes).await
+    }
+
+    /// Upload the file through a web form, as a browser does.
+    async fn send_icap_upload(&self, sample: &Sample) -> Option<Vec<u8>> {
+        let form = "Content-Type: multipart/form-data; boundary=FORM\r\n";
+        let mut body = format!(
+            "--FORM\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nHello\r\n\
+             --FORM\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n",
+            sample.name
         )
         .into_bytes();
-        request.extend_from_slice(&sample.bytes);
+        body.extend_from_slice(&sample.bytes);
+        body.extend_from_slice(b"\r\n--FORM--\r\n");
+        let http = format!("POST /upload HTTP/1.1\r\nHost: files.example\r\n{form}\r\n");
+        let delivered = self.icap("REQMOD", "req", &http, &body).await?;
+        let parts = extract_mime_parts(&[form.as_bytes(), b"\r\n", &delivered].concat()).unwrap();
+        let file = parts.into_iter().nth(1).expect("uploaded file");
+        Some(file.bytes)
+    }
+
+    /// Returns the body Gantry passes on, or `None` if it blocked the request.
+    async fn icap(&self, method: &str, tag: &str, http: &str, body: &[u8]) -> Option<Vec<u8>> {
+        let mut request = format!(
+            "{method} icap://gantry/check ICAP/1.0\r\nHost: gantry\r\nAllow: 204\r\n\
+             Connection: close\r\nEncapsulated: {tag}-hdr=0, {tag}-body={}\r\n\r\n{http}{:x}\r\n",
+            http.len(),
+            body.len()
+        )
+        .into_bytes();
+        request.extend_from_slice(body);
         request.extend_from_slice(b"\r\n0\r\n\r\n");
         let mut stream = TcpStream::connect(&self.address).await.unwrap();
         stream.write_all(&request).await.unwrap();
@@ -586,7 +621,7 @@ impl Gantry {
         stream.read_to_end(&mut reply).await.unwrap();
         let text = String::from_utf8_lossy(&reply);
         if text.starts_with("ICAP/1.0 204") {
-            return Some(sample.bytes.clone());
+            return Some(body.to_vec());
         }
         assert!(text.starts_with("ICAP/1.0 200"), "{text}");
         (!text.contains("X-Gantry-CDR-Outcome: disallowed")).then(|| dechunk(&reply))
@@ -782,13 +817,14 @@ impl Entry {
             Entry::Connector => "Connector",
             Entry::Email => "Email gateway",
             Entry::Diode => "Diode ingest",
-            Entry::Icap => "ICAP",
+            Entry::IcapUpload => "ICAP upload",
+            Entry::IcapDownload => "ICAP download",
             Entry::IngestApi => "Ingest API",
         }
     }
 
     fn applies_transfer_policy(self) -> bool {
-        !matches!(self, Entry::Icap | Entry::IngestApi)
+        !matches!(self, Entry::IcapDownload | Entry::IngestApi)
     }
 }
 

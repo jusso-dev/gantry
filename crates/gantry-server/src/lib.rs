@@ -35,8 +35,8 @@ use tower_http::trace::TraceLayer;
 pub use config::ServerConfig;
 pub use connector_scheduler::spawn_connector_scheduler;
 pub use icap::{
-    load_icap_tls_acceptor, serve_icap, serve_icap_with_sandbox, serve_icap_with_tls, IcapMetrics,
-    IcapStatus, IcapTlsConfig,
+    load_icap_tls_acceptor, serve_icap, serve_icap_with_options, IcapMetrics, IcapOptions,
+    IcapStatus, IcapTlsConfig, IcapUploadPolicy,
 };
 pub use smtp_gateway::{
     serve_smtp_gateway, SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus,

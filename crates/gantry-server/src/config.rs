@@ -53,6 +53,16 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_ICAP_POLICY", default_value = "default")]
     pub icap_policy: String,
 
+    /// Transfer policy that files leaving through ICAP must satisfy: markings, caveats, dirty
+    /// words, and DLP. Without it, uploads are only scanned for malware and rebuilt.
+    #[arg(long, env = "GANTRY_ICAP_UPLOAD_POLICY")]
+    pub icap_upload_policy: Option<String>,
+
+    /// Classification of where ICAP uploads go. Files marked higher are blocked. Defaults to the
+    /// lowest level.
+    #[arg(long, env = "GANTRY_ICAP_UPLOAD_CLASSIFICATION")]
+    pub icap_upload_classification: Option<String>,
+
     /// Optional PEM certificate chain path to enable ICAPS (ICAP over TLS, e.g. port 11344).
     #[arg(long, env = "GANTRY_ICAP_TLS_CERT")]
     pub icap_tls_cert: Option<PathBuf>,
