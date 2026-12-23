@@ -39,6 +39,10 @@ Environment variable equivalents:
 **Hardening guarantees:**
 - HTTP `206 Partial Content` / `Content-Range` responses in `RESPMOD` fail closed (`403 Forbidden`) to prevent fragmenting malicious payloads across range requests.
 - Untrusted document reconstruction executes inside Gantry's isolated `--cdr-worker` sandbox (`GANTRY_CDR_SANDBOX=true`).
+- Files are malware-scanned with Gantry's local engines (hash lists, YARA, and ClamAV or Defender if configured) as well as rebuilt. Known malware is always blocked. A file that only looks suspicious is delivered if its rebuilt copy scans clean.
+- If a configured engine is down or a file cannot be fully inspected, the file is blocked. Alert on `scan_incomplete_count`, or `gantry_icap_scan_blocks_total{cause="scan_incomplete"}` in Prometheus: a rising count usually means antivirus is unavailable.
+- To skip scanning because another product already does it, set `sys.icap_malware_scan` to `false` on a custom CDR policy and select it with `?policy=`. Files are still rebuilt.
+- Scanned files carry `X-Gantry-Scan-Engines`, naming the engines that cleared them. Log it at the proxy as evidence.
 - Every response emits `X-Gantry-CDR-Outcome` (`clean`, `sanitised`, `disallowed`), `X-Gantry-CDR-Policy`, `X-Applied-Policy`, and `X-Gantry-Result-Code`.
 
 ---
@@ -109,4 +113,4 @@ printf 'OPTIONS icaps://127.0.0.1:11344/respmod ICAP/1.0\r\nHost: 127.0.0.1:1134
   | openssl s_client -connect 127.0.0.1:11344 -quiet
 ```
 
-Check live metrics (`requests_total`, `clean_count`, `sanitised_count`, `disallowed_count`, `errors_count`) via `GET /api/v4/system/icap/` or Prometheus `/metrics`.
+Check live metrics (`requests_total`, `clean_count`, `sanitised_count`, `disallowed_count`, `malware_blocked_count`, `scan_incomplete_count`, `errors_count`) via `GET /api/v4/system/icap/` or Prometheus `/metrics`.

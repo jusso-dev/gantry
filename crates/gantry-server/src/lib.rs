@@ -3,6 +3,8 @@
 pub mod auth;
 pub mod cdr_sandbox;
 pub mod config;
+pub(crate) mod connector_pull;
+pub mod connector_scheduler;
 pub mod enterprise_auth;
 pub mod error;
 pub mod icap;
@@ -31,6 +33,7 @@ use tower_http::normalize_path::NormalizePath;
 use tower_http::trace::TraceLayer;
 
 pub use config::ServerConfig;
+pub use connector_scheduler::spawn_connector_scheduler;
 pub use icap::{
     load_icap_tls_acceptor, serve_icap, serve_icap_with_sandbox, serve_icap_with_tls, IcapMetrics,
     IcapStatus, IcapTlsConfig,

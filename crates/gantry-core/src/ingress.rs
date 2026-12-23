@@ -16,6 +16,10 @@ use uuid::Uuid;
 use crate::dispatcher::{compute_expiry_ts, file_info_from_ident};
 use crate::error::{CoreError, CoreResult};
 use crate::ingester::GantryEngine;
+use crate::release_scan::EngineRun;
+
+/// Most embedded files unpacked from one file during an ingress scan.
+const MAX_RELEASE_SCAN_FILES: u32 = 500;
 
 fn default_ingress_timeout_secs() -> u64 {
     30
@@ -48,6 +52,12 @@ pub struct IngressOptions {
     pub timeout_secs: u64,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    /// Services to leave out of this scan, by name or category.
+    #[serde(default)]
+    pub excluded_services: Vec<String>,
+    /// Wait for a free scan slot, up to `timeout_secs`, instead of failing when the queue is full.
+    #[serde(default)]
+    pub wait_for_slot: bool,
 }
 
 impl Default for IngressOptions {
@@ -59,6 +69,8 @@ impl Default for IngressOptions {
             persist: PersistMode::MaliciousOnly,
             timeout_secs: default_ingress_timeout_secs(),
             metadata: BTreeMap::new(),
+            excluded_services: Vec::new(),
+            wait_for_slot: false,
         }
     }
 }
@@ -90,6 +102,17 @@ pub struct StrelkaScanSummary {
     pub attack_ids: Vec<String>,
     pub tags: BTreeMap<String, Vec<String>>,
     pub extracted_count: u32,
+    /// Every expected malware engine returned a verdict and all contents were inspected.
+    /// When `false`, a low score does not mean the file is clean.
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub engines: Vec<EngineRun>,
+    #[serde(default)]
+    pub incomplete_reasons: Vec<String>,
+    /// The file scored as malicious on findings the caller is not cleared to see.
+    #[serde(skip)]
+    pub withheld_detection: bool,
 }
 
 /// Target Strelka-inspired flat JSON scan event returned by `GantryEngine::scan_ingress`.
@@ -196,8 +219,22 @@ impl GantryEngine {
             description,
             submission_type: "INGRESS".to_string(),
             generate_alert: false,
+            // A verdict cached before an engine was configured, or before its definitions were
+            // updated, is not evidence that the engine has scanned this file.
+            ignore_cache: true,
             ..Default::default()
         };
+        params.services.excluded = opts.excluded_services.clone();
+        // The default limits suit triage. A scan that gates release has to cover large archives,
+        // because anything it leaves out holds the whole file.
+        params.max_extracted = MAX_RELEASE_SCAN_FILES;
+        params.service_spec.insert(
+            "Extract".to_string(),
+            BTreeMap::from([(
+                "max_extracted".to_string(),
+                serde_json::Value::from(MAX_RELEASE_SCAN_FILES),
+            )]),
+        );
         if !username.trim().is_empty() {
             params.submitter = username.to_string();
         }
@@ -205,10 +242,16 @@ impl GantryEngine {
         let timeout = Duration::from_secs(opts.timeout_secs.max(1));
         let alert_threshold = self.config().alert_threshold;
 
-        let (completed, results_map, edges, submission_id, alert_created) = match opts.persist {
+        let (completed, results_map, errors, edges, submission_id, alert_created) = match opts
+            .persist
+        {
             PersistMode::Never | PersistMode::MaliciousOnly => {
                 // Reserve a bounded submission slot so ephemeral scans respect global backlog limits.
-                let _slot_guard = self.try_reserve_submission_slot()?;
+                let _slot_guard = if opts.wait_for_slot {
+                    self.reserve_submission_slot_within(timeout).await?
+                } else {
+                    self.try_reserve_submission_slot()?
+                };
 
                 let now = Utc::now();
                 let expiry_ts =
@@ -289,6 +332,7 @@ impl GantryEngine {
                 (
                     ephemeral.submission,
                     ephemeral.results,
+                    ephemeral.errors.into_values().collect::<Vec<_>>(),
                     ephemeral.edges,
                     sub_id,
                     has_alert,
@@ -313,10 +357,15 @@ impl GantryEngine {
                 };
 
                 let results_map = self.db().get_results_batch(&completed.results)?;
+                let errors = self
+                    .db()
+                    .get_errors_batch(&completed.errors)?
+                    .into_values()
+                    .collect();
                 let edges = self.db().get_submission_tree_edges(&completed.sid)?;
                 let has_alert = self.db().get_alert(&completed.sid)?.is_some();
                 let sid_opt = Some(completed.sid.clone());
-                (completed, results_map, edges, sid_opt, has_alert)
+                (completed, results_map, errors, edges, sid_opt, has_alert)
             }
         };
 
@@ -371,6 +420,9 @@ impl GantryEngine {
         };
         let verdict = Verdict::from_score(score);
         let malicious = score >= alert_threshold;
+        let withheld_detection = !malicious && completed.max_score >= alert_threshold;
+        let (engines, incomplete_reasons) =
+            self.assess_scan_coverage(&completed, &results_map, &errors)?;
 
         let tags: BTreeMap<String, Vec<String>> = tags_sets
             .into_iter()
@@ -395,6 +447,10 @@ impl GantryEngine {
                 attack_ids: attack_ids_set.into_iter().collect(),
                 tags,
                 extracted_count,
+                complete: incomplete_reasons.is_empty(),
+                engines,
+                incomplete_reasons,
+                withheld_detection,
             },
             submission_id,
             alert_created,

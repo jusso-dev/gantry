@@ -9,10 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+- **Enabled connectors now run on their poll interval.** Previously they ran only when an administrator pressed the button. Disable any that should stay manual before upgrading.
+- **Files are held or blocked when a configured antivirus engine is unavailable.** Email is deferred with `451`, and ICAP blocks. Files above `TLP:AMBER` or at `PROTECTED` and higher are held if ClamAV runs on another host, because Gantry does not send them there.
+- **ICAP traffic is malware-scanned by default.** Set `sys.icap_malware_scan: false` on a CDR policy to opt out.
+
+### Fixed
+- The email gateway and diode ingest never ran a malware scan; both passed files on with a threat score of 0. ICAP only rebuilt files.
+- An unreachable ClamAV or Defender was recorded, and cached, as a clean result.
+- Archive contents beyond the depth or file-count limits were skipped without any sign that they had not been scanned.
+- Email body parts that were unnamed, nested, or the whole message were never inspected for malware.
+- S3 connectors deleted the remote object even when saving it locally had failed, let same-named objects overwrite each other, and misread keys containing `&`.
+- SFTP and SMB connectors could push files but not pull them, and the container image lacked the commands they need.
+- Editing a remote connector in the console turned it into a local folder and erased its server settings.
+- Submissions in progress when Gantry stopped were never finished.
+
 ### Changed
 - Relicensed the repository from MIT to the **Apache License 2.0** (`LICENSE`, `NOTICE`, workspace `Cargo.toml` manifests, `frontend/package.json`, OpenAPI 3.1.0 specification, `Dockerfile` OCI labels, and documentation).
 
 ### Added
+- One release scan shared by every entry path, with per-engine evidence on quarantine items, audit entries, and ICAP responses.
+- A connector scheduler with retry backoff, visible errors, and protection against partial and repeated files.
+- Resumption of interrupted submissions at startup.
 - **Pure-Rust MetaDefender-Core Independence Suite (Zero External Dependencies, Air-Gap & `TLP:RED` Safe):**
   - **Proactive DLP (`ProactiveDlpService`, `/api/v4/dlp/*`):** Pure-Rust PII & secrets detection with mathematical checksum validators (Luhn credit cards, ATO mod-11 AU TFN, AU Medicare, US SSN, ISO 7064 mod-97 IBAN, AWS/GitHub/GCP/Stripe/Slack/JWT/PEM keys, bounded custom regexes), strict secret-masking invariant, and inline redaction across text, CSV, HTML, and OOXML/ODF documents.
   - **Expanded Deep CDR Formats & Provenance Watermarking (`6001..=6013`):** Pure-Rust fail-closed, Pass-1/Pass-2 idempotent rebuilders for **RFC 5322 `.eml` emails** (recursive MIME & attachment CDR), **CSV formula/DDE neutralization**, **RTF active-group stripping**, **OpenDocument (`.odt`/`.ods`/`.odp`)** allow-list reconstruction, and deterministic **PDF/image provenance watermarking**.

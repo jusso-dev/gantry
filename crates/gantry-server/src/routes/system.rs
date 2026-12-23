@@ -279,6 +279,16 @@ pub async fn prometheus_metrics(
         "gantry_icap_outcomes_total{{outcome=\"error\"}} {}\n",
         icap.errors_count
     ));
+    out.push_str("# HELP gantry_icap_scan_blocks_total Files ICAP blocked because of the malware scan, by cause. Also counted as disallowed.\n");
+    out.push_str("# TYPE gantry_icap_scan_blocks_total counter\n");
+    out.push_str(&format!(
+        "gantry_icap_scan_blocks_total{{cause=\"malware\"}} {}\n",
+        icap.malware_blocked_count
+    ));
+    out.push_str(&format!(
+        "gantry_icap_scan_blocks_total{{cause=\"scan_incomplete\"}} {}\n",
+        icap.scan_incomplete_count
+    ));
 
     out.push_str("# HELP gantry_siem_sink_events_total SIEM sink delivery counters.\n");
     out.push_str("# TYPE gantry_siem_sink_events_total counter\n");

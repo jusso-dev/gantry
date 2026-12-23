@@ -275,7 +275,7 @@ fn transfer_share_and_identity_paths() -> Value {
         "/api/v4/transfer/connectors/{id}/run": {
             "post": {
                 "tags": ["Cross-Domain Transfers & Shares"],
-                "summary": "Execute a confined watched-folder sweep now (Admin only)",
+                "summary": "Run a transfer connector now, without waiting for its schedule (Admin only)",
                 "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
                 "responses": { "200": { "description": "Connector sweep summary (`processed`, `released`, `quarantined`, `results`)" } }
             }
@@ -1170,7 +1170,8 @@ fn component_schemas() -> Value {
                 "max_stream_bytes": { "type": "integer" },
                 "max_object_count": { "type": "integer" },
                 "max_expansion_ratio": { "type": "number" },
-                "timeout_secs": { "type": "integer" }
+                "timeout_secs": { "type": "integer" },
+                "icap_malware_scan": { "type": "boolean", "default": true }
             }
         },
         "CdrPolicy": {
@@ -1359,6 +1360,8 @@ fn component_schemas() -> Value {
                 "clean_count": { "type": "integer" },
                 "sanitised_count": { "type": "integer" },
                 "disallowed_count": { "type": "integer" },
+                "malware_blocked_count": { "type": "integer" },
+                "scan_incomplete_count": { "type": "integer" },
                 "errors_count": { "type": "integer" },
                 "default_policy": { "type": "string" }
             }

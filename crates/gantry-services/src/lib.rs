@@ -20,8 +20,8 @@ use gantry_models::Signature;
 
 pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
-    apply_image_watermark, apply_pdf_watermark, disarm_bytes, protect_bytes, CdrReport,
-    CdrSanitizerService, DisarmedElement,
+    apply_image_watermark, apply_pdf_watermark, disarm_bytes, extract_mime_leaves, protect_bytes,
+    CdrReport, CdrSanitizerService, DisarmedElement, MimeLeaf,
 };
 pub use characterize::CharacterizeService;
 pub use clamav::{
@@ -33,7 +33,7 @@ pub use dlp::{
     DlpReport, DlpSeverity, ProactiveDlpService,
 };
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
-pub use extract::ExtractService;
+pub use extract::{ExtractService, UNSCANNED_CONTENTS_KEY};
 pub use frankenstrings::FrankenStringsService;
 pub use mde::{
     check_mde_local_health, mde_cloud_status, parse_mdatp_health_json, parse_mdatp_scan_output,
@@ -49,8 +49,8 @@ pub use sbom_vuln::{
 pub use script_doc::ScriptDocAnalyzerService;
 pub use sdk::{
     DefaultSignatureProvider, ExtractedArtifact, GantryService, InMemoryListLookup, ListLookup,
-    ListMatch, NoopListLookup, ResultBuilder, SectionBuilder, ServiceOutput, ServiceRequest,
-    SignatureProvider, StaticSignatureProvider,
+    ListMatch, NoopListLookup, ResultBuilder, ScanEngineAvailability, SectionBuilder,
+    ServiceOutput, ServiceRequest, SignatureProvider, StaticSignatureProvider,
 };
 pub use threat_feeds::{
     check_true_file_type, fetch_metadefender_status, is_safe_for_community_upload,
@@ -1366,10 +1366,20 @@ endobj\n\
 
         server.await.unwrap();
 
-        // 3. Unreachable daemon returns empty output with zero errors
+        // 3. A configured but unreachable daemon is an error, never an empty "clean" result
         let offline_svc = ClamAvService::with_addr("127.0.0.1:1");
-        let out_offline = offline_svc.execute(&req_clean).await.unwrap();
-        assert!(out_offline.sections.is_empty());
+        assert_eq!(
+            offline_svc.scan_engine("TLP:CLEAR"),
+            Some(ScanEngineAvailability::Ready)
+        );
+        assert!(offline_svc.execute(&req_clean).await.is_err());
+
+        // 4. A remote daemon is withheld from restricted files, and that is reported
+        let remote_svc = ClamAvService::with_addr("clamd.internal.example:3310");
+        assert!(matches!(
+            remote_svc.scan_engine("TLP:RED"),
+            Some(ScanEngineAvailability::Withheld(_))
+        ));
     }
 
     async fn spawn_mock_http_server(

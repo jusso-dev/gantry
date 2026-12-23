@@ -165,6 +165,8 @@ struct SysPolicyInput {
     max_expansion_ratio: Option<f64>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    icap_malware_scan: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -336,6 +338,7 @@ fn merge_policy_input(
                     .timeout_secs
                     .unwrap_or(base.sys.timeout_secs)
                     .clamp(1, 600),
+                icap_malware_scan: s.icap_malware_scan.unwrap_or(base.sys.icap_malware_scan),
             }
         }
         None => base.sys,

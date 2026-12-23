@@ -13,8 +13,8 @@ use crate::external_intel::{
     is_blocked_metadata_hostname, is_blocked_metadata_or_link_local_ip, is_tlp_red,
 };
 use crate::sdk::{
-    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
-    ServiceOutput, ServiceRequest,
+    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder,
+    ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
 };
 
 const SERVICE_NAME: &str = "ClamAV";
@@ -236,8 +236,9 @@ pub async fn scan_clamd_tcp(addr: &str, bytes: &[u8]) -> anyhow::Result<ClamScan
 
 /// Core Antivirus service speaking pure-Rust async `zINSTREAM\0` to a `clamd` daemon.
 ///
-/// Gracefully returns an empty `ServiceOutput` with zero errors when `GANTRY_CLAMD_ADDR` /
-/// `CLAMD_ADDR` / service param `addr` is unset or the daemon is unreachable.
+/// Returns an empty `ServiceOutput` when no address is configured (`GANTRY_CLAMD_ADDR` /
+/// `CLAMD_ADDR`). Once configured, an unreachable daemon is an error: the file was not scanned,
+/// so it must not be reported or cached as clean.
 #[derive(Debug, Default, Clone)]
 pub struct ClamAvService {
     addr: Option<String>,
@@ -299,6 +300,19 @@ impl GantryService for ClamAvService {
         )
     }
 
+    fn scan_engine(&self, classification: &str) -> Option<ScanEngineAvailability> {
+        let Some(addr) = self.resolve_addr() else {
+            return Some(ScanEngineAvailability::NotConfigured);
+        };
+        if !is_loopback_addr(&addr) && is_tlp_red(classification) {
+            return Some(ScanEngineAvailability::Withheld(
+                "remote clamd may not receive files at this classification; run clamd on this host"
+                    .to_string(),
+            ));
+        }
+        Some(ScanEngineAvailability::Ready)
+    }
+
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
         if req.file_bytes.is_empty() {
             return Ok(ServiceOutput::default());
@@ -331,8 +345,8 @@ impl GantryService for ClamAvService {
                 if err.to_string().contains("blocked by SSRF policy") {
                     return Err(err);
                 }
-                tracing::debug!(addr = %addr, error = %err, "clamd unreachable or scan failed; skipping offline");
-                return Ok(ServiceOutput::default());
+                tracing::warn!(addr = %addr, error = %err, "clamd unreachable or scan failed");
+                return Err(anyhow!("clamd did not complete the scan"));
             }
         };
 

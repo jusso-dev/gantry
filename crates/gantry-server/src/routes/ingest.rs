@@ -6,7 +6,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::Json;
 use base64::Engine as _;
 use gantry_core::gatekeeper::evaluate_gatekeeper_with_cdr;
-use gantry_core::{IngressOptions, PersistMode, StrelkaScanEvent};
+use gantry_core::{IngressOptions, PersistMode, ReleaseScan, StrelkaScanEvent};
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, GatekeeperDecision};
 use gantry_services::cdr::{CdrReport, DisarmedElement};
 use gantry_services::dlp::DlpPolicy;
@@ -482,6 +482,7 @@ pub async fn ingest(
         persist,
         timeout_secs: final_timeout,
         metadata,
+        ..Default::default()
     };
 
     let event = state
@@ -489,6 +490,8 @@ pub async fn ingest(
         .scan_ingress_for_user(bytes, opts, &user.username, Some(&user.classification))
         .await?;
 
+    // Callers forward the sanitized copy, so it is withheld unless the scan finished.
+    let scan = ReleaseScan::from_event(&event);
     let (cdr, sanitized_base64, gatekeeper) = if let Some(prof_name) = profile_name {
         // When a Gatekeeper profile is specified, it strictly governs CDR/DLP/sanitized output
         // so standalone `cdr=true` can never override or leak blocked/unredacted bytes (F-929ba0c5f9).
@@ -506,7 +509,7 @@ pub async fn ingest(
         let score = event.scan.score;
         let cls = normalized_classification;
         let sandbox = state.cdr_sandbox;
-        let eval = evaluate_gatekeeper_with_cdr(
+        let mut eval = evaluate_gatekeeper_with_cdr(
             &gk_bytes,
             &fname,
             score,
@@ -519,6 +522,7 @@ pub async fn ingest(
             },
         )
         .await;
+        scan.enforce(&mut eval.decision);
 
         let sanitized_b64 = if eval.decision.allowed {
             eval.output_bytes
@@ -550,12 +554,15 @@ pub async fn ingest(
             .map_err(|e| ApiError::Internal(format!("CDR sanitization task failed: {e}")))?;
             let report = cdr_report_from_analysis(analysis, sanitized_opt);
             // Fail closed on Disallowed or Unsupported: never return raw unsanitized bytes (X-a7271c4ff6).
-            let encoded =
-                if !report.supported || report.disallowed || report.sanitized_bytes.is_empty() {
-                    None
-                } else {
-                    Some(base64::engine::general_purpose::STANDARD.encode(&report.sanitized_bytes))
-                };
+            let encoded = if !report.supported
+                || report.disallowed
+                || report.sanitized_bytes.is_empty()
+                || scan.hold_reason.is_some()
+            {
+                None
+            } else {
+                Some(base64::engine::general_purpose::STANDARD.encode(&report.sanitized_bytes))
+            };
             (Some(report), encoded, None)
         } else {
             (None, None, None)

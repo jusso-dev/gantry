@@ -906,6 +906,107 @@ fn infer_extension_for_mime(mime: &str) -> &'static str {
     }
 }
 
+/// One decoded, non-container body part of an email.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimeLeaf {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+const MAX_MIME_LEAF_DEPTH: u32 = 10;
+const MAX_MIME_LEAVES: usize = 256;
+
+/// Decode every leaf part of an email, however deeply multiparts and forwarded messages nest.
+///
+/// Fails when any part cannot be decoded unambiguously, because a part that cannot be read
+/// cannot be scanned.
+pub fn extract_mime_leaves(raw: &[u8]) -> Result<Vec<MimeLeaf>, &'static str> {
+    let mut leaves = Vec::new();
+    collect_mime_leaves(raw, 0, &mut leaves)?;
+    Ok(leaves)
+}
+
+fn collect_mime_leaves(
+    entity: &[u8],
+    depth: u32,
+    leaves: &mut Vec<MimeLeaf>,
+) -> Result<(), &'static str> {
+    if depth > MAX_MIME_LEAF_DEPTH {
+        return Err("MIME nesting exceeds the depth limit");
+    }
+
+    // RFC 2046 lets a body part omit its headers entirely by starting with a blank line.
+    let headerless_body = entity
+        .strip_prefix(b"\r\n")
+        .or_else(|| entity.strip_prefix(b"\n"));
+    let (headers, body) = match headerless_body {
+        Some(body) => (Vec::new(), body),
+        None if entity.is_empty() => (Vec::new(), entity),
+        None => {
+            // No blank line means the entity is all headers with an empty body.
+            let (hdr_end, body_start) = find_header_body_split(entity)
+                .unwrap_or_else(|| (entity.trim_ascii_end().len(), entity.len()));
+            // Raw 8-bit bytes are common in unstructured headers such as Subject.
+            let header_text = String::from_utf8_lossy(&entity[..hdr_end]);
+            (
+                parse_headers(header_text.as_bytes(), true)?,
+                &entity[body_start..],
+            )
+        }
+    };
+
+    let (content_type, ct_params) =
+        match find_header(&headers, "content-type").filter(|v| !v.trim().is_empty()) {
+            Some(raw_ct) => parse_mime_header_params_strict(raw_ct, true)?,
+            None => ("text/plain".to_string(), Vec::new()),
+        };
+
+    if content_type.starts_with("multipart/") {
+        let boundary = get_param(&ct_params, "boundary")
+            .filter(|b| !b.is_empty())
+            .ok_or("MIME multipart Content-Type missing boundary parameter")?;
+        let (_preamble, parts) = split_multipart_body(body, boundary)?;
+        for part in parts {
+            collect_mime_leaves(part, depth + 1, leaves)?;
+        }
+        return Ok(());
+    }
+
+    let encoding = match find_header(&headers, "content-transfer-encoding") {
+        Some(raw_cte) => parse_mime_header_params_strict(raw_cte, false)?.0,
+        None => String::new(),
+    };
+    let decoded = decode_transfer_encoding(body, &encoding)?;
+
+    if content_type == "message/rfc822" {
+        return collect_mime_leaves(&decoded, depth + 1, leaves);
+    }
+
+    if leaves.len() >= MAX_MIME_LEAVES {
+        return Err("MIME part count exceeds safety limit");
+    }
+    let disposition_params = match find_header(&headers, "content-disposition") {
+        Some(raw_cd) => parse_mime_header_params_strict(raw_cd, false)?.1,
+        None => Vec::new(),
+    };
+    let name = get_param(&disposition_params, "filename")
+        .or_else(|| get_param(&ct_params, "name"))
+        .map(sanitize_filename_component)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "part-{}.{}",
+                leaves.len() + 1,
+                infer_extension_for_mime(&content_type)
+            )
+        });
+    leaves.push(MimeLeaf {
+        name,
+        bytes: decoded,
+    });
+    Ok(())
+}
+
 struct MimeContext<'a> {
     policy: &'a CdrPolicy,
     nested_archives: &'a mut usize,
@@ -1814,6 +1915,40 @@ pub(crate) fn protect_eml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_every_nested_leaf_and_rejects_undecodable_parts() {
+        let nested = "From: a@example.com\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=\"OUT\"\r\n\r\n\
+            --OUT\r\n\r\nheaderless body\r\n\
+            --OUT\r\nContent-Type: multipart/related; boundary=\"IN\"\r\n\r\n\
+            --IN\r\nContent-Type: application/octet-stream; name=\"inner.bin\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\naW5uZXI=\r\n--IN--\r\n\
+            --OUT\r\nContent-Type: message/rfc822\r\n\r\n\
+            Subject: forwarded\r\nContent-Type: text/html\r\n\r\n<p>fwd</p>\r\n\
+            --OUT--\r\n";
+        let leaves = extract_mime_leaves(nested.as_bytes()).expect("nested message");
+        let got: Vec<(&str, &[u8])> = leaves
+            .iter()
+            .map(|l| (l.name.as_str(), l.bytes.as_slice()))
+            .collect();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0].1, b"headerless body");
+        assert_eq!(got[1], ("inner.bin", b"inner".as_slice()));
+        assert_eq!(got[2].1, b"<p>fwd</p>");
+
+        // A single-part message whose whole body is the attachment
+        let single = "Subject: x\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\naGk=\r\n";
+        let leaves = extract_mime_leaves(single.as_bytes()).unwrap();
+        assert_eq!(leaves[0].name, "a.pdf");
+        assert_eq!(leaves[0].bytes, b"hi");
+
+        let bad_b64 = single.replace("aGk=", "!!not base64!!");
+        assert!(extract_mime_leaves(bad_b64.as_bytes()).is_err());
+        let unterminated = nested.replace("--OUT--", "");
+        assert!(extract_mime_leaves(unterminated.as_bytes()).is_err());
+    }
 
     #[test]
     fn detects_valid_eml_and_rejects_non_eml() {

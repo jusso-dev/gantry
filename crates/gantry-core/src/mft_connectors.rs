@@ -8,11 +8,13 @@
 //! are never persisted in SQLite or leaked on command lines.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use gantry_models::{ConnectorKind, MftEndpointConfig};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -30,6 +32,9 @@ pub struct RemoteMftObject {
     pub filename: String,
     /// Optional size reported by the remote store.
     pub size: Option<u64>,
+    /// Opaque marker that changes when the remote file's content changes (ETag, or size and time).
+    #[serde(default)]
+    pub version: String,
 }
 
 /// Validate that a secret environment variable name belongs strictly to the `GANTRY_MFT_*`
@@ -164,7 +169,11 @@ pub fn is_connector_due(
 }
 
 fn sanitize_leaf_filename(raw: &str) -> String {
-    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("object.bin").trim();
+    let leaf = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("object.bin")
+        .trim();
     let clean: String = leaf
         .chars()
         .map(|c| {
@@ -287,23 +296,30 @@ fn s3_host_from_endpoint(endpoint: &str) -> Result<String> {
         .strip_prefix("https://")
         .or_else(|| endpoint.trim().strip_prefix("http://"))
         .ok_or_else(|| anyhow::anyhow!("S3 endpoint must start with http:// or https://"))?;
-    let host = without_scheme
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .trim();
+    let host = without_scheme.split('/').next().unwrap_or("").trim();
     if host.is_empty() {
         bail!("S3 endpoint missing host");
     }
     Ok(host.to_string())
 }
 
-/// List objects in an S3 bucket under `remote_inbound_path` using ListObjectsV2 (`list-type=2`).
+/// List the first page of objects in an S3 bucket under `remote_inbound_path`.
 pub async fn s3_list_objects(
     http: &reqwest::Client,
     cfg: &MftEndpointConfig,
     secret_key: &str,
 ) -> Result<Vec<RemoteMftObject>> {
+    Ok(s3_list_page(http, cfg, secret_key, None).await?.0)
+}
+
+/// List one page of objects using ListObjectsV2 (`list-type=2`), returning the continuation token
+/// for the next page if there is one.
+pub async fn s3_list_page(
+    http: &reqwest::Client,
+    cfg: &MftEndpointConfig,
+    secret_key: &str,
+    continuation_token: Option<&str>,
+) -> Result<(Vec<RemoteMftObject>, Option<String>)> {
     let endpoint = cfg.endpoint.trim().trim_end_matches('/');
     let host = s3_host_from_endpoint(endpoint)?;
     let bucket = cfg
@@ -325,14 +341,15 @@ pub async fn s3_list_objects(
         .unwrap_or("");
     let prefix = cfg.remote_inbound_path.trim().trim_start_matches('/');
     let canonical_uri = format!("/{}", uri_encode_aws(bucket, true));
-    let canonical_query = if prefix.is_empty() {
-        format!("list-type=2&max-keys={MAX_MFT_SWEEP_ITEMS}")
-    } else {
-        format!(
-            "list-type=2&max-keys={MAX_MFT_SWEEP_ITEMS}&prefix={}",
-            uri_encode_aws(prefix, true)
-        )
-    };
+    // SigV4 signs query parameters in alphabetical order.
+    let mut canonical_query = String::new();
+    if let Some(token) = continuation_token {
+        canonical_query = format!("continuation-token={}&", uri_encode_aws(token, true));
+    }
+    canonical_query.push_str(&format!("list-type=2&max-keys={MAX_MFT_SWEEP_ITEMS}"));
+    if !prefix.is_empty() {
+        canonical_query.push_str(&format!("&prefix={}", uri_encode_aws(prefix, true)));
+    }
     let url = format!("{endpoint}{canonical_uri}?{canonical_query}");
     let headers = build_s3_sigv4_headers(
         "GET",
@@ -350,69 +367,76 @@ pub async fn s3_list_objects(
     for (k, v) in headers {
         req = req.header(k, v);
     }
-    let resp = req.send().await.context("S3 ListObjectsV2 request failed")?;
+    let resp = req
+        .send()
+        .await
+        .context("S3 ListObjectsV2 request failed")?;
     if !resp.status().is_success() {
         bail!("S3 ListObjectsV2 returned HTTP {}", resp.status());
     }
     let xml = resp.text().await.context("failed reading S3 XML listing")?;
-    Ok(parse_s3_list_xml(&xml))
+    parse_s3_list_xml(&xml)
 }
 
-/// Extract `<Contents><Key>...</Key><Size>...</Size></Contents>` entries from S3 ListObjectsV2 XML.
-fn parse_s3_list_xml(xml: &str) -> Vec<RemoteMftObject> {
+/// Extract objects and the continuation token from S3 ListObjectsV2 XML.
+fn parse_s3_list_xml(xml: &str) -> Result<(Vec<RemoteMftObject>, Option<String>)> {
+    use quick_xml::events::Event;
+
     let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut in_contents = false;
-    let mut cur_tag = String::new();
-    let mut cur_key: Option<String> = None;
-    let mut cur_size: Option<u64> = None;
+    let mut text = String::new();
+    let mut key = String::new();
+    let mut size: Option<u64> = None;
+    let mut version = String::new();
+    let mut next_token = None;
     let mut out = Vec::new();
 
     loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) => {
-                let name = e.local_name().as_ref().to_string();
-                if name == "Contents" {
+        match reader.read_event().context("invalid S3 listing XML")? {
+            Event::Start(e) => {
+                text.clear();
+                if e.local_name().as_ref() == "Contents" {
                     in_contents = true;
-                    cur_key = None;
-                    cur_size = None;
-                } else if in_contents {
-                    cur_tag = name;
+                    key.clear();
+                    size = None;
+                    version.clear();
                 }
             }
-            Ok(quick_xml::events::Event::Text(e)) => {
-                if in_contents {
-                    let t = e.xml_content(quick_xml::XmlVersion::default());
-                    if cur_tag == "Key" {
-                        cur_key = Some(t.into_owned());
-                    } else if cur_tag == "Size" {
-                        cur_size = t.trim().parse::<u64>().ok();
-                    }
-                }
-            }
-            Ok(quick_xml::events::Event::End(e)) => {
-                let name = e.local_name().as_ref().to_string();
-                if name == "Contents" {
+            Event::Text(e) => text.push_str(&e.xml_content(quick_xml::XmlVersion::default())),
+            // Entities such as `&amp;` arrive as separate events in the middle of a value.
+            Event::GeneralRef(e) => match e.resolve_char_ref()? {
+                Some(ch) => text.push(ch),
+                None => match quick_xml::escape::resolve_predefined_entity(e.as_ref()) {
+                    Some(resolved) => text.push_str(resolved),
+                    None => bail!("unknown entity in S3 listing XML"),
+                },
+            },
+            Event::End(e) => match e.local_name().as_ref() {
+                "Contents" => {
                     in_contents = false;
-                    if let Some(key) = cur_key.take() {
-                        if !key.ends_with('/') {
-                            let filename = sanitize_leaf_filename(&key);
-                            out.push(RemoteMftObject {
-                                remote_key: key,
-                                filename,
-                                size: cur_size,
-                            });
-                        }
+                    if !key.is_empty() && !key.ends_with('/') {
+                        out.push(RemoteMftObject {
+                            filename: sanitize_leaf_filename(&key),
+                            remote_key: std::mem::take(&mut key),
+                            size,
+                            version: std::mem::take(&mut version),
+                        });
                     }
-                } else {
-                    cur_tag.clear();
                 }
-            }
-            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+                "Key" if in_contents => key = std::mem::take(&mut text),
+                "Size" if in_contents => size = text.trim().parse().ok(),
+                "ETag" | "LastModified" if in_contents => {
+                    version.push_str(text.trim());
+                    version.push(';');
+                }
+                "NextContinuationToken" => next_token = Some(std::mem::take(&mut text)),
+                _ => {}
+            },
+            Event::Eof => break,
             _ => {}
         }
     }
-    out
+    Ok((out, next_token.filter(|t| !t.is_empty())))
 }
 
 /// Download a single S3 object with bounded size check (`MAX_MFT_OBJECT_BYTES`).
@@ -589,6 +613,8 @@ struct GraphTokenResp {
 struct GraphChildrenResp {
     #[serde(default)]
     value: Vec<GraphDriveItem>,
+    #[serde(default, rename = "@odata.nextLink")]
+    next_link: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -599,6 +625,10 @@ struct GraphDriveItem {
     size: Option<u64>,
     #[serde(default)]
     file: Option<serde_json::Value>,
+    #[serde(default, rename = "eTag")]
+    etag: Option<String>,
+    #[serde(default, rename = "lastModifiedDateTime")]
+    last_modified: Option<String>,
 }
 
 /// Acquire a Microsoft Graph OAuth2 client-credentials bearer token.
@@ -646,7 +676,10 @@ pub async fn sharepoint_acquire_token(
         .await
         .context("Microsoft Graph token request failed")?;
     if !resp.status().is_success() {
-        bail!("Microsoft Graph token endpoint returned HTTP {}", resp.status());
+        bail!(
+            "Microsoft Graph token endpoint returned HTTP {}",
+            resp.status()
+        );
     }
     let parsed: GraphTokenResp = resp
         .json()
@@ -655,12 +688,22 @@ pub async fn sharepoint_acquire_token(
     Ok(parsed.access_token)
 }
 
-/// List files in a SharePoint Document Library folder via Microsoft Graph.
+/// List the first page of files in a SharePoint Document Library folder via Microsoft Graph.
 pub async fn sharepoint_list_files(
     http: &reqwest::Client,
     cfg: &MftEndpointConfig,
     bearer_token: &str,
 ) -> Result<Vec<RemoteMftObject>> {
+    Ok(sharepoint_list_page(http, cfg, bearer_token, None).await?.0)
+}
+
+/// List one page of files, returning the link to the next page if there is one.
+pub async fn sharepoint_list_page(
+    http: &reqwest::Client,
+    cfg: &MftEndpointConfig,
+    bearer_token: &str,
+    next_link: Option<&str>,
+) -> Result<(Vec<RemoteMftObject>, Option<String>)> {
     let base = cfg.endpoint.trim().trim_end_matches('/');
     let drive_id = cfg
         .bucket_or_drive
@@ -669,7 +712,13 @@ pub async fn sharepoint_list_files(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("SharePoint drive ID required"))?;
     let folder = cfg.remote_inbound_path.trim().trim_matches('/');
-    let url = if folder.is_empty() {
+    let url = if let Some(link) = next_link {
+        // The bearer token goes with this request, so never follow a link to another host.
+        if !link.starts_with(&format!("{base}/")) {
+            bail!("SharePoint next-page link points outside the configured endpoint");
+        }
+        link.to_string()
+    } else if folder.is_empty() {
         format!("{base}/v1.0/drives/{drive_id}/root/children?$top={MAX_MFT_SWEEP_ITEMS}")
     } else {
         format!(
@@ -691,7 +740,7 @@ pub async fn sharepoint_list_files(
         .json()
         .await
         .context("invalid SharePoint children JSON")?;
-    Ok(parsed
+    let files = parsed
         .value
         .into_iter()
         .filter(|item| item.file.is_some())
@@ -699,8 +748,10 @@ pub async fn sharepoint_list_files(
             remote_key: item.id,
             filename: sanitize_leaf_filename(&item.name),
             size: item.size,
+            version: item.etag.or(item.last_modified).unwrap_or_default(),
         })
-        .collect())
+        .collect();
+    Ok((files, parsed.next_link))
 }
 
 /// Download a SharePoint DriveItem by ID via Microsoft Graph `/content`.
@@ -788,7 +839,16 @@ pub async fn sharepoint_upload_item(
 // 3. SFTP Batch Connector (OpenSSH `sftp`, zero shell interpolation)
 // ============================================================================
 
-async fn run_sftp_batch(cfg: &MftEndpointConfig, batch_commands: &str) -> Result<String> {
+/// Timeout for one SFTP or SMB session that only lists, deletes, or uploads a single file.
+const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for one SFTP or SMB session that downloads a batch of files.
+const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn run_sftp_batch(
+    cfg: &MftEndpointConfig,
+    batch_commands: &str,
+    timeout: Duration,
+) -> Result<String> {
     validate_mft_config(ConnectorKind::Sftp, cfg)?;
     let user = cfg
         .username_or_client_id
@@ -832,16 +892,21 @@ async fn run_sftp_batch(cfg: &MftEndpointConfig, batch_commands: &str) -> Result
     cmd.arg("-b")
         .arg("-")
         .arg(format!("{user}@{}", cfg.endpoint.trim()))
+        // Fixes the month names in listings and keeps UTF-8 file names readable.
+        .env("LC_ALL", "C.UTF-8")
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = cmd.spawn().context("failed spawning OpenSSH 'sftp' binary")?;
+    let mut child = cmd
+        .spawn()
+        .context("failed spawning OpenSSH 'sftp' binary")?;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         stdin.write_all(batch_commands.as_bytes()).await?;
     }
-    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .context("SFTP operation timed out")??;
     if !output.status.success() {
@@ -851,22 +916,110 @@ async fn run_sftp_batch(cfg: &MftEndpointConfig, batch_commands: &str) -> Result
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Pull a file from an SFTP server into `local_dest` (no shell interpolation).
-pub async fn sftp_pull_file(
+/// Whether a remote name can be quoted safely in an `sftp` or `smbclient` command.
+///
+/// Rejects quoting, globbing, and command separators, so a file name chosen by the remote party
+/// can only ever refer to that one file.
+fn is_safe_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\' | '/' | ';' | '*' | '?' | '[' | ']'))
+}
+
+fn quoted_local_path(path: &Path) -> Result<String> {
+    let text = path.to_str().context("local path is not UTF-8")?;
+    if text.contains(['"', '\\', ';', '\n', '\r']) {
+        bail!("local path contains characters that cannot be quoted safely");
+    }
+    Ok(format!("\"{text}\""))
+}
+
+fn remote_inbound_dir(cfg: &MftEndpointConfig) -> Result<&str> {
+    let dir = cfg.remote_inbound_path.trim();
+    if dir.contains(['"', '\\', ';', '*', '?', '[', ']', '\n', '\r']) || dir.contains("..") {
+        bail!("Unsafe remote inbound path");
+    }
+    Ok(dir)
+}
+
+/// Build an SFTP batch that runs `commands` in the inbound directory and then lists it.
+fn sftp_inbound_batch(cfg: &MftEndpointConfig, commands: &str) -> Result<String> {
+    let dir = remote_inbound_dir(cfg)?;
+    let cd = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("cd -- \"{dir}\"\n")
+    };
+    Ok(format!("{cd}{commands}ls -ln\n"))
+}
+
+/// Parse `ls -ln` output from OpenSSH `sftp`, keeping regular files only.
+fn parse_sftp_listing(output: &str) -> Vec<RemoteMftObject> {
+    static LINE: OnceLock<Regex> = OnceLock::new();
+    let line_re = LINE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^-\S{9,10}\s+\S+\s+\S+\s+\S+\s+(\d+)\s+([A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4}))\s([^\r\n]+)",
+        )
+        .expect("valid SFTP listing pattern")
+    });
+    line_re
+        .captures_iter(output)
+        .map(|c| RemoteMftObject {
+            remote_key: c[3].to_string(),
+            filename: sanitize_leaf_filename(&c[3]),
+            size: c[1].parse().ok(),
+            version: format!("{};{}", &c[1], &c[2]),
+        })
+        .collect()
+}
+
+/// List regular files in the SFTP inbound directory.
+pub async fn sftp_list_files(cfg: &MftEndpointConfig) -> Result<Vec<RemoteMftObject>> {
+    let batch = sftp_inbound_batch(cfg, "")?;
+    let output = run_sftp_batch(cfg, &batch, REMOTE_COMMAND_TIMEOUT).await?;
+    Ok(parse_sftp_listing(&output))
+}
+
+/// Download `files` into `dest_dir`, naming each by its index, then list the inbound directory
+/// again so the caller can tell whether anything changed during the download.
+pub async fn sftp_fetch_files(
     cfg: &MftEndpointConfig,
-    remote_path: &str,
-    local_dest: &Path,
-) -> Result<Vec<u8>> {
-    if remote_path.contains(['\n', '\r', '"']) || remote_path.contains("..") {
-        bail!("Unsafe SFTP remote path");
+    files: &[RemoteMftObject],
+    dest_dir: &Path,
+) -> Result<Vec<RemoteMftObject>> {
+    let mut commands = String::new();
+    for (idx, file) in files.iter().enumerate() {
+        if !is_safe_remote_name(&file.remote_key) {
+            bail!("Unsafe SFTP file name");
+        }
+        let dest = quoted_local_path(&dest_dir.join(idx.to_string()))?;
+        // The leading '-' lets the batch continue when one file cannot be read.
+        commands.push_str(&format!("-get -- \"{}\" {dest}\n", file.remote_key));
     }
-    let batch = format!("get -- \"{remote_path}\" \"{}\"\n", local_dest.display());
-    run_sftp_batch(cfg, &batch).await?;
-    let bytes = tokio::fs::read(local_dest).await?;
-    if bytes.len() > MAX_MFT_OBJECT_BYTES {
-        bail!("SFTP file exceeds {MAX_MFT_OBJECT_BYTES}-byte limit");
+    let batch = sftp_inbound_batch(cfg, &commands)?;
+    let output = run_sftp_batch(cfg, &batch, REMOTE_FETCH_TIMEOUT).await?;
+    Ok(parse_sftp_listing(&output))
+}
+
+/// Delete `files` from the SFTP inbound directory and return what is left there.
+pub async fn sftp_delete_files(
+    cfg: &MftEndpointConfig,
+    files: &[RemoteMftObject],
+) -> Result<Vec<RemoteMftObject>> {
+    let mut commands = String::new();
+    for file in files {
+        if !is_safe_remote_name(&file.remote_key) {
+            bail!("Unsafe SFTP file name");
+        }
+        commands.push_str(&format!("-rm -- \"{}\"\n", file.remote_key));
     }
-    Ok(bytes)
+    let batch = sftp_inbound_batch(cfg, &commands)?;
+    let output = run_sftp_batch(cfg, &batch, REMOTE_COMMAND_TIMEOUT).await?;
+    Ok(parse_sftp_listing(&output))
 }
 
 /// Push a cleaned file from `local_src` to an SFTP server.
@@ -879,7 +1032,7 @@ pub async fn sftp_push_file(
         bail!("Unsafe SFTP destination path");
     }
     let batch = format!("put -- \"{}\" \"{remote_dest}\"\n", local_src.display());
-    run_sftp_batch(cfg, &batch).await?;
+    run_sftp_batch(cfg, &batch, REMOTE_COMMAND_TIMEOUT).await?;
     Ok(())
 }
 
@@ -887,23 +1040,170 @@ pub async fn sftp_push_file(
 // 4. SMB/CIFS Connector (`smbclient` with 0600 auth file)
 // ============================================================================
 
-/// Push a cleaned file to an SMB/CIFS share using `smbclient` with a 0600 credentials file so
-/// passwords never appear in `/proc` argv.
-pub async fn smb_push_file(
+/// Credentials file for `smbclient`, removed when dropped.
+struct SmbAuthFile(std::path::PathBuf);
+
+impl SmbAuthFile {
+    /// Write a 0600 credentials file so passwords never appear in `/proc` argv.
+    fn create(cfg: &MftEndpointConfig, password: Option<&str>) -> Result<Self> {
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("gantry-smb-{}.auth", uuid::Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        let guard = Self(path);
+        writeln!(
+            file,
+            "username={}",
+            cfg.username_or_client_id.as_deref().unwrap_or("guest")
+        )?;
+        writeln!(file, "password={}", password.unwrap_or(""))?;
+        Ok(guard)
+    }
+}
+
+impl Drop for SmbAuthFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn run_smbclient(
     cfg: &MftEndpointConfig,
     password: Option<&str>,
-    local_src: &Path,
-    remote_filename: &str,
-) -> Result<()> {
+    directory: &str,
+    commands: &str,
+    timeout: Duration,
+) -> Result<String> {
     validate_mft_config(ConnectorKind::Smb, cfg)?;
-    let safe_name = sanitize_leaf_filename(remote_filename);
     let share = cfg
         .bucket_or_drive
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("SMB share name (bucket_or_drive) required"))?;
-    let service = format!("//{}/{}", cfg.endpoint.trim().trim_matches('/'), share);
+    let auth = SmbAuthFile::create(cfg, password)?;
+    let mut cmd = tokio::process::Command::new("smbclient");
+    cmd.arg(format!(
+        "//{}/{}",
+        cfg.endpoint.trim().trim_matches('/'),
+        share
+    ))
+    .arg("-A")
+    .arg(&auth.0)
+    .env("LC_ALL", "C.UTF-8")
+    .kill_on_drop(true);
+    if let Some(port) = cfg.port {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    if !directory.is_empty() {
+        cmd.arg("-D").arg(directory);
+    }
+    let output = tokio::time::timeout(timeout, cmd.arg("-c").arg(commands).output())
+        .await
+        .context("SMB operation timed out")?
+        .context("failed spawning 'smbclient' binary")?;
+    if !output.status.success() {
+        // smbclient reports most failures on stdout.
+        let detail = [&output.stderr, &output.stdout]
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .find(|t| !t.is_empty())
+            .unwrap_or_default();
+        bail!("smbclient failed: {detail}");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Parse `ls` output from `smbclient`, keeping files and dropping directories.
+fn parse_smb_listing(output: &str) -> Vec<RemoteMftObject> {
+    static LINE: OnceLock<Regex> = OnceLock::new();
+    let line_re = LINE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^  (\S.*?)\s+([A-Za-z]*)\s+(\d+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})\s*$",
+        )
+        .expect("valid SMB listing pattern")
+    });
+    line_re
+        .captures_iter(output)
+        .filter(|c| !c[2].contains('D'))
+        .map(|c| RemoteMftObject {
+            remote_key: c[1].to_string(),
+            filename: sanitize_leaf_filename(&c[1]),
+            size: c[3].parse().ok(),
+            version: format!("{};{}", &c[3], &c[4]),
+        })
+        .collect()
+}
+
+async fn smb_inbound(
+    cfg: &MftEndpointConfig,
+    password: Option<&str>,
+    commands: &str,
+    timeout: Duration,
+) -> Result<Vec<RemoteMftObject>> {
+    let dir = remote_inbound_dir(cfg)?.trim_matches('/');
+    let output = run_smbclient(cfg, password, dir, &format!("{commands}ls"), timeout).await?;
+    Ok(parse_smb_listing(&output))
+}
+
+/// List files in the SMB inbound directory.
+pub async fn smb_list_files(
+    cfg: &MftEndpointConfig,
+    password: Option<&str>,
+) -> Result<Vec<RemoteMftObject>> {
+    smb_inbound(cfg, password, "", REMOTE_COMMAND_TIMEOUT).await
+}
+
+/// Download `files` into `dest_dir`, naming each by its index, then list the inbound directory
+/// again so the caller can tell whether anything changed during the download.
+pub async fn smb_fetch_files(
+    cfg: &MftEndpointConfig,
+    password: Option<&str>,
+    files: &[RemoteMftObject],
+    dest_dir: &Path,
+) -> Result<Vec<RemoteMftObject>> {
+    let mut commands = String::new();
+    for (idx, file) in files.iter().enumerate() {
+        if !is_safe_remote_name(&file.remote_key) {
+            bail!("Unsafe SMB file name");
+        }
+        let dest = quoted_local_path(&dest_dir.join(idx.to_string()))?;
+        commands.push_str(&format!("get \"{}\" {dest}; ", file.remote_key));
+    }
+    smb_inbound(cfg, password, &commands, REMOTE_FETCH_TIMEOUT).await
+}
+
+/// Delete `files` from the SMB inbound directory and return what is left there.
+pub async fn smb_delete_files(
+    cfg: &MftEndpointConfig,
+    password: Option<&str>,
+    files: &[RemoteMftObject],
+) -> Result<Vec<RemoteMftObject>> {
+    let mut commands = String::new();
+    for file in files {
+        if !is_safe_remote_name(&file.remote_key) {
+            bail!("Unsafe SMB file name");
+        }
+        commands.push_str(&format!("del \"{}\"; ", file.remote_key));
+    }
+    smb_inbound(cfg, password, &commands, REMOTE_COMMAND_TIMEOUT).await
+}
+
+/// Push a cleaned file to an SMB/CIFS share.
+pub async fn smb_push_file(
+    cfg: &MftEndpointConfig,
+    password: Option<&str>,
+    local_src: &Path,
+    remote_filename: &str,
+) -> Result<()> {
+    let safe_name = sanitize_leaf_filename(remote_filename);
     let out_dir = cfg
         .remote_outbound_path
         .as_deref()
@@ -915,66 +1215,29 @@ pub async fn smb_push_file(
     } else {
         format!("{out_dir}/{safe_name}")
     };
-
-    struct TempAuthFile(std::path::PathBuf);
-    impl Drop for TempAuthFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let auth_guard = TempAuthFile(std::env::temp_dir().join(format!(
-        "gantry-smb-{}.auth",
-        uuid::Uuid::new_v4().simple()
-    )));
-    let auth_path = &auth_guard.0;
-    {
-        use std::io::Write;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(auth_path)?;
-            writeln!(
-                f,
-                "username={}",
-                cfg.username_or_client_id.as_deref().unwrap_or("guest")
-            )?;
-            writeln!(f, "password={}", password.unwrap_or(""))?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut f = std::fs::File::create(&auth_path)?;
-            writeln!(
-                f,
-                "username={}",
-                cfg.username_or_client_id.as_deref().unwrap_or("guest")
-            )?;
-            writeln!(f, "password={}", password.unwrap_or(""))?;
-        }
-    }
-
-    let smb_cmd = format!("put \"{}\" \"{remote_rel}\"", local_src.display());
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::process::Command::new("smbclient")
-            .arg(&service)
-            .arg("-A")
-            .arg(auth_path)
-            .arg("-c")
-            .arg(&smb_cmd)
-            .output(),
-    )
-    .await
-    .context("SMB push timed out")?
-    .context("failed spawning 'smbclient' binary")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("smbclient push failed: {}", stderr.trim());
-    }
+    let commands = format!("put \"{}\" \"{remote_rel}\"", local_src.display());
+    run_smbclient(cfg, password, "", &commands, REMOTE_COMMAND_TIMEOUT).await?;
     Ok(())
+}
+
+/// Why a remote file cannot be pulled, or `None` if it can.
+pub fn remote_file_problem(file: &RemoteMftObject) -> Option<&'static str> {
+    if !is_safe_remote_name(&file.remote_key) {
+        return Some("file name contains unsupported characters");
+    }
+    if file.size.is_some_and(|s| s > MAX_MFT_OBJECT_BYTES as u64) {
+        return Some("file exceeds the connector size limit");
+    }
+    None
+}
+
+/// Whether a remote name follows a common convention for an upload still in progress.
+pub fn is_partial_upload_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.')
+        || [".part", ".partial", ".filepart", ".tmp", ".crdownload"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
 }
 
 #[cfg(test)]
@@ -1006,15 +1269,62 @@ mod tests {
     }
 
     #[test]
+    fn parses_sftp_and_smb_listings_and_rejects_unsafe_names() {
+        // Captured from OpenSSH `sftp -b -`; the uid column is blank-padded and links show `?`.
+        let sftp = "sftp> cd \"/in\"\nsftp> ls -ln\n\
+            -rw-r--r--    ? 501      0               5 Dec 23 19:39 a file (1).txt\n\
+            lrwxr-xr-x    ? 501      0              10 Dec 23 19:39 link\n\
+            -rw-r--r--    1 501      0            1234 Mar  4  2025 naïve.txt\n\
+            drwxr-xr-x    ? 501      0              64 Dec 23 19:39 sub\n";
+        let files = parse_sftp_listing(sftp);
+        let names: Vec<_> = files.iter().map(|f| f.remote_key.as_str()).collect();
+        assert_eq!(names, ["a file (1).txt", "naïve.txt"]);
+        assert_eq!(files[1].size, Some(1234));
+        assert_ne!(files[0].version, files[1].version);
+
+        let smb = "  .                                   D        0  Wed Dec 23 10:11:12 2026\n\
+            \x20 ..                                  D        0  Wed Dec 23 10:11:12 2026\n\
+            \x20 Bob's report.pdf                    A     4096  Tue Dec  1 08:00:00 2026\n\
+            \x20 plain.txt                           N       12  Tue Dec  1 08:00:00 2026\n\
+            \x20 archive                            DA        0  Tue Dec  1 08:00:00 2026\n\
+            \n\t\t41152812 blocks of size 1024. 30000000 blocks available\n";
+        let files = parse_smb_listing(smb);
+        let names: Vec<_> = files.iter().map(|f| f.remote_key.as_str()).collect();
+        assert_eq!(names, ["Bob's report.pdf", "plain.txt"]);
+        assert_eq!(files[0].size, Some(4096));
+
+        for bad in [
+            "a\"b",
+            "x; del *",
+            "a*",
+            "..",
+            "",
+            "a/b",
+            "a\\b",
+            "new\nline",
+        ] {
+            assert!(!is_safe_remote_name(bad), "{bad:?}");
+        }
+        assert!(is_partial_upload_name("big.iso.filepart"));
+        assert!(is_partial_upload_name(".report.pdf.Xy12"));
+        assert!(!is_partial_upload_name("report.pdf"));
+    }
+
+    #[test]
     fn parses_s3_list_objects_v2_xml_and_computes_sigv4() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
           <Contents><Key>inbound/</Key><Size>0</Size></Contents>
-          <Contents><Key>inbound/report.pdf</Key><Size>1234</Size></Contents>
+          <Contents><Key>inbound/report.pdf</Key><ETag>&quot;abc&quot;</ETag><Size>1234</Size></Contents>
           <Contents><Key>inbound/sub/data.csv</Key><Size>56</Size></Contents>
+          <Contents><Key>inbound/R&amp;D plan.pdf</Key><Size>7</Size></Contents>
+          <NextContinuationToken>tok/en==</NextContinuationToken>
         </ListBucketResult>"#;
-        let items = parse_s3_list_xml(xml);
-        assert_eq!(items.len(), 2);
+        let (items, next) = parse_s3_list_xml(xml).unwrap();
+        assert_eq!(next.as_deref(), Some("tok/en=="));
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].version, "\"abc\";");
+        assert_eq!(items[2].remote_key, "inbound/R&D plan.pdf");
         assert_eq!(items[0].remote_key, "inbound/report.pdf");
         assert_eq!(items[0].filename, "report.pdf");
         assert_eq!(items[0].size, Some(1234));
@@ -1061,7 +1371,8 @@ mod tests {
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let first_line = req.lines().next().unwrap_or("");
-                    let (status, ct, body) = if first_line.starts_with("GET /mybucket?list-type=2") {
+                    let (status, ct, body) = if first_line.starts_with("GET /mybucket?list-type=2")
+                    {
                         (
                             "200 OK",
                             "application/xml",
@@ -1085,7 +1396,9 @@ mod tests {
                         )
                     } else if first_line.starts_with("GET /v1.0/drives/drv1/items/item-1/content") {
                         ("200 OK", "application/octet-stream", "sp-bytes!")
-                    } else if first_line.starts_with("PUT /v1.0/drives/drv1/root:/clean/brief.txt:/content") {
+                    } else if first_line
+                        .starts_with("PUT /v1.0/drives/drv1/root:/clean/brief.txt:/content")
+                    {
                         ("201 Created", "application/json", r#"{"id":"item-2"}"#)
                     } else {
                         ("404 Not Found", "text/plain", "not found")
@@ -1109,7 +1422,9 @@ mod tests {
             remote_outbound_path: Some("out/".to_string()),
             ..Default::default()
         };
-        let objs = s3_list_objects(&http, &s3_cfg, "test-secret").await.unwrap();
+        let objs = s3_list_objects(&http, &s3_cfg, "test-secret")
+            .await
+            .unwrap();
         assert_eq!(objs.len(), 1);
         assert_eq!(objs[0].filename, "hello.txt");
         let data = s3_get_object(&http, &s3_cfg, "test-secret", &objs[0].remote_key)

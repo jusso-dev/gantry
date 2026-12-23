@@ -628,7 +628,9 @@ export function StatusPage() {
               {(icap?.disallowed_count ?? 0).toLocaleString()}
             </div>
             <div className="text-[10px] text-[var(--color-muted)] mt-0.5">
-              403 / Blocked
+              {(icap?.scan_incomplete_count ?? 0) > 0
+                ? `${icap?.scan_incomplete_count.toLocaleString()} unscanned: check antivirus`
+                : `${(icap?.malware_blocked_count ?? 0).toLocaleString()} malware`}
             </div>
           </div>
 

@@ -2902,7 +2902,7 @@ async fn cdr_policies_sync_protect_openapi_mcp_and_live_icap_server() {
         .expect("bind ephemeral ICAP port");
     let icap_addr = icap_listener.local_addr().unwrap();
     let icap_metrics = Arc::new(IcapMetrics::new());
-    let storage_arc = Arc::new(h.state.storage().clone());
+    let icap_engine = h.state.engine.clone();
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let icap_task = tokio::spawn({
@@ -2910,7 +2910,7 @@ async fn cdr_policies_sync_protect_openapi_mcp_and_live_icap_server() {
         async move {
             serve_icap(
                 icap_listener,
-                storage_arc,
+                icap_engine,
                 metrics,
                 "default".to_string(),
                 async move {

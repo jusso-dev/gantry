@@ -15,7 +15,7 @@ use gantry_models::{
 use gantry_store::{BlobStore, Datastore, EventHub, LocalFileStore, Storage, SubmissionFileEdge};
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, Notify, Semaphore};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::adapters::{StoreListLookup, StoreSignatureProvider};
 use crate::alerter::Alerter;
@@ -26,6 +26,12 @@ use crate::housekeeping::{spawn_housekeeping, HousekeepingHandle};
 use crate::registry::{ExternalTaskQueue, ServiceRegistry};
 use crate::sinks::{SinkHandle, SinkManager};
 use crate::workflow::WorkflowEngine;
+
+const SLOT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How many restarts may interrupt a submission before it is marked failed.
+const MAX_RECOVERY_ATTEMPTS: u32 = 3;
+const RECOVERY_ATTEMPTS_KEY: &str = "gantry.recovery_attempts";
+const FAILURE_REASON_KEY: &str = "gantry.failure_reason";
 
 /// RAII guard tracking a reserved slot in `GantryEngine::active_submissions` so early errors,
 /// cancellations, or panics can never leak queued-submission capacity.
@@ -301,6 +307,127 @@ impl GantryEngine {
                 Err(observed) => current = observed,
             }
         }
+    }
+
+    /// Wait up to `timeout` for a submission slot, so short bursts queue instead of failing.
+    pub(crate) async fn reserve_submission_slot_within(
+        &self,
+        timeout: Duration,
+    ) -> CoreResult<SubmissionSlotGuard> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.try_reserve_submission_slot() {
+                Ok(slot) => return Ok(slot),
+                Err(err) if Instant::now() >= deadline => return Err(err),
+                Err(_) => tokio::time::sleep(SLOT_POLL_INTERVAL).await,
+            }
+        }
+    }
+
+    // =========================================================================
+    // Restart Recovery
+    // =========================================================================
+
+    /// Resume submissions that a previous process accepted but never finished.
+    ///
+    /// Call once at startup, before accepting new submissions: anything still marked `Submitted`
+    /// then belongs to a process that has exited. Work continues in the background and returns
+    /// the number of submissions found.
+    pub fn recover_interrupted_submissions(&self) -> CoreResult<usize> {
+        let sids = self.storage.db.list_unfinished_submission_ids()?;
+        let found = sids.len();
+        if found == 0 {
+            return Ok(0);
+        }
+        info!(
+            count = found,
+            "resuming submissions interrupted by a restart"
+        );
+        let engine = self.clone();
+        tokio::spawn(async move {
+            for sid in sids {
+                // Leave at least half the queue free for new work.
+                while engine.active_submissions() >= engine.max_queued_submissions() / 2 {
+                    tokio::time::sleep(SLOT_POLL_INTERVAL).await;
+                }
+                if let Err(err) = engine.recover_submission(&sid).await {
+                    error!(sid = %sid, error = %err, "failed resuming interrupted submission");
+                }
+            }
+        });
+        Ok(found)
+    }
+
+    async fn recover_submission(&self, sid: &str) -> CoreResult<()> {
+        let Some(mut submission) = self.storage.db.get_submission(sid)? else {
+            return Ok(());
+        };
+        if submission.state != SubmissionState::Submitted {
+            return Ok(());
+        }
+
+        // Count attempts durably before dispatching, so a file that crashes the process cannot
+        // keep it in a restart loop.
+        let attempts = submission
+            .metadata
+            .get(RECOVERY_ATTEMPTS_KEY)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        if attempts >= MAX_RECOVERY_ATTEMPTS {
+            return self.fail_submission(
+                sid,
+                &format!("analysis was interrupted by {} restarts", attempts + 1),
+            );
+        }
+        for file in &submission.files {
+            // Read a byte rather than checking existence: a file that host antivirus has locked
+            // would otherwise finish as "completed, nothing found".
+            match self.storage.filestore.get_range(&file.sha256, 0, 1).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return self.fail_submission(sid, "the submitted file is no longer stored")
+                }
+                Err(err) => {
+                    return self
+                        .fail_submission(sid, &format!("the submitted file is unreadable: {err}"))
+                }
+            }
+        }
+        submission.metadata.insert(
+            RECOVERY_ATTEMPTS_KEY.to_string(),
+            (attempts + 1).to_string(),
+        );
+        let slot = self.try_reserve_submission_slot()?;
+        if self.storage.db.update_submission_if_exists(&submission)? {
+            self.spawn_dispatch(submission, HashMap::new(), slot);
+        }
+        Ok(())
+    }
+
+    /// Mark an unfinished submission as failed and tell anyone watching it.
+    fn fail_submission(&self, sid: &str, reason: &str) -> CoreResult<()> {
+        let Some(mut failed) = self.storage.db.get_submission(sid)? else {
+            return Ok(());
+        };
+        warn!(sid, reason, "submission could not be completed");
+        failed.state = SubmissionState::Error;
+        failed.times.completed = Some(Utc::now());
+        failed
+            .metadata
+            .insert(FAILURE_REASON_KEY.to_string(), reason.to_string());
+        if self.storage.db.update_submission_if_exists(&failed)? {
+            self.storage.events.publish_submission(
+                sid,
+                SubmissionEvent::Completed {
+                    sid: sid.to_string(),
+                    submission: Box::new(failed.clone()),
+                },
+            );
+            self.storage
+                .events
+                .publish_live(LiveEvent::SubmissionCompleted(Box::new(failed)));
+        }
+        Ok(())
     }
 
     /// Signal cancellation for an in-flight submission so its dispatcher task aborts cleanly
@@ -899,6 +1026,19 @@ impl GantryEngine {
             .events
             .publish_submission(&sid, SubmissionEvent::Start { sid: sid.clone() });
 
+        self.spawn_dispatch(submission.clone(), prefetched_blobs, slot_guard);
+
+        Ok((submission, rx))
+    }
+
+    /// Run the pipeline for a stored submission in the background.
+    fn spawn_dispatch(
+        &self,
+        submission: Submission,
+        prefetched_blobs: HashMap<String, Arc<Vec<u8>>>,
+        slot_guard: SubmissionSlotGuard,
+    ) {
+        let sid = submission.sid.clone();
         let waiter = Arc::new(Notify::new());
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.inflight_waiters.insert(sid.clone(), waiter.clone());
@@ -909,17 +1049,15 @@ impl GantryEngine {
         // RAII cleanup guard.
         slot_guard.disarm();
 
+        let engine = self.clone();
         let dispatcher = self.dispatcher.clone();
-        let db = self.storage.db.clone();
-        let events = self.storage.events.clone();
         let active_counter = self.active_submissions.clone();
         let waiters = self.inflight_waiters.clone();
         let cancellations = self.inflight_cancellations.clone();
         let sem = self.submission_semaphore.clone();
-        let sub_for_task = submission.clone();
 
         tokio::spawn(async move {
-            let sid_task = sub_for_task.sid.clone();
+            let sid_task = submission.sid.clone();
             let _cleanup = InflightTaskCleanup {
                 sid: sid_task.clone(),
                 active_counter,
@@ -938,7 +1076,7 @@ impl GantryEngine {
 
             let result = dispatcher
                 .dispatch_submission_with_cancel(
-                    sub_for_task.clone(),
+                    submission,
                     prefetched_blobs,
                     Some(cancel_flag.clone()),
                 )
@@ -947,25 +1085,10 @@ impl GantryEngine {
             if let Err(err) = result {
                 error!(sid = %sid_task, error = %err, "fatal error while dispatching submission");
                 if !cancel_flag.load(Ordering::Acquire) {
-                    if let Ok(Some(mut failed)) = db.get_submission(&sid_task) {
-                        failed.state = SubmissionState::Error;
-                        failed.times.completed = Some(Utc::now());
-                        if db.update_submission_if_exists(&failed).unwrap_or(false) {
-                            events.publish_submission(
-                                &sid_task,
-                                SubmissionEvent::Completed {
-                                    sid: sid_task.clone(),
-                                    submission: Box::new(failed.clone()),
-                                },
-                            );
-                            events.publish_live(LiveEvent::SubmissionCompleted(Box::new(failed)));
-                        }
-                    }
+                    let _ = engine.fail_submission(&sid_task, "analysis failed; see server log");
                 }
             }
         });
-
-        Ok((submission, rx))
     }
 
     // =========================================================================

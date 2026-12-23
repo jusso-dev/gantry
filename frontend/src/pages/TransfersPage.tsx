@@ -196,10 +196,21 @@ interface MfaEnrollResponse {
   recovery_codes: string[];
 }
 
+const CONNECTOR_KINDS = {
+  watched_folder: 'Local folder',
+  scheduled_pull: 'Local folder',
+  sftp: 'SFTP',
+  smb: 'SMB',
+  s3: 'S3',
+  sharepoint: 'SharePoint',
+} as const;
+
+type ConnectorKind = keyof typeof CONNECTOR_KINDS;
+
 interface WatchedFolderConnector {
   id: string;
   name: string;
-  kind: 'watched_folder' | 'scheduled_pull';
+  kind: ConnectorKind;
   enabled: boolean;
   watch_subdir: string;
   output_subdir: string;
@@ -213,6 +224,9 @@ interface WatchedFolderConnector {
   last_run: string | null;
   files_processed: number;
   files_quarantined: number;
+  last_error: string | null;
+  /** Remote server settings. Not editable here, but kept so that saving does not erase them. */
+  mft_config: unknown;
 }
 
 interface ConnectorRunResult {
@@ -316,6 +330,8 @@ function makeEmptyConnectorDraft(defaultCls: string): WatchedFolderConnector {
     last_run: null,
     files_processed: 0,
     files_quarantined: 0,
+    last_error: null,
+    mft_config: null,
   };
 }
 
@@ -613,7 +629,7 @@ function normalizeConnector(raw: unknown, defaultCls = 'TLP:CLEAR'): WatchedFold
   return {
     id: asString(o.id, ''),
     name: asString(o.name, asString(o.id, 'Unnamed Connector')),
-    kind: rawKind === 'scheduled_pull' ? 'scheduled_pull' : 'watched_folder',
+    kind: rawKind in CONNECTOR_KINDS ? (rawKind as ConnectorKind) : 'watched_folder',
     enabled: asBoolean(o.enabled, true),
     watch_subdir: asString(o.watch_subdir, 'inbox'),
     output_subdir: asString(o.output_subdir, 'released'),
@@ -627,6 +643,8 @@ function normalizeConnector(raw: unknown, defaultCls = 'TLP:CLEAR'): WatchedFold
     last_run: asNullableString(o.last_run),
     files_processed: asNumber(o.files_processed, 0),
     files_quarantined: asNumber(o.files_quarantined, 0),
+    last_error: asNullableString(o.last_error),
+    mft_config: o.mft_config ?? null,
   };
 }
 
@@ -3645,7 +3663,8 @@ function IdentityAndConnectorsTab({
               Watched folders
             </h2>
             <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
-              Confined-root directories routed through Gatekeeper and directional policies.
+              Enabled connectors run automatically on their poll interval. Every file is scanned,
+              then released or quarantined.
             </p>
           </div>
           {isAdmin && (
@@ -3785,6 +3804,8 @@ function IdentityAndConnectorsTab({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--color-muted)]">
+                        <span>{CONNECTOR_KINDS[c.kind]}</span>
+                        <span className="text-[var(--color-rule-strong)]">·</span>
                         <span className="font-mono">Policy: {c.directional_policy_name}</span>
                         <span className="text-[var(--color-rule-strong)]">·</span>
                         <span className="font-mono">Profile: {c.profile_name}</span>
@@ -3803,6 +3824,11 @@ function IdentityAndConnectorsTab({
                           </>
                         )}
                       </div>
+                      {c.last_error && (
+                        <p role="alert" className="text-[11px] text-[var(--verdict-critical)] break-words">
+                          {c.last_error}
+                        </p>
+                      )}
                     </div>
                   ))}
                 </div>

@@ -109,6 +109,13 @@ flowchart LR
     - *Attack:* Console phones home to third-party font/CDN hosts in air-gapped networks, or vulnerable npm/Rust crates slip into releases.
     - *Invariant:* `@fontsource/geist` & `@fontsource/geist-mono` are self-hosted inside `frontend/dist` with strict `'self'` CSP (`lib.rs`); CI enforces `npm audit --audit-level=high`, `cargo-audit`, Clippy `-D warnings`, and a live Docker container smoke test (`.github/workflows/ci.yml`).
 
+11. **Malware released because a scanner was down, skipped, or cut short**
+    - *Attack:* Attacker waits for or causes an antivirus outage, buries a payload below the archive depth or file-count limit, hides it in an unnamed or nested MIME part, or uses an entry point that does not scan.
+    - *Invariant:* Every release path calls `GantryEngine::scan_for_release` (`release_scan.rs`), which returns a hold unless each configured engine gave a fresh verdict and the extractor reported no unscanned contents. ICAP is the only path with an opt-out, per policy. Verified by `release_scan_and_recovery` and `gateway_scan_e2e`.
+12. **Remote connector used to lose, replay, or smuggle files**
+    - *Attack:* A remote party picks a file name that injects `sftp` or `smbclient` commands, swaps a file during download, or relies on a local write failure so that Gantry deletes the only copy.
+    - *Invariant:* Names that could be read as quoting, globbing, or command separators are refused (`mft_connectors.rs`); remote files are deleted only after an fsynced local write (`connector_pull.rs`); scheduled runs name the administrator who saved the connector as sponsor, which blocks self-approval.
+
 ---
 
 ## 5. Compact STRIDE Summary

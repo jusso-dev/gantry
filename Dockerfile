@@ -39,8 +39,9 @@ LABEL org.opencontainers.image.title="Gantry" \
       org.opencontainers.image.documentation="https://github.com/jusso-dev/gantry#readme" \
       org.opencontainers.image.licenses="Apache-2.0"
 
+# openssh-client and smbclient provide the `sftp` and `smbclient` commands transfer connectors use.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl openssh-client smbclient \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --home-dir /data --shell /usr/sbin/nologin gantry \
     && mkdir -p /data/filestore \

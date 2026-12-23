@@ -612,6 +612,17 @@ impl ResultBuilder {
     }
 }
 
+/// Whether a malware-detection engine can scan a file at a given classification right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanEngineAvailability {
+    /// No daemon or command is configured, so nobody expects this engine to run.
+    NotConfigured,
+    /// Configured and permitted. A release decision must have this engine's verdict.
+    Ready,
+    /// Configured, but policy forbids sending it a file at this classification.
+    Withheld(String),
+}
+
 /// Core trait implemented by every native Rust Gantry analysis service.
 #[async_trait]
 pub trait GantryService: Send + Sync {
@@ -620,6 +631,14 @@ pub trait GantryService: Send + Sync {
 
     /// Analyze a file and return structured sections, heuristics, tags, and extracted artifacts.
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput>;
+
+    /// `Some` when this service is a malware engine whose verdict gates file release.
+    ///
+    /// An engine that reports `Ready` must return `Err` from `execute` when it could not finish
+    /// a scan. An empty `Ok` output means "scanned and clean".
+    fn scan_engine(&self, _classification: &str) -> Option<ScanEngineAvailability> {
+        None
+    }
 }
 
 /// Helper to construct a manifest `Heuristic` definition cleanly.

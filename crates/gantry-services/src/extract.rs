@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Cursor, Read};
 use std::sync::{Arc, OnceLock};
 
@@ -51,6 +51,14 @@ const DEFAULT_PASSWORDS: &[&str] = &[
     "pass",
 ];
 
+/// Key in a result's temporary data listing why some of a container's contents were not passed on
+/// for scanning. Absent when everything was.
+pub const UNSCANNED_CONTENTS_KEY: &str = "unscanned_contents";
+
+const UNSCANNED_DEPTH: &str = "archive nesting exceeds the depth limit";
+const UNSCANNED_COUNT: &str = "embedded files exceed the extraction limit";
+const UNSCANNED_UNREADABLE: &str = "an archive member could not be unpacked";
+
 #[derive(Debug, Serialize)]
 struct MemberRow {
     name: String,
@@ -74,6 +82,7 @@ struct ExtractState {
     executables_found: Vec<String>,
     path_traversals: Vec<String>,
     container_format: String,
+    unscanned: BTreeSet<&'static str>,
 }
 
 impl ExtractState {
@@ -227,6 +236,7 @@ fn record_extracted_member(
             sha256: String::new(),
             status: "skipped (max_extracted)".to_string(),
         });
+        state.unscanned.insert(UNSCANNED_COUNT);
         return;
     }
 
@@ -260,6 +270,7 @@ fn record_extracted_member(
         out.add_extracted(name.clone(), data, description);
         "extracted".to_string()
     } else {
+        state.unscanned.insert(UNSCANNED_DEPTH);
         "inspected (max_depth)".to_string()
     };
 
@@ -299,10 +310,11 @@ fn extract_zip(
     let mut decrypt_attempts: usize = 0;
 
     for i in 0..count {
-        if state.bomb_detected
-            || state.extracted_count >= params.max_extracted
-            || state.remaining_decompression_budget() == 0
-        {
+        if state.extracted_count >= params.max_extracted {
+            state.unscanned.insert(UNSCANNED_COUNT);
+            break;
+        }
+        if state.bomb_detected || state.remaining_decompression_budget() == 0 {
             break;
         }
 
@@ -320,6 +332,7 @@ fn extract_zip(
                 state
                     .malformed_warnings
                     .push(format!("ZIP entry #{i} header could not be read"));
+                state.unscanned.insert(UNSCANNED_UNREADABLE);
                 continue;
             };
             let (name, invalid_name) = match raw.name() {
@@ -436,7 +449,10 @@ fn extract_zip(
                         state.charge_decompressed(buf.len());
                         Some(Ok((buf, exceeded)))
                     }
-                    Err(e) => Some(Err(format!("decompression error: {e}"))),
+                    Err(e) => {
+                        state.unscanned.insert(UNSCANNED_UNREADABLE);
+                        Some(Err(format!("decompression error: {e}")))
+                    }
                 },
                 Err(e) => {
                     let msg = e.to_string();
@@ -444,6 +460,7 @@ fn extract_zip(
                         state.encrypted_detected = true;
                         Some(Err("encrypted (password required)".to_string()))
                     } else {
+                        state.unscanned.insert(UNSCANNED_UNREADABLE);
                         Some(Err(format!("unsupported entry: {msg}")))
                     }
                 }
@@ -503,6 +520,7 @@ fn extract_tar(
 ) {
     let mut archive = tar::Archive::new(Cursor::new(data));
     let Ok(entries) = archive.entries() else {
+        state.unscanned.insert(UNSCANNED_UNREADABLE);
         return;
     };
     if state.container_format.is_empty() {
@@ -519,10 +537,14 @@ fn extract_tar(
                     "TAR archive exceeded inspection cap of {MAX_INSPECTED_ENTRIES} entries"
                 ));
             }
+            if state.extracted_count >= params.max_extracted {
+                state.unscanned.insert(UNSCANNED_COUNT);
+            }
             break;
         }
 
         let Ok(mut entry) = entry_res else {
+            state.unscanned.insert(UNSCANNED_UNREADABLE);
             break;
         };
         let entry_type = entry.header().entry_type();
@@ -607,6 +629,7 @@ fn extract_tar(
                     sha256: String::new(),
                     status: format!("read error: {e}"),
                 });
+                state.unscanned.insert(UNSCANNED_UNREADABLE);
             }
         }
     }
@@ -621,6 +644,7 @@ fn extract_gzip(
     let decoder = GzDecoder::new(Cursor::new(data));
     let compressed_len = data.len().max(1);
     let Ok((decompressed, exceeded)) = read_bounded(decoder, MAX_MEMBER_SIZE) else {
+        state.unscanned.insert(UNSCANNED_UNREADABLE);
         return;
     };
     state.charge_decompressed(decompressed.len());
@@ -810,7 +834,7 @@ impl ExtractService {
             file_type: req.file_info.file_type.clone(),
             max_extracted: req
                 .param_usize("max_extracted", DEFAULT_MAX_EXTRACTED)
-                .clamp(1, 200),
+                .clamp(1, 500),
             can_extract_more: req.can_extract_more(),
             passwords: collect_passwords(req),
         };
@@ -895,7 +919,7 @@ impl GantryService for ExtractService {
             file_type: req.file_info.file_type.clone(),
             max_extracted: req
                 .param_usize("max_extracted", DEFAULT_MAX_EXTRACTED)
-                .clamp(1, 200),
+                .clamp(1, 500),
             can_extract_more: req.can_extract_more(),
             passwords: collect_passwords(req),
         };
@@ -921,6 +945,10 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
         extract_tar(data, params, &mut state, &mut out);
     } else if ftype.starts_with("code/") || ftype.starts_with("text/") {
         extract_embedded_script_payloads(data, params, &mut state, &mut out);
+    }
+
+    if !state.unscanned.is_empty() {
+        out.add_temp_data(UNSCANNED_CONTENTS_KEY, serde_json::json!(state.unscanned));
     }
 
     if state.rows.is_empty()

@@ -31,6 +31,10 @@ pub enum ApiError {
     #[error("{0}")]
     TooManyRequests(String),
 
+    /// A dependency is down. The request was not processed and can be sent again unchanged.
+    #[error("{0}")]
+    ServiceUnavailable(String),
+
     #[error("{0}")]
     Internal(String),
 }
@@ -45,6 +49,7 @@ impl ApiError {
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -54,7 +59,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status_code();
         let message = self.to_string();
-        let client_message = if status.is_server_error() {
+        let client_message = if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(status = status.as_u16(), error = %message, "API internal error");
             "Internal server error".to_string()
         } else {

@@ -682,6 +682,7 @@ export interface CdrSysPolicy {
   max_object_count: number;
   max_expansion_ratio: number;
   timeout_secs: number;
+  icap_malware_scan: boolean;
 }
 
 export interface CdrPolicy {
@@ -798,6 +799,8 @@ export interface IcapStatus {
   clean_count: number;
   sanitised_count: number;
   disallowed_count: number;
+  malware_blocked_count: number;
+  scan_incomplete_count: number;
   errors_count: number;
   default_policy: string;
 }

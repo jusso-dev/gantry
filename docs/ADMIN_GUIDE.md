@@ -430,21 +430,50 @@ External shares let external partners upload or collect sanitized files through 
    - **Expiry & Usage Limits**: `expires_hours` (default `72`h, max `8760`h / 1 year), `max_uses`, and `retention_days` / `retention_purpose`
 3. Copy the generated `/share/:token` link and deliver the passphrase out-of-band. Every uploaded file runs through the configured Gatekeeper profile before landing in quarantine or release.
 
-### 4. Setting Up Confined Watched Folder Connectors (**Folders & identity** tab)
+### 4. Setting Up Transfer Connectors (**Folders & identity** tab)
 
-Watched Folder connectors automate file pickup from drop directories (e.g. SFTP mounts, NFS shares, or data-diode landing zones) via `PUT /api/v4/transfer/connectors/{id}`:
+Connectors pick up files automatically and put each one through decryption, marking checks, malware scanning, CDR, DLP, and directional policy. They read from a local folder or from S3, SharePoint, SFTP, or SMB. Configure them with `PUT /api/v4/transfer/connectors/{id}`:
 
 1. Create subdirectories strictly inside `<GANTRY_DATA_DIR>/transfers/` (for example `/data/transfers/diode_in`, `/data/transfers/diode_out`, `/data/transfers/diode_quarantine`).
 2. **Path confinement rules enforced by Gantry:**
    - `watch_subdir`, `output_subdir`, and `quarantine_subdir` must be **relative POSIX paths** (no leading `/`, no `..`, no symlinks).
    - All three directories must be **disjoint and non-nested** (you cannot nest `quarantine` inside `inbox`).
 3. In **Transfers → Folders & identity → Watched Folder Connectors**, create the connector:
-   - `kind`: `watched_folder` or `scheduled_pull`
+   - `kind`: `watched_folder`, `s3`, `sharepoint`, `sftp`, or `smb`. Remote kinds also need `mft_config`, which is set through the API.
    - `watch_subdir`, `output_subdir`, `quarantine_subdir`
    - `profile_name` (Gatekeeper profile) & `directional_policy_name`
    - `classification` (source) & `target_classification` (destination)
-   - `poll_interval_secs` (e.g. `30`) and `delete_source_after_ingest` (`true` prevents re-processing)
-4. Click **Run now** (`POST /api/v4/transfer/connectors/{id}/run`) to trigger an immediate sweep (up to 32 files per sweep) and verify files land in `output_subdir` (released) or `quarantine_subdir` (held).
+   - `poll_interval_secs` (e.g. `30`, minimum 10) and `delete_source_after_ingest`
+4. Click **Sweep now** (`POST /api/v4/transfer/connectors/{id}/run`) to run it immediately (up to 32 files per sweep) and verify files land in `output_subdir` (released) or `quarantine_subdir` (held).
+
+**How connectors run:**
+
+- **Schedule:** Every enabled connector runs on its poll interval, starting when Gantry starts. Set `enabled: false` for connectors you only want to run by hand.
+- **Failures:** The connector shows its latest problem, and the audit log records when it breaks and recovers. Failed connections are retried after 30 seconds, doubling up to 15 minutes.
+- **Approvals:** The administrator who last saved a connector cannot approve transfers it submits on a schedule.
+- **Unfinished files:** Scheduled runs skip local files changed in the last 5 seconds. SFTP and SMB files must keep the same size and time across the download, and names such as `.part`, `.filepart`, and `.tmp` are ignored. Uploaders should write to a temporary name and rename it when done.
+- **Source files:** With `delete_source_after_ingest: true`, a remote file is deleted only after it is safely stored in Gantry. With `false`, each version of a file is ingested once by scheduled runs; a manual run ingests everything again. Gantry never deletes from SharePoint, so files there are always ingested once.
+- **SFTP and SMB:** These use the `sftp` and `smbclient` commands, which the container image includes. SFTP needs key authentication and a known host key. File names containing `"`, `\`, `/`, `;`, `*`, `?`, `[`, or `]` are reported and left in place.
+
+### Malware scanning before release
+
+Transfers, external shares, connectors, the email gateway, diode ingest, and ICAP all scan files before release. A file is held or blocked unless every configured engine returned a verdict and all of its contents were inspected.
+
+| Situation | Transfers, shares, connectors | Email gateway | Diode ingest | ICAP |
+| :--- | :--- | :--- | :--- | :--- |
+| ClamAV or Defender is configured but down | Held for review | `451`, so the sender retries | `503`; the bundle can be ingested again | Blocked (`ICAP-SCAN-INCOMPLETE`) |
+| Archive nested or packed beyond the limits | Held for review | Quarantined, `550` | Not accepted | Blocked |
+| Malware or a high threat score | Quarantined or blocked by profile | Quarantined, `550` | Not accepted | Blocked (`ICAP-MALWARE`) |
+
+- **Evidence:** Quarantine items list each engine's status under `gatekeeper_summary.malware_evidence`. Audit entries name the engines that completed, and ICAP responses carry `X-Gantry-Scan-Engines`.
+- **Engines you have not configured** do not hold files. YARA and the hash lists always run.
+- **Remote ClamAV:** Files above `TLP:AMBER` or at `PROTECTED` and higher are never sent to a ClamAV daemon on another host, so they are held. Run `clamd` on the same host to scan them.
+- **External workers** attached through `/api/v1/service/` do not take part in these scans.
+- **Email and ICAP** use local engines only. Nothing is looked up in VirusTotal or MetaDefender Cloud.
+
+### Restart behaviour
+
+Submissions interrupted by a restart resume when Gantry starts. One that is interrupted repeatedly, or whose file can no longer be read, is marked as failed rather than clean.
 
 ### 5. Idempotency & Signed Status Webhook Callbacks
 

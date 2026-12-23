@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use gantry_core::{GantryEngine, ReleaseScan, ReleaseScanRequest, ScanScope};
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem};
-use gantry_store::Storage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -23,6 +23,8 @@ const ICAP_SERVICE: &str = "Gantry CDR ICAP 0.1.0";
 const ICAP_MAX_CONNECTIONS: usize = 100;
 const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Leaves room for two scans and a rebuild inside `IDLE_READ_TIMEOUT`.
+const ICAP_SCAN_TIMEOUT_SECS: u64 = 20;
 const MAX_MULTIPART_PARTS: usize = 64;
 const MAX_MULTIPART_PART_HEADER_BYTES: usize = 16 * 1024;
 const MAX_PLAIN_FORM_FIELD_BYTES: usize = 4 * 1024;
@@ -34,6 +36,11 @@ pub struct IcapMetrics {
     pub clean_count: AtomicU64,
     pub sanitised_count: AtomicU64,
     pub disallowed_count: AtomicU64,
+    /// Files blocked because the malware scan found something. Also counted as disallowed.
+    pub malware_blocked_count: AtomicU64,
+    /// Files blocked because the malware scan could not finish. Also counted as disallowed. A
+    /// rising count usually means an antivirus engine is down.
+    pub scan_incomplete_count: AtomicU64,
     pub errors_count: AtomicU64,
 }
 
@@ -55,6 +62,8 @@ impl IcapMetrics {
             clean_count: self.clean_count.load(Ordering::Relaxed),
             sanitised_count: self.sanitised_count.load(Ordering::Relaxed),
             disallowed_count: self.disallowed_count.load(Ordering::Relaxed),
+            malware_blocked_count: self.malware_blocked_count.load(Ordering::Relaxed),
+            scan_incomplete_count: self.scan_incomplete_count.load(Ordering::Relaxed),
             errors_count: self.errors_count.load(Ordering::Relaxed),
             default_policy,
         }
@@ -70,6 +79,10 @@ pub struct IcapStatus {
     pub clean_count: u64,
     pub sanitised_count: u64,
     pub disallowed_count: u64,
+    #[serde(default)]
+    pub malware_blocked_count: u64,
+    #[serde(default)]
+    pub scan_incomplete_count: u64,
     pub errors_count: u64,
     pub default_policy: String,
 }
@@ -77,7 +90,7 @@ pub struct IcapStatus {
 /// Start the pure-Rust RFC 3507 ICAP CDR server on `listener` until `shutdown` resolves.
 pub async fn serve_icap<F>(
     listener: TcpListener,
-    storage: Arc<Storage>,
+    engine: GantryEngine,
     metrics: Arc<IcapMetrics>,
     default_policy: String,
     shutdown: F,
@@ -85,7 +98,7 @@ pub async fn serve_icap<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    serve_icap_with_sandbox(listener, storage, metrics, default_policy, false, shutdown).await
+    serve_icap_with_sandbox(listener, engine, metrics, default_policy, false, shutdown).await
 }
 
 /// TLS certificate & private key paths for ICAPS (ICAP over TLS, RFC 3507 / port 11344).
@@ -106,7 +119,9 @@ pub fn load_icap_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Resu
     let mut cert_reader = std::io::BufReader::new(cert_file);
     let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("Invalid PEM certificate in '{}': {e}", cert_path.display()))?;
+        .map_err(|e| {
+            anyhow::anyhow!("Invalid PEM certificate in '{}': {e}", cert_path.display())
+        })?;
     if certs.is_empty() {
         anyhow::bail!("No PEM certificates found in '{}'", cert_path.display());
     }
@@ -135,7 +150,7 @@ pub fn load_icap_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Resu
 /// Start the pure-Rust RFC 3507 ICAP CDR server with configurable out-of-process CDR worker isolation.
 pub async fn serve_icap_with_sandbox<F>(
     listener: TcpListener,
-    storage: Arc<Storage>,
+    engine: GantryEngine,
     metrics: Arc<IcapMetrics>,
     default_policy: String,
     cdr_sandbox: bool,
@@ -146,7 +161,7 @@ where
 {
     serve_icap_with_tls(
         listener,
-        storage,
+        engine,
         metrics,
         default_policy,
         cdr_sandbox,
@@ -159,7 +174,7 @@ where
 /// Start the pure-Rust RFC 3507 ICAP / ICAPS (TLS) CDR server on `listener` until `shutdown` resolves.
 pub async fn serve_icap_with_tls<F>(
     listener: TcpListener,
-    storage: Arc<Storage>,
+    engine: GantryEngine,
     metrics: Arc<IcapMetrics>,
     default_policy: String,
     cdr_sandbox: bool,
@@ -217,7 +232,7 @@ where
                     }
                 };
 
-                let storage = storage.clone();
+                let engine = engine.clone();
                 let metrics = metrics.clone();
                 let default_policy = default_policy.clone();
                 let tls_opt = tls_acceptor.clone();
@@ -229,7 +244,7 @@ where
                             Ok(Ok(tls_stream)) => {
                                 if let Err(err) = handle_connection(
                                     tls_stream,
-                                    storage,
+                                    engine,
                                     metrics.clone(),
                                     &default_policy,
                                     cdr_sandbox,
@@ -250,7 +265,7 @@ where
                         }
                     } else if let Err(err) = handle_connection(
                         stream,
-                        storage,
+                        engine,
                         metrics.clone(),
                         &default_policy,
                         cdr_sandbox,
@@ -269,7 +284,7 @@ where
 
 async fn handle_connection<S>(
     stream: S,
-    storage: Arc<Storage>,
+    engine: GantryEngine,
     metrics: Arc<IcapMetrics>,
     default_policy: &str,
     cdr_sandbox: bool,
@@ -371,7 +386,7 @@ where
                     IDLE_READ_TIMEOUT,
                     handle_mod_request(
                         &mut write_half,
-                        &storage,
+                        &engine,
                         &metrics,
                         &parsed,
                         encapsulated,
@@ -400,7 +415,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
-    storage: &Arc<Storage>,
+    engine: &GantryEngine,
     metrics: &Arc<IcapMetrics>,
     parsed: &ParsedIcapRequest,
     encapsulated: EncapsulatedPayload,
@@ -472,7 +487,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
             "named"
         };
         if allow_204 && !req_range_stripped {
-            write_204(writer, "passthrough", policy_name, default_src, 0).await?;
+            write_204(writer, "passthrough", policy_name, default_src, 0, "").await?;
         } else {
             let hdr = target_hdr_bytes.unwrap_or_default();
             let resp = format!(
@@ -503,7 +518,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
             "named"
         };
         if allow_204 && !req_range_stripped {
-            write_204(writer, "passthrough", policy_name, default_src, 0).await?;
+            write_204(writer, "passthrough", policy_name, default_src, 0, "").await?;
         } else {
             let hdr = target_hdr_bytes.unwrap_or_default();
             let resp = format!(
@@ -531,7 +546,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     //    - Any DB error returns ICAP 500 (never silently downgrades to preset_default).
     //    - Any missing explicit `?policy=` or non-default `--icap-policy` returns ICAP 404.
     let (policy, policy_source): (CdrPolicy, &'static str) =
-        match storage.db.get_cdr_policy(policy_name) {
+        match engine.db().get_cdr_policy(policy_name) {
             Ok(Some(found)) => {
                 let src = if policy_name.eq_ignore_ascii_case("default") {
                     "default"
@@ -616,6 +631,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
             if is_multipart_form_data(&ct_header) {
                 return handle_reqmod_multipart(
                     writer,
+                    engine,
                     metrics,
                     &ct_header,
                     target_hdr_bytes,
@@ -641,16 +657,23 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     );
     let file_type_arg = authoritative_ft.unwrap_or("").to_string();
 
-    let cdr_res = crate::cdr_sandbox::protect_bytes_with_isolation(
-        body.clone(),
+    let inspected = inspect_object(
+        engine,
+        metrics,
+        &policy,
+        policy_source,
+        &body,
         file_type_arg,
-        filename.clone(),
-        policy.clone(),
+        &filename,
         cdr_sandbox,
     )
     .await;
 
-    let (mut report, sanitized_opt) = match cdr_res {
+    let Inspected {
+        mut report,
+        output: sanitized_opt,
+        engines,
+    } = match inspected {
         Ok(res) => res,
         Err(err) => {
             metrics.errors_count.fetch_add(1, Ordering::Relaxed);
@@ -672,13 +695,127 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         target_body_tag,
         is_respmod,
         allow_204 && !req_range_stripped,
+        &engines,
     )
     .await
+}
+
+/// One object after disarm and malware scanning.
+struct Inspected {
+    report: CdrAnalysisReport,
+    /// Rebuilt bytes, when disarming changed the object.
+    output: Option<Vec<u8>>,
+    /// Malware engines that returned a verdict, for the `X-Gantry-Scan-Engines` header.
+    engines: String,
+}
+
+/// Disarm and malware-scan one object, turning a detection or a failed scan into a block.
+///
+/// What matters is the content that will be delivered. Known malware always blocks. A file that
+/// only looks suspicious, such as a document with macros, is still delivered if disarming it
+/// produced a copy that scans clean.
+#[allow(clippy::too_many_arguments)]
+async fn inspect_object(
+    engine: &GantryEngine,
+    metrics: &IcapMetrics,
+    policy: &CdrPolicy,
+    policy_source: &str,
+    body: &[u8],
+    file_type: String,
+    filename: &str,
+    cdr_sandbox: bool,
+) -> anyhow::Result<Inspected> {
+    let disarm = crate::cdr_sandbox::protect_bytes_with_isolation(
+        body.to_vec(),
+        file_type,
+        filename.to_string(),
+        policy.clone(),
+        cdr_sandbox,
+    );
+    if !policy.sys.icap_malware_scan {
+        let (report, output) = disarm.await?;
+        return Ok(Inspected {
+            report,
+            output,
+            engines: String::new(),
+        });
+    }
+
+    let (disarmed, mut scan) = tokio::join!(disarm, scan_object(engine, body, filename));
+    let (report, output) = disarmed?;
+    let threshold = engine.config().alert_threshold;
+    let rejected = matches!(
+        report.outcome,
+        CdrOutcome::Disallowed | CdrOutcome::Unsupported
+    );
+    if !rejected
+        && !scan.known_malware
+        && scan.hold_reason.is_none()
+        && scan.score >= threshold
+        && report.outcome == CdrOutcome::Sanitised
+    {
+        if let Some(ref rebuilt) = output {
+            scan = scan_object(engine, rebuilt, filename).await;
+        }
+    }
+
+    let block = |item_id, code: &str, description: String| Inspected {
+        report: build_icap_disallowed_report(
+            &policy.name,
+            policy_source,
+            filename,
+            body,
+            item_id,
+            code,
+            description,
+        ),
+        output: None,
+        engines: String::new(),
+    };
+    if scan.known_malware || (!rejected && scan.hold_reason.is_none() && scan.score >= threshold) {
+        metrics
+            .malware_blocked_count
+            .fetch_add(1, Ordering::Relaxed);
+        return Ok(block(
+            9014,
+            "ICAP-MALWARE",
+            format!("Malware scan blocked this file (score {})", scan.score),
+        ));
+    }
+    if !rejected {
+        if let Some(reason) = scan.hold_reason {
+            metrics
+                .scan_incomplete_count
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(block(9015, "ICAP-SCAN-INCOMPLETE", reason));
+        }
+    }
+    Ok(Inspected {
+        engines: scan.completed_engines().join(", "),
+        report,
+        output,
+    })
+}
+
+async fn scan_object(engine: &GantryEngine, bytes: &[u8], filename: &str) -> ReleaseScan {
+    engine
+        .scan_for_release(ReleaseScanRequest {
+            bytes: bytes.to_vec(),
+            filename: filename.to_string(),
+            source: "icap".to_string(),
+            classification: engine.markings().unrestricted().to_string(),
+            actor: "icap".to_string(),
+            clearance: None,
+            scope: ScanScope::LocalOnly,
+            timeout_secs: ICAP_SCAN_TIMEOUT_SECS,
+        })
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
+    engine: &GantryEngine,
     metrics: &Arc<IcapMetrics>,
     content_type_header: &str,
     target_hdr_bytes: Option<&[u8]>,
@@ -724,6 +861,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
     let mut aggregate_sanitisation_items: Vec<CdrReportItem> = Vec::new();
     let mut last_engine = "multipart-cdr".to_string();
     let mut last_result_code = 0u16;
+    let mut scan_engines = String::new();
 
     for part in &mut parts {
         // Reject non-identity Content-Transfer-Encoding inside multipart parts (fail closed).
@@ -797,16 +935,23 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
                 .unwrap_or_else(|| "upload.bin".to_string())
         });
 
-        let cdr_res = crate::cdr_sandbox::protect_bytes_with_isolation(
-            part.body.clone(),
+        let inspected = inspect_object(
+            engine,
+            metrics,
+            policy,
+            policy_source,
+            &part.body,
             authoritative_ft.unwrap_or("").to_string(),
-            part_filename.clone(),
-            policy.clone(),
+            &part_filename,
             cdr_sandbox,
         )
         .await;
 
-        let (mut report, sanitized_opt) = match cdr_res {
+        let Inspected {
+            mut report,
+            output: sanitized_opt,
+            engines,
+        } = match inspected {
             Ok(res) => res,
             Err(err) => {
                 metrics.errors_count.fetch_add(1, Ordering::Relaxed);
@@ -816,6 +961,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             }
         };
         report.applied_policy_source = policy_source.to_string();
+        scan_engines = engines;
 
         match report.outcome {
             CdrOutcome::Clean => {
@@ -864,6 +1010,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             "req-body",
             false,
             false,
+            &scan_engines,
         )
         .await
     } else {
@@ -889,6 +1036,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             "req-body",
             false,
             allow_204,
+            &scan_engines,
         )
         .await
     }
@@ -929,12 +1077,14 @@ async fn write_cdr_mod_response<W: AsyncWriteExt + Unpin>(
     target_body_tag: &str,
     is_respmod: bool,
     allow_204: bool,
+    scan_engines: &str,
 ) -> anyhow::Result<()> {
     let applied_policy_hdr = format!(
         "{} ({})",
         sanitize_header_value(&report.policy_name),
         sanitize_header_value(&report.applied_policy_source)
     );
+    let scan_hdr = scan_engines_header(scan_engines);
 
     match report.outcome {
         CdrOutcome::Clean => {
@@ -946,6 +1096,7 @@ async fn write_cdr_mod_response<W: AsyncWriteExt + Unpin>(
                     &report.policy_name,
                     &report.applied_policy_source,
                     report.result_code,
+                    scan_engines,
                 )
                 .await?;
             } else {
@@ -964,6 +1115,7 @@ async fn write_cdr_mod_response<W: AsyncWriteExt + Unpin>(
                      X-Gantry-CDR-Policy: {}\r\n\
                      X-Applied-Policy: {applied_policy_hdr}\r\n\
                      X-Gantry-Result-Code: {}\r\n\
+                     {scan_hdr}\
                      Encapsulated: {target_hdr_tag}=0, {target_body_tag}={}\r\n\
                      \r\n",
                     sanitize_header_value(&report.engine),
@@ -1000,6 +1152,7 @@ async fn write_cdr_mod_response<W: AsyncWriteExt + Unpin>(
                  X-Applied-Policy: {applied_policy_hdr}\r\n\
                  X-Gantry-Result-Code: {}\r\n\
                  X-Gantry-CDR-Sanitised-Count: {sanitised_count}\r\n\
+                 {scan_hdr}\
                  Encapsulated: {target_hdr_tag}=0, {target_body_tag}={}\r\n\
                  \r\n",
                 sanitize_header_value(&report.engine),
@@ -1200,13 +1353,28 @@ fn build_icap_clean_or_sanitised_report(
     }
 }
 
+/// Header line naming the malware engines that cleared a file, or nothing if it was not scanned.
+/// Proxies can log it as evidence of scanning.
+fn scan_engines_header(engines: &str) -> String {
+    if engines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "X-Gantry-Scan-Engines: {}\r\n",
+            sanitize_header_value(engines)
+        )
+    }
+}
+
 async fn write_204<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     engine: &str,
     policy_name: &str,
     policy_source: &str,
     result_code: u16,
+    scan_engines: &str,
 ) -> anyhow::Result<()> {
+    let scan_hdr = scan_engines_header(scan_engines);
     let resp = format!(
         "ICAP/1.0 204 No Modifications Needed\r\n\
          ISTag: {ICAP_ISTAG}\r\n\
@@ -1215,6 +1383,7 @@ async fn write_204<W: AsyncWriteExt + Unpin>(
          X-Gantry-CDR-Policy: {}\r\n\
          X-Applied-Policy: {} ({})\r\n\
          X-Gantry-Result-Code: {result_code}\r\n\
+         {scan_hdr}\
          Encapsulated: null-body=0\r\n\
          \r\n",
         sanitize_header_value(engine),

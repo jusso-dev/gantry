@@ -14,6 +14,7 @@ pub mod marking_detector;
 pub mod mft_connectors;
 pub mod notifications;
 pub mod registry;
+pub mod release_scan;
 pub mod signing;
 pub mod sinks;
 pub mod structured_data;
@@ -47,11 +48,13 @@ pub use marking_detector::{
     MipSensitivityLabel,
 };
 pub use mft_connectors::{
-    build_s3_sigv4_headers, is_allowed_mft_secret_env, is_connector_due, resolve_mft_secret,
-    s3_delete_object, s3_get_object, s3_list_objects, s3_put_object, sftp_pull_file,
+    build_s3_sigv4_headers, is_allowed_mft_secret_env, is_connector_due, is_partial_upload_name,
+    remote_file_problem, resolve_mft_secret, s3_delete_object, s3_get_object, s3_list_objects,
+    s3_list_page, s3_put_object, sftp_delete_files, sftp_fetch_files, sftp_list_files,
     sftp_push_file, sharepoint_acquire_token, sharepoint_download_item, sharepoint_list_files,
-    sharepoint_upload_item, smb_push_file, validate_mft_config, RemoteMftObject,
-    MAX_MFT_OBJECT_BYTES, MAX_MFT_SWEEP_ITEMS,
+    sharepoint_list_page, sharepoint_upload_item, smb_delete_files, smb_fetch_files,
+    smb_list_files, smb_push_file, validate_mft_config, RemoteMftObject, MAX_MFT_OBJECT_BYTES,
+    MAX_MFT_SWEEP_ITEMS,
 };
 pub use notifications::{
     remediation_steps_for_reasons, send_smtp_notification, spawn_transfer_notification,
@@ -60,6 +63,7 @@ pub use notifications::{
 pub use registry::{
     ExternalTask, ExternalTaskError, ExternalTaskQueue, ExternalTaskResult, ServiceRegistry,
 };
+pub use release_scan::{EngineRun, EngineRunStatus, ReleaseScan, ReleaseScanRequest, ScanScope};
 pub use signing::{
     compute_key_id, sign_release_receipt, verify_bytes, verify_signed_release_receipt,
     AgencySigningKey, ReleaseReceiptManifest, SignedReleaseReceipt,

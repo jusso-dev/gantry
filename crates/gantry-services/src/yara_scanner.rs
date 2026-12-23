@@ -14,8 +14,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::sdk::{
-    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
-    ServiceOutput, ServiceRequest,
+    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder,
+    ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
 };
 
 const SERVICE_NAME: &str = "YaraScanner";
@@ -2555,6 +2555,10 @@ impl GantryService for YaraScannerService {
                 ),
             ],
         )
+    }
+
+    fn scan_engine(&self, _classification: &str) -> Option<ScanEngineAvailability> {
+        Some(ScanEngineAvailability::Ready)
     }
 
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {

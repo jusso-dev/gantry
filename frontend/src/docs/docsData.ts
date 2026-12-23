@@ -584,7 +584,7 @@ GANTRY_API_KEY="gnt_..." python3 scripts/cdr-gauntlet.py --url https://gantry.ex
         id: 'folders-identity',
         heading: '4. Watched folders, TOTP MFA & OIDC/LDAPS',
         paragraphs: [
-          'Under Transfers → Folders & identity, every operator can enroll RFC 6238 TOTP MFA and manage recovery codes. Administrators can also configure confined Watched Folder connectors (inbox → Gatekeeper/directional policy → outbox/quarantine under `<data-dir>/transfers/`) and configure OIDC / LDAPS identity providers.',
+          'Under Transfers → Folders & identity, every operator can enroll RFC 6238 TOTP MFA and manage recovery codes. Administrators can also configure connectors that pick up files automatically from a local folder, S3, SharePoint, SFTP, or SMB (inbox → malware scan, Gatekeeper, and directional policy → outbox/quarantine under `<data-dir>/transfers/`) and configure OIDC / LDAPS identity providers.',
         ],
       },
     ],
@@ -715,6 +715,7 @@ rsync -a /data/filestore/ /backups/filestore/`,
         id: 'icap-gateway',
         heading: 'RFC 3507 ICAP gateway (proxies & mail relays)',
         paragraphs: [
+          'ICAP traffic is malware-scanned as well as disarmed. If a configured antivirus engine is down, files are blocked rather than passed. A CDR policy can opt out of scanning under Engine resource limits.',
           'Enable Gantry’s pure-Rust ICAP CDR server with `--icap-bind 0.0.0.0:1344 --icap-policy default`. Point Squid, Envoy, F5, or your mail gateway at:',
         ],
         code: {

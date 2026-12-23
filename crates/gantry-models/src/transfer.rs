@@ -482,6 +482,17 @@ impl ConnectorKind {
             ConnectorKind::Sharepoint => "sharepoint",
         }
     }
+
+    /// Whether files are pulled from another server, making `watch_subdir` a staging area.
+    pub fn is_remote(&self) -> bool {
+        matches!(
+            self,
+            ConnectorKind::Sftp
+                | ConnectorKind::Smb
+                | ConnectorKind::S3
+                | ConnectorKind::Sharepoint
+        )
+    }
 }
 
 impl fmt::Display for ConnectorKind {
@@ -570,6 +581,13 @@ pub struct TransferConnector {
     pub files_processed: u64,
     #[serde(default)]
     pub files_quarantined: u64,
+    /// Administrator who last saved this connector. Set by the server. Scheduled runs name them
+    /// as sponsor, so they cannot approve transfers the connector submits.
+    #[serde(default)]
+    pub configured_by: Option<String>,
+    /// Problem from the most recent run, or `None` if it succeeded. Set by the server.
+    #[serde(default)]
+    pub last_error: Option<String>,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
 }

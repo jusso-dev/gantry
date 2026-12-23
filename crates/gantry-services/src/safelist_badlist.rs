@@ -7,7 +7,7 @@ use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ListMatch,
-    ResultBuilder, SectionBuilder, ServiceOutput, ServiceRequest,
+    ResultBuilder, ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
 };
 
 const SERVICE_NAME: &str = "SafelistBadlist";
@@ -121,6 +121,10 @@ impl GantryService for SafelistBadlistService {
                 ),
             ],
         )
+    }
+
+    fn scan_engine(&self, _classification: &str) -> Option<ScanEngineAvailability> {
+        Some(ScanEngineAvailability::Ready)
     }
 
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
