@@ -5,7 +5,10 @@ import {
   CheckCircle2,
   Code2,
   Download,
+  Eye,
+  EyeOff,
   FileCode,
+  KeyRound,
   Loader2,
   ShieldCheck,
   SlidersHorizontal,
@@ -31,7 +34,7 @@ type ReportTab = 'summary' | 'xml' | 'json';
 const FALLBACK_POLICIES = ['default', 'strict', 'permissive'];
 
 const ACCEPTED_EXTENSIONS =
-  '.docx,.docm,.xlsx,.xlsm,.pptx,.pptm,.dotm,.xltm,.ppsm,.pdf,.html,.htm,.svg,.jpg,.jpeg,.png,.gif,.bmp,.webp,.zip';
+  '.docx,.docm,.xlsx,.xlsm,.pptx,.pptm,.dotx,.dotm,.xltx,.xltm,.potx,.potm,.ppsx,.ppsm,.vsdx,.vsdm,.vstx,.vstm,.vssx,.vssm,.odt,.ods,.odp,.doc,.xls,.ppt,.msg,.rtf,.pdf,.epub,.html,.htm,.xhtml,.xml,.svg,.svgz,.jpg,.jpeg,.png,.gif,.bmp,.webp,.tif,.tiff,.ico,.qoi,.tga,.pnm,.ppm,.zip,.tar,.gz,.tgz,.7z,.bz2,.xz,.zst,.eml,.ics,.vcf,.csv,.tsv,.json,.txt,.md,.log';
 
 function normalizePolicyList(raw: unknown): CdrPolicy[] {
   if (Array.isArray(raw)) return raw as CdrPolicy[];
@@ -449,6 +452,8 @@ export function CleanFilePage() {
   const [selectedPolicy, setSelectedPolicy] = useState('default');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [filePassword, setFilePassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
 
   const [processing, setProcessing] = useState(false);
   const [activeStage, setActiveStage] = useState<number>(-1);
@@ -516,7 +521,7 @@ export function CleanFilePage() {
     const t2 = window.setTimeout(() => setActiveStage((s) => (s < 2 ? 2 : s)), 280);
 
     try {
-      const res = await cdrApi.protectFile(selectedFile, selectedPolicy);
+      const res = await cdrApi.protectFile(selectedFile, selectedPolicy, filePassword);
       const elapsed = Math.max(1, Math.round(performance.now() - startedAt));
       setClientElapsedMs(elapsed);
       setResponse(res);
@@ -711,11 +716,69 @@ export function CleanFilePage() {
                   Drop a file here, or click to browse
                 </p>
                 <p className="text-xs text-[var(--color-muted)]">
-                  PDF, Office documents, HTML, SVG, images, and ZIP archives.
+                  PDF, Office, Visio, OLE2, EPUB, HTML/SVG, images, and ZIP/7z/TAR archives (85 extensions).
                 </p>
               </div>
             )}
           </div>
+
+          {/* Optional File Password for Encrypted PDF / ZIP / 7z */}
+          {(() => {
+            const encryptedBlocked =
+              response?.report?.outcome === 'disallowed' &&
+              (response.report.issue_items ?? []).some(
+                (item: CdrReportItem) =>
+                  item.code === 'PDF-ENCRYPTED' ||
+                  item.code === 'ARCH-ENCRYPTED' ||
+                  item.description?.toLowerCase().includes('password') ||
+                  item.description?.toLowerCase().includes('encrypted')
+              );
+            return (
+              <div
+                className={`rounded-[var(--radius-sm)] border p-3 ${
+                  encryptedBlocked
+                    ? 'border-[var(--color-focus)] bg-[var(--color-paper-2)]'
+                    : 'border-[var(--color-rule)] bg-[var(--color-paper-inset)]'
+                }`}
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 justify-between">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <KeyRound className="w-3.5 h-3.5 text-[var(--color-muted)] shrink-0" strokeWidth={1.75} />
+                    <label
+                      htmlFor="cdr-file-password"
+                      className="text-xs font-medium text-[var(--color-ink)] whitespace-nowrap"
+                    >
+                      File password (optional)
+                    </label>
+                    <span className="text-xs text-[var(--color-muted)] truncate">
+                      {encryptedBlocked
+                        ? 'File is encrypted — enter password and re-run to decrypt & disarm in memory.'
+                        : 'Used only in memory to unlock password-protected PDF, ZIP, or 7z files; never stored.'}
+                    </span>
+                  </div>
+                  <div className="relative flex items-center sm:w-64 shrink-0">
+                    <input
+                      id="cdr-file-password"
+                      type={showPassword ? 'text' : 'password'}
+                      value={filePassword}
+                      onChange={(e) => setFilePassword(e.target.value)}
+                      autoComplete="off"
+                      placeholder="Enter document or archive password"
+                      className="g-input h-8 pr-8 text-xs w-full"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      className="absolute right-2 text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                      aria-label={showPassword ? 'Hide file password' : 'Show file password'}
+                    >
+                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Action Row */}
           <div className="flex flex-wrap items-center justify-between gap-3">

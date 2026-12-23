@@ -8,6 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+vstd = "=0.0.0-2026-11-29-0413"
 gantry-models = { workspace = true }
 gantry-markings = { workspace = true }
 gantry-identify = { workspace = true }
@@ -30,6 +31,9 @@ hex = { workspace = true }
 base64 = { workspace = true }
 rand = { workspace = true }
 ed25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 quick-xml = { workspace = true }
 zip = { workspace = true }
 lopdf = { workspace = true }
@@ -42,3 +46,9 @@ flate2 = { workspace = true }
 tempfile = { workspace = true }
 zip = { workspace = true }
 base64 = { workspace = true }
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)', 'cfg(verus_keep_ghost)', 'cfg(pdd_refute, values(any()))'] }

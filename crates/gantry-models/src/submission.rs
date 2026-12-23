@@ -130,6 +130,10 @@ pub struct SubmissionParams {
     pub filetype_override: Option<String>,
     #[serde(default)]
     pub initial_data: Option<String>,
+    /// Ephemeral caller-supplied file decryption passwords kept strictly in RAM during
+    /// pipeline execution (`Extract` + `CdrSanitizer`) and never persisted to SQLite.
+    #[serde(skip)]
+    pub file_passwords: Vec<String>,
 }
 
 impl Default for SubmissionParams {
@@ -157,6 +161,7 @@ impl Default for SubmissionParams {
             psid: None,
             filetype_override: None,
             initial_data: None,
+            file_passwords: Vec::new(),
         }
     }
 }

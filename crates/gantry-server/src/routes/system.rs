@@ -683,6 +683,8 @@ pub async fn system_status(
             "uptime_secs": state.engine.uptime_secs(),
             "sandbox_mode": crate::seccomp::seccomp_mode_label(state.cdr_sandbox),
             "seccomp_supported": crate::seccomp::is_seccomp_supported(),
+            "fips_mode": gantry_store::is_fips_mode(),
+            "master_key_custody": gantry_store::master_key_custody_source(),
             "metrics": {
                 "active_submissions": active_submissions,
                 "external_queue_depth": external_queue_depth,
@@ -765,6 +767,8 @@ fn parse_syslog_target(raw: &str) -> Option<(SyslogProtocol, String, u16)> {
         (SyslogProtocol::Udp, r)
     } else if let Some(r) = trimmed.strip_prefix("tcp://") {
         (SyslogProtocol::Tcp, r)
+    } else if let Some(r) = trimmed.strip_prefix("tls://") {
+        (SyslogProtocol::Tls, r)
     } else if trimmed.contains("://") {
         return None;
     } else {
@@ -804,6 +808,17 @@ pub struct AddSinkRequest {
     pub port: Option<u16>,
     #[serde(default)]
     pub protocol: Option<SyslogProtocol>,
+    #[serde(default)]
+    pub ca_cert_pem: Option<String>,
+    #[serde(default)]
+    pub tls_server_name: Option<String>,
+    // Splunk HEC fields
+    #[serde(default)]
+    pub hec_token: Option<String>,
+    #[serde(default)]
+    pub sourcetype: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
     // Webhook / Elastic fields
     #[serde(default)]
     pub url: Option<String>,
@@ -977,7 +992,7 @@ pub async fn add_sink(
                 let (parsed_proto, parsed_host, parsed_port) =
                     parse_syslog_target(t).ok_or_else(|| {
                         ApiError::BadRequest(format!(
-                            "Invalid cef_syslog target '{t}'; expected [udp|tcp]://host:port"
+                            "Invalid cef_syslog target '{t}'; expected [udp|tcp|tls]://host:port"
                         ))
                     })?;
                 (
@@ -991,10 +1006,33 @@ pub async fn add_sink(
                 ));
             };
             validate_cef_syslog_host(&host, port)?;
+            let ca_cert_pem = non_empty_trimmed(req.ca_cert_pem);
+            if protocol == SyslogProtocol::Tls && ca_cert_pem.is_none() {
+                return Err(ApiError::BadRequest(
+                    "cef_syslog with protocol 'tls' requires 'ca_cert_pem'".to_string(),
+                ));
+            }
             SinkKind::CefSyslog {
                 host,
                 port,
                 protocol,
+                min_score: req.min_score,
+                ca_cert_pem,
+                tls_server_name: non_empty_trimmed(req.tls_server_name),
+            }
+        }
+        "splunk_hec" => {
+            let url = non_empty_trimmed(req.url).or(target).ok_or_else(|| {
+                ApiError::BadRequest("splunk_hec sink requires 'url' or 'target'".to_string())
+            })?;
+            gantry_core::validate_sink_url(&url)?;
+            SinkKind::SplunkHec {
+                url,
+                hec_token: non_empty_trimmed(req.hec_token)
+                    .or_else(|| non_empty_trimmed(req.bearer_token)),
+                index: non_empty_trimmed(req.index),
+                sourcetype: non_empty_trimmed(req.sourcetype),
+                source: non_empty_trimmed(req.source),
                 min_score: req.min_score,
             }
         }
@@ -1105,7 +1143,7 @@ pub async fn add_sink(
         }
         other => {
             return Err(ApiError::BadRequest(format!(
-                "Unsupported sink kind '{other}'; expected cef_syslog, sentinel_webhook, elastic_ecs, generic_webhook, or mde_indicators"
+                "Unsupported sink kind '{other}'; expected cef_syslog, splunk_hec, sentinel_webhook, elastic_ecs, generic_webhook, or mde_indicators"
             )));
         }
     };
@@ -1165,4 +1203,54 @@ pub async fn test_sink(
             "message": err.to_string(),
         })),
     }
+}
+
+/// `GET /api/v4/system/sinks/{id}/dlq` — Inspect dead-lettered SIEM events persisted in SQLite
+/// for `id` (Admin only).
+pub async fn list_sink_dlq(
+    State(state): State<AppState>,
+    AdminUser(_admin): AdminUser,
+    Path(id): Path<String>,
+) -> ApiResult<ApiJson<Value>> {
+    if state.engine.sinks().get_status(&id).is_none() {
+        return Err(ApiError::NotFound(format!("Sink '{id}' not found")));
+    }
+    let entries = state.db().list_siem_dlq(&id, 200)?;
+    let total = state.db().count_siem_dlq(&id)?;
+    ok(json!({
+        "sink_id": id,
+        "total": total,
+        "entries": entries,
+    }))
+}
+
+/// `POST /api/v4/system/sinks/{id}/dlq/replay` — Replay dead-lettered SIEM events persisted in
+/// SQLite for `id` once the collector has recovered (Admin only).
+pub async fn replay_sink_dlq(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    Path(id): Path<String>,
+) -> ApiResult<ApiJson<gantry_core::SiemDlqReplaySummary>> {
+    let summary = state
+        .engine
+        .sinks()
+        .replay_dlq(&id, 200)
+        .await
+        .map_err(|e| match e {
+            gantry_core::CoreError::NotFound(msg) => ApiError::NotFound(msg),
+            other => ApiError::BadRequest(format!("DLQ replay failed: {other}")),
+        })?;
+    let _ = state.db().append_audit_log(
+        &admin.username,
+        "siem.dlq.replay",
+        &id,
+        "success",
+        json!({
+            "attempted": summary.attempted,
+            "succeeded": summary.succeeded,
+            "failed": summary.failed,
+            "remaining": summary.remaining,
+        }),
+    );
+    ok(summary)
 }

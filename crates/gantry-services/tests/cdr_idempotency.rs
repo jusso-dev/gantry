@@ -917,3 +917,225 @@ trailer\n<< /Root 1 0 R /Encrypt 3 0 R >>\n%%EOF";
     assert!(rep_slip.issue_items.iter().any(|i| i.item_id == 5002));
     assert!(bytes_slip.is_none());
 }
+
+#[test]
+fn docx_unwraps_dangling_hyperlink_on_stripped_rel_and_idempotent() {
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#;
+    let root_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+    let doc_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/brief" TargetMode="External"/>
+</Relationships>"#;
+    let doc_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p>
+      <w:r><w:t>Read the </w:t></w:r>
+      <w:hyperlink r:id="rId2"><w:r><w:t>Official Specification</w:t></w:r></w:hyperlink>
+      <w:r><w:t> today.</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+
+    let docx = make_zip(&[
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", root_rels),
+        ("word/_rels/document.xml.rels", doc_rels),
+        ("word/document.xml", doc_xml),
+    ]);
+
+    let policy = CdrPolicy::preset_default();
+    let (rep, out_opt) = protect_bytes(&docx, "document/office/word", "links.docx", &policy);
+    assert_eq!(rep.outcome, CdrOutcome::Sanitised);
+    let clean = out_opt.expect("rebuilt DOCX");
+
+    let mut archive = ZipArchive::new(Cursor::new(&clean)).expect("valid DOCX zip");
+    let mut out_doc = String::new();
+    archive
+        .by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut out_doc)
+        .unwrap();
+    let mut out_rels = String::new();
+    archive
+        .by_name("word/_rels/document.xml.rels")
+        .unwrap()
+        .read_to_string(&mut out_rels)
+        .unwrap();
+
+    assert!(
+        !out_rels.contains("rId2"),
+        "external hyperlink rel should be stripped"
+    );
+    assert!(
+        !out_doc.contains("rId2") && !out_doc.contains("<w:hyperlink"),
+        "dangling <w:hyperlink> referencing stripped rId2 must be unwrapped: {out_doc}"
+    );
+    assert!(
+        out_doc.contains("Official Specification"),
+        "visible link text must be preserved after unwrapping: {out_doc}"
+    );
+
+    assert_idempotent_pass2(&clean, "document/office/word", "links.docx", &policy);
+}
+
+#[test]
+fn pdf_owner_only_encrypted_decrypted_and_sanitised_while_user_password_blocked() {
+    use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+
+    let build_encrypted_js_pdf = |owner_pw: &str, user_pw: &str| -> Vec<u8> {
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 72 720 Td (Visible Body Text) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let js_action = doc.add_object(dictionary! {
+            "S" => "JavaScript",
+            "JS" => Object::string_literal("app.alert('pwned')"),
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "OpenAction" => js_action,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set(
+            "ID",
+            vec![
+                Object::string_literal("0123456789abcdef"),
+                Object::string_literal("0123456789abcdef"),
+            ],
+        );
+
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &doc,
+            owner_password: owner_pw,
+            user_password: user_pw,
+            key_length: 128,
+            permissions: Permissions::PRINTABLE,
+        })
+        .expect("build V2 encryption state");
+        doc.encrypt(&state).expect("encrypt PDF");
+
+        let mut out = Vec::new();
+        doc.save_to(&mut out).expect("save encrypted PDF");
+        out
+    };
+
+    let policy = CdrPolicy::preset_default();
+
+    // 1. Owner-password-only PDF (empty user password): decrypted, /Encrypt & /JS stripped, usable & idempotent
+    let owner_only_pdf = build_encrypted_js_pdf("owner-lock-only", "");
+    let (rep_owner, out_owner_opt) =
+        protect_bytes(&owner_only_pdf, "document/pdf", "owner_only.pdf", &policy);
+    assert_eq!(rep_owner.outcome, CdrOutcome::Sanitised);
+    assert!(
+        rep_owner
+            .remedy_items
+            .iter()
+            .any(|i| i.code == "PDF-OWNER-ENCRYPT"),
+        "expected PDF-OWNER-ENCRYPT remedy item"
+    );
+    assert!(
+        rep_owner
+            .sanitisation_items
+            .iter()
+            .any(|i| i.item_id == 1001),
+        "expected hidden JavaScript inside owner-encrypted PDF to be stripped"
+    );
+    let clean_owner = out_owner_opt.expect("rebuilt unencrypted PDF");
+    let parsed = Document::load_mem(&clean_owner).expect("valid rebuilt PDF");
+    assert!(!parsed.is_encrypted());
+    assert!(parsed.encryption_state.is_none());
+    assert!(!parsed.trailer.has(b"Encrypt"));
+    let raw_str = String::from_utf8_lossy(&clean_owner);
+    assert!(!raw_str.contains("JavaScript") && !raw_str.contains("pwned"));
+    assert_idempotent_pass2(&clean_owner, "document/pdf", "owner_only.pdf", &policy);
+
+    // 2. True user-password-protected PDF: MUST fail closed with PasswordProtectedDocument (15)
+    let user_pw_pdf = build_encrypted_js_pdf("owner-secret", "open-secret");
+    let (rep_user, out_user_opt) =
+        protect_bytes(&user_pw_pdf, "document/pdf", "user_locked.pdf", &policy);
+    assert_eq!(rep_user.outcome, CdrOutcome::Disallowed);
+    assert_eq!(
+        rep_user.result_code,
+        ProcessingResultCode::PasswordProtectedDocument.code()
+    );
+    assert!(rep_user.issue_items.iter().any(|i| i.item_id == 1011));
+    assert!(out_user_opt.is_none());
+}
+
+#[test]
+fn inputs_found_by_fuzzing_settle_after_one_pass() {
+    let policy = CdrPolicy::preset_default();
+    let split_header = b"<html><body>%PD<script>x</script>F-1.4</body></html>".as_slice();
+    for (name, bytes) in [
+        ("a.csv", b"+\t\x05,!".as_slice()),
+        ("a.csv", b";+\t\x05,!"),
+        ("a.html", split_header),
+    ] {
+        let (_, first) = protect_bytes(bytes, "", name, &policy);
+        let Some(first) = first else { continue };
+        let (_, second) = protect_bytes(&first, "", name, &policy);
+        assert_eq!(second.as_ref(), Some(&first), "{name}");
+    }
+}
+
+/// Excel reads `-5,0` as one number in regions with a decimal comma, and then splits on semicolons.
+#[test]
+fn a_number_that_carries_on_as_a_formula_in_the_next_cell_is_neutralised() {
+    let policy = CdrPolicy::preset_default();
+    for (bytes, want) in [
+        ("a,b\n-5,0*cmd|'/C calc'!A0\n", "a,b\n'-5,"),
+        ("a\tb\n-5\t*cmd|'/C calc'!A0\n", "'-5\t"),
+        ("a,b\nx;-5,5%*cmd|'/C calc'!A0\n", "x;'-5,"),
+    ] {
+        let (_, out) = protect_bytes(bytes.as_bytes(), "", "a.csv", &policy);
+        let out = String::from_utf8(out.unwrap()).unwrap();
+        assert!(out.contains(want), "{bytes:?} -> {out:?}");
+    }
+    // Ordinary statements are left alone.
+    for row in [
+        "-45.00,2024-01-05,CAFE (SYDNEY)\n",
+        "-5,-6,Smith (J)\n",
+        "-5,5% (GST)\n",
+        "+61 400 000 000,Office (main)\n",
+    ] {
+        let (report, out) = protect_bytes(row.as_bytes(), "", "a.csv", &policy);
+        assert_eq!(
+            out.unwrap(),
+            row.as_bytes(),
+            "{:?}",
+            report.sanitisation_items
+        );
+    }
+}

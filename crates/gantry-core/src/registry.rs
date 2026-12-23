@@ -6,7 +6,9 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use gantry_markings::ClassificationEngine;
 use gantry_models::{ErrorType, ExtractedFile, ResultSection, ServiceSpec};
-use gantry_services::{builtin_services, default_signatures, GantryService};
+use gantry_services::{
+    builtin_services, default_signatures, superseded_builtin_signature_bodies, GantryService,
+};
 use gantry_store::Datastore;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -515,11 +517,28 @@ impl ServiceRegistry {
         }
 
         // Seed default built-in YARA signatures only if missing (preserve user edits/status).
+        // A stored built-in whose rule body still matches a superseded shipped version is
+        // upgraded in place (status/order/classification kept); user-edited bodies are untouched.
         let mut seeded_sigs = 0usize;
+        let mut upgraded_sigs = 0usize;
+        let superseded = superseded_builtin_signature_bodies();
         for sig in default_signatures() {
-            if self.db.get_signature(&sig.id)?.is_none() {
-                self.db.put_signature(&sig)?;
-                seeded_sigs += 1;
+            match self.db.get_signature(&sig.id)? {
+                None => {
+                    self.db.put_signature(&sig)?;
+                    seeded_sigs += 1;
+                }
+                Some(mut stored) => {
+                    let is_stale = superseded
+                        .iter()
+                        .any(|(id, old)| *id == sig.id && stored.data.trim() == old.trim());
+                    if is_stale && stored.data != sig.data {
+                        stored.data = sig.data.clone();
+                        stored.last_modified = Utc::now();
+                        self.db.put_signature(&stored)?;
+                        upgraded_sigs += 1;
+                    }
+                }
             }
         }
 
@@ -527,6 +546,7 @@ impl ServiceRegistry {
             services = self.specs.len(),
             native = self.native.len(),
             seeded_sigs,
+            upgraded_sigs,
             "Gantry service registry bootstrapped"
         );
         Ok(())
@@ -869,5 +889,38 @@ mod tests {
             .poll_task("ExtWorkerB", Duration::from_millis(1))
             .await
             .is_none());
+    }
+
+    #[test]
+    fn bootstrap_upgrades_stale_builtin_signature_but_keeps_user_edits() {
+        use gantry_models::SignatureStatus;
+        let (sig_id, old_body) = superseded_builtin_signature_bodies()[0];
+        let current = default_signatures()
+            .into_iter()
+            .find(|s| s.id == sig_id)
+            .unwrap();
+
+        // 1. Stored copy is the old shipped body (disabled by admin): body upgraded,
+        //    admin-controlled status preserved.
+        let db = Arc::new(Datastore::in_memory().unwrap());
+        let mut stale = current.clone();
+        stale.data = old_body.trim().to_string();
+        stale.status = SignatureStatus::Disabled;
+        db.put_signature(&stale).unwrap();
+        ServiceRegistry::new(Arc::clone(&db)).bootstrap().unwrap();
+        let got = db.get_signature(sig_id).unwrap().unwrap();
+        assert_eq!(got.data, current.data);
+        assert_eq!(got.status, SignatureStatus::Disabled);
+
+        // 2. User-edited body is never overwritten.
+        let db2 = Arc::new(Datastore::in_memory().unwrap());
+        let mut edited = current.clone();
+        edited.data = format!("{}\n// local tweak", old_body.trim());
+        db2.put_signature(&edited).unwrap();
+        ServiceRegistry::new(Arc::clone(&db2)).bootstrap().unwrap();
+        assert_eq!(
+            db2.get_signature(sig_id).unwrap().unwrap().data,
+            edited.data
+        );
     }
 }

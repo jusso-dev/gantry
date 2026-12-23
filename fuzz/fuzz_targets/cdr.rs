@@ -2,7 +2,7 @@
 #![no_main]
 use gantry_fuzz::{active_content, named_file};
 use gantry_models::{CdrOutcome, CdrPolicy};
-use gantry_services::protect_bytes;
+use gantry_services::{cdr::collect_mime_leaves, protect_bytes};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -22,7 +22,8 @@ fuzz_target!(|data: &[u8]| {
         panic!("delivered {name} contains {found}");
     }
     let (again, second) = protect_bytes(&output, "", &report.sanitized_filename, &policy);
-    let unchanged = second.is_some_and(|second| second == output);
+    let unchanged = second
+        .is_some_and(|second| second == output || name == "a.eml" && same_leaves(&second, &output));
     // Taking the markup out of a tiny page can leave a few words, which CDR does not handle.
     let only_words =
         again.outcome == CdrOutcome::Unsupported && std::str::from_utf8(&output).is_ok();
@@ -34,3 +35,17 @@ fuzz_target!(|data: &[u8]| {
         again.issue_items
     );
 });
+
+/// Whether two messages hold the same files. Boundaries may differ.
+fn same_leaves(a: &[u8], b: &[u8]) -> bool {
+    let leaves = |message| {
+        let leaves = collect_mime_leaves(message).ok()?;
+        Some(
+            leaves
+                .into_iter()
+                .map(|l| (l.name, l.bytes))
+                .collect::<Vec<_>>(),
+        )
+    };
+    leaves(a).is_some_and(|a| Some(a) == leaves(b))
+}

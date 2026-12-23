@@ -1,0 +1,150 @@
+//! Text inside legacy Office files (`.doc`, `.xls`, `.ppt`) and Outlook messages (`.msg`).
+//!
+//! These formats keep text in binary streams, as 8-bit or UTF-16 characters. Finding every readable
+//! run in either form is enough to look for markings and sensitive data, and does not depend on
+//! understanding each format.
+
+use std::io::{Cursor, Read};
+
+const MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
+/// Shorter runs are nearly always binary data that happens to look like letters.
+const MIN_RUN: usize = 4;
+const MAX_STREAMS: usize = 4096;
+/// Outlook's plain-text body, in both encodings, and its compressed RTF body.
+const PLAIN_BODY: &str = "__substg1.0_1000";
+const COMPRESSED_BODY: &str = "__substg1.0_1009";
+
+/// One stream: its path in the file, its bytes, and the text found in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ole2Stream {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub text: String,
+}
+
+/// Read every stream of a legacy Office or Outlook file, up to `max_bytes` in total.
+///
+/// Returns `None` if `bytes` is not such a file, and an error if part of it cannot be read.
+pub fn read_ole2(bytes: &[u8], max_bytes: usize) -> Option<Result<Vec<Ole2Stream>, String>> {
+    bytes
+        .starts_with(MAGIC)
+        .then(|| read_streams(bytes, max_bytes))
+}
+
+fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, String> {
+    let describe = |err: std::io::Error| format!("the file could not be read: {err}");
+    let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(describe)?;
+    let paths: Vec<_> = file
+        .walk()
+        .filter(|entry| entry.is_stream())
+        .map(|entry| entry.path().to_path_buf())
+        .collect();
+    if paths.len() > MAX_STREAMS {
+        return Err(format!("it holds more than {MAX_STREAMS} streams"));
+    }
+    let mut streams = Vec::new();
+    let mut remaining = max_bytes as u64;
+    for path in paths {
+        let mut content = Vec::new();
+        file.open_stream(&path)
+            .and_then(|stream| stream.take(remaining + 1).read_to_end(&mut content))
+            .map_err(describe)?;
+        if content.len() as u64 > remaining {
+            return Err(format!("it holds more than {max_bytes} bytes"));
+        }
+        remaining -= content.len() as u64;
+        streams.push(Ole2Stream {
+            path: path.to_string_lossy().into_owned(),
+            text: readable_runs(&content),
+            bytes: content,
+        });
+    }
+    let has = |name: &str| streams.iter().any(|s| s.path.contains(name));
+    if has(COMPRESSED_BODY) && !has(PLAIN_BODY) {
+        return Err("the message text is only stored in a compressed form".to_string());
+    }
+    Ok(streams)
+}
+
+/// Every run of printable characters, read as 8-bit text and as UTF-16 from either byte offset.
+fn readable_runs(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    collect_runs(bytes.iter().map(|&b| Some(char::from(b))), &mut out);
+    for offset in 0..2 {
+        let (units, _) = bytes.get(offset..).unwrap_or_default().as_chunks::<2>();
+        let chars = units.iter().map(|unit| {
+            char::from_u32(u32::from(u16::from_le_bytes(*unit)))
+                .filter(|&c| c < '\u{0250}' || matches!(c, '\u{2010}'..='\u{2027}'))
+        });
+        collect_runs(chars, &mut out);
+    }
+    out
+}
+
+fn collect_runs(chars: impl Iterator<Item = Option<char>>, out: &mut String) {
+    let mut run = String::new();
+    let mut length = 0;
+    for c in chars.chain([None]) {
+        match c.filter(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n')) {
+            Some(c) => {
+                run.push(c);
+                length += 1;
+            }
+            None => {
+                if length >= MIN_RUN {
+                    out.push_str(&run);
+                    out.push('\n');
+                }
+                run.clear();
+                length = 0;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn file(streams: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        for (name, content) in streams {
+            file.create_stream(name)
+                .unwrap()
+                .write_all(content)
+                .unwrap();
+        }
+        file.flush().unwrap();
+        file.into_inner().into_inner()
+    }
+
+    #[test]
+    fn finds_eight_bit_and_utf16_text_at_either_offset() {
+        let utf16: Vec<u8> = "SECRET plan"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for content in [
+            b"\x01\x02OFFICIAL SECRET plan\x00\x07".to_vec(),
+            utf16.clone(),
+            [&[0x05], utf16.as_slice()].concat(),
+        ] {
+            let streams = read_ole2(&file(&[("/WordDocument", &content)]), 1 << 20)
+                .unwrap()
+                .unwrap();
+            assert!(streams[0].text.contains("SECRET plan"), "{streams:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_read() {
+        assert!(read_ole2(b"plain text", 10).is_none());
+        assert!(read_ole2(&[MAGIC, &[0; 600]].concat(), 1 << 20)
+            .unwrap()
+            .is_err());
+        assert!(read_ole2(&file(&[("/a", &[1; 100])]), 10).unwrap().is_err());
+        let compressed = file(&[("/__substg1.0_10090102", b"LZFu")]);
+        assert!(read_ole2(&compressed, 1 << 20).unwrap().is_err());
+    }
+}

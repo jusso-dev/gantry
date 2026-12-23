@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Build React + TypeScript + Tailwind SPA (frontend/dist)
 # ==============================================================================
-FROM node:25-alpine AS frontend-builder
+FROM node:22-alpine AS frontend-builder
 
 WORKDIR /app/frontend
 
@@ -18,19 +18,27 @@ RUN npm run build
 # ==============================================================================
 FROM rust:bookworm AS rust-builder
 
+ARG CARGO_FEATURES=""
+
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock* ./
 COPY crates/ ./crates/
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
-RUN cargo build --locked --release --bin gantry \
-    && strip /app/target/release/gantry
+RUN if [ -n "$CARGO_FEATURES" ]; then \
+        cargo build --locked --release -p gantry-server --features "$CARGO_FEATURES" --bin gantry; \
+    else \
+        cargo build --locked --release -p gantry-server --bin gantry; \
+    fi \
+    && strip /app/target/release/gantry \
+    && mkdir -p /gantry-data/filestore /gantry-data/connectors \
+    && chown -R 65532:65532 /gantry-data
 
 # ==============================================================================
-# Stage 3: Minimal Debian Bookworm runtime image
+# Stage 3: Zero-shell Distroless non-root runtime image (minimal CVE surface)
 # ==============================================================================
-FROM debian:bookworm-slim AS runtime
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 
 LABEL org.opencontainers.image.title="Gantry" \
       org.opencontainers.image.description="Automated file triage, Zero-Trust CDR sanitization, and malware analysis pipeline in a single Rust binary" \
@@ -39,14 +47,7 @@ LABEL org.opencontainers.image.title="Gantry" \
       org.opencontainers.image.documentation="https://github.com/jusso-dev/gantry#readme" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-# openssh-client and smbclient provide the `sftp` and `smbclient` commands transfer connectors use.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl openssh-client smbclient \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --create-home --home-dir /data --shell /usr/sbin/nologin gantry \
-    && mkdir -p /data/filestore \
-    && chown -R gantry:gantry /data
-
+COPY --from=rust-builder --chown=65532:65532 /gantry-data /data
 COPY --from=rust-builder /app/target/release/gantry /usr/local/bin/gantry
 
 ENV GANTRY_BIND=0.0.0.0:8080 \
@@ -54,13 +55,13 @@ ENV GANTRY_BIND=0.0.0.0:8080 \
     GANTRY_CDR_SANDBOX=true \
     RUST_LOG=info,gantry=info
 
-USER gantry
+USER 65532:65532
 WORKDIR /data
 
 VOLUME ["/data"]
-EXPOSE 8080 1344
+EXPOSE 8080 1344 2525
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/readyz >/dev/null || exit 1
+    CMD ["/usr/local/bin/gantry", "--healthcheck", "http://127.0.0.1:8080/readyz"]
 
 ENTRYPOINT ["/usr/local/bin/gantry"]

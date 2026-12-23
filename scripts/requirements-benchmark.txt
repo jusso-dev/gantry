@@ -1,0 +1,11 @@
+# Python dependencies for scripts/benchmark-suite.py (benchmark harness only; not shipped in Gantry).
+# Install: python3 -m venv .venv-bench && .venv-bench/bin/pip install -r scripts/requirements-benchmark.txt
+#
+# pypdf: every release up to and including 7.4.2 is affected by CVE-2026-156183 / GHSA-rvrg-hgq3-7xhv
+# (memory exhaustion via retained decoded streams). The fix (py-pdf/pypdf@2550097, PR #4676) is not yet
+# in a release. Pinned exactly so the version is known; benchmark-suite.py parses untrusted PDFs with
+# pypdf only in a memory/time-limited child process. TODO: bump to the first release containing 2550097.
+pypdf==7.4.2
+openpyxl==3.1.5
+pillow==13.0.0
+oletools==0.60.2

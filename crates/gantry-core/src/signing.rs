@@ -13,6 +13,7 @@ use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -24,6 +25,7 @@ pub struct AgencySigningKey {
     public_pem: String,
 }
 
+// TRUSTED: intentionally redacts private signing key material from Debug formatting; never called by verified directional/SSRF predicates.
 impl std::fmt::Debug for AgencySigningKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgencySigningKey")
@@ -35,8 +37,10 @@ impl std::fmt::Debug for AgencySigningKey {
 impl AgencySigningKey {
     /// Generate a fresh cryptographically random Ed25519 keypair.
     pub fn generate() -> Result<Self> {
-        let signing = SigningKey::generate(&mut OsRng);
-        Self::from_signing_key(signing)
+        // ed25519-dalek 3 uses rand_core 0.10; seed from the workspace OS CSPRNG directly.
+        let mut seed = zeroize::Zeroizing::new([0u8; ed25519_dalek::SECRET_KEY_LENGTH]);
+        OsRng.fill_bytes(seed.as_mut());
+        Self::from_signing_key(SigningKey::from_bytes(&seed))
     }
 
     fn from_signing_key(signing: SigningKey) -> Result<Self> {
@@ -80,8 +84,9 @@ impl AgencySigningKey {
         if let Ok(key_path) = std::env::var("GANTRY_SIGNING_KEY_FILE") {
             let trimmed = key_path.trim();
             if !trimmed.is_empty() {
-                let pem = std::fs::read_to_string(trimmed)
-                    .with_context(|| format!("Failed reading GANTRY_SIGNING_KEY_FILE '{trimmed}'"))?;
+                let pem = std::fs::read_to_string(trimmed).with_context(|| {
+                    format!("Failed reading GANTRY_SIGNING_KEY_FILE '{trimmed}'")
+                })?;
                 return Self::from_pkcs8_pem(&pem);
             }
         }
@@ -190,6 +195,9 @@ pub struct ReleaseReceiptManifest {
     pub transfer_id: String,
     #[serde(default)]
     pub sequence_number: Option<u64>,
+    /// Diode channel the bundle was sealed for, so it cannot be replayed on another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
     pub filename: String,
     pub input_sha256: String,
     pub output_sha256: String,
@@ -262,7 +270,10 @@ pub fn verify_signed_release_receipt(
     released_file_bytes: Option<&[u8]>,
 ) -> Result<ReleaseReceiptManifest> {
     if receipt.algorithm != "Ed25519" {
-        bail!("Unsupported receipt signature algorithm '{}'", receipt.algorithm);
+        bail!(
+            "Unsupported receipt signature algorithm '{}'",
+            receipt.algorithm
+        );
     }
     let verifying = VerifyingKey::from_public_key_pem(trusted_public_key_pem.trim())
         .map_err(|e| anyhow!("Invalid trusted Ed25519 public key PEM: {e}"))?;
@@ -318,6 +329,7 @@ mod tests {
             schema_version: "1.0".to_string(),
             transfer_id: "tx-001".to_string(),
             sequence_number: Some(42),
+            channel_id: None,
             filename: "brief.pdf".to_string(),
             input_sha256: "a".repeat(64),
             output_sha256: out_sha,
@@ -340,12 +352,9 @@ mod tests {
         let receipt = sign_release_receipt(&key, manifest, Some(file_bytes)).unwrap();
         assert!(receipt.manifest.detached_file_signature_b64.is_some());
 
-        let verified = verify_signed_release_receipt(
-            &receipt,
-            key.public_key_pem(),
-            Some(file_bytes),
-        )
-        .unwrap();
+        let verified =
+            verify_signed_release_receipt(&receipt, key.public_key_pem(), Some(file_bytes))
+                .unwrap();
         assert_eq!(verified.transfer_id, "tx-001");
 
         // Tampering with file bytes must fail

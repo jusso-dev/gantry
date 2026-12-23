@@ -136,6 +136,9 @@ pub struct VulnAdvisory {
     pub package: String,
     #[serde(default)]
     pub affected_lt: Option<String>,
+    /// Last affected version, inclusive, for advisories that name no fix.
+    #[serde(default)]
+    pub affected_lte: Option<String>,
     #[serde(default)]
     pub affected_gte: Option<String>,
     #[serde(default)]
@@ -1769,9 +1772,46 @@ impl CoreSegment {
     }
 }
 
+/// Order of a suffix attached to a number, relative to the plain number. `2.0rc1` comes before `2.0`,
+/// and `1.0.1g` after `1.0.1`. A lone letter is a patch level, as OpenSSL uses it, while Python's
+/// `1.0a1` always carries a number.
+fn suffix_rank(suffix: &str) -> i8 {
+    if suffix.is_empty() {
+        return 0;
+    }
+    let word: String = suffix
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect();
+    let has_number = suffix.len() > word.len();
+    match word.as_str() {
+        "rc" | "alpha" | "beta" | "dev" | "pre" | "preview" | "snapshot" | "cr" => -1,
+        "a" | "b" | "c" if has_number => -1,
+        _ => 1,
+    }
+}
+
+/// Order of a dotted segment that does not start with a digit, relative to nothing being there.
+fn word_segment_rank(word: &str) -> i8 {
+    if word.starts_with("post") {
+        1
+    } else if matches!(word, "final" | "release" | "ga") {
+        0
+    } else {
+        -1
+    }
+}
+
 fn compare_core_segments(a: &CoreSegment, b: &CoreSegment) -> Ordering {
     match (a.is_numeric, b.is_numeric) {
-        (true, true) => a.num.cmp(&b.num).then_with(|| a.suffix.cmp(&b.suffix)),
+        (true, true) => a
+            .num
+            .cmp(&b.num)
+            .then_with(|| suffix_rank(&a.suffix).cmp(&suffix_rank(&b.suffix)))
+            .then_with(|| compare_prerelease(&a.suffix, &b.suffix)),
+        // A missing segment reads as 0, so compare a word such as `post1` or `RELEASE` with it.
+        (true, false) if a.num == 0 && a.suffix.is_empty() => 0.cmp(&word_segment_rank(&b.suffix)),
+        (false, true) if b.num == 0 && b.suffix.is_empty() => word_segment_rank(&a.suffix).cmp(&0),
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
         (false, false) => a.suffix.cmp(&b.suffix),
@@ -1956,6 +1996,7 @@ fn adv(
         ecosystem: ecosystem.to_string(),
         package: package.to_string(),
         affected_lt: affected_lt.map(str::to_string),
+        affected_lte: None,
         affected_gte: affected_gte.map(str::to_string),
         exact_versions: exact_versions.iter().map(|s| (*s).to_string()).collect(),
         severity,
@@ -2100,47 +2141,56 @@ fn parse_osv_object(val: &Value) -> Vec<VulnAdvisory> {
             })
             .unwrap_or_default();
 
-        let mut emitted_range = false;
         if let Some(ranges) = aff.get("ranges").and_then(Value::as_array) {
             for range in ranges {
+                // GIT ranges hold commit hashes, which would parse as nonsense versions.
+                if range.get("type").and_then(Value::as_str) == Some("GIT") {
+                    continue;
+                }
                 let Some(events) = range.get("events").and_then(Value::as_array) else {
                     continue;
                 };
-                let mut introduced: Option<String> = None;
+                let mut push = |from: &str, lt: Option<&str>, lte: Option<&str>| {
+                    out.push(VulnAdvisory {
+                        id: id.to_string(),
+                        ecosystem: ecosystem.clone(),
+                        package: package.clone(),
+                        affected_lt: lt.map(str::to_string),
+                        affected_lte: lte.map(str::to_string),
+                        affected_gte: Some(from.to_string()),
+                        exact_versions: Vec::new(),
+                        severity,
+                        cvss,
+                        summary: summary.clone(),
+                        fixed_version: lt.map(str::to_string),
+                        references: references.clone(),
+                    });
+                };
+                let mut introduced: Option<&str> = None;
                 for ev in events {
-                    if let Some(intro) = ev.get("introduced").and_then(Value::as_str) {
-                        introduced = if intro == "0" {
-                            None
-                        } else {
-                            Some(intro.to_string())
-                        };
-                    } else if let Some(fixed) = ev.get("fixed").and_then(Value::as_str) {
-                        out.push(VulnAdvisory {
-                            id: id.to_string(),
-                            ecosystem: ecosystem.clone(),
-                            package: package.clone(),
-                            affected_lt: Some(fixed.to_string()),
-                            affected_gte: introduced.clone(),
-                            exact_versions: Vec::new(),
-                            severity,
-                            cvss,
-                            summary: summary.clone(),
-                            fixed_version: Some(fixed.to_string()),
-                            references: references.clone(),
-                        });
-                        emitted_range = true;
-                        introduced = None;
+                    let get = |k: &str| ev.get(k).and_then(Value::as_str);
+                    if let Some(intro) = get("introduced") {
+                        introduced = Some(intro);
+                    } else if let Some(fixed) = get("fixed") {
+                        push(introduced.take().unwrap_or("0"), Some(fixed), None);
+                    } else if let Some(last) = get("last_affected") {
+                        push(introduced.take().unwrap_or("0"), None, Some(last));
                     }
+                }
+                // Introduced and never fixed: every later version is affected.
+                if let Some(from) = introduced {
+                    push(from, None, None);
                 }
             }
         }
 
-        if !exact_versions.is_empty() && !emitted_range {
+        if !exact_versions.is_empty() {
             out.push(VulnAdvisory {
                 id: id.to_string(),
                 ecosystem,
                 package,
                 affected_lt: None,
+                affected_lte: None,
                 affected_gte: None,
                 exact_versions,
                 severity,
@@ -2607,7 +2657,11 @@ impl OfflineVulnDb {
                 .as_deref()
                 .map(|hi| compare_versions(ver, hi) == Ordering::Less)
                 .unwrap_or(true);
-            gte_ok && lt_ok
+            let lte_ok = advisory
+                .affected_lte
+                .as_deref()
+                .is_none_or(|hi| compare_versions(ver, hi) != Ordering::Greater);
+            gte_ok && lt_ok && lte_ok
         } else {
             false
         };
@@ -3834,5 +3888,48 @@ require (
         // Even if env var were set, TLP:RED must return empty immediately without network calls
         let hits = query_osv_online(&comps, "TLP:RED").await;
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn osv_ranges_cover_git_unfixed_and_last_affected() {
+        let affected = |range: &str, ver: &str| {
+            let json = format!(
+                r#"{{"id":"X-1","affected":[{{"package":{{"ecosystem":"npm","name":"p"}},"ranges":[{range}]}}]}}"#
+            );
+            let db = OfflineVulnDb::new(OfflineVulnDb::load_osv_json_str(&json).unwrap());
+            let comp = SbomComponent {
+                name: "p".to_string(),
+                version: ver.to_string(),
+                ecosystem: "npm".to_string(),
+                purl: String::new(),
+                source_path: String::new(),
+                supplier: None,
+            };
+            !db.match_components(&[comp]).is_empty()
+        };
+        let git = r#"{"type":"GIT","events":[{"introduced":"0"},{"fixed":"6879efc2c1596d11a6a6ad296f80063b558d5e0f"}]}"#;
+        assert!(!affected(git, "1.0.0"));
+        let unfixed = r#"{"type":"SEMVER","events":[{"introduced":"1.2.0"}]}"#;
+        assert!(affected(unfixed, "9.0.0") && !affected(unfixed, "1.1.0"));
+        let last = r#"{"type":"SEMVER","events":[{"introduced":"0"},{"last_affected":"1.4.0"}]}"#;
+        assert!(affected(last, "1.4.0") && !affected(last, "1.4.1"));
+    }
+
+    #[test]
+    fn versions_order_prereleases_patches_and_release_words() {
+        use Ordering::{Equal, Greater, Less};
+        for (a, b, want) in [
+            ("2.0rc1", "2.0", Less),
+            ("1.0a1", "1.0", Less),
+            ("1.0.1g", "1.0.1f", Greater),
+            ("1.0.1a", "1.0.1", Greater),
+            ("1.0.post1", "1.0", Greater),
+            ("5.3.0.RELEASE", "5.3.0", Equal),
+            ("1.0.dev1", "1.0", Less),
+            ("2.0rc10", "2.0rc9", Greater),
+        ] {
+            assert_eq!(compare_versions(a, b), want, "{a} vs {b}");
+            assert_eq!(compare_versions(b, a), want.reverse(), "{b} vs {a}");
+        }
     }
 }

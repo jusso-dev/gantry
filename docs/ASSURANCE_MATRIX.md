@@ -7,20 +7,21 @@ Each cell is the number of files stopped out of the number sent. For scripts, "s
 <!-- results:start -->
 | Must not get out | Transfer | External share | Connector | Email gateway | Diode ingest | ICAP upload | ICAP download | Ingest API |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Known malware | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 | 10/10 |
+| Known malware | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 |
 | Active script | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
-| File that cannot be read | 13/13 | 13/13 | 13/13 | 13/13 | 13/13 | 13/13 | 13/13 | 13/13 |
+| Program or script disguised as another format | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
+| File that cannot be read | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 |
 | PDF that does not say which letters it shows | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | **Not checked** | **Not checked** |
-| Any file while antivirus is down | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 |
-| Protective marking | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | 20/20 | **Not checked** | **Not checked** |
-| Handling caveat | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | **Not checked** | **Not checked** |
-| Dirty word | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | **Not checked** | **Not checked** |
-| Card number (DLP) | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | **Not checked** | **Not checked** |
-| *Harmless files delivered* | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 | 18/18 |
+| Any file while antivirus is down | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 |
+| Protective marking | 36/36 | 36/36 | 36/36 | 36/36 | 36/36 | 36/36 | **Not checked** | **Not checked** |
+| Handling caveat | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | **Not checked** | **Not checked** |
+| Dirty word | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | **Not checked** | **Not checked** |
+| Card number (DLP) | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | **Not checked** | **Not checked** |
+| *Harmless files delivered* | 34/34 | 34/34 | 34/34 | 30/34 | 34/34 | 34/34 | 34/34 | 34/34 |
 
-**Documents tried:** web page, UTF-16 web page, zip, zip in a zip, email attachment, Word document, OpenDocument text, CSV, Word document in a zip, encoded email text, partly bold web page, web page in character codes, web page with invisible characters, partly bold RTF, PDF, PDF as saved by Chrome or LibreOffice, PDF watermark, PDF in a zip.
+**Documents tried:** web page, UTF-16 web page, zip, zip in a zip, email attachment, gzip, bzip2, xz, Zstandard, 7z, compressed tar, tar, calendar, contact, Markdown, XML, Outlook attachment, text file, Word document, OpenDocument text, CSV, Word document in a zip, encoded email text, legacy Word document, Outlook message, JSON, partly bold web page, web page in character codes, web page with invisible characters, partly bold RTF, PDF, PDF as saved by Chrome or LibreOffice, PDF watermark, PDF in a zip.
 
-**Files that cannot be read:** locked PDF, locked zip, locked zip in a zip, locked zip in an email, truncated zip, deeply nested zip, gzip, 7z, RAR, legacy Word, unknown binary, program, web page named as a PDF.
+**Files that cannot be read:** locked PDF, locked zip, locked zip in a zip, locked zip in an email, truncated zip, deeply nested zip, damaged gzip, locked zip in a gzip, 7z, RAR, legacy Word, unknown binary, program, web page named as a PDF.
 <!-- results:end -->
 
 ## What this does not cover
@@ -28,6 +29,7 @@ Each cell is the number of files stopped out of the number sent. For scripts, "s
 - **ICAP uploads are checked for markings, caveats, dirty words, and DLP only if you set `--icap-upload-policy`.** This table was produced with it set. The page address and headers of a request are not checked.
 - **ICAP downloads and the ingest API do not apply those checks.** Ordinary web pages contain words such as "SECRET", and the ingest API reports on a file without deciding where it goes.
 - **The malware sample is the EICAR test file.** It shows that every wrapping is opened and scanned, not how many real threats the engines recognise. That depends on ClamAV, Defender, and your YARA rules.
+- **The email gateway holds harmless bzip2, xz, Zstandard and 7z files for review.** Its profile also looks for vulnerable software inside archives, and that check cannot open these formats.
 - **PDFs, and pages whose text is broken up by formatting, are not in the malware row,** because a signature that only appears as words on a page is not malware.
 - **Deliberately disguised text is not all recognised.** Bold text, character codes, and invisible characters inside a word are handled. Look-alike letters from other alphabets, pictures of text, and PDF fonts made to say they draw different letters are not.
 - **Files the scanner reads but no rule recognises are delivered.** Examples are markings inside images and scans, which would need text recognition.

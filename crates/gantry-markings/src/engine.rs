@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
+use vstd::prelude::*;
 
 use crate::config::{
     ClassificationDefinition, Color, CssStyle, GroupDef, LevelDef, RequiredDef, SubgroupDef,
 };
 use crate::error::MarkingsError;
+
+verus! {
 
 /// Minimum allowed classification level numeric value.
 pub const MIN_LVL: i32 = 1;
@@ -23,7 +26,7 @@ pub const INVALID_SHORT_CLASSIFICATION: &str = "INV";
 pub const EMPTY_GROUP: &str = "__EMPTY__";
 
 /// Parsed structured representation of a classification string.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassificationParts {
     /// Effective numeric level.
     pub level: i32,
@@ -36,49 +39,590 @@ pub struct ClassificationParts {
 }
 
 /// Row-level security access control fields for datastore / search index filtering.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessControlParts {
-    #[serde(rename = "__access_lvl__")]
     pub access_lvl: i32,
-    #[serde(rename = "__access_req__")]
     pub access_req: Vec<String>,
-    #[serde(rename = "__access_grp1__")]
     pub access_grp1: Vec<String>,
-    #[serde(rename = "__access_grp2__")]
     pub access_grp2: Vec<String>,
+}
+
+/// A classification level number is valid iff it lies within `[MIN_LVL, MAX_LVL]`.
+pub open spec fn is_valid_level_spec(lvl: i32) -> bool {
+    MIN_LVL <= lvl && lvl <= MAX_LVL
+}
+
+/// Whether a sequence of strings contains an element with character sequence `needle`.
+pub open spec fn seq_contains_str(xs: Seq<String>, needle: Seq<char>) -> bool {
+    exists|i: int| 0 <= i < xs.len() && (#[trigger] xs[i])@ == needle
+}
+
+/// Whether every string in `needles` appears in `haystack` (subset inclusion on string views).
+pub open spec fn all_in_spec(needles: Seq<String>, haystack: Seq<String>) -> bool {
+    forall|i: int| 0 <= i < needles.len() ==> seq_contains_str(haystack, (#[trigger] needles[i])@)
+}
+
+/// Whether at least one string in `needles` appears in `haystack` (non-empty intersection).
+pub open spec fn any_in_spec(needles: Seq<String>, haystack: Seq<String>) -> bool {
+    exists|i: int| 0 <= i < needles.len() && seq_contains_str(haystack, (#[trigger] needles[i])@)
+}
+
+/// Formal specification of user-clearance-to-document access control over parsed parts.
+///
+/// Access is granted iff:
+/// 1. User level is at least target level.
+/// 2. User holds every conjunctive required marking of the target.
+/// 3. Target has no group restriction, or shares at least one group with the user.
+/// 4. Target has no subgroup restriction, or shares at least one subgroup with the user.
+pub open spec fn parts_is_accessible_spec(
+    user: &ClassificationParts,
+    target: &ClassificationParts,
+) -> bool {
+    user.level >= target.level
+        && all_in_spec(target.required@, user.required@)
+        && (target.groups@.len() == 0 || any_in_spec(target.groups@, user.groups@))
+        && (target.subgroups@.len() == 0 || any_in_spec(target.subgroups@, user.subgroups@))
+}
+
+/// Formal specification of document-to-document security lattice dominance (`dom >= sub`).
+///
+/// `dom` dominates `sub` iff:
+/// 1. `dom.level >= sub.level`.
+/// 2. Every conjunctive required marking of `sub` is also required by `dom`.
+/// 3. If `sub` restricts groups, `dom` also restricts groups to a non-empty subset of `sub.groups`.
+/// 4. If `sub` restricts subgroups, `dom` also restricts subgroups to a non-empty subset of `sub.subgroups`.
+pub open spec fn parts_dominates_spec(
+    dom: &ClassificationParts,
+    sub: &ClassificationParts,
+) -> bool {
+    dom.level >= sub.level
+        && all_in_spec(sub.required@, dom.required@)
+        && (sub.groups@.len() == 0
+            || (dom.groups@.len() > 0 && all_in_spec(dom.groups@, sub.groups@)))
+        && (sub.subgroups@.len() == 0
+            || (dom.subgroups@.len() > 0 && all_in_spec(dom.subgroups@, sub.subgroups@)))
+}
+
+/// Formal specification of row-level datastore access control between two `AccessControlParts`.
+pub open spec fn grants_access_to_spec(
+    user: &AccessControlParts,
+    target: &AccessControlParts,
+) -> bool {
+    user.access_lvl >= target.access_lvl
+        && all_in_spec(target.access_req@, user.access_req@)
+        && (seq_contains_str(target.access_grp1@, EMPTY_GROUP@)
+            || any_in_spec(target.access_grp1@, user.access_grp1@))
+        && (seq_contains_str(target.access_grp2@, EMPTY_GROUP@)
+            || any_in_spec(target.access_grp2@, user.access_grp2@))
+}
+
+/// Formal specification of outbound egress restriction under a level threshold.
+///
+/// A classification is blocked from leaving the host whenever its level meets or exceeds
+/// `threshold` (e.g., `TLP:AMBER+STRICT` = 125 under FIRST TLP 2.0 or `PROTECTED` = 120 under
+/// AU PSPF/ISM), OR it carries any conjunctive required caveat, OR any dissemination group.
+pub open spec fn parts_restricted_for_egress_spec(
+    parts: &ClassificationParts,
+    threshold: i32,
+) -> bool {
+    parts.level >= threshold
+        || parts.required@.len() > 0
+        || parts.groups@.len() > 0
+}
+
+/// Proof: sentinel levels `NULL_LVL` and `INVALID_LVL` lie strictly outside the valid level range.
+pub proof fn lemma_level_sentinels_outside_valid_range()
+    ensures
+        !is_valid_level_spec(NULL_LVL),
+        !is_valid_level_spec(INVALID_LVL),
+{
+}
+
+/// Proof: document dominance is reflexive — every classification dominates itself.
+pub proof fn lemma_dominates_reflexive(p: &ClassificationParts)
+    ensures
+        parts_dominates_spec(p, p),
+{
+    assert forall|i: int| 0 <= i < p.required@.len() implies seq_contains_str(
+        p.required@,
+        (#[trigger] p.required@[i])@,
+    ) by {
+        assert(p.required@[i]@ == p.required@[i]@);
+    };
+    assert forall|i: int| 0 <= i < p.groups@.len() implies seq_contains_str(
+        p.groups@,
+        (#[trigger] p.groups@[i])@,
+    ) by {
+        assert(p.groups@[i]@ == p.groups@[i]@);
+    };
+    assert forall|i: int| 0 <= i < p.subgroups@.len() implies seq_contains_str(
+        p.subgroups@,
+        (#[trigger] p.subgroups@[i])@,
+    ) by {
+        assert(p.subgroups@[i]@ == p.subgroups@[i]@);
+    };
+}
+
+/// Proof: document dominance is transitive (`a >= b` and `b >= c` implies `a >= c`).
+pub proof fn lemma_dominates_transitive(
+    a: &ClassificationParts,
+    b: &ClassificationParts,
+    c: &ClassificationParts,
+)
+    requires
+        parts_dominates_spec(a, b),
+        parts_dominates_spec(b, c),
+    ensures
+        parts_dominates_spec(a, c),
+{
+    assert forall|i: int| 0 <= i < c.required@.len() implies seq_contains_str(
+        a.required@,
+        (#[trigger] c.required@[i])@,
+    ) by {
+        let j = choose|j: int|
+            0 <= j < b.required@.len() && (#[trigger] b.required@[j])@ == c.required@[i]@;
+        assert(seq_contains_str(a.required@, b.required@[j]@));
+    };
+    if c.groups@.len() > 0 {
+        assert(b.groups@.len() > 0);
+        assert(a.groups@.len() > 0);
+        assert forall|i: int| 0 <= i < a.groups@.len() implies seq_contains_str(
+            c.groups@,
+            (#[trigger] a.groups@[i])@,
+        ) by {
+            let j = choose|j: int|
+                0 <= j < b.groups@.len() && (#[trigger] b.groups@[j])@ == a.groups@[i]@;
+            assert(seq_contains_str(c.groups@, b.groups@[j]@));
+        };
+    }
+    if c.subgroups@.len() > 0 {
+        assert(b.subgroups@.len() > 0);
+        assert(a.subgroups@.len() > 0);
+        assert forall|i: int| 0 <= i < a.subgroups@.len() implies seq_contains_str(
+            c.subgroups@,
+            (#[trigger] a.subgroups@[i])@,
+        ) by {
+            let j = choose|j: int|
+                0 <= j < b.subgroups@.len() && (#[trigger] b.subgroups@[j])@ == a.subgroups@[i]@;
+            assert(seq_contains_str(c.subgroups@, b.subgroups@[j]@));
+        };
+    }
+}
+
+/// Proof (Bell-LaPadula / cross-domain release soundness):
+/// If document `dom` dominates `sub`, then every user permitted to read `dom` is also permitted to
+/// read `sub`. Consequently, upgrading from `sub` to `dom` never widens access.
+pub proof fn lemma_dominates_implies_access_monotonicity(
+    dom: &ClassificationParts,
+    sub: &ClassificationParts,
+    user: &ClassificationParts,
+)
+    requires
+        parts_dominates_spec(dom, sub),
+        parts_is_accessible_spec(user, dom),
+    ensures
+        parts_is_accessible_spec(user, sub),
+{
+    assert forall|i: int| 0 <= i < sub.required@.len() implies seq_contains_str(
+        user.required@,
+        (#[trigger] sub.required@[i])@,
+    ) by {
+        let j = choose|j: int|
+            0 <= j < dom.required@.len() && (#[trigger] dom.required@[j])@ == sub.required@[i]@;
+        assert(seq_contains_str(user.required@, dom.required@[j]@));
+    };
+    if sub.groups@.len() > 0 {
+        assert(dom.groups@.len() > 0);
+        let d_idx = choose|i: int|
+            0 <= i < dom.groups@.len()
+                && seq_contains_str(user.groups@, (#[trigger] dom.groups@[i])@);
+        assert(seq_contains_str(sub.groups@, dom.groups@[d_idx]@));
+        let s_idx = choose|k: int|
+            0 <= k < sub.groups@.len() && (#[trigger] sub.groups@[k])@ == dom.groups@[d_idx]@;
+        assert(seq_contains_str(user.groups@, sub.groups@[s_idx]@));
+    }
+    if sub.subgroups@.len() > 0 {
+        assert(dom.subgroups@.len() > 0);
+        let d_idx = choose|i: int|
+            0 <= i < dom.subgroups@.len()
+                && seq_contains_str(user.subgroups@, (#[trigger] dom.subgroups@[i])@);
+        assert(seq_contains_str(sub.subgroups@, dom.subgroups@[d_idx]@));
+        let s_idx = choose|k: int|
+            0 <= k < sub.subgroups@.len()
+                && (#[trigger] sub.subgroups@[k])@ == dom.subgroups@[d_idx]@;
+        assert(seq_contains_str(user.subgroups@, sub.subgroups@[s_idx]@));
+    }
+}
+
+/// Proof: row-level `AccessControlParts::grants_access_to` is mathematically equivalent to
+/// `parts_is_accessible` when empty group/subgroup lists are encoded as `[EMPTY_GROUP]` and
+/// real group/subgroup names never equal `EMPTY_GROUP`.
+pub proof fn lemma_access_control_matches_parts(
+    user: &ClassificationParts,
+    target: &ClassificationParts,
+    user_acl: &AccessControlParts,
+    target_acl: &AccessControlParts,
+)
+    requires
+        user_acl.access_lvl == user.level,
+        target_acl.access_lvl == target.level,
+        user_acl.access_req@ == user.required@,
+        target_acl.access_req@ == target.required@,
+        !seq_contains_str(user.groups@, EMPTY_GROUP@),
+        !seq_contains_str(target.groups@, EMPTY_GROUP@),
+        !seq_contains_str(user.subgroups@, EMPTY_GROUP@),
+        !seq_contains_str(target.subgroups@, EMPTY_GROUP@),
+        user.groups@.len() == 0 ==> (user_acl.access_grp1@.len() == 1
+            && user_acl.access_grp1@[0]@ == EMPTY_GROUP@),
+        user.groups@.len() > 0 ==> user_acl.access_grp1@ == user.groups@,
+        target.groups@.len() == 0 ==> (target_acl.access_grp1@.len() == 1
+            && target_acl.access_grp1@[0]@ == EMPTY_GROUP@),
+        target.groups@.len() > 0 ==> target_acl.access_grp1@ == target.groups@,
+        user.subgroups@.len() == 0 ==> (user_acl.access_grp2@.len() == 1
+            && user_acl.access_grp2@[0]@ == EMPTY_GROUP@),
+        user.subgroups@.len() > 0 ==> user_acl.access_grp2@ == user.subgroups@,
+        target.subgroups@.len() == 0 ==> (target_acl.access_grp2@.len() == 1
+            && target_acl.access_grp2@[0]@ == EMPTY_GROUP@),
+        target.subgroups@.len() > 0 ==> target_acl.access_grp2@ == target.subgroups@,
+    ensures
+        grants_access_to_spec(user_acl, target_acl) <==> parts_is_accessible_spec(user, target),
+{
+    if target.groups@.len() == 0 {
+        assert(target_acl.access_grp1@[0]@ == EMPTY_GROUP@);
+        assert(seq_contains_str(target_acl.access_grp1@, EMPTY_GROUP@));
+    } else if user.groups@.len() == 0 {
+        assert(!seq_contains_str(target_acl.access_grp1@, EMPTY_GROUP@));
+        assert(!any_in_spec(target_acl.access_grp1@, user_acl.access_grp1@)) by {
+            if any_in_spec(target_acl.access_grp1@, user_acl.access_grp1@) {
+                let i = choose|i: int|
+                    0 <= i < target_acl.access_grp1@.len()
+                        && seq_contains_str(
+                            user_acl.access_grp1@,
+                            (#[trigger] target_acl.access_grp1@[i])@,
+                        );
+                let j = choose|j: int|
+                    0 <= j < user_acl.access_grp1@.len()
+                        && (#[trigger] user_acl.access_grp1@[j])@ == target_acl.access_grp1@[i]@;
+                assert(j == 0);
+                assert(target.groups@[i]@ == EMPTY_GROUP@);
+                assert(seq_contains_str(target.groups@, EMPTY_GROUP@));
+            }
+        };
+    }
+
+    if target.subgroups@.len() == 0 {
+        assert(target_acl.access_grp2@[0]@ == EMPTY_GROUP@);
+        assert(seq_contains_str(target_acl.access_grp2@, EMPTY_GROUP@));
+    } else if user.subgroups@.len() == 0 {
+        assert(!seq_contains_str(target_acl.access_grp2@, EMPTY_GROUP@));
+        assert(!any_in_spec(target_acl.access_grp2@, user_acl.access_grp2@)) by {
+            if any_in_spec(target_acl.access_grp2@, user_acl.access_grp2@) {
+                let i = choose|i: int|
+                    0 <= i < target_acl.access_grp2@.len()
+                        && seq_contains_str(
+                            user_acl.access_grp2@,
+                            (#[trigger] target_acl.access_grp2@[i])@,
+                        );
+                let j = choose|j: int|
+                    0 <= j < user_acl.access_grp2@.len()
+                        && (#[trigger] user_acl.access_grp2@[j])@ == target_acl.access_grp2@[i]@;
+                assert(j == 0);
+                assert(target.subgroups@[i]@ == EMPTY_GROUP@);
+                assert(seq_contains_str(target.subgroups@, EMPTY_GROUP@));
+            }
+        };
+    }
+}
+
+/// Proof: outbound egress restriction is monotone under document dominance.
+/// If `dom` dominates `sub` and `sub` is blocked from outbound egress at `threshold`,
+/// then `dom` is guaranteed to also be blocked — raising level, adding caveats, or narrowing
+/// dissemination groups can never escape the egress block.
+pub proof fn lemma_egress_block_monotone_under_dominance(
+    dom: &ClassificationParts,
+    sub: &ClassificationParts,
+    threshold: i32,
+)
+    requires
+        parts_dominates_spec(dom, sub),
+        parts_restricted_for_egress_spec(sub, threshold),
+    ensures
+        parts_restricted_for_egress_spec(dom, threshold),
+{
+    if sub.level >= threshold {
+        assert(dom.level >= threshold);
+    } else if sub.required@.len() > 0 {
+        assert(seq_contains_str(dom.required@, sub.required@[0]@));
+        assert(dom.required@.len() > 0);
+    } else {
+        assert(sub.groups@.len() > 0);
+        assert(dom.groups@.len() > 0);
+    }
+}
+
+/// Checks whether a numeric classification level falls in the permitted `[MIN_LVL, MAX_LVL]` range.
+#[allow(clippy::manual_range_contains)]
+pub fn is_valid_level_number(lvl: i32) -> (valid: bool)
+    ensures
+        // Returns true iff lvl is within [MIN_LVL, MAX_LVL].
+        valid == is_valid_level_spec(lvl),
+{
+    lvl >= MIN_LVL && lvl <= MAX_LVL
+}
+
+/// Returns `true` iff `haystack` contains a string equal to `needle`.
+fn slice_contains_str(haystack: &[String], needle: &str) -> (found: bool)
+    ensures
+        // Returns true iff some element of haystack matches needle.
+        found == seq_contains_str(haystack@, needle@),
+{
+    let mut i: usize = 0;
+    while i < haystack.len()
+        invariant
+            // Index stays within bounds of haystack.
+            i <= haystack.len(),
+            // No earlier element matched needle.
+            forall|k: int| 0 <= k < i ==> (#[trigger] haystack@[k])@ != needle@,
+        decreases haystack.len() - i,
+    {
+        if haystack[i].as_str() == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` iff every element in `needles` is present in `haystack`.
+fn slice_all_in(needles: &[String], haystack: &[String]) -> (ok: bool)
+    ensures
+        // Returns true iff every string in needles appears in haystack.
+        ok == all_in_spec(needles@, haystack@),
+{
+    let mut i: usize = 0;
+    while i < needles.len()
+        invariant
+            // Index stays within bounds of needles.
+            i <= needles.len(),
+            // Every needle checked so far is present in haystack.
+            forall|k: int| 0 <= k < i ==> seq_contains_str(haystack@, (#[trigger] needles@[k])@),
+        decreases needles.len() - i,
+    {
+        if !slice_contains_str(haystack, needles[i].as_str()) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Returns `true` iff at least one element in `needles` is present in `haystack`.
+fn slice_any_in(needles: &[String], haystack: &[String]) -> (ok: bool)
+    ensures
+        // Returns true iff needles and haystack share at least one string.
+        ok == any_in_spec(needles@, haystack@),
+{
+    let mut i: usize = 0;
+    while i < needles.len()
+        invariant
+            // Index stays within bounds of needles.
+            i <= needles.len(),
+            // No needle checked so far appeared in haystack.
+            forall|k: int| 0 <= k < i ==> !seq_contains_str(haystack@, (#[trigger] needles@[k])@),
+        decreases needles.len() - i,
+    {
+        if slice_contains_str(haystack, needles[i].as_str()) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Evaluate user-to-document access control over already-parsed `ClassificationParts`.
+pub fn parts_is_accessible(user: &ClassificationParts, target: &ClassificationParts) -> (allowed: bool)
+    ensures
+        // Grants access iff level, conjunctive required markings, and disjunctive group/subgroup rules hold.
+        allowed == parts_is_accessible_spec(user, target),
+{
+    // 1. Hierarchical level check: user.level >= target.level
+    if user.level < target.level {
+        return false;
+    }
+    // 2. Conjunctive required markings: target.required subset of user.required
+    if !slice_all_in(target.required.as_slice(), user.required.as_slice()) {
+        return false;
+    }
+    // 3. Disjunctive groups: target has no group restriction OR shares >= 1 group with user
+    if !target.groups.is_empty()
+        && !slice_any_in(target.groups.as_slice(), user.groups.as_slice())
+    {
+        return false;
+    }
+    // 4. Disjunctive subgroups: target has no subgroup restriction OR shares >= 1 subgroup with user
+    if !target.subgroups.is_empty()
+        && !slice_any_in(target.subgroups.as_slice(), user.subgroups.as_slice())
+    {
+        return false;
+    }
+    true
+}
+
+/// Evaluate true document-to-document lattice dominance (`dom >= sub`) over parsed parts.
+pub fn parts_dominates(dom: &ClassificationParts, sub: &ClassificationParts) -> (dominates: bool)
+    ensures
+        // Returns true iff dom is at least as restrictive as sub across level, required, groups, and subgroups.
+        dominates == parts_dominates_spec(dom, sub),
+{
+    // 1. Hierarchical level dominance: dom.level >= sub.level
+    if dom.level < sub.level {
+        return false;
+    }
+    // 2. Conjunctive required markings: sub.required subset of dom.required
+    if !slice_all_in(sub.required.as_slice(), dom.required.as_slice()) {
+        return false;
+    }
+    // 3. Disjunctive groups: narrower dissemination set dominates broader set
+    if !sub.groups.is_empty()
+        && (dom.groups.is_empty() || !slice_all_in(dom.groups.as_slice(), sub.groups.as_slice()))
+    {
+        return false;
+    }
+    // 4. Disjunctive subgroups: narrower subgroup set dominates broader set
+    if !sub.subgroups.is_empty()
+        && (dom.subgroups.is_empty()
+            || !slice_all_in(dom.subgroups.as_slice(), sub.subgroups.as_slice()))
+    {
+        return false;
+    }
+    true
+}
+
+/// Evaluate whether parsed `ClassificationParts` must be blocked from outbound external egress
+/// at or above `threshold` (or whenever any required caveat or dissemination group is present).
+pub fn parts_restricted_for_egress(parts: &ClassificationParts, threshold: i32) -> (blocked: bool)
+    ensures
+        // Blocks outbound egress iff level >= threshold, or any required caveat or group is present.
+        blocked == parts_restricted_for_egress_spec(parts, threshold),
+{
+    parts.level >= threshold || !parts.required.is_empty() || !parts.groups.is_empty()
 }
 
 impl AccessControlParts {
     /// Evaluate row-level access control directly between a user's `AccessControlParts`
     /// and a target document's `AccessControlParts`.
-    pub fn grants_access_to(&self, target: &AccessControlParts) -> bool {
+    pub fn grants_access_to(&self, target: &AccessControlParts) -> (allowed: bool)
+        ensures
+            // Grants row-level access iff level, required markings, and disjunctive group/subgroup rules hold.
+            allowed == grants_access_to_spec(self, target),
+    {
         if self.access_lvl < target.access_lvl {
             return false;
         }
         // User must hold every required marking of target
-        if !target
-            .access_req
-            .iter()
-            .all(|r| self.access_req.contains(r))
-        {
+        if !slice_all_in(target.access_req.as_slice(), self.access_req.as_slice()) {
             return false;
         }
         // Group 1 (disjunctive): accessible if target has __EMPTY__ or shares at least one group
-        let grp1_ok = target.access_grp1.iter().any(|g| g == EMPTY_GROUP)
-            || target
-                .access_grp1
-                .iter()
-                .any(|g| self.access_grp1.contains(g));
+        let grp1_ok = slice_contains_str(target.access_grp1.as_slice(), EMPTY_GROUP)
+            || slice_any_in(target.access_grp1.as_slice(), self.access_grp1.as_slice());
         if !grp1_ok {
             return false;
         }
         // Group 2 / subgroups (disjunctive)
-        let grp2_ok = target.access_grp2.iter().any(|g| g == EMPTY_GROUP)
-            || target
-                .access_grp2
-                .iter()
-                .any(|g| self.access_grp2.contains(g));
+        let grp2_ok = slice_contains_str(target.access_grp2.as_slice(), EMPTY_GROUP)
+            || slice_any_in(target.access_grp2.as_slice(), self.access_grp2.as_slice());
         grp2_ok
+    }
+}
+
+} // verus!
+
+#[derive(Serialize)]
+struct ClassificationPartsSer<'a> {
+    level: i32,
+    required: &'a [String],
+    groups: &'a [String],
+    subgroups: &'a [String],
+}
+
+#[derive(Deserialize)]
+struct ClassificationPartsDe {
+    level: i32,
+    required: Vec<String>,
+    groups: Vec<String>,
+    subgroups: Vec<String>,
+}
+
+impl Serialize for ClassificationParts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ClassificationPartsSer {
+            level: self.level,
+            required: &self.required,
+            groups: &self.groups,
+            subgroups: &self.subgroups,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClassificationParts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = ClassificationPartsDe::deserialize(deserializer)?;
+        Ok(Self {
+            level: wire.level,
+            required: wire.required,
+            groups: wire.groups,
+            subgroups: wire.subgroups,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct AccessControlPartsSer<'a> {
+    #[serde(rename = "__access_lvl__")]
+    access_lvl: i32,
+    #[serde(rename = "__access_req__")]
+    access_req: &'a [String],
+    #[serde(rename = "__access_grp1__")]
+    access_grp1: &'a [String],
+    #[serde(rename = "__access_grp2__")]
+    access_grp2: &'a [String],
+}
+
+#[derive(Deserialize)]
+struct AccessControlPartsDe {
+    #[serde(rename = "__access_lvl__")]
+    access_lvl: i32,
+    #[serde(rename = "__access_req__")]
+    access_req: Vec<String>,
+    #[serde(rename = "__access_grp1__")]
+    access_grp1: Vec<String>,
+    #[serde(rename = "__access_grp2__")]
+    access_grp2: Vec<String>,
+}
+
+impl Serialize for AccessControlParts {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        AccessControlPartsSer {
+            access_lvl: self.access_lvl,
+            access_req: &self.access_req,
+            access_grp1: &self.access_grp1,
+            access_grp2: &self.access_grp2,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for AccessControlParts {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = AccessControlPartsDe::deserialize(deserializer)?;
+        Ok(Self {
+            access_lvl: wire.access_lvl,
+            access_req: wire.access_req,
+            access_grp1: wire.access_grp1,
+            access_grp2: wire.access_grp2,
+        })
     }
 }
 
@@ -141,7 +685,7 @@ impl ClassificationEngine {
         let mut level_lookup = HashMap::new();
 
         for lvl in &mut def.levels {
-            if lvl.lvl < MIN_LVL || lvl.lvl > MAX_LVL {
+            if !is_valid_level_number(lvl.lvl) {
                 return Err(MarkingsError::InvalidDefinition(format!(
                     "level {} ({}) must be in {}..={}",
                     lvl.name, lvl.lvl, MIN_LVL, MAX_LVL
@@ -479,25 +1023,7 @@ impl ClassificationEngine {
         let user = self.parse_parts_inner(user_c, true)?;
         let target = self.parse_parts_inner(target_c, false)?;
 
-        // 1. Hierarchical level check: user.level >= target.level
-        if user.level < target.level {
-            return Ok(false);
-        }
-        // 2. Conjunctive required markings: target.required subset of user.required
-        if !target.required.iter().all(|r| user.required.contains(r)) {
-            return Ok(false);
-        }
-        // 3. Disjunctive groups: target has no group restriction OR shares >= 1 group with user
-        if !target.groups.is_empty() && !target.groups.iter().any(|g| user.groups.contains(g)) {
-            return Ok(false);
-        }
-        // 4. Disjunctive subgroups: target has no subgroup restriction OR shares >= 1 subgroup with user
-        if !target.subgroups.is_empty()
-            && !target.subgroups.iter().any(|s| user.subgroups.contains(s))
-        {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(parts_is_accessible(&user, &target))
     }
 
     /// Enforce true document-to-document lattice dominance (`dominant >= subordinate`).
@@ -514,28 +1040,7 @@ impl ClassificationEngine {
         let dom = self.parse_parts_inner(dominant, false)?;
         let sub = self.parse_parts_inner(subordinate, false)?;
 
-        // 1. Hierarchical level dominance: dom.level >= sub.level
-        if dom.level < sub.level {
-            return Ok(false);
-        }
-        // 2. Conjunctive required markings: sub.required subset of dom.required
-        if !sub.required.iter().all(|r| dom.required.contains(r)) {
-            return Ok(false);
-        }
-        // 3. Disjunctive groups: narrower dissemination set dominates broader set
-        if !sub.groups.is_empty()
-            && (dom.groups.is_empty() || !dom.groups.iter().all(|g| sub.groups.contains(g)))
-        {
-            return Ok(false);
-        }
-        // 4. Disjunctive subgroups: narrower subgroup set dominates broader set
-        if !sub.subgroups.is_empty()
-            && (dom.subgroups.is_empty()
-                || !dom.subgroups.iter().all(|s| sub.subgroups.contains(s)))
-        {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(parts_dominates(&dom, &sub))
     }
 
     /// Compute the least restrictive (minimum) classification covering both `c1` and `c2` (long format).
@@ -1799,4 +2304,214 @@ restricted: TLP:RED
         assert!(engine.document_dominates("BOGUS", "TLP:CLEAR").is_err());
         assert!(engine.document_dominates("TLP:RED", "BOGUS").is_err());
     }
+}
+
+#[cfg(test)]
+mod spots {
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    /// pdd_spot: level 100 (TLP:CLEAR) is a valid classification level.
+    #[test]
+    fn spot_valid_level_100() {
+        let ok = is_valid_level_number(100);
+        runtime_assert(ok);
+    }
+
+    /// pdd_spot: sentinel levels NULL_LVL (0) and INVALID_LVL (10_001) are rejected.
+    #[test]
+    fn spot_invalid_sentinel_levels() {
+        let null_ok = is_valid_level_number(NULL_LVL);
+        let inv_ok = is_valid_level_number(INVALID_LVL);
+        runtime_assert(!null_ok && !inv_ok);
+    }
+
+    /// pdd_refute: NULL_LVL (0) cannot be accepted as a valid classification level.
+    #[cfg(pdd_refute = "null_level_accepted")]
+    #[test]
+    fn refute_null_level_accepted() {
+        let ok = is_valid_level_number(NULL_LVL);
+        runtime_assert(ok);
+    }
+
+    /// pdd_spot: higher-level user with required caveat can read an unrestricted-group document.
+    #[test]
+    fn spot_parts_accessible_higher_level() {
+        let user = ClassificationParts {
+            level: 130,
+            required: vec!["CMR".to_owned()],
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let target = ClassificationParts {
+            level: 110,
+            required: vec!["CMR".to_owned()],
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let allowed = parts_is_accessible(&user, &target);
+        runtime_assert(allowed);
+    }
+
+    /// pdd_spot: lower-level user is denied access to a higher-level document.
+    #[test]
+    fn spot_parts_denied_lower_level() {
+        let user = ClassificationParts {
+            level: 100,
+            required: Vec::new(),
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let target = ClassificationParts {
+            level: 130,
+            required: Vec::new(),
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let allowed = parts_is_accessible(&user, &target);
+        runtime_assert(!allowed);
+    }
+
+    /// pdd_refute: a lower-level user must never be granted access to a higher-level document.
+    #[cfg(pdd_refute = "lower_level_granted_access")]
+    #[test]
+    fn refute_lower_level_granted_access() {
+        let user = ClassificationParts {
+            level: 100,
+            required: Vec::new(),
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let target = ClassificationParts {
+            level: 130,
+            required: Vec::new(),
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let allowed = parts_is_accessible(&user, &target);
+        runtime_assert(allowed);
+    }
+
+    /// pdd_spot: narrower disjunctive group set dominates broader group set at equal level.
+    #[test]
+    fn spot_dominates_narrower_group() {
+        let dom = ClassificationParts {
+            level: 120,
+            required: Vec::new(),
+            groups: vec!["ALP".to_owned()],
+            subgroups: Vec::new(),
+        };
+        let sub = ClassificationParts {
+            level: 120,
+            required: Vec::new(),
+            groups: vec!["ALP".to_owned(), "BRV".to_owned()],
+            subgroups: Vec::new(),
+        };
+        let ok = parts_dominates(&dom, &sub);
+        runtime_assert(ok);
+    }
+
+    /// pdd_refute: unrestricted group document cannot dominate a group-restricted document.
+    #[cfg(pdd_refute = "unrestricted_dominates_restricted")]
+    #[test]
+    fn refute_unrestricted_dominates_restricted() {
+        let dom = ClassificationParts {
+            level: 130,
+            required: Vec::new(),
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let sub = ClassificationParts {
+            level: 120,
+            required: Vec::new(),
+            groups: vec!["ALP".to_owned()],
+            subgroups: Vec::new(),
+        };
+        let ok = parts_dominates(&dom, &sub);
+        runtime_assert(ok);
+    }
+
+    /// pdd_spot: row-level AccessControlParts grants access when target uses EMPTY_GROUP sentinel.
+    #[test]
+    fn spot_acl_grants_with_empty_sentinel() {
+        let user = AccessControlParts {
+            access_lvl: 130,
+            access_req: Vec::new(),
+            access_grp1: vec![EMPTY_GROUP.to_owned()],
+            access_grp2: vec![EMPTY_GROUP.to_owned()],
+        };
+        let target = AccessControlParts {
+            access_lvl: 100,
+            access_req: Vec::new(),
+            access_grp1: vec![EMPTY_GROUP.to_owned()],
+            access_grp2: vec![EMPTY_GROUP.to_owned()],
+        };
+        let allowed = user.grants_access_to(&target);
+        runtime_assert(allowed);
+    }
+
+    /// pdd_refute: row-level AccessControlParts must not grant access when user level is too low.
+    #[cfg(pdd_refute = "acl_grants_below_level")]
+    #[test]
+    fn refute_acl_grants_below_level() {
+        let user = AccessControlParts {
+            access_lvl: 100,
+            access_req: Vec::new(),
+            access_grp1: vec![EMPTY_GROUP.to_owned()],
+            access_grp2: vec![EMPTY_GROUP.to_owned()],
+        };
+        let target = AccessControlParts {
+            access_lvl: 130,
+            access_req: Vec::new(),
+            access_grp1: vec![EMPTY_GROUP.to_owned()],
+            access_grp2: vec![EMPTY_GROUP.to_owned()],
+        };
+        let allowed = user.grants_access_to(&target);
+        runtime_assert(allowed);
+    }
+
+    /// pdd_spot: TLP:AMBER+STRICT (125) and caveat-bearing markings are blocked for outbound egress.
+    #[test]
+    fn spot_egress_blocks_threshold_and_caveat() {
+        let amber_strict = ClassificationParts {
+            level: 125,
+            required: Vec::new(),
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let clear_with_caveat = ClassificationParts {
+            level: 100,
+            required: vec!["CABINET".to_owned()],
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let plain_clear = ClassificationParts {
+            level: 100,
+            required: Vec::new(),
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let b1 = parts_restricted_for_egress(&amber_strict, 125);
+        let b2 = parts_restricted_for_egress(&clear_with_caveat, 125);
+        let b3 = parts_restricted_for_egress(&plain_clear, 125);
+        runtime_assert(b1 && b2 && !b3);
+    }
+
+    /// pdd_refute: TLP:RED (130) must never be allowed for outbound egress at threshold 125.
+    #[cfg(pdd_refute = "tlp_red_allowed_egress")]
+    #[test]
+    fn refute_tlp_red_allowed_egress() {
+        let red = ClassificationParts {
+            level: 130,
+            required: Vec::new(),
+            groups: Vec::new(),
+            subgroups: Vec::new(),
+        };
+        let blocked = parts_restricted_for_egress(&red, 125);
+        runtime_assert(!blocked);
+    }
+
+    } // verus!
 }

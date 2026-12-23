@@ -1,17 +1,23 @@
 mod archive;
+mod archive_ext;
+mod calendar_text;
 mod csv_rtf;
 mod email;
+mod epub;
+pub mod file_name;
 mod html_svg;
 mod image;
 mod odf;
+mod ole2;
 mod ooxml;
 mod pdf;
 pub mod watermark;
+mod xml_json;
 
 pub(crate) use email::looks_like_eml;
 pub use email::{
-    decode_encoded_words, extract_mime_parts, replace_mime_parts, MimePart, MimePartKind,
-    MimeReplacement,
+    collect_mime_leaves, decode_encoded_words, extract_mime_parts, replace_mime_leaves,
+    LeafReplacement, MimeLeaf, MimePart, MimePartKind,
 };
 pub use watermark::{apply_image_watermark, apply_pdf_watermark};
 
@@ -530,12 +536,104 @@ pub(crate) fn default_mime_for_type(file_type: &str, filename: &str) -> String {
         return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             .to_string();
     }
+    if lower_name.ends_with(".dotx") || lower_name.ends_with(".dotm") {
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
+            .to_string();
+    }
     if lower_name.ends_with(".xlsx") || lower_name.ends_with(".xlsm") {
         return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".to_string();
+    }
+    if lower_name.ends_with(".xltx") || lower_name.ends_with(".xltm") {
+        return "application/vnd.openxmlformats-officedocument.spreadsheetml.template".to_string();
     }
     if lower_name.ends_with(".pptx") || lower_name.ends_with(".pptm") {
         return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             .to_string();
+    }
+    if lower_name.ends_with(".potx") || lower_name.ends_with(".potm") {
+        return "application/vnd.openxmlformats-officedocument.presentationml.template".to_string();
+    }
+    if lower_name.ends_with(".ppsx") || lower_name.ends_with(".ppsm") {
+        return "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+            .to_string();
+    }
+    if lower_name.ends_with(".vsdx")
+        || lower_name.ends_with(".vsdm")
+        || file_type == "document/office/visio"
+    {
+        return "application/vnd.ms-visio.drawing.main+xml".to_string();
+    }
+    if lower_name.ends_with(".vstx") || lower_name.ends_with(".vstm") {
+        return "application/vnd.ms-visio.template.main+xml".to_string();
+    }
+    if lower_name.ends_with(".vssx") || lower_name.ends_with(".vssm") {
+        return "application/vnd.ms-visio.stencil.main+xml".to_string();
+    }
+    if lower_name.ends_with(".epub") || file_type == "document/epub" {
+        return "application/epub+zip".to_string();
+    }
+    if lower_name.ends_with(".msg") || file_type == "document/email/msg" {
+        return "application/vnd.ms-outlook".to_string();
+    }
+    if lower_name.ends_with(".doc") {
+        return "application/msword".to_string();
+    }
+    if lower_name.ends_with(".xls") {
+        return "application/vnd.ms-excel".to_string();
+    }
+    if lower_name.ends_with(".ppt") {
+        return "application/vnd.ms-powerpoint".to_string();
+    }
+    if lower_name.ends_with(".ics") || lower_name.ends_with(".ical") || file_type == "text/calendar"
+    {
+        return "text/calendar".to_string();
+    }
+    if lower_name.ends_with(".vcf") || lower_name.ends_with(".vcard") || file_type == "text/vcard" {
+        return "text/vcard".to_string();
+    }
+    if lower_name.ends_with(".md")
+        || lower_name.ends_with(".markdown")
+        || file_type == "text/markdown"
+    {
+        return "text/markdown".to_string();
+    }
+    if lower_name.ends_with(".txt") || lower_name.ends_with(".log") || file_type == "text/plain" {
+        return "text/plain".to_string();
+    }
+    if lower_name.ends_with(".ico") || file_type == "image/icon" || file_type == "image/x-icon" {
+        return "image/x-icon".to_string();
+    }
+    if lower_name.ends_with(".qoi") || file_type == "image/qoi" {
+        return "image/qoi".to_string();
+    }
+    if lower_name.ends_with(".pnm")
+        || lower_name.ends_with(".pbm")
+        || lower_name.ends_with(".pgm")
+        || lower_name.ends_with(".ppm")
+        || lower_name.ends_with(".pam")
+        || file_type == "image/pnm"
+    {
+        return "image/x-portable-anymap".to_string();
+    }
+    if lower_name.ends_with(".tga") || file_type == "image/tga" || file_type == "image/x-tga" {
+        return "image/x-tga".to_string();
+    }
+    if lower_name.ends_with(".7z") || file_type == "archive/7-zip" {
+        return "application/x-7z-compressed".to_string();
+    }
+    if lower_name.ends_with(".bz2")
+        || lower_name.ends_with(".tbz2")
+        || lower_name.ends_with(".tbz")
+        || file_type == "archive/bzip2"
+    {
+        return "application/x-bzip2".to_string();
+    }
+    if lower_name.ends_with(".xz") || lower_name.ends_with(".txz") || file_type == "archive/xz" {
+        return "application/x-xz".to_string();
+    }
+    if lower_name.ends_with(".zst") || lower_name.ends_with(".tzst") || file_type == "archive/zstd"
+    {
+        return "application/zstd".to_string();
     }
     if lower_name.ends_with(".pdf") || file_type == "document/pdf" {
         return "application/pdf".to_string();
@@ -561,8 +659,28 @@ pub(crate) fn default_mime_for_type(file_type: &str, filename: &str) -> String {
     if lower_name.ends_with(".webp") || file_type == "image/webp" {
         return "image/webp".to_string();
     }
+    if lower_name.ends_with(".tif") || lower_name.ends_with(".tiff") || file_type == "image/tiff" {
+        return "image/tiff".to_string();
+    }
+    if lower_name.ends_with(".xml")
+        || matches!(file_type, "text/xml" | "application/xml" | "code/xml")
+    {
+        return "application/xml".to_string();
+    }
+    if lower_name.ends_with(".json") || matches!(file_type, "text/json" | "application/json") {
+        return "application/json".to_string();
+    }
     if lower_name.ends_with(".zip") || file_type == "archive/zip" {
         return "application/zip".to_string();
+    }
+    if lower_name.ends_with(".tar.gz")
+        || lower_name.ends_with(".tgz")
+        || file_type == "archive/gzip"
+    {
+        return "application/gzip".to_string();
+    }
+    if lower_name.ends_with(".tar") || file_type == "archive/tar" {
+        return "application/x-tar".to_string();
     }
     if lower_name.ends_with(".eml") || file_type == "document/email" {
         return "message/rfc822".to_string();
@@ -665,27 +783,7 @@ pub(crate) fn canonicalize_zip_rel_path(raw: &str) -> String {
 /// Permits a single trailing `/` on standard ZIP directory entries (e.g. `word/`), while
 /// rejecting double slashes (`word//`) and backslash directory separators (`word\`).
 pub(crate) fn is_zip_slip_path(name: &str) -> bool {
-    if name.is_empty()
-        || name.starts_with('/')
-        || name.starts_with('\\')
-        || name.bytes().any(|b| b < 0x20 || b == 0x7F)
-        || name.contains(":\\")
-        || name.contains(":/")
-    {
-        return true;
-    }
-    let check_path = name.strip_suffix('/').unwrap_or(name);
-    if check_path.is_empty() {
-        return true;
-    }
-    check_path.split(['/', '\\']).any(|seg| {
-        seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || (seg.len() >= 2
-                && seg.as_bytes()[0].is_ascii_alphabetic()
-                && seg.as_bytes()[1] == b':')
-    })
+    gantry_models::is_zip_slip_path_bytes(name.as_bytes())
 }
 
 fn matches_any_ext(lower_name: &str, exts: &[&str]) -> bool {
@@ -716,8 +814,10 @@ fn is_active_non_image_ext(lower_name: &str) -> bool {
         &[
             ".pdf", ".html", ".htm", ".svg", ".svgz", ".xhtml", ".xml", ".rtf", ".eml", ".csv",
             ".tsv", ".zip", ".apk", ".jar", ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm",
-            ".dotx", ".dotm", ".xltx", ".xltm", ".ppsx", ".ppsm", ".odt", ".ods", ".odp", ".ott",
-            ".ots", ".otp",
+            ".dotx", ".dotm", ".xltx", ".xltm", ".potx", ".potm", ".ppsx", ".ppsm", ".vsdx",
+            ".vsdm", ".vstx", ".vstm", ".vssx", ".vssm", ".epub", ".odt", ".ods", ".odp", ".ott",
+            ".ots", ".otp", ".doc", ".xls", ".ppt", ".msg", ".7z", ".bz2", ".xz", ".zst", ".ics",
+            ".vcf",
         ],
     )
 }
@@ -734,7 +834,10 @@ fn is_active_non_zip_ext(lower_name: &str) -> bool {
 fn is_raster_image_ext(lower_name: &str) -> bool {
     matches_any_ext(
         lower_name,
-        &[".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"],
+        &[
+            ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico", ".qoi",
+            ".pnm", ".pbm", ".pgm", ".ppm", ".pam", ".tga",
+        ],
     )
 }
 
@@ -793,6 +896,7 @@ fn reject_polyglot(
 enum ZipKindProbe {
     Ooxml,
     Odf,
+    Epub,
     GenericArchive,
     TooManyEntries(usize),
     Invalid,
@@ -822,11 +926,13 @@ fn probe_zip_container_kind(bytes: &[u8], max_entries: usize) -> ZipKindProbe {
     if let Some(idx) = mimetype_index {
         if let Ok(mut entry) = archive.by_index(idx) {
             let mut buf = Vec::new();
-            if entry.by_ref().take(257).read_to_end(&mut buf).is_ok()
-                && buf.len() <= 256
-                && buf.starts_with(b"application/vnd.oasis.opendocument.")
-            {
-                return ZipKindProbe::Odf;
+            if entry.by_ref().take(257).read_to_end(&mut buf).is_ok() && buf.len() <= 256 {
+                if buf.starts_with(b"application/vnd.oasis.opendocument.") {
+                    return ZipKindProbe::Odf;
+                }
+                if buf.starts_with(b"application/epub+zip") {
+                    return ZipKindProbe::Epub;
+                }
             }
         }
     }
@@ -886,8 +992,70 @@ pub(crate) fn protect_bytes_with_depth(
     )
 }
 
+/// Clean a file, then refuse to release it if the engine that cleaned it does not suit its name.
+///
+/// Every file, attachment and archive member passes through here, so this holds however an engine
+/// was chosen below.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn protect_bytes_with_budget(
+    bytes: &[u8],
+    file_type: &str,
+    filename: &str,
+    policy: &CdrPolicy,
+    depth: u32,
+    nested_archives: &mut usize,
+    shared_uncompressed: &mut u64,
+    started: Instant,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    let (report, out) = clean_with_matching_engine(
+        bytes,
+        file_type,
+        filename,
+        policy,
+        depth,
+        nested_archives,
+        shared_uncompressed,
+        started,
+    );
+    let released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
+    let suits = |name: &str| file_name::engine_suits_name(&report.engine, &report.mime, name);
+    // Removing part of a page or table can join up the rest into the start of a PDF.
+    let became_pdf = matches!(report.engine.as_str(), "html-svg-cdr" | "csv-cdr")
+        && out
+            .as_deref()
+            .is_some_and(|out| pdf::find_pdf_header(out).is_some());
+    if !released || (!became_pdf && suits(filename) && suits(&report.sanitized_filename)) {
+        return (report, out);
+    }
+    if became_pdf {
+        return reject_polyglot(
+            bytes,
+            file_type,
+            filename,
+            &sanitize_filename_component(filename),
+            &report.original_sha256,
+            policy,
+            started,
+            "Rejected cross-format polyglot: the cleaned content could also be read as a PDF",
+        );
+    }
+    reject_polyglot(
+        bytes,
+        file_type,
+        filename,
+        &sanitize_filename_component(filename),
+        &report.original_sha256,
+        policy,
+        started,
+        &format!(
+            "Rejected mismatched file name: the content was cleaned by {}, but a file with this name opens as something else",
+            report.engine
+        ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_with_matching_engine(
     bytes: &[u8],
     file_type: &str,
     filename: &str,
@@ -902,6 +1070,27 @@ pub(crate) fn protect_bytes_with_budget(
     let original_sha256 = sha256_hex(bytes);
 
     // Per-file resource limit guards
+    // An empty archive member or attachment (`__init__.py`, `.gitkeep`) holds nothing to disarm.
+    if bytes.is_empty() && depth > 0 {
+        let report = ReportCollector::new().into_report(
+            CdrOutcome::Clean,
+            policy,
+            "empty-file",
+            file_type,
+            filename,
+            safe_name,
+            default_mime_for_type(file_type, filename),
+            0,
+            0,
+            &original_sha256,
+            original_sha256.clone(),
+            "empty input",
+            started,
+            Vec::new(),
+            None,
+        );
+        return (report, Some(Vec::new()));
+    }
     if bytes.is_empty() {
         let mut collector = ReportCollector::new();
         collector.record_issue(
@@ -1012,16 +1201,17 @@ pub(crate) fn protect_bytes_with_budget(
         &lower_name,
         &[
             ".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".dotx", ".dotm", ".xltx",
-            ".xltm", ".ppsx", ".ppsm",
+            ".xltm", ".potx", ".potm", ".ppsx", ".ppsm", ".vsdx", ".vsdm", ".vstx", ".vstm",
+            ".vssx", ".vssm",
         ],
     );
     let ext_is_odf = matches_any_ext(
         &lower_name,
         &[".odt", ".ods", ".odp", ".ott", ".ots", ".otp"],
     );
+    let ext_is_epub = lower_name.ends_with(".epub") || file_type == "document/epub";
     let ext_is_zip = matches_any_ext(&lower_name, &[".zip", ".apk", ".jar"]);
-    let is_ole2_magic =
-        bytes.len() >= 8 && bytes[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    let is_ole2_magic = ole2::is_ole2_bytes(bytes);
     let ft_is_ooxml = file_type.starts_with("document/office/")
         && !matches!(
             file_type,
@@ -1040,9 +1230,29 @@ pub(crate) fn protect_bytes_with_budget(
         );
     let ft_is_zip = matches!(file_type, "archive/zip" | "archive/apk" | "archive/jar");
     let has_zip_sig = looks_like_zip(bytes);
+
+    // Handle OLE2/CFB compound documents (legacy .doc/.xls/.ppt, Outlook .msg, and MS-OFFCRYPTO
+    // encrypted .docx/.xlsx/.pptx) BEFORE ZIP/OOXML extension dispatch so encrypted OOXML files
+    // wrapped in OLE2 fail closed with PasswordProtectedDocument (15).
+    if is_ole2_magic && !has_zip_sig {
+        return ole2::protect_ole2_with_budget(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            depth,
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+    }
+
     let is_zip_candidate = has_zip_sig
         || ext_is_ooxml
         || ext_is_odf
+        || ext_is_epub
         || ext_is_zip
         || ft_is_ooxml
         || ft_is_odf
@@ -1096,6 +1306,18 @@ pub(crate) fn protect_bytes_with_budget(
             }
             ZipKindProbe::Odf => {
                 return odf::protect_odf_with_budget(
+                    bytes,
+                    file_type,
+                    filename,
+                    &safe_name,
+                    &original_sha256,
+                    policy,
+                    shared_uncompressed,
+                    started,
+                );
+            }
+            ZipKindProbe::Epub => {
+                return epub::protect_epub_with_budget(
                     bytes,
                     file_type,
                     filename,
@@ -1169,6 +1391,18 @@ pub(crate) fn protect_bytes_with_budget(
                         started,
                     );
                 }
+                if ext_is_epub {
+                    return epub::protect_epub_with_budget(
+                        bytes,
+                        file_type,
+                        filename,
+                        &safe_name,
+                        &original_sha256,
+                        policy,
+                        shared_uncompressed,
+                        started,
+                    );
+                }
                 return archive::protect_archive(
                     bytes,
                     file_type,
@@ -1185,7 +1419,96 @@ pub(crate) fn protect_bytes_with_budget(
         }
     }
 
-    if let Some((img_fmt, det_method)) = image::detect_image_format(bytes, file_type) {
+    if archive_ext::is_7z_bytes(bytes, file_type, &lower_name) {
+        if is_active_non_zip_ext(&lower_name) || is_raster_image_ext(&lower_name) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: 7z archive signature with conflicting non-archive extension",
+            );
+        }
+        return archive_ext::protect_7z_archive(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            depth,
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+    }
+
+    if let Some(is_gzipped) = archive::detect_tar_archive_kind(bytes, file_type, &lower_name) {
+        if is_active_non_zip_ext(&lower_name) || is_raster_image_ext(&lower_name) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: TAR/GZIP archive signature with conflicting non-archive filename extension",
+            );
+        }
+        return archive::protect_tar_archive(
+            bytes,
+            is_gzipped,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            depth,
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+    }
+
+    if let Some(codec) = archive_ext::detect_stream_codec(bytes, file_type, &lower_name) {
+        if is_active_non_zip_ext(&lower_name) || is_raster_image_ext(&lower_name) {
+            return reject_polyglot(
+                bytes,
+                file_type,
+                filename,
+                &safe_name,
+                &original_sha256,
+                policy,
+                started,
+                "Rejected cross-format polyglot: compressed archive signature with conflicting non-archive filename extension",
+            );
+        }
+        return archive_ext::protect_compressed_stream(
+            bytes,
+            codec,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            depth,
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+    }
+
+    let img_ft_hint =
+        if lower_name.ends_with(".tga") && (file_type.is_empty() || file_type == "unknown") {
+            "image/tga"
+        } else {
+            file_type
+        };
+    if let Some((img_fmt, det_method)) = image::detect_image_format(bytes, img_ft_hint) {
         let conflicting_ft = matches!(
             file_type,
             "document/pdf"
@@ -1277,9 +1600,31 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    if csv_rtf::looks_like_rtf(bytes)
-        || matches!(file_type, "document/rtf" | "document/office/rtf")
-        || lower_name.ends_with(".rtf")
+    // A file named `.csv` opens in a spreadsheet whatever its first bytes are, so its cells must
+    // always be checked for formulas.
+    let is_csv_by_name = is_explicit_csv_or_tsv(file_type, &lower_name);
+    if is_csv_by_name && csv_rtf::looks_like_rtf(bytes) {
+        return reject_polyglot(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+            "Rejected cross-format polyglot: explicit CSV/TSV input starts with an RTF header",
+        );
+    }
+
+    // From here on the formats are text, so one file can pass for several of them. The name decides
+    // which engine may take it: content that starts like an email is still a web page in `a.html`.
+    let suits_name =
+        |engine: &str, mime: &str| file_name::engine_suits_name(engine, mime, filename);
+
+    if suits_name("rtf-cdr", "")
+        && (csv_rtf::looks_like_rtf(bytes)
+            || matches!(file_type, "document/rtf" | "document/office/rtf")
+            || lower_name.ends_with(".rtf"))
     {
         return csv_rtf::protect_rtf(
             bytes,
@@ -1292,7 +1637,41 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    if email::looks_like_eml(bytes) || file_type == "document/email" || lower_name.ends_with(".eml")
+    if !is_csv_by_name
+        && suits_name("ics-cdr", "")
+        && calendar_text::looks_like_ics(bytes, file_type, &lower_name)
+    {
+        return calendar_text::protect_ics(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
+    if !is_csv_by_name
+        && suits_name("vcf-cdr", "")
+        && calendar_text::looks_like_vcf(bytes, file_type, &lower_name)
+    {
+        return calendar_text::protect_vcf(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
+    if !is_csv_by_name
+        && suits_name("email-cdr", "")
+        && (email::looks_like_eml(bytes)
+            || file_type == "document/email"
+            || lower_name.ends_with(".eml"))
     {
         return email::protect_eml(
             bytes,
@@ -1309,7 +1688,7 @@ pub(crate) fn protect_bytes_with_budget(
 
     // Check explicit CSV/TSV types BEFORE loose HTML/SVG content heuristics so an attacker
     // cannot bypass CSV formula neutralization by embedding `<html>` or `<svg>` inside a cell.
-    if is_explicit_csv_or_tsv(file_type, &lower_name) {
+    if is_csv_by_name {
         if html_svg::looks_like_html(bytes) || html_svg::looks_like_svg(bytes) {
             return reject_polyglot(
                 bytes,
@@ -1335,9 +1714,35 @@ pub(crate) fn protect_bytes_with_budget(
         }
     }
 
+    // Markdown may contain HTML, but the HTML engine does not know Markdown link syntax.
+    let is_markdown = file_type == "text/markdown"
+        || lower_name.ends_with(".md")
+        || lower_name.ends_with(".markdown");
+    if is_markdown && suits_name("text-cdr", "") && std::str::from_utf8(bytes).is_ok() {
+        return calendar_text::protect_plain_text(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
+    // SVG is cleaned as XML, which keeps text that an HTML parser would run. A web page that merely
+    // contains an `<svg>` element must therefore be cleaned as HTML.
+    let is_web_page = file_name::opens_as_web_page(filename)
+        || (file_type == "code/html" && !file_name::opens_as_svg(filename));
     let is_svg_content = html_svg::looks_like_svg(bytes);
-    let is_svg =
-        file_type.starts_with("image/svg") || lower_name.ends_with(".svg") || is_svg_content;
+    // Without a name that says so, only a file that starts as SVG is treated as SVG: a browser that
+    // has to guess would show anything else as a web page.
+    let says_svg = file_name::opens_as_svg(filename) || lower_name.ends_with(".xml");
+    let is_svg = !is_web_page
+        && suits_name("html-svg-cdr", "image/svg+xml")
+        && (file_name::opens_as_svg(filename)
+            || (file_type.starts_with("image/svg") || is_svg_content)
+                && (says_svg || html_svg::starts_as_svg(bytes)));
 
     if is_svg {
         let det_method = if is_svg_content {
@@ -1358,11 +1763,11 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    let is_html_content = html_svg::looks_like_html(bytes);
-    let is_html = file_type == "code/html"
-        || lower_name.ends_with(".html")
-        || lower_name.ends_with(".htm")
-        || is_html_content;
+    let is_explicit_xml = lower_name.ends_with(".xml")
+        || (matches!(file_type, "text/xml" | "application/xml" | "code/xml")
+            && xml_json::looks_like_xml(bytes));
+    let is_html_content = !is_explicit_xml && (is_svg_content || html_svg::looks_like_html(bytes));
+    let is_html = suits_name("html-svg-cdr", "text/html") && (is_web_page || is_html_content);
 
     if is_html {
         let det_method = if is_html_content {
@@ -1383,8 +1788,48 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
+    if suits_name("xml-cdr", "")
+        && (xml_json::looks_like_xml(bytes)
+            || matches!(file_type, "text/xml" | "application/xml" | "code/xml")
+            || lower_name.ends_with(".xml"))
+    {
+        return xml_json::protect_xml(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
+    if suits_name("json-cdr", "") && xml_json::looks_like_json(bytes, file_type, &lower_name) {
+        return xml_json::protect_json(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
     if csv_rtf::looks_like_csv(bytes, file_type, &lower_name) {
         return csv_rtf::protect_csv(
+            bytes,
+            file_type,
+            filename,
+            &safe_name,
+            &original_sha256,
+            policy,
+            started,
+        );
+    }
+
+    if calendar_text::is_plain_text_or_markdown(file_type, &lower_name) {
+        return calendar_text::protect_plain_text(
             bytes,
             file_type,
             filename,
@@ -1433,6 +1878,7 @@ pub fn disarm_bytes(bytes: &[u8], file_type: &str, filename: &str) -> CdrReport 
     if !bytes.is_empty()
         && bytes.len() <= policy.sys.max_input_bytes
         && (is_ooxml_candidate || is_pdf)
+        && file_name::engine_suits_name("pdf-cdr", "application/pdf", filename)
         && std::env::var_os("GANTRY_DANGERZONE_CMD").is_some()
     {
         if let Some(dz_report) = try_dangerzone_cli(bytes, &safe_name, &policy) {
@@ -1604,7 +2050,29 @@ impl GantryService for CdrSanitizerService {
 
         // Never honor untrusted per-submission `service_params["policy"]` overrides;
         // always enforce the server-configured CDR policy.
-        let policy = self.policy.clone();
+        let mut policy = self.policy.clone();
+        let mut passwords: Vec<String> = Vec::new();
+        if let Some(p) = req.param_str("password") {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 256 {
+                passwords.push(trimmed.to_string());
+            }
+        }
+        if let Some(arr) = req.temp_data.get("passwords").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty()
+                        && trimmed.len() <= 256
+                        && !passwords.iter().any(|existing| existing == trimmed)
+                        && passwords.len() < 8
+                    {
+                        passwords.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        policy.decryption_passwords = passwords;
         let bytes = req.file_bytes.clone();
         let file_type = req.file_info.file_type.clone();
         let file_name = req.file_name.clone();
@@ -1671,7 +2139,16 @@ impl GantryService for CdrSanitizerService {
         let mut cdr2_sigs: BTreeMap<String, u32> = BTreeMap::new();
         let mut cdr3_sigs: BTreeMap<String, u32> = BTreeMap::new();
 
+        // Issue items record blocked/high-risk content; only remedies and sanitisations of
+        // routine document hygiene are exempt from scoring below.
+        let issue_ptrs: std::collections::HashSet<*const CdrReportItem> = analysis
+            .issue_items
+            .iter()
+            .map(|i| i as *const CdrReportItem)
+            .collect();
+
         for item in &all_items {
+            let is_issue = issue_ptrs.contains(&(*item as *const CdrReportItem));
             match item.code.as_str() {
                 "OOXML-VBA"
                 | "OOXML-XLM"
@@ -1724,11 +2201,6 @@ impl GantryService for CdrSanitizerService {
                 | "PDF-ACTION"
                 | "PDF-POLYGLOT"
                 | "PDF-URI"
-                | "PDF-GOTO"
-                | "PDF-META"
-                | "PDF-SIG"
-                | "PDF-IMAGE"
-                | "PDF-PRUNE"
                 | "PDF-REPAIR"
                 | "HTML-IFRAME"
                 | "HTML-OBJECT"
@@ -1747,6 +2219,14 @@ impl GantryService for CdrSanitizerService {
                 }
                 "PDF-JS" | "PDF-HEXNAME" | "HTML-SCRIPT" | "HTML-EVENT" | "HTML-URI" => {
                     *cdr3_sigs.entry(item.code.clone()).or_insert(0) += 1;
+                }
+                // Normal document hygiene: internal page links, document metadata, signatures,
+                // embedded images and unreachable objects pruned during rebuild. Still listed in
+                // the sanitization table, but present in nearly every benign PDF, so not scored
+                // unless recorded as a blocked issue (e.g. a JBIG2/JPX/Crypt image).
+                "PDF-GOTO" | "PDF-META" | "PDF-SIG" | "PDF-IMAGE" | "PDF-PRUNE" if !is_issue => {}
+                "PDF-GOTO" | "PDF-META" | "PDF-SIG" | "PDF-IMAGE" | "PDF-PRUNE" => {
+                    *cdr2_sigs.entry(item.code.clone()).or_insert(0) += 1;
                 }
                 _ => {
                     *cdr1_sigs.entry(item.code.clone()).or_insert(0) += 1;

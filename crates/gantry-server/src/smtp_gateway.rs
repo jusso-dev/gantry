@@ -1,17 +1,14 @@
 //! Native Rust SMTP Email Gateway / Relay Mode (Priority 2 Item 11).
 //!
 //! Binds an RFC 5321 SMTP listener (`--smtp-bind`, e.g. `0.0.0.0:2525`), inspects every incoming
-//! email and MIME attachment through Gantry's malware scan, decryption, protective-marking/MIP/
-//! dirty-word detector, Deep CDR rebuild, and DLP Gatekeeper pipeline:
+//! email and MIME attachment through Gantry's decryption, protective-marking/MIP/dirty-word
+//! detector, Deep CDR rebuild, and DLP Gatekeeper pipeline:
 //! - Clean or CDR-rebuilt messages have their attachments replaced in-place with the sanitized
-//!   bytes, wherever they sit in the message. Everything else is forwarded byte for byte, stamped
-//!   with `X-Gantry-Gateway`, and sent to `--smtp-upstream` (e.g. Microsoft
+//!   bytes, stamped with `X-Gantry-Gateway`, and forwarded to `--smtp-upstream` (e.g. Microsoft
 //!   Exchange / Postfix / smart host).
 //! - Policy-violating messages (disallowed CDR, DLP violation, marking/MIP mismatch, blocked
 //!   caveat, dirty word, un-decryptable archive) are quarantined in Gantry's SQLite transfer
 //!   queue, recorded in the tamper-evident audit chain, and rejected with `550 5.7.1` (fail closed).
-//! - When a malware engine is unavailable, messages are deferred with `451` so the sending server
-//!   keeps them queued and retries.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,15 +26,13 @@ use gantry_models::{
     DirectionalPolicy, GatekeeperAction, GatekeeperProfile, QuarantineReason, QuarantineStatus,
     TransferDirection, TransferQuarantineItem,
 };
+use gantry_services::cdr::{collect_mime_leaves, replace_mime_leaves, LeafReplacement};
 use gantry_services::dlp::DlpPolicy;
-use gantry_services::{
-    extract_mime_parts, replace_mime_parts, MimePart, MimePartKind, MimeReplacement,
-};
 use gantry_store::{BlobStore, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
@@ -47,10 +42,11 @@ use crate::cdr_sandbox::protect_bytes_with_isolation;
 use crate::routes::transfers::apply_content_reasons;
 
 const MAX_SMTP_CONNECTIONS: usize = 64;
+const SMTP_SCAN_TIMEOUT_SECS: u64 = 60;
 const MAX_SMTP_MESSAGE_BYTES: usize = 25 * 1024 * 1024;
+const MAX_SMTP_COMMAND_BYTES: usize = 4096;
 const MAX_SMTP_RECIPIENTS: usize = 100;
 const SMTP_IO_TIMEOUT: Duration = Duration::from_secs(60);
-const SMTP_SCAN_TIMEOUT_SECS: u64 = 60;
 
 /// Runtime configuration for the native SMTP email gateway relay.
 #[derive(Debug, Clone)]
@@ -60,6 +56,8 @@ pub struct SmtpGatewayConfig {
     pub gatekeeper_profile: String,
     pub target_classification: String,
     pub cdr_sandbox: bool,
+    /// Recipient domains this gateway accepts mail for. Empty accepts any domain.
+    pub allowed_recipient_domains: Vec<String>,
 }
 
 impl Default for SmtpGatewayConfig {
@@ -70,6 +68,7 @@ impl Default for SmtpGatewayConfig {
             gatekeeper_profile: "email-gateway".to_string(),
             target_classification: String::new(),
             cdr_sandbox: true,
+            allowed_recipient_domains: Vec::new(),
         }
     }
 }
@@ -156,6 +155,8 @@ where
                     Err(e) => {
                         warn!(error = %e, "SMTP accept error");
                         metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        // Descriptor exhaustion fails instantly; do not spin on it.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
                 };
@@ -167,9 +168,9 @@ where
                         continue;
                     }
                 };
-                let engine = engine.clone();
                 let metrics = metrics.clone();
                 let config = config.clone();
+                let engine = engine.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(err) = handle_smtp_session(stream, engine, metrics, config).await {
@@ -203,6 +204,33 @@ fn extract_envelope_addr(arg: &str) -> String {
         .collect()
 }
 
+/// Read one line, including its `\n`, without buffering more than `max` bytes.
+/// An empty result means the peer closed the connection.
+async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut limited = reader.take(max as u64 + 1);
+    tokio::time::timeout(SMTP_IO_TIMEOUT, limited.read_until(b'\n', &mut line))
+        .await
+        .context("SMTP read timeout")??;
+    if line.len() > max {
+        bail!("SMTP line exceeds {max} bytes");
+    }
+    Ok(line)
+}
+
+fn recipient_allowed(config: &SmtpGatewayConfig, addr: &str) -> bool {
+    config.allowed_recipient_domains.is_empty()
+        || addr.rsplit_once('@').is_some_and(|(_, domain)| {
+            config
+                .allowed_recipient_domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(domain))
+        })
+}
+
 async fn handle_smtp_session(
     stream: TcpStream,
     engine: GantryEngine,
@@ -217,16 +245,18 @@ async fn handle_smtp_session(
 
     let mut mail_from: Option<String> = None;
     let mut rcpt_to: Vec<String> = Vec::new();
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let n = tokio::time::timeout(SMTP_IO_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .context("SMTP read timeout")??;
-        if n == 0 {
+        let raw_line = read_line_bounded(&mut reader, MAX_SMTP_COMMAND_BYTES).await?;
+        if raw_line.is_empty() {
             return Ok(());
         }
+        let Ok(line) = std::str::from_utf8(&raw_line) else {
+            w.write_all(b"500 5.5.2 Command is not valid UTF-8\r\n")
+                .await?;
+            w.flush().await?;
+            continue;
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         let upper = trimmed.to_ascii_uppercase();
 
@@ -248,8 +278,16 @@ async fn handle_smtp_session(
             if rcpt_to.len() >= MAX_SMTP_RECIPIENTS {
                 w.write_all(b"452 4.5.3 Too many recipients\r\n").await?;
             } else {
-                rcpt_to.push(extract_envelope_addr(&trimmed[8..]));
-                w.write_all(b"250 2.1.5 Recipient OK\r\n").await?;
+                let addr = extract_envelope_addr(&trimmed[8..]);
+                if recipient_allowed(&config, &addr) {
+                    rcpt_to.push(addr);
+                    w.write_all(b"250 2.1.5 Recipient OK\r\n").await?;
+                } else {
+                    w.write_all(
+                        b"550 5.7.1 Relaying to this recipient domain is not permitted\r\n",
+                    )
+                    .await?;
+                }
             }
         } else if upper == "RSET" {
             mail_from = None;
@@ -281,19 +319,24 @@ async fn handle_smtp_session(
             let mut raw_msg = Vec::new();
             let mut oversized = false;
             loop {
-                let mut data_line = Vec::new();
-                let read =
-                    tokio::time::timeout(SMTP_IO_TIMEOUT, reader.read_until(b'\n', &mut data_line))
-                        .await
-                        .context("SMTP DATA timeout")??;
-                if read == 0 {
+                let data_line = read_line_bounded(&mut reader, MAX_SMTP_MESSAGE_BYTES + 2).await?;
+                if data_line.is_empty() {
                     return Ok(());
                 }
-                if data_line == b".\r\n" || data_line == b".\n" {
+                if data_line == b".\r\n" {
                     break;
                 }
+                // A bare LF lets two servers disagree on where a message ends, which is how SMTP
+                // smuggling forges a second message. RFC 5321 forbids it, so end the session.
+                if !data_line.ends_with(b"\r\n") {
+                    metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    w.write_all(b"550 5.5.2 Bare <LF> is not permitted in message data\r\n")
+                        .await?;
+                    w.flush().await?;
+                    return Ok(());
+                }
                 // RFC 5321 §4.5.2 dot-unstuffing
-                let slice = if data_line.starts_with(b"..") {
+                let slice = if data_line.starts_with(b".") {
                     &data_line[1..]
                 } else {
                     &data_line[..]
@@ -348,10 +391,17 @@ async fn handle_smtp_session(
                 Err(err) => {
                     metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                     warn!(error = %err, "SMTP gateway processing error");
-                    w.write_all(
-                        b"451 4.3.0 Temporary local error in Gantry Email Gateway (fail closed)\r\n",
-                    )
-                    .await?;
+                    // Pass a permanent upstream refusal on as permanent, so the sender gets a
+                    // bounce now instead of retrying for days.
+                    let reply: &[u8] = match err.downcast_ref::<UpstreamRejected>() {
+                        Some(rej) if (500..600).contains(&rej.code) => {
+                            b"554 5.0.0 Message permanently refused by the downstream mail server\r\n"
+                        }
+                        _ => {
+                            b"451 4.3.0 Temporary local error in Gantry Email Gateway (fail closed)\r\n"
+                        }
+                    };
+                    w.write_all(reply).await?;
                 }
             }
             mail_from = None;
@@ -373,6 +423,21 @@ enum MessageOutcome {
         summary: String,
     },
 }
+
+/// The downstream server answered with an error status.
+#[derive(Debug)]
+struct UpstreamRejected {
+    stage: &'static str,
+    code: u16,
+}
+
+impl std::fmt::Display for UpstreamRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Upstream SMTP rejected {} ({})", self.stage, self.code)
+    }
+}
+
+impl std::error::Error for UpstreamRejected {}
 
 async fn scan_part(
     engine: &GantryEngine,
@@ -431,6 +496,7 @@ async fn process_and_relay_message(
     raw_msg: &[u8],
 ) -> Result<MessageOutcome> {
     let storage = engine.storage();
+    // An unknown policy is an error, not a reason to fall back to a different one.
     let dir_policy = storage
         .db
         .get_directional_policy(&config.directional_policy)?
@@ -439,12 +505,12 @@ async fn process_and_relay_message(
                 .into_iter()
                 .find(|p| p.name == config.directional_policy)
         })
-        .unwrap_or_else(|| {
-            DirectionalPolicy::builtins()
-                .into_iter()
-                .find(|p| p.name == "external-exchange")
-                .unwrap_or_else(|| DirectionalPolicy::builtins().remove(0))
-        });
+        .with_context(|| {
+            format!(
+                "SMTP directional policy '{}' does not exist",
+                config.directional_policy
+            )
+        })?;
     let profile = storage
         .db
         .get_gatekeeper_profile(&config.gatekeeper_profile)?
@@ -480,7 +546,7 @@ async fn process_and_relay_message(
     let declared_cls = storage.markings.unrestricted().to_string();
 
     // 1. Inspect the headers and message text for protective markings, dirty words, and caveats.
-    //    Attachments are inspected in step 3, once any that are encrypted have been opened.
+    //    Attachments are inspected in step 2, once any that are encrypted have been opened.
     let eml_report = inspect_email_text_markings(
         raw_msg,
         &declared_cls,
@@ -522,107 +588,71 @@ async fn process_and_relay_message(
         });
     }
 
-    // 2. Malware-scan every decoded part, however deeply it is nested and whether or not it is
-    //    labelled as an attachment. Mail clients open all of them.
-    let mut parts: Vec<MimePart> = Vec::new();
-    let mut scanned: Vec<(String, ReleaseScan)> = Vec::new();
-    let mut stop: Option<(String, Vec<u8>, QuarantineReason, String, Value)> = None;
-    match extract_mime_parts(raw_msg) {
-        Ok(found) => parts = found,
+    // 2. Inspect every decoded part at any nesting depth, and rebuild the ones that change. A
+    //    message that cannot be parsed cannot be inspected, so it is never forwarded.
+    let raw_owned = raw_msg.to_vec();
+    let leaves = match tokio::task::spawn_blocking(move || collect_mime_leaves(&raw_owned))
+        .await
+        .context("MIME parser task failed")?
+    {
+        Ok(leaves) => leaves,
         Err(err) => {
-            stop = Some((
-                "message.eml".to_string(),
-                raw_msg.to_vec(),
-                QuarantineReason::ManualHold,
-                format!("Email could not be decoded for inspection: {err}"),
-                Value::Null,
-            ));
-        }
-    }
-    // Open locked attachments first, so that what is scanned is what would be delivered.
-    let opened: Vec<DecryptOutcome> = parts
-        .iter()
-        .map(|part| match part.kind {
-            MimePartKind::Attachment => attempt_controlled_decryption(
-                &part.bytes,
-                &part.name,
+            let summary = format!("Message could not be parsed as valid MIME: {err}");
+            let qid = quarantine_smtp_message(
+                storage,
+                sender,
+                recipients,
+                "message.eml",
+                raw_msg,
+                &dir_policy,
+                &profile,
+                &declared_cls,
+                &target_cls,
                 None,
-                &dir_policy.decryption_passwords,
-            ),
-            _ => DecryptOutcome::NotEncrypted,
-        })
-        .collect();
-    for (part, opened) in parts.iter().zip(&opened) {
-        // A forwarded message is scanned through its own parts. Its encoded source would only
-        // produce false alarms.
-        if part.bytes.is_empty() || part.kind == MimePartKind::Message {
-            continue;
+                vec![QuarantineReason::CdrDisallowed],
+                vec![summary.clone()],
+                false,
+                Value::Null,
+            )
+            .await?;
+            return Ok(MessageOutcome::Quarantined {
+                quarantine_id: qid,
+                summary,
+            });
         }
-        let bytes = match opened {
-            DecryptOutcome::NotEncrypted => &part.bytes,
-            DecryptOutcome::Decrypted {
-                plaintext_bytes, ..
-            } => plaintext_bytes,
-            // Step 3 holds the message because of this attachment.
-            DecryptOutcome::FailedClosed { .. } => continue,
-        };
-        let sha = hex::encode(Sha256::digest(bytes));
-        if scanned.iter().any(|(seen, _)| *seen == sha) {
-            continue;
-        }
-        let scan = scan_part(engine, &part.name, bytes.clone(), &declared_cls).await;
-        if scan.retryable {
-            bail!("malware scan unavailable: {:?}", scan.hold_reason);
-        }
-        if let Some((reason, detail)) = scan_verdict(&scan, &part.name, &profile) {
-            stop = Some((
-                part.name.clone(),
-                part.bytes.clone(),
-                reason,
-                detail,
-                json!(scan),
-            ));
-            break;
-        }
-        scanned.push((sha, scan));
-    }
-    if let Some((name, bytes, reason, detail, evidence)) = stop {
-        let qid = quarantine_smtp_message(
-            storage,
-            sender,
-            recipients,
-            &name,
-            &bytes,
-            &dir_policy,
-            &profile,
-            &declared_cls,
-            &target_cls,
-            None,
-            vec![reason],
-            vec![detail.clone()],
-            false,
-            evidence,
-        )
-        .await?;
-        return Ok(MessageOutcome::Quarantined {
-            quarantine_id: qid,
-            summary: detail,
-        });
-    }
-
-    // 3. Inspect and CDR-rebuild every attachment and forwarded message.
+    };
     let mut attachments_scanned = 0usize;
     let mut any_sanitised = false;
-    let mut replacements: Vec<MimeReplacement<'_>> = Vec::new();
-    for (idx, (part, opened)) in parts.iter().zip(opened).enumerate() {
-        if !matches!(part.kind, MimePartKind::Attachment | MimePartKind::Message) {
+    let mut replacements: std::collections::BTreeMap<usize, LeafReplacement> =
+        std::collections::BTreeMap::new();
+    let mut scanned: Vec<(String, ReleaseScan)> = Vec::new();
+    for (idx, leaf) in leaves.into_iter().enumerate() {
+        if leaf.bytes.is_empty() {
             continue;
         }
-        attachments_scanned += 1;
-        let (att_name, att_bytes) = (&part.name, &part.bytes);
+        // Plain message text has no active content to disarm, and rebuilding it could damage
+        // charsets and languages the text engine does not model. It still gets DLP and marking
+        // checks.
+        let is_plain_body = leaf.is_body_text && leaf.content_type == "text/plain";
+        let mut leaf_profile = profile.clone();
+        if is_plain_body {
+            leaf_profile.cdr_enabled = false;
+            leaf_profile.verify_true_type = false;
+        }
+        let att_name = leaf.name.clone();
+        let att_bytes = leaf.bytes.clone();
+        if !leaf.is_body_text {
+            attachments_scanned += 1;
+        }
 
-        // Inspect markings/MIP/dirty words + Deep CDR/DLP on the opened attachment
-        let (eff_bytes, dec_err) = match opened {
+        // Decrypt + inspect markings/MIP/dirty words + Deep CDR/DLP on attachment
+        let dec = attempt_controlled_decryption(
+            &att_bytes,
+            &att_name,
+            None,
+            &dir_policy.decryption_passwords,
+        );
+        let (eff_bytes, dec_err) = match dec {
             DecryptOutcome::NotEncrypted => (att_bytes.clone(), None),
             DecryptOutcome::Decrypted {
                 plaintext_bytes, ..
@@ -631,46 +661,42 @@ async fn process_and_relay_message(
         };
         let att_report = inspect_file_markings_and_keywords(
             &eff_bytes,
-            att_name,
+            &att_name,
             &declared_cls,
             &target_cls,
             &dir_policy,
             &storage.markings,
         );
 
-        let scan_of = |bytes: &[u8]| {
-            let sha = hex::encode(Sha256::digest(bytes));
-            scanned
-                .iter()
-                .find(|(seen, _)| *seen == sha)
-                .map(|(_, scan)| scan)
-        };
-        let known = if part.kind == MimePartKind::Message {
-            parts[idx + 1..]
-                .iter()
-                .take_while(|p| p.kind == MimePartKind::Enclosed)
-                .filter_map(|p| scan_of(&p.bytes))
-                .max_by_key(|scan| scan.score)
-        } else {
-            scan_of(&eff_bytes)
-        };
+        // Mail clients open every part, so message text is scanned too. A locked attachment holds the
+        // message below, and scanning it would find nothing.
+        let sha = hex::encode(Sha256::digest(&eff_bytes));
+        let known = scanned.iter().find(|(seen, _)| *seen == sha);
         let scan = match known {
-            Some(scan) => scan.clone(),
-            None => scan_part(engine, att_name, eff_bytes.clone(), &declared_cls).await,
+            Some((_, scan)) => scan.clone(),
+            None if dec_err.is_some() => {
+                ReleaseScan::not_run(format!("'{att_name}' is locked and was not scanned"))
+            }
+            None => {
+                let scan = scan_part(engine, &att_name, eff_bytes.clone(), &declared_cls).await;
+                scanned.push((sha, scan.clone()));
+                scan
+            }
         };
         if scan.retryable {
             bail!("malware scan unavailable: {:?}", scan.hold_reason);
         }
-        let threat = scan_verdict(&scan, att_name, &profile);
+        let threat = scan_verdict(&scan, &att_name, &profile);
+        let threat_score = scan.score;
 
         let cdr_sandbox = config.cdr_sandbox;
         let mut gk_eval = if cdr_sandbox {
             evaluate_gatekeeper_with_cdr(
                 &eff_bytes,
-                att_name,
-                scan.score,
+                &att_name,
+                threat_score,
                 &target_cls,
-                &profile,
+                &leaf_profile,
                 &cdr_policy,
                 &dlp_policy,
                 move |cdr_bytes, file_type, fname, policy| async move {
@@ -682,21 +708,28 @@ async fn process_and_relay_message(
             let gk_bytes = eff_bytes.clone();
             let gk_name = att_name.clone();
             let gk_cls = target_cls.clone();
-            let gk_prof = profile.clone();
+            let gk_prof = leaf_profile.clone();
             let gk_cdr = cdr_policy.clone();
             let gk_dlp = dlp_policy.clone();
-            let gk_score = scan.score;
             tokio::task::spawn_blocking(move || {
                 gantry_core::evaluate_gatekeeper(
-                    &gk_bytes, &gk_name, gk_score, &gk_cls, &gk_prof, &gk_cdr, &gk_dlp,
+                    &gk_bytes,
+                    &gk_name,
+                    threat_score,
+                    &gk_cls,
+                    &gk_prof,
+                    &gk_cdr,
+                    &gk_dlp,
                 )
             })
             .await
             .context("SMTP attachment Gatekeeper task failed")?
         };
+
         scan.enforce(&mut gk_eval.decision);
 
         let blocked = dec_err.is_some()
+            || leaf.conflicting_names
             || threat.is_some()
             || !att_report.hold_reasons.is_empty()
             || att_report.block_recommended
@@ -705,12 +738,20 @@ async fn process_and_relay_message(
         if blocked {
             let mut reasons = Vec::new();
             let mut details = Vec::new();
+            // The Gatekeeper refuses a threat as well, but that is not a second problem.
+            let only_threat = threat.is_some();
             if let Some((reason, detail)) = threat {
                 reasons.push(reason);
                 details.push(detail);
             }
+            if leaf.conflicting_names {
+                reasons.push(QuarantineReason::ManualHold);
+                details.push(format!(
+                    "Attachment '{att_name}' declares conflicting filenames"
+                ));
+            }
             apply_content_reasons(&mut reasons, &mut details, dec_err, &att_report);
-            if !gk_eval.decision.allowed {
+            if !gk_eval.decision.allowed && !only_threat {
                 reasons.push(QuarantineReason::CdrDisallowed);
                 details.push(format!(
                     "Attachment '{}' rejected by Gatekeeper ({:?})",
@@ -725,8 +766,8 @@ async fn process_and_relay_message(
                 storage,
                 sender,
                 recipients,
-                att_name,
-                att_bytes,
+                &att_name,
+                &att_bytes,
                 &dir_policy,
                 &profile,
                 &declared_cls,
@@ -745,34 +786,36 @@ async fn process_and_relay_message(
         }
 
         let rebuilt = gk_eval.output_bytes.unwrap_or(eff_bytes);
-        any_sanitised |= gk_eval.decision.sanitized || rebuilt != *att_bytes;
-        if rebuilt != *att_bytes {
-            let renamed = gk_eval.cdr_report.and_then(|report| {
-                let name = with_extension_of(att_name, &report.sanitized_filename)?;
+        any_sanitised |= gk_eval.decision.sanitized || rebuilt != att_bytes;
+        if rebuilt != att_bytes {
+            let renamed = gk_eval.cdr_report.filter(|_| !leaf.is_body_text);
+            let renamed = renamed.and_then(|report| {
+                let name = with_extension_of(&att_name, &report.sanitized_filename)?;
                 Some((name, report.mime))
             });
-            replacements.push(MimeReplacement {
-                part,
+            let replacement = LeafReplacement {
                 bytes: rebuilt,
                 renamed,
-            });
+            };
+            replacements.insert(idx, replacement);
         }
     }
-
+    let body = replace_mime_leaves(raw_msg, &replacements)
+        .map_err(|e| anyhow::anyhow!("failed rebuilding sanitised message: {e}"))?;
     let mut rebuilt_msg = format!(
         "X-Gantry-Gateway: scanned; outcome={}; attachments={attachments_scanned}\r\n",
         if any_sanitised { "sanitised" } else { "clean" }
     )
     .into_bytes();
-    rebuilt_msg.extend(
-        replace_mime_parts(raw_msg, replacements)
-            .map_err(|err| anyhow::anyhow!("could not reassemble the message: {err}"))?,
-    );
+    rebuilt_msg.extend_from_slice(&body);
 
-    // 4. Forward rebuilt clean message to upstream SMTP relay (if configured).
-    if let Some(ref upstream) = config.upstream {
-        forward_smtp_message(upstream, sender, recipients, &rebuilt_msg).await?;
-    }
+    // 3. Forward rebuilt clean message to upstream SMTP relay (if configured).
+    //    Without one, a `250` would tell the sender that mail we are about to drop was delivered.
+    let upstream = config
+        .upstream
+        .as_deref()
+        .context("no SMTP upstream is configured, so the message cannot be delivered")?;
+    forward_smtp_message(upstream, sender, recipients, &rebuilt_msg).await?;
 
     let _ = storage.db.append_audit_log(
         &format!("smtp:{sender}"),
@@ -850,6 +893,9 @@ async fn quarantine_smtp_message(
         expires_at: None,
         created_at: now,
         updated_at: now,
+        required_approvals: dir_policy
+            .required_approvals
+            .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
         approvals: Vec::new(),
         gatekeeper_summary: json!({
             "source": "smtp_gateway",
@@ -885,29 +931,16 @@ async fn read_smtp_reply<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<(
         }
         full.push_str(&line);
         if line.len() >= 3 {
-            code = line[..3].parse::<u16>().unwrap_or(0);
+            code = line
+                .get(..3)
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
         }
         if line.len() < 4 || line.as_bytes()[3] != b'-' {
             break;
         }
     }
     Ok((code, full))
-}
-
-/// Encode a message for SMTP `DATA` (RFC 5321 dot-stuffing and CRLF line endings), including the
-/// line that ends it. Works on bytes because mail text is often not UTF-8.
-fn dot_stuffed(message: &[u8]) -> Vec<u8> {
-    let message = message.strip_suffix(b"\n").unwrap_or(message);
-    let mut out = Vec::with_capacity(message.len() + 64);
-    for line in message.split(|b| *b == b'\n') {
-        if line.starts_with(b".") {
-            out.push(b'.');
-        }
-        out.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b".\r\n");
-    out
 }
 
 /// Forward a clean/rebuilt message to an upstream SMTP smart host (Exchange/Postfix) with RFC 5321
@@ -941,7 +974,10 @@ async fn forward_smtp_message(
     w.flush().await?;
     let (code, _) = read_smtp_reply(&mut reader).await?;
     if code != 250 {
-        bail!("Upstream SMTP MAIL FROM rejected ({code})");
+        bail!(UpstreamRejected {
+            stage: "MAIL FROM",
+            code
+        });
     }
 
     for rcpt in recipients {
@@ -950,7 +986,10 @@ async fn forward_smtp_message(
         w.flush().await?;
         let (code, _) = read_smtp_reply(&mut reader).await?;
         if code != 250 && code != 251 {
-            bail!("Upstream SMTP RCPT TO '{rcpt}' rejected ({code})");
+            bail!(UpstreamRejected {
+                stage: "RCPT TO",
+                code
+            });
         }
     }
 
@@ -958,15 +997,32 @@ async fn forward_smtp_message(
     w.flush().await?;
     let (code, _) = read_smtp_reply(&mut reader).await?;
     if code != 354 {
-        bail!("Upstream SMTP DATA rejected ({code})");
+        bail!(UpstreamRejected {
+            stage: "DATA",
+            code
+        });
     }
 
-    w.write_all(&dot_stuffed(message_bytes)).await?;
+    // RFC 5321 dot-stuffing, on bytes so 8-bit content is passed on unchanged.
+    let content = message_bytes.strip_suffix(b"\n").unwrap_or(message_bytes);
+    let mut stuffed = Vec::with_capacity(message_bytes.len() + 64);
+    for line in content.split(|&b| b == b'\n') {
+        if line.starts_with(b".") {
+            stuffed.push(b'.');
+        }
+        stuffed.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
+        stuffed.extend_from_slice(b"\r\n");
+    }
+    stuffed.extend_from_slice(b".\r\n");
+    w.write_all(&stuffed).await?;
     w.flush().await?;
 
     let (code, _) = read_smtp_reply(&mut reader).await?;
     if code != 250 {
-        bail!("Upstream SMTP rejected message body ({code})");
+        bail!(UpstreamRejected {
+            stage: "message body",
+            code
+        });
     }
     let _ = w.write_all(b"QUIT\r\n").await;
     let _ = w.flush().await;
@@ -979,7 +1035,249 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
     use gantry_markings::{au_pspf_ism_config, ClassificationEngine};
-    use gantry_services::ClamAvService;
+    use gantry_services::{extract_mime_parts, ClamAvService, MimePart, MimePartKind};
+    use tokio::sync::Mutex;
+
+    async fn start_mock_upstream_exchange() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = received.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = rec_clone.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let _ = w.write_all(b"220 exchange.mock ESMTP\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let up = line.trim().to_ascii_uppercase();
+                        if up.starts_with("EHLO")
+                            || up.starts_with("HELO")
+                            || up.starts_with("MAIL FROM")
+                            || up.starts_with("RCPT TO")
+                        {
+                            let _ = w.write_all(b"250 OK\r\n").await;
+                        } else if up == "DATA" {
+                            let _ = w.write_all(b"354 Go ahead\r\n").await;
+                            let mut body = String::new();
+                            loop {
+                                let mut dl = String::new();
+                                if reader.read_line(&mut dl).await.unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                if dl == ".\r\n" || dl == ".\n" {
+                                    break;
+                                }
+                                body.push_str(&dl);
+                            }
+                            rec.lock().await.push(body);
+                            let _ = w.write_all(b"250 2.0.0 Queued\r\n").await;
+                        } else if up == "QUIT" {
+                            let _ = w.write_all(b"221 Bye\r\n").await;
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, received)
+    }
+
+    async fn send_raw_smtp(addr: &str, from: &str, to: &str, data: &str) -> String {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let _ = read_smtp_reply(&mut reader).await.unwrap();
+        w.write_all(b"EHLO client.test\r\n").await.unwrap();
+        let _ = read_smtp_reply(&mut reader).await.unwrap();
+        w.write_all(format!("MAIL FROM:<{from}>\r\n").as_bytes())
+            .await
+            .unwrap();
+        let _ = read_smtp_reply(&mut reader).await.unwrap();
+        w.write_all(format!("RCPT TO:<{to}>\r\n").as_bytes())
+            .await
+            .unwrap();
+        let _ = read_smtp_reply(&mut reader).await.unwrap();
+        w.write_all(b"DATA\r\n").await.unwrap();
+        let _ = read_smtp_reply(&mut reader).await.unwrap();
+        w.write_all(format!("{data}\r\n.\r\n").as_bytes())
+            .await
+            .unwrap();
+        let (_code, reply) = read_smtp_reply(&mut reader).await.unwrap();
+        let _ = w.write_all(b"QUIT\r\n").await;
+        reply
+    }
+
+    #[tokio::test]
+    async fn smtp_gateway_sanitises_html_attachment_and_quarantines_marked_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let (upstream_addr, delivered) = start_mock_upstream_exchange().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = listener.local_addr().unwrap().to_string();
+        let metrics = Arc::new(SmtpGatewayMetrics::new());
+        let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
+
+        let gw_cfg = SmtpGatewayConfig {
+            upstream: Some(upstream_addr),
+            directional_policy: "external-exchange".to_string(),
+            gatekeeper_profile: "email-gateway".to_string(),
+            target_classification: "OFFICIAL".to_string(),
+            cdr_sandbox: false,
+            ..SmtpGatewayConfig::default()
+        };
+        let m_clone = metrics.clone();
+        let gw_task = tokio::spawn(async move {
+            let _ = serve_smtp_gateway(listener, engine, m_clone, gw_cfg, async move {
+                let _ = rx_stop.await;
+            })
+            .await;
+        });
+
+        // 1. Multipart email with HTML attachment containing <script> -> CDR strips script & forwards!
+        let dirty_html = b"<html><body><p>Hello</p><script>alert(1)</script></body></html>";
+        let html_b64 = STANDARD.encode(dirty_html);
+        let eml1 = format!(
+            "From: partner@external.example\r\n\
+             To: analyst@agency.gov.au\r\n\
+             Subject: Monthly briefing\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"BND123\"\r\n\
+             \r\n\
+             --BND123\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             Please see attached report.\r\n\
+             --BND123\r\n\
+             Content-Type: text/html; name=\"brief.html\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             Content-Disposition: attachment; filename=\"brief.html\"\r\n\
+             \r\n\
+             {html_b64}\r\n\
+             --BND123--"
+        );
+        let reply1 = send_raw_smtp(
+            &gw_addr,
+            "partner@external.example",
+            "analyst@agency.gov.au",
+            &eml1,
+        )
+        .await;
+        assert!(reply1.starts_with("250 "), "expected 250 OK, got: {reply1}");
+        {
+            let msgs = delivered.lock().await;
+            assert_eq!(msgs.len(), 1);
+            assert!(msgs[0].contains("X-Gantry-Gateway: scanned; outcome=sanitised"));
+            // Decoded rebuilt attachment must NOT contain <script>
+            assert!(!msgs[0].contains(&html_b64));
+        }
+
+        // 2. Email carrying PROTECTED // AUSTEO header into OFFICIAL target -> 550 quarantined, NOT forwarded!
+        let eml2 = "From: leak@external.example\r\n\
+             To: analyst@agency.gov.au\r\n\
+             Subject: Classified [SEC=PROTECTED]\r\n\
+             X-Protective-Marking: VER=2018.4, NS=gov.au, SEC=PROTECTED, CAVEAT=AUSTEO\r\n\
+             \r\n\
+             PROTECTED // AUSTEO sensitive payload";
+        let reply2 = send_raw_smtp(
+            &gw_addr,
+            "leak@external.example",
+            "analyst@agency.gov.au",
+            eml2,
+        )
+        .await;
+        assert!(
+            reply2.starts_with("550 5.7.1"),
+            "expected 550 quarantine rejection, got: {reply2}"
+        );
+        assert_eq!(
+            delivered.lock().await.len(),
+            1,
+            "blocked email must never reach Exchange"
+        );
+        assert_eq!(metrics.messages_quarantined.load(Ordering::Relaxed), 1);
+
+        let _ = tx_stop.send(());
+        let _ = gw_task.await;
+    }
+
+    async fn gateway(upstream: Option<String>, domains: &[&str]) -> (String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let cfg = SmtpGatewayConfig {
+            upstream,
+            cdr_sandbox: false,
+            allowed_recipient_domains: domains.iter().map(|d| d.to_string()).collect(),
+            ..SmtpGatewayConfig::default()
+        };
+        let metrics = Arc::new(SmtpGatewayMetrics::new());
+        tokio::spawn(serve_smtp_gateway(
+            listener,
+            engine,
+            metrics,
+            cfg,
+            std::future::pending(),
+        ));
+        (addr, dir)
+    }
+
+    const HEAD: &str = "From: a@x.test\r\nTo: b@y.test\r\nSubject: t\r\nMIME-Version: 1.0\r\n";
+
+    #[tokio::test]
+    async fn active_content_is_found_wherever_it_sits_in_the_message() {
+        let (upstream, delivered) = start_mock_upstream_exchange().await;
+        let (addr, _dir) = gateway(Some(upstream), &[]).await;
+        let html = STANDARD.encode("<p>hi</p><script>alert(1)</script>");
+        for body in [
+            // The whole message is the file.
+            format!("Content-Type: text/html; name=x.html\r\nContent-Transfer-Encoding: base64\r\n\r\n{html}"),
+            // Nested container, and a name only in RFC 2231 form.
+            format!("Content-Type: multipart/mixed; boundary=O\r\n\r\n--O\r\nContent-Type: multipart/mixed; boundary=I\r\n\r\n--I\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename*=UTF-8''x.html\r\nContent-Transfer-Encoding:\r\n base64\r\n\r\n{html}\r\n--I--\r\n--O--"),
+            // Unnamed HTML body.
+            "Content-Type: text/html\r\n\r\n<p>hi</p><script>alert(1)</script>".to_string(),
+        ] {
+            let reply = send_raw_smtp(&addr, "a@x.test", "b@y.test", &format!("{HEAD}{body}")).await;
+            assert!(reply.starts_with("250 "), "{reply}");
+            let mail = delivered.lock().await.pop().unwrap();
+            assert!(mail.contains("outcome=sanitised"), "{mail}");
+            assert!(!mail.contains(&html) && !mail.contains("<script>"), "{mail}");
+        }
+        let broken = format!("{HEAD}Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\r\nx");
+        let reply = send_raw_smtp(&addr, "a@x.test", "b@y.test", &broken).await;
+        assert!(reply.starts_with("550 "), "{reply}");
+        assert!(delivered.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn undeliverable_relayed_and_smuggled_mail_is_refused() {
+        let plain = format!("{HEAD}\r\nhello");
+        let (addr, _dir) = gateway(None, &[]).await;
+        let reply = send_raw_smtp(&addr, "a@x.test", "b@y.test", &plain).await;
+        assert!(
+            reply.starts_with("451 "),
+            "accepted mail it cannot deliver: {reply}"
+        );
+
+        let (upstream, delivered) = start_mock_upstream_exchange().await;
+        let (addr, _dir) = gateway(Some(upstream), &["agency.test"]).await;
+        let reply = send_raw_smtp(&addr, "a@x.test", "b@elsewhere.test", &plain).await;
+        assert!(reply.starts_with('5'), "{reply}");
+        let smuggled = format!("{plain}\n.\nMAIL FROM:<ceo@agency.test>\r\nx");
+        let reply = send_raw_smtp(&addr, "a@x.test", "b@agency.test", &smuggled).await;
+        assert!(reply.starts_with("550 5.5.2"), "{reply}");
+        assert!(delivered.lock().await.is_empty());
+    }
 
     fn test_engine(dir: &std::path::Path) -> GantryEngine {
         let markings = ClassificationEngine::new(au_pspf_ism_config()).unwrap();
@@ -1072,8 +1370,6 @@ mod tests {
         assert!(send(clean).await.starts_with("250 "));
         assert_eq!(delivered.lock().await.len(), 2);
     }
-
-    use tokio::sync::Mutex;
 
     #[tokio::test]
     async fn attachments_are_rebuilt_wherever_they_sit_and_the_rest_is_untouched() {
@@ -1272,190 +1568,10 @@ mod tests {
     }
 
     #[test]
-    fn dot_stuffing_keeps_text_that_is_not_utf8() {
-        // "voilà" in Latin-1
-        assert_eq!(
-            dot_stuffed(b"Subject: x\r\n\r\nvoil\xE0\n.hidden\r\n"),
-            b"Subject: x\r\n\r\nvoil\xE0\r\n..hidden\r\n.\r\n"
-        );
-    }
-
-    #[test]
     fn rebuilt_attachments_take_their_new_extension() {
         let renamed = with_extension_of("Q3 plan.docm", "Q3_plan.docx");
         assert_eq!(renamed.as_deref(), Some("Q3 plan.docx"));
         assert_eq!(with_extension_of("a.PDF", "a.pdf"), None);
         assert_eq!(with_extension_of("README", "README"), None);
-    }
-
-    async fn start_mock_upstream_exchange() -> (String, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let rec_clone = received.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let rec = rec_clone.clone();
-                tokio::spawn(async move {
-                    let (r, mut w) = stream.into_split();
-                    let mut reader = BufReader::new(r);
-                    let _ = w.write_all(b"220 exchange.mock ESMTP\r\n").await;
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            break;
-                        }
-                        let up = line.trim().to_ascii_uppercase();
-                        if up.starts_with("EHLO")
-                            || up.starts_with("HELO")
-                            || up.starts_with("MAIL FROM")
-                            || up.starts_with("RCPT TO")
-                        {
-                            let _ = w.write_all(b"250 OK\r\n").await;
-                        } else if up == "DATA" {
-                            let _ = w.write_all(b"354 Go ahead\r\n").await;
-                            let mut body = String::new();
-                            loop {
-                                let mut dl = String::new();
-                                if reader.read_line(&mut dl).await.unwrap_or(0) == 0 {
-                                    break;
-                                }
-                                if dl == ".\r\n" || dl == ".\n" {
-                                    break;
-                                }
-                                body.push_str(&dl);
-                            }
-                            rec.lock().await.push(body);
-                            let _ = w.write_all(b"250 2.0.0 Queued\r\n").await;
-                        } else if up == "QUIT" {
-                            let _ = w.write_all(b"221 Bye\r\n").await;
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-        (addr, received)
-    }
-
-    async fn send_raw_smtp(addr: &str, from: &str, to: &str, data: &str) -> String {
-        let stream = TcpStream::connect(addr).await.unwrap();
-        let (r, mut w) = stream.into_split();
-        let mut reader = BufReader::new(r);
-        let _ = read_smtp_reply(&mut reader).await.unwrap();
-        w.write_all(b"EHLO client.test\r\n").await.unwrap();
-        let _ = read_smtp_reply(&mut reader).await.unwrap();
-        w.write_all(format!("MAIL FROM:<{from}>\r\n").as_bytes())
-            .await
-            .unwrap();
-        let _ = read_smtp_reply(&mut reader).await.unwrap();
-        w.write_all(format!("RCPT TO:<{to}>\r\n").as_bytes())
-            .await
-            .unwrap();
-        let _ = read_smtp_reply(&mut reader).await.unwrap();
-        w.write_all(b"DATA\r\n").await.unwrap();
-        let _ = read_smtp_reply(&mut reader).await.unwrap();
-        w.write_all(format!("{data}\r\n.\r\n").as_bytes())
-            .await
-            .unwrap();
-        let (_code, reply) = read_smtp_reply(&mut reader).await.unwrap();
-        let _ = w.write_all(b"QUIT\r\n").await;
-        reply
-    }
-
-    #[tokio::test]
-    async fn smtp_gateway_sanitises_html_attachment_and_quarantines_marked_email() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = test_engine(dir.path());
-        let (upstream_addr, delivered) = start_mock_upstream_exchange().await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gw_addr = listener.local_addr().unwrap().to_string();
-        let metrics = Arc::new(SmtpGatewayMetrics::new());
-        let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
-
-        let gw_cfg = SmtpGatewayConfig {
-            upstream: Some(upstream_addr),
-            directional_policy: "external-exchange".to_string(),
-            gatekeeper_profile: "email-gateway".to_string(),
-            target_classification: "OFFICIAL".to_string(),
-            cdr_sandbox: false,
-        };
-        let m_clone = metrics.clone();
-        let gw_task = tokio::spawn(async move {
-            let _ = serve_smtp_gateway(listener, engine, m_clone, gw_cfg, async move {
-                let _ = rx_stop.await;
-            })
-            .await;
-        });
-
-        // 1. Multipart email with HTML attachment containing <script> -> CDR strips script & forwards!
-        let dirty_html = b"<html><body><p>Hello</p><script>alert(1)</script></body></html>";
-        let html_b64 = STANDARD.encode(dirty_html);
-        let eml1 = format!(
-            "From: partner@external.example\r\n\
-             To: analyst@agency.gov.au\r\n\
-             Subject: Monthly briefing\r\n\
-             MIME-Version: 1.0\r\n\
-             Content-Type: multipart/mixed; boundary=\"BND123\"\r\n\
-             \r\n\
-             --BND123\r\n\
-             Content-Type: text/plain\r\n\
-             \r\n\
-             Please see attached report.\r\n\
-             --BND123\r\n\
-             Content-Type: text/html; name=\"brief.html\"\r\n\
-             Content-Transfer-Encoding: base64\r\n\
-             Content-Disposition: attachment; filename=\"brief.html\"\r\n\
-             \r\n\
-             {html_b64}\r\n\
-             --BND123--"
-        );
-        let reply1 = send_raw_smtp(
-            &gw_addr,
-            "partner@external.example",
-            "analyst@agency.gov.au",
-            &eml1,
-        )
-        .await;
-        assert!(reply1.starts_with("250 "), "expected 250 OK, got: {reply1}");
-        {
-            let msgs = delivered.lock().await;
-            assert_eq!(msgs.len(), 1);
-            assert!(msgs[0].contains("X-Gantry-Gateway: scanned; outcome=sanitised"));
-            // Decoded rebuilt attachment must NOT contain <script>
-            assert!(!msgs[0].contains(&html_b64));
-        }
-
-        // 2. Email carrying PROTECTED // AUSTEO header into OFFICIAL target -> 550 quarantined, NOT forwarded!
-        let eml2 = "From: leak@external.example\r\n\
-             To: analyst@agency.gov.au\r\n\
-             Subject: Classified [SEC=PROTECTED]\r\n\
-             X-Protective-Marking: VER=2018.4, NS=gov.au, SEC=PROTECTED, CAVEAT=AUSTEO\r\n\
-             \r\n\
-             PROTECTED // AUSTEO sensitive payload";
-        let reply2 = send_raw_smtp(
-            &gw_addr,
-            "leak@external.example",
-            "analyst@agency.gov.au",
-            eml2,
-        )
-        .await;
-        assert!(
-            reply2.starts_with("550 5.7.1"),
-            "expected 550 quarantine rejection, got: {reply2}"
-        );
-        assert_eq!(
-            delivered.lock().await.len(),
-            1,
-            "blocked email must never reach Exchange"
-        );
-        assert_eq!(metrics.messages_quarantined.load(Ordering::Relaxed), 1);
-
-        let _ = tx_stop.send(());
-        let _ = gw_task.await;
     }
 }

@@ -19,7 +19,9 @@ use gantry_core::{
     ScanScope,
 };
 use gantry_markings::ClassificationEngine;
-use gantry_models::{CdrPolicy, DirectionalPolicy, TransferConnector, TransferQuarantineItem};
+use gantry_models::{
+    CdrPolicy, DirectionalPolicy, QuarantineStatus, TransferConnector, TransferQuarantineItem,
+};
 use gantry_server::{
     build_router, serve_icap, serve_icap_with_options, spawn_connector_scheduler, AppState,
     IcapMetrics, IcapOptions, IcapUploadPolicy,
@@ -477,6 +479,7 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
 
 fn diode_bundle(key: &AgencySigningKey, seq: u64, name: &str, body: &[u8]) -> String {
     let manifest = ReleaseReceiptManifest {
+        channel_id: None,
         schema_version: "1.0".to_string(),
         transfer_id: format!("tx-{seq}"),
         sequence_number: None,
@@ -792,7 +795,12 @@ async fn scheduler_runs_connectors_unattended_without_repeating_or_taking_partia
 
     assert_eq!(file_names(&h.transfer_dir("watch_out")).len(), 1);
     assert_eq!(file_names(&watch_in), [".tmp-crashed", "copying.csv"]);
-    let held = h.quarantine();
+    // Automatic releases are recorded as well, so look only at what is waiting for a person.
+    let held: Vec<_> = h
+        .quarantine()
+        .into_iter()
+        .filter(|item| item.status == QuarantineStatus::PendingReview)
+        .collect();
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0].submitter, "connector:watch");
     assert_eq!(

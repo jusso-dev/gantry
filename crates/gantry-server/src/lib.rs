@@ -8,6 +8,7 @@ pub mod connector_scheduler;
 pub mod enterprise_auth;
 pub mod error;
 pub mod icap;
+mod icap_names;
 mod icap_text;
 pub mod response;
 pub mod routes;
@@ -15,6 +16,7 @@ pub mod seccomp;
 pub mod smtp_gateway;
 pub mod state;
 pub mod static_files;
+pub mod tls;
 
 use std::time::Duration;
 
@@ -43,6 +45,7 @@ pub use smtp_gateway::{
     serve_smtp_gateway, SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus,
 };
 pub use state::{AppState, IcapRuntimeConfig};
+pub use tls::{load_http_tls_acceptor, run_healthcheck, RustlsTcpListener, TlsPeerAddr};
 
 /// Maximum accepted HTTP request body / multipart upload size (100 MiB) on file-upload routes.
 pub const MAX_BODY_SIZE_BYTES: usize = 100 * 1024 * 1024;
@@ -101,6 +104,11 @@ async fn security_headers_and_csrf(
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
             .map(|ci| format!("ip:{}", ci.0.ip()))
+            .or_else(|| {
+                req.extensions()
+                    .get::<axum::extract::ConnectInfo<TlsPeerAddr>>()
+                    .map(|ci| format!("ip:{}", ci.0 .0.ip()))
+            })
             .unwrap_or_else(|| "peer:unauthenticated".to_string());
         let dec = state.api_rate_limiter.check(&peer_key);
         if !dec.allowed {
@@ -227,6 +235,11 @@ async fn security_headers_and_csrf(
     headers
         .entry(X_CONTENT_TYPE_OPTIONS)
         .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    if state.cookie_secure {
+        headers
+            .entry(axum::http::header::STRICT_TRANSPORT_SECURITY)
+            .or_insert_with(|| HeaderValue::from_static("max-age=31536000; includeSubDomains"));
+    }
     headers
         .entry(X_FRAME_OPTIONS)
         .or_insert_with(|| HeaderValue::from_static("DENY"));

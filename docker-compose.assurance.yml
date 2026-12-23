@@ -1,0 +1,186 @@
+# High-Assurance End-to-End Integration & Homelab Verification Stack
+#
+# Stands up Gantry with full high-assurance controls enabled alongside real
+# supporting infrastructure (upstream SMTP MTA via Mailpit, S3 MFT target via
+# MinIO, and optional ClamAV under `--profile av`).
+#
+# Usage (Local Workstation, no antivirus — pass your active context, e.g. colima or orbstack):
+#   docker --context colima compose -f docker-compose.assurance.yml up -d --build
+#
+# Usage (with ClamAV; `--profile av` only starts clamd, GANTRY_CLAMD_ADDR makes Gantry use it):
+#   GANTRY_CLAMD_ADDR=clamav:3310 GANTRY_CLAMAV_FAIL_CLOSED=true \
+#     docker compose -f docker-compose.assurance.yml --profile av up -d --build
+#
+# Tear down (including ephemeral volumes):
+#   docker --context colima compose -f docker-compose.assurance.yml --profile av down -v
+
+services:
+  gantry-assurance:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gantry-assurance:local
+    container_name: gantry-assurance
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      mailpit:
+        condition: service_started
+    ports:
+      - "${GANTRY_ASSURANCE_BIND_HOST:-127.0.0.1}:18080:8080"
+      - "${GANTRY_ASSURANCE_BIND_HOST:-127.0.0.1}:11344:1344"
+      - "${GANTRY_ASSURANCE_BIND_HOST:-127.0.0.1}:12525:2525"
+    environment:
+      GANTRY_BIND: "0.0.0.0:8080"
+      GANTRY_DATA_DIR: "/data"
+      GANTRY_CLASSIFICATION_PRESET: "${GANTRY_CLASSIFICATION_PRESET:-au_pspf_ism}"
+      GANTRY_ADMIN_PASSWORD: "${GANTRY_ASSURANCE_ADMIN_PASSWORD:-Gantry-Assurance-Lab-2026!}"
+      GANTRY_NO_AUTH: "false"
+      GANTRY_CDR_SANDBOX: "true"
+      GANTRY_ENCRYPT_AT_REST: "true"
+      GANTRY_ISM_PASSWORD_POLICY: "true"
+      GANTRY_ICAP_BIND: "0.0.0.0:1344"
+      GANTRY_ICAP_POLICY: "default"
+      GANTRY_SMTP_BIND: "0.0.0.0:2525"
+      GANTRY_SMTP_UPSTREAM: "mailpit:1025"
+      GANTRY_SMTP_POLICY: "external-exchange"
+      GANTRY_CLAMD_ADDR: "${GANTRY_CLAMD_ADDR:-}"
+      GANTRY_CLAMAV_FAIL_CLOSED: "${GANTRY_CLAMAV_FAIL_CLOSED:-false}"
+      GANTRY_MFT_S3_SECRET: "${S3_ASSURANCE_SECRET_KEY:-Gantry-S3-Assurance-2026!}"
+      GANTRY_API_RATE_LIMIT_RPM: "0"
+      GANTRY_LOG_FORMAT: "json"
+      RUST_LOG: "${RUST_LOG:-info,gantry_server=info}"
+    volumes:
+      - gantry_assurance_data:/data
+      - gantry_assurance_watched:/data/connectors
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/usr/local/bin/gantry",
+          "--healthcheck",
+          "http://127.0.0.1:8080/readyz",
+        ]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 6
+
+  # Real RFC 5321 upstream SMTP sink with web UI & REST API (http://127.0.0.1:18025)
+  # to verify CDR-sanitised emails are relayed and blocked emails never arrive.
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: gantry-assurance-mailpit
+    restart: unless-stopped
+    ports:
+      - "${GANTRY_ASSURANCE_BIND_HOST:-127.0.0.1}:18025:8025"
+    environment:
+      MP_SMTP_BIND_ADDR: "0.0.0.0:1025"
+      MP_UI_BIND_ADDR: "0.0.0.0:8025"
+      MP_MAX_MESSAGES: "1000"
+
+  # S3-compatible pure-Rust object store (RustFS) for MFT connector & diode bundle verification
+  s3:
+    image: rustfs/rustfs:latest
+    container_name: gantry-assurance-s3
+    restart: unless-stopped
+    ports:
+      - "${GANTRY_ASSURANCE_BIND_HOST:-127.0.0.1}:19000:9000"
+      - "${GANTRY_ASSURANCE_BIND_HOST:-127.0.0.1}:19001:9001"
+    environment:
+      RUSTFS_ACCESS_KEY: "${S3_ASSURANCE_ACCESS_KEY:-gantryassurance}"
+      RUSTFS_SECRET_KEY: "${S3_ASSURANCE_SECRET_KEY:-Gantry-S3-Assurance-2026!}"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+    volumes:
+      - gantry_assurance_s3:/data
+
+  # Optional ClamAV daemon (`--profile av`) for multi-AV external verification
+  clamav:
+    image: clamav/clamav:latest
+    platform: linux/amd64
+    container_name: gantry-assurance-clamav
+    profiles: ["av"]
+    ports:
+      - "${GANTRY_ASSURANCE_BIND_HOST:-127.0.0.1}:13310:3310"
+
+  # Optional Squid Proxy -> Gantry ICAP interop (`--profile interop`)
+  squid:
+    image: ubuntu/squid:latest
+    container_name: gantry-assurance-squid
+    profiles: ["interop"]
+    depends_on:
+      gantry-assurance:
+        condition: service_healthy
+    ports:
+      - "${GANTRY_ASSURANCE_BIND_HOST:-127.0.0.1}:13128:3128"
+    volumes:
+      - ./scripts/squid-assurance.conf:/etc/squid/squid.conf:ro
+
+  # Lightweight internal HTTP origin serving dirty HTML & XXE XML for Squid->ICAP interop tests
+  interop-origin:
+    image: python:3.12-slim
+    container_name: gantry-assurance-origin
+    profiles: ["interop"]
+    command:
+      - python3
+      - -c
+      - |
+        import http.server, socketserver
+        FILES = {
+          '/dirty.html': ('text/html', b'<html><body><h1>Squid ICAP Test</h1><script>alert("squid_xss")</script><p>Safe Origin Text</p></body></html>'),
+          '/xxe.xml': ('application/xml', b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><root>&xxe;</root>'),
+        }
+        class H(http.server.BaseHTTPRequestHandler):
+          def do_GET(self):
+            ct, data = FILES.get(self.path, ('text/plain', b'ok'))
+            self.send_response(200)
+            self.send_header('Content-Type', ct)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        socketserver.TCPServer(('0.0.0.0', 8081), H).serve_forever()
+
+  # Independent third-party CDR validator & visual fidelity oracle (`--profile oracle`)
+  cdr-oracle:
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile.oracle
+    image: gantry-cdr-oracle:local
+    container_name: gantry-assurance-oracle
+    profiles: ["oracle"]
+    depends_on:
+      gantry-assurance:
+        condition: service_healthy
+    environment:
+      GANTRY_ORACLE_URL: "http://gantry-assurance:8080"
+      GANTRY_ORACLE_USER: "admin"
+      GANTRY_ORACLE_PASS: "${GANTRY_ASSURANCE_ADMIN_PASSWORD:-Gantry-Assurance-Lab-2026!}"
+
+  # Head-to-head market software benchmark: Gantry vs MAT2 vs Pixel-Flattening CDR (`--profile benchmark`)
+  market-benchmark:
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile.benchmark
+    image: gantry-market-benchmark:local
+    container_name: gantry-assurance-benchmark
+    profiles: ["benchmark"]
+    depends_on:
+      gantry-assurance:
+        condition: service_healthy
+    environment:
+      GANTRY_BENCH_URL: "http://gantry-assurance:8080"
+      GANTRY_BENCH_USER: "admin"
+      GANTRY_BENCH_PASS: "${GANTRY_ASSURANCE_ADMIN_PASSWORD:-Gantry-Assurance-Lab-2026!}"
+
+volumes:
+  gantry_assurance_data:
+    driver: local
+  gantry_assurance_watched:
+    driver: local
+  gantry_assurance_s3:
+    driver: local

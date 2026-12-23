@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::future::join_all;
+use futures::FutureExt;
 use gantry_identify::identify_bytes_with_name;
 use gantry_markings::ClassificationEngine;
 use gantry_models::{
@@ -357,16 +358,33 @@ impl Dispatcher {
             .saturating_mul(2)
             .max(256 * 1024 * 1024);
 
-        let initial_temp_data: Arc<BTreeMap<String, serde_json::Value>> = Arc::new(
-            submission
-                .params
-                .initial_data
-                .as_deref()
-                .and_then(|raw| {
-                    serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw).ok()
-                })
-                .unwrap_or_default(),
-        );
+        let mut init_td: BTreeMap<String, serde_json::Value> = submission
+            .params
+            .initial_data
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<BTreeMap<String, serde_json::Value>>(raw).ok())
+            .unwrap_or_default();
+        if !submission.params.file_passwords.is_empty() {
+            let mut merged_pw: Vec<serde_json::Value> = init_td
+                .get("passwords")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for pw in &submission.params.file_passwords {
+                let trimmed = pw.trim();
+                if !trimmed.is_empty()
+                    && trimmed.len() <= 256
+                    && merged_pw.len() < 8
+                    && !merged_pw.iter().any(|v| v.as_str() == Some(trimmed))
+                {
+                    merged_pw.push(serde_json::Value::String(trimmed.to_string()));
+                }
+            }
+            if !merged_pw.is_empty() {
+                init_td.insert("passwords".to_string(), serde_json::Value::Array(merged_pw));
+            }
+        }
+        let initial_temp_data: Arc<BTreeMap<String, serde_json::Value>> = Arc::new(init_td);
 
         let submitter_c12n = submitter_c12n_override
             .unwrap_or_else(|| self.resolve_submitter_classification(&submission));
@@ -572,6 +590,7 @@ impl Dispatcher {
                         }
                         let _permit = sem.acquire_owned().await.ok();
                         self.run_or_fetch_service(
+                            is_ephemeral,
                             &sid,
                             &sha256,
                             &file_name,
@@ -617,6 +636,10 @@ impl Dispatcher {
                                         .copied()
                                         .unwrap_or(0)
                                         .saturating_add(cached.score);
+                            }
+
+                            if !backend.is_ephemeral() {
+                                self.extend_cached_result_expiry(&cached, submission.expiry_ts);
                             }
 
                             match backend {
@@ -699,6 +722,10 @@ impl Dispatcher {
                             }
                         }
                         StageExecOutcome::Executed(mut exec) => {
+                            let incomplete_reason = exec
+                                .temp_data_updates
+                                .remove(gantry_services::SCAN_INCOMPLETE_KEY)
+                                .map(|v| v.as_str().unwrap_or("content was skipped").to_string());
                             if !exec.temp_data_updates.is_empty() {
                                 let td = Arc::make_mut(&mut file_temp_data);
                                 for (k, v) in &exec.temp_data_updates {
@@ -766,6 +793,22 @@ impl Dispatcher {
                             // 4. Enforce depth/count/byte caps BEFORE identifying, hashing, writing
                             //    to filestore/DB, or buffering native extracted artifacts.
                             let mut batch_new_extracted: u32 = 0;
+                            let mut truncated = false;
+                            if let Some(reason) = incomplete_reason {
+                                truncated = true;
+                                self.record_dispatch_error(
+                                    backend,
+                                    &sid,
+                                    &item.sha256,
+                                    &exec.spec.name,
+                                    &exec.spec.version,
+                                    ErrorType::MaxFilesReached,
+                                    reason,
+                                    &final_c12n,
+                                    &mut error_keys,
+                                    &mut error_keys_set,
+                                );
+                            }
                             for art in exec.native_extracted {
                                 if art.data.is_empty() {
                                     continue;
@@ -791,11 +834,13 @@ impl Dispatcher {
                                         &mut error_keys,
                                         &mut error_keys_set,
                                     );
+                                    truncated = true;
                                     continue;
                                 }
 
                                 if art.is_supplementary {
                                     if total_supplementary >= max_supplementary {
+                                        truncated = true;
                                         continue;
                                     }
                                     total_supplementary = total_supplementary.saturating_add(1);
@@ -816,6 +861,7 @@ impl Dispatcher {
                                             &mut error_keys,
                                             &mut error_keys_set,
                                         );
+                                        truncated = true;
                                         continue;
                                     }
                                     if total_extracted.saturating_add(batch_new_extracted)
@@ -836,6 +882,7 @@ impl Dispatcher {
                                             &mut error_keys,
                                             &mut error_keys_set,
                                         );
+                                        truncated = true;
                                         continue;
                                     }
                                     batch_new_extracted = batch_new_extracted.saturating_add(1);
@@ -1006,8 +1053,11 @@ impl Dispatcher {
                                 != Some(exec.list_gen.as_str());
                             let must_salt = submission.params.ignore_cache
                                 || exec.spec.disable_cache
+                                || never_cached(&exec.spec.name)
+                                || (exec.sections.is_empty() && is_online_engine(&exec.spec.name))
                                 || exec.cache_key_blocked
                                 || list_gen_changed
+                                || truncated
                                 || final_c12n != submission.classification;
                             let effective_params_hash = if must_salt {
                                 let salt = &Uuid::new_v4().simple().to_string()[..8];
@@ -1041,7 +1091,13 @@ impl Dispatcher {
                                 extracted: extracted_files.clone(),
                                 supplementary: supplementary_files,
                                 drop_file: exec.drop_file,
-                                temp_submission_data: exec.temp_data_updates,
+                                temp_submission_data: {
+                                    // Used by later stages of this submission only. Passwords are
+                                    // never written to the results table.
+                                    let mut stored = exec.temp_data_updates;
+                                    stored.remove("last_archive_password");
+                                    stored
+                                },
                                 partial: false,
                                 service_context: None,
                             };
@@ -1239,6 +1295,7 @@ impl Dispatcher {
     #[allow(clippy::too_many_arguments)]
     async fn run_or_fetch_service(
         &self,
+        is_ephemeral: bool,
         sid: &str,
         sha256: &str,
         file_name: &str,
@@ -1306,6 +1363,16 @@ impl Dispatcher {
             "__list_gen".to_string(),
             serde_json::Value::String(list_gen.clone()),
         );
+        // `temp_data` (archive passwords, findings from earlier services) and an exhausted
+        // extraction depth both change what a service returns, so they must change the key.
+        cache_hash_map.insert(
+            "__temp_data".to_string(),
+            serde_json::to_value(&temp_data).unwrap_or_default(),
+        );
+        cache_hash_map.insert(
+            "__depth_exhausted".to_string(),
+            serde_json::Value::Bool(depth >= max_depth),
+        );
 
         let params_hash = hash_params(tool_version.as_deref(), &cache_hash_map);
 
@@ -1315,9 +1382,18 @@ impl Dispatcher {
         // and all extracted/supplementary file records so disjunctive group expansion or stale
         // caches can never leak classified findings.
         let mut cache_key_blocked = false;
-        if !params.ignore_cache && !spec.disable_cache {
+        if !params.ignore_cache && !spec.disable_cache && !never_cached(&spec.name) {
             let candidate_key = result_cache_key(sha256, &spec.name, &spec.version, &params_hash);
-            if let Ok(Some(cached)) = self.storage.db.get_result(&candidate_key) {
+            let usable =
+                |r: &AnalysisResult| !(r.sections.is_empty() && is_online_engine(&spec.name));
+            if let Some(cached) = self
+                .storage
+                .db
+                .get_result(&candidate_key)
+                .ok()
+                .flatten()
+                .filter(usable)
+            {
                 let c12n_ok = self.is_item_allowed_for_submission(
                     submission_c12n,
                     submitter_c12n,
@@ -1327,7 +1403,11 @@ impl Dispatcher {
                     submission_c12n,
                     submitter_c12n,
                 );
+                // Inline scans hold child files in memory only. A cached result names its children
+                // but does not carry their bytes, so reusing it would leave them unscanned.
+                let children_available = !is_ephemeral || cached.extracted.is_empty();
                 if c12n_ok
+                    && children_available
                     && self
                         .verify_cached_result_integrity(&cached, submission_c12n, submitter_c12n)
                         .await
@@ -1387,8 +1467,11 @@ impl Dispatcher {
                         Err(_) => Err(()),
                     }
                 } else {
-                    match tokio::time::timeout(timeout, native_svc.execute(&req)).await {
-                        Ok(inner) => Ok(inner),
+                    // A panicking service must fail this one scan, not strand the submission.
+                    let guarded = std::panic::AssertUnwindSafe(native_svc.execute(&req));
+                    match tokio::time::timeout(timeout, guarded.catch_unwind()).await {
+                        Ok(Ok(inner)) => Ok(inner),
+                        Ok(Err(_)) => Ok(Err(anyhow::anyhow!("service panicked"))),
                         Err(_) => Err(()),
                     }
                 };
@@ -1543,6 +1626,39 @@ impl Dispatcher {
                 false,
                 submission_c12n,
             ))
+        }
+    }
+
+    /// Keep a reused result, and the child files it names, for as long as the newest
+    /// submission that relies on them.
+    fn extend_cached_result_expiry(
+        &self,
+        cached: &AnalysisResult,
+        wanted: Option<chrono::DateTime<Utc>>,
+    ) {
+        let outlives = |have: Option<chrono::DateTime<Utc>>| match (have, wanted) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(h), Some(w)) => h >= w,
+        };
+        if !outlives(cached.expiry_ts) {
+            let mut extended = cached.clone();
+            extended.expiry_ts = wanted;
+            if let Err(err) = self.storage.db.put_result(&extended) {
+                warn!(error = %err, key = %cached.key, "failed extending cached result expiry");
+            }
+        }
+        for child in cached.extracted.iter().chain(cached.supplementary.iter()) {
+            let sha = child.sha256.to_ascii_lowercase();
+            if let Ok(Some(mut info)) = self.storage.db.get_file(&sha) {
+                if !outlives(info.expiry_ts) {
+                    info.expiry_ts = wanted;
+                    let _ = self
+                        .storage
+                        .db
+                        .save_or_freshen_file(&info, Some(&self.storage.markings));
+                }
+            }
         }
     }
 
@@ -2856,6 +2972,32 @@ fn matches_service_selector(selectors: &[String], spec: &ServiceSpec) -> bool {
         !s.is_empty()
             && (s.eq_ignore_ascii_case(&spec.name) || s.eq_ignore_ascii_case(&spec.category))
     })
+}
+
+/// Antivirus engines whose answer depends on the signatures loaded now. `disable_cache` alone is not
+/// enough: databases written by earlier versions hold these services with caching on.
+fn never_cached(service: &str) -> bool {
+    [
+        "ClamAV",
+        "IcapMultiAv",
+        "MicrosoftDefender",
+        "MetaDefenderCore",
+    ]
+    .iter()
+    .any(|s| s.eq_ignore_ascii_case(service))
+}
+
+/// Online reputation services return an empty result when they are rate-limited or unreachable, so
+/// an empty result is not worth reusing.
+fn is_online_engine(service: &str) -> bool {
+    [
+        "MetaDefender",
+        "VirusTotal",
+        "MicrosoftDefenderCloud",
+        "CapeSandbox",
+    ]
+    .iter()
+    .any(|s| s.eq_ignore_ascii_case(service))
 }
 
 /// Strict per-service ALLOWLIST of safe user-overridable submission parameters.

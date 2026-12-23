@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
-use gantry_models::{ServiceSpec, ServiceStage};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -13,7 +14,7 @@ use crate::external_intel::{
     is_blocked_metadata_hostname, is_blocked_metadata_or_link_local_ip, is_tlp_red,
 };
 use crate::sdk::{
-    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder,
+    heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
 };
 
@@ -54,17 +55,16 @@ fn extract_host_from_tcp_addr(addr: &str) -> &str {
     }
 }
 
-/// Returns `true` only when `addr` targets a loopback host (`127.0.0.0/8`, `::1`, or `localhost`).
-pub(crate) fn is_loopback_addr(addr: &str) -> bool {
-    let host = extract_host_from_tcp_addr(addr);
-    let host_clean = host.trim_end_matches('.');
-    if host_clean.eq_ignore_ascii_case("localhost") {
-        return true;
+/// True for addresses on this host or a private network (RFC 1918, IPv6 unique local). A restricted
+/// file sent there stays inside the operator's network.
+fn is_private_network_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_loopback() || v4.is_private(),
+            None => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        },
     }
-    host_clean
-        .parse::<IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
 }
 
 fn validate_clamd_target_static(addr: &str) -> anyhow::Result<String> {
@@ -111,8 +111,11 @@ async fn resolve_validated_clamd_addrs(addr: &str) -> anyhow::Result<Vec<SocketA
 }
 
 async fn connect_clamd(addr: &str) -> anyhow::Result<TcpStream> {
-    let target = normalize_tcp_addr(addr);
-    let addrs = resolve_validated_clamd_addrs(target).await?;
+    let addrs = resolve_validated_clamd_addrs(addr).await?;
+    connect_first(&addrs).await
+}
+
+async fn connect_first(addrs: &[SocketAddr]) -> anyhow::Result<TcpStream> {
     let mut last_err: Option<anyhow::Error> = None;
     for sa in addrs {
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(sa)).await {
@@ -125,7 +128,7 @@ async fn connect_clamd(addr: &str) -> anyhow::Result<TcpStream> {
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("failed to connect to clamd at {target}")))
+    Err(last_err.unwrap_or_else(|| anyhow!("no clamd address to connect to")))
 }
 
 async fn read_nul_response(stream: &mut TcpStream) -> anyhow::Result<String> {
@@ -161,6 +164,115 @@ pub async fn ping_clamd_tcp(addr: &str) -> anyhow::Result<bool> {
         .map_err(|_| anyhow!("timed out sending zPING to clamd"))??;
     let resp = read_nul_response(&mut stream).await?;
     Ok(resp.eq_ignore_ascii_case("PONG"))
+}
+
+/// Parsed ClamAV daemon health and signature definition freshness snapshot from `zVERSION`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClamAvHealthSnapshot {
+    pub configured: bool,
+    pub endpoint: Option<String>,
+    pub reachable: bool,
+    pub fail_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_db_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_db_timestamp: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_age_hours: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Parse a `clamd` `zVERSION` banner (e.g. `ClamAV 1.4.1/27488/Thu Dec 18 09:20:00 2026`)
+/// into structured version, signature DB build number, and UTC signature timestamp.
+pub fn parse_clamd_version_banner(
+    banner: &str,
+) -> (Option<String>, Option<u64>, Option<DateTime<Utc>>) {
+    let trimmed = banner.trim();
+    if trimmed.is_empty() {
+        return (None, None, None);
+    }
+    let mut parts = trimmed.splitn(3, '/');
+    let engine = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let db_ver = parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+    let db_ts = parts.next().and_then(|raw_date| {
+        let s = raw_date.trim();
+        // Standard clamd ctime format: "Thu Dec 18 09:20:00 2026" or "Thu Dec  8 09:20:00 2026"
+        let normalized: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        NaiveDateTime::parse_from_str(&normalized, "%a %b %e %H:%M:%S %Y")
+            .or_else(|_| NaiveDateTime::parse_from_str(&normalized, "%a %b %d %H:%M:%S %Y"))
+            .or_else(|_| {
+                let without_wday = normalized
+                    .split_once(' ')
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(&normalized);
+                NaiveDateTime::parse_from_str(without_wday, "%b %e %H:%M:%S %Y")
+                    .or_else(|_| NaiveDateTime::parse_from_str(without_wday, "%b %d %H:%M:%S %Y"))
+            })
+            .ok()
+            .map(|ndt| ndt.and_utc())
+    });
+    (engine, db_ver, db_ts)
+}
+
+/// Probe live `clamd` health and signature definition freshness over TCP (`zPING` + `zVERSION`).
+pub async fn check_clamd_health(addr: &str, fail_closed: bool) -> ClamAvHealthSnapshot {
+    let normalized = normalize_tcp_addr(addr).to_string();
+    if let Err(err) = validate_clamd_target_static(&normalized) {
+        return ClamAvHealthSnapshot {
+            configured: true,
+            endpoint: Some(normalized),
+            reachable: false,
+            fail_closed,
+            raw_version: None,
+            engine_version: None,
+            signature_db_version: None,
+            signature_db_timestamp: None,
+            signature_age_hours: None,
+            error: Some(err.to_string()),
+        };
+    }
+
+    match version_clamd_tcp(&normalized).await {
+        Ok(banner) => {
+            let (engine_version, signature_db_version, signature_db_timestamp) =
+                parse_clamd_version_banner(&banner);
+            let signature_age_hours =
+                signature_db_timestamp.map(|ts| (Utc::now() - ts).num_hours().max(0));
+            ClamAvHealthSnapshot {
+                configured: true,
+                endpoint: Some(normalized),
+                reachable: true,
+                fail_closed,
+                raw_version: Some(banner),
+                engine_version,
+                signature_db_version,
+                signature_db_timestamp,
+                signature_age_hours,
+                error: None,
+            }
+        }
+        Err(err) => ClamAvHealthSnapshot {
+            configured: true,
+            endpoint: Some(normalized),
+            reachable: false,
+            fail_closed,
+            raw_version: None,
+            engine_version: None,
+            signature_db_version: None,
+            signature_db_timestamp: None,
+            signature_age_hours: None,
+            error: Some(err.to_string()),
+        },
+    }
 }
 
 /// Send `zVERSION\0` to a `clamd` TCP endpoint and return the daemon version banner.
@@ -203,7 +315,12 @@ pub fn parse_clamd_response(resp: &str) -> anyhow::Result<ClamScanOutcome> {
 /// Stream a byte slice to a `clamd` TCP endpoint using the `zINSTREAM\0` protocol
 /// (64 KiB big-endian `u32` length-prefixed chunks terminated by a `0u32` frame).
 pub async fn scan_clamd_tcp(addr: &str, bytes: &[u8]) -> anyhow::Result<ClamScanOutcome> {
-    let mut stream = connect_clamd(addr).await?;
+    let addrs = resolve_validated_clamd_addrs(addr).await?;
+    scan_clamd_at(&addrs, bytes).await
+}
+
+async fn scan_clamd_at(addrs: &[SocketAddr], bytes: &[u8]) -> anyhow::Result<ClamScanOutcome> {
+    let mut stream = connect_first(addrs).await?;
 
     let write_res: anyhow::Result<()> = tokio::time::timeout(IO_TIMEOUT, async {
         stream.write_all(b"zINSTREAM\0").await?;
@@ -242,17 +359,32 @@ pub async fn scan_clamd_tcp(addr: &str, bytes: &[u8]) -> anyhow::Result<ClamScan
 #[derive(Debug, Default, Clone)]
 pub struct ClamAvService {
     addr: Option<String>,
+    fail_closed: Option<bool>,
 }
 
 impl ClamAvService {
     pub fn new() -> Self {
-        Self { addr: None }
+        Self {
+            addr: None,
+            fail_closed: None,
+        }
     }
 
     /// Create a `ClamAvService` pinned to a specific TCP endpoint (e.g. for tests or static config).
     pub fn with_addr(addr: impl Into<String>) -> Self {
         Self {
             addr: Some(addr.into()),
+            fail_closed: None,
+        }
+    }
+
+    /// Create a `ClamAvService` pinned to an endpoint with explicit fail-closed enforcement.
+    /// When `fail_closed == true`, an unreachable or timed-out `clamd` emits a critical
+    /// `CLAMAV-2` fail-closed block heuristic instead of silently passing the file as clean.
+    pub fn with_addr_fail_closed(addr: impl Into<String>, fail_closed: bool) -> Self {
+        Self {
+            addr: Some(addr.into()),
+            fail_closed: Some(fail_closed),
         }
     }
 
@@ -271,6 +403,48 @@ impl ClamAvService {
         }
         None
     }
+
+    fn resolve_fail_closed(&self, req: &ServiceRequest) -> bool {
+        if let Some(fc) = self.fail_closed {
+            return fc;
+        }
+        if let Ok(v) = std::env::var("GANTRY_CLAMAV_FAIL_CLOSED") {
+            if matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ) {
+                return true;
+            }
+        }
+        req.param_bool("fail_closed", false)
+    }
+}
+
+fn clamav_fail_closed_output(addr: &str, reason: &str) -> ServiceOutput {
+    let mut kv = BTreeMap::new();
+    kv.insert("engine", serde_json::json!("ClamAV"));
+    kv.insert("endpoint", serde_json::json!(normalize_tcp_addr(addr)));
+    kv.insert("verdict", serde_json::json!("UNAVAILABLE_FAIL_CLOSED"));
+    kv.insert("error", serde_json::json!(reason));
+    let mut sigs = BTreeMap::new();
+    sigs.insert("clamd.unreachable".to_string(), 1);
+    let mut out = ResultBuilder::new();
+    out.add_section(
+        SectionBuilder::new("ClamAV Fail-Closed: Scanner Unreachable")
+            .key_value(&kv)
+            .heuristic(section_heuristic(
+                "CLAMAV-2",
+                "ClamAV Scanner Unavailable (Fail-Closed)",
+                1000,
+                &[],
+                sigs,
+                format!(
+                    "ClamAV clamd at '{}' did not scan the file while fail_closed mode is active: {reason}",
+                    normalize_tcp_addr(addr)
+                ),
+            )),
+    );
+    out.build()
 }
 
 #[async_trait]
@@ -279,24 +453,41 @@ impl GantryService for ClamAvService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Pure-Rust async ClamAV (clamd) scanner speaking the zINSTREAM protocol over TCP.",
+            "Pure-Rust async ClamAV (clamd) scanner speaking the zINSTREAM protocol over TCP with optional fail-closed availability enforcement.",
             "Antivirus",
             ServiceStage::Core,
             ".*",
             Some("empty"),
             30,
-            false,
-            Vec::new(),
-            vec![heuristic_def(
-                SERVICE_NAME,
-                "CLAMAV-1",
-                "ClamAV Malware Signature Match",
-                "ClamAV clamd detected a known malware signature in the submitted file.",
-                ".*",
-                1000,
-                Some(1000),
-                &["T1204"],
+            // A verdict depends on the signatures loaded now, and an outage is not a verdict.
+            true,
+            vec![param_def(
+                "fail_closed",
+                ServiceParamType::Bool,
+                serde_json::json!(false),
             )],
+            vec![
+                heuristic_def(
+                    SERVICE_NAME,
+                    "CLAMAV-1",
+                    "ClamAV Malware Signature Match",
+                    "ClamAV clamd detected a known malware signature in the submitted file.",
+                    ".*",
+                    1000,
+                    Some(1000),
+                    &["T1204"],
+                ),
+                heuristic_def(
+                    SERVICE_NAME,
+                    "CLAMAV-2",
+                    "ClamAV Scanner Unavailable (Fail-Closed)",
+                    "ClamAV clamd was unreachable or timed out while fail_closed enforcement is enabled.",
+                    ".*",
+                    1000,
+                    Some(1000),
+                    &[],
+                ),
+            ],
         )
     }
 
@@ -304,9 +495,13 @@ impl GantryService for ClamAvService {
         let Some(addr) = self.resolve_addr() else {
             return Some(ScanEngineAvailability::NotConfigured);
         };
-        if !is_loopback_addr(&addr) && is_tlp_red(classification) {
+        // A host name is resolved when the scan runs, which reports the same problem then.
+        let is_public = normalize_tcp_addr(&addr)
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| !is_private_network_ip(a.ip()));
+        if is_public && is_tlp_red(classification) {
             return Some(ScanEngineAvailability::Withheld(
-                "remote clamd may not receive files at this classification; run clamd on this host"
+                "clamd outside the private network may not receive files at this classification"
                     .to_string(),
             ));
         }
@@ -318,11 +513,27 @@ impl GantryService for ClamAvService {
             return Ok(ServiceOutput::default());
         }
 
+        let fail_closed = self.resolve_fail_closed(req);
         let Some(addr) = self.resolve_addr() else {
             return Ok(ServiceOutput::default());
         };
 
-        if !is_loopback_addr(&addr) && is_tlp_red(&req.file_info.classification) {
+        // Enforce SSRF policy before attempting any TCP connection.
+        validate_clamd_target_static(&addr)?;
+
+        // Resolve once and connect to exactly these addresses. Checking a name and then resolving it
+        // again would let its DNS answer change to a public host in between.
+        let resolved = resolve_validated_clamd_addrs(&addr).await;
+        let leaves_network = resolved
+            .as_ref()
+            .is_ok_and(|addrs| !addrs.iter().all(|a| is_private_network_ip(a.ip())));
+        if leaves_network && is_tlp_red(&req.file_info.classification) {
+            if fail_closed {
+                return Ok(clamav_fail_closed_output(
+                    &addr,
+                    "file classification does not allow scanning by a clamd outside the private network",
+                ));
+            }
             let mut out = ResultBuilder::new();
             let sec = SectionBuilder::new(
                 "ClamAV: Outbound Scan Blocked (TLP:RED / TLP:AMBER+STRICT Guardrail)",
@@ -333,17 +544,38 @@ impl GantryService for ClamAvService {
                 req.file_info.classification
             ));
             out.add_section(sec);
+            out.add_temp_data(
+                crate::SCAN_INCOMPLETE_KEY,
+                serde_json::json!("clamd outside the private network may not receive this file"),
+            );
             return Ok(out.build());
         }
 
-        // Enforce SSRF policy before attempting any TCP connection.
-        validate_clamd_target_static(&addr)?;
-
-        let outcome = match scan_clamd_tcp(&addr, &req.file_bytes).await {
+        let scanned = match resolved {
+            Ok(addrs) => scan_clamd_at(&addrs, &req.file_bytes).await,
+            Err(err) => Err(err),
+        };
+        let outcome = match scanned {
+            // clamd answered but did not scan the file, for example because it is larger than
+            // `StreamMaxLength`. An attacker controls that, so it is never a pass.
+            Ok(ClamScanOutcome::Error(msg)) => {
+                tracing::warn!(addr = %addr, error = %msg, "clamd returned scan error");
+                if fail_closed {
+                    return Ok(clamav_fail_closed_output(&addr, &msg));
+                }
+                return Err(anyhow!(
+                    "ClamAV scan error from '{}': {msg}",
+                    normalize_tcp_addr(&addr)
+                ));
+            }
             Ok(outcome) => outcome,
             Err(err) => {
                 if err.to_string().contains("blocked by SSRF policy") {
                     return Err(err);
+                }
+                if fail_closed {
+                    tracing::warn!(addr = %addr, error = %err, "clamd unreachable under fail_closed policy; blocking file");
+                    return Ok(clamav_fail_closed_output(&addr, &err.to_string()));
                 }
                 tracing::warn!(addr = %addr, error = %err, "clamd unreachable or scan failed");
                 return Err(anyhow!("clamd did not complete the scan"));
@@ -377,14 +609,7 @@ impl GantryService for ClamAvService {
 
                 out.add_section(sec);
             }
-            ClamScanOutcome::Error(msg) => {
-                tracing::warn!(addr = %addr, error = %msg, "clamd returned scan error");
-                return Err(anyhow!(
-                    "ClamAV scan error from '{}': {}",
-                    normalize_tcp_addr(&addr),
-                    msg
-                ));
-            }
+            ClamScanOutcome::Error(_) => unreachable!("handled above"),
         }
 
         Ok(out.build())
@@ -396,14 +621,26 @@ mod hardening_tests {
     use super::*;
 
     #[test]
-    fn loopback_addr_detection_works() {
-        assert!(is_loopback_addr("127.0.0.1:3310"));
-        assert!(is_loopback_addr("tcp://127.0.0.1:3310"));
-        assert!(is_loopback_addr("clamd://localhost:3310"));
-        assert!(is_loopback_addr("[::1]:3310"));
-        assert!(!is_loopback_addr("10.0.0.5:3310"));
-        assert!(!is_loopback_addr("clamd.internal.corp:3310"));
-        assert!(!is_loopback_addr("169.254.169.254:3310"));
+    fn private_network_addresses_are_recognised() {
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.5",
+            "172.18.0.3",
+            "192.168.1.10",
+            "fd12:3456::1",
+            "::ffff:10.0.0.5",
+        ] {
+            assert!(is_private_network_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_private_network_ip(ip.parse().unwrap()), "{ip}");
+        }
     }
 
     #[tokio::test]

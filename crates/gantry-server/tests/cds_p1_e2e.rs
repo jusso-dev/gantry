@@ -80,8 +80,7 @@ fn make_aes_zip_with_csv(password: &str) -> Vec<u8> {
     let mut cur = Cursor::new(Vec::new());
     {
         let mut zw = ZipWriter::new(&mut cur);
-        let opts =
-            SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, password);
+        let opts = SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, password);
         zw.start_file("summary.csv", opts).unwrap();
         zw.write_all(b"item,amount\nwidgets,42\n").unwrap();
         zw.finish().unwrap();
@@ -226,7 +225,10 @@ async fn priority1_cds_controls_markings_mip_keywords_decrypt_receipts_and_month
         .filter_map(|v| v.as_str())
         .collect();
     assert!(reasons.contains(&"marking_mismatch"), "reasons={reasons:?}");
-    assert!(reasons.contains(&"mip_label_mismatch"), "reasons={reasons:?}");
+    assert!(
+        reasons.contains(&"mip_label_mismatch"),
+        "reasons={reasons:?}"
+    );
     assert!(reasons.contains(&"dirty_word_match"), "reasons={reasons:?}");
     assert!(reasons.contains(&"caveat_blocked"), "reasons={reasons:?}");
     let held_tx_id = sub1_json["api_response"]["transfer"]["id"]
@@ -296,7 +298,10 @@ async fn priority1_cds_controls_markings_mip_keywords_decrypt_receipts_and_month
     )
     .unwrap();
     assert_eq!(enc_fail_json["api_response"]["released"], false);
-    assert_eq!(enc_fail_json["api_response"]["decryption"]["status"], "failed_closed");
+    assert_eq!(
+        enc_fail_json["api_response"]["decryption"]["status"],
+        "failed_closed"
+    );
 
     // 5. Same encrypted AES-256 ZIP WITH submitter password -> decrypts, inspects, rebuilds clean, releases!
     let sub_enc_ok = app
@@ -330,7 +335,10 @@ async fn priority1_cds_controls_markings_mip_keywords_decrypt_receipts_and_month
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(enc_ok_json["api_response"]["decryption"]["status"], "decrypted");
+    assert_eq!(
+        enc_ok_json["api_response"]["decryption"]["status"],
+        "decrypted"
+    );
     assert_eq!(enc_ok_json["api_response"]["released"], true);
     let released_tx_id = enc_ok_json["api_response"]["transfer"]["id"]
         .as_str()
@@ -347,7 +355,9 @@ async fn priority1_cds_controls_markings_mip_keywords_decrypt_receipts_and_month
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/v4/transfer/quarantine/{released_tx_id}/receipt"))
+                .uri(format!(
+                    "/api/v4/transfer/quarantine/{released_tx_id}/receipt"
+                ))
                 .header(header::COOKIE, &cookie)
                 .body(axum::body::Body::empty())
                 .unwrap(),
@@ -463,6 +473,7 @@ async fn priority1_cds_controls_markings_mip_keywords_decrypt_receipts_and_month
         schema_version: "1.0".to_string(),
         transfer_id: "tx-forged".to_string(),
         sequence_number: None,
+        channel_id: None,
         filename: "forged.txt".to_string(),
         input_sha256: "a".repeat(64),
         output_sha256: "b".repeat(64),
@@ -536,7 +547,10 @@ async fn priority1_cds_controls_markings_mip_keywords_decrypt_receipts_and_month
         .find(|p| p["name"] == "au-cds-strict")
         .expect("au-cds-strict policy");
     assert!(
-        strict_pol["decryption_passwords"].as_array().unwrap().is_empty(),
+        strict_pol["decryption_passwords"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
         "Non-admin MUST NOT see decryption_passwords"
     );
     assert!(

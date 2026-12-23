@@ -132,9 +132,7 @@ async fn unreachable_antivirus_holds_the_file_and_is_never_reused_as_clean() {
     // A remote daemon may not receive restricted files, which leaves them unscanned by it.
     engine
         .registry()
-        .register_native(Arc::new(ClamAvService::with_addr(
-            "clamd.example.internal:3310",
-        )));
+        .register_native(Arc::new(ClamAvService::with_addr("9.9.9.9:3310")));
     let withheld = scan(&engine, "q3.txt", body, "TLP:RED").await;
     assert_eq!(status_of(&withheld, "ClamAV"), EngineRunStatus::Withheld);
     assert!(withheld.hold_reason.is_some());
@@ -211,7 +209,7 @@ async fn detections_uninspectable_contents_and_missing_engines_are_reported() {
         "TLP:CLEAR",
     )
     .await;
-    assert!(sevenzip.hold_reason.unwrap().contains("cannot be opened"));
+    assert!(sevenzip.hold_reason.unwrap().contains("could not be read"));
 
     let mut yara = engine.db().get_service("YaraScanner").unwrap().unwrap();
     yara.enabled = false;

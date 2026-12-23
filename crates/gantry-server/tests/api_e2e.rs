@@ -215,6 +215,17 @@ async fn auth_login_cookie_apikey_rbac_and_no_auth_flow() {
         .to_string();
     assert!(apikey.starts_with("gnt_"));
 
+    // Re-using an existing key name must fail with 409 instead of replacing the key.
+    let (status, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/auth/apikey/",
+            Some(&cookie),
+            Some(json!({ "name": "ci-key", "acl": ["R"] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
     let req_headers = Request::builder()
         .method(Method::GET)
         .uri("/api/v4/user/whoami/")
@@ -836,7 +847,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let svc_list = svcs["api_response"].as_array().unwrap();
-    assert_eq!(svc_list.len(), 16);
+    assert_eq!(svc_list.len(), 18);
 
     let (st, _, constants) = h
         .json_req(Method::GET, "/api/v4/service/constants/", None, None)
@@ -1015,7 +1026,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
             .as_array()
             .unwrap()
             .len(),
-        16
+        18
     );
 
     let (st, _, cls) = h
@@ -3527,6 +3538,22 @@ async fn enterprise_hardening_observability_cart_encrypted_zip_and_cdr_sandbox_e
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+
+    // A create-only request for an existing username must be rejected, not overwrite the account.
+    let (st, _, _) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/user/analyst_ops/",
+            Some(&admin_cookie),
+            Some(json!({
+                "name": "Impostor",
+                "password": "OverwritePassword789!",
+                "is_admin": true,
+                "create_only": true
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
     let analyst_cookie = h.login_as("analyst_ops", "InitialPassword123!").await;
 
     // 2. /metrics is admin-only by default and outputs Prometheus exposition text
@@ -3587,7 +3614,23 @@ async fn enterprise_hardening_observability_cart_encrypted_zip_and_cdr_sandbox_e
     assert!(audit_items.iter().any(|e| e["action"] == "auth.login"));
     assert!(audit_items.iter().any(|e| e["action"] == "user.create"));
 
-    // 4. Self-service password change requires valid current_password and revokes old session
+    // 4. Self-service password change requires valid current_password, keeps the caller's own
+    // session, and revokes every other session plus all API keys.
+    let analyst_other_cookie = h.login_as("analyst_ops", "InitialPassword123!").await;
+    let (st, _, analyst_key_resp) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/auth/apikey/",
+            Some(&analyst_cookie),
+            Some(json!({ "name": "analyst-key", "acl": ["R"] })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let analyst_apikey = analyst_key_resp["api_response"]["apikey"]
+        .as_str()
+        .expect("raw apikey")
+        .to_string();
+
     let (st, _, _) = h
         .json_req(
             Method::POST,
@@ -3624,13 +3667,33 @@ async fn enterprise_hardening_observability_cart_encrypted_zip_and_cdr_sandbox_e
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    // Old analyst session is now revoked; new password logs in cleanly
+    // The session that changed the password survives; other sessions and API keys are revoked.
     let (st, _, _) = h
         .json_req(
             Method::GET,
             "/api/v4/user/whoami/",
             Some(&analyst_cookie),
             None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/user/whoami/",
+            Some(&analyst_other_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = h
+        .send(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v4/user/whoami/")
+                .header(AUTHORIZATION, format!("Bearer {analyst_apikey}"))
+                .body(Body::empty())
+                .unwrap(),
         )
         .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
@@ -3891,6 +3954,27 @@ async fn gatekeeper_dlp_sbom_feeds_and_intel_e2e() {
         .await;
     assert_eq!(st, StatusCode::OK, "feed import failed: {feed_resp}");
     assert_eq!(feed_resp["api_response"]["imported"], 1);
+
+    // Older console builds sent the payload as `content`; the alias must keep working.
+    let legacy_hash = "c".repeat(64);
+    let (st, _, legacy_feed) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/feeds/import",
+            Some(&admin_cookie),
+            Some(json!({
+                "kind": "malware_bazaar_sha256",
+                "source": "MalwareBazaar-Legacy",
+                "content": format!("{legacy_hash}\n"),
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "legacy content feed import failed: {legacy_feed}"
+    );
+    assert_eq!(legacy_feed["api_response"]["imported"], 1);
 
     let (st, _, ioc_hit) = h
         .json_req(
@@ -4408,6 +4492,19 @@ async fn council_security_and_contract_regressions_e2e() {
         .to_string();
     let now_unix = chrono::Utc::now().timestamp().max(0) as u64;
     let totp = gantry_server::enterprise_auth::totp_code_at(&secret, now_unix).unwrap();
+
+    // An issued but unverified secret is reported as pending so the console can show it.
+    let (st, _, pending_status) = h
+        .json_req(
+            Method::GET,
+            "/api/v4/auth/mfa/status",
+            Some(&bob_cookie),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pending_status["api_response"]["enabled"], false);
+    assert_eq!(pending_status["api_response"]["pending"], true);
 
     let (st, verify_hdrs, _) = h
         .json_req(

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gantry_models::{
     AnalysisError, AnalysisResult, ErrorType, GatekeeperAction, GatekeeperDecision, Submission,
 };
-use gantry_services::{ScanEngineAvailability, UNSCANNED_CONTENTS_KEY};
+use gantry_services::ScanEngineAvailability;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::warn;
@@ -345,16 +345,6 @@ impl GantryEngine {
         if !antivirus_completed && !safelisted && !empty_file && reasons.is_empty() {
             reasons.insert("no malware engine is enabled".to_string());
         }
-        // The extractor reports contents it could not unpack or pass on; nothing scanned those.
-        for unscanned in results
-            .values()
-            .filter_map(|r| r.temp_submission_data.get(UNSCANNED_CONTENTS_KEY))
-            .filter_map(Value::as_array)
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            reasons.insert(unscanned.to_string());
-        }
         for err in errors {
             let is_engine = engines.iter().any(|e| e.name == err.service_name);
             if is_engine || NON_GATING_SERVICES.contains(&err.service_name.as_str()) {
@@ -362,9 +352,8 @@ impl GantryEngine {
             }
             reasons.insert(match err.error_type {
                 ErrorType::MaxDepthReached => "archive nesting exceeds the depth limit".to_string(),
-                ErrorType::MaxFilesReached => {
-                    "embedded files exceed the extraction limit".to_string()
-                }
+                // The extractor says what it could not unpack or pass on; nothing scanned that.
+                ErrorType::MaxFilesReached => err.message.clone(),
                 _ => format!("{} could not finish inspecting the file", err.service_name),
             });
         }

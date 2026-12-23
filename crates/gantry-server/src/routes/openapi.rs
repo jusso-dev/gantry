@@ -145,6 +145,20 @@ fn gatekeeper_and_transfer_paths() -> Value {
                 "responses": { "200": { "description": "MetaDefenderStatusSnapshot" } }
             }
         },
+        "/api/v4/av/health": {
+            "get": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Unified AV & Threat Intelligence engine health snapshot (YARA, ClamAV, MDE Local/Cloud, MetaDefender Core/Cloud, ICAP Multi-AV, VirusTotal)",
+                "responses": { "200": { "description": "Unified AV engine health matrix" } }
+            }
+        },
+        "/api/v4/av/test": {
+            "post": {
+                "tags": ["Gatekeeper, DLP & SBOM"],
+                "summary": "Live connectivity and detection self-test for any configured AV or threat intelligence engine (Admin only)",
+                "responses": { "200": { "description": "Engine probe result with latency" }, "403": { "description": "Admin required" } }
+            }
+        },
         "/api/v4/intel/ioc": {
             "post": {
                 "tags": ["Gatekeeper, DLP & SBOM"],

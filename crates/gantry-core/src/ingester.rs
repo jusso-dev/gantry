@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use dashmap::DashMap;
+use futures::FutureExt;
 use gantry_identify::identify_bytes_with_name;
 use gantry_markings::ClassificationEngine;
 use gantry_models::{
@@ -53,6 +54,7 @@ impl SubmissionSlotGuard {
     }
 }
 
+// TRUSTED: decrements the active submission concurrency counter on drop unless disarmed; never touched by verified directional/SSRF predicates.
 impl Drop for SubmissionSlotGuard {
     fn drop(&mut self) {
         if !self.released {
@@ -69,6 +71,7 @@ struct InflightTaskCleanup {
     waiter: Arc<Notify>,
 }
 
+// TRUSTED: decrements inflight counters and wakes waiters on drop; never touched by verified directional/SSRF predicates.
 impl Drop for InflightTaskCleanup {
     fn drop(&mut self) {
         self.active_counter.fetch_sub(1, Ordering::AcqRel);
@@ -149,7 +152,8 @@ impl GantryEngine {
     /// Sync all 7 built-in services, their heuristics, and default YARA signatures into
     /// `Datastore`, preserving existing user overrides.
     pub fn bootstrap(&self) -> CoreResult<()> {
-        self.registry.bootstrap()
+        self.registry.bootstrap()?;
+        Ok(())
     }
 
     /// Start the periodic background housekeeping, live heartbeat broadcaster, and SIEM sink listener tasks.
@@ -342,6 +346,13 @@ impl GantryEngine {
         info!(
             count = found,
             "resuming submissions interrupted by a restart"
+        );
+        let _ = self.storage.db.append_audit_log(
+            "system",
+            "system.crash_recovery",
+            "submissions",
+            "recovered",
+            serde_json::json!({ "stranded_submissions_recovered": found }),
         );
         let engine = self.clone();
         tokio::spawn(async move {
@@ -1074,13 +1085,16 @@ impl GantryEngine {
                 return;
             }
 
-            let result = dispatcher
-                .dispatch_submission_with_cancel(
-                    submission,
-                    prefetched_blobs,
-                    Some(cancel_flag.clone()),
-                )
-                .await;
+            // A panic anywhere in dispatch must still finish the submission as `Error`; otherwise it
+            // stays in `submitted` until the next restart.
+            let result = std::panic::AssertUnwindSafe(dispatcher.dispatch_submission_with_cancel(
+                submission,
+                prefetched_blobs,
+                Some(cancel_flag.clone()),
+            ))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(CoreError::Service("dispatch panicked".to_string())));
 
             if let Err(err) = result {
                 error!(sid = %sid_task, error = %err, "fatal error while dispatching submission");

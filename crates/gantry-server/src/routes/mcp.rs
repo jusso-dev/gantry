@@ -5,8 +5,7 @@ use axum::Json;
 use chrono::Utc;
 use gantry_models::{
     list_entry_id, AlertEvent, AlertPriority, AlertStatus, BadlistEntry, ListEntryType, ListHashes,
-    ListSource, LiveEvent, SafelistEntry, SignatureEntry, SubmissionParams, TagEntry,
-    API_SERVER_VERSION,
+    ListSource, SafelistEntry, SignatureEntry, SubmissionParams, TagEntry, API_SERVER_VERSION,
 };
 use gantry_store::{redact_analysis_result, redact_list_sources, BlobStore, StoreError};
 use serde::{Deserialize, Serialize};
@@ -641,78 +640,73 @@ async fn dispatch_tool(
                 .get("alert_id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "Missing required argument 'alert_id'".to_string())?;
-            let mut alert = state
-                .db()
-                .get_alert(alert_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Alert '{alert_id}' not found"))?;
-            state
-                .ensure_accessible(user, &alert.classification)
-                .map_err(|_| format!("Alert '{alert_id}' not found"))?;
+            let alert = crate::routes::alert::edit_alert(state, user, alert_id, |alert| {
+                let mut edit = || -> Result<AlertEvent, String> {
+                    let mut event = AlertEvent {
+                        entity_type: "user".to_string(),
+                        entity_id: user.username.clone(),
+                        entity_name: user.name.clone(),
+                        ts: Utc::now(),
+                        labels: Vec::new(),
+                        labels_removed: Vec::new(),
+                        status: None,
+                        priority: None,
+                    };
 
-            let mut event = AlertEvent {
-                entity_type: "user".to_string(),
-                entity_id: user.username.clone(),
-                entity_name: user.name.clone(),
-                ts: Utc::now(),
-                labels: Vec::new(),
-                labels_removed: Vec::new(),
-                status: None,
-                priority: None,
-            };
-
-            if let Some(st_val) = args.get("status").filter(|v| !v.is_null()) {
-                let st: AlertStatus =
-                    serde_json::from_value(st_val.clone()).map_err(|e| e.to_string())?;
-                alert.status = Some(st);
-                event.status = Some(st);
-            }
-            if let Some(pr_val) = args.get("priority").filter(|v| !v.is_null()) {
-                let pr: AlertPriority =
-                    serde_json::from_value(pr_val.clone()).map_err(|e| e.to_string())?;
-                alert.priority = Some(pr);
-                event.priority = Some(pr);
-            }
-            if let Some(arr) = args.get("labels").and_then(Value::as_array) {
-                for v in arr {
-                    if let Some(lbl) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        if !alert.labels.iter().any(|e| e == lbl) {
-                            alert.labels.push(lbl.to_string());
-                            event.labels.push(lbl.to_string());
+                    if let Some(st_val) = args.get("status").filter(|v| !v.is_null()) {
+                        let st: AlertStatus =
+                            serde_json::from_value(st_val.clone()).map_err(|e| e.to_string())?;
+                        alert.status = Some(st);
+                        event.status = Some(st);
+                    }
+                    if let Some(pr_val) = args.get("priority").filter(|v| !v.is_null()) {
+                        let pr: AlertPriority =
+                            serde_json::from_value(pr_val.clone()).map_err(|e| e.to_string())?;
+                        alert.priority = Some(pr);
+                        event.priority = Some(pr);
+                    }
+                    if let Some(arr) = args.get("labels").and_then(Value::as_array) {
+                        for v in arr {
+                            if let Some(lbl) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                if !alert.labels.iter().any(|e| e == lbl) {
+                                    alert.labels.push(lbl.to_string());
+                                    event.labels.push(lbl.to_string());
+                                }
+                            }
                         }
                     }
-                }
-            }
-            if let Some(verdict) = args.get("verdict").and_then(Value::as_str) {
-                match verdict.to_ascii_lowercase().as_str() {
-                    "malicious" => {
-                        alert.verdict_non_malicious.retain(|u| u != &user.username);
-                        if !alert.verdict_malicious.contains(&user.username) {
-                            alert.verdict_malicious.push(user.username.clone());
+                    if let Some(verdict) = args.get("verdict").and_then(Value::as_str) {
+                        match verdict.to_ascii_lowercase().as_str() {
+                            "malicious" => {
+                                alert.verdict_non_malicious.retain(|u| u != &user.username);
+                                if !alert.verdict_malicious.contains(&user.username) {
+                                    alert.verdict_malicious.push(user.username.clone());
+                                }
+                            }
+                            "non_malicious" | "non-malicious" => {
+                                alert.verdict_malicious.retain(|u| u != &user.username);
+                                if !alert.verdict_non_malicious.contains(&user.username) {
+                                    alert.verdict_non_malicious.push(user.username.clone());
+                                }
+                            }
+                            other => return Err(format!("Invalid verdict '{other}'")),
                         }
                     }
-                    "non_malicious" | "non-malicious" => {
-                        alert.verdict_malicious.retain(|u| u != &user.username);
-                        if !alert.verdict_non_malicious.contains(&user.username) {
-                            alert.verdict_non_malicious.push(user.username.clone());
-                        }
+                    if args
+                        .get("claim_ownership")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        alert.owner = Some(user.username.clone());
                     }
-                    other => return Err(format!("Invalid verdict '{other}'")),
-                }
-            }
-            if args
-                .get("claim_ownership")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                alert.owner = Some(user.username.clone());
-            }
 
-            alert.events.push(event);
-            state.db().put_alert(&alert).map_err(|e| e.to_string())?;
-            state
-                .events()
-                .publish_live(LiveEvent::AlertUpdated(Box::new(alert.clone())));
+                    Ok(event)
+                };
+                let event = edit().map_err(crate::error::ApiError::BadRequest)?;
+                alert.events.push(event);
+                Ok(true)
+            })
+            .map_err(|e| e.to_string())?;
             serde_json::to_value(alert).map_err(|e| e.to_string())
         }
         "list_services" => {
@@ -1030,7 +1024,7 @@ async fn dispatch_tool(
         "list_directional_policies" => {
             let mut policies = crate::routes::transfers::merged_directional_policies(state)
                 .map_err(|e| format!("Failed listing directional policies: {e}"))?;
-            if !user.is_admin {
+            if !caller.is_effective_admin() {
                 for p in &mut policies {
                     p.decryption_passwords.clear();
                     p.dirty_words.clear();
@@ -1050,8 +1044,8 @@ async fn dispatch_tool(
                 .db()
                 .list_quarantine_items(status, limit)
                 .map_err(|e| format!("Failed listing quarantine items: {e}"))?;
-            let can_see_all =
-                gantry_models::user_can_approve(user) || gantry_models::user_can_audit(user);
+            let can_see_all = crate::routes::transfers::caller_can_approve(caller)
+                || crate::routes::transfers::caller_can_audit(caller);
             let visible: Vec<_> = items
                 .into_iter()
                 .filter(|item| {

@@ -20,6 +20,11 @@ pub(crate) enum SupportedImageFormat {
     Gif,
     Bmp,
     WebP,
+    Tiff,
+    Ico,
+    Pnm,
+    Tga,
+    Qoi,
 }
 
 impl SupportedImageFormat {
@@ -30,6 +35,11 @@ impl SupportedImageFormat {
             Self::Gif => "image/gif",
             Self::Bmp => "image/bmp",
             Self::WebP => "image/webp",
+            Self::Tiff => "image/tiff",
+            Self::Ico => "image/x-icon",
+            Self::Pnm => "image/x-portable-anymap",
+            Self::Tga => "image/x-tga",
+            Self::Qoi => "image/qoi",
         }
     }
 
@@ -40,6 +50,11 @@ impl SupportedImageFormat {
             Self::Gif => ImageFormat::Gif,
             Self::Bmp => ImageFormat::Bmp,
             Self::WebP => ImageFormat::WebP,
+            Self::Tiff => ImageFormat::Tiff,
+            Self::Ico => ImageFormat::Ico,
+            Self::Pnm => ImageFormat::Pnm,
+            Self::Tga => ImageFormat::Tga,
+            Self::Qoi => ImageFormat::Qoi,
         }
     }
 }
@@ -63,6 +78,43 @@ pub(crate) fn detect_image_format(
     if bytes.len() >= 26 && &bytes[..2] == b"BM" {
         return Some((SupportedImageFormat::Bmp, "signature match"));
     }
+    if bytes.len() >= 8 && (&bytes[..4] == b"II\x2A\x00" || &bytes[..4] == b"MM\x00\x2A") {
+        return Some((SupportedImageFormat::Tiff, "signature match"));
+    }
+    if bytes.len() >= 22 && &bytes[..4] == b"\x00\x00\x01\x00" {
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]);
+        if (1..=64).contains(&count) {
+            return Some((SupportedImageFormat::Ico, "signature match"));
+        }
+    }
+    if bytes.len() >= 22 && &bytes[..4] == b"qoif" {
+        return Some((SupportedImageFormat::Qoi, "signature match"));
+    }
+    if bytes.len() >= 7
+        && bytes[0] == b'P'
+        && (b'1'..=b'7').contains(&bytes[1])
+        && bytes[2].is_ascii_whitespace()
+    {
+        // Guard against plain text accidentally starting with "P1 " by verifying PNM dimensions or PAM header
+        let is_pam = bytes[1] == b'7'
+            && bytes[..bytes.len().min(64)]
+                .windows(5)
+                .any(|w| w == b"WIDTH");
+        let is_classic_pnm = bytes[1] != b'7' && {
+            let mut idx = 3usize;
+            while idx < bytes.len().min(1024) && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < bytes.len() && bytes[idx] == b'#' {
+                true
+            } else {
+                idx < bytes.len() && bytes[idx].is_ascii_digit()
+            }
+        };
+        if is_pam || is_classic_pnm {
+            return Some((SupportedImageFormat::Pnm, "signature match"));
+        }
+    }
     match file_type {
         "image/jpeg" if bytes.starts_with(&[0xFF, 0xD8]) => {
             Some((SupportedImageFormat::Jpeg, "signature match"))
@@ -71,6 +123,15 @@ pub(crate) fn detect_image_format(
         "image/gif" => Some((SupportedImageFormat::Gif, "extension / metadata")),
         "image/bmp" => Some((SupportedImageFormat::Bmp, "extension / metadata")),
         "image/webp" => Some((SupportedImageFormat::WebP, "extension / metadata")),
+        "image/tiff" => Some((SupportedImageFormat::Tiff, "extension / metadata")),
+        "image/icon" | "image/x-icon" => Some((SupportedImageFormat::Ico, "extension / metadata")),
+        "image/qoi" => Some((SupportedImageFormat::Qoi, "extension / metadata")),
+        "image/pnm"
+        | "image/x-portable-anymap"
+        | "image/x-portable-pixmap"
+        | "image/x-portable-graymap"
+        | "image/x-portable-bitmap" => Some((SupportedImageFormat::Pnm, "extension / metadata")),
+        "image/tga" | "image/x-tga" => Some((SupportedImageFormat::Tga, "extension / metadata")),
         _ => None,
     }
 }
@@ -230,6 +291,13 @@ pub(crate) fn protect_image(
         SupportedImageFormat::WebP => {
             inspect_and_strip_webp(bytes, policy, started, &mut collector)
         }
+        SupportedImageFormat::Tiff => {
+            inspect_and_strip_tiff(bytes, policy, started, &mut collector)
+        }
+        SupportedImageFormat::Ico => inspect_and_strip_ico(bytes, policy, &mut collector),
+        SupportedImageFormat::Pnm => inspect_and_strip_pnm(bytes, policy, &mut collector),
+        SupportedImageFormat::Tga => inspect_and_strip_tga(bytes, policy, &mut collector),
+        SupportedImageFormat::Qoi => inspect_and_strip_qoi(bytes, policy, &mut collector),
     };
 
     if collector.disallowed {
@@ -594,9 +662,15 @@ fn encode_clean_image(
     let mut out = BoundedCursor::new(max_out_bytes);
     let res = match format {
         SupportedImageFormat::Jpeg => {
-            let rgb = dyn_img.into_rgb8();
+            let is_gray = !dyn_img.color().has_color();
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
-            enc.encode_image(&rgb)
+            // Keep grayscale as one component. A PDF that embeds the image declares its colour
+            // space separately, and three components under `/DeviceGray` are unreadable.
+            if is_gray {
+                enc.encode_image(&dyn_img.into_luma8())
+            } else {
+                enc.encode_image(&dyn_img.into_rgb8())
+            }
         }
         SupportedImageFormat::Png => dyn_img.write_to(&mut out, ImageFormat::Png),
         SupportedImageFormat::Gif => {
@@ -615,6 +689,41 @@ fn encode_clean_image(
                 image::ExtendedColorType::Rgba8,
             )
         }
+        SupportedImageFormat::Tiff => {
+            if dyn_img.color().has_alpha() {
+                dyn_img.into_rgba8().write_to(&mut out, ImageFormat::Tiff)
+            } else {
+                dyn_img.into_rgb8().write_to(&mut out, ImageFormat::Tiff)
+            }
+        }
+        SupportedImageFormat::Ico => {
+            let rgba = dyn_img.into_rgba8();
+            if rgba.width() > 256 || rgba.height() > 256 {
+                return Err("ICO image exceeds maximum 256x256 icon dimensions".to_string());
+            }
+            rgba.write_to(&mut out, ImageFormat::Ico)
+        }
+        SupportedImageFormat::Pnm => {
+            if dyn_img.color().has_alpha() {
+                dyn_img.into_rgba8().write_to(&mut out, ImageFormat::Pnm)
+            } else {
+                dyn_img.into_rgb8().write_to(&mut out, ImageFormat::Pnm)
+            }
+        }
+        SupportedImageFormat::Tga => {
+            if dyn_img.color().has_alpha() {
+                dyn_img.into_rgba8().write_to(&mut out, ImageFormat::Tga)
+            } else {
+                dyn_img.into_rgb8().write_to(&mut out, ImageFormat::Tga)
+            }
+        }
+        SupportedImageFormat::Qoi => {
+            if dyn_img.color().has_alpha() {
+                dyn_img.into_rgba8().write_to(&mut out, ImageFormat::Qoi)
+            } else {
+                dyn_img.into_rgb8().write_to(&mut out, ImageFormat::Qoi)
+            }
+        }
     };
     res.map(|_| out.into_inner()).map_err(|e| e.to_string())
 }
@@ -622,6 +731,287 @@ fn encode_clean_image(
 // ----------------------------------------------------------------------------
 // Format-specific structural parsers (metadata + trailing polyglot detection)
 // ----------------------------------------------------------------------------
+
+/// Inspect a TIFF container's IFD chain for metadata tags (EXIF, GPS, XMP, IPTC, ICC,
+/// Software/Artist/ImageDescription/DateTime) and unreferenced trailing polyglot payloads.
+fn inspect_and_strip_tiff(
+    bytes: &[u8],
+    policy: &CdrPolicy,
+    started: Instant,
+    collector: &mut ReportCollector,
+) -> Option<Vec<u8>> {
+    if bytes.len() < 8 {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "image/tiff",
+            "Truncated TIFF header (< 8 bytes)",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+
+    let little_endian = match &bytes[..4] {
+        b"II\x2A\x00" => true,
+        b"MM\x00\x2A" => false,
+        _ => {
+            collector.record_issue(
+                4004,
+                "IMG-CORRUPT",
+                "image.structure",
+                "image/tiff",
+                "Invalid TIFF byte-order magic header",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return None;
+        }
+    };
+
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        Some(if little_endian {
+            u16::from_le_bytes(s)
+        } else {
+            u16::from_be_bytes(s)
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(if little_endian {
+            u32::from_le_bytes(s)
+        } else {
+            u32::from_be_bytes(s)
+        })
+    };
+
+    let mut ifd_offset = read_u32(4).unwrap_or(0) as usize;
+    let mut visited_ifds: BTreeSet<usize> = BTreeSet::new();
+    let mut highest_referenced_end: usize = 8;
+    let mut meta_tags_found: u32 = 0;
+    let mut total_entries: usize = 0;
+    let mut page_count: u32 = 0;
+
+    while ifd_offset != 0 {
+        if is_timed_out(started, policy) {
+            collector.record_issue(
+                9005,
+                "SYS-TIMEOUT",
+                "sys.limits",
+                "image/tiff",
+                format!(
+                    "TIFF inspection exceeded {}s timeout",
+                    policy.sys.timeout_secs
+                ),
+                "high",
+                ProcessingResultCode::TimeoutExceeded,
+            );
+            return None;
+        }
+        if !visited_ifds.insert(ifd_offset) || visited_ifds.len() > 64 {
+            collector.record_issue(
+                4004,
+                "IMG-CORRUPT",
+                "image.structure",
+                "image/tiff",
+                "Cyclic or excessive TIFF IFD chain rejected",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return None;
+        }
+        let Some(entry_count) = read_u16(ifd_offset) else {
+            collector.record_issue(
+                4004,
+                "IMG-CORRUPT",
+                "image.structure",
+                "image/tiff",
+                "TIFF IFD offset points past EOF",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return None;
+        };
+        let entries_start = ifd_offset + 2;
+        let ifd_end = entries_start
+            .saturating_add((entry_count as usize).saturating_mul(12))
+            .saturating_add(4);
+        if ifd_end > bytes.len() {
+            collector.record_issue(
+                4004,
+                "IMG-CORRUPT",
+                "image.structure",
+                "image/tiff",
+                "TIFF IFD table truncated past EOF",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return None;
+        }
+        highest_referenced_end = highest_referenced_end.max(ifd_end);
+        total_entries = total_entries.saturating_add(entry_count as usize);
+        if total_entries > policy.sys.max_object_count {
+            collector.record_issue(
+                9004,
+                "SYS-OBJLIMIT",
+                "sys.limits",
+                "image/tiff",
+                "TIFF IFD tag count exceeded policy limit",
+                "high",
+                ProcessingResultCode::StructuralLimitExceeded,
+            );
+            return None;
+        }
+
+        let mut is_thumbnail = false;
+        let mut strip_offsets: Vec<usize> = Vec::new();
+        let mut strip_counts: Vec<usize> = Vec::new();
+        for i in 0..(entry_count as usize) {
+            let eoff = entries_start + i * 12;
+            let tag = read_u16(eoff).unwrap_or(0);
+            let field_type = read_u16(eoff + 2).unwrap_or(0);
+            let count = read_u32(eoff + 4).unwrap_or(0) as usize;
+            let val_or_off = read_u32(eoff + 8).unwrap_or(0) as usize;
+
+            let unit_size: usize = match field_type {
+                1 | 2 | 6 | 7 => 1,
+                3 | 8 => 2,
+                4 | 9 | 11 => 4,
+                5 | 10 | 12 => 8,
+                _ => 1,
+            };
+            let byte_len = count.saturating_mul(unit_size);
+            if byte_len > 4 {
+                highest_referenced_end =
+                    highest_referenced_end.max(val_or_off.saturating_add(byte_len));
+            }
+            // Track strip/tile payload extents so trailing polyglot blobs beyond pixel strips are caught.
+            if tag == 273 || tag == 324 {
+                if count == 1 {
+                    strip_offsets.push(val_or_off);
+                } else if byte_len <= 16_384 {
+                    for k in 0..count {
+                        let off_pos = val_or_off.saturating_add(k * unit_size);
+                        if unit_size == 4 {
+                            if let Some(v) = read_u32(off_pos) {
+                                strip_offsets.push(v as usize);
+                            }
+                        } else if unit_size == 2 {
+                            if let Some(v) = read_u16(off_pos) {
+                                strip_offsets.push(v as usize);
+                            }
+                        }
+                    }
+                }
+            } else if tag == 279 || tag == 325 {
+                if count == 1 {
+                    strip_counts.push(val_or_off);
+                } else if byte_len <= 16_384 {
+                    for k in 0..count {
+                        let off_pos = val_or_off.saturating_add(k * unit_size);
+                        if unit_size == 4 {
+                            if let Some(v) = read_u32(off_pos) {
+                                strip_counts.push(v as usize);
+                            }
+                        } else if unit_size == 2 {
+                            if let Some(v) = read_u16(off_pos) {
+                                strip_counts.push(v as usize);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // NewSubfileType bit 0 marks a reduced-size copy of another page.
+            if tag == 254 {
+                let flags = if little_endian || unit_size == 4 {
+                    val_or_off
+                } else {
+                    val_or_off >> 16
+                };
+                is_thumbnail = flags & 1 == 1;
+            }
+
+            // Sensitive metadata / non-pixel TIFF tags:
+            // 270 ImageDescription, 271 Make, 272 Model, 305 Software, 306 DateTime,
+            // 315 Artist, 316 HostComputer, 700 XMP, 33432 Copyright, 33723 IPTC,
+            // 34377 Photoshop, 34665 ExifIFD, 34675 ICCProfile, 34853 GPSInfoIFD
+            if matches!(
+                tag,
+                270 | 271
+                    | 272
+                    | 305
+                    | 306
+                    | 315
+                    | 316
+                    | 700
+                    | 33432
+                    | 33723
+                    | 34377
+                    | 34665
+                    | 34675
+                    | 34853
+            ) {
+                meta_tags_found = meta_tags_found.saturating_add(1);
+            }
+        }
+        for (off, cnt) in strip_offsets.iter().zip(strip_counts.iter()) {
+            highest_referenced_end = highest_referenced_end.max(off.saturating_add(*cnt));
+        }
+
+        if !is_thumbnail {
+            page_count += 1;
+        }
+        ifd_offset = read_u32(ifd_end - 4).unwrap_or(0) as usize;
+    }
+
+    // Re-encoding keeps the first page only. Refuse, rather than hand back a scanned document with
+    // its other pages missing.
+    if page_count > 1 {
+        collector.record_issue(
+            4005,
+            "IMG-MULTIPAGE",
+            "image.structure",
+            "image/tiff",
+            format!("TIFF has {page_count} pages, which cannot be rebuilt without losing all but the first; convert it to PDF"),
+            "medium",
+            ProcessingResultCode::BlockedByCdr,
+        );
+        return None;
+    }
+
+    collector.object_count = total_entries.max(1);
+
+    if meta_tags_found > 0 {
+        collector.apply_count(
+            policy.image.metadata,
+            4001,
+            "IMG-META",
+            "image.metadata",
+            "image/tiff/ifd",
+            "Stripped TIFF metadata tags (EXIF/GPS/XMP/IPTC/ICC/Software) via full pixel re-encode",
+            "medium",
+            meta_tags_found,
+        );
+    }
+
+    if highest_referenced_end < bytes.len() {
+        let trailing = bytes.len() - highest_referenced_end;
+        collector.apply(
+            policy.image.trailing_data,
+            4002,
+            "IMG-TRAILING",
+            "image.trailing_data",
+            "image/tiff/eof",
+            format!("Stripped {trailing} unreferenced trailing bytes after TIFF payload"),
+            "high",
+        );
+    }
+
+    None
+}
 
 fn inspect_and_strip_jpeg(
     bytes: &[u8],
@@ -830,7 +1220,10 @@ fn inspect_and_strip_jpeg(
             if policy.image.metadata == PolicyAction::Disallow {
                 break;
             }
-            if policy.image.metadata == PolicyAction::Allow {
+            // The Adobe segment says how colours are encoded, so the decoder needs it. The clean
+            // file is encoded afresh from pixels and does not contain it.
+            let is_adobe_transform = marker == 0xEE && seg_data[2..].starts_with(b"Adobe");
+            if policy.image.metadata == PolicyAction::Allow || is_adobe_transform {
                 out.extend_from_slice(&[0xFF, marker]);
                 out.extend_from_slice(seg_data);
             }
@@ -1831,6 +2224,7 @@ fn inspect_and_strip_webp(
     let mut seen_singleton_chunks: BTreeSet<[u8; 4]> = BTreeSet::new();
     let mut meta_agg = MetaAggregator::new();
 
+    let mut animation_frames = 0u32;
     while pos + 8 <= riff_end {
         if chunk_count.is_multiple_of(1024) && is_timed_out(started, policy) {
             collector.record_issue(
@@ -1941,6 +2335,20 @@ fn inspect_and_strip_webp(
             continue;
         }
 
+        if fourcc == b"ANMF" {
+            animation_frames += 1;
+            if animation_frames == 2 {
+                collector.record_remedy(
+                    4003,
+                    "IMG-ANIMATION",
+                    "image.structure",
+                    "webp/ANMF",
+                    "Animated WebP reduced to its first frame",
+                    "low",
+                );
+            }
+        }
+
         // Reject duplicate singleton WebP chunks (e.g. duplicate VP8/VP8L/VP8X/ALPH/ANIM)
         if matches!(fourcc, b"VP8 " | b"VP8L" | b"VP8X" | b"ANIM" | b"ALPH")
             && !seen_singleton_chunks.insert(fourcc_arr)
@@ -2009,4 +2417,257 @@ fn inspect_and_strip_webp(
     } else {
         None
     }
+}
+
+/// Inspect MS Windows ICO container for invalid directory bounds, extra icons/gaps, and trailing polyglots.
+fn inspect_and_strip_ico(
+    bytes: &[u8],
+    policy: &CdrPolicy,
+    collector: &mut ReportCollector,
+) -> Option<Vec<u8>> {
+    if bytes.len() < 22 || &bytes[..4] != b"\x00\x00\x01\x00" {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "ico/header",
+            "Invalid or truncated ICO header",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    if count == 0 || count > 64 {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "ico/header",
+            format!("Invalid ICO directory entry count ({count})"),
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+    let dir_end = 6usize.saturating_add(count.saturating_mul(16));
+    if dir_end > bytes.len() {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "ico/directory",
+            "Truncated ICO entry directory",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+    let mut max_end = dir_end;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let size = u32::from_le_bytes([
+            bytes[base + 8],
+            bytes[base + 9],
+            bytes[base + 10],
+            bytes[base + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            bytes[base + 12],
+            bytes[base + 13],
+            bytes[base + 14],
+            bytes[base + 15],
+        ]) as usize;
+        let Some(end) = offset.checked_add(size) else {
+            collector.record_issue(
+                4004,
+                "IMG-CORRUPT",
+                "image.structure",
+                format!("ico/entry[{i}]"),
+                "ICO entry offset/size overflow",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return None;
+        };
+        if offset < dir_end || end > bytes.len() {
+            collector.record_issue(
+                4004,
+                "IMG-CORRUPT",
+                "image.structure",
+                format!("ico/entry[{i}]"),
+                "ICO entry points outside container bounds",
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            return None;
+        }
+        max_end = max_end.max(end);
+    }
+    collector.object_count = count;
+    if max_end < bytes.len() {
+        let trailing = bytes.len() - max_end;
+        let _ = collector.apply(
+            policy.image.trailing_data,
+            4002,
+            "IMG-TRAILING",
+            "image.trailing_data",
+            format!("ico/offset:0x{max_end:x}"),
+            format!("Trailing data ({trailing} byte(s)) appended after ICO image entries"),
+            "high",
+        );
+        if !collector.disallowed && collector.modified {
+            return Some(bytes[..max_end].to_vec());
+        }
+    }
+    None
+}
+
+/// Inspect PNM/PBM/PGM/PPM/PAM header for `#` metadata comments.
+fn inspect_and_strip_pnm(
+    bytes: &[u8],
+    policy: &CdrPolicy,
+    collector: &mut ReportCollector,
+) -> Option<Vec<u8>> {
+    if bytes.len() < 7 || bytes[0] != b'P' || !(b'1'..=b'7').contains(&bytes[1]) {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "pnm/header",
+            "Invalid PNM/PAM magic header",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+    let header_scan = &bytes[..bytes.len().min(4096)];
+    let mut comment_lines = 0u32;
+    for line in header_scan.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.starts_with(b"#") {
+            comment_lines += 1;
+        }
+        if bytes[1] == b'7' && trimmed == b"ENDHDR" {
+            break;
+        }
+    }
+    if comment_lines > 0 {
+        let _ = collector.apply_count(
+            policy.image.metadata,
+            4001,
+            "IMG-METADATA",
+            "image.metadata",
+            "pnm/comments",
+            format!("PNM header comment line(s) stripped ({comment_lines})"),
+            "medium",
+            comment_lines,
+        );
+    }
+    None
+}
+
+/// Inspect TGA header for Image ID metadata and TGA 2.0 extension/developer metadata footers.
+fn inspect_and_strip_tga(
+    bytes: &[u8],
+    policy: &CdrPolicy,
+    collector: &mut ReportCollector,
+) -> Option<Vec<u8>> {
+    if bytes.len() < 18 {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "tga/header",
+            "Truncated TGA header (< 18 bytes)",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+    let id_len = bytes[0] as usize;
+    let img_type = bytes[2];
+    if !matches!(img_type, 1 | 2 | 3 | 9 | 10 | 11) {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "tga/header",
+            format!("Unsupported or corrupt TGA image type ({img_type})"),
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+    if id_len > 0 {
+        let _ = collector.apply(
+            policy.image.metadata,
+            4001,
+            "IMG-METADATA",
+            "image.metadata",
+            "tga/image_id",
+            format!("TGA Image ID metadata block ({id_len} byte(s)) stripped"),
+            "medium",
+        );
+        if collector.disallowed {
+            return None;
+        }
+    }
+    if bytes.len() >= 26 && &bytes[bytes.len() - 18..] == b"TRUEVISION-XFILE.\0" {
+        let footer = &bytes[bytes.len() - 26..];
+        let ext_offset = u32::from_le_bytes([footer[0], footer[1], footer[2], footer[3]]);
+        let dev_offset = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
+        if ext_offset != 0 || dev_offset != 0 {
+            let _ = collector.apply(
+                policy.image.metadata,
+                4001,
+                "IMG-METADATA",
+                "image.metadata",
+                "tga/footer_ext",
+                "TGA 2.0 extension/developer metadata area stripped",
+                "medium",
+            );
+        }
+    }
+    None
+}
+
+/// Inspect QOI container for trailing bytes appended after the 8-byte end-of-stream marker.
+fn inspect_and_strip_qoi(
+    bytes: &[u8],
+    policy: &CdrPolicy,
+    collector: &mut ReportCollector,
+) -> Option<Vec<u8>> {
+    if bytes.len() < 22 || &bytes[..4] != b"qoif" {
+        collector.record_issue(
+            4004,
+            "IMG-CORRUPT",
+            "image.structure",
+            "qoi/header",
+            "Invalid or truncated QOI header",
+            "high",
+            ProcessingResultCode::Rejected,
+        );
+        return None;
+    }
+    const QOI_END: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1];
+    if let Some(rel) = bytes[14..].windows(8).position(|w| w == QOI_END) {
+        let end_pos = 14 + rel + 8;
+        if end_pos < bytes.len() {
+            let trailing = bytes.len() - end_pos;
+            let _ = collector.apply(
+                policy.image.trailing_data,
+                4002,
+                "IMG-TRAILING",
+                "image.trailing_data",
+                format!("qoi/offset:0x{end_pos:x}"),
+                format!("Trailing data ({trailing} byte(s)) appended after QOI end marker"),
+                "high",
+            );
+            if !collector.disallowed && collector.modified {
+                return Some(bytes[..end_pos].to_vec());
+            }
+        }
+    }
+    None
 }

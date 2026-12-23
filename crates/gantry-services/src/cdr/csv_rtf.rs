@@ -105,47 +105,34 @@ struct CsvCell {
     was_quoted: bool,
 }
 
-/// Check whether `s` is a strictly plain signed number like `-123.45`, `+42`, or `-0.5e-3`
-/// with no formula operators, pipes, calls, or trailing non-numeric payloads.
+/// True when a value starting with `+` or `-` can only be a number, an amount of money or a phone
+/// number: `-123.45`, `-1,234.56`, `-$5.00`, `+61 412 345 678`, `-0.5e-3`, or a lone `-`.
+/// It holds no letters, operators or `!`, so it cannot call a function or reach another program.
 fn is_plain_signed_number(trimmed: &str) -> bool {
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 2 || !matches!(bytes[0], b'+' | b'-') {
+    let Some(rest) = trimmed.strip_prefix(['+', '-']) else {
         return false;
+    };
+    if rest.is_empty() {
+        return true;
     }
-    let mut i = 1usize;
-    let mut saw_digit = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        saw_digit = true;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            saw_digit = true;
-            i += 1;
+    let mantissa = match rest.split_once(['e', 'E']) {
+        Some((m, exp)) => {
+            let digits = exp.strip_prefix(['+', '-']).unwrap_or(exp);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            m
         }
-    }
-    if !saw_digit {
-        return false;
-    }
-    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-        i += 1;
-        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-            i += 1;
-        }
-        let exp_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == exp_start {
-            return false;
-        }
-    }
-    // Allow optional trailing '%' on a pure number (e.g. "-12.5%")
-    if i < bytes.len() && bytes[i] == b'%' {
-        i += 1;
-    }
-    i == bytes.len()
+        None => rest,
+    };
+    mantissa.contains(|c: char| c.is_ascii_digit())
+        && mantissa.chars().all(|c| {
+            c.is_ascii_digit()
+                || matches!(
+                    c,
+                    ' ' | ',' | '.' | '-' | '(' | ')' | '%' | '$' | '€' | '£' | '¥'
+                )
+        })
 }
 
 /// Detect spreadsheet formula / DDE injection triggers (`=`, `+`, `-`, `@`, `|`, `\t`, `\r`, `\n`,
@@ -168,6 +155,8 @@ fn is_dangerous_csv_cell(val: &str) -> bool {
     };
     match first {
         '=' | '@' | '|' | '\t' | '\r' | '\n' => true,
+        // Spreadsheets in East Asian locales accept the fullwidth forms too.
+        '＝' | '＠' | '＋' | '－' => true,
         '+' | '-' => {
             let num_trimmed = trimmed
                 .trim_end_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}');
@@ -185,9 +174,15 @@ fn is_dangerous_csv_cell(val: &str) -> bool {
 /// A formula needs a function call, a DDE command, or a link to another file to do any harm, so
 /// ordinary text such as `Smith; +61 400 000 000` is left alone. `risky_later` says whether later
 /// cells in the row have one of those, because split differently they are part of the same cell.
-fn formulas_after_other_separators(value: &str, separator: u8, risky_later: bool) -> Vec<usize> {
+/// `next` is the cell after this one.
+fn formulas_after_other_separators(
+    value: &str,
+    separator: u8,
+    risky_later: bool,
+    next: Option<&str>,
+) -> Vec<usize> {
     let mut starts = Vec::new();
-    for other in [',', ';', '\t'] {
+    for other in [',', ';', '\t', '|'] {
         if other == separator as char {
             continue;
         }
@@ -197,7 +192,10 @@ fn formulas_after_other_separators(value: &str, separator: u8, risky_later: bool
             let cell = cells.next().unwrap_or_default();
             let runs_on = cells.next().is_none();
             let shown = cell.trim_start_matches(|c: char| c == '"' || c.is_whitespace());
-            if is_dangerous_csv_cell(shown) && (is_risky(cell) || (runs_on && risky_later)) {
+            let is_formula = shown.starts_with(['=', '＝']);
+            let is_dangerous = is_dangerous_csv_cell(shown)
+                && (is_formula || is_risky(cell) || (runs_on && risky_later));
+            if is_dangerous || (runs_on && carries_on(shown, separator, next)) {
                 starts.push(at + 1);
             }
         }
@@ -205,6 +203,25 @@ fn formulas_after_other_separators(value: &str, separator: u8, risky_later: bool
     starts.sort_unstable();
     starts.dedup();
     starts
+}
+
+/// Whether the separator after `number` could be read as part of a formula instead.
+///
+/// Where the decimal sign is a comma, `-5,0*cmd|...` is one cell that starts with -5.0, although
+/// neither half looks like a formula when split at the comma. White space is allowed too, so a tab
+/// can do the same.
+fn carries_on(number: &str, separator: u8, next: Option<&str>) -> bool {
+    let Some(next) = next.filter(|_| matches!(separator, b',' | b'\t')) else {
+        return false;
+    };
+    let number = number.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    if !is_plain_signed_number(number) || !is_risky(next) {
+        return false;
+    }
+    let next = next.trim_start();
+    let rest = next.trim_start_matches(|c: char| c.is_ascii_digit() || c == '%' || c == ' ');
+    rest.starts_with(['*', '/', '^', '&', '<', '>'])
+        || (rest.len() < next.len() && rest.starts_with(['+', '-', '=']))
 }
 
 fn is_risky(cell: &str) -> bool {
@@ -859,21 +876,36 @@ pub(crate) fn protect_csv(
     let cell_count: usize = records.iter().map(Vec::len).sum();
     collector.object_count = cell_count.max(1);
 
-    // Each cell's row, column, and the offsets in it where a formula starts.
-    let mut dangerous_cells: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    // Each cell's row, column, and value with its formulas made harmless.
+    let mut dangerous_cells: Vec<(usize, usize, String)> = Vec::new();
     for (r_idx, row) in records.iter().enumerate() {
         let last_risky = row.iter().rposition(|cell| is_risky(&cell.value));
         for (c_idx, cell) in row.iter().enumerate() {
             let is_sylk_header =
                 r_idx == 0 && c_idx == 0 && (cell.value == "ID" || cell.value.starts_with("ID;"));
             let risky_later = last_risky.is_some_and(|last| last > c_idx);
-            let mut starts =
-                formulas_after_other_separators(&cell.value, final_delimiter, risky_later);
-            if is_sylk_header || is_dangerous_csv_cell(&cell.value) {
-                starts.insert(0, 0);
+            let next = row.get(c_idx + 1).map(|cell| cell.value.as_str());
+            let mut fixed = cell.value.clone();
+            if is_sylk_header || carries_on(&fixed, final_delimiter, next) {
+                fixed.insert(0, '\'');
             }
-            if !starts.is_empty() {
-                dangerous_cells.push((r_idx, c_idx, starts));
+            // A quote further in can make the text before it look like a formula, so look again
+            // until nothing is found. Each round adds a quote, and a quoted formula is not found.
+            for _ in 0..=fixed.len() {
+                let mut starts =
+                    formulas_after_other_separators(&fixed, final_delimiter, risky_later, next);
+                if is_dangerous_csv_cell(&fixed) {
+                    starts.insert(0, 0);
+                }
+                if starts.is_empty() {
+                    break;
+                }
+                for start in starts.into_iter().rev() {
+                    fixed.insert(start, '\'');
+                }
+            }
+            if fixed != cell.value {
+                dangerous_cells.push((r_idx, c_idx, fixed));
             }
         }
     }
@@ -897,11 +929,8 @@ pub(crate) fn protect_csv(
             "high",
             cnt,
         ) {
-            for (r_idx, c_idx, starts) in dangerous_cells {
-                let cell = &mut records[r_idx][c_idx];
-                for start in starts.into_iter().rev() {
-                    cell.value.insert(start, '\'');
-                }
+            for (r_idx, c_idx, fixed) in dangerous_cells {
+                records[r_idx][c_idx].value = fixed;
             }
         }
     }
@@ -1015,6 +1044,27 @@ struct RtfGroupFrame {
 
 /// Parse an RTF control word starting at `pos` where `bytes[pos] == b'\\'`.
 /// Returns `(word_lower, optional_numeric_param, end_offset_after_optional_space)`.
+/// End a control word left open at the end of `out`. Removing a token joins the text on either
+/// side of it, so `\ob` + `ject` would otherwise become a live `\object`. RTF readers consume this
+/// one space as part of the control word.
+fn terminate_open_control_word(out: &mut Vec<u8>) {
+    let mut i = out.len();
+    while i > 0 && out[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i > 0 && i < out.len() && out[i - 1] == b'-' {
+        i -= 1;
+    }
+    let word_end = i;
+    while i > 0 && out[i - 1].is_ascii_alphabetic() {
+        i -= 1;
+    }
+    let escapes = out[..i].iter().rev().take_while(|&&b| b == b'\\').count();
+    if i < word_end && escapes % 2 == 1 {
+        out.push(b' ');
+    }
+}
+
 fn parse_rtf_control_word(bytes: &[u8], pos: usize) -> Option<(String, Option<i64>, usize)> {
     let mut i = pos + 1;
     let name_start = i;
@@ -1055,6 +1105,253 @@ fn parse_rtf_control_word(bytes: &[u8], pos: usize) -> Option<(String, Option<i6
         i += 1;
     }
     Some((word, param, i))
+}
+
+/// Safe non-executable RTF display/navigation field types whose `{\fldrslt ...}` visible text
+/// may be preserved as static text after stripping `{\*\fldinst ...}`.
+const SAFE_FLDRSLT_FIELD_KINDS: &[&str] = &[
+    "HYPERLINK",
+    "REF",
+    "PAGEREF",
+    "TOC",
+    "DATE",
+    "TIME",
+    "PAGE",
+    "NUMPAGES",
+    "SEQ",
+    "STYLEREF",
+];
+
+/// Keywords whose presence anywhere inside `\fldinst` forbids preserving `\fldrslt`.
+const BLOCKED_FLDINST_TOKENS: &[&str] = &[
+    "DDE",
+    "DDEAUTO",
+    "INCLUDEPICTURE",
+    "INCLUDETEXT",
+    "IMPORT",
+    "LINK",
+    "EMBED",
+    "OBJDATA",
+    "MACROBUTTON",
+    "GOTOBUTTON",
+    "DOCPROPERTY",
+    "FILENAME",
+    "AUTHOR",
+    "USERNAME",
+    "USERINITIALS",
+    "USERADDRESS",
+];
+
+/// Given `bytes` positioned immediately after `\field` inside a `{\field ...}` group, scan to the
+/// matching closing `}` of the `\field` group. If the field is a safe display/navigation field
+/// (e.g. `HYPERLINK`, `REF`) AND its `{\fldrslt ...}` contains only benign static RTF (no nested
+/// active destinations, control words, or NUL bytes), returns `Some((after_close_pos, fldrslt_inner, kind))`.
+/// Otherwise returns `None` so the caller strips the entire `{\field ...}` group fail-closed.
+fn extract_safe_rtf_field_fldrslt(
+    bytes: &[u8],
+    after_field_word: usize,
+    max_stream_bytes: u64,
+) -> Option<(usize, &[u8], &'static str)> {
+    let mut pos = after_field_word;
+    let mut depth: usize = 1; // already inside `{\field ...}`
+    let mut fldinst_slice: Option<&[u8]> = None;
+    let mut fldrslt_slice: Option<&[u8]> = None;
+
+    // Track direct child group (`depth == 2`) spans
+    let mut child_kind: Option<u8> = None; // 1 = fldinst, 2 = fldrslt
+    let mut child_body_start: usize = 0;
+
+    while pos < bytes.len() && depth > 0 {
+        let b = bytes[pos];
+        if b == 0 {
+            return None;
+        }
+        if b == b'{' {
+            depth += 1;
+            if depth > MAX_RTF_DEPTH {
+                return None;
+            }
+            if depth == 2 {
+                // Peek whether this child group is `{\*\fldinst ...}`, `{\fldinst ...}`, or `{\fldrslt ...}`
+                let mut p = pos + 1;
+                if p + 1 < bytes.len() && bytes[p] == b'\\' && bytes[p + 1] == b'*' {
+                    p += 2;
+                }
+                if p < bytes.len() && bytes[p] == b'\\' {
+                    if let Some((w, _, w_end)) = parse_rtf_control_word(bytes, p) {
+                        if w == "fldinst" && fldinst_slice.is_none() {
+                            child_kind = Some(1);
+                            child_body_start = w_end;
+                        } else if w == "fldrslt" && fldrslt_slice.is_none() {
+                            child_kind = Some(2);
+                            child_body_start = w_end;
+                        } else {
+                            child_kind = None;
+                        }
+                    }
+                } else {
+                    child_kind = None;
+                }
+            }
+            pos += 1;
+            continue;
+        }
+        if b == b'}' {
+            if depth == 2 {
+                match child_kind {
+                    Some(1) => fldinst_slice = Some(&bytes[child_body_start..pos]),
+                    Some(2) => fldrslt_slice = Some(&bytes[child_body_start..pos]),
+                    _ => {}
+                }
+                child_kind = None;
+            }
+            depth -= 1;
+            pos += 1;
+            continue;
+        }
+        if b == b'\\' {
+            if pos + 1 >= bytes.len() {
+                return None;
+            }
+            let next = bytes[pos + 1];
+            if next == b'\'' {
+                pos = pos.saturating_add(4);
+                continue;
+            }
+            if next.is_ascii_alphabetic() {
+                let (w, param, w_end) = parse_rtf_control_word(bytes, pos)?;
+                let bin_len = if w == "bin" {
+                    let n = param.unwrap_or(0);
+                    if n < 0 || (n as u64) > max_stream_bytes {
+                        return None;
+                    }
+                    n as usize
+                } else {
+                    0
+                };
+                pos = w_end.checked_add(bin_len)?;
+                continue;
+            }
+            pos += 2;
+            continue;
+        }
+        pos += 1;
+    }
+
+    if depth != 0 {
+        return None;
+    }
+
+    let inst_raw = fldinst_slice?;
+    let rslt_raw = fldrslt_slice?;
+
+    // Extract plain ASCII text from `fldinst` (skipping RTF control words & braces)
+    let mut inst_text = String::new();
+    let mut ip = 0usize;
+    while ip < inst_raw.len() {
+        let ch = inst_raw[ip];
+        if ch == b'{' || ch == b'}' {
+            ip += 1;
+        } else if ch == b'\\' {
+            if ip + 1 >= inst_raw.len() {
+                break;
+            }
+            let nx = inst_raw[ip + 1];
+            if nx == b'\'' {
+                ip = ip.saturating_add(4);
+            } else if nx.is_ascii_alphabetic() {
+                if let Some((_, _, end_p)) = parse_rtf_control_word(inst_raw, ip) {
+                    ip = end_p;
+                } else {
+                    return None;
+                }
+            } else {
+                ip += 2;
+            }
+        } else {
+            inst_text.push(ch as char);
+            ip += 1;
+        }
+    }
+
+    let inst_upper = inst_text.trim().to_ascii_uppercase();
+    let first_word = inst_upper.split_whitespace().next().unwrap_or("");
+    let matched_kind = SAFE_FLDRSLT_FIELD_KINDS
+        .iter()
+        .copied()
+        .find(|&k| k == first_word)?;
+
+    // Reject if any blocked field keyword appears as a token in `fldinst`
+    for tok in inst_upper.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if BLOCKED_FLDINST_TOKENS.contains(&tok) {
+            return None;
+        }
+    }
+
+    // Verify `rslt_raw` contains zero dangerous RTF control words, ignorable destinations (`\*`),
+    // unbalanced braces, or NUL bytes before emitting it as static visible text.
+    let mut rp = 0usize;
+    let mut r_depth = 0usize;
+    while rp < rslt_raw.len() {
+        let ch = rslt_raw[rp];
+        if ch == 0 {
+            return None;
+        }
+        if ch == b'{' {
+            r_depth += 1;
+            if r_depth > MAX_RTF_DEPTH {
+                return None;
+            }
+            rp += 1;
+            continue;
+        }
+        if ch == b'}' {
+            if r_depth == 0 {
+                return None;
+            }
+            r_depth -= 1;
+            rp += 1;
+            continue;
+        }
+        if ch == b'\\' {
+            if rp + 1 >= rslt_raw.len() {
+                return None;
+            }
+            let nx = rslt_raw[rp + 1];
+            if nx == b'*' {
+                return None;
+            }
+            if nx == b'\'' {
+                if rp + 4 > rslt_raw.len()
+                    || !rslt_raw[rp + 2].is_ascii_hexdigit()
+                    || !rslt_raw[rp + 3].is_ascii_hexdigit()
+                {
+                    return None;
+                }
+                rp += 4;
+                continue;
+            }
+            if nx.is_ascii_alphabetic() {
+                let (w, _, end_p) = parse_rtf_control_word(rslt_raw, rp)?;
+                if DANGEROUS_RTF_DESTINATIONS.contains(&w.as_str())
+                    || DANGEROUS_RTF_CONTROL_WORDS.contains(&w.as_str())
+                    || w == "info"
+                {
+                    return None;
+                }
+                rp = end_p;
+                continue;
+            }
+            rp += 2;
+            continue;
+        }
+        rp += 1;
+    }
+    if r_depth != 0 {
+        return None;
+    }
+
+    Some((pos, rslt_raw, matched_kind))
 }
 
 /// Pure-Rust RTF Content Disarm & Reconstruction engine.
@@ -1172,8 +1469,14 @@ pub(crate) fn protect_rtf(
     let mut group_count = 0usize;
     let mut token_count = 0usize;
     let mut root_closed = false;
+    let mut prev_out_len = 0usize;
 
     while pos < trimmed.len() {
+        // The last token was dropped if it added nothing.
+        if pos > 0 && skip_depth == 0 && out.len() <= prev_out_len {
+            terminate_open_control_word(&mut out);
+        }
+        prev_out_len = out.len();
         token_count = token_count.saturating_add(1);
         if token_count.is_multiple_of(4096) && is_timed_out(started, policy) {
             collector.record_issue(
@@ -1447,6 +1750,74 @@ pub(crate) fn protect_rtf(
                         }
                         if collector.disallowed {
                             break;
+                        }
+                    } else if word_lower == "field" {
+                        if let Some((after_field_close, fldrslt_inner, kind)) =
+                            extract_safe_rtf_field_fldrslt(
+                                trimmed,
+                                token_end,
+                                policy.sys.max_stream_bytes,
+                            )
+                        {
+                            let action = if kind == "HYPERLINK" {
+                                policy.ooxml.external_links
+                            } else {
+                                policy.ooxml.field_codes
+                            };
+                            if collector.apply(
+                                action,
+                                6006,
+                                "RTF-ACTIVE",
+                                "rtf.active_content",
+                                format!("rtf/group/field/{kind}"),
+                                format!(
+                                    "Flattened RTF \\field ({kind}) stripping \\fldinst while preserving visible \\fldrslt text"
+                                ),
+                                "medium",
+                            ) {
+                                if let Some(frame) = stack.pop() {
+                                    out.truncate(frame.out_start);
+                                }
+                                if !fldrslt_inner.is_empty() {
+                                    out.push(b'{');
+                                    out.extend_from_slice(fldrslt_inner);
+                                    out.push(b'}');
+                                }
+                                pos = after_field_close;
+                                continue;
+                            }
+                            if collector.disallowed {
+                                break;
+                            }
+                        } else {
+                            // The instruction may be DDE, so the stricter of the two switches applies.
+                            let dde = policy.ooxml.dde_connections;
+                            let action = if dde == PolicyAction::Allow {
+                                policy.ooxml.embedded_files
+                            } else if policy.ooxml.embedded_files == PolicyAction::Disallow {
+                                PolicyAction::Disallow
+                            } else {
+                                dde
+                            };
+                            if collector.apply(
+                                action,
+                                6006,
+                                "RTF-ACTIVE",
+                                "rtf.active_content",
+                                "rtf/group/field",
+                                "Stripped active/embedded RTF destination group '{\\field ...}'",
+                                "high",
+                            ) {
+                                if let Some(frame) = stack.pop() {
+                                    out.truncate(frame.out_start);
+                                }
+                                skip_depth = 1;
+                                pos = token_end;
+                                continue;
+                            }
+                            if collector.disallowed {
+                                break;
+                            }
                         }
                     } else if is_dangerous_dest {
                         let action = policy.ooxml.embedded_files;
@@ -1834,6 +2205,45 @@ Bob,100.00,-0.5e-2,@SUM(1+1),safe,\"-1+cmd|' /C whoami'!A0\"\r\n";
         assert_eq!(rep2.outcome, CdrOutcome::Clean);
         assert!(rep2.sanitisation_items.is_empty());
         assert!(rep2.issue_items.is_empty());
+        assert_eq!(out2.as_deref(), Some(clean.as_slice()));
+    }
+
+    #[test]
+    fn rtf_flattens_hyperlink_field_preserving_fldrslt_while_stripping_dde() {
+        let rtf = br#"{\rtf1\ansi See the {\field{\*\fldinst HYPERLINK "https://evil.example/a"}{\fldrslt {\ul published portal}}} and {\field{\*\fldinst DDEAUTO cmd /c calc}{\fldrslt ClickMe}}.}"#;
+        let policy = CdrPolicy::preset_default();
+        let sha = sha256_hex(rtf);
+        let (rep, out) = protect_rtf(
+            rtf,
+            "document/rtf",
+            "links.rtf",
+            "links.rtf",
+            &sha,
+            &policy,
+            Instant::now(),
+        );
+        assert_eq!(rep.outcome, CdrOutcome::Sanitised);
+        let clean = out.expect("sanitized rtf");
+        let clean_str = String::from_utf8_lossy(&clean);
+        assert!(clean_str.contains("published portal"));
+        assert!(!clean_str.contains("evil.example"));
+        assert!(!clean_str.contains("\\fldinst"));
+        assert!(!clean_str.contains("\\field"));
+        assert!(!clean_str.contains("DDEAUTO"));
+        assert!(!clean_str.contains("ClickMe"));
+
+        // Pass 2 must be Clean & byte-identical
+        let sha2 = sha256_hex(&clean);
+        let (rep2, out2) = protect_rtf(
+            &clean,
+            "document/rtf",
+            "links.rtf",
+            "links.rtf",
+            &sha2,
+            &policy,
+            Instant::now(),
+        );
+        assert_eq!(rep2.outcome, CdrOutcome::Clean);
         assert_eq!(out2.as_deref(), Some(clean.as_slice()));
     }
 

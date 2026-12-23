@@ -1,44 +1,32 @@
-//! The email gateway replaces attachments in place. The rest of the message must not change, and
-//! the result must still contain the same parts.
+//! The email gateway replaces parts in place. Replacing nothing must change nothing, and a rebuilt
+//! message must hold the same files with the same contents.
 #![no_main]
-use gantry_services::{extract_mime_parts, replace_mime_parts, MimePartKind, MimeReplacement};
+use std::collections::BTreeMap;
+
+use gantry_services::cdr::{collect_mime_leaves, replace_mime_leaves, MimeLeaf};
+use gantry_services::extract_mime_parts;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|raw: &[u8]| {
-    let Ok(parts) = extract_mime_parts(raw) else {
-        return;
-    };
-    for part in &parts {
-        let _ = part.text();
+    if let Ok(parts) = extract_mime_parts(raw) {
+        for part in &parts {
+            let _ = part.text();
+        }
     }
-    assert_eq!(replace_mime_parts(raw, Vec::new()).unwrap(), raw);
-
-    let replaceable = |kind| matches!(kind, MimePartKind::Attachment | MimePartKind::Message);
-    let replacements: Vec<_> = parts
-        .iter()
-        .filter(|part| replaceable(part.kind))
-        .map(|part| MimeReplacement {
-            part,
-            bytes: part.bytes.clone(),
-            renamed: None,
-        })
-        .collect();
-    let Ok(rebuilt) = replace_mime_parts(raw, replacements) else {
+    let Ok(leaves) = collect_mime_leaves(raw) else {
         return;
     };
-    let after = extract_mime_parts(&rebuilt).expect("rebuilt message can be read");
-    let summary = |parts: &[gantry_services::MimePart]| {
-        // A message has to end in a line break, so one may be added. In quoted-printable text
-        // that also uses up a stray `=` at the end.
-        let fields = parts.iter().map(|p| (p.kind, trimmed(&p.bytes).to_vec()));
-        fields.collect::<Vec<_>>()
-    };
-    assert_eq!(summary(&parts), summary(&after));
-});
+    assert_eq!(replace_mime_leaves(raw, &BTreeMap::new()).unwrap(), raw);
 
-fn trimmed(text: &[u8]) -> &[u8] {
-    let end = text
+    let same: BTreeMap<_, _> = leaves
         .iter()
-        .rposition(|b| !b.is_ascii_whitespace() && *b != b'=');
-    &text[..end.map_or(0, |last| last + 1)]
-}
+        .map(|leaf| leaf.bytes.clone().into())
+        .enumerate()
+        .collect();
+    let rebuilt = replace_mime_leaves(raw, &same).expect("a message that was read can be rebuilt");
+    let after = collect_mime_leaves(&rebuilt).expect("a rebuilt message can be read");
+    let summary = |leaves: Vec<MimeLeaf>| -> Vec<_> {
+        leaves.into_iter().map(|l| (l.name, l.bytes)).collect()
+    };
+    assert_eq!(summary(leaves), summary(after));
+});

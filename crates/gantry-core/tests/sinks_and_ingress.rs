@@ -182,6 +182,8 @@ async fn cef_syslog_udp_delivery_and_status_metrics() {
             port: recv_addr.port(),
             protocol: SyslogProtocol::Udp,
             min_score: 500,
+            ca_cert_pem: None,
+            tls_server_name: None,
         },
     });
     assert_eq!(added.id, "udp-cef-1");
@@ -396,6 +398,8 @@ async fn engine_live_sink_listener_dispatches_eicar_alert_end_to_end() {
             port: udp_port,
             protocol: SyslogProtocol::Udp,
             min_score: 500,
+            ca_cert_pem: None,
+            tls_server_name: None,
         },
     });
     engine.sinks().add_sink(SinkConfig {

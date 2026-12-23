@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 - **Enabled connectors now run on their poll interval.** Previously they ran only when an administrator pressed the button. Disable any that should stay manual before upgrading.
-- **Files are held or blocked when a configured antivirus engine is unavailable.** Email is deferred with `451`, and ICAP blocks. Files above `TLP:AMBER` or at `PROTECTED` and higher are held if ClamAV runs on another host, because Gantry does not send them there.
+- **Files are held or blocked when a configured antivirus engine is unavailable.** Email is deferred with `451`, and ICAP blocks. Files above `TLP:AMBER` or at `PROTECTED` and higher are held if ClamAV is at a public address, because Gantry does not send them there.
 - **The email gateway now rebuilds attachments anywhere in a message.** Unsupported file types that used to pass because they were nested or unnamed are now quarantined, as they already were at the top level.
 - **More email will be held for protective markings,** because markings in encoded text and subject lines are now seen. Uploaded `.eml` files are also held if an attachment cannot be read.
 - **Files containing a password-protected archive are always held** unless a policy password opens it, even where a Gatekeeper profile sets `encrypted_archive_action` to `allow`. Their contents cannot be scanned.
@@ -20,6 +20,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **More PDFs, RTF files, and email will be held for markings and sensitive data,** because text that was missed before is now read (see Fixed). A PDF is also held if its fonts do not say which letters they draw.
 - **Files over 32 MB of plain text, and PDFs with over 4 MB of text, are held for a marking check.** Previously only the first 4 MB was checked, without saying so.
 - **ICAP traffic is malware-scanned by default.** Set `sys.icap_malware_scan: false` on a CDR policy to opt out.
+
+### Security
+- **CDR now cleans a file as what its name opens as.** The content and declared type of a file used to choose the CDR engine, while the recipient's computer goes by the name. A file could be cleaned as the wrong format and released as "Clean" with working content. Tests: `file_name_match.rs`, `icap_file_names_e2e.rs`.
+  - Every file, attachment and archive member is refused if the engine that cleaned it does not suit its name. Names are read as Windows reads them, so `a.bat.` and `a.bat::$DATA` count as `a.bat`.
+  - Web pages that contain an `<svg>` element are cleaned as HTML, not as SVG.
+  - ICAP checks every name in `Content-Disposition`, and refuses a body whose name and `Content-Type` need different cleaning or whose headers contradict each other. A body with no `Content-Type` that starts with markup is cleaned as a web page.
+  - An attached message named after its subject, such as `Fwd: plan.xlsx`, is renamed to end in `.eml`.
+  - Attachment names are judged without quotes inside them, so `a.b"at"` counts as `a.bat`.
+  - An email with parts after its closing boundary, or with a boundary line that mail programs read differently, is refused. Those parts were delivered without being checked.
+  - Fixed a crash in the SVG engine on a malformed processing instruction.
+  - **Behaviour change:** web pages named `.doc` or `.xls`, web archives (`.mht`), and text formats with an unfamiliar extension are no longer released.
+- **Adversarial review fixes (December 2026).** Each was reproduced against a running server where possible, and the main ones have regression tests (`review_regressions.rs`, `review_regressions_e2e.rs`).
+  - **Scan pipeline:** a scan that failed, timed out or skipped content is now reported (`scan.failed_services`) and holds the file instead of counting as clean. Inline scans no longer skip archive members whose parent was cached. The Extract service unpacks 7z, bzip2, xz and zstd. Antivirus verdicts are never cached.
+  - **Transfers:** a blocked file that arrived encrypted can no longer be approved and downloaded raw. Receipt bundles and diode packages apply the same release checks as downloads. Diode ingest scans the payload, keeps held payloads and does not use up a sequence number on a bad request.
+  - **Connectors:** remote files are deleted only after a durable local write. Objects with equal names no longer overwrite each other. Failed pushes are reported as `delivery_failed` and retried. Files approved later are delivered. Each automatic release is recorded.
+  - **SMTP gateway:** every MIME part is inspected at any depth. Bare line feeds, unparseable messages and mail with no configured upstream are refused. New `GANTRY_SMTP_ALLOWED_DOMAINS`.
+  - **CDR:** closed bypasses in HTML, RTF, CSV, EML, MSG, ICS, Markdown, legacy Office and single-file Office XML, and fixed damage to accented CSVs, grayscale and CMYK scans in PDFs, non-ASCII TAR members, empty archive members, long JSON numbers and XML spacing. Multi-page TIFFs are refused rather than cut to one page.
+  - **Threat-intel export:** `OFFICIAL: Sensitive` is exported to STIX and MISP as `TLP:AMBER`, and `OFFICIAL` as `TLP:GREEN`, not `TLP:CLEAR`. Caveats raise the marking to at least `TLP:AMBER+STRICT`, and an unrecognised classification is marked `TLP:RED`.
+  - **Threat-intel import:** an item is stored at the strictest marking it carries, including MISP event tags, TLP 2.0 STIX definitions and PSPF names. One that cannot be read is stored as `TLP:RED` and counted in the sync result, not stored at the lowest level.
+  - **Accounts and server:** the last active administrator cannot be removed, a deleted `admin` is not recreated while another administrator exists, and one silent TLS client no longer blocks new HTTPS connections.
 
 ### Fixed
 - The email gateway and diode ingest never ran a malware scan; both passed files on with a threat score of 0. ICAP only rebuilt files.
@@ -30,14 +50,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Protective markings, caveats, and dirty words were missed in email text sent as base64, quoted-printable, or UTF-16, in encoded `Subject` lines, and in the attachments and forwarded messages of uploaded `.eml` files. Email held for a caveat or dirty word is now recorded with that reason instead of as a marking mismatch.
 - Protective markings in file names were missed when words were joined by underscores (`SECRET_briefing.pdf`) and in the names of files and folders inside archives. `OFFICIAL Sensitive`, written without a colon, was treated as `OFFICIAL`.
 - Malware attached to an uploaded email file, or in UTF-16 text, was not seen by YARA or the hash lists. Contents of OpenDocument files were not unpacked for scanning.
-- Archives that Gantry accepts but cannot open, such as 7z and RAR, and password-protected archives inside other files counted as fully scanned.
+- Archives that Gantry accepts but cannot open, such as RAR, and password-protected archives inside other files counted as fully scanned.
 - DLP did not look inside archives within archives, documents within archives, or encoded email parts.
+- **Protective markings, caveats, dirty words, and DLP matches were missed in gzip, bzip2, xz, Zstandard, 7z, and tar files,** which were cleaned and released without either check looking inside. They were also missed in legacy Office files and Outlook messages, which store text as UTF-16.
+- Files attached to an Outlook message were not unpacked for the malware scan.
+- Ordinary `.doc`, `.xls`, and `.ppt` files were scored as suspicious because their type was reported as not matching their extension.
 - **Protective markings, caveats, and dirty words were missed in PDFs saved by Chrome, LibreOffice, and other programs that store text as glyph numbers.** Watermarks and stamps in such PDFs were missed by DLP too.
 - Protective markings and DLP matches were missed in RTF files, and in Word, Excel, and OpenDocument files where a heading, cell, or property ran into the text after it or a space was stored as an element.
 - Protective markings were missed in email headers other than the subject and classification headers, and in the first lines of text files that start like an email.
-- A CSV cell could keep a live formula after rebuilding if the spreadsheet splits columns on a different character, as Excel does with semicolons in some regions.
+- A CSV cell could keep a live formula after rebuilding if the spreadsheet splits columns on a different character, as Excel does with semicolons in some regions. This includes a formula that only exists once a comma is read as a decimal sign, such as `-5,0*cmd|...`.
 - Some CSV files with non-English text in the first few characters crashed the rebuild, so the file was refused.
 - A CSV file containing a NUL byte skipped the check for web page code, so a script could remain in the rebuilt copy.
+- XML that no reader accepts, with nameless or unclosed elements, a second root, or text outside the root, was passed as clean. It is now refused.
 - Rebuilding a forwarded message added a blank line to the end.
 - Protective markings, caveats, dirty words, and DLP matches in web pages and HTML email were missed when formatting, character codes, or invisible characters broke up the text, as in `PROT<b>ECTED</b>`.
 - Web pages starting with `<!DOCTYPE html>` were blocked as an XXE attack by the `strict` CDR policy, and lost that line under `default`, which changed how they display.
@@ -48,10 +72,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The audit log did not record the user name that Squid sends.
 - The Squid configuration in the ICAP guide blocked most web pages. It has been corrected and tested with Squid 7.8.
 - Diode ingest ignored DLP findings and did not report which cleaned file it stored. The response now includes `clean_sha256`.
-- S3 connectors deleted the remote object even when saving it locally had failed, let same-named objects overwrite each other, and misread keys containing `&`.
-- SFTP and SMB connectors could push files but not pull them, and the container image lacked the commands they need.
+- SFTP and SMB connectors could push files but not pull them. They use the `sftp` and `smbclient` commands, which the container image does not include.
 - Editing a remote connector in the console turned it into a local folder and erased its server settings.
 - Submissions in progress when Gantry stopped were never finished.
+
+### Changed
+- ClamAV on a private network address now scans restricted files too. Public addresses are still refused them.
+- `structured_schema_name` on transfer policies is rejected, because nothing ever enforced it.
+- `docker-compose.yml` requires `GANTRY_ADMIN_PASSWORD`. Volumes made by images that ran as UID 10001 need `chown -R 65532:65532`.
+- `--smtp-bind` requires `--smtp-upstream`, and `--tls-client-ca` requires a certificate and key.
 
 ### Changed
 - Relicensed the repository from MIT to the **Apache License 2.0** (`LICENSE`, `NOTICE`, workspace `Cargo.toml` manifests, `frontend/package.json`, OpenAPI 3.1.0 specification, `Dockerfile` OCI labels, and documentation).
@@ -77,6 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Open-source community & governance documentation: `SECURITY.md`, `CODE_OF_CONDUCT.md`, `NOTICE`, `SUPPORT.md`, `CHANGELOG.md`, expanded `CONTRIBUTING.md`, GitHub issue forms, pull request template, `CODEOWNERS`, Dependabot configuration, and `.editorconfig`.
 
 ### Security
+- **Benchmark harness: pypdf CVE-2026-156183 (GHSA-rvrg-hgq3-7xhv) exposure reduced.** `scripts/benchmark-suite.py` now parses untrusted PDFs with pypdf only in a child process capped by memory (`GANTRY_BENCH_PYPDF_MEM_MB`, default 1024) and wall-clock time (`GANTRY_BENCH_PYPDF_TIMEOUT_S`, default 120); a killed or timed-out child degrades to raw-token grading (fail-closed). Python deps are pinned in `scripts/requirements-benchmark.txt` (`pypdf==7.4.2`, still affected; no fixed release yet). Follow-up: upgrade pypdf once a release containing py-pdf/pypdf@2550097 ships.
 - **Cloudflare 10-Step Security Audit Remediation (358 Confirmed Findings & Primitives Fixed Across 86 Files):**
   - Enforced true document-to-document security lattice dominance (`ClassificationEngine::document_dominates`), per-row `is_accessible` checks + nested result/list source redaction, uniform `404 Not Found` anti-oracle responses on cross-clearance lookups, and atomic SQLite `Immediate` transactions across user, MFA, OIDC, alert, submission, workflow, and idempotency mutations.
   - Hardened auth & worker boundaries: required `current_password` for MFA enroll/disable, rotated sessions & revoked pre-MFA API keys on MFA activation, blocked browser session cookies on `/api/v1/service/*` worker routes (CSRF defense), bound worker blob access to active task leases, bounded Argon2/WebSocket/packing concurrency, and revalidated live user/session/clearance state over WebSockets.

@@ -8,6 +8,8 @@ import type {
   AnalysisResult,
   ApiEnvelope,
   AuditLogEntry,
+  AvHealthResponse,
+  AvTestResponse,
   CdrCatalogueEntry,
   CdrPolicy,
   CdrProtectResponse,
@@ -170,12 +172,15 @@ export const authApi = {
 };
 
 export const submissionApi = {
-  submitFiles: (files: File[], params: Partial<SubmissionParams>) => {
+  submitFiles: (files: File[], params: Partial<SubmissionParams>, filePassword?: string) => {
     const fd = new FormData();
     for (const file of files) {
       fd.append('bin', file, file.name);
     }
     fd.append('json', JSON.stringify(params));
+    if (filePassword && filePassword.trim().length > 0) {
+      fd.append('password', filePassword.trim());
+    }
     return apiRequest<Submission>('/api/v4/submit/', {
       method: 'POST',
       body: fd,
@@ -400,7 +405,10 @@ export const workflowApi = {
 export const userApi = {
   list: () => apiRequest<PaginatedResponse<User>>('/api/v4/user/list/'),
   get: (username: string) => apiRequest<User>(`/api/v4/user/${encodeURIComponent(username)}/`),
-  save: (username: string, data: Partial<User> & { password?: string; current_password?: string }) =>
+  save: (
+    username: string,
+    data: Partial<User> & { password?: string; current_password?: string; create_only?: boolean }
+  ) =>
     apiRequest<{ success: boolean }>(`/api/v4/user/${encodeURIComponent(username)}/`, {
       method: 'POST',
       body: data,
@@ -436,9 +444,12 @@ export const cdrApi = {
       method: 'POST',
     }),
   catalogue: () => apiRequest<CdrCatalogueEntry[]>('/api/v4/cdr/catalogue/'),
-  protectFile: (file: File, policy = 'default') => {
+  protectFile: (file: File, policy = 'default', filePassword?: string) => {
     const fd = new FormData();
     fd.append('bin', file, file.name);
+    if (filePassword && filePassword.trim().length > 0) {
+      fd.append('password', filePassword.trim());
+    }
     return apiRequest<CdrProtectResponse>(
       `/api/v4/cdr/protect/${buildQuery({ policy, format: 'json' })}`,
       {
@@ -453,6 +464,12 @@ export const systemApi = {
   status: () => apiRequest<SystemStatusResponse>('/api/v4/system/status/'),
   icap: () => apiRequest<IcapStatus>('/api/v4/system/icap/'),
   mde: () => apiRequest<MdeSystemStatus>('/api/v4/system/mde/'),
+  avHealth: () => apiRequest<AvHealthResponse>('/api/v4/av/health'),
+  avTest: (engine: string) =>
+    apiRequest<AvTestResponse>('/api/v4/av/test', {
+      method: 'POST',
+      body: { engine },
+    }),
   classification: () => apiRequest<Record<string, unknown>>('/api/v4/system/classification/'),
   configuration: () => apiRequest<Record<string, unknown>>('/api/v4/help/configuration/'),
   sinks: () => apiRequest<SinkStatus[]>('/api/v4/system/sinks/'),

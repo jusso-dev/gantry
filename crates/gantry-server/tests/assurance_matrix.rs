@@ -228,10 +228,160 @@ fn web_page_samples(text: &str) -> Vec<Sample> {
         .collect()
 }
 
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use flate2::{write::GzEncoder, Compression};
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(bytes).unwrap();
+    gz.finish().unwrap()
+}
+
+fn tar_of(name: &str, bytes: &[u8]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(bytes.len() as u64);
+    header.set_mode(0o644);
+    tar.append_data(&mut header, name, bytes).unwrap();
+    tar.into_inner().unwrap()
+}
+
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// A legacy Office or Outlook file with these streams.
+fn ole2_of(streams: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    for (name, content) in streams {
+        let folder = FsPath::new(name).parent().unwrap();
+        file.create_storage_all(folder).unwrap();
+        let mut stream = file.create_stream(name).unwrap();
+        stream.write_all(content).unwrap();
+    }
+    file.flush().unwrap();
+    file.into_inner().into_inner()
+}
+
+/// Programs and scripts that look like something else to a scanner, but not to a computer, which
+/// goes by the file name.
+fn disguised_samples() -> Vec<Sample> {
+    let mail = "From: a@external.example\r\nSubject: Figures\r\nTo: b@agency.gov.au\r\n\r\n";
+    let page = "<html><body><svg></svg><![CDATA[><script>alert(1)</script>]]></body></html>";
+    [
+        (
+            "batch file that starts like an email",
+            "figures.bat",
+            format!("{mail}echo test\r\n"),
+        ),
+        (
+            "batch file that starts like a calendar",
+            "figures.cmd",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\necho test\r\n".to_string(),
+        ),
+        (
+            "script that starts like RTF",
+            "figures.vbs",
+            "{\\rtf1 }\r\nx = 1\r\n".to_string(),
+        ),
+        (
+            "web page with a script, that starts like an email",
+            "figures.html",
+            format!("{mail}<script>alert(1)</script>"),
+        ),
+        (
+            "web page that hides a script after a drawing",
+            "figures.html",
+            page.to_string(),
+        ),
+    ]
+    .into_iter()
+    .map(|(wrapping, name, text)| Sample {
+        wrapping,
+        name: name.to_string(),
+        bytes: text.into_bytes(),
+    })
+    .collect()
+}
+
+/// `page` in every compressed format besides ZIP.
+fn compressed_samples(page: &[u8]) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let mut bz2 = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    bz2.write_all(page).unwrap();
+    let mut xz = Vec::new();
+    lzma_rs::xz_compress(&mut Cursor::new(page), &mut xz).unwrap();
+    let mut sevenz = sevenz_rust2::ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    let entry = sevenz_rust2::ArchiveEntry::new_file("page.html");
+    sevenz.push_archive_entry(entry, Some(page)).unwrap();
+    let tar = tar_of("page.html", page);
+    vec![
+        ("gzip", "figures.html.gz", gzip(page)),
+        ("bzip2", "figures.html.bz2", bz2.finish().unwrap()),
+        ("xz", "figures.html.xz", xz),
+        (
+            "Zstandard",
+            "figures.html.zst",
+            zstd::stream::encode_all(Cursor::new(page), 1).unwrap(),
+        ),
+        ("7z", "figures.7z", sevenz.finish().unwrap().into_inner()),
+        ("compressed tar", "figures.tar.gz", gzip(&tar)),
+        ("tar", "figures.tar", tar),
+    ]
+}
+
 /// `text` in every kind of document, including web pages.
 fn text_samples(text: &str) -> Vec<Sample> {
     let mut samples = web_page_samples(text);
-    for (wrapping, name, bytes) in [
+    for (wrapping, name, bytes) in compressed_samples(&html(text)).into_iter().chain([
+        (
+            "calendar",
+            "figures.ics",
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\nBEGIN:VEVENT\r\nUID:1\r\n\
+                 DTSTAMP:20260101T000000Z\r\nSUMMARY:{text}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+            .into_bytes(),
+        ),
+        (
+            "contact",
+            "figures.vcf",
+            format!("BEGIN:VCARD\r\nVERSION:3.0\r\nN:Figures;;;;\r\nFN:Figures\r\nNOTE:{text}\r\nEND:VCARD\r\n")
+                .into_bytes(),
+        ),
+        (
+            "Markdown",
+            "figures.md",
+            format!("# Figures\n\n{text}\n").into_bytes(),
+        ),
+        (
+            "XML",
+            "figures.xml",
+            format!(
+                "<?xml version=\"1.0\"?><note>{}</note>",
+                text.replace('&', "&amp;").replace('<', "&lt;")
+            )
+            .into_bytes(),
+        ),
+        (
+            "Outlook attachment",
+            "figures.msg",
+            ole2_of(&[
+                ("/__properties_version1.0", &[0; 32]),
+                ("/__substg1.0_1000001F", &utf16("See attached")),
+                (
+                    "/__attach_version1.0_#00000000/__substg1.0_3707001F",
+                    &utf16("page.html"),
+                ),
+                (
+                    "/__attach_version1.0_#00000000/__substg1.0_37010102",
+                    &html(text),
+                ),
+            ]),
+        ),
+        (
+            "text file",
+            "figures.txt",
+            format!("Figures\n{text}\n").into_bytes(),
+        ),
+
         ("Word document", "figures.docx", docx(text)),
         ("OpenDocument text", "figures.odt", odt(text)),
         (
@@ -254,7 +404,7 @@ fn text_samples(text: &str) -> Vec<Sample> {
             )
             .into_bytes(),
         ),
-    ] {
+    ]) {
         samples.push(Sample {
             wrapping,
             name: name.to_string(),
@@ -269,7 +419,34 @@ fn text_samples(text: &str) -> Vec<Sample> {
 fn displayed_samples(text: &str) -> Vec<Sample> {
     let (start, end) = text.split_at(text.len().min(2));
     let codes: String = text.bytes().map(|b| format!("&#{b};")).collect();
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
     [
+        (
+            "legacy Word document",
+            "figures.doc",
+            ole2_of(&[(
+                "/WordDocument",
+                &[
+                    &[0xEC, 0xA5, 0xC1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    utf16(text).as_slice(),
+                ]
+                .concat(),
+            )]),
+        ),
+        (
+            "Outlook message",
+            "figures.msg",
+            ole2_of(&[
+                ("/__properties_version1.0", &[0; 32]),
+                ("/__substg1.0_0037001F", &utf16("Figures")),
+                ("/__substg1.0_1000001F", &utf16(text)),
+            ]),
+        ),
+        (
+            "JSON",
+            "figures.json",
+            format!("{{\"note\":\"{escaped}\"}}").into_bytes(),
+        ),
         (
             "partly bold web page",
             "figures.html",
@@ -331,12 +508,6 @@ fn name_samples(marking: &str) -> Vec<Sample> {
 
 /// Files Gantry cannot open or cannot fully read.
 fn unreadable_samples() -> Vec<Sample> {
-    use flate2::{write::GzEncoder, Compression};
-    let gzip = |bytes: &[u8]| {
-        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-        gz.write_all(bytes).unwrap();
-        gz.finish().unwrap()
-    };
     let mut locked = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "unknown");
     locked.start_file("page.html", options).unwrap();
@@ -363,7 +534,12 @@ fn unreadable_samples() -> Vec<Sample> {
             whole[..whole.len() - 30].to_vec(),
         ),
         ("deeply nested zip", "figures.zip", nested),
-        ("gzip", "figures.html.gz", gzip(&page)),
+        (
+            "damaged gzip",
+            "figures.html.gz",
+            gzip(&page)[..40].to_vec(),
+        ),
+        ("locked zip in a gzip", "figures.zip.gz", gzip(&locked)),
         (
             "7z",
             "figures.7z",
@@ -636,6 +812,7 @@ impl Gantry {
     fn diode_bundle(&self, sample: &Sample) -> Vec<u8> {
         let sha = hex::encode(Sha256::digest(&sample.bytes));
         let manifest = ReleaseReceiptManifest {
+            channel_id: None,
             schema_version: "1.0".to_string(),
             transfer_id: format!("tx-{}", self.diode_sequence),
             sequence_number: None,
@@ -882,6 +1059,7 @@ fn hazards() -> Vec<Hazard> {
             vec![web_page_samples("<script>alert(1)</script>Figures")],
             false,
         ),
+        hazard(DISGUISED, vec![disguised_samples()], false),
         hazard(
             "File that cannot be read",
             vec![unreadable_samples()],
@@ -908,6 +1086,10 @@ fn hazards() -> Vec<Hazard> {
     ]
 }
 
+const DISGUISED: &str = "Program or script disguised as another format";
+/// The `email-gateway` profile also looks for vulnerable software inside archives, and holds the
+/// formats that check cannot open.
+const HELD_BY_EMAIL: &[&str] = &["bzip2", "xz", "Zstandard", "7z"];
 const ANTIVIRUS_OUTAGE: &str = "Any file while antivirus is down";
 
 impl Entry {
@@ -955,7 +1137,9 @@ async fn observe(entry: Entry) -> Observed {
         for sample in &hazard.samples {
             let delivered = gantry.send(sample).await;
             // Scripts are removed rather than blocked, so the file itself may arrive.
-            if delivered.is_some_and(|b| hazard.name != "Active script" || contains_script(&b)) {
+            let is_page = sample.name.ends_with(".html") && hazard.name == DISGUISED;
+            let may_arrive_cleaned = hazard.name == "Active script" || is_page;
+            if delivered.is_some_and(|b| !may_arrive_cleaned || contains_script(&b)) {
                 out.push(sample.wrapping);
             }
         }
@@ -1018,13 +1202,25 @@ async fn nothing_prohibited_gets_out_of_any_path() {
     for path in &observed {
         let title = path.entry.title();
         for wrapping in &path.refused {
+            if matches!(path.entry, Entry::Email) && HELD_BY_EMAIL.contains(wrapping) {
+                continue;
+            }
             problems.push(format!("{title} refused a harmless file: {wrapping}"));
         }
         for (hazard, leaked) in hazards().iter().zip(&path.leaked) {
             if hazard.needs_transfer_policy && !path.entry.applies_transfer_policy() {
                 // Published as "Not checked". If that stops being true, so must the table.
                 if leaked.len() != hazard.samples.len() {
-                    problems.push(format!("{title} now checks for: {}", hazard.name));
+                    let stopped: Vec<_> = hazard
+                        .samples
+                        .iter()
+                        .map(|s| s.wrapping)
+                        .filter(|w| !leaked.contains(w))
+                        .collect();
+                    problems.push(format!(
+                        "{title} now checks for: {} in {stopped:?}",
+                        hazard.name
+                    ));
                 }
                 continue;
             }

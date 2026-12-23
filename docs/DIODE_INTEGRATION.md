@@ -38,7 +38,7 @@ It is important to draw an honest boundary between software-layer controls and p
 3. Never rely on an untrusted key embedded in the bundle — high-side Gantry always verifies against the explicitly pinned sender public key.
 
 ### 2. Packaging on the Low Side
-After a transfer is approved/released on the low side:
+After a transfer is approved/released on the low side, an administrator packages it:
 
 ```bash
 curl -k -X POST https://gantry-low.internal:8495/api/v4/diode/package \
@@ -50,18 +50,18 @@ curl -k -X POST https://gantry-low.internal:8495/api/v4/diode/package \
   }'
 ```
 
-Gantry atomically increments the channel's monotonic `sequence_number` (`1, 2, 3, ...`), signs the `ReleaseReceiptManifest` and detached file signature with the low-side Ed25519 agency key, and returns a deterministic ZIP bundle (`official-to-protected-01_000000000001.gantry-diode.zip`) containing:
+Gantry atomically increments the channel's monotonic `sequence_number` (`1, 2, 3, ...`), signs the `ReleaseReceiptManifest` and detached file signature with the low-side Ed25519 agency key, and returns JSON whose `bundle_base64` field holds a deterministic ZIP bundle (named in `bundle_filename`, e.g. `official-to-protected-01_000000000001.gantry-diode.zip`) containing:
 - `manifest.signed.json` — Ed25519-signed manifest including `sequence_number`, `input_sha256`, `output_sha256`, `approvers`, `cdr_applied`, `source_classification`, and `target_classification`.
 - `<filename>` — the CDR-rebuilt clean file.
 - `<filename>.sig` — detached Ed25519 signature over the exact output bytes.
 
 ### 3. Crossing the Hardware Diode
-Use either transport supported by your hardware diode's send/receive proxies:
+Decode `bundle_base64` and move the ZIP across with your hardware diode's send/receive proxies. The folder-drop and UDP helpers named below are library functions in `gantry-core`; the Gantry server does not expose them through its API or CLI, so in a standard deployment you write the file yourself or call them from your own tooling:
 - **Folder-drop mode (recommended for most diodes):** Write the `.gantry-diode.zip` atomically (`write_diode_drop_bundle`) into the diode TX proxy's watched folder; the diode RX proxy deposits it into the high-side ingest folder.
 - **One-way framed UDP mode:** For raw UDP optical diodes, Gantry's `send_diode_bundle_udp` / `receive_diode_bundle_udp` chunks bundles into 1200-byte frames with header `"GNTD" || seq_u64 || chunk_idx || total_chunks || payload_len` and zero return packets.
 
 ### 4. High-Side Verification & Pass-2 Inspection
-Submit the received bundle to the high-side Gantry instance:
+Submit the received bundle (base64-encoded) to the high-side Gantry instance as an administrator:
 
 ```bash
 curl -k -X POST https://gantry-high.internal:8495/api/v4/diode/ingest \

@@ -1,0 +1,414 @@
+//! What a recipient's computer does with a file, judged from its name.
+//!
+//! Operating systems choose a program from the file name. The first bytes of a file and the type its
+//! sender declares do not change that. An engine therefore only makes a file safe when it cleans the
+//! format that the name opens as: cleaning `a.bat` as an email leaves every command in it working.
+
+/// Extensions that no program opens by itself, or that open as plain text. Any engine may clean
+/// these. Server page extensions such as `.php` are here because downloads are often named after
+/// the page that sent them.
+const INERT: &[&str] = &[
+    "txt", "text", "log", "bin", "dat", "data", "tmp", "part", "download", "file", "unknown",
+    "php", "asp", "aspx", "ashx", "axd", "jsp", "jspx", "do", "action", "cfm", "cgi", "nsf",
+];
+
+const WEB_PAGE: &[&str] = &["html", "htm", "xhtml", "xht", "shtml", "shtm", "stm"];
+
+/// Extensions that run code, change settings or open a web page or link when the file is opened.
+/// This list only has to stop engines for binary formats, which accept any other name. Engines for
+/// text formats accept nothing beyond their own names, so a missing entry does not let text through.
+const RUNS_OR_OPENS_PAGE: &[&str] = &[
+    // Windows programs, scripts and shortcuts
+    "ade",
+    "adp",
+    "appinstaller",
+    "application",
+    "appref-ms",
+    "bas",
+    "bat",
+    "chm",
+    "cmd",
+    "com",
+    "cpl",
+    "diagcab",
+    "diagcfg",
+    "diagpkg",
+    "dll",
+    "drv",
+    "exe",
+    "gadget",
+    "hlp",
+    "hta",
+    "htc",
+    "img",
+    "inf",
+    "ins",
+    "iso",
+    "isp",
+    "its",
+    "jnlp",
+    "js",
+    "jse",
+    "library-ms",
+    "lnk",
+    "mad",
+    "maf",
+    "mag",
+    "mam",
+    "maq",
+    "mar",
+    "mas",
+    "mat",
+    "mau",
+    "mav",
+    "maw",
+    "mda",
+    "mde",
+    "mdt",
+    "mdw",
+    "mdz",
+    "msc",
+    "msh",
+    "msh1",
+    "msh2",
+    "mshxml",
+    "msh1xml",
+    "msh2xml",
+    "msi",
+    "msp",
+    "mst",
+    "msu",
+    "ocx",
+    "ops",
+    "osd",
+    "pcd",
+    "pif",
+    "prf",
+    "prg",
+    "printerexport",
+    "ps1",
+    "ps1xml",
+    "ps2",
+    "ps2xml",
+    "psc1",
+    "psc2",
+    "psd1",
+    "psm1",
+    "rdp",
+    "reg",
+    "scf",
+    "scr",
+    "sct",
+    "search-ms",
+    "searchconnector-ms",
+    "settingcontent-ms",
+    "shb",
+    "shs",
+    "sys",
+    "theme",
+    "themepack",
+    "url",
+    "vb",
+    "vbe",
+    "vbp",
+    "vbs",
+    "vhd",
+    "vhdx",
+    "vsmacros",
+    "vsw",
+    "website",
+    "ws",
+    "wsc",
+    "wsf",
+    "wsh",
+    "xbap",
+    "xll",
+    "xnk",
+    // Queries and text formats that a spreadsheet opens and runs
+    "dif",
+    "dqy",
+    "iqy",
+    "odc",
+    "oqy",
+    "rqy",
+    "slk",
+    "sylk",
+    "wll",
+    // Other systems and languages
+    "applescript",
+    "awk",
+    "bash",
+    "class",
+    "command",
+    "csh",
+    "desktop",
+    "dylib",
+    "elf",
+    "fileloc",
+    "fish",
+    "groovy",
+    "inetloc",
+    "ksh",
+    "lua",
+    "mjs",
+    "cjs",
+    "mobileconfig",
+    "pl",
+    "pm",
+    "py",
+    "pyc",
+    "pyo",
+    "pyw",
+    "pyz",
+    "rb",
+    "run",
+    "scpt",
+    "sh",
+    "so",
+    "tcl",
+    "terminal",
+    "tool",
+    "webloc",
+    "workflow",
+    "zsh",
+    // Web pages and data that a browser or another program interprets as text
+    "html",
+    "htm",
+    "xhtml",
+    "xht",
+    "shtml",
+    "shtm",
+    "stm",
+    "mht",
+    "mhtml",
+    "webarchive",
+    "svg",
+    "svgz",
+    "xml",
+    "xsl",
+    "xslt",
+    "csv",
+    "tsv",
+];
+
+/// Office, PDF, image, media and archive files.
+const DOCUMENTS: &[&str] = &[
+    "pdf", "doc", "docx", "docm", "dot", "dotx", "dotm", "xls", "xlsx", "xlsm", "xlsb", "xlt",
+    "xltx", "xltm", "ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "pot", "potx", "potm", "vsd",
+    "vsdx", "vsdm", "msg", "odt", "ods", "odp", "ott", "ots", "otp", "epub", "jpg", "jpeg", "png",
+    "gif", "bmp", "webp", "tif", "tiff", "ico", "qoi", "tga", "heic", "avif", "psd", "ai", "eps",
+    "ps", "mp3", "mp4", "wav", "avi", "mov", "mkv", "zip", "jar", "apk", "7z", "rar", "tar", "gz",
+    "tgz", "bz2", "xz", "zst", "cab",
+];
+
+const TEXT_ENGINES: &[&str] = &[
+    "email-cdr",
+    "rtf-cdr",
+    "ics-cdr",
+    "vcf-cdr",
+    "csv-cdr",
+    "text-cdr",
+    "html-svg-cdr",
+    "xml-cdr",
+    "json-cdr",
+];
+
+/// Every extension the name could be read as having.
+///
+/// Windows drops trailing dots and spaces, and `a.bat:notes.txt` and `a.bat::$DATA` both reach
+/// `a.bat`. Underscores are dropped from the end as well because Gantry writes them in place of
+/// characters it removes from names.
+fn extensions(filename: &str) -> Vec<String> {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    base.split([':', '\0'])
+        .filter_map(|reading| {
+            let visible: String = reading.chars().filter(|c| !is_unseen(*c)).collect();
+            let trimmed =
+                visible.trim_end_matches(|c: char| c == '.' || c == '_' || c.is_whitespace());
+            let (_, ext) = trimmed.rsplit_once('.')?;
+            looks_like_extension(ext).then(|| ext.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+fn is_unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            // Not allowed in Windows file names, and some programs leave it out.
+            '"'
+                | '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// False for the text after the last dot in names such as `Notes v1.2` or `Dr. Smith`.
+fn looks_like_extension(ext: &str) -> bool {
+    ext.len() <= 24
+        && ext.bytes().any(|b| b.is_ascii_alphabetic())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn every_reading(filename: &str, accept: impl Fn(&str) -> bool) -> bool {
+    extensions(filename).iter().all(|ext| accept(ext))
+}
+
+/// True when `engine`, named as in its report, cleans the format that `filename` opens as.
+///
+/// `mime` tells the web page and SVG modes of the `html-svg-cdr` engine apart. They differ because a
+/// browser reads SVG as XML: text that is harmless in one can run in the other.
+pub fn engine_suits_name(engine: &str, mime: &str, filename: &str) -> bool {
+    let own: &[&str] = match engine {
+        "email-cdr" => &["eml", "email"],
+        // Word reads RTF whatever its extension says, and many `.doc` files are RTF.
+        "rtf-cdr" => &["rtf", "doc", "dot"],
+        "ics-cdr" => &["ics", "ical", "icalendar", "ifb", "vcs"],
+        "vcf-cdr" => &["vcf", "vcard"],
+        // Reporting systems often send CSV text named `.xls`.
+        "csv-cdr" => &["csv", "tsv", "tab", "xls"],
+        "text-cdr" => &["md", "markdown", "mdown", "mkd"],
+        "html-svg-cdr" if mime == "image/svg+xml" => &["svg", "xml"],
+        "html-svg-cdr" => &["html", "htm", "xhtml", "xht", "shtml", "shtm", "stm", "xml"],
+        "xml-cdr" => &[
+            "xml", "xsd", "wsdl", "rss", "atom", "kml", "gpx", "gml", "plist", "config", "resx",
+            "xliff", "xlf", "xmp",
+        ],
+        "json-cdr" => &["json", "geojson", "jsonld", "har", "webmanifest"],
+        // An empty attachment or archive member holds nothing to run.
+        "empty-file" => return true,
+        _ => return every_reading(filename, |ext| !RUNS_OR_OPENS_PAGE.contains(&ext)),
+    };
+    every_reading(filename, |ext| INERT.contains(&ext) || own.contains(&ext))
+}
+
+/// True when the name opens as an HTML page, whatever the content looks like.
+pub fn opens_as_web_page(filename: &str) -> bool {
+    extensions(filename)
+        .iter()
+        .any(|ext| WEB_PAGE.contains(&ext.as_str()))
+}
+
+/// True when the name opens as an SVG image.
+pub fn opens_as_svg(filename: &str) -> bool {
+    extensions(filename)
+        .iter()
+        .any(|ext| matches!(ext.as_str(), "svg" | "svgz"))
+}
+
+/// True when opening a file with this name runs code or follows a link, and not when it opens as a
+/// page or a document that Gantry can clean.
+pub fn runs_code(filename: &str) -> bool {
+    extensions(filename).iter().any(|ext| {
+        RUNS_OR_OPENS_PAGE.contains(&ext.as_str())
+            && !WEB_PAGE.contains(&ext.as_str())
+            && !matches!(ext.as_str(), "svg" | "svgz" | "xml" | "csv" | "tsv")
+    })
+}
+
+/// True for script extensions that web servers also use for pages, as in `/search.py`.
+pub fn is_server_script(filename: &str) -> bool {
+    extensions(filename)
+        .iter()
+        .all(|ext| matches!(ext.as_str(), "pl" | "py" | "rb"))
+}
+
+/// True when some program is known to open files with this extension.
+pub fn is_known(filename: &str) -> bool {
+    extensions(filename).iter().any(|ext| {
+        let ext = ext.as_str();
+        !INERT.contains(&ext)
+            && (RUNS_OR_OPENS_PAGE.contains(&ext)
+                || DOCUMENTS.contains(&ext)
+                || TEXT_ENGINES
+                    .iter()
+                    .any(|engine| engine_suits_name(engine, "", filename)))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_names_the_way_windows_does() {
+        for name in [
+            "a.bat",
+            "A.BAT",
+            "a.bat.",
+            "a.bat ",
+            "a.bat. . ",
+            "a.bat_",
+            "a.txt.bat",
+            "dir/a.bat",
+            "C:\\x\\a.bat",
+            "a.bat::$DATA",
+            "a.bat:notes.txt",
+            "a.bat\0.txt",
+            "a.b\u{200b}at",
+            "a.bat\u{202e}",
+            "a.b\"at",
+        ] {
+            assert!(runs_code(name), "{name:?} runs a batch file");
+            assert!(
+                !engine_suits_name("email-cdr", "message/rfc822", name),
+                "{name:?}"
+            );
+            assert!(
+                !engine_suits_name("image-cdr", "image/png", name),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_without_a_real_extension_suit_any_engine() {
+        for name in [
+            "report",
+            "Notes v1.2",
+            "Dr. Smith letter",
+            "Minutes 24.12.2026",
+            "a.txt",
+            "payload.bin",
+            "download.php",
+        ] {
+            assert!(!runs_code(name), "{name:?}");
+            assert!(
+                engine_suits_name("email-cdr", "message/rfc822", name),
+                "{name:?}"
+            );
+            assert!(
+                engine_suits_name("pdf-cdr", "application/pdf", name),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_page_and_svg_rules_are_not_interchangeable() {
+        assert!(engine_suits_name("html-svg-cdr", "text/html", "a.html"));
+        assert!(!engine_suits_name(
+            "html-svg-cdr",
+            "image/svg+xml",
+            "a.html"
+        ));
+        assert!(engine_suits_name("html-svg-cdr", "image/svg+xml", "a.svg"));
+        assert!(!engine_suits_name("html-svg-cdr", "text/html", "a.svg"));
+    }
+
+    #[test]
+    fn text_engines_refuse_names_they_do_not_know() {
+        for engine in TEXT_ENGINES {
+            assert!(!engine_suits_name(engine, "", "a.unheardof"), "{engine}");
+        }
+        assert!(engine_suits_name(
+            "pdf-cdr",
+            "application/pdf",
+            "a.unheardof"
+        ));
+    }
+}

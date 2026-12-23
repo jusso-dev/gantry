@@ -9,3 +9,5 @@ frontend/dist
 data/
 frontend/test-results/
 frontend/playwright-report/
+benchmarks/
+scripts/__pycache__/

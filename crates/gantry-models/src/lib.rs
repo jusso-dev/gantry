@@ -1,3 +1,6 @@
+#[cfg(verus_only)]
+mod verus_specs;
+
 pub mod alert;
 pub mod attack;
 pub mod cdr;
@@ -58,11 +61,12 @@ pub use submission::{
     SummaryHeuristic, SummaryTag,
 };
 pub use transfer::{
-    check_separation_of_duties, hmac_sha256_hex, user_can_approve, user_can_audit, user_has_role,
-    ApprovalDecision, ConnectorKind, DirectionalEvalResult, DirectionalPolicy, DirectoryConfig,
-    ExternalShare, MfaStatusResponse, MftEndpointConfig, QuarantineReason, QuarantineStatus,
-    ShareMode, ShareUploadedFile, SsoProviderConfig, TransferConnector, TransferDirection,
-    TransferQuarantineItem, ROLE_ADMIN, ROLE_APPROVER, ROLE_AUDITOR, ROLE_SUBMITTER, ROLE_USER,
+    check_separation_of_duties, hmac_sha256_hex, is_zip_slip_path_bytes, user_can_approve,
+    user_can_audit, user_has_role, ApprovalDecision, ConnectorKind, DirectionalEvalResult,
+    DirectionalPolicy, DirectoryConfig, ExternalShare, MfaStatusResponse, MftEndpointConfig,
+    QuarantineReason, QuarantineStatus, ShareMode, ShareUploadedFile, SsoProviderConfig,
+    TransferConnector, TransferDirection, TransferQuarantineItem, MAX_REQUIRED_APPROVALS,
+    ROLE_ADMIN, ROLE_APPROVER, ROLE_AUDITOR, ROLE_SUBMITTER, ROLE_USER,
 };
 pub use user::{ApiKeyRecord, User, UserSettings};
 

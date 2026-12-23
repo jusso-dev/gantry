@@ -81,14 +81,18 @@ pub fn active_content(name: &str, bytes: &[u8], depth: u32) -> Option<String> {
     if name.ends_with(".csv") {
         // Whichever separator the spreadsheet uses, no cell may hold a formula that does anything.
         return [',', ';', '\t'].iter().find_map(|separator| {
-            text.split(['\n', '\r', *separator])
+            cells(&text, *separator)
+                .into_iter()
                 .map(|cell| cell.trim_start_matches(|c: char| c == '"' || c.is_whitespace()))
                 // `-5,"(x)"` is a number and some text.
                 .filter(|cell| {
                     !cell.starts_with(['+', '-'])
                         || !cell[1..].starts_with(|c: char| c.is_ascii_digit() || c == '.')
                 })
-                .find(|cell| cell.starts_with(['=', '+', '-', '@']) && cell.contains(['(', '|']))
+                .filter(|cell| cell.starts_with(['=', '+', '-', '@']) && cell.contains(['(', '|']))
+                // Digits and brackets alone cannot call anything.
+                .filter(|cell| cell.contains(|c: char| c.is_alphabetic()))
+                .find(|cell| !ends_as_number(cell))
                 .map(|cell| format!("formula {cell:?} when split on {separator:?}"))
         });
     }
@@ -109,10 +113,50 @@ pub fn active_content(name: &str, bytes: &[u8], depth: u32) -> Option<String> {
     if named(&[".svg", ".xml", ".xhtml"]) {
         return active_xml(bytes);
     }
+    // Word shows markup in an RTF file as text.
+    if named(&[".rtf"]) {
+        return None;
+    }
     if named(&[".html", ".htm"]) || has(&["<html", "<!doctype html"]) {
         return active_html(&String::from_utf8_lossy(bytes));
     }
     None
+}
+
+/// Split a table the way a spreadsheet does: a cell that starts with a quote runs to the closing one.
+fn cells(text: &str, separator: char) -> Vec<&str> {
+    let mut cells = Vec::new();
+    let (mut start, mut quoted, mut fresh) = (0, false, true);
+    for (at, c) in text.char_indices() {
+        if c == '"' && (fresh || quoted) {
+            quoted = !quoted;
+        } else if !quoted && (c == separator || c == '\n' || c == '\r') {
+            cells.push(&text[start..at]);
+            start = at + c.len_utf8();
+            fresh = true;
+            continue;
+        }
+        fresh = false;
+    }
+    cells.push(&text[start..]);
+    cells
+}
+
+/// True when a sign is followed by at most a number and then by a separator that cannot continue it. A
+/// spreadsheet rejects that as a formula and shows it as text. Only a decimal comma can continue a
+/// number, and only if an operator comes after its digits.
+fn ends_as_number(cell: &str) -> bool {
+    let number = |c: char| c.is_ascii_digit() || c.is_whitespace() || c.is_control();
+    let Some(rest) = cell.strip_prefix(['+', '-']) else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(number);
+    let Some(after) = rest.strip_prefix(',') else {
+        return rest.starts_with(';');
+    };
+    !after
+        .trim_start_matches(|c| number(c) || c == '%')
+        .starts_with(['*', '/', '^', '&', '<', '>', '+', '-', '='])
 }
 
 /// Anything in a web page that runs code, as a browser would read the page.
@@ -172,29 +216,140 @@ fn active_element<'a>(
 
 /// Event handlers that browsers know. A name outside this list, such as `onlmad`, does nothing.
 const HANDLERS: &[&str] = &[
-    "onabort", "onafterprint", "onanimationcancel", "onanimationend", "onanimationiteration",
-    "onanimationstart", "onauxclick", "onbeforecopy", "onbeforecut", "onbeforeinput",
-    "onbeforematch", "onbeforepaste", "onbeforeprint", "onbeforetoggle", "onbeforeunload",
-    "onbegin", "onblur", "oncancel", "oncanplay", "oncanplaythrough", "onchange", "onclick",
-    "onclose", "oncommand", "oncontentvisibilityautostatechange", "oncontextlost", "oncontextmenu",
-    "oncontextrestored", "oncopy", "oncuechange", "oncut", "ondblclick", "ondrag", "ondragend",
-    "ondragenter", "ondragleave", "ondragover", "ondragstart", "ondrop", "ondurationchange",
-    "onemptied", "onend", "onended", "onerror", "onfocus", "onfocusin", "onfocusout", "onformdata",
-    "onfullscreenchange", "ongotpointercapture", "onhashchange", "oninput", "oninvalid",
-    "onkeydown", "onkeypress", "onkeyup", "onlanguagechange", "onload", "onloadeddata",
-    "onloadedmetadata", "onloadstart", "onlostpointercapture", "onmessage", "onmessageerror",
-    "onmousedown", "onmouseenter", "onmouseleave", "onmousemove", "onmouseout", "onmouseover",
-    "onmouseup", "onmousewheel", "onoffline", "ononline", "onpagehide", "onpagereveal",
-    "onpageshow", "onpageswap", "onpaste", "onpause", "onplay", "onplaying", "onpointercancel",
-    "onpointerdown", "onpointerenter", "onpointerleave", "onpointermove", "onpointerout",
-    "onpointerover", "onpointerrawupdate", "onpointerup", "onpopstate", "onprogress",
-    "onratechange", "onrejectionhandled", "onrepeat", "onreset", "onresize", "onscroll",
-    "onscrollend", "onscrollsnapchange", "onscrollsnapchanging", "onsearch",
-    "onsecuritypolicyviolation", "onseeked", "onseeking", "onselect", "onselectionchange",
-    "onselectstart", "onslotchange", "onstalled", "onstorage", "onsubmit", "onsuspend",
-    "ontimeupdate", "ontoggle", "ontouchcancel", "ontouchend", "ontouchmove", "ontouchstart",
-    "ontransitioncancel", "ontransitionend", "ontransitionrun", "ontransitionstart",
-    "onunhandledrejection", "onunload", "onvolumechange", "onwaiting", "onwebkitanimationend",
-    "onwebkitanimationiteration", "onwebkitanimationstart", "onwebkitfullscreenchange",
-    "onwebkitfullscreenerror", "onwebkittransitionend", "onwheel", "onzoom",
+    "onabort",
+    "onafterprint",
+    "onanimationcancel",
+    "onanimationend",
+    "onanimationiteration",
+    "onanimationstart",
+    "onauxclick",
+    "onbeforecopy",
+    "onbeforecut",
+    "onbeforeinput",
+    "onbeforematch",
+    "onbeforepaste",
+    "onbeforeprint",
+    "onbeforetoggle",
+    "onbeforeunload",
+    "onbegin",
+    "onblur",
+    "oncancel",
+    "oncanplay",
+    "oncanplaythrough",
+    "onchange",
+    "onclick",
+    "onclose",
+    "oncommand",
+    "oncontentvisibilityautostatechange",
+    "oncontextlost",
+    "oncontextmenu",
+    "oncontextrestored",
+    "oncopy",
+    "oncuechange",
+    "oncut",
+    "ondblclick",
+    "ondrag",
+    "ondragend",
+    "ondragenter",
+    "ondragleave",
+    "ondragover",
+    "ondragstart",
+    "ondrop",
+    "ondurationchange",
+    "onemptied",
+    "onend",
+    "onended",
+    "onerror",
+    "onfocus",
+    "onfocusin",
+    "onfocusout",
+    "onformdata",
+    "onfullscreenchange",
+    "ongotpointercapture",
+    "onhashchange",
+    "oninput",
+    "oninvalid",
+    "onkeydown",
+    "onkeypress",
+    "onkeyup",
+    "onlanguagechange",
+    "onload",
+    "onloadeddata",
+    "onloadedmetadata",
+    "onloadstart",
+    "onlostpointercapture",
+    "onmessage",
+    "onmessageerror",
+    "onmousedown",
+    "onmouseenter",
+    "onmouseleave",
+    "onmousemove",
+    "onmouseout",
+    "onmouseover",
+    "onmouseup",
+    "onmousewheel",
+    "onoffline",
+    "ononline",
+    "onpagehide",
+    "onpagereveal",
+    "onpageshow",
+    "onpageswap",
+    "onpaste",
+    "onpause",
+    "onplay",
+    "onplaying",
+    "onpointercancel",
+    "onpointerdown",
+    "onpointerenter",
+    "onpointerleave",
+    "onpointermove",
+    "onpointerout",
+    "onpointerover",
+    "onpointerrawupdate",
+    "onpointerup",
+    "onpopstate",
+    "onprogress",
+    "onratechange",
+    "onrejectionhandled",
+    "onrepeat",
+    "onreset",
+    "onresize",
+    "onscroll",
+    "onscrollend",
+    "onscrollsnapchange",
+    "onscrollsnapchanging",
+    "onsearch",
+    "onsecuritypolicyviolation",
+    "onseeked",
+    "onseeking",
+    "onselect",
+    "onselectionchange",
+    "onselectstart",
+    "onslotchange",
+    "onstalled",
+    "onstorage",
+    "onsubmit",
+    "onsuspend",
+    "ontimeupdate",
+    "ontoggle",
+    "ontouchcancel",
+    "ontouchend",
+    "ontouchmove",
+    "ontouchstart",
+    "ontransitioncancel",
+    "ontransitionend",
+    "ontransitionrun",
+    "ontransitionstart",
+    "onunhandledrejection",
+    "onunload",
+    "onvolumechange",
+    "onwaiting",
+    "onwebkitanimationend",
+    "onwebkitanimationiteration",
+    "onwebkitanimationstart",
+    "onwebkitfullscreenchange",
+    "onwebkitfullscreenerror",
+    "onwebkittransitionend",
+    "onwheel",
+    "onzoom",
 ];

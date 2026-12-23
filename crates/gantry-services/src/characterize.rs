@@ -58,6 +58,9 @@ fn is_inherently_compressed_type(file_type: &str) -> bool {
             | "image/jpeg"
             | "image/gif"
             | "image/webp"
+            // PDF content, image and font streams are Flate/DCT/JPX compressed; an image-heavy
+            // PDF routinely exceeds 7.9 bits/byte. Encrypted PDFs are flagged by CDR instead.
+            | "document/pdf"
             | "document/office/word"
             | "document/office/excel"
             | "document/office/powerpoint"
@@ -67,7 +70,13 @@ fn is_inherently_compressed_type(file_type: &str) -> bool {
 fn expected_type_prefixes_for_ext(ext: &str) -> Option<&'static [&'static str]> {
     match ext {
         "pdf" => Some(&["document/pdf"]),
-        "doc" | "xls" | "ppt" => Some(&["document/office/ole", "document/office/rtf"]),
+        "doc" => Some(&[
+            "document/office/word",
+            "document/office/ole",
+            "document/office/rtf",
+        ]),
+        "xls" => Some(&["document/office/excel", "document/office/ole"]),
+        "ppt" => Some(&["document/office/powerpoint", "document/office/ole"]),
         "docx" => Some(&["document/office/word", "archive/zip"]),
         "xlsx" => Some(&["document/office/excel", "archive/zip"]),
         "pptx" => Some(&["document/office/powerpoint", "archive/zip"]),

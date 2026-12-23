@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use gantry_core::{
-    is_partial_upload_name, remote_file_problem, resolve_mft_secret, RemoteMftObject,
+    is_partial_upload_name, local_name_for_remote, remote_file_problem, resolve_mft_secret,
+    RemoteMftObject,
 };
 use gantry_models::{ConnectorKind, MftEndpointConfig, TransferConnector};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::routes::transfers::MAX_CONNECTOR_SWEEP_FILES;
@@ -66,6 +66,7 @@ pub(crate) async fn pull_remote_files(
     };
     match conn.kind {
         ConnectorKind::S3 => pull.pull_s3().await?,
+        ConnectorKind::AzureBlob => pull.pull_azure().await?,
         ConnectorKind::Sharepoint => pull.pull_sharepoint().await?,
         ConnectorKind::Sftp | ConnectorKind::Smb => pull.pull_file_server().await?,
         ConnectorKind::WatchedFolder | ConnectorKind::ScheduledPull => {}
@@ -121,6 +122,48 @@ impl Pull<'_> {
             if self.conn.delete_source_after_ingest {
                 let deleted =
                     gantry_core::s3_delete_object(http, self.mft, &secret, &file.remote_key).await;
+                if let Err(err) = deleted {
+                    self.left_at_source(&file, err)?;
+                }
+            } else {
+                self.mark_seen(&file)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn pull_azure(&mut self) -> Result<()> {
+        let http = &self.state.oidc_http;
+        let secret = resolve_mft_secret(self.mft)?;
+        let auth = gantry_core::azure_blob_resolve_auth(http, self.mft, secret.as_deref()).await?;
+
+        let mut wanted = Vec::new();
+        let mut marker: Option<String> = None;
+        for _ in 0..MAX_LISTING_PAGES {
+            let (page, next) =
+                gantry_core::azure_blob_list_page(http, self.mft, &auth, marker.as_deref()).await?;
+            for file in page {
+                if self.is_wanted(&file)? {
+                    wanted.push(file);
+                }
+            }
+            marker = next;
+            if marker.is_none() || wanted.len() >= MAX_CONNECTOR_SWEEP_FILES {
+                break;
+            }
+        }
+        wanted.truncate(MAX_CONNECTOR_SWEEP_FILES);
+
+        for file in wanted {
+            let fetched =
+                gantry_core::azure_blob_get_object(http, self.mft, &auth, &file.remote_key).await;
+            if !self.stage(&file, fetched).await? {
+                continue;
+            }
+            if self.conn.delete_source_after_ingest {
+                let deleted =
+                    gantry_core::azure_blob_delete_object(http, self.mft, &auth, &file.remote_key)
+                        .await;
                 if let Err(err) = deleted {
                     self.left_at_source(&file, err)?;
                 }
@@ -317,14 +360,14 @@ impl Pull<'_> {
     }
 }
 
-/// Pick a staging name, keeping two remote files with the same leaf name apart.
+/// Pick a staging name, keeping remote files apart when they share a leaf name or differ only in
+/// characters that are not allowed locally.
 fn staging_path(dir: &Path, file: &RemoteMftObject) -> PathBuf {
-    let plain = dir.join(&file.filename);
+    let plain = dir.join(local_name_for_remote(file, false));
     if !plain.exists() {
         return plain;
     }
-    let tag = &hex::encode(Sha256::digest(file.remote_key.as_bytes()))[..8];
-    let tagged = dir.join(format!("{tag}_{}", file.filename));
+    let tagged = dir.join(local_name_for_remote(file, true));
     if !tagged.exists() {
         return tagged;
     }

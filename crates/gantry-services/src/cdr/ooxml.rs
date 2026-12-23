@@ -244,6 +244,7 @@ fn is_ecma376_allowlisted_part(path_lower: &str) -> bool {
         || path_lower.starts_with("word/")
         || path_lower.starts_with("xl/")
         || path_lower.starts_with("ppt/")
+        || path_lower.starts_with("visio/")
         || path_lower.starts_with("docprops/")
         || path_lower.starts_with("customxml/")
         || path_lower.starts_with("_xmlsignatures/")
@@ -733,6 +734,7 @@ fn rewrite_ooxml_xml_part(
     path: &str,
     xml: &str,
     content_type: Option<&str>,
+    removed_rel_ids: Option<&BTreeSet<String>>,
     policy: &CdrPolicy,
     started: Instant,
     collector: &mut ReportCollector,
@@ -991,7 +993,7 @@ fn rewrite_ooxml_xml_part(
                         continue;
                     }
                 }
-                // 5. Internal hyperlinks (`2005`): <w:hyperlink w:anchor="...">
+                // 5. Hyperlinks (`2005` / dangling stripped rels): <w:hyperlink w:anchor="..."> or <w:hyperlink r:id="...">
                 else if local == "hyperlink" {
                     let attrs = match extract_unescaped_attrs(&e) {
                         Ok(a) => a,
@@ -1003,6 +1005,35 @@ fn rewrite_ooxml_xml_part(
                     let has_anchor = attrs
                         .iter()
                         .any(|(_, k, _)| k == "anchor" || (is_worksheet && k == "location"));
+                    let dangling_rel_id =
+                        attrs
+                            .iter()
+                            .find(|(_, k, _)| k == "id")
+                            .and_then(|(_, _, v)| {
+                                let rid = v.trim();
+                                removed_rel_ids
+                                    .filter(|set| set.contains(rid))
+                                    .map(|_| rid.to_string())
+                            });
+                    if let Some(rid) = dangling_rel_id {
+                        collector.record_remedy(
+                            2015,
+                            "OOXML-REL-STRIP",
+                            "ooxml.structure",
+                            path,
+                            format!(
+                                "Unwrapped dangling <hyperlink> element referencing stripped relationship '{rid}'"
+                            ),
+                            "low",
+                        );
+                        if is_worksheet {
+                            skip_depth = 1;
+                        } else {
+                            unwrap_stack.push(local);
+                        }
+                        changed = true;
+                        continue;
+                    }
                     if has_anchor
                         && collector.apply(
                             policy.ooxml.internal_hyperlinks,
@@ -1265,7 +1296,7 @@ fn rewrite_ooxml_xml_part(
                         changed = true;
                         continue;
                     }
-                } else if local == "hyperlink" && is_worksheet {
+                } else if local == "hyperlink" {
                     let attrs = match extract_unescaped_attrs(&e) {
                         Ok(a) => a,
                         Err(err) => {
@@ -1273,7 +1304,31 @@ fn rewrite_ooxml_xml_part(
                             return (Vec::new(), false);
                         }
                     };
-                    let has_loc = attrs.iter().any(|(_, k, _)| k == "location");
+                    let dangling_rel_id =
+                        attrs
+                            .iter()
+                            .find(|(_, k, _)| k == "id")
+                            .and_then(|(_, _, v)| {
+                                let rid = v.trim();
+                                removed_rel_ids
+                                    .filter(|set| set.contains(rid))
+                                    .map(|_| rid.to_string())
+                            });
+                    if let Some(rid) = dangling_rel_id {
+                        collector.record_remedy(
+                            2015,
+                            "OOXML-REL-STRIP",
+                            "ooxml.structure",
+                            path,
+                            format!(
+                                "Removed empty dangling <hyperlink/> referencing stripped relationship '{rid}'"
+                            ),
+                            "low",
+                        );
+                        changed = true;
+                        continue;
+                    }
+                    let has_loc = is_worksheet && attrs.iter().any(|(_, k, _)| k == "location");
                     if has_loc
                         && collector.apply(
                             policy.ooxml.internal_hyperlinks,
@@ -1967,11 +2022,33 @@ fn should_strip_relationship(
     false
 }
 
+/// Map an OPC `.rels` path (lowercase, e.g. `word/_rels/document.xml.rels`) to its owning part
+/// path (`word/document.xml`), or `None` for package-level `_rels/.rels`.
+fn owner_part_for_rels_path(rels_path_lower: &str) -> Option<String> {
+    let trimmed = rels_path_lower.strip_suffix(".rels")?;
+    if let Some((dir, file)) = trimmed.rsplit_once("/_rels/") {
+        if file.is_empty() {
+            None
+        } else {
+            Some(format!("{dir}/{file}"))
+        }
+    } else if let Some(file) = trimmed.strip_prefix("_rels/") {
+        if file.is_empty() {
+            None
+        } else {
+            Some(file.to_string())
+        }
+    } else {
+        None
+    }
+}
+
 /// Streaming `quick-xml` rewriter for `*.rels` parts. Fails closed on malformed XML.
 fn rewrite_ooxml_rels(
     path: &str,
     xml: &str,
     removed_parts_lower: &BTreeSet<String>,
+    removed_rel_ids: &mut BTreeSet<String>,
     policy: &CdrPolicy,
     started: Instant,
     collector: &mut ReportCollector,
@@ -2011,6 +2088,12 @@ fn rewrite_ooxml_rels(
                         policy,
                         collector,
                     ) {
+                        if let Some((_, _, rid)) = attrs.iter().find(|(_, k, _)| k == "id") {
+                            let trimmed_id = rid.trim();
+                            if !trimmed_id.is_empty() {
+                                removed_rel_ids.insert(trimmed_id.to_string());
+                            }
+                        }
                         skip_depth = 1;
                         changed = true;
                         continue;
@@ -2041,6 +2124,12 @@ fn rewrite_ooxml_rels(
                         policy,
                         collector,
                     ) {
+                        if let Some((_, _, rid)) = attrs.iter().find(|(_, k, _)| k == "id") {
+                            let trimmed_id = rid.trim();
+                            if !trimmed_id.is_empty() {
+                                removed_rel_ids.insert(trimmed_id.to_string());
+                            }
+                        }
                         changed = true;
                         continue;
                     }
@@ -2130,6 +2219,18 @@ const MACRO_CONTENT_TYPE_DOWNGRADES: &[(&str, &str)] = &[
     (
         "application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml",
         "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+    ),
+    (
+        "application/vnd.ms-visio.drawing.macroEnabled.main+xml",
+        "application/vnd.ms-visio.drawing.main+xml",
+    ),
+    (
+        "application/vnd.ms-visio.template.macroEnabled.main+xml",
+        "application/vnd.ms-visio.template.main+xml",
+    ),
+    (
+        "application/vnd.ms-visio.stencil.macroEnabled.main+xml",
+        "application/vnd.ms-visio.stencil.main+xml",
     ),
 ];
 
@@ -2660,6 +2761,26 @@ fn clean_ooxml_filename_and_mime(
             ".ppsx",
             "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
         ),
+        (
+            ".potm",
+            ".potx",
+            "application/vnd.openxmlformats-officedocument.presentationml.template",
+        ),
+        (
+            ".vsdm",
+            ".vsdx",
+            "application/vnd.ms-visio.drawing.main+xml",
+        ),
+        (
+            ".vstm",
+            ".vstx",
+            "application/vnd.ms-visio.template.main+xml",
+        ),
+        (
+            ".vssm",
+            ".vssx",
+            "application/vnd.ms-visio.stencil.main+xml",
+        ),
     ];
 
     let lower = filename.to_ascii_lowercase();
@@ -2674,10 +2795,24 @@ fn clean_ooxml_filename_and_mime(
 
     let mime = if has_word || lower.ends_with(".docx") || lower.ends_with(".docm") {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    } else if lower.ends_with(".dotx") || lower.ends_with(".dotm") {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
     } else if has_xl || lower.ends_with(".xlsx") || lower.ends_with(".xlsm") {
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    } else if lower.ends_with(".xltx") || lower.ends_with(".xltm") {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template"
     } else if has_ppt || lower.ends_with(".pptx") || lower.ends_with(".pptm") {
         "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    } else if lower.ends_with(".potx") || lower.ends_with(".potm") {
+        "application/vnd.openxmlformats-officedocument.presentationml.template"
+    } else if lower.ends_with(".ppsx") || lower.ends_with(".ppsm") {
+        "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+    } else if lower.ends_with(".vsdx") || lower.ends_with(".vsdm") {
+        "application/vnd.ms-visio.drawing.main+xml"
+    } else if lower.ends_with(".vstx") || lower.ends_with(".vstm") {
+        "application/vnd.ms-visio.template.main+xml"
+    } else if lower.ends_with(".vssx") || lower.ends_with(".vssm") {
+        "application/vnd.ms-visio.stencil.main+xml"
     } else {
         "application/zip"
     };
@@ -4008,7 +4143,11 @@ pub(crate) fn protect_ooxml_with_budget(
                     || looks_like_html(&data)
                     || looks_like_svg(&data)
                 {
-                    let is_svg = looks_like_svg(&data);
+                    // Text with an `<svg>` element inside a page still has to be cleaned as HTML.
+                    let is_svg = looks_like_svg(&data)
+                        && !looks_like_html(&data)
+                        && !lower.ends_with(".htm")
+                        && !lower.ends_with(".html");
                     let f_sha = sha256_hex(&data);
                     let (h_rep, h_out) = protect_html_svg(
                         &data,
@@ -4082,9 +4221,68 @@ pub(crate) fn protect_ooxml_with_budget(
         }
     }
 
-    // Second pass: rewrite Office XML / VML / metadata parts, *.rels, and [Content_Types].xml
-    let mut final_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(filtered_entries.len());
-    for (name, data) in filtered_entries {
+    // Second pass (2a): rewrite `*.rels` parts FIRST so stripped relationship IDs (e.g. `rId2`
+    // for a stripped external hyperlink) are known before rewriting owning XML parts (2b),
+    // while preserving the original ZIP entry order for strict Pass-2 / Allow-policy byte stability.
+    let entry_count = filtered_entries.len();
+    let mut final_slots: Vec<Option<(String, Vec<u8>)>> = vec![None; entry_count];
+    let mut non_rels_entries: Vec<(usize, String, Vec<u8>)> = Vec::with_capacity(entry_count);
+    let mut removed_rels_by_part: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (idx, (name, data)) in filtered_entries.into_iter().enumerate() {
+        if collector.disallowed {
+            break;
+        }
+        let lower = name.to_ascii_lowercase();
+        let resolved_ct = ct_map.resolve(&lower);
+        let ct_is_rels = resolved_ct.is_some_and(|c| c.contains("relationships+xml"));
+        if lower.ends_with(".rels") || ct_is_rels {
+            if is_timed_out(started, policy) {
+                collector.record_issue(
+                    9005,
+                    "SYS-TIMEOUT",
+                    "sys.limits",
+                    &name,
+                    format!("OOXML CDR exceeded {}s timeout", policy.sys.timeout_secs),
+                    "high",
+                    ProcessingResultCode::TimeoutExceeded,
+                );
+                break;
+            }
+            let (text, was_utf16) = decode_xml_bytes(&data);
+            if was_utf16 {
+                collector.modified = true;
+            }
+            let mut stripped_ids = BTreeSet::new();
+            let (rewritten, changed) = rewrite_ooxml_rels(
+                &name,
+                &text,
+                &removed_parts_lower,
+                &mut stripped_ids,
+                policy,
+                started,
+                &mut collector,
+            );
+            if !stripped_ids.is_empty() {
+                if let Some(owner) = owner_part_for_rels_path(&lower) {
+                    removed_rels_by_part
+                        .entry(owner)
+                        .or_default()
+                        .extend(stripped_ids);
+                }
+            }
+            if changed || was_utf16 {
+                final_slots[idx] = Some((name, rewritten));
+            } else {
+                final_slots[idx] = Some((name, data));
+            }
+        } else {
+            non_rels_entries.push((idx, name, data));
+        }
+    }
+
+    // Second pass (2b): rewrite Office XML / VML / metadata parts and [Content_Types].xml
+    for (idx, name, data) in non_rels_entries {
         if collector.disallowed {
             break;
         }
@@ -4104,7 +4302,6 @@ pub(crate) fn protect_ooxml_with_budget(
         let resolved_ct = ct_map.resolve(&lower);
         let ct_is_core = resolved_ct.is_some_and(|c| c.contains("core-properties+xml"));
         let ct_is_app = resolved_ct.is_some_and(|c| c.contains("extended-properties+xml"));
-        let ct_is_rels = resolved_ct.is_some_and(|c| c.contains("relationships+xml"));
 
         if lower == "[content_types].xml" {
             let (text, was_utf16) = decode_xml_bytes(&data);
@@ -4119,27 +4316,9 @@ pub(crate) fn protect_ooxml_with_budget(
                 &mut collector,
             );
             if changed || was_utf16 {
-                final_entries.push((name, rewritten));
+                final_slots[idx] = Some((name, rewritten));
             } else {
-                final_entries.push((name, data));
-            }
-        } else if lower.ends_with(".rels") || ct_is_rels {
-            let (text, was_utf16) = decode_xml_bytes(&data);
-            if was_utf16 {
-                collector.modified = true;
-            }
-            let (rewritten, changed) = rewrite_ooxml_rels(
-                &name,
-                &text,
-                &removed_parts_lower,
-                policy,
-                started,
-                &mut collector,
-            );
-            if changed || was_utf16 {
-                final_entries.push((name, rewritten));
-            } else {
-                final_entries.push((name, data));
+                final_slots[idx] = Some((name, data));
             }
         } else if lower == "docprops/core.xml" || ct_is_core {
             let (text, was_utf16) = decode_xml_bytes(&data);
@@ -4155,9 +4334,9 @@ pub(crate) fn protect_ooxml_with_budget(
                 &mut collector,
             );
             if changed || was_utf16 {
-                final_entries.push((name, rewritten));
+                final_slots[idx] = Some((name, rewritten));
             } else {
-                final_entries.push((name, data));
+                final_slots[idx] = Some((name, data));
             }
         } else if lower == "docprops/app.xml" || ct_is_app {
             let (text, was_utf16) = decode_xml_bytes(&data);
@@ -4173,26 +4352,35 @@ pub(crate) fn protect_ooxml_with_budget(
                 &mut collector,
             );
             if changed || was_utf16 {
-                final_entries.push((name, rewritten));
+                final_slots[idx] = Some((name, rewritten));
             } else {
-                final_entries.push((name, data));
+                final_slots[idx] = Some((name, data));
             }
         } else if is_xml_like_ooxml_part(&lower, resolved_ct, &data) {
             let (text, was_utf16) = decode_xml_bytes(&data);
             if was_utf16 {
                 collector.modified = true;
             }
-            let (rewritten, changed) =
-                rewrite_ooxml_xml_part(&name, &text, resolved_ct, policy, started, &mut collector);
+            let part_removed_rels = removed_rels_by_part.get(&lower);
+            let (rewritten, changed) = rewrite_ooxml_xml_part(
+                &name,
+                &text,
+                resolved_ct,
+                part_removed_rels,
+                policy,
+                started,
+                &mut collector,
+            );
             if changed || was_utf16 {
-                final_entries.push((name, rewritten));
+                final_slots[idx] = Some((name, rewritten));
             } else {
-                final_entries.push((name, data));
+                final_slots[idx] = Some((name, data));
             }
         } else {
-            final_entries.push((name, data));
+            final_slots[idx] = Some((name, data));
         }
     }
+    let final_entries: Vec<(String, Vec<u8>)> = final_slots.into_iter().flatten().collect();
 
     collector.push_content_item(make_item(
         2015,

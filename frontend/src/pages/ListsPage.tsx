@@ -3,11 +3,15 @@ import { Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { listApi } from '../api/client';
 import type { ListEntry } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
+import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmModal, Modal } from '../components/Modal';
 
 export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
   const toast = useToast();
+  // Adding, enabling/disabling and removing entries are admin-only on the server.
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.is_admin);
   const isBadlist = kind === 'badlist';
   const title = isBadlist ? 'Badlist' : 'Safelist';
 
@@ -150,14 +154,16 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             Refresh
           </button>
-          <button
-            type="button"
-            onClick={() => setModalOpen(true)}
-            className="g-btn-primary"
-          >
-            <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-            Add entry
-          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setModalOpen(true)}
+              className="g-btn-primary"
+            >
+              <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
+              Add entry
+            </button>
+          )}
         </div>
       </div>
 
@@ -187,7 +193,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                 <th className="px-4 py-2.5 font-medium">Indicator (hash / tag)</th>
                 <th className="px-4 py-2.5 font-medium">Sources & reason</th>
                 <th className="px-4 py-2.5 font-medium text-right">Added</th>
-                <th className="px-4 py-2.5 font-medium text-right">Actions</th>
+                {isAdmin && <th className="px-4 py-2.5 font-medium text-right">Actions</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--color-rule)]">
@@ -208,8 +214,12 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                         role="switch"
                         aria-checked={entry.enabled}
                         aria-label={`${entry.enabled ? 'Disable' : 'Enable'} entry ${entry.id}`}
+                        disabled={!isAdmin}
+                        title={isAdmin ? undefined : 'Only administrators can change list entries'}
                         onClick={() => void handleToggle(entry)}
-                        className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full p-[2px] cursor-pointer transition-colors duration-[140ms] ${
+                        className={`relative inline-flex h-[18px] w-8 shrink-0 items-center rounded-full p-[2px] transition-colors duration-[140ms] ${
+                          isAdmin ? 'cursor-pointer' : 'cursor-not-allowed'
+                        } ${
                           entry.enabled
                             ? 'bg-[var(--color-accent)]'
                             : 'bg-[var(--color-rule-strong)]'
@@ -244,6 +254,7 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                     <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-muted)] whitespace-nowrap">
                       {formatRelativeTime(entry.added)}
                     </td>
+                    {isAdmin && (
                     <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                       <button
                         type="button"
@@ -255,12 +266,16 @@ export function ListsPage({ kind }: { kind: 'badlist' | 'safelist' }) {
                         <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
                       </button>
                     </td>
+                    )}
                   </tr>
                 );
               })}
               {!loading && filtered.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-4 py-12 text-center text-[var(--color-muted)]">
+                  <td
+                    colSpan={isAdmin ? 6 : 5}
+                    className="px-4 py-12 text-center text-[var(--color-muted)]"
+                  >
                     No {kind} entries found.
                   </td>
                 </tr>

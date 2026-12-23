@@ -74,6 +74,7 @@ impl From<StoreError> for ApiError {
     fn from(err: StoreError) -> Self {
         match err {
             StoreError::NotFound(m) => ApiError::NotFound(m),
+            StoreError::Conflict(m) => ApiError::Conflict(m),
             StoreError::InvalidQuery(m)
             | StoreError::InvalidIndex(m)
             | StoreError::InvalidKey(m) => ApiError::BadRequest(m),

@@ -18,6 +18,11 @@ path = "src/main.rs"
 name = "gantry_server"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Enables AWS-LC FIPS 140-3 validated cryptographic module for Defence/FedRAMP builds.
+fips = ["gantry-store/fips"]
+
 [dependencies]
 gantry-markings = { workspace = true }
 gantry-models = { workspace = true }
@@ -42,12 +47,13 @@ clap = { workspace = true }
 
 sha2 = { workspace = true }
 hex = { workspace = true }
+regex = { workspace = true }
 base64 = { workspace = true }
 rand = { workspace = true }
 jsonwebtoken = { workspace = true }
 ed25519-dalek = { workspace = true }
 tokio-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
 reqwest = { workspace = true }
 zip = { workspace = true }
 flate2 = { workspace = true }
@@ -65,6 +71,13 @@ tracing-subscriber = { workspace = true }
 lopdf = { workspace = true }
 tempfile = { workspace = true }
 rusqlite = { workspace = true }
+tar = { workspace = true }
+image = { workspace = true }
+cfb = { workspace = true }
+bzip2 = { workspace = true }
+lzma-rs = { workspace = true }
+sevenz-rust2 = { workspace = true }
+zstd = { workspace = true }
 
 [lints.rust]
 # Set by cargo-fuzz.

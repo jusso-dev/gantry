@@ -6,13 +6,17 @@ pub mod dlp;
 pub mod external_intel;
 pub mod extract;
 pub mod frankenstrings;
+pub mod icap_av;
 pub mod mde;
+pub mod metadefender_core;
+pub mod ole2_text;
 pub mod pdf_text;
 pub mod safelist_badlist;
 pub mod sbom_vuln;
 pub mod script_doc;
 pub mod sdk;
 pub mod threat_feeds;
+pub mod tip;
 pub mod visible_text;
 pub mod yara_scanner;
 
@@ -20,29 +24,45 @@ use std::sync::Arc;
 
 use gantry_models::Signature;
 
+/// `temp_data` key a service sets when it could not look at all of its input. The dispatcher records
+/// it as an error, so the scan is reported as incomplete rather than clean.
+pub const SCAN_INCOMPLETE_KEY: &str = "scan_incomplete";
+
 pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
     apply_image_watermark, apply_pdf_watermark, decode_encoded_words, disarm_bytes,
-    extract_mime_parts, protect_bytes, replace_mime_parts, CdrReport, CdrSanitizerService,
-    DisarmedElement, MimePart, MimePartKind, MimeReplacement,
+    extract_mime_parts, protect_bytes, CdrReport, CdrSanitizerService, DisarmedElement, MimePart,
+    MimePartKind,
 };
 pub use characterize::CharacterizeService;
 pub use clamav::{
-    parse_clamd_response, ping_clamd_tcp, scan_clamd_tcp, version_clamd_tcp, ClamAvService,
-    ClamScanOutcome,
+    check_clamd_health, parse_clamd_response, parse_clamd_version_banner, ping_clamd_tcp,
+    scan_clamd_tcp, version_clamd_tcp, ClamAvHealthSnapshot, ClamAvService, ClamScanOutcome,
 };
 pub use dlp::{
-    redact_bytes_dlp, scan_bytes_dlp, DlpAction, DlpCategory, DlpCustomRule, DlpFinding, DlpPolicy,
-    DlpReport, DlpSeverity, ProactiveDlpService,
+    au_abn_valid, au_acn_valid, au_medicare_valid, au_tfn_valid, redact_bytes_dlp, scan_bytes_dlp,
+    DlpAction, DlpCategory, DlpCustomRule, DlpFinding, DlpPolicy, DlpReport, DlpSeverity,
+    ProactiveDlpService,
 };
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
-pub use extract::{ExtractService, UNSCANNED_CONTENTS_KEY};
+pub use extract::{unpack_compressed, ExtractService};
 pub use frankenstrings::FrankenStringsService;
-pub use mde::{
-    check_mde_local_health, mde_cloud_status, parse_mdatp_health_json, parse_mdatp_scan_output,
-    scan_bytes_mde_local, MdeCloudStatus, MdeLocalHealth, MdeLocalScanOutcome,
-    MicrosoftDefenderCloudService, MicrosoftDefenderService,
+pub use icap_av::{
+    check_icap_av_health, extract_icap_threat, parse_icap_av_endpoints, probe_icap_av_endpoint,
+    scan_icap_av_endpoint, IcapAvEndpoint, IcapAvEngineHealth, IcapAvHealthSnapshot,
+    IcapAvScanOutcome, IcapMultiAvService,
 };
+pub use mde::{
+    check_mde_local_health, mde_cloud_status, mde_local_fail_closed, parse_mdatp_health_json,
+    parse_mdatp_scan_output, scan_bytes_mde_local, test_mde_cloud_connection, MdeCloudStatus,
+    MdeCloudTestResult, MdeLocalHealth, MdeLocalScanOutcome, MicrosoftDefenderCloudService,
+    MicrosoftDefenderService,
+};
+pub use metadefender_core::{
+    check_metadefender_core_health, MetaDefenderCoreEngineHit, MetaDefenderCoreEngineInfo,
+    MetaDefenderCoreHealthSnapshot, MetaDefenderCoreService,
+};
+pub use ole2_text::{read_ole2, Ole2Stream};
 pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
 pub use safelist_badlist::SafelistBadlistService;
 pub use sbom_vuln::{
@@ -61,13 +81,22 @@ pub use threat_feeds::{
     lookup_metadefender_ioc, parse_malwarebazaar_sha256_feed, parse_threatfox_json_feed,
     parse_yara_bundle,
 };
+pub use tip::{
+    build_stix_bundle_for_alert, build_stix_bundle_for_submission, build_tip_http_client,
+    lookup_tip_ioc, parse_misp_attributes_response, parse_stix_bundle_to_badlist,
+    parse_stix_pattern_to_badlist, push_submission_to_tip, sync_tip_connector, test_tip_connector,
+    tlp_label_for_classification, TipConnectorConfig, TipConnectorPublic, TipKind, TipPushResult,
+    TipSyncBatch, TipSyncSummary, TipTestResult, STIX_TLP_AMBER_ID, STIX_TLP_AMBER_STRICT_ID,
+    STIX_TLP_CLEAR_ID, STIX_TLP_GREEN_ID, STIX_TLP_RED_ID,
+};
 pub use visible_text::{displayed_text, without_invisible_characters};
 pub use yara_scanner::{
-    compute_signatures_fingerprint, default_signatures, evaluate_rule, parse_yara_rules,
-    CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule, YaraScannerService,
+    check_rule_condition, compute_signatures_fingerprint, default_signatures, evaluate_rule,
+    parse_yara_rules, superseded_builtin_signature_bodies, CompiledYaraRuleset, RuleMatch,
+    StringMatch, YaraRule, YaraScannerService,
 };
 
-/// Instantiate all 16 built-in pure-Rust Gantry analysis services in pipeline stage order.
+/// Instantiate all 17 built-in pure-Rust Gantry analysis services in pipeline stage order.
 pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
     vec![
         // Filter
@@ -83,6 +112,8 @@ pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
         Arc::new(ProactiveDlpService::new()),
         Arc::new(VulnSbomService::new()),
         Arc::new(ClamAvService::new()),
+        Arc::new(IcapMultiAvService::new()),
+        Arc::new(MetaDefenderCoreService::new()),
         Arc::new(MicrosoftDefenderService::new()),
         // Secondary
         Arc::new(MetaDefenderService::new()),
@@ -341,7 +372,7 @@ mod tests {
     #[test]
     fn builtin_services_and_signatures_are_well_formed() {
         let services = builtin_services();
-        assert_eq!(services.len(), 16);
+        assert_eq!(services.len(), 18);
 
         let mut names = std::collections::BTreeSet::new();
         for svc in &services {
@@ -1380,7 +1411,7 @@ endobj\n\
         assert!(offline_svc.execute(&req_clean).await.is_err());
 
         // 4. A remote daemon is withheld from restricted files, and that is reported
-        let remote_svc = ClamAvService::with_addr("clamd.internal.example:3310");
+        let remote_svc = ClamAvService::with_addr("9.9.9.9:3310");
         assert!(matches!(
             remote_svc.scan_engine("TLP:RED"),
             Some(ScanEngineAvailability::Withheld(_))
@@ -2235,5 +2266,116 @@ trailer\n\
             .unwrap();
         assert!(!clean_png.windows(4).any(|w| w == b"tEXt"));
         assert!(!clean_png.windows(11).any(|w| w == b"PNG_TRAILER"));
+    }
+
+    /// Benign multi-page document: internal page links, document metadata and a
+    /// high-entropy image stream - the shape of the GRiCk client playbook that was
+    /// scored `highly_malicious` by stacked CHAR-1 + CDR-2 heuristics.
+    fn benign_linked_pdf_with_image() -> Vec<u8> {
+        use lopdf::dictionary;
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        // Noisy pixels make a real, high-entropy JPEG so CDR decodes it and goes on to
+        // sanitise the document's links instead of rejecting the image.
+        let mut img = image::RgbImage::new(128, 128);
+        let mut x: u32 = 0x1234_5678;
+        for px in img.pixels_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *px = image::Rgb([(x >> 24) as u8, (x >> 16) as u8, (x >> 8) as u8]);
+        }
+        let mut noise = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut noise, image::ImageFormat::Jpeg).unwrap();
+        let noise = noise.into_inner();
+        let image = doc.add_object(lopdf::Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image", "Width" => 128, "Height" => 128,
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode",
+            },
+            noise,
+        ));
+        let mut kids = Vec::new();
+        let mut page_ids = Vec::new();
+        for _ in 0..2 {
+            let content = doc.add_object(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"q 128 0 0 128 0 0 cm /Im0 Do Q".to_vec(),
+            ));
+            let id = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => image } },
+            });
+            kids.push(id.into());
+            page_ids.push(id);
+        }
+        let link = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Link",
+            "Rect" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+            "Dest" => vec![page_ids[1].into(), "Fit".into()],
+        });
+        if let Ok(lopdf::Object::Dictionary(p)) = doc.get_object_mut(page_ids[0]) {
+            p.set("Annots", vec![link.into()]);
+        }
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => kids, "Count" => 2,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        let info = doc.add_object(dictionary! {
+            "Title" => lopdf::Object::string_literal("Client Demo Playbook"),
+            "Producer" => lopdf::Object::string_literal("Typst 0.13"),
+        });
+        doc.trailer.set("Root", catalog);
+        doc.trailer.set("Info", info);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn benign_image_pdf_is_not_scored_by_entropy_or_cdr_hygiene() {
+        let pdf = benign_linked_pdf_with_image();
+        let req = make_request(
+            "GRiCk-Client-Demo-Playbook.pdf",
+            pdf,
+            Arc::new(NoopListLookup),
+            Arc::new(DefaultSignatureProvider),
+            false,
+        );
+        assert_eq!(req.file_info.file_type, "document/pdf");
+
+        let ch = CharacterizeService::new().execute(&req).await.unwrap();
+        assert_eq!(ch.total_score(), 0, "CHAR-1 must not fire on PDFs");
+
+        let cdr = CdrSanitizerService::new().execute(&req).await.unwrap();
+        // The rebuild must succeed (supplementary clean PDF) and must have processed the
+        // internal link, so a rejected document cannot satisfy the zero-score assertion.
+        assert_eq!(
+            cdr.extracted.len(),
+            1,
+            "expected a sanitised supplementary PDF"
+        );
+        assert!(cdr.extracted[0].is_supplementary);
+        let report = disarm_bytes(&benign_linked_pdf_with_image(), "document/pdf", "p.pdf");
+        assert!(
+            report.disarmed_items.iter().any(|i| i.code == "PDF-GOTO"),
+            "fixture must exercise internal-link sanitisation: {:?}",
+            report.disarmed_items
+        );
+        let heur: Vec<_> = cdr
+            .sections
+            .iter()
+            .filter_map(|s| s.heuristic.as_ref().map(|h| h.heur_id.clone()))
+            .collect();
+        assert_eq!(cdr.total_score(), 0, "unexpected CDR heuristics {heur:?}");
+        // The sanitization table still records what was rebuilt.
+        assert!(cdr
+            .sections
+            .iter()
+            .any(|s| s.title_text.starts_with("CDR Sanitization Report")));
     }
 }

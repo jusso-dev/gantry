@@ -8,8 +8,582 @@ use gantry_markings::ClassificationEngine;
 use gantry_models::transfer::{DirectionalEvalResult, DirectionalPolicy, TransferDirection};
 use reqwest::redirect::Policy as RedirectPolicy;
 use tracing::{debug, warn};
+use vstd::prelude::*;
 
 use crate::sinks::validate_sink_url;
+
+verus! {
+
+/// Verified lattice-derived direction classification for cross-domain transfers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedTransferDirection {
+    Lateral,
+    LowToHigh,
+    HighToLow,
+}
+
+/// Verified policy decision computed by the fail-closed directional transfer gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectionalGateDecision {
+    pub direction: VerifiedTransferDirection,
+    pub incomparable_markings: bool,
+    pub allowed: bool,
+    pub requires_human_approval: bool,
+    pub blocked_by_direction: bool,
+    pub blocked_by_ceiling: bool,
+    pub blocked_by_cdr: bool,
+    pub blocked_by_dlp: bool,
+}
+
+/// Specification of lattice direction classification from document dominance results.
+///
+/// Incomparable markings (`!src_dominates_dst && !dst_dominates_src`) always fail safe to
+/// `HighToLow` so cross-caveat or downgrade releases are never treated as lateral or low-to-high.
+pub open spec fn classify_direction_spec(
+    src_dominates_dst: bool,
+    dst_dominates_src: bool,
+) -> (VerifiedTransferDirection, bool) {
+    if src_dominates_dst && dst_dominates_src {
+        (VerifiedTransferDirection::Lateral, false)
+    } else if !src_dominates_dst && dst_dominates_src {
+        (VerifiedTransferDirection::LowToHigh, false)
+    } else if src_dominates_dst && !dst_dominates_src {
+        (VerifiedTransferDirection::HighToLow, false)
+    } else {
+        (VerifiedTransferDirection::HighToLow, true)
+    }
+}
+
+/// Specification of the fail-closed cross-domain directional transfer decision gate.
+pub open spec fn evaluate_directional_gate_spec(
+    src_dominates_dst: bool,
+    dst_dominates_src: bool,
+    allow_high_to_low: bool,
+    allow_low_to_high: bool,
+    allow_lateral: bool,
+    has_max_ceiling: bool,
+    target_within_ceiling: bool,
+    require_cdr_before_release: bool,
+    cdr_clean_or_sanitized: bool,
+    require_dlp_clean: bool,
+    dlp_blocked: bool,
+    require_human_approval_high_to_low: bool,
+    require_human_approval_low_to_high: bool,
+) -> DirectionalGateDecision {
+    let (direction, incomparable_markings) =
+        classify_direction_spec(src_dominates_dst, dst_dominates_src);
+    let blocked_by_direction = match direction {
+        VerifiedTransferDirection::HighToLow => !allow_high_to_low,
+        VerifiedTransferDirection::LowToHigh => !allow_low_to_high,
+        VerifiedTransferDirection::Lateral => !allow_lateral,
+    };
+    let blocked_by_ceiling = has_max_ceiling && !target_within_ceiling;
+    let blocked_by_cdr = require_cdr_before_release && !cdr_clean_or_sanitized;
+    let blocked_by_dlp = require_dlp_clean && dlp_blocked;
+    let allowed =
+        !blocked_by_direction && !blocked_by_ceiling && !blocked_by_cdr && !blocked_by_dlp;
+    let is_h2l = match direction {
+        VerifiedTransferDirection::HighToLow => true,
+        _ => false,
+    };
+    let is_l2h = match direction {
+        VerifiedTransferDirection::LowToHigh => true,
+        _ => false,
+    };
+    let requires_human_approval =
+        (is_h2l && require_human_approval_high_to_low) || (is_l2h && require_human_approval_low_to_high);
+    DirectionalGateDecision {
+        direction,
+        incomparable_markings,
+        allowed,
+        requires_human_approval,
+        blocked_by_direction,
+        blocked_by_ceiling,
+        blocked_by_cdr,
+        blocked_by_dlp,
+    }
+}
+
+/// Proof: incomparable security markings always classify as High-to-Low and are subject to
+/// high-to-low block and human-approval controls.
+pub proof fn lemma_incomparable_markings_governed_as_high_to_low(
+    allow_high_to_low: bool,
+    allow_low_to_high: bool,
+    allow_lateral: bool,
+    has_max_ceiling: bool,
+    target_within_ceiling: bool,
+    require_cdr_before_release: bool,
+    cdr_clean_or_sanitized: bool,
+    require_dlp_clean: bool,
+    dlp_blocked: bool,
+    require_human_approval_high_to_low: bool,
+    require_human_approval_low_to_high: bool,
+)
+    ensures
+        ({
+            let d = evaluate_directional_gate_spec(
+                false,
+                false,
+                allow_high_to_low,
+                allow_low_to_high,
+                allow_lateral,
+                has_max_ceiling,
+                target_within_ceiling,
+                require_cdr_before_release,
+                cdr_clean_or_sanitized,
+                require_dlp_clean,
+                dlp_blocked,
+                require_human_approval_high_to_low,
+                require_human_approval_low_to_high,
+            );
+            d.direction == VerifiedTransferDirection::HighToLow
+                && d.incomparable_markings
+                && (!allow_high_to_low ==> !d.allowed)
+                && (require_human_approval_high_to_low ==> d.requires_human_approval)
+        }),
+{
+}
+
+/// Proof: any violated mandatory gate (direction, ceiling, CDR, or DLP) unconditionally forces
+/// `allowed == false` (fail-closed transfer enforcement).
+pub proof fn lemma_directional_gate_fail_closed(
+    src_dominates_dst: bool,
+    dst_dominates_src: bool,
+    allow_high_to_low: bool,
+    allow_low_to_high: bool,
+    allow_lateral: bool,
+    has_max_ceiling: bool,
+    target_within_ceiling: bool,
+    require_cdr_before_release: bool,
+    cdr_clean_or_sanitized: bool,
+    require_dlp_clean: bool,
+    dlp_blocked: bool,
+    require_human_approval_high_to_low: bool,
+    require_human_approval_low_to_high: bool,
+)
+    ensures
+        ({
+            let d = evaluate_directional_gate_spec(
+                src_dominates_dst,
+                dst_dominates_src,
+                allow_high_to_low,
+                allow_low_to_high,
+                allow_lateral,
+                has_max_ceiling,
+                target_within_ceiling,
+                require_cdr_before_release,
+                cdr_clean_or_sanitized,
+                require_dlp_clean,
+                dlp_blocked,
+                require_human_approval_high_to_low,
+                require_human_approval_low_to_high,
+            );
+            ((has_max_ceiling && !target_within_ceiling) ==> !d.allowed)
+                && ((require_cdr_before_release && !cdr_clean_or_sanitized) ==> !d.allowed)
+                && ((require_dlp_clean && dlp_blocked) ==> !d.allowed)
+        }),
+{
+}
+
+/// Classify transfer direction from source/target lattice dominance flags.
+pub fn classify_transfer_direction(
+    src_dominates_dst: bool,
+    dst_dominates_src: bool,
+) -> (res: (VerifiedTransferDirection, bool))
+    ensures
+        // Maps lattice dominance to Lateral, LowToHigh, HighToLow, or incomparable HighToLow.
+        res == classify_direction_spec(src_dominates_dst, dst_dominates_src),
+{
+    match (src_dominates_dst, dst_dominates_src) {
+        (true, true) => (VerifiedTransferDirection::Lateral, false),
+        (false, true) => (VerifiedTransferDirection::LowToHigh, false),
+        (true, false) => (VerifiedTransferDirection::HighToLow, false),
+        (false, false) => (VerifiedTransferDirection::HighToLow, true),
+    }
+}
+
+/// Evaluate the fail-closed cross-domain directional policy gate.
+#[allow(clippy::too_many_arguments, clippy::match_like_matches_macro)]
+pub fn evaluate_directional_gate(
+    src_dominates_dst: bool,
+    dst_dominates_src: bool,
+    allow_high_to_low: bool,
+    allow_low_to_high: bool,
+    allow_lateral: bool,
+    has_max_ceiling: bool,
+    target_within_ceiling: bool,
+    require_cdr_before_release: bool,
+    cdr_clean_or_sanitized: bool,
+    require_dlp_clean: bool,
+    dlp_blocked: bool,
+    require_human_approval_high_to_low: bool,
+    require_human_approval_low_to_high: bool,
+) -> (decision: DirectionalGateDecision)
+    ensures
+        // Matches the formal fail-closed directional gate specification.
+        decision == evaluate_directional_gate_spec(
+            src_dominates_dst,
+            dst_dominates_src,
+            allow_high_to_low,
+            allow_low_to_high,
+            allow_lateral,
+            has_max_ceiling,
+            target_within_ceiling,
+            require_cdr_before_release,
+            cdr_clean_or_sanitized,
+            require_dlp_clean,
+            dlp_blocked,
+            require_human_approval_high_to_low,
+            require_human_approval_low_to_high,
+        ),
+{
+    let (direction, incomparable_markings) =
+        classify_transfer_direction(src_dominates_dst, dst_dominates_src);
+    let blocked_by_direction = match direction {
+        VerifiedTransferDirection::HighToLow => !allow_high_to_low,
+        VerifiedTransferDirection::LowToHigh => !allow_low_to_high,
+        VerifiedTransferDirection::Lateral => !allow_lateral,
+    };
+    let blocked_by_ceiling = has_max_ceiling && !target_within_ceiling;
+    let blocked_by_cdr = require_cdr_before_release && !cdr_clean_or_sanitized;
+    let blocked_by_dlp = require_dlp_clean && dlp_blocked;
+    let allowed =
+        !blocked_by_direction && !blocked_by_ceiling && !blocked_by_cdr && !blocked_by_dlp;
+    let is_h2l = match direction {
+        VerifiedTransferDirection::HighToLow => true,
+        _ => false,
+    };
+    let is_l2h = match direction {
+        VerifiedTransferDirection::LowToHigh => true,
+        _ => false,
+    };
+    let requires_human_approval =
+        (is_h2l && require_human_approval_high_to_low) || (is_l2h && require_human_approval_low_to_high);
+    DirectionalGateDecision {
+        direction,
+        incomparable_markings,
+        allowed,
+        requires_human_approval,
+        blocked_by_direction,
+        blocked_by_ceiling,
+        blocked_by_cdr,
+        blocked_by_dlp,
+    }
+}
+
+/// Formal specification of RFC 6890 non-global IPv4 special-purpose SSRF blocklist.
+///
+/// Covers unspecified (`0/8`), RFC 1918 private (`10/8`, `172.16/12`, `192.168/16`), CGNAT and
+/// Alibaba metadata (`100.64/10`), loopback (`127/8`), link-local and AWS/GCP/Azure metadata
+/// (`169.254/16`), IETF protocol assignments (`192.0.0/24`), documentation (`192.0.2/24`,
+/// `198.51.100/24`, `203.0.113/24`), 6to4 relay (`192.88.99/24`), benchmarking (`198.18/15`),
+/// multicast (`224/4`), and reserved/broadcast (`240/4`).
+pub open spec fn is_forbidden_ipv4_spec(a: u8, b: u8, c: u8, _d: u8) -> bool {
+    a == 0u8
+        || a == 10u8
+        || (a == 100u8 && b >= 64u8 && b <= 127u8)
+        || a == 127u8
+        || (a == 169u8 && b == 254u8)
+        || (a == 172u8 && b >= 16u8 && b <= 31u8)
+        || (a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8))
+        || (a == 192u8 && b == 88u8 && c == 99u8)
+        || (a == 192u8 && b == 168u8)
+        || (a == 198u8 && (b == 18u8 || b == 19u8))
+        || (a == 198u8 && b == 51u8 && c == 100u8)
+        || (a == 203u8 && b == 0u8 && c == 113u8)
+        || a >= 224u8
+}
+
+/// Formal specification of RFC 6890 non-global IPv6 special-purpose SSRF blocklist.
+///
+/// Covers unspecified (`::`), loopback (`::1`), IPv4-compatible (`::/96`), IPv4-mapped
+/// (`::ffff:0:0/96`), IPv4-translated (`::ffff:0:0:0/96`), NAT64 (`64:ff9b::/96`,
+/// `64:ff9b:1::/48`), discard (`100::/64`), Teredo (`2001::/32`), benchmarking (`2001:2::/48`),
+/// documentation (`2001:db8::/32`), 6to4 (`2002::/16`), ULA / AWS IPv6 metadata (`fc00::/7`),
+/// link-local (`fe80::/10`), site-local (`fec0::/10`), and multicast (`ff00::/8`).
+#[allow(clippy::too_many_arguments)]
+pub open spec fn is_forbidden_ipv6_spec(
+    s0: u16,
+    s1: u16,
+    s2: u16,
+    s3: u16,
+    s4: u16,
+    s5: u16,
+    _s6: u16,
+    _s7: u16,
+) -> bool {
+    // ::/96 (includes :: unspecified, ::1 loopback, and deprecated IPv4-compatible)
+    (s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0u16)
+        // IPv4-mapped ::ffff:0:0/96
+        || (s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0xffffu16)
+        // IPv4-translated ::ffff:0:0:0/96
+        || (s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0xffffu16 && s5 == 0u16)
+        // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+        || (s0 == 0x0064u16
+            && s1 == 0xff9bu16
+            && (s2 == 0x0001u16 || (s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0u16)))
+        // Discard-only 100::/64
+        || (s0 == 0x0100u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16)
+        // Teredo 2001::/32, Documentation 2001:db8::/32, Benchmarking 2001:2::/48
+        || (s0 == 0x2001u16
+            && (s1 == 0x0000u16 || s1 == 0x0db8u16 || (s1 == 0x0002u16 && s2 == 0u16)))
+        // 6to4 2002::/16
+        || s0 == 0x2002u16
+        // ULA fc00::/7 (includes AWS IPv6 IMDS fd00:ec2::254)
+        || (s0 >= 0xfc00u16 && s0 <= 0xfdffu16)
+        // Link-local fe80::/10
+        || (s0 >= 0xfe80u16 && s0 <= 0xfebfu16)
+        // Deprecated site-local fec0::/10
+        || (s0 >= 0xfec0u16 && s0 <= 0xfeffu16)
+        // Multicast ff00::/8
+        || s0 >= 0xff00u16
+}
+
+/// Proof: cloud metadata endpoints (AWS/GCP/Azure `169.254.169.254`, Alibaba `100.100.100.200`,
+/// AWS IPv6 `fd00:ec2::254`), all RFC 1918 private addresses, and loopback (`127/8`, `::1`) are
+/// unconditionally blocked.
+pub proof fn lemma_ssrf_blocks_cloud_metadata_private_and_loopback(a: u8, b: u8, c: u8, d: u8)
+    ensures
+        is_forbidden_ipv4_spec(169u8, 254u8, 169u8, 254u8),
+        is_forbidden_ipv4_spec(100u8, 100u8, 100u8, 200u8),
+        is_forbidden_ipv6_spec(0xfd00u16, 0x0ec2u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0x0254u16),
+        is_forbidden_ipv6_spec(0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16),
+        a == 10u8 ==> is_forbidden_ipv4_spec(a, b, c, d),
+        (a == 172u8 && 16u8 <= b && b <= 31u8) ==> is_forbidden_ipv4_spec(a, b, c, d),
+        (a == 192u8 && b == 168u8) ==> is_forbidden_ipv4_spec(a, b, c, d),
+        a == 127u8 ==> is_forbidden_ipv4_spec(a, b, c, d),
+        (a == 169u8 && b == 254u8) ==> is_forbidden_ipv4_spec(a, b, c, d),
+        a >= 224u8 ==> is_forbidden_ipv4_spec(a, b, c, d),
+{
+}
+
+/// Returns `true` iff IPv4 octets `[a, b, c, d]` fall inside any RFC 6890 non-global range.
+#[allow(clippy::manual_range_contains)]
+pub fn is_forbidden_ipv4_octets(a: u8, b: u8, c: u8, _d: u8) -> (forbidden: bool)
+    ensures
+        // True iff the IPv4 address lies in any RFC 6890 non-global special-purpose range.
+        forbidden == is_forbidden_ipv4_spec(a, b, c, _d),
+{
+    a == 0u8
+        || a == 10u8
+        || (a == 100u8 && b >= 64u8 && b <= 127u8)
+        || a == 127u8
+        || (a == 169u8 && b == 254u8)
+        || (a == 172u8 && b >= 16u8 && b <= 31u8)
+        || (a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8))
+        || (a == 192u8 && b == 88u8 && c == 99u8)
+        || (a == 192u8 && b == 168u8)
+        || (a == 198u8 && (b == 18u8 || b == 19u8))
+        || (a == 198u8 && b == 51u8 && c == 100u8)
+        || (a == 203u8 && b == 0u8 && c == 113u8)
+        || a >= 224u8
+}
+
+/// Returns `true` iff IPv6 segments `[s0..s7]` fall inside any RFC 6890 non-global range.
+#[allow(clippy::too_many_arguments, clippy::manual_range_contains)]
+pub fn is_forbidden_ipv6_segments(
+    s0: u16,
+    s1: u16,
+    s2: u16,
+    s3: u16,
+    s4: u16,
+    s5: u16,
+    _s6: u16,
+    _s7: u16,
+) -> (forbidden: bool)
+    ensures
+        // True iff the IPv6 address lies in any RFC 6890 non-global special-purpose range.
+        forbidden == is_forbidden_ipv6_spec(s0, s1, s2, s3, s4, s5, _s6, _s7),
+{
+    (s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0u16)
+        || (s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0xffffu16)
+        || (s0 == 0u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16 && s4 == 0xffffu16 && s5 == 0u16)
+        || (s0 == 0x0064u16
+            && s1 == 0xff9bu16
+            && (s2 == 0x0001u16 || (s2 == 0u16 && s3 == 0u16 && s4 == 0u16 && s5 == 0u16)))
+        || (s0 == 0x0100u16 && s1 == 0u16 && s2 == 0u16 && s3 == 0u16)
+        || (s0 == 0x2001u16
+            && (s1 == 0x0000u16 || s1 == 0x0db8u16 || (s1 == 0x0002u16 && s2 == 0u16)))
+        || s0 == 0x2002u16
+        || (s0 >= 0xfc00u16 && s0 <= 0xfdffu16)
+        || (s0 >= 0xfe80u16 && s0 <= 0xfebfu16)
+        || (s0 >= 0xfec0u16 && s0 <= 0xfeffu16)
+        || s0 >= 0xff00u16
+}
+
+// =============================================================================
+// A8: One-Way Data-Diode UDP/FEC Frame & Index Bounds
+// =============================================================================
+
+/// Fixed GNTF FEC UDP wire header size in bytes.
+pub const VERIFIED_DIODE_FEC_HEADER_LEN: usize = 32;
+/// Maximum payload bytes per UDP diode datagram.
+pub const VERIFIED_DIODE_CHUNK_BYTES: u16 = 1200;
+/// Maximum single UDP diode bundle size in bytes (8 MiB).
+pub const VERIFIED_DIODE_MAX_UDP_BYTES: u32 = 8 * 1024 * 1024;
+/// Maximum data chunks per UDP diode bundle.
+pub const VERIFIED_DIODE_MAX_CHUNKS: u32 = 8192;
+/// Maximum FEC parity group size.
+pub const VERIFIED_DIODE_MAX_GROUP_SIZE: u32 = 64;
+/// Wire flag for a data chunk datagram.
+pub const VERIFIED_DIODE_FLAG_DATA: u8 = 0;
+/// Wire flag for an XOR parity datagram.
+pub const VERIFIED_DIODE_FLAG_PARITY: u8 = 1;
+
+/// Ceiling division `ceil(total_chunks / group_size)` over positive integers.
+pub open spec fn diode_fec_total_groups_spec(total_chunks: u32, group_size: u32) -> int {
+    ((total_chunks as int) + (group_size as int) - 1) / (group_size as int)
+}
+
+/// Formal specification of a safe, in-bounds GNTF UDP/FEC diode datagram header.
+pub open spec fn diode_fec_frame_valid_spec(
+    packet_len: usize,
+    total_bytes: u32,
+    total_chunks: u32,
+    group_size: u32,
+    idx: u32,
+    flags: u8,
+    payload_len: u16,
+) -> bool {
+    packet_len >= VERIFIED_DIODE_FEC_HEADER_LEN
+        && total_bytes >= 1u32
+        && total_bytes <= VERIFIED_DIODE_MAX_UDP_BYTES
+        && total_chunks >= 1u32
+        && total_chunks <= VERIFIED_DIODE_MAX_CHUNKS
+        && group_size >= 1u32
+        && group_size <= VERIFIED_DIODE_MAX_GROUP_SIZE
+        && payload_len <= VERIFIED_DIODE_CHUNK_BYTES
+        && (VERIFIED_DIODE_FEC_HEADER_LEN + (payload_len as usize)) <= packet_len
+        && ((flags == VERIFIED_DIODE_FLAG_DATA && idx < total_chunks)
+            || (flags == VERIFIED_DIODE_FLAG_PARITY
+                && (idx as int) < diode_fec_total_groups_spec(total_chunks, group_size)))
+}
+
+/// Proof: every accepted GNTF diode frame guarantees safe slice extraction `[32..32 + payload_len]`
+/// with zero arithmetic overflow and zero out-of-bounds panic.
+pub proof fn lemma_valid_diode_fec_frame_slice_in_bounds(
+    packet_len: usize,
+    total_bytes: u32,
+    total_chunks: u32,
+    group_size: u32,
+    idx: u32,
+    flags: u8,
+    payload_len: u16,
+)
+    requires
+        diode_fec_frame_valid_spec(
+            packet_len,
+            total_bytes,
+            total_chunks,
+            group_size,
+            idx,
+            flags,
+            payload_len,
+        ),
+    ensures
+        (VERIFIED_DIODE_FEC_HEADER_LEN as int) + (payload_len as int) <= (packet_len as int),
+        payload_len <= VERIFIED_DIODE_CHUNK_BYTES,
+{
+}
+
+/// Proof: every accepted GNTF diode frame has strictly positive group/chunk counts, a valid flag
+/// (`DATA` or `PARITY`), and a bounded chunk or parity-group index (`< VERIFIED_DIODE_MAX_CHUNKS`).
+pub proof fn lemma_valid_diode_fec_frame_index_bounded(
+    packet_len: usize,
+    total_bytes: u32,
+    total_chunks: u32,
+    group_size: u32,
+    idx: u32,
+    flags: u8,
+    payload_len: u16,
+)
+    requires
+        diode_fec_frame_valid_spec(
+            packet_len,
+            total_bytes,
+            total_chunks,
+            group_size,
+            idx,
+            flags,
+            payload_len,
+        ),
+    ensures
+        group_size >= 1u32,
+        total_chunks >= 1u32,
+        flags == VERIFIED_DIODE_FLAG_DATA || flags == VERIFIED_DIODE_FLAG_PARITY,
+        idx < VERIFIED_DIODE_MAX_CHUNKS,
+{
+    if flags == VERIFIED_DIODE_FLAG_PARITY {
+        assert(diode_fec_total_groups_spec(total_chunks, group_size) <= (total_chunks as int))
+            by (nonlinear_arith)
+            requires
+                total_chunks >= 1u32,
+                group_size >= 1u32,
+        ;
+    }
+}
+
+/// Validate a GNTF one-way UDP/FEC diode datagram header before extracting its payload slice.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_diode_fec_frame_header(
+    packet_len: usize,
+    total_bytes: u32,
+    total_chunks: u32,
+    group_size: u32,
+    idx: u32,
+    flags: u8,
+    payload_len: u16,
+) -> (valid: bool)
+    ensures
+        valid == diode_fec_frame_valid_spec(
+            packet_len,
+            total_bytes,
+            total_chunks,
+            group_size,
+            idx,
+            flags,
+            payload_len,
+        ),
+{
+    if packet_len < VERIFIED_DIODE_FEC_HEADER_LEN {
+        return false;
+    }
+    if total_bytes == 0u32
+        || total_bytes > VERIFIED_DIODE_MAX_UDP_BYTES
+        || total_chunks == 0u32
+        || total_chunks > VERIFIED_DIODE_MAX_CHUNKS
+        || group_size == 0u32
+        || group_size > VERIFIED_DIODE_MAX_GROUP_SIZE
+        || payload_len > VERIFIED_DIODE_CHUNK_BYTES
+    {
+        return false;
+    }
+    let end = VERIFIED_DIODE_FEC_HEADER_LEN + (payload_len as usize);
+    if end > packet_len {
+        return false;
+    }
+    if flags == VERIFIED_DIODE_FLAG_DATA {
+        idx < total_chunks
+    } else if flags == VERIFIED_DIODE_FLAG_PARITY {
+        let total_groups: u32 = (total_chunks - 1u32) / group_size + 1u32;
+        proof {
+            assert((total_groups as int) == diode_fec_total_groups_spec(total_chunks, group_size))
+                by (nonlinear_arith)
+                requires
+                    total_chunks >= 1u32,
+                    group_size >= 1u32,
+                    total_chunks <= VERIFIED_DIODE_MAX_CHUNKS,
+                    group_size <= VERIFIED_DIODE_MAX_GROUP_SIZE,
+                    (total_groups as int) == (((total_chunks as int) - 1) / (group_size as int)) + 1,
+            ;
+        }
+        idx < total_groups
+    } else {
+        false
+    }
+}
+
+} // verus!
 
 const CALLBACK_TIMEOUT_SECS: u64 = 10;
 const CALLBACK_MAX_ATTEMPTS: usize = 3;
@@ -83,102 +657,108 @@ pub fn evaluate_directional_transfer(
         .document_dominates(target_classification, source_classification)
         .unwrap_or(false);
 
-    let mut reasons = Vec::new();
-    let direction = match (src_dominates_dst, dst_dominates_src) {
-        (true, true) => TransferDirection::Lateral,
-        (false, true) => TransferDirection::LowToHigh,
-        (true, false) => TransferDirection::HighToLow,
-        (false, false) => {
-            reasons.push(format!(
-                "Incomparable security markings ({source_classification} -> {target_classification}); governed as high-to-low release"
-            ));
-            TransferDirection::HighToLow
-        }
-    };
-
-    let mut allowed = true;
-    let mut requires_human_approval = false;
-
-    match direction {
-        TransferDirection::HighToLow if !policy.allow_high_to_low => {
-            allowed = false;
-            reasons.push(format!(
-                "Policy '{}' blocks high-to-low release ({source_classification} -> {target_classification})",
-                policy.name
-            ));
-        }
-        TransferDirection::LowToHigh if !policy.allow_low_to_high => {
-            allowed = false;
-            reasons.push(format!(
-                "Policy '{}' blocks low-to-high transfer ({source_classification} -> {target_classification})",
-                policy.name
-            ));
-        }
-        TransferDirection::Lateral if !policy.allow_lateral => {
-            allowed = false;
-            reasons.push(format!(
-                "Policy '{}' blocks lateral transfer ({source_classification} -> {target_classification})",
-                policy.name
-            ));
-        }
-        _ => {}
-    }
-
-    // Council M4, F-730e550347 & X-f78980594d: Enforce unconditional document-to-document
-    // dominance of `max_target_classification` over `target_classification` across level,
-    // conjunctive required caveats, disjunctive dissemination groups, and subgroups.
-    // Fail closed if `max_target_classification` is configured but unparseable.
     let max_cls = policy.max_target_classification.trim();
-    if !max_cls.is_empty() {
+    let has_max_ceiling = !max_cls.is_empty();
+    let mut ceiling_reason: Option<String> = None;
+    let target_within_ceiling = if has_max_ceiling {
         match engine.parts(max_cls) {
             Ok(max_parts) => {
-                let within_ceiling = engine
+                let within = engine
                     .document_dominates(max_cls, target_classification)
                     .unwrap_or(false);
-                if !within_ceiling {
-                    allowed = false;
-                    reasons.push(format!(
+                if !within {
+                    ceiling_reason = Some(format!(
                         "Target classification '{target_classification}' (level {target_level}) exceeds policy maximum '{}' (level {})",
                         policy.max_target_classification, max_parts.level
                     ));
                 }
+                within
             }
             Err(err) => {
-                allowed = false;
-                reasons.push(format!(
+                ceiling_reason = Some(format!(
                     "Policy '{}' has unparseable max_target_classification '{}': {err}",
                     policy.name, policy.max_target_classification
                 ));
+                false
             }
+        }
+    } else {
+        true
+    };
+
+    let gate = evaluate_directional_gate(
+        src_dominates_dst,
+        dst_dominates_src,
+        policy.allow_high_to_low,
+        policy.allow_low_to_high,
+        policy.allow_lateral,
+        has_max_ceiling,
+        target_within_ceiling,
+        policy.require_cdr_before_release,
+        cdr_clean_or_sanitized,
+        policy.require_dlp_clean,
+        dlp_blocked,
+        policy.require_human_approval_high_to_low,
+        policy.require_human_approval_low_to_high,
+    );
+
+    let direction = match gate.direction {
+        VerifiedTransferDirection::Lateral => TransferDirection::Lateral,
+        VerifiedTransferDirection::LowToHigh => TransferDirection::LowToHigh,
+        VerifiedTransferDirection::HighToLow => TransferDirection::HighToLow,
+    };
+
+    let mut reasons = Vec::new();
+    if gate.incomparable_markings {
+        reasons.push(format!(
+            "Incomparable security markings ({source_classification} -> {target_classification}); governed as high-to-low release"
+        ));
+    }
+
+    if gate.blocked_by_direction {
+        match direction {
+            TransferDirection::HighToLow => reasons.push(format!(
+                "Policy '{}' blocks high-to-low release ({source_classification} -> {target_classification})",
+                policy.name
+            )),
+            TransferDirection::LowToHigh => reasons.push(format!(
+                "Policy '{}' blocks low-to-high transfer ({source_classification} -> {target_classification})",
+                policy.name
+            )),
+            TransferDirection::Lateral => reasons.push(format!(
+                "Policy '{}' blocks lateral transfer ({source_classification} -> {target_classification})",
+                policy.name
+            )),
+            _ => {}
         }
     }
 
-    if policy.require_cdr_before_release && !cdr_clean_or_sanitized {
-        allowed = false;
+    if let Some(reason) = ceiling_reason {
+        reasons.push(reason);
+    }
+
+    if gate.blocked_by_cdr {
         reasons.push(format!(
             "Policy '{}' requires CDR sanitization or clean verification before release",
             policy.name
         ));
     }
 
-    if policy.require_dlp_clean && dlp_blocked {
-        allowed = false;
+    if gate.blocked_by_dlp {
         reasons.push(format!(
             "Policy '{}' requires DLP-clean content before release",
             policy.name
         ));
     }
 
-    if direction == TransferDirection::HighToLow && policy.require_human_approval_high_to_low {
-        requires_human_approval = true;
+    if gate.requires_human_approval && direction == TransferDirection::HighToLow {
         reasons.push(format!(
             "Policy '{}' requires human approval with separation of duties before high-to-low release",
             policy.name
         ));
     }
 
-    if direction == TransferDirection::LowToHigh && policy.require_human_approval_low_to_high {
-        requires_human_approval = true;
+    if gate.requires_human_approval && direction == TransferDirection::LowToHigh {
         reasons.push(format!(
             "Policy '{}' requires human approval before low-to-high transfer",
             policy.name
@@ -186,8 +766,8 @@ pub fn evaluate_directional_transfer(
     }
 
     DirectionalEvalResult {
-        allowed,
-        requires_human_approval,
+        allowed: gate.allowed,
+        requires_human_approval: gate.requires_human_approval,
         direction,
         source_level,
         target_level,
@@ -207,55 +787,12 @@ pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
 pub fn is_forbidden_callback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, c, _d] = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || v4.is_multicast()
-                || v4.is_unspecified()
-                // 0.0.0.0/8 ("This host on this network")
-                || a == 0
-                // Carrier-grade NAT 100.64.0.0/10 (includes Alibaba metadata 100.100.100.200)
-                || (a == 100 && (b & 0b1100_0000) == 64)
-                // 192.0.0.0/24 (IETF Protocol Assignments), 192.88.99.0/24 (6to4 Relay Anycast)
-                || (a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
-                // 198.18.0.0/15 (Benchmarking)
-                || (a == 198 && (b == 18 || b == 19))
-                // 240.0.0.0/4 (Reserved for Future Use)
-                || a >= 240
+            let [a, b, c, d] = v4.octets();
+            is_forbidden_ipv4_octets(a, b, c, d)
         }
         IpAddr::V6(v6) => {
-            // Always reject IPv4-mapped (::ffff:0:0/96) and deprecated IPv4-compatible (::/96)
-            if v6.to_ipv4_mapped().is_some() || v6.to_ipv4().is_some() {
-                return true;
-            }
-            let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                // IPv4-translated ::ffff:0:0:0/96
-                || (segs[0..5] == [0, 0, 0, 0, 0xffff] && segs[5] == 0)
-                // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
-                || (segs[0] == 0x0064
-                    && segs[1] == 0xff9b
-                    && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0]))
-                // Discard-only 100::/64
-                || (segs[0] == 0x0100 && segs[1..4] == [0, 0, 0])
-                // Teredo 2001::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32
-                || (segs[0] == 0x2001
-                    && (segs[1] == 0x0000
-                        || segs[1] == 0x0db8
-                        || (segs[1] == 0x0002 && segs[2] == 0)))
-                // 6to4 2002::/16
-                || segs[0] == 0x2002
-                // Unique local fc00::/7 (includes AWS IPv6 metadata fd00:ec2::254)
-                || (segs[0] & 0xfe00) == 0xfc00
-                // Link-local fe80::/10
-                || (segs[0] & 0xffc0) == 0xfe80
-                // Deprecated site-local fec0::/10
-                || (segs[0] & 0xffc0) == 0xfec0
+            let [s0, s1, s2, s3, s4, s5, s6, s7] = v6.segments();
+            is_forbidden_ipv6_segments(s0, s1, s2, s3, s4, s5, s6, s7)
         }
     }
 }
@@ -868,4 +1405,108 @@ mod tests {
         assert!(resolve_confined_transfer_dir(tmp.path(), "linked").is_err());
         assert!(resolve_confined_transfer_dir(tmp.path(), "linked/nested").is_err());
     }
+}
+
+#[cfg(test)]
+mod spots {
+    use super::*;
+    use vstd::pervasive::runtime_assert;
+
+    verus! {
+
+    /// pdd_spot: incomparable security markings classify as HighToLow and require human approval.
+    #[test]
+    #[allow(clippy::match_like_matches_macro)]
+    fn spot_incomparable_markings_high_to_low() {
+        let d = evaluate_directional_gate(
+            false, false, true, true, true, false, true, true, true, true, false, true, false,
+        );
+        let is_h2l = match d.direction {
+            VerifiedTransferDirection::HighToLow => true,
+            _ => false,
+        };
+        runtime_assert(is_h2l && d.incomparable_markings && d.allowed && d.requires_human_approval);
+    }
+
+    /// pdd_refute: incomparable markings blocked by one-way policy must never be allowed.
+    #[cfg(pdd_refute = "incomparable_allowed_when_h2l_blocked")]
+    #[test]
+    fn refute_incomparable_allowed_when_h2l_blocked() {
+        let d = evaluate_directional_gate(
+            false, false, false, true, true, false, true, true, true, true, false, true, false,
+        );
+        runtime_assert(d.allowed);
+    }
+
+    /// pdd_refute: uncleaned CDR content must never be allowed when CDR is required.
+    #[cfg(pdd_refute = "cdr_bypass_allowed")]
+    #[test]
+    fn refute_cdr_bypass_allowed() {
+        let d = evaluate_directional_gate(
+            false, true, true, true, true, false, true, true, false, true, false, false, false,
+        );
+        runtime_assert(d.allowed);
+    }
+
+    /// pdd_spot: cloud metadata IPs are blocked while public unicast 1.1.1.1 is permitted.
+    #[test]
+    fn spot_ssrf_ipv4_metadata_and_public() {
+        let imds = is_forbidden_ipv4_octets(169, 254, 169, 254);
+        let alibaba = is_forbidden_ipv4_octets(100, 100, 100, 200);
+        let public = is_forbidden_ipv4_octets(1, 1, 1, 1);
+        runtime_assert(imds && alibaba && !public);
+    }
+
+    /// pdd_refute: AWS/GCP/Azure IMDS 169.254.169.254 must never be permitted.
+    #[cfg(pdd_refute = "imds_ipv4_permitted")]
+    #[test]
+    fn refute_imds_ipv4_permitted() {
+        let blocked = is_forbidden_ipv4_octets(169, 254, 169, 254);
+        runtime_assert(!blocked);
+    }
+
+    /// pdd_spot: IPv6 loopback and AWS IPv6 IMDS are blocked while public 2606:4700:4700::1111 is permitted.
+    #[test]
+    fn spot_ssrf_ipv6_imds_and_public() {
+        let loopback = is_forbidden_ipv6_segments(0, 0, 0, 0, 0, 0, 0, 1);
+        let aws_imds = is_forbidden_ipv6_segments(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+        let public = is_forbidden_ipv6_segments(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+        runtime_assert(loopback && aws_imds && !public);
+    }
+
+    /// pdd_refute: IPv4-mapped loopback ::ffff:127.0.0.1 must never be permitted.
+    #[cfg(pdd_refute = "ipv4_mapped_loopback_permitted")]
+    #[test]
+    fn refute_ipv4_mapped_loopback_permitted() {
+        let blocked = is_forbidden_ipv6_segments(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0x0001);
+        runtime_assert(!blocked);
+    }
+
+    /// pdd_spot: valid GNTF DATA and PARITY diode frames are accepted while truncated/OOB frames fail.
+    #[test]
+    fn spot_diode_fec_frame_bounds() {
+        let ok_data = validate_diode_fec_frame_header(1232, 4800, 4, 4, 3, 0, 1200);
+        let ok_parity = validate_diode_fec_frame_header(1232, 4800, 4, 4, 0, 1, 1200);
+        let bad_trunc = validate_diode_fec_frame_header(100, 4800, 4, 4, 0, 0, 1200);
+        let bad_idx = validate_diode_fec_frame_header(1232, 4800, 4, 4, 4, 0, 1200);
+        runtime_assert(ok_data && ok_parity && !bad_trunc && !bad_idx);
+    }
+
+    /// pdd_refute: truncated UDP datagram whose payload_len exceeds packet_len must never verify.
+    #[cfg(pdd_refute = "diode_truncated_frame_accepted")]
+    #[test]
+    fn refute_diode_truncated_frame_accepted() {
+        let ok = validate_diode_fec_frame_header(40, 4800, 4, 4, 0, 0, 1200);
+        runtime_assert(ok);
+    }
+
+    /// pdd_refute: out-of-range parity group index must never verify.
+    #[cfg(pdd_refute = "diode_oob_parity_idx_accepted")]
+    #[test]
+    fn refute_diode_oob_parity_idx_accepted() {
+        let ok = validate_diode_fec_frame_header(1232, 4800, 4, 4, 1, 1, 1200);
+        runtime_assert(ok);
+    }
+
+    } // verus!
 }

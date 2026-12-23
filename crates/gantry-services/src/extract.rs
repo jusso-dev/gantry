@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use gantry_identify::{identify_bytes_with_name, open_zip_validated};
 use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 use regex::Regex;
@@ -52,17 +52,6 @@ const DEFAULT_PASSWORDS: &[&str] = &[
     "pass",
 ];
 
-/// Key in a result's temporary data listing why some of a container's contents were not passed on
-/// for scanning. Absent when everything was.
-pub const UNSCANNED_CONTENTS_KEY: &str = "unscanned_contents";
-
-const UNSCANNED_DEPTH: &str = "archive nesting exceeds the depth limit";
-const UNSCANNED_COUNT: &str = "embedded files exceed the extraction limit";
-const UNSCANNED_UNREADABLE: &str = "an archive member could not be unpacked";
-const UNSCANNED_LOCKED: &str = "an archive member is password-protected";
-const UNSCANNED_FORMAT: &str = "this archive format cannot be opened";
-const UNSCANNED_EMAIL: &str = "an email could not be decoded";
-
 #[derive(Debug, Serialize)]
 struct MemberRow {
     name: String,
@@ -86,10 +75,32 @@ struct ExtractState {
     executables_found: Vec<String>,
     path_traversals: Vec<String>,
     container_format: String,
-    unscanned: BTreeSet<&'static str>,
+    /// Why some content was not extracted. It then reached no scanner, so the scan is incomplete.
+    not_inspected: Option<String>,
 }
 
 impl ExtractState {
+    fn note_not_inspected(&mut self, reason: impl Into<String>) {
+        if self.not_inspected.is_none() {
+            self.not_inspected = Some(reason.into());
+        }
+    }
+
+    /// True once a limit stops extraction, recording that members remain.
+    fn limit_reached(&mut self, max_extracted: usize) -> bool {
+        if self.extracted_count >= max_extracted {
+            self.note_not_inspected(format!(
+                "archive holds more than the {max_extracted} files that may be extracted"
+            ));
+            true
+        } else if self.remaining_decompression_budget() == 0 {
+            self.note_not_inspected("archive exceeded the decompression budget");
+            true
+        } else {
+            false
+        }
+    }
+
     fn push_row(&mut self, row: MemberRow) {
         if self.rows.len() < MAX_SUMMARY_ROWS {
             self.rows.push(row);
@@ -240,7 +251,7 @@ fn record_extracted_member(
             sha256: String::new(),
             status: "skipped (max_extracted)".to_string(),
         });
-        state.unscanned.insert(UNSCANNED_COUNT);
+        state.limit_reached(params.max_extracted);
         return;
     }
 
@@ -274,7 +285,7 @@ fn record_extracted_member(
         out.add_extracted(name.clone(), data, description);
         "extracted".to_string()
     } else {
-        state.unscanned.insert(UNSCANNED_DEPTH);
+        state.note_not_inspected("archive nesting exceeds the depth limit");
         "inspected (max_depth)".to_string()
     };
 
@@ -300,6 +311,7 @@ fn extract_zip(
             state
                 .malformed_warnings
                 .push(format!("ZIP validation rejected archive: {reason}"));
+            state.note_not_inspected("the archive could not be opened");
             return;
         }
     };
@@ -314,11 +326,7 @@ fn extract_zip(
     let mut decrypt_attempts: usize = 0;
 
     for i in 0..count {
-        if state.extracted_count >= params.max_extracted {
-            state.unscanned.insert(UNSCANNED_COUNT);
-            break;
-        }
-        if state.bomb_detected || state.remaining_decompression_budget() == 0 {
+        if state.bomb_detected || state.limit_reached(params.max_extracted) {
             break;
         }
 
@@ -336,7 +344,6 @@ fn extract_zip(
                 state
                     .malformed_warnings
                     .push(format!("ZIP entry #{i} header could not be read"));
-                state.unscanned.insert(UNSCANNED_UNREADABLE);
                 continue;
             };
             let (name, invalid_name) = match raw.name() {
@@ -445,10 +452,7 @@ fn extract_zip(
                     Err(_) => continue,
                 }
             }
-            decrypted.or_else(|| {
-                state.unscanned.insert(UNSCANNED_LOCKED);
-                Some(Err("encrypted (password unknown)".to_string()))
-            })
+            decrypted.or_else(|| Some(Err("encrypted (password unknown)".to_string())))
         } else {
             match archive.by_index(i) {
                 Ok(mut file) => match read_bounded(&mut file, read_limit) {
@@ -456,19 +460,14 @@ fn extract_zip(
                         state.charge_decompressed(buf.len());
                         Some(Ok((buf, exceeded)))
                     }
-                    Err(e) => {
-                        state.unscanned.insert(UNSCANNED_UNREADABLE);
-                        Some(Err(format!("decompression error: {e}")))
-                    }
+                    Err(e) => Some(Err(format!("decompression error: {e}"))),
                 },
                 Err(e) => {
                     let msg = e.to_string();
                     if msg.to_ascii_lowercase().contains("password") {
                         state.encrypted_detected = true;
-                        state.unscanned.insert(UNSCANNED_LOCKED);
                         Some(Err("encrypted (password required)".to_string()))
                     } else {
-                        state.unscanned.insert(UNSCANNED_UNREADABLE);
                         Some(Err(format!("unsupported entry: {msg}")))
                     }
                 }
@@ -503,6 +502,7 @@ fn extract_zip(
                 }
             }
             Some(Err(err_status)) => {
+                state.note_not_inspected(format!("'{safe_name}' could not be read: {err_status}"));
                 state.push_row(MemberRow {
                     name: safe_name,
                     size: declared_size,
@@ -528,7 +528,6 @@ fn extract_tar(
 ) {
     let mut archive = tar::Archive::new(Cursor::new(data));
     let Ok(entries) = archive.entries() else {
-        state.unscanned.insert(UNSCANNED_UNREADABLE);
         return;
     };
     if state.container_format.is_empty() {
@@ -537,22 +536,20 @@ fn extract_tar(
     for (inspected, entry_res) in entries.enumerate() {
         if inspected >= MAX_INSPECTED_ENTRIES
             || state.bomb_detected
-            || state.extracted_count >= params.max_extracted
-            || state.remaining_decompression_budget() == 0
+            || state.limit_reached(params.max_extracted)
         {
             if inspected >= MAX_INSPECTED_ENTRIES {
                 state.malformed_warnings.push(format!(
                     "TAR archive exceeded inspection cap of {MAX_INSPECTED_ENTRIES} entries"
                 ));
             }
-            if state.extracted_count >= params.max_extracted {
-                state.unscanned.insert(UNSCANNED_COUNT);
-            }
             break;
         }
 
         let Ok(mut entry) = entry_res else {
-            state.unscanned.insert(UNSCANNED_UNREADABLE);
+            state.malformed_warnings.push(format!(
+                "TAR header #{inspected} is corrupt; later entries could not be read"
+            ));
             break;
         };
         let entry_type = entry.header().entry_type();
@@ -637,9 +634,43 @@ fn extract_tar(
                     sha256: String::new(),
                     status: format!("read error: {e}"),
                 });
-                state.unscanned.insert(UNSCANNED_UNREADABLE);
             }
         }
+    }
+}
+
+/// Unpack the files attached to an Outlook message or embedded in a legacy Office document.
+fn extract_ole2(
+    streams: Result<Vec<crate::Ole2Stream>, String>,
+    params: &ExtractParams,
+    state: &mut ExtractState,
+    out: &mut ResultBuilder,
+) {
+    let streams = match streams {
+        Ok(streams) => streams,
+        Err(reason) => {
+            state.note_not_inspected(reason);
+            return;
+        }
+    };
+    state.container_format = "OLE2".to_string();
+    for stream in streams {
+        // `3701` holds the content of an Outlook attachment. Other streams are parts of the document
+        // itself, unless their content is recognisably a file.
+        let is_attachment = stream.path.contains("__substg1.0_3701");
+        let file_type = identify_bytes_with_name(&stream.bytes, None).file_type;
+        let is_file = ["executable/", "archive/", "document/", "code/html"]
+            .iter()
+            .any(|kind| file_type.starts_with(kind));
+        if !is_attachment && !is_file {
+            continue;
+        }
+        if state.limit_reached(params.max_extracted) {
+            break;
+        }
+        let (name, _) = sanitize_member_name(&stream.path);
+        let description = format!("Embedded in {}", params.file_name);
+        record_extracted_member(state, out, params, name, stream.bytes, description);
     }
 }
 
@@ -651,7 +682,7 @@ fn extract_email(
     out: &mut ResultBuilder,
 ) {
     let Ok(parts) = extract_mime_parts(data) else {
-        state.unscanned.insert(UNSCANNED_EMAIL);
+        state.note_not_inspected("an email could not be decoded");
         return;
     };
     state.container_format = "EMAIL".to_string();
@@ -660,8 +691,7 @@ fn extract_email(
         if part.kind == MimePartKind::Message || part.bytes.is_empty() {
             continue;
         }
-        if state.extracted_count >= params.max_extracted {
-            state.unscanned.insert(UNSCANNED_COUNT);
+        if state.limit_reached(params.max_extracted) {
             break;
         }
         let description = format!("Extracted from email ({})", params.file_name);
@@ -672,27 +702,196 @@ fn extract_email(
     }
 }
 
-fn extract_gzip(
+/// Compressed single-stream formats. Each may hold several members one after another.
+#[derive(Clone, Copy)]
+enum StreamFormat {
+    Gzip,
+    Bzip2,
+    Xz,
+    Zstd,
+}
+
+impl StreamFormat {
+    fn detect(data: &[u8]) -> Option<Self> {
+        if data.starts_with(&[0x1F, 0x8B]) {
+            Some(Self::Gzip)
+        } else if data.starts_with(b"BZh") {
+            Some(Self::Bzip2)
+        } else if data.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) {
+            Some(Self::Xz)
+        } else if data.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+            Some(Self::Zstd)
+        } else {
+            None
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Gzip => "GZIP",
+            Self::Bzip2 => "BZIP2",
+            Self::Xz => "XZ",
+            Self::Zstd => "ZSTD",
+        }
+    }
+
+    fn suffixes(self) -> &'static [&'static str] {
+        match self {
+            Self::Gzip => &[".gz", ".gzip"],
+            Self::Bzip2 => &[".bz2"],
+            Self::Xz => &[".xz"],
+            Self::Zstd => &[".zst"],
+        }
+    }
+
+    /// The name a file has once unpacked: `report.csv.gz` becomes `report.csv`.
+    fn inner_name(self, name: &str) -> String {
+        self.suffixes()
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+            .filter(|inner| !inner.is_empty())
+            .map_or_else(|| format!("{name}.unpacked"), str::to_string)
+    }
+
+    /// Returns at most `max_bytes`, and whether there was more.
+    fn decompress(self, data: &[u8], max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)> {
+        let src = Cursor::new(data);
+        match self {
+            Self::Gzip => read_bounded(MultiGzDecoder::new(src), max_bytes),
+            Self::Bzip2 => read_bounded(bzip2::read::MultiBzDecoder::new(src), max_bytes),
+            Self::Xz => read_bounded(
+                lzma_rust2::XzReader::new_mem_limit(src, true, 128 * 1024),
+                max_bytes,
+            ),
+            Self::Zstd => read_bounded(zstd::stream::read::Decoder::new(src)?, max_bytes),
+        }
+    }
+}
+
+fn extract_7z(
     data: &[u8],
     params: &ExtractParams,
     state: &mut ExtractState,
     out: &mut ResultBuilder,
 ) {
-    let decoder = GzDecoder::new(Cursor::new(data));
-    let compressed_len = data.len().max(1);
-    let Ok((decompressed, exceeded)) = read_bounded(decoder, MAX_MEMBER_SIZE) else {
-        state.unscanned.insert(UNSCANNED_UNREADABLE);
+    use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Password};
+    const MEM_LIMIT_KIB: usize = 128 * 1024;
+    state.container_format = "7Z".to_string();
+    let candidates = std::iter::once(Password::empty()).chain(
+        params
+            .passwords
+            .iter()
+            .filter(|p| !p.is_empty())
+            .take(8)
+            .map(|p| Password::from(p.as_str())),
+    );
+    let mut last_error = String::new();
+    for password in candidates {
+        let archive =
+            match Archive::read_with_memory_limit(&mut Cursor::new(data), &password, MEM_LIMIT_KIB)
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    last_error = e.to_string();
+                    continue;
+                }
+            };
+        let mut members: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut stopped = false;
+        let mut failed = None;
+        let mut cursor = Cursor::new(data);
+        for block in 0..archive.blocks.len() {
+            let result = BlockDecoder::new_with_memory_limit(
+                1,
+                MEM_LIMIT_KIB,
+                block,
+                &archive,
+                &password,
+                &mut cursor,
+            )
+            .for_each_entries(&mut |entry: &ArchiveEntry, r: &mut dyn Read| {
+                if entry.is_directory {
+                    return Ok(true);
+                }
+                let budget = state.remaining_decompression_budget().min(MAX_MEMBER_SIZE);
+                if members.len() >= params.max_extracted || budget == 0 {
+                    stopped = true;
+                    return Ok(false);
+                }
+                let (bytes, exceeded) = read_bounded(r, budget)?;
+                state.charge_decompressed(bytes.len());
+                if exceeded {
+                    state.bomb_detected = true;
+                    state.bomb_details.push(format!(
+                        "{}: 7z member expanded past {budget} bytes",
+                        entry.name
+                    ));
+                    return Ok(false);
+                }
+                members.push((entry.name.clone(), bytes));
+                Ok(true)
+            });
+            match result {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    failed = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(e) = failed {
+            last_error = e;
+            continue;
+        }
+        if stopped {
+            state.note_not_inspected(format!(
+                "7z archive holds more than the {} files that may be extracted",
+                params.max_extracted
+            ));
+        }
+        for (raw_name, bytes) in members {
+            let (safe_name, _) = sanitize_member_name(&raw_name);
+            let desc = format!("Extracted from 7z archive ({})", params.file_name);
+            record_extracted_member(state, out, params, safe_name, bytes, desc);
+        }
         return;
+    }
+    if last_error.to_ascii_lowercase().contains("password") {
+        state.encrypted_detected = true;
+    }
+    state.note_not_inspected(format!("7z archive could not be read: {last_error}"));
+}
+
+fn extract_stream(
+    format: StreamFormat,
+    data: &[u8],
+    params: &ExtractParams,
+    state: &mut ExtractState,
+    out: &mut ResultBuilder,
+) {
+    let compressed_len = data.len().max(1);
+    let label = format.label();
+    let (decompressed, exceeded) = match format.decompress(data, MAX_MEMBER_SIZE) {
+        Ok(v) => v,
+        Err(e) => {
+            state.container_format = label.to_string();
+            state
+                .malformed_warnings
+                .push(format!("{label} stream is corrupt: {e}"));
+            state.note_not_inspected(format!("the {label} file could not be unpacked"));
+            return;
+        }
     };
     state.charge_decompressed(decompressed.len());
 
     let ratio = decompressed.len() as f64 / compressed_len as f64;
     if exceeded || (decompressed.len() >= BOMB_MIN_EXPANDED_BYTES && ratio > MAX_COMPRESSION_RATIO)
     {
-        state.container_format = "GZIP".to_string();
+        state.container_format = label.to_string();
         state.bomb_detected = true;
         state.bomb_details.push(format!(
-            "{}: GZIP expanded to >= {} bytes ({ratio:.1}x ratio)",
+            "{}: {label} expanded to >= {} bytes ({ratio:.1}x ratio)",
             params.file_name,
             decompressed.len()
         ));
@@ -701,28 +900,115 @@ fn extract_gzip(
             size: decompressed.len(),
             file_type: "unknown".to_string(),
             sha256: String::new(),
-            status: "blocked (gzip bomb)".to_string(),
+            status: format!("blocked ({} bomb)", label.to_ascii_lowercase()),
         });
         return;
     }
 
     if is_tar_buffer(&decompressed) {
-        state.container_format = "TAR.GZ".to_string();
+        state.container_format = if label == "GZIP" {
+            "TAR.GZ".to_string()
+        } else {
+            format!("TAR.{label}")
+        };
         extract_tar(&decompressed, params, state, out);
         return;
     }
 
-    state.container_format = "GZIP".to_string();
-    let base_name = params
-        .file_name
-        .strip_suffix(".gz")
-        .or_else(|| params.file_name.strip_suffix(".gzip"))
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{}.unpacked", params.file_name));
+    state.container_format = label.to_string();
+    let base_name = format.inner_name(&params.file_name);
 
-    let desc = format!("Decompressed from GZIP stream ({})", params.file_name);
+    let desc = format!("Decompressed from {label} stream ({})", params.file_name);
     record_extracted_member(state, out, params, base_name, decompressed, desc);
+}
+
+/// The files inside a compressed file, or why they cannot be read.
+pub type Unpacked = Result<Vec<(String, Vec<u8>)>, String>;
+
+/// Open a gzip, bzip2, xz, Zstandard, 7z or tar file, unpacking at most `max_bytes`.
+///
+/// Returns `None` for anything else, including ZIP and email, which callers handle themselves. RAR
+/// and CAB are recognised but always fail, because nothing here can open them.
+pub fn unpack_compressed(data: &[u8], name: &str, max_bytes: usize) -> Option<Unpacked> {
+    if let Some(format) = StreamFormat::detect(data) {
+        return Some(match format.decompress(data, max_bytes) {
+            Ok((_, true)) => Err(format!("it unpacks to more than {max_bytes} bytes")),
+            Ok((bytes, false)) => Ok(vec![(format.inner_name(name), bytes)]),
+            Err(err) => Err(format!("the {} data is damaged: {err}", format.label())),
+        });
+    }
+    if data.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        return Some(unpack_7z(data, max_bytes));
+    }
+    if data.starts_with(b"Rar!\x1A\x07") || data.starts_with(b"MSCF\0\0\0\0") {
+        return Some(Err("RAR and CAB archives cannot be opened".to_string()));
+    }
+    is_tar_buffer(data).then(|| unpack_tar(data, max_bytes))
+}
+
+fn unpack_7z(data: &[u8], max_bytes: usize) -> Unpacked {
+    use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Password};
+    const MEM_LIMIT_KIB: usize = 128 * 1024;
+    let password = Password::empty();
+    let describe = |err: sevenz_rust2::Error| format!("the 7z data could not be read: {err}");
+    let archive = Archive::read_with_memory_limit(&mut Cursor::new(data), &password, MEM_LIMIT_KIB)
+        .map_err(describe)?;
+    if archive.files.len() > MAX_INSPECTED_ENTRIES {
+        return Err(format!("it holds more than {MAX_INSPECTED_ENTRIES} files"));
+    }
+    // Folders and empty files are not part of any block, but their names still leave with the file.
+    let mut files: Vec<(String, Vec<u8>)> = archive
+        .files
+        .iter()
+        .filter(|entry| !entry.has_stream)
+        .map(|entry| (entry.name.clone(), Vec::new()))
+        .collect();
+    let mut remaining = max_bytes;
+    let mut too_big = false;
+    let mut cursor = Cursor::new(data);
+    for block in 0..archive.blocks.len() {
+        BlockDecoder::new_with_memory_limit(
+            1,
+            MEM_LIMIT_KIB,
+            block,
+            &archive,
+            &password,
+            &mut cursor,
+        )
+        .for_each_entries(&mut |entry: &ArchiveEntry, reader: &mut dyn Read| {
+            let (bytes, exceeded) = read_bounded(reader, remaining)?;
+            too_big |= exceeded;
+            remaining -= bytes.len();
+            files.push((entry.name.clone(), bytes));
+            Ok(!too_big)
+        })
+        .map_err(describe)?;
+        if too_big {
+            return Err(format!("it unpacks to more than {max_bytes} bytes"));
+        }
+    }
+    Ok(files)
+}
+
+fn unpack_tar(data: &[u8], max_bytes: usize) -> Unpacked {
+    let describe = |err: std::io::Error| format!("the tar data could not be read: {err}");
+    let mut archive = tar::Archive::new(Cursor::new(data));
+    let mut files = Vec::new();
+    let mut remaining = max_bytes;
+    for entry in archive.entries().map_err(describe)? {
+        let entry = entry.map_err(describe)?;
+        if files.len() >= MAX_INSPECTED_ENTRIES {
+            return Err(format!("it holds more than {MAX_INSPECTED_ENTRIES} files"));
+        }
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let (bytes, exceeded) = read_bounded(entry, remaining).map_err(describe)?;
+        if exceeded {
+            return Err(format!("it unpacks to more than {max_bytes} bytes"));
+        }
+        remaining -= bytes.len();
+        files.push((name, bytes));
+    }
+    Ok(files)
 }
 
 fn b64_payload_re() -> &'static Regex {
@@ -885,7 +1171,7 @@ impl GantryService for ExtractService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Unpacks ZIP (including password-protected malware archives), GZIP, TAR, TAR.GZ containers and emails, and decodes embedded Base64/PE payloads in scripts.",
+            "Unpacks ZIP (including password-protected malware archives), 7z, GZIP, BZIP2, XZ, ZSTD and TAR containers and emails, and decodes embedded Base64/PE payloads in scripts.",
             "Extraction",
             ServiceStage::Extract,
             "archive/.*|document/.*|code/.*|text/.*",
@@ -971,15 +1257,24 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
     let ftype = params.file_type.as_str();
     let mut state = ExtractState::default();
     let mut out = ResultBuilder::new();
+    if !params.can_extract_more && StreamFormat::detect(data).is_some() {
+        state.note_not_inspected("archive nesting exceeds the depth limit");
+    }
 
     if crate::cdr::looks_like_zip(data)
         || matches!(ftype, "archive/zip" | "archive/apk" | "archive/jar")
     {
         extract_zip(data, params, &mut state, &mut out);
-    } else if data.starts_with(&[0x1F, 0x8B]) || ftype == "archive/gzip" {
-        extract_gzip(data, params, &mut state, &mut out);
+    } else if let Some(format) = StreamFormat::detect(data) {
+        extract_stream(format, data, params, &mut state, &mut out);
+    } else if data.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        extract_7z(data, params, &mut state, &mut out);
+    } else if data.starts_with(b"Rar!\x1A\x07") || data.starts_with(b"MSCF\0\0\0\0") {
+        state.note_not_inspected("RAR and CAB archives cannot be unpacked for scanning");
     } else if is_tar_buffer(data) || ftype == "archive/tar" {
         extract_tar(data, params, &mut state, &mut out);
+    } else if let Some(streams) = crate::read_ole2(data, MAX_TOTAL_EXTRACTED) {
+        extract_ole2(streams, params, &mut state, &mut out);
     } else if crate::cdr::looks_like_eml(data)
         || params.file_name.to_ascii_lowercase().ends_with(".eml")
     {
@@ -998,11 +1293,12 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
             );
         }
     } else if ftype.starts_with("archive/") {
-        state.unscanned.insert(UNSCANNED_FORMAT);
+        state.note_not_inspected("this archive format cannot be opened");
     }
 
-    if !state.unscanned.is_empty() {
-        out.add_temp_data(UNSCANNED_CONTENTS_KEY, serde_json::json!(state.unscanned));
+    if let Some(ref reason) = state.not_inspected {
+        // The dispatcher turns this into a scan error, so the file is not treated as fully scanned.
+        out.add_temp_data(crate::SCAN_INCOMPLETE_KEY, serde_json::json!(reason));
     }
 
     if state.rows.is_empty()
@@ -1063,7 +1359,8 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
         let msg = match &state.password_used {
             Some(pwd) => {
                 out.add_temp_data("last_archive_password", serde_json::json!(pwd));
-                format!("Archive was password-protected and unlocked with password '{pwd}'.")
+                "Archive was password-protected and unlocked with a supplied or common password."
+                    .to_string()
             }
             None => {
                 "Archive is encrypted and could not be unlocked with known passwords.".to_string()

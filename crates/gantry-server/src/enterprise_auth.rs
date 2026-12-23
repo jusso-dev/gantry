@@ -679,6 +679,66 @@ pub struct OidcJwk {
     pub y: Option<String>,
 }
 
+/// Validate a password/passphrase against Australian ISM-0421 complexity rules:
+/// - Passphrase >= 14 characters (any printable characters), OR
+/// - Password >= 10 characters containing at least 3 of 4 character classes
+///   (lowercase, uppercase, ASCII digit, symbol).
+pub fn validate_ism_passphrase(password: &str) -> std::result::Result<(), String> {
+    let char_count = password.chars().count();
+    if char_count >= 14 {
+        return Ok(());
+    }
+    if char_count < 10 {
+        return Err(
+            "ISM-0421 password policy requires either a passphrase of at least 14 characters or a password of at least 10 characters with 3 of 4 character classes (uppercase, lowercase, digit, symbol)"
+                .to_string(),
+        );
+    }
+    let has_lower = password.chars().any(|c| c.is_ascii_lowercase());
+    let has_upper = password.chars().any(|c| c.is_ascii_uppercase());
+    let has_digit = password.chars().any(|c| c.is_ascii_digit());
+    let has_symbol = password
+        .chars()
+        .any(|c| !c.is_ascii_alphanumeric() && !c.is_control());
+    let classes = [has_lower, has_upper, has_digit, has_symbol]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+    if classes < 3 {
+        return Err(
+            "ISM-0421 password policy requires passwords shorter than 14 characters to include at least 3 of 4 character classes (uppercase, lowercase, digit, symbol)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Returns `true` when `GANTRY_ISM_PASSWORD_POLICY` is enabled.
+pub fn ism_password_policy_enabled() -> bool {
+    std::env::var("GANTRY_ISM_PASSWORD_POLICY")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Returns `true` when org-wide MFA enforcement (`GANTRY_REQUIRE_MFA`) is enabled.
+pub fn org_require_mfa_enabled() -> bool {
+    std::env::var("GANTRY_REQUIRE_MFA")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Token endpoint response from an OIDC provider (`authorization_code` grant).
 #[derive(Debug, Clone, Deserialize)]
 pub struct OidcTokenResponse {
@@ -874,8 +934,8 @@ pub async fn fetch_oidc_jwks(
         bail!("OIDC JWKS endpoint returned HTTP {}", resp.status());
     }
     let body = read_capped_bytes(resp, 1024 * 1024, "OIDC JWKS document").await?;
-    let jwks: OidcJwkSet =
-        serde_json::from_slice(&body).map_err(|e| anyhow::anyhow!("Invalid OIDC JWKS JSON: {e}"))?;
+    let jwks: OidcJwkSet = serde_json::from_slice(&body)
+        .map_err(|e| anyhow::anyhow!("Invalid OIDC JWKS JSON: {e}"))?;
     if jwks.keys.is_empty() {
         bail!("OIDC JWKS contains no keys");
     }
@@ -991,7 +1051,11 @@ fn normalize_issuer(iss: &str) -> String {
 
 /// Replace ONLY the first path segment matching `placeholder` (`{tenantid}`, `common`, `organizations`)
 /// inside an issuer URL.
-fn substitute_first_tenant_segment(issuer: &str, placeholder: &str, tenant_id: &str) -> Option<String> {
+fn substitute_first_tenant_segment(
+    issuer: &str,
+    placeholder: &str,
+    tenant_id: &str,
+) -> Option<String> {
     let scheme_end = issuer.find("://")?;
     let after_scheme = &issuer[scheme_end + 3..];
     let path_start = after_scheme.find('/')?;
@@ -1021,9 +1085,7 @@ pub fn verify_discovered_issuer(configured_issuer: &str, discovered_issuer: &str
             }
         }
     }
-    bail!(
-        "OIDC discovery issuer '{disc}' does not match configured issuer_url '{cfg}'"
-    );
+    bail!("OIDC discovery issuer '{disc}' does not match configured issuer_url '{cfg}'");
 }
 
 fn issuer_matches(
@@ -1055,7 +1117,8 @@ fn issuer_matches(
                 .any(|allowed| allowed.trim().eq_ignore_ascii_case(tid_clean))
         {
             for placeholder in ["{tenantid}", "common", "organizations"] {
-                if let Some(expanded) = substitute_first_tenant_segment(&exp, placeholder, tid_clean)
+                if let Some(expanded) =
+                    substitute_first_tenant_segment(&exp, placeholder, tid_clean)
                 {
                     if expanded == got {
                         return true;
@@ -1204,9 +1267,7 @@ pub fn verify_oidc_id_token(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("OIDC ID token missing 'iss' claim"))?;
     if !issuer_matches(expected_issuer, token_iss, &claims, allowed_tenant_ids) {
-        bail!(
-            "OIDC ID token issuer mismatch: expected '{expected_issuer}', got '{token_iss}'"
-        );
+        bail!("OIDC ID token issuer mismatch: expected '{expected_issuer}', got '{token_iss}'");
     }
 
     // 2. Audience + Authorized Party (OIDC Core §3.1.3.7)
@@ -1270,7 +1331,10 @@ pub fn verify_oidc_id_token(
         .unwrap_or(&sub);
     let mut username = sanitize_oidc_username(raw_username);
     if username.is_empty() {
-        username = format!("oidc_{}", &hex::encode(Sha256::digest(sub.as_bytes()))[..16]);
+        username = format!(
+            "oidc_{}",
+            &hex::encode(Sha256::digest(sub.as_bytes()))[..16]
+        );
     }
 
     let display_name = claims

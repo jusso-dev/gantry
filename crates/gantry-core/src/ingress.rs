@@ -113,6 +113,22 @@ pub struct StrelkaScanSummary {
     /// The file scored as malicious on findings the caller is not cleared to see.
     #[serde(skip)]
     pub withheld_detection: bool,
+    /// Stages that errored, timed out or skipped content. When this is not empty, `score` covers
+    /// only part of the file and must never be read as a clean verdict.
+    #[serde(default)]
+    pub failed_services: Vec<String>,
+}
+
+impl StrelkaScanSummary {
+    /// Reason to hold the file when the scan did not cover all of it.
+    pub fn incomplete_reason(&self) -> Option<String> {
+        (!self.failed_services.is_empty()).then(|| {
+            format!(
+                "Malware scan incomplete ({} failed); held fail-closed for manual review",
+                self.failed_services.join(", ")
+            )
+        })
+    }
 }
 
 /// Target Strelka-inspired flat JSON scan event returned by `GantryEngine::scan_ingress`.
@@ -242,6 +258,7 @@ impl GantryEngine {
         let timeout = Duration::from_secs(opts.timeout_secs.max(1));
         let alert_threshold = self.config().alert_threshold;
 
+        let mut failed_set: BTreeSet<String> = BTreeSet::new();
         let (completed, results_map, errors, edges, submission_id, alert_created) = match opts
             .persist
         {
@@ -329,6 +346,7 @@ impl GantryEngine {
                     (None, false)
                 };
 
+                failed_set.extend(ephemeral.errors.values().map(|e| e.service_name.clone()));
                 (
                     ephemeral.submission,
                     ephemeral.results,
@@ -365,9 +383,20 @@ impl GantryEngine {
                 let edges = self.db().get_submission_tree_edges(&completed.sid)?;
                 let has_alert = self.db().get_alert(&completed.sid)?.is_some();
                 let sid_opt = Some(completed.sid.clone());
+                for key in &completed.errors {
+                    let name = self.db().get_error(key)?.map(|e| e.service_name);
+                    failed_set.insert(name.unwrap_or_else(|| "Dispatcher".to_string()));
+                }
                 (completed, results_map, errors, edges, sid_opt, has_alert)
             }
         };
+
+        if completed.state != SubmissionState::Completed || completed.error_count > 0 {
+            // Never lose the failure even when its error record cannot be named.
+            if failed_set.is_empty() {
+                failed_set.insert("Dispatcher".to_string());
+            }
+        }
 
         // Aggregate per-service results, heuristics, signatures, ATT&CK IDs, and tags,
         // enforcing BOTH caller clearance (`is_accessible`) AND document-to-document lattice
@@ -451,6 +480,7 @@ impl GantryEngine {
                 engines,
                 incomplete_reasons,
                 withheld_detection,
+                failed_services: failed_set.into_iter().collect(),
             },
             submission_id,
             alert_created,

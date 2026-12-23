@@ -30,9 +30,11 @@ Environment variable equivalents:
 
 ### Supported ICAP Services & Response Semantics
 
+The service path in the URI (`/respmod`, `/reqmod`) is not used by Gantry: only the ICAP method and the optional `?policy=` parameter matter. The paths below are conventions that most clients expect.
+
 | URI | Method | Behaviour |
 | --- | --- | --- |
-| `icap://<host>:1344/respmod` (or `?policy=strict`) | `RESPMOD` | Inspects & CDR-rebuilds response file bodies. Returns `204 No Content` (when `Allow: 204` is sent and file is unmodified clean), `200 OK` with updated `Content-Length` and the **sanitised file bytes** when rebuilt, or `200 OK` with `X-Infection-Found` + encapsulated `HTTP/1.1 403 Forbidden` JSON report when blocked by policy. |
+| `icap://<host>:1344/respmod` (or `?policy=strict`) | `RESPMOD` | Inspects & CDR-rebuilds response file bodies. Returns `204 No Modifications Needed` (when `Allow: 204` is sent and file is unmodified clean), `200 OK` with updated `Content-Length` and the **sanitised file bytes** when rebuilt, or `200 OK` with `X-Infection-Found` + encapsulated `HTTP/1.1 403 Forbidden` JSON report when blocked by policy. |
 | `icap://<host>:1344/reqmod` (or `?policy=strict`) | `REQMOD` | Strips `Range` / `If-Range` headers (prevents byte-range evasion), inspects & CDR-rebuilds uploaded bodies and `multipart/form-data` file parts. |
 | `icap://<host>:1344/respmod` | `OPTIONS` | Advertises `Methods: RESPMOD, REQMOD`, `Allow: 204`, `Preview: 0`, `ISTag`, and `Max-Connections: 100`. |
 
@@ -55,13 +57,13 @@ gantry \
 - **Your proxy must inspect HTTPS.** Uploads it cannot decrypt never reach Gantry.
 
 **Hardening guarantees:**
-- HTTP `206 Partial Content` / `Content-Range` responses in `RESPMOD` fail closed (`403 Forbidden`) to prevent fragmenting malicious payloads across range requests.
+- HTTP `206 Partial Content` / `Content-Range` responses in `RESPMOD` fail closed (ICAP `200 OK` carrying an encapsulated HTTP `403 Forbidden`) to prevent fragmenting malicious payloads across range requests.
 - Untrusted document reconstruction executes inside Gantry's isolated `--cdr-worker` sandbox (`GANTRY_CDR_SANDBOX=true`).
 - Files are malware-scanned with Gantry's local engines (hash lists, YARA, and ClamAV or Defender if configured) as well as rebuilt. Known malware is always blocked. A file that only looks suspicious is delivered if its rebuilt copy scans clean.
 - If a configured engine is down or a file cannot be fully inspected, the file is blocked. Alert on `scan_incomplete_count`, or `gantry_icap_scan_blocks_total{cause="scan_incomplete"}` in Prometheus: a rising count usually means antivirus is unavailable.
 - To skip scanning because another product already does it, set `sys.icap_malware_scan` to `false` on a custom CDR policy and select it with `?policy=`. Files are still rebuilt.
 - Scanned files carry `X-Gantry-Scan-Engines`, naming the engines that cleared them. Log it at the proxy as evidence.
-- Every response emits `X-Gantry-CDR-Outcome` (`clean`, `sanitised`, `disallowed`), `X-Gantry-CDR-Policy`, `X-Applied-Policy`, and `X-Gantry-Result-Code`.
+- Every `RESPMOD`/`REQMOD` result emits `X-Gantry-CDR-Outcome` (`clean`, `sanitised`, `disallowed`), `X-Gantry-CDR-Policy`, `X-Applied-Policy`, and `X-Gantry-Result-Code`. `OPTIONS` replies and ICAP error replies (`400`/`404`/`405`/`408`/`500`/`503`) carry none of these headers.
 
 ---
 
@@ -152,7 +154,7 @@ Pages still lose the scripts written inside them, so sites that depend on those 
 
 ## 5. Verification
 
-Probe a running ICAP/ICAPS instance with `curl` or `openssl s_client`:
+Probe a running ICAPS instance with `openssl s_client` (or plaintext ICAP with `nc`):
 
 ```bash
 # ICAPS TLS OPTIONS probe
@@ -160,4 +162,4 @@ printf 'OPTIONS icaps://127.0.0.1:11344/respmod ICAP/1.0\r\nHost: 127.0.0.1:1134
   | openssl s_client -connect 127.0.0.1:11344 -quiet
 ```
 
-Check live metrics (`requests_total`, `clean_count`, `sanitised_count`, `disallowed_count`, `malware_blocked_count`, `scan_incomplete_count`, `upload_blocked_count`, `errors_count`) via `GET /api/v4/system/icap/` or Prometheus `/metrics`.
+Check live metrics (`requests_total`, `clean_count`, `sanitised_count`, `disallowed_count`, `malware_blocked_count`, `scan_incomplete_count`, `upload_blocked_count`, `errors_count`) via `GET /api/v4/system/icap/` or Prometheus `/metrics` (admin-only unless `GANTRY_METRICS_PUBLIC=true`).

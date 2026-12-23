@@ -52,10 +52,10 @@ test.describe('Gantry E2E Workbench', () => {
     await toggle.click();
     await expect(page.locator('html')).not.toHaveClass(/dark/);
 
-    // Verify all 16 pure-Rust services render cleanly on desktop & mobile
+    // Verify all 18 built-in services render cleanly on desktop & mobile
     await page.goto('/manage/services');
     await expect(page.getByRole('heading', { name: 'Analysis services' })).toBeVisible();
-    await expect(page.getByText('16 / 16 enabled')).toBeVisible();
+    await expect(page.getByText('18 / 18 enabled')).toBeVisible();
     await expect(page.locator('table').getByText('CdrSanitizer').first()).toBeVisible();
     await expect(page.locator('table').getByText('ProactiveDlp').first()).toBeVisible();
     await expect(page.locator('table').getByText('VulnSbom').first()).toBeVisible();

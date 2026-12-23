@@ -1,7 +1,7 @@
 # Gantry Threat Model
 
 > **Living document** — Keep this file current on every PR that changes authentication, RBAC, classification enforcement, CDR parsers/rebuilders, file storage, external connectors, ICAP/REST/MCP/WebSocket endpoints, or deployment defaults.
-> Designed for both human design review and automated code-audit tools (such as Cloudflare's `security-audit-skill`). For the exhaustive STRIDE audit ledger and historical remediation evidence, see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+> Designed for both human design review and automated code-audit tools (such as Cloudflare's `security-audit-skill`). For the exhaustive STRIDE audit ledger and historical remediation evidence, see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md). For machine-checked Verus formal proofs and CI trust-gate attestations, see [docs/ASSURANCE.md](docs/ASSURANCE.md).
 
 ---
 
@@ -129,7 +129,7 @@ flowchart LR
 | **Spoofing** | Argon2id + constant-time login equalization, login rate limit, SHA-256 hashed sessions & `api_keys`, `WorkerAuth` | `api_e2e::auth_login_cookie_apikey_rbac_and_no_auth_flow`, `security_threat_model_regressions` |
 | **Tampering** | Parameterized SQLite queries, fail-closed CDR rebuilders, immutable `audit_log`, `current_password` verification | `cdr_idempotency`, `security_hardening`, `enterprise_hardening_observability_cart_encrypted_zip_and_cdr_sandbox_e2e` |
 | **Repudiation** | Append-only `audit_log` on login/logout/user/API-key/policy/sink/TLP:RED file actions + structured JSON logs | `GET /api/v4/system/audit/`, `gantry-store` unit tests |
-| **Information Disclosure** | TLP 2.0 SQL `access_lvl` + per-section redaction, `TLP:RED` egress block, secret redaction in sink/user APIs, admin-gated `/metrics` & `/sinks` | `classification_enforcement_*`, `security_threat_model_regressions` |
+| **Information Disclosure** | TLP 2.0 / AU PSPF classification lattice (`gantry-markings`), SQL `access_lvl` + per-section redaction, `TLP:RED` egress block, secret redaction in sink/user APIs, admin-gated `/metrics` & `/sinks` | Verus formal proofs & trust gate (`.github/pdd-kit/trust-gate.mjs`, `crates/gantry-markings/src/engine.rs`), `classification_enforcement_*`, `security_threat_model_regressions` |
 | **Denial of Service** | `gantry --cdr-worker` rlimit sandbox, `SysPolicyLimits`, Lucene depth cap, YARA regex/hex budgets, bounded per-sink `mpsc` queues | `security_hardening`, `sinks_and_ingress`, `api_e2e` |
 | **Elevation of Privilege** | `AdminUser` + `E` ACL enforcement, `<AdminRoute>` UI guards, non-root container (`uid 10001`, `cap_drop: ALL`, `no-new-privileges`) | `api_e2e`, `Dockerfile`, `docker-compose.yml` |
 

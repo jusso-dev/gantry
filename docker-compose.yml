@@ -16,8 +16,9 @@ services:
     environment:
       GANTRY_BIND: "0.0.0.0:8080"
       GANTRY_DATA_DIR: "/data"
-      # Change this before exposing Gantry beyond localhost
-      GANTRY_ADMIN_PASSWORD: "${GANTRY_ADMIN_PASSWORD:-gantry-admin}"
+      # Required: the container binds 0.0.0.0, so the server refuses to seed the admin account
+      # on a fresh volume without a strong password (the factory default is rejected).
+      GANTRY_ADMIN_PASSWORD: "${GANTRY_ADMIN_PASSWORD:?set a strong admin password in GANTRY_ADMIN_PASSWORD}"
       # Set to "true" for passwordless single-analyst local lab mode
       GANTRY_NO_AUTH: "${GANTRY_NO_AUTH:-false}"
       # Optional shared secret for external workers (/api/v1/service/*)
@@ -31,14 +32,14 @@ services:
       # Set to "true" to expose Prometheus /metrics without admin auth (internal scrape networks only)
       GANTRY_METRICS_PUBLIC: "${GANTRY_METRICS_PUBLIC:-false}"
       RUST_LOG: "${RUST_LOG:-info,gantry=info}"
+    # The image runs as UID 65532. A volume created by an older image (UID 10001) needs one
+    # ownership change first:
+    #   docker run --rm -v gantry_gantry_data:/data alpine chown -R 65532:65532 /data
     volumes:
       - gantry_data:/data
     healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -fsS http://127.0.0.1:8080/readyz >/dev/null || exit 1",
-        ]
+      # The runtime image has no shell utilities such as curl; use the binary's built-in probe.
+      test: ["CMD", "/usr/local/bin/gantry", "--healthcheck", "http://127.0.0.1:8080/readyz"]
       interval: 30s
       timeout: 5s
       start_period: 10s

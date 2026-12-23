@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
+use axum::http::{header::COOKIE, HeaderMap};
 use axum::Json;
 use chrono::Utc;
 use gantry_models::{User, UserSettings};
@@ -8,13 +9,15 @@ use gantry_store::{hash_password, verify_password, StoreError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{AdminUser, CallerAuth};
+use crate::auth::{extract_session_cookie, AdminUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
 const MAX_USERNAME_BYTES: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 1024;
+
+static ADMIN_CHANGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn clamp_user_settings(mut settings: UserSettings) -> UserSettings {
     settings.ttl = settings.ttl.clamp(1, 365);
@@ -86,6 +89,10 @@ pub struct SaveUserRequest {
     pub groups: Option<Vec<String>>,
     #[serde(default)]
     pub settings: Option<UserSettings>,
+    /// When `true`, the request only creates a new account and fails with 409 Conflict if the
+    /// username already exists (the console's "Create user" form sets this).
+    #[serde(default)]
+    pub create_only: bool,
 }
 
 /// `POST /api/v4/user/{username}`
@@ -93,6 +100,7 @@ pub async fn save_user(
     State(state): State<AppState>,
     caller: CallerAuth,
     Path(username): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<SaveUserRequest>,
 ) -> ApiResult<ApiJson<Value>> {
     let uname = username.trim();
@@ -133,6 +141,9 @@ pub async fn save_user(
             "Account is no longer active".to_string(),
         ));
     }
+    if existing.is_some() && req.create_only {
+        return Err(ApiError::Conflict(format!("User '{uname}' already exists")));
+    }
 
     if let Some(existing_snapshot) = existing {
         // --- Existing user update (atomic transaction after Argon2id work) ---
@@ -140,6 +151,11 @@ pub async fn save_user(
         let mut expected_prev_password_hash: Option<String> = None;
 
         if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty()) {
+            if state.ism_password_policy {
+                if let Err(msg) = crate::enterprise_auth::validate_ism_passphrase(pw) {
+                    return Err(ApiError::BadRequest(msg));
+                }
+            }
             // Self-service password changes by non-admins (or whenever `current_password` is
             // supplied) must prove knowledge of the existing password before rotation.
             let require_current = !is_admin || req.current_password.is_some();
@@ -234,6 +250,25 @@ pub async fn save_user(
         let mut revoked_shares_and_workflows = false;
         let mut race_abort_reason: Option<&'static str> = None;
 
+        // Serialise changes that can remove an administrator, so two of them cannot each see the
+        // other as the one that remains.
+        let _admin_guard = ADMIN_CHANGE_LOCK.lock().await;
+        if req_is_admin == Some(false) || req_is_active == Some(false) {
+            let users = state.db().list_users()?;
+            let is_active_admin = |u: &User| u.is_admin && u.is_active;
+            let target_is_admin = users
+                .iter()
+                .any(|u| u.username == uname && is_active_admin(u));
+            let another_remains = users
+                .iter()
+                .any(|u| u.username != uname && is_active_admin(u));
+            if target_is_admin && !another_remains {
+                return Err(ApiError::Conflict(
+                    "This is the only active administrator; promote another user first".to_string(),
+                ));
+            }
+        }
+
         let updated_opt = state
             .db()
             .update_existing_user_atomic(uname, |u| {
@@ -310,8 +345,7 @@ pub async fn save_user(
                     // cannot survive deactivation, password reset, demotion, or clearance downgrade.
                     u.api_keys.clear();
                     revoked_credentials = true;
-                    revoked_shares_and_workflows =
-                        deactivated || admin_removed || roles_removed || clearance_lowered;
+                    revoked_shares_and_workflows = true;
                 }
 
                 Ok(())
@@ -329,9 +363,24 @@ pub async fn save_user(
             return Err(ApiError::NotFound(format!("User '{uname}' not found")));
         };
 
+        // A user changing their own password from the console keeps the browser session that
+        // made the change; every other session and all API keys are still revoked.
+        let keep_session = if caller.is_session_cookie
+            && caller.user.username == updated_user.username
+            && updated_user.is_active
+        {
+            headers
+                .get(COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_session_cookie)
+        } else {
+            None
+        };
         if revoked_credentials {
             let _ = state.db().revoke_all_user_api_keys(&updated_user.username);
-            let _ = state.db().delete_user_sessions(&updated_user.username);
+            let _ = state
+                .db()
+                .delete_user_sessions_except(&updated_user.username, keep_session.as_deref());
             let _ = state.db().revoke_shares_for_creator(&updated_user.username);
             disable_workflows_for_user(&state, &updated_user.username);
         }
@@ -351,6 +400,7 @@ pub async fn save_user(
                 "is_active": updated_user.is_active,
                 "classification": updated_user.classification,
                 "sessions_revoked": revoked_credentials,
+                "current_session_kept": revoked_credentials && keep_session.is_some(),
                 "api_keys_revoked": revoked_credentials,
                 "shares_and_workflows_revoked": revoked_shares_and_workflows,
             }),
@@ -373,6 +423,11 @@ pub async fn save_user(
             ApiError::BadRequest("Password is required when creating a new user".to_string())
         })?
         .to_string();
+    if state.ism_password_policy {
+        if let Err(msg) = crate::enterprise_auth::validate_ism_passphrase(&password) {
+            return Err(ApiError::BadRequest(msg));
+        }
+    }
     let password_hash = {
         let _argon_permit = state.argon2_semaphore.try_acquire().map_err(|_| {
             ApiError::TooManyRequests(
@@ -422,7 +477,8 @@ pub async fn save_user(
         last_login: None,
     };
 
-    state.db().put_user(&user)?;
+    // Insert-only so a concurrent create of the same username cannot overwrite the account.
+    state.db().create_user(&user)?;
     let _ = state.db().append_audit_log(
         &caller.user.username,
         "user.create",
@@ -449,6 +505,7 @@ pub async fn delete_user(
             "You cannot delete your own account".to_string(),
         ));
     }
+    let _admin_guard = ADMIN_CHANGE_LOCK.lock().await;
     let deleted = state.db().delete_user(&username)?;
     if !deleted {
         return Err(ApiError::NotFound(format!("User '{username}' not found")));

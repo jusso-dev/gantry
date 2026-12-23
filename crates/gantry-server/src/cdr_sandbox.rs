@@ -52,6 +52,8 @@ struct WorkerMeta {
     file_type: String,
     filename: String,
     policy: CdrPolicy,
+    #[serde(default)]
+    decryption_passwords: Vec<String>,
 }
 
 fn identify_lightweight_file_type(bytes: &[u8], filename: &str) -> String {
@@ -79,7 +81,8 @@ pub fn run_cdr_worker_stdio() -> anyhow::Result<()> {
     }
     let mut meta_buf = vec![0u8; meta_len];
     stdin.read_exact(&mut meta_buf)?;
-    let meta: WorkerMeta = serde_json::from_slice(&meta_buf)?;
+    let mut meta: WorkerMeta = serde_json::from_slice(&meta_buf)?;
+    meta.policy.decryption_passwords = meta.decryption_passwords;
 
     let mut raw_len_buf = [0u8; 4];
     stdin.read_exact(&mut raw_len_buf)?;
@@ -357,6 +360,7 @@ pub async fn protect_bytes_with_isolation(
         file_type: file_type.clone(),
         filename: filename.clone(),
         policy: policy.clone(),
+        decryption_passwords: policy.decryption_passwords.clone(),
     })?;
 
     // Clear parent environment so secrets (API keys, callback secrets, tokens, etc.)
@@ -808,7 +812,7 @@ async fn run_parser_in_sandbox(
     cmd.arg("--parser-worker").env_clear();
     let mut allowed_env: Vec<&str> = vec!["PATH", "RUST_LOG"];
     if service_name == "VulnSbom" {
-        allowed_env.push("GANTRY_VULN_DB_PATH");
+        allowed_env.push("GANTRY_OSV_BUNDLE_PATH");
     }
     for var in allowed_env {
         if let Ok(val) = std::env::var(var) {

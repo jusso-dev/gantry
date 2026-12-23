@@ -40,6 +40,7 @@ pub fn pdf_shown_text(doc: &Document, max_bytes: usize) -> PdfText {
         glyphs: 0,
         unread_glyphs: 0,
         incomplete: doc.is_encrypted(),
+        no_fonts: !doc.objects.values().any(declares_font),
     };
     let (mut pages, mut forms) = (ShownText::default(), ShownText::default());
     let mut every_font = BTreeMap::new();
@@ -99,6 +100,23 @@ struct Reader<'a> {
     glyphs: usize,
     unread_glyphs: usize,
     incomplete: bool,
+    /// The file declares no font at all, so a viewer can only show its text as plain letters.
+    no_fonts: bool,
+}
+
+/// True when `object` declares a font or could select one.
+fn declares_font(object: &Object) -> bool {
+    let in_dictionary = |dict: &Dictionary| {
+        dict.has(b"Font")
+            || has_name(dict, b"Type", b"Font")
+            || dict.iter().any(|(_, value)| declares_font(value))
+    };
+    match object {
+        Object::Dictionary(dict) => in_dictionary(dict),
+        Object::Stream(stream) => in_dictionary(&stream.dict),
+        Object::Array(items) => items.iter().any(declares_font),
+        _ => false,
+    }
 }
 
 /// The drawing position, relative to the text shown last.
@@ -216,6 +234,9 @@ impl<'a> Reader<'a> {
             codes.len()
         };
         self.glyphs += glyphs;
+        if self.no_fonts {
+            return codes.iter().map(|&code| char::from(code)).collect();
+        }
         let doc = self.doc;
         let limit = self.budget.max(1 << 20);
         let encoding = font.and_then(|font| {
@@ -275,6 +296,26 @@ impl Pen {
 mod tests {
     use super::*;
     use lopdf::{dictionary, Stream};
+
+    #[test]
+    fn text_in_a_file_without_fonts_is_read_as_letters() {
+        let mut doc = document("BT /F1 12 Tf (SECRET) Tj ET", "", false);
+        for object in doc.objects.values_mut() {
+            if let Object::Dictionary(dict) = object {
+                dict.remove(b"Resources");
+                dict.remove(b"Font");
+                if has_name(dict, b"Type", b"Font") {
+                    *dict = Dictionary::new();
+                }
+            }
+            if let Object::Stream(stream) = object {
+                stream.dict.remove(b"Resources");
+            }
+        }
+        let text = pdf_shown_text(&doc, 1 << 20);
+        assert!(text.pages.joined.contains("SECRET"), "{text:?}");
+        assert!(!text.incomplete);
+    }
 
     /// A page that draws `content` with font F1, whose glyph numbers are letters plus one, and a
     /// form that draws `form` the same way.

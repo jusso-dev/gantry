@@ -13,6 +13,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::cdr::{extract_mime_parts, MimePartKind};
+use crate::extract::unpack_compressed;
+use crate::ole2_text::read_ole2;
 use crate::pdf_text::pdf_shown_text;
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
@@ -435,6 +437,49 @@ pub fn au_medicare_valid(digits: &str) -> bool {
     sum % 10 == check_digit
 }
 
+/// Validate an 11-digit Australian Business Number (ABN) using official ATO weights
+/// `[10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19]` after subtracting 1 from the first digit, mod 89 == 0.
+pub fn au_abn_valid(digits: &str) -> bool {
+    const WEIGHTS: [u32; 11] = [10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+    let bytes = digits.as_bytes();
+    if bytes.len() != 11 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if bytes[0] == b'0' {
+        return false;
+    }
+    let first = bytes[0];
+    if bytes.iter().all(|&b| b == first) {
+        return false;
+    }
+    let mut sum: u32 = ((bytes[0] - b'0') as u32 - 1) * WEIGHTS[0];
+    for (&b, &w) in bytes[1..].iter().zip(WEIGHTS[1..].iter()) {
+        sum += ((b - b'0') as u32) * w;
+    }
+    sum.is_multiple_of(89)
+}
+
+/// Validate a 9-digit Australian Company Number (ACN) using official ASIC weights
+/// `[8, 7, 6, 5, 4, 3, 2, 1]` on the first 8 digits: `(10 - (sum % 10)) % 10 == 9th digit`.
+pub fn au_acn_valid(digits: &str) -> bool {
+    const WEIGHTS: [u32; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+    let bytes = digits.as_bytes();
+    if bytes.len() != 9 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let first = bytes[0];
+    if bytes.iter().all(|&b| b == first) {
+        return false;
+    }
+    let sum: u32 = bytes[..8]
+        .iter()
+        .zip(WEIGHTS.iter())
+        .map(|(&b, &w)| ((b - b'0') as u32) * w)
+        .sum();
+    let expected = (10 - (sum % 10)) % 10;
+    expected == (bytes[8] - b'0') as u32
+}
+
 /// Validate a US Social Security Number (`area`, `group`, `serial`) per SSA allocation rules.
 pub fn us_ssn_valid(area: u16, group: u16, serial: u16) -> bool {
     area != 0 && area != 666 && area < 900 && group != 0 && serial != 0
@@ -532,9 +577,13 @@ struct DlpPatterns {
     // Financial
     credit_card: Regex,
     iban: Regex,
+    au_abn: Regex,
+    au_acn: Regex,
+    au_bsb: Regex,
     // Government IDs
     au_tfn: Regex,
     au_medicare: Regex,
+    au_passport: Regex,
     us_ssn: Regex,
     // Generic PII
     email: Regex,
@@ -553,7 +602,7 @@ fn patterns() -> &'static DlpPatterns {
         gcp_key: Regex::new(r"AIza[0-9A-Za-z_-]{35}").unwrap(),
         slack_token: Regex::new(r"xox[baprs]-[0-9A-Za-z-]{10,48}").unwrap(),
         pem_key: Regex::new(
-            r"(?s)-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----(?:.*?-----END (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----)?",
+            r"(?s)-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----)?",
         )
         .unwrap(),
         jwt: Regex::new(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
@@ -573,8 +622,12 @@ fn patterns() -> &'static DlpPatterns {
             r"[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){2,7}(?: [A-Z0-9]{1,4})?|[A-Z]{2}\d{2}[A-Z0-9]{11,30}",
         )
         .unwrap(),
+        au_abn: Regex::new(r"[1-9]\d[ -]?\d{3}[ -]?\d{3}[ -]?\d{3}").unwrap(),
+        au_acn: Regex::new(r"\d{3}[ -]\d{3}[ -]\d{3}|\d{9}").unwrap(),
+        au_bsb: Regex::new(r"\d{3}[ -]\d{3}").unwrap(),
         au_tfn: Regex::new(r"\d{3} \d{3} \d{3}|\d{3}-\d{3}-\d{3}|\d{9}").unwrap(),
         au_medicare: Regex::new(r"[2-6]\d{3}[ -]?\d{5}[ -]?\d").unwrap(),
+        au_passport: Regex::new(r"(?:PA|PB|PC|PD|PE|RA|RB|N|E|M|L|D|C|R)[0-9]{7}").unwrap(),
         us_ssn: Regex::new(r"\d{3}-\d{2}-\d{4}").unwrap(),
         email: Regex::new(r"\b[A-Za-z0-9._%+-]{2,64}@[A-Za-z0-9.-]{2,128}\.[A-Za-z]{2,10}\b")
             .unwrap(),
@@ -669,6 +722,37 @@ fn is_token_boundary(text: &str, start: usize, end: usize, extra_disallowed: &[u
     before_ok && after_ok
 }
 
+fn digits_of(s: &str) -> String {
+    s.chars().filter(char::is_ascii_digit).collect()
+}
+
+/// Matches that pass `accept`. After a rejected match the search resumes one character later, not
+/// after its end: in `1990 123 456 782` the pattern first takes `990 123 456`, which must not hide
+/// the real number that starts inside it.
+fn find_accepted<'t>(
+    re: &Regex,
+    text: &'t str,
+    accept: impl Fn(&regex::Match<'t>) -> bool,
+) -> Vec<regex::Match<'t>> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while let Some(m) = re.find_at(text, at) {
+        if accept(&m) {
+            at = m.end().max(m.start() + 1);
+            out.push(m);
+            if out.len() > MAX_SPAN_MATCHES_PER_SCAN {
+                break;
+            }
+        } else {
+            at = next_char_boundary(text, m.start() + 1);
+        }
+        if at > text.len() {
+            break;
+        }
+    }
+    out
+}
+
 fn build_context_window(prefix_context: &str, text: &str, start: usize, end: usize) -> String {
     let mut window = String::with_capacity(CONTEXT_BEFORE_BYTES + CONTEXT_AFTER_BYTES + 16);
     if start < CONTEXT_BEFORE_BYTES && !prefix_context.is_empty() {
@@ -715,6 +799,37 @@ fn has_tfn_context(prefix_context: &str, text: &str, start: usize, end: usize) -
 fn has_medicare_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
     let ctx = build_context_window(prefix_context, text, start, end);
     ctx.contains("medicare")
+}
+
+fn has_abn_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
+    let ctx = build_context_window(prefix_context, text, start, end);
+    contains_keyword_word(&ctx, "abn")
+        || ctx.contains("business number")
+        || ctx.contains("australian business")
+}
+
+fn has_acn_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
+    let ctx = build_context_window(prefix_context, text, start, end);
+    contains_keyword_word(&ctx, "acn")
+        || contains_keyword_word(&ctx, "arbn")
+        || contains_keyword_word(&ctx, "asic")
+        || ctx.contains("company number")
+}
+
+fn has_bsb_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
+    let ctx = build_context_window(prefix_context, text, start, end);
+    contains_keyword_word(&ctx, "bsb")
+        || contains_keyword_word(&ctx, "eft")
+        || ctx.contains("bank state branch")
+        || ctx.contains("direct debit")
+        || ctx.contains("bank account")
+}
+
+fn has_passport_context(prefix_context: &str, text: &str, start: usize, end: usize) -> bool {
+    let ctx = build_context_window(prefix_context, text, start, end);
+    ctx.contains("passport")
+        || ctx.contains("travel document")
+        || contains_keyword_word(&ctx, "dfat")
 }
 
 fn append_context_tail(tail: &mut String, segment: &str) {
@@ -783,6 +898,13 @@ fn scan_text_spans(
         let action = policy.secrets_action;
 
         for m in pat.pem_key.find_iter(text) {
+            // Without an END line the key body lies outside this match (Word stores one line per
+            // paragraph), so redacting would release it. Block instead.
+            let action = if action == DlpAction::Redact && !m.as_str().contains("-----END") {
+                DlpAction::Block
+            } else {
+                action
+            };
             push_span!(SpanMatch {
                 start: m.start(),
                 end: m.end(),
@@ -909,7 +1031,9 @@ fn scan_text_spans(
     if !cap_reached && policy.financial_action != DlpAction::Allow {
         let action = policy.financial_action;
 
-        for m in pat.credit_card.find_iter(text) {
+        for m in find_accepted(&pat.credit_card, text, |m| {
+            is_alnum_boundary(text, m.start(), m.end()) && luhn_valid(&digits_of(m.as_str()))
+        }) {
             if !is_alnum_boundary(text, m.start(), m.end()) {
                 continue;
             }
@@ -970,13 +1094,108 @@ fn scan_text_spans(
                 }
             }
         }
+
+        if !cap_reached {
+            for m in find_accepted(&pat.au_abn, text, |m| {
+                is_alnum_boundary(text, m.start(), m.end()) && au_abn_valid(&digits_of(m.as_str()))
+            }) {
+                if !is_alnum_boundary(text, m.start(), m.end()) {
+                    continue;
+                }
+                if !has_abn_context(prefix_context, text, m.start(), m.end()) {
+                    continue;
+                }
+                let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+                if au_abn_valid(&digits) {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-AU-ABN".to_string(),
+                        rule_name: "Australian Business Number (ABN)".to_string(),
+                        category: DlpCategory::Financial,
+                        severity: DlpSeverity::Medium,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 4,
+                    });
+                }
+            }
+        }
+
+        if !cap_reached {
+            for m in find_accepted(&pat.au_acn, text, |m| {
+                is_token_boundary(text, m.start(), m.end(), b"-")
+                    && au_acn_valid(&digits_of(m.as_str()))
+            }) {
+                if !is_token_boundary(text, m.start(), m.end(), b"-") {
+                    continue;
+                }
+                if !has_acn_context(prefix_context, text, m.start(), m.end()) {
+                    continue;
+                }
+                let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+                if au_acn_valid(&digits) {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-AU-ACN".to_string(),
+                        rule_name: "Australian Company Number (ACN)".to_string(),
+                        category: DlpCategory::Financial,
+                        severity: DlpSeverity::Medium,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 4,
+                    });
+                }
+            }
+        }
+
+        if !cap_reached {
+            for m in pat.au_bsb.find_iter(text) {
+                if !is_token_boundary(text, m.start(), m.end(), b"-") {
+                    continue;
+                }
+                // Never match a 6-digit slice embedded inside a longer space-grouped number
+                // (e.g. an 11-digit ABN `51 824 753 557` or 9-digit TFN/ACN `004 085 616`).
+                if m.as_str().contains(' ') {
+                    let prev_digit_group = m.start() >= 2
+                        && text.as_bytes()[m.start() - 1] == b' '
+                        && text.as_bytes()[m.start() - 2].is_ascii_digit();
+                    let next_digit_group = m.end() + 2 <= text.len()
+                        && text.as_bytes()[m.end()] == b' '
+                        && text.as_bytes()[m.end() + 1].is_ascii_digit();
+                    if prev_digit_group || next_digit_group {
+                        continue;
+                    }
+                }
+                if !has_bsb_context(prefix_context, text, m.start(), m.end()) {
+                    continue;
+                }
+                let digits: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+                if digits.len() == 6 && !digits.starts_with("00") {
+                    push_span!(SpanMatch {
+                        start: m.start(),
+                        end: m.end(),
+                        rule_id: "DLP-AU-BSB".to_string(),
+                        rule_name: "Australian Bank-State-Branch (BSB)".to_string(),
+                        category: DlpCategory::Financial,
+                        severity: DlpSeverity::Medium,
+                        action,
+                        masked_match: mask_sensitive_value(m.as_str()),
+                        priority: 4,
+                    });
+                }
+            }
+        }
     }
 
     // 3. Government IDs (priority 3 — checksum + contextual validation)
     if !cap_reached && policy.gov_id_action != DlpAction::Allow {
         let action = policy.gov_id_action;
 
-        for m in pat.au_medicare.find_iter(text) {
+        for m in find_accepted(&pat.au_medicare, text, |m| {
+            is_alnum_boundary(text, m.start(), m.end()) && au_medicare_valid(&digits_of(m.as_str()))
+        }) {
             if !is_alnum_boundary(text, m.start(), m.end()) {
                 continue;
             }
@@ -1025,7 +1244,10 @@ fn scan_text_spans(
         }
 
         if !cap_reached {
-            for m in pat.au_tfn.find_iter(text) {
+            for m in find_accepted(&pat.au_tfn, text, |m| {
+                is_token_boundary(text, m.start(), m.end(), b"-")
+                    && au_tfn_valid(&digits_of(m.as_str()))
+            }) {
                 if !is_token_boundary(text, m.start(), m.end(), b"-") {
                     continue;
                 }
@@ -1050,6 +1272,28 @@ fn scan_text_spans(
                         priority: 3,
                     });
                 }
+            }
+        }
+
+        if !cap_reached {
+            for m in pat.au_passport.find_iter(text) {
+                if !is_alnum_boundary(text, m.start(), m.end()) {
+                    continue;
+                }
+                if !has_passport_context(prefix_context, text, m.start(), m.end()) {
+                    continue;
+                }
+                push_span!(SpanMatch {
+                    start: m.start(),
+                    end: m.end(),
+                    rule_id: "DLP-AU-PASSPORT".to_string(),
+                    rule_name: "Australian Passport Number".to_string(),
+                    category: DlpCategory::GovernmentId,
+                    severity: DlpSeverity::High,
+                    action,
+                    masked_match: mask_sensitive_value(m.as_str()),
+                    priority: 3,
+                });
             }
         }
     }
@@ -1550,6 +1794,10 @@ fn looks_like_zip(bytes: &[u8]) -> bool {
 }
 
 fn is_zip_container(bytes: &[u8], file_type: &str) -> bool {
+    // Legacy Office files share their type names with the ZIP-based formats.
+    if read_ole2(bytes, 0).is_some() {
+        return false;
+    }
     if looks_like_zip(bytes) {
         return true;
     }
@@ -1752,6 +2000,68 @@ fn collect_pdf_object_strings(
     }
 }
 
+/// IDs of streams whose decoded bytes are PDF syntax or binary rather than document text,
+/// established from their document role rather than from keys they carry:
+/// - embedded font programs: streams referenced from a `/FontDescriptor`'s
+///   `/FontFile`, `/FontFile2` or `/FontFile3` entry;
+/// - image XObjects: `/Type /XObject` (or untyped) streams with `/Subtype /Image`;
+/// - cross-reference streams (`/Type /XRef`);
+/// - object streams (`/Type /ObjStm`), but only when every object the xref table places
+///   in them was loaded into `doc.objects`, so their members are walked for strings.
+///
+/// Printable runs from these streams are integer arrays (glyph widths, offsets) that
+/// spuriously satisfy checksum-validated ID rules such as `123 456 782`-formatted TFNs.
+/// Anything not positively identified (metadata, attachments, content) is still scanned.
+fn non_text_pdf_stream_ids(doc: &lopdf::Document) -> std::collections::HashSet<lopdf::ObjectId> {
+    let mut ids = std::collections::HashSet::new();
+    let name_of = |d: &lopdf::Dictionary, key: &[u8]| -> Option<Vec<u8>> {
+        d.get(key)
+            .ok()
+            .and_then(|o| o.as_name().ok())
+            .map(|n| n.to_vec())
+    };
+
+    // Objects the xref table says live in each object stream.
+    let mut objstm_members: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (num, entry) in &doc.reference_table.entries {
+        if let lopdf::xref::XrefEntry::Compressed { container, .. } = entry {
+            objstm_members.entry(*container).or_default().push(*num);
+        }
+    }
+
+    for (id, obj) in &doc.objects {
+        match obj {
+            lopdf::Object::Stream(stream) => {
+                let ty = name_of(&stream.dict, b"Type");
+                let subtype = name_of(&stream.dict, b"Subtype");
+                let is_image = subtype.as_deref() == Some(b"Image".as_slice())
+                    && matches!(ty.as_deref(), None | Some(b"XObject"));
+                let is_xref = ty.as_deref() == Some(b"XRef".as_slice());
+                let is_loaded_objstm = ty.as_deref() == Some(b"ObjStm".as_slice())
+                    && objstm_members.get(&id.0).is_some_and(|members| {
+                        members.iter().all(|n| doc.objects.contains_key(&(*n, 0)))
+                    });
+                if is_image || is_xref || is_loaded_objstm {
+                    ids.insert(*id);
+                }
+            }
+            lopdf::Object::Dictionary(dict)
+                if name_of(dict, b"Type").as_deref() == Some(b"FontDescriptor".as_slice()) =>
+            {
+                for key in [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"] {
+                    if let Ok(lopdf::Object::Reference(r)) = dict.get(key) {
+                        if matches!(doc.objects.get(r), Some(lopdf::Object::Stream(_))) {
+                            ids.insert(*r);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
 fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
     let working = find_pdf_header(bytes)
         .map(|off| &bytes[off..])
@@ -1838,7 +2148,8 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
 
                 let mut decompressed_budget = MAX_PDF_DECOMPRESSED_BYTES;
                 let mut streams_processed = 0usize;
-                for obj in doc.objects.values() {
+                let skip_streams = non_text_pdf_stream_ids(&doc);
+                for (obj_id, obj) in &doc.objects {
                     if text_budget > 0 && visited_objs < 4096 {
                         collect_pdf_object_strings(
                             obj,
@@ -1849,6 +2160,9 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
                         );
                     }
                     if let lopdf::Object::Stream(stream) = obj {
+                        if skip_streams.contains(obj_id) {
+                            continue;
+                        }
                         if streams_processed >= MAX_PDF_STREAMS {
                             truncated = true;
                             reason.get_or_insert_with(|| {
@@ -2681,9 +2995,13 @@ fn scan_nested_container(
     collector: &mut FindingCollector,
 ) -> bool {
     let is_zip = is_zip_container(buf, "");
-    let is_email = !is_zip && is_email(buf, name);
-    if !is_zip && !is_email {
-        return false;
+    let unpacked = (!is_zip)
+        .then(|| unpack_compressed(buf, name, MAX_ZIP_TOTAL_BYTES))
+        .flatten();
+    let is_email = !is_zip && unpacked.is_none() && is_email(buf, name);
+    if !is_zip && unpacked.is_none() && !is_email {
+        return nesting < MAX_NESTING
+            && scan_ole2(name, buf, nesting, policy, custom_rules, collector);
     }
     let incomplete = |collector: &mut FindingCollector, reason: &str| {
         collector.record_inspection_failure(name, reason, policy.is_enforcing());
@@ -2694,6 +3012,30 @@ fn scan_nested_container(
     }
     if is_email {
         scan_email_parts(name, buf, nesting, true, policy, custom_rules, collector);
+        return true;
+    }
+    if let Some(unpacked) = unpacked {
+        match unpacked {
+            Ok(files) => {
+                for (file, content) in files {
+                    let path = format!("{name}/{file}");
+                    scan_zip_member_bytes(
+                        &path,
+                        &content,
+                        nesting + 1,
+                        policy,
+                        custom_rules,
+                        collector,
+                    );
+                }
+            }
+            Err(reason) => {
+                incomplete(
+                    collector,
+                    &format!("Compressed file not inspected: {reason}"),
+                );
+            }
+        }
         return true;
     }
     let Ok(mut archive) = open_zip_validated(buf) else {
@@ -2739,6 +3081,59 @@ fn scan_nested_container(
         );
     }
     true
+}
+
+/// Scan a legacy Office or Outlook file. Returns `false` if `buf` is not one.
+fn scan_ole2(
+    name: &str,
+    buf: &[u8],
+    nesting: usize,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) -> bool {
+    let Some(streams) = read_ole2(buf, MAX_ZIP_TOTAL_BYTES) else {
+        return false;
+    };
+    let streams = match streams {
+        Ok(streams) => streams,
+        Err(reason) => {
+            collector.record_inspection_failure(
+                name,
+                &format!("Legacy Office file not inspected: {reason}"),
+                policy.is_enforcing(),
+            );
+            return true;
+        }
+    };
+    for stream in streams {
+        let path = format!("{name}{}", stream.path);
+        let (spans, cap_hit) = scan_text_spans(&stream.text, "", policy, custom_rules);
+        if cap_hit {
+            collector.record_inspection_failure(
+                &path,
+                "DLP span match cap exceeded",
+                policy.is_enforcing(),
+            );
+        }
+        collector.record_spans(&path, &spans);
+        // Attachments and embedded documents are whole files in a stream of their own.
+        scan_nested_container(
+            &path,
+            &stream.bytes,
+            nesting + 1,
+            policy,
+            custom_rules,
+            collector,
+        );
+    }
+    true
+}
+
+/// True for compressed files other than ZIP, and for legacy Office and Outlook files, which keep
+/// much of their text as UTF-16.
+fn is_other_container(bytes: &[u8]) -> bool {
+    unpack_compressed(bytes, "", 0).is_some() || read_ole2(bytes, 0).is_some()
 }
 
 fn is_email(bytes: &[u8], filename: &str) -> bool {
@@ -3063,6 +3458,12 @@ pub fn scan_bytes_dlp(
                 enforcing,
             );
         }
+        return collector.into_report();
+    }
+
+    // The contents of these can be read but not rewritten.
+    if is_other_container(bytes) {
+        scan_nested_container(filename, bytes, 0, policy, &custom_rules, &mut collector);
         return collector.into_report();
     }
 
@@ -3425,6 +3826,20 @@ pub fn redact_bytes_dlp(
             return (report, None);
         }
         return (report, Some(bytes.to_vec()));
+    }
+
+    // The contents of these can be read but not rewritten.
+    if is_other_container(bytes) {
+        scan_nested_container(filename, bytes, 0, policy, &custom_rules, &mut collector);
+        if collector.has_redact_finding {
+            collector.record_inspection_failure(
+                filename,
+                "Sensitive content inside this format cannot be redacted; failing closed",
+                true,
+            );
+        }
+        let blocked = collector.blocked;
+        return (collector.into_report(), (!blocked).then(|| bytes.to_vec()));
     }
 
     // Emails are text, so step 3 redacts them too, but it cannot reach inside encoded parts.
@@ -4285,5 +4700,140 @@ mod tests {
         assert_eq!(rep_pdf.total_matches, 1);
         assert_eq!(rep_pdf.findings[0].rule_id, "DLP-AWS-KEY");
         assert_eq!(rep_pdf.findings[0].location, "pdf:text");
+    }
+
+    #[test]
+    fn number_that_follows_other_digits_is_still_found() {
+        let policy = DlpPolicy {
+            pii_action: DlpAction::Block,
+            financial_action: DlpAction::Block,
+            ..DlpPolicy::default()
+        };
+        for (text, rule) in [
+            ("born 1990 123 456 782 tfn", "DLP-AU-TFN"),
+            ("ref 5500 4111 1111 1111 1111", "DLP-CC-LUHN"),
+        ] {
+            let report = scan_bytes_dlp(text.as_bytes(), "text/plain", "a.txt", &policy);
+            assert!(
+                report.findings.iter().any(|f| f.rule_id == rule),
+                "{text}: {report:?}"
+            );
+        }
+    }
+
+    fn pdf_tfn_test_doc(
+        font_file_dict: lopdf::Dictionary,
+        font_body: &str,
+        metadata: Option<&str>,
+        use_object_streams: bool,
+    ) -> Vec<u8> {
+        use lopdf::dictionary;
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let font_file = doc.add_object(lopdf::Stream::new(
+            font_file_dict,
+            font_body.as_bytes().to_vec(),
+        ));
+        let descriptor = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Demo",
+            "FontFile3" => font_file,
+        });
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Demo",
+            "FontDescriptor" => descriptor,
+            "Widths" => vec![684.into(), 312.into(), 576.into()],
+        });
+        let content = doc.add_object(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT /F1 12 Tf (Playbook overview) Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let mut catalog = dictionary! { "Type" => "Catalog", "Pages" => pages_id };
+        if let Some(xmp) = metadata {
+            // Textual XMP metadata that happens to carry a font-like `/Length1` key.
+            let meta = doc.add_object(lopdf::Stream::new(
+                dictionary! { "Type" => "Metadata", "Subtype" => "XML", "Length1" => 0 },
+                xmp.as_bytes().to_vec(),
+            ));
+            catalog.set("Metadata", meta);
+        }
+        let catalog_id = doc.add_object(catalog);
+        doc.trailer.set("Root", catalog_id);
+        let mut pdf = Vec::new();
+        if use_object_streams {
+            let opts = lopdf::SaveOptions::builder()
+                .use_object_streams(true)
+                .use_xref_streams(true)
+                .compression_level(6)
+                .build();
+            doc.save_with_options(&mut pdf, opts).unwrap();
+        } else {
+            doc.save_to(&mut pdf).unwrap();
+        }
+        pdf
+    }
+
+    fn tfn_findings(pdf: &[u8]) -> Vec<DlpFinding> {
+        scan_bytes_dlp(
+            pdf,
+            "document/pdf",
+            "playbook.pdf",
+            &DlpPolicy::preset_default(),
+        )
+        .findings
+        .into_iter()
+        .filter(|f| f.rule_id == "DLP-AU-TFN")
+        .collect()
+    }
+
+    #[test]
+    fn pdf_font_and_object_stream_integers_are_not_scanned_as_tfns() {
+        // GRiCk playbook false positive: glyph-width arrays such as `[591 607 610]` in a font
+        // program / compressed object stream passed the 3-3-3 TFN format + mod-11 checksum.
+        use lopdf::dictionary;
+        let widths = "[684 312 576 591 607 610 628 534] [367 367 210 210]";
+        for objstm in [false, true] {
+            let pdf = pdf_tfn_test_doc(dictionary! { "Subtype" => "Type1C" }, widths, None, objstm);
+            let hits = tfn_findings(&pdf);
+            assert!(
+                hits.is_empty(),
+                "font program integers must not be reported as TFNs (objstm={objstm}): {hits:?}"
+            );
+        }
+        // Sanity: the same digits are a checksum-valid TFN.
+        assert!(au_tfn_valid("591607610"));
+    }
+
+    #[test]
+    fn pdf_textual_metadata_with_font_like_keys_is_still_scanned() {
+        // A `/Length1` key alone must not cause a textual stream to be skipped.
+        use lopdf::dictionary;
+        let xmp =
+            "<x:xmpmeta><dc:description>Employee TFN: 123 456 782</dc:description></x:xmpmeta>";
+        let pdf = pdf_tfn_test_doc(
+            dictionary! { "Subtype" => "Type1C" },
+            "[684 312 576]",
+            Some(xmp),
+            false,
+        );
+        assert_eq!(
+            tfn_findings(&pdf).len(),
+            1,
+            "TFN in XMP metadata must be detected"
+        );
     }
 }

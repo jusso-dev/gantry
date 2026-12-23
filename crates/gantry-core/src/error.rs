@@ -3,6 +3,8 @@ use gantry_store::StoreError;
 use thiserror::Error;
 
 /// Unified error type for `gantry-core` orchestration operations.
+// TRUSTED(core::convert::From<StoreError>): thiserror-derived error wrapper used only by unverified async orchestration code; never called by verified directional/SSRF predicates.
+// TRUSTED(core::convert::From<MarkingsError>): thiserror-derived error wrapper used only by unverified async orchestration code; never called by verified directional/SSRF predicates.
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("storage error: {0}")]

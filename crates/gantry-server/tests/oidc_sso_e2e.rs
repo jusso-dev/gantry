@@ -20,6 +20,7 @@ use gantry_server::{build_router, AppState};
 use gantry_store::{hash_password, Storage};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -38,9 +39,15 @@ struct MockIdpState {
     last_code_verifier: Arc<Mutex<Option<String>>>,
 }
 
+fn random_signing_key() -> SigningKey {
+    let mut seed = [0u8; ed25519_dalek::SECRET_KEY_LENGTH];
+    OsRng.fill_bytes(&mut seed);
+    SigningKey::from_bytes(&seed)
+}
+
 impl MockIdpState {
     fn new(issuer: String) -> Self {
-        let signing = SigningKey::generate(&mut OsRng);
+        let signing = random_signing_key();
         let pub_x_b64 = URL_SAFE_NO_PAD.encode(signing.verifying_key().as_bytes());
         let priv_pem = signing
             .to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
@@ -67,7 +74,7 @@ impl MockIdpState {
             return jsonwebtoken::encode(&header, claims, &key).expect("hs256 encode");
         }
         let pem = if *self.override_wrong_key.lock().unwrap() {
-            let other = SigningKey::generate(&mut OsRng);
+            let other = random_signing_key();
             other
                 .to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
                 .unwrap()
@@ -116,7 +123,8 @@ async fn start_mock_idp() -> (String, MockIdpState) {
         .route(
             "/token",
             post(
-                |AxumState(s): AxumState<MockIdpState>, Form(params): Form<BTreeMap<String, String>>| async move {
+                |AxumState(s): AxumState<MockIdpState>,
+                 Form(params): Form<BTreeMap<String, String>>| async move {
                     *s.last_code_verifier.lock().unwrap() = params.get("code_verifier").cloned();
                     let claims = s.next_claims.lock().unwrap().clone();
                     let id_token = s.sign_token(&claims);
@@ -172,7 +180,11 @@ async fn setup_gantry_app() -> (tempfile::TempDir, Router, String) {
         .with_runtime_flags(false, false)
         .with_oidc_allow_loopback(true);
     let router = build_router(state);
-    (dir, router, format!("gantry_session={}", admin_session.token))
+    (
+        dir,
+        router,
+        format!("gantry_session={}", admin_session.token),
+    )
 }
 
 fn extract_query_param(url: &str, name: &str) -> Option<String> {
@@ -202,10 +214,7 @@ fn extract_set_cookie(resp: &axum::response::Response, name: &str) -> Option<Str
     None
 }
 
-async fn start_auth_flow(
-    app: &Router,
-    provider_id: &str,
-) -> (String, String, String, String) {
+async fn start_auth_flow(app: &Router, provider_id: &str) -> (String, String, String, String) {
     let resp = app
         .clone()
         .oneshot(
@@ -223,7 +232,10 @@ async fn start_auth_flow(
         .await
         .unwrap();
     let v: Value = serde_json::from_slice(&body_bytes).unwrap();
-    let auth_url = v["api_response"]["authorize_url"].as_str().unwrap().to_string();
+    let auth_url = v["api_response"]["authorize_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let state = v["api_response"]["state"].as_str().unwrap().to_string();
     let nonce = extract_query_param(&auth_url, "nonce").expect("nonce param");
     let challenge = extract_query_param(&auth_url, "code_challenge").expect("code_challenge");
@@ -290,7 +302,9 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/v4/auth/oidc/callback?code=code-1&state={state}"))
+                .uri(format!(
+                    "/api/v4/auth/oidc/callback?code=code-1&state={state}"
+                ))
                 .header(header::COOKIE, format!("gantry_oidc_binding={binding}"))
                 .header(header::ACCEPT, "application/json")
                 .body(axum::body::Body::empty())
@@ -341,7 +355,9 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/v4/auth/oidc/callback?code=code-1&state={state}"))
+                .uri(format!(
+                    "/api/v4/auth/oidc/callback?code=code-1&state={state}"
+                ))
                 .header(header::COOKIE, format!("gantry_oidc_binding={binding}"))
                 .body(axum::body::Body::empty())
                 .unwrap(),
@@ -372,7 +388,9 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state_csrf}"))
+                .uri(format!(
+                    "/api/v4/auth/oidc/callback?code=c&state={state_csrf}"
+                ))
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -492,7 +510,9 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state_sig}"))
+                .uri(format!(
+                    "/api/v4/auth/oidc/callback?code=c&state={state_sig}"
+                ))
                 .header(header::COOKIE, format!("gantry_oidc_binding={binding_sig}"))
                 .body(axum::body::Body::empty())
                 .unwrap(),
@@ -518,7 +538,9 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state_alg}"))
+                .uri(format!(
+                    "/api/v4/auth/oidc/callback?code=c&state={state_alg}"
+                ))
                 .header(header::COOKIE, format!("gantry_oidc_binding={binding_alg}"))
                 .body(axum::body::Body::empty())
                 .unwrap(),
@@ -546,7 +568,9 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/v4/auth/oidc/callback?code=evil-code&state={state_adm}"))
+                .uri(format!(
+                    "/api/v4/auth/oidc/callback?code=evil-code&state={state_adm}"
+                ))
                 .header(header::COOKIE, format!("gantry_oidc_binding={binding_adm}"))
                 .header(header::ACCEPT, "application/json")
                 .body(axum::body::Body::empty())
@@ -634,8 +658,13 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/v4/auth/oidc/callback?code=okta-code&state={state_nojit}"))
-                .header(header::COOKIE, format!("gantry_oidc_binding={binding_nojit}"))
+                .uri(format!(
+                    "/api/v4/auth/oidc/callback?code=okta-code&state={state_nojit}"
+                ))
+                .header(
+                    header::COOKIE,
+                    format!("gantry_oidc_binding={binding_nojit}"),
+                )
                 .body(axum::body::Body::empty())
                 .unwrap(),
         )
@@ -682,7 +711,9 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/v4/auth/oidc/callback?code=okta-code&state={state_ok}"))
+                .uri(format!(
+                    "/api/v4/auth/oidc/callback?code=okta-code&state={state_ok}"
+                ))
                 .header(header::COOKIE, format!("gantry_oidc_binding={binding_ok}"))
                 .body(axum::body::Body::empty())
                 .unwrap(),
@@ -690,9 +721,6 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
         .await
         .unwrap();
     assert_eq!(okta_cb.status(), StatusCode::FOUND);
-    assert_eq!(
-        okta_cb.headers().get(header::LOCATION).unwrap(),
-        "/"
-    );
+    assert_eq!(okta_cb.headers().get(header::LOCATION).unwrap(), "/");
     assert!(extract_set_cookie(&okta_cb, "gantry_session").is_some());
 }

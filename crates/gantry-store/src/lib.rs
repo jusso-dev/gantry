@@ -1,3 +1,7 @@
+#[cfg(verus_only)]
+mod verus_specs;
+
+pub mod crypto;
 pub mod datastore;
 pub mod error;
 pub mod events;
@@ -10,15 +14,18 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use gantry_markings::ClassificationEngine;
 
+pub use crypto::{
+    is_encrypted_blob, is_encrypted_string, is_fips_mode, master_key_custody_source, AtRestCipher,
+};
 pub use datastore::{
     all_schemas, compute_audit_entry_hash, hash_api_key, hash_password, redact_analysis_result,
     redact_list_sources, schema_for_index, search_fields_metadata, verify_password,
     AlertStatistics, AuditChainVerification, AuditLogEntry, Datastore, DiodeChannelState,
     DiodeSequenceCheck, ExpiryReport, HashSearchResult, IdempotencyRecord, LabelCount,
-    OidcStateFull, OidcStateRecord, Session, SiemSinkRow, SubmissionFileEdge, SystemCounts,
-    UserMfaRecord, ALERTS_SCHEMA,
-    AUDIT_GENESIS_HASH, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA,
-    RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
+    OidcStateFull, OidcStateRecord, Session, SiemDlqEntry, SiemSinkRow, SubmissionFileEdge,
+    SystemCounts, TipConnectorRow, UserMfaRecord, ALERTS_SCHEMA, AUDIT_GENESIS_HASH,
+    BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA, RESULTS_SCHEMA,
+    SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
 };
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;
@@ -44,14 +51,32 @@ impl Storage {
     /// - Sharded filestore at `{data_dir}/filestore`
     pub fn open(data_dir: impl AsRef<Path>, markings: ClassificationEngine) -> StoreResult<Self> {
         let root = data_dir.as_ref();
+        let cipher = AtRestCipher::from_env_or_file(root, false)?;
+        Self::open_with_cipher(root, markings, cipher)
+    }
+
+    /// Open (or initialize) persistent storage rooted at `data_dir` with explicit AES-256-GCM
+    /// application-level encryption at rest for sensitive DB columns and sharded filestore blobs.
+    pub fn open_with_cipher(
+        data_dir: impl AsRef<Path>,
+        markings: ClassificationEngine,
+        cipher: Option<AtRestCipher>,
+    ) -> StoreResult<Self> {
+        let root = data_dir.as_ref();
         std::fs::create_dir_all(root)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
         }
-        let db = Arc::new(Datastore::open(root.join("gantry.db"))?);
-        let filestore = Arc::new(LocalFileStore::new(root.join("filestore"))?);
+        let db = Arc::new(Datastore::open_with_cipher(
+            root.join("gantry.db"),
+            cipher.clone(),
+        )?);
+        let filestore = Arc::new(LocalFileStore::new_with_cipher(
+            root.join("filestore"),
+            cipher,
+        )?);
         let events = Arc::new(EventHub::new());
         Ok(Self {
             db,
@@ -94,9 +119,19 @@ impl Storage {
 
     /// Delete expired database records and remove any expired file blobs from the filestore.
     pub async fn purge_expired(&self, now: DateTime<Utc>) -> StoreResult<ExpiryReport> {
-        let report = self.db.delete_expired(now)?;
-        for sha256 in &report.expired_file_sha256s {
-            let _ = self.filestore.delete(sha256).await;
+        let mut report = self.db.delete_expired(now)?;
+        let mut candidates = self.filestore.take_deferred_deletes();
+        candidates.extend(report.expired_file_sha256s.drain(..));
+        for sha256 in candidates {
+            // Something may have started using the blob since the query ran.
+            if self.db.is_blob_referenced(&sha256)? {
+                continue;
+            }
+            if self.filestore.delete_unless_recent(&sha256).await? {
+                report.expired_file_sha256s.push(sha256);
+            } else {
+                self.filestore.defer_delete(sha256);
+            }
         }
         Ok(report)
     }
@@ -948,6 +983,7 @@ mod tests {
             })
             .unwrap();
 
+        storage.filestore.forget_recent_puts();
         let report = storage.purge_expired(now).await.unwrap();
         assert_eq!(report.submissions, 1);
         assert_eq!(report.files, 1);
@@ -1206,6 +1242,52 @@ mod tests {
     }
 
     #[test]
+    fn create_user_and_add_api_key_reject_duplicates() {
+        let db = Datastore::in_memory().unwrap();
+        let mut user = gantry_models::User {
+            username: "dup".to_string(),
+            name: "Original".to_string(),
+            email: None,
+            classification: "TLP:CLEAR".to_string(),
+            roles: vec!["submission_view".to_string()],
+            is_admin: false,
+            is_active: true,
+            password_hash: hash_password("StrongPassword123!").unwrap(),
+            api_keys: BTreeMap::new(),
+            settings: gantry_models::UserSettings::default(),
+            groups: vec![],
+            created: Utc::now(),
+            last_login: None,
+        };
+        db.create_user(&user).unwrap();
+
+        // A second create with the same username must not overwrite the account.
+        user.name = "Overwritten".to_string();
+        let err = db.create_user(&user).unwrap_err();
+        assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+        assert_eq!(db.get_user("dup").unwrap().unwrap().name, "Original");
+
+        let key = |hash: &str| ApiKeyRecord {
+            name: "ci".to_string(),
+            acl: vec!["R".to_string()],
+            key_hash: hash_api_key(hash),
+            created: Utc::now(),
+            last_used: None,
+            expiry_ts: None,
+        };
+        assert!(db
+            .add_user_api_key("dup", "ci", key("first-raw-key"))
+            .unwrap());
+        // Re-using a key name must fail instead of silently replacing the existing key.
+        let err = db
+            .add_user_api_key("dup", "ci", key("second-raw-key"))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+        assert!(db.find_user_by_api_key("first-raw-key").unwrap().is_some());
+        assert!(db.find_user_by_api_key("second-raw-key").unwrap().is_none());
+    }
+
+    #[test]
     fn hashed_sessions_indexed_api_keys_debounced_last_used_audit_log_and_siem_sinks() {
         let db = Datastore::in_memory().unwrap();
 
@@ -1344,5 +1426,21 @@ mod tests {
             .search_submissions("*", 0, 50, None, Some("TLP:RED"), Some(&markings))
             .unwrap();
         assert_eq!(red_res.total, 2);
+    }
+
+    #[tokio::test]
+    async fn housekeeping_leaves_a_blob_that_was_just_stored() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path(), ClassificationEngine::default()).unwrap();
+        let sha = sample_sha256('a');
+        // A blob is stored before the row that references it exists.
+        storage.filestore.put(&sha, b"in flight").await.unwrap();
+        storage.filestore.defer_delete(sha.clone());
+        storage.purge_expired(Utc::now()).await.unwrap();
+        assert!(storage.filestore.exists(&sha).await.unwrap());
+        // It is still collected later if nothing came to use it.
+        storage.filestore.forget_recent_puts();
+        storage.purge_expired(Utc::now()).await.unwrap();
+        assert!(!storage.filestore.exists(&sha).await.unwrap());
     }
 }
