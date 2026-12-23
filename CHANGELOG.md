@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Enabled connectors now run on their poll interval.** Previously they ran only when an administrator pressed the button. Disable any that should stay manual before upgrading.
 - **Files are held or blocked when a configured antivirus engine is unavailable.** Email is deferred with `451`, and ICAP blocks. Files above `TLP:AMBER` or at `PROTECTED` and higher are held if ClamAV runs on another host, because Gantry does not send them there.
 - **The email gateway now rebuilds attachments anywhere in a message.** Unsupported file types that used to pass because they were nested or unnamed are now quarantined, as they already were at the top level.
+- **More email will be held for protective markings,** because markings in encoded text and subject lines are now seen. Uploaded `.eml` files are also held if an attachment cannot be read.
 - **ICAP traffic is malware-scanned by default.** Set `sys.icap_malware_scan: false` on a CDR policy to opt out.
 
 ### Fixed
@@ -21,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Archive contents beyond the depth or file-count limits were skipped without any sign that they had not been scanned.
 - Email body parts that were unnamed, nested, or the whole message were never inspected for malware.
 - The email gateway forwarded attachments without rebuilding them when they were nested, unnamed, named only with `filename*=`, quoted-printable, inside a forwarded message, or the whole message. It also rewrote message text as UTF-8, corrupting other character sets, and kept the old file name when rebuilding changed the format.
+- Protective markings, caveats, and dirty words were missed in email text sent as base64, quoted-printable, or UTF-16, in encoded `Subject` lines, and in the attachments and forwarded messages of uploaded `.eml` files. Email held for a caveat or dirty word is now recorded with that reason instead of as a marking mismatch.
 - S3 connectors deleted the remote object even when saving it locally had failed, let same-named objects overwrite each other, and misread keys containing `&`.
 - SFTP and SMB connectors could push files but not pull them, and the container image lacked the commands they need.
 - Editing a remote connector in the console turned it into a local folder and erased its server settings.

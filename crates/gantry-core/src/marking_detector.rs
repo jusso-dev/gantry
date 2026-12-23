@@ -8,7 +8,8 @@
 //!   footnotes, endnotes, comments, slideMasters, slideLayouts, notesSlides, body/sheets)
 //! - ODF (`.odt`, `.ods`, `.odp`, `.odg`: `meta.xml`, `styles.xml`, `content.xml`)
 //! - Generic ZIP archives (recursive bounded inspection of inner files)
-//! - Email (`.eml`: folded headers including `X-Protective-Marking`, `Classification`, `Subject`, body)
+//! - Email (`.eml`: headers including `X-Protective-Marking`, `Classification`, and `Subject`; message
+//!   text; and attachments and forwarded messages, all after undoing transfer and header encodings)
 //! - Plain text, CSV, HTML, JSON, XML (UTF-8 and UTF-16 BOM aware)
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,7 @@ use std::sync::OnceLock;
 
 use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
+use gantry_services::{decode_encoded_words, extract_mime_parts, MimePartKind};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
@@ -93,6 +95,46 @@ pub fn inspect_file_markings_and_keywords(
     policy: &DirectionalPolicy,
     markings: &ClassificationEngine,
 ) -> ContentInspectionReport {
+    inspect(
+        bytes,
+        filename,
+        declared_classification,
+        target_classification,
+        policy,
+        markings,
+        true,
+    )
+}
+
+/// Inspect only the headers and text of an email, for a caller that inspects each attachment and
+/// forwarded message itself (after decrypting it, for example).
+pub fn inspect_email_text_markings(
+    message: &[u8],
+    declared_classification: &str,
+    target_classification: &str,
+    policy: &DirectionalPolicy,
+    markings: &ClassificationEngine,
+) -> ContentInspectionReport {
+    inspect(
+        message,
+        "message.eml",
+        declared_classification,
+        target_classification,
+        policy,
+        markings,
+        false,
+    )
+}
+
+fn inspect(
+    bytes: &[u8],
+    filename: &str,
+    declared_classification: &str,
+    target_classification: &str,
+    policy: &DirectionalPolicy,
+    markings: &ClassificationEngine,
+    include_email_attachments: bool,
+) -> ContentInspectionReport {
     let mut report = ContentInspectionReport::default();
 
     // 1. Detect Microsoft Purview RMS / IRM rights-protected encrypted containers FIRST
@@ -126,15 +168,27 @@ pub fn inspect_file_markings_and_keywords(
         });
     }
 
-    extract_any_file(
-        bytes,
-        filename,
-        0,
-        &mut report.format_inspected,
-        &mut segments,
-        &mut mip_raw_props,
-        &mut inspection_warnings,
-    );
+    if include_email_attachments {
+        extract_any_file(
+            bytes,
+            filename,
+            0,
+            &mut report.format_inspected,
+            &mut segments,
+            &mut mip_raw_props,
+            &mut inspection_warnings,
+        );
+    } else {
+        report.format_inspected = "eml".to_string();
+        extract_eml_segments(
+            bytes,
+            filename,
+            None,
+            &mut segments,
+            &mut mip_raw_props,
+            &mut inspection_warnings,
+        );
+    }
 
     if policy.enforce_content_marking_match {
         for warn in inspection_warnings {
@@ -353,7 +407,14 @@ fn extract_any_file(
         if depth == 0 {
             *format_out = "eml".to_string();
         }
-        extract_eml_segments(bytes, segments);
+        extract_eml_segments(
+            bytes,
+            filename,
+            Some(depth),
+            segments,
+            mip_raw_props,
+            warnings,
+        );
     } else {
         if depth == 0 {
             *format_out = "text".to_string();
@@ -464,7 +525,16 @@ fn looks_like_eml(bytes: &[u8]) -> bool {
     has_from && has_subj_or_to
 }
 
-fn extract_eml_segments(bytes: &[u8], segments: &mut Vec<ExtractedSegment>) {
+/// Extract an email's headers and text. With `attachment_depth`, also extract its attachments and
+/// forwarded messages, which sit one level below that depth.
+fn extract_eml_segments(
+    bytes: &[u8],
+    filename: &str,
+    attachment_depth: Option<usize>,
+    segments: &mut Vec<ExtractedSegment>,
+    mip_raw_props: &mut Vec<(String, String, String)>,
+    warnings: &mut Vec<String>,
+) {
     let cap = bytes.len().min(MAX_EXTRACTED_TEXT_BYTES);
     let raw = String::from_utf8_lossy(&bytes[..cap]);
     let split = raw
@@ -498,7 +568,8 @@ fn extract_eml_segments(bytes: &[u8], segments: &mut Vec<ExtractedSegment>) {
             || low.starts_with("subject:")
             || low.starts_with("x-ms-exchange-organization-classification:")
         {
-            special_headers.push_str(&line);
+            // Mail software encodes the whole line as soon as one character is not ASCII.
+            special_headers.push_str(&decode_encoded_words(&line));
             special_headers.push('\n');
         }
     }
@@ -513,6 +584,62 @@ fn extract_eml_segments(bytes: &[u8], segments: &mut Vec<ExtractedSegment>) {
             source: "eml:body".to_string(),
             text: body_part.to_string(),
         });
+    }
+
+    // The raw body above misses anything in base64, quoted-printable, or UTF-16.
+    let parts = match extract_mime_parts(bytes) {
+        Ok(parts) => parts,
+        Err(err) => {
+            // Text that merely resembles an email is fully covered by the raw body.
+            if filename.to_ascii_lowercase().ends_with(".eml") {
+                warnings.push(format!(
+                    "Email '{filename}' could not be decoded for protective marking inspection: {err}"
+                ));
+            }
+            return;
+        }
+    };
+    for part in &parts {
+        match (part.kind, attachment_depth) {
+            (MimePartKind::Text, _) => match part.text() {
+                Ok(text) if text.len() <= MAX_EXTRACTED_TEXT_BYTES => {
+                    segments.push(ExtractedSegment {
+                        source: "eml:text".to_string(),
+                        text,
+                    });
+                }
+                Ok(_) => warnings.push(format!(
+                    "Email '{filename}' has more text than can be inspected ({MAX_EXTRACTED_TEXT_BYTES} bytes); held for review"
+                )),
+                Err(err) => warnings.push(format!(
+                    "Email '{filename}' has text that could not be read for protective marking inspection: {err}"
+                )),
+            },
+            (MimePartKind::Attachment | MimePartKind::Message, Some(depth)) => {
+                segments.push(ExtractedSegment {
+                    source: "eml:attachment-name".to_string(),
+                    text: part.name.clone(),
+                });
+                if depth >= MAX_ZIP_RECURSION_DEPTH {
+                    warnings.push(format!(
+                        "'{}' in email '{filename}' exceeded maximum inspection recursion depth ({MAX_ZIP_RECURSION_DEPTH})",
+                        part.name
+                    ));
+                    continue;
+                }
+                extract_any_file(
+                    &part.bytes,
+                    &part.name,
+                    depth + 1,
+                    &mut String::new(),
+                    segments,
+                    mip_raw_props,
+                    warnings,
+                );
+            }
+            // Enclosed parts are reached through the forwarded message that holds them.
+            _ => {}
+        }
     }
 }
 
@@ -1280,6 +1407,7 @@ fn contains_word_token(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use gantry_markings::au_pspf_ism_config;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
@@ -1389,6 +1517,157 @@ mod tests {
         assert_eq!(report.format_inspected, "eml");
         assert_eq!(report.highest_detected_marking.as_deref(), Some("PROTECTED"));
         assert!(report.exceeds_declared_classification);
+    }
+
+    fn inspect_eml(eml: &[u8]) -> ContentInspectionReport {
+        inspect_file_markings_and_keywords(
+            eml,
+            "message.eml",
+            "OFFICIAL",
+            "OFFICIAL",
+            &DirectionalPolicy::preset_external_exchange(),
+            &au_engine(),
+        )
+    }
+
+    fn eml_with(headers: &str, body: &str) -> Vec<u8> {
+        format!("From: a@agency.gov.au\r\nTo: b@partner.example\r\n{headers}\r\n\r\n{body}")
+            .into_bytes()
+    }
+
+    #[test]
+    fn detects_markings_hidden_by_email_encodings() {
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let utf16: Vec<u8> = "PROTECTED"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let zipped = {
+            let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+            zw.start_file("brief.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"PROTECTED").unwrap();
+            zw.finish().unwrap().into_inner()
+        };
+        let base64_part = "Content-Transfer-Encoding: base64";
+        let forwarded = eml_with("Subject: =?utf-8?Q?=5BSEC=3DPROTECTED=5D?=", "Hello");
+        let mixed = |part: String| {
+            eml_with(
+                "Subject: x\r\nContent-Type: multipart/mixed; boundary=B",
+                &format!("--B\r\n\r\nHello\r\n--B\r\n{part}\r\n--B--\r\n"),
+            )
+        };
+        let cases = [
+            (
+                "base64 body",
+                eml_with(
+                    &format!("Subject: x\r\n{base64_part}"),
+                    &b64(b"PROTECTED\r\n\r\nBrief"),
+                ),
+            ),
+            (
+                "quoted-printable body with a wrapped word",
+                eml_with(
+                    "Subject: x\r\nContent-Transfer-Encoding: quoted-printable",
+                    "PROTE=\r\nCTED",
+                ),
+            ),
+            (
+                "UTF-16 body",
+                eml_with(
+                    &format!("Content-Type: text/plain; charset=utf-16le\r\n{base64_part}"),
+                    &b64(&utf16),
+                ),
+            ),
+            (
+                "encoded subject",
+                eml_with(
+                    "Subject: =?utf-8?B?W1NFQz1QUk9U?=\r\n =?utf-8?B?RUNURURd?= caf=?utf-8?Q?=C3=A9?=",
+                    "Hello",
+                ),
+            ),
+            (
+                "attached archive",
+                mixed(format!(
+                    "Content-Type: application/zip\r\n{base64_part}\r\n\r\n{}",
+                    b64(&zipped)
+                )),
+            ),
+            (
+                "attachment name",
+                mixed(
+                    "Content-Disposition: attachment; filename*=utf-8''%50ROTECTED%20brief.pdf\r\n\r\nx"
+                        .to_string(),
+                ),
+            ),
+            (
+                "forwarded message",
+                mixed(format!(
+                    "Content-Type: message/rfc822; name=\"f.eml\"\r\n{base64_part}\r\n\r\n{}",
+                    b64(&forwarded)
+                )),
+            ),
+        ];
+        let missed: Vec<_> = cases
+            .iter()
+            .filter(|(_, eml)| !inspect_eml(eml).exceeds_target_classification)
+            .map(|(case, _)| *case)
+            .collect();
+        assert!(missed.is_empty(), "markings missed in: {missed:?}");
+    }
+
+    #[test]
+    fn email_text_inspection_leaves_attachments_to_the_caller() {
+        let policy = DirectionalPolicy::preset_external_exchange();
+        let inspect_text = |body: &str| {
+            let eml = eml_with(
+                "Subject: x\r\nContent-Type: multipart/mixed; boundary=B",
+                &format!(
+                    "--B\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--B\r\n\
+                     Content-Type: application/zip; name=\"locked.zip\"\r\n\
+                     Content-Transfer-Encoding: base64\r\n\r\nUEsDBAAAAAA=\r\n--B--\r\n",
+                    base64::engine::general_purpose::STANDARD.encode(body)
+                ),
+            );
+            inspect_email_text_markings(&eml, "OFFICIAL", "OFFICIAL", &policy, &au_engine())
+        };
+        // The unreadable archive is not this function's concern.
+        assert_eq!(inspect_text("Hello").hold_reasons, Vec::<String>::new());
+        assert!(inspect_text("PROTECTED").exceeds_target_classification);
+    }
+
+    #[test]
+    fn undecodable_email_text_is_held() {
+        let utf7 = eml_with("Content-Type: text/plain; charset=utf-7", "+AFAAUgBP-TECTED");
+        let broken = eml_with("Content-Transfer-Encoding: base64", "!!!");
+        for eml in [utf7, broken] {
+            assert!(!inspect_eml(&eml).hold_reasons.is_empty());
+        }
+        // A memo in a text file only looks like an email.
+        let memo = b"From: Alice\nTo: Bob\nplease read this\n\nHello";
+        let report = inspect_file_markings_and_keywords(
+            memo,
+            "memo.txt",
+            "OFFICIAL",
+            "OFFICIAL",
+            &DirectionalPolicy::preset_external_exchange(),
+            &au_engine(),
+        );
+        assert_eq!(report.hold_reasons, Vec::<String>::new());
+    }
+
+    #[test]
+    fn ordinary_encoded_email_is_not_held() {
+        let html = base64::engine::general_purpose::STANDARD
+            .encode("<p>Your protected account, and other secret recipes</p>");
+        let eml = eml_with(
+            "Subject: =?utf-8?Q?Caf=C3=A9?=\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Content-Transfer-Encoding: base64",
+            &html,
+        );
+        let report = inspect_eml(&eml);
+        assert_eq!(report.hold_reasons, Vec::<String>::new(), "{report:?}");
+        assert_eq!(report.format_inspected, "eml");
     }
 
     #[test]

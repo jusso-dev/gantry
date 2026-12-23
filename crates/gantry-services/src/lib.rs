@@ -20,8 +20,8 @@ use gantry_models::Signature;
 
 pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
-    apply_image_watermark, apply_pdf_watermark, disarm_bytes, extract_mime_parts, protect_bytes,
-    replace_mime_parts, CdrReport, CdrSanitizerService, DisarmedElement, MimePart, MimePartKind,
+    apply_image_watermark, apply_pdf_watermark, decode_encoded_words, disarm_bytes,
+    extract_mime_parts, protect_bytes, replace_mime_parts, CdrReport, CdrSanitizerService, DisarmedElement, MimePart, MimePartKind,
     MimeReplacement,
 };
 pub use characterize::CharacterizeService;

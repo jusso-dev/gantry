@@ -181,7 +181,7 @@ fn parse_headers(header_bytes: &[u8], strict: bool) -> Result<Vec<ParsedHeader>,
 ///
 /// They are not allowed in `Content-Type` or quoted file names, but common software puts them
 /// there and mail clients accept them.
-fn decode_encoded_words(text: &str) -> String {
+pub fn decode_encoded_words(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut after_word = false;
@@ -989,7 +989,32 @@ pub struct MimePart {
     pub name: String,
     pub bytes: Vec<u8>,
     pub kind: MimePartKind,
+    charset: Option<String>,
     slot: PartSlot,
+}
+
+impl MimePart {
+    /// The part's content as text in its declared character set.
+    ///
+    /// Fails only when plain ASCII words would not be recognisable without decoding it. Other
+    /// unsupported character sets keep ASCII readable, and lose just their accented characters.
+    pub fn text(&self) -> Result<String, &'static str> {
+        let charset = self.charset.as_deref();
+        match transcode_mime_charset_to_utf8(self.bytes.clone(), charset) {
+            Ok((text, _)) => Ok(String::from_utf8_lossy(&text).into_owned()),
+            Err(err) => {
+                let name = charset.unwrap_or_default().trim().to_ascii_lowercase();
+                let hides_ascii = ["utf-7", "utf-16", "utf16", "utf-32", "utf32", "unicode"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix));
+                if hides_ascii {
+                    Err(err)
+                } else {
+                    Ok(String::from_utf8_lossy(&self.bytes).into_owned())
+                }
+            }
+        }
+    }
 }
 
 /// Where a part sits in the message it was read from.
@@ -1153,6 +1178,7 @@ impl<'a> MimeWalker<'a> {
             self.parts.push(MimePart {
                 name,
                 kind,
+                charset: get_param(&ct_params, "charset").map(str::to_string),
                 slot: PartSlot {
                     entity: start..start + entity.len(),
                     header_end: start + header_len,

@@ -639,7 +639,7 @@ async fn inspect_and_decrypt_off_thread(
     .map_err(|e| ApiError::Internal(format!("Content inspection worker failed: {e}")))
 }
 
-fn apply_content_reasons(
+pub(crate) fn apply_content_reasons(
     reasons: &mut Vec<QuarantineReason>,
     reason_details: &mut Vec<String>,
     decrypt_failed_reason: Option<String>,

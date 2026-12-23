@@ -44,8 +44,8 @@ pub use ingress::{
     IngressOptions, PersistMode, StrelkaFileInfo, StrelkaScanEvent, StrelkaScanSummary,
 };
 pub use marking_detector::{
-    inspect_file_markings_and_keywords, ContentInspectionReport, DetectedMarkingHit, KeywordHit,
-    MipSensitivityLabel,
+    inspect_email_text_markings, inspect_file_markings_and_keywords, ContentInspectionReport,
+    DetectedMarkingHit, KeywordHit, MipSensitivityLabel,
 };
 pub use mft_connectors::{
     build_s3_sigv4_headers, is_allowed_mft_secret_env, is_connector_due, is_partial_upload_name,

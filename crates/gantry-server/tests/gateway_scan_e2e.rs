@@ -380,6 +380,32 @@ async fn transfers_and_ingest_withhold_files_while_antivirus_is_down() {
     }
 }
 
+#[tokio::test]
+async fn an_uploaded_email_is_checked_for_markings_inside_its_encoded_parts() {
+    let h = Harness::new();
+    let attachment = STANDARD.encode("<html><body><p>TLP:RED</p></body></html>");
+    let eml = format!(
+        "From: a@example.test\r\nTo: b@example.test\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\r\nHello\r\n\
+         --B\r\nContent-Type: text/html; name=\"a.html\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n{attachment}\r\n--B--\r\n"
+    );
+    let (status, reply) = h
+        .call(
+            Method::POST,
+            "/api/v4/transfer/submit",
+            Some(json!({
+                "filename": "mail.eml", "content": eml,
+                "policy": "one-way-low-to-high", "target_classification": "TLP:AMBER",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["api_response"]["released"], false, "{reply}");
+    let item = &h.quarantine()[0];
+    assert_eq!(item.highest_detected_marking.as_deref(), Some("TLP:RED"));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Connectors
 // ---------------------------------------------------------------------------------------------

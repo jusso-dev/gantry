@@ -21,7 +21,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use gantry_core::{
-    attempt_controlled_decryption, evaluate_gatekeeper_with_cdr,
+    attempt_controlled_decryption, evaluate_gatekeeper_with_cdr, inspect_email_text_markings,
     inspect_file_markings_and_keywords, DecryptOutcome, GantryEngine, ReleaseScan,
     ReleaseScanRequest, ScanScope,
 };
@@ -44,6 +44,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::cdr_sandbox::protect_bytes_with_isolation;
+use crate::routes::transfers::apply_content_reasons;
 
 const MAX_SMTP_CONNECTIONS: usize = 64;
 const MAX_SMTP_MESSAGE_BYTES: usize = 25 * 1024 * 1024;
@@ -478,16 +479,26 @@ async fn process_and_relay_message(
     };
     let declared_cls = storage.markings.unrestricted().to_string();
 
-    // 1. Inspect the full EML envelope/body for protective markings, dirty words, and caveats.
-    let eml_report = inspect_file_markings_and_keywords(
+    // 1. Inspect the headers and message text for protective markings, dirty words, and caveats.
+    //    Attachments are inspected in step 3, once any that are encrypted have been opened.
+    let eml_report = inspect_email_text_markings(
         raw_msg,
-        "message.eml",
         &declared_cls,
         &target_cls,
         &dir_policy,
         &storage.markings,
     );
     if !eml_report.hold_reasons.is_empty() || eml_report.block_recommended {
+        let mut reasons = Vec::new();
+        let mut details = Vec::new();
+        apply_content_reasons(&mut reasons, &mut details, None, &eml_report);
+        if reasons.is_empty() {
+            reasons.push(QuarantineReason::ManualHold);
+        }
+        let summary = details
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Email marking/policy violation".to_string());
         let qid = quarantine_smtp_message(
             storage,
             sender,
@@ -499,19 +510,15 @@ async fn process_and_relay_message(
             &declared_cls,
             &target_cls,
             eml_report.highest_detected_marking.clone(),
-            vec![QuarantineReason::MarkingMismatch],
-            eml_report.hold_reasons.clone(),
+            reasons,
+            details,
             eml_report.block_recommended,
             Value::Null,
         )
         .await?;
         return Ok(MessageOutcome::Quarantined {
             quarantine_id: qid,
-            summary: eml_report
-                .hold_reasons
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "Email marking/policy violation".to_string()),
+            summary,
         });
     }
 
@@ -688,24 +695,7 @@ async fn process_and_relay_message(
                 reasons.push(reason);
                 details.push(detail);
             }
-            if let Some(m) = dec_err {
-                reasons.push(QuarantineReason::EncryptedArchive);
-                details.push(m);
-            }
-            if att_report.rms_protected {
-                reasons.push(QuarantineReason::RmsProtected);
-            }
-            if att_report.exceeds_declared_classification
-                || att_report.exceeds_target_classification
-            {
-                reasons.push(QuarantineReason::MarkingMismatch);
-            }
-            if !att_report.dirty_word_hits.is_empty() {
-                reasons.push(QuarantineReason::DirtyWordMatch);
-            }
-            if !att_report.blocked_caveat_hits.is_empty() {
-                reasons.push(QuarantineReason::CaveatBlocked);
-            }
+            apply_content_reasons(&mut reasons, &mut details, dec_err, &att_report);
             if !gk_eval.decision.allowed {
                 reasons.push(QuarantineReason::CdrDisallowed);
                 details.push(format!(
@@ -713,7 +703,6 @@ async fn process_and_relay_message(
                     att_name, gk_eval.decision.final_action
                 ));
             }
-            details.extend(att_report.hold_reasons.clone());
             let summary = details
                 .first()
                 .cloned()
@@ -1188,6 +1177,84 @@ mod tests {
             "X-Gantry-Gateway: scanned; outcome=clean; attachments=0"
         );
         assert_eq!(rest.trim_end(), clean);
+    }
+
+    #[tokio::test]
+    async fn encoded_markings_are_held_and_locked_attachments_are_still_opened() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let mut policy = DirectionalPolicy::preset_external_exchange();
+        policy.dirty_words = vec!["Project Falcon".to_string()];
+        policy.decryption_passwords = vec!["Canberra2026!".to_string()];
+        engine.db().put_directional_policy(&policy).unwrap();
+        let (upstream, delivered) = start_mock_upstream_exchange().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let config = SmtpGatewayConfig {
+            upstream: Some(upstream),
+            target_classification: "OFFICIAL".to_string(),
+            cdr_sandbox: false,
+            ..Default::default()
+        };
+        tokio::spawn(serve_smtp_gateway(
+            listener,
+            engine.clone(),
+            Arc::new(SmtpGatewayMetrics::new()),
+            config,
+            std::future::pending(),
+        ));
+
+        let encoded = |subject: &str, body: &str| {
+            format!(
+                "From: a@external.example\r\nSubject: {subject}\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{}",
+                STANDARD.encode(body)
+            )
+        };
+        for (eml, reason) in [
+            (
+                encoded("x", "PROTECTED\r\n\r\nBrief"),
+                QuarantineReason::MarkingMismatch,
+            ),
+            (
+                encoded("=?utf-8?Q?Caf=C3=A9_=5BSEC=3DPROTECTED=5D?=", "Hello"),
+                QuarantineReason::MarkingMismatch,
+            ),
+            (
+                encoded("x", "Notes on project falcon"),
+                QuarantineReason::DirtyWordMatch,
+            ),
+        ] {
+            let reply = send_raw_smtp(&addr, "a@external.example", "b@agency.gov.au", &eml).await;
+            assert!(reply.starts_with("550 5.7.1"), "{reply}");
+            let id = reply
+                .split("id=")
+                .nth(1)
+                .unwrap()
+                .split(')')
+                .next()
+                .unwrap();
+            let held = engine.db().get_quarantine_item(id).unwrap().unwrap();
+            assert_eq!(held.reasons, [reason], "{:?}", held.reason_details);
+        }
+        assert!(delivered.lock().await.is_empty());
+
+        // The policy knows this archive's password, so it is opened rather than held as unreadable.
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let locked = zip::write::SimpleFileOptions::default()
+            .with_aes_encryption(zip::AesMode::Aes256, "Canberra2026!");
+        zip.start_file("page.html", locked).unwrap();
+        zip.write_all(b"<html><body><p>Figures</p></body></html>")
+            .unwrap();
+        let archive = STANDARD.encode(zip.finish().unwrap().into_inner());
+        let eml = mixed_email(&format!(
+            "--OUT\r\nContent-Type: application/zip; name=\"figures.zip\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{archive}"
+        ));
+        let reply = send_raw_smtp(&addr, "a@external.example", "b@agency.gov.au", &eml).await;
+        assert!(reply.starts_with("250 "), "{reply}");
     }
 
     #[test]
