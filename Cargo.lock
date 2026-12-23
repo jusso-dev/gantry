@@ -1059,6 +1059,7 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "libc",
+ "lopdf",
  "mime_guess",
  "rand 0.8.8",
  "reqwest",

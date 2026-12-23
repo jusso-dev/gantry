@@ -539,17 +539,38 @@ async fn process_and_relay_message(
             ));
         }
     }
-    for part in &parts {
+    // Open locked attachments first, so that what is scanned is what would be delivered.
+    let opened: Vec<DecryptOutcome> = parts
+        .iter()
+        .map(|part| match part.kind {
+            MimePartKind::Attachment => attempt_controlled_decryption(
+                &part.bytes,
+                &part.name,
+                None,
+                &dir_policy.decryption_passwords,
+            ),
+            _ => DecryptOutcome::NotEncrypted,
+        })
+        .collect();
+    for (part, opened) in parts.iter().zip(&opened) {
         // A forwarded message is scanned through its own parts. Its encoded source would only
         // produce false alarms.
         if part.bytes.is_empty() || part.kind == MimePartKind::Message {
             continue;
         }
-        let sha = hex::encode(Sha256::digest(&part.bytes));
+        let bytes = match opened {
+            DecryptOutcome::NotEncrypted => &part.bytes,
+            DecryptOutcome::Decrypted {
+                plaintext_bytes, ..
+            } => plaintext_bytes,
+            // Step 3 holds the message because of this attachment.
+            DecryptOutcome::FailedClosed { .. } => continue,
+        };
+        let sha = hex::encode(Sha256::digest(bytes));
         if scanned.iter().any(|(seen, _)| *seen == sha) {
             continue;
         }
-        let scan = scan_part(engine, &part.name, part.bytes.clone(), &declared_cls).await;
+        let scan = scan_part(engine, &part.name, bytes.clone(), &declared_cls).await;
         if scan.retryable {
             bail!("malware scan unavailable: {:?}", scan.hold_reason);
         }
@@ -593,21 +614,15 @@ async fn process_and_relay_message(
     let mut attachments_scanned = 0usize;
     let mut any_sanitised = false;
     let mut replacements: Vec<MimeReplacement<'_>> = Vec::new();
-    for (idx, part) in parts.iter().enumerate() {
+    for (idx, (part, opened)) in parts.iter().zip(opened).enumerate() {
         if !matches!(part.kind, MimePartKind::Attachment | MimePartKind::Message) {
             continue;
         }
         attachments_scanned += 1;
         let (att_name, att_bytes) = (&part.name, &part.bytes);
 
-        // Decrypt + inspect markings/MIP/dirty words + Deep CDR/DLP on attachment
-        let dec = attempt_controlled_decryption(
-            att_bytes,
-            att_name,
-            None,
-            &dir_policy.decryption_passwords,
-        );
-        let (eff_bytes, dec_err) = match dec {
+        // Inspect markings/MIP/dirty words + Deep CDR/DLP on the opened attachment
+        let (eff_bytes, dec_err) = match opened {
             DecryptOutcome::NotEncrypted => (att_bytes.clone(), None),
             DecryptOutcome::Decrypted {
                 plaintext_bytes, ..
@@ -641,7 +656,6 @@ async fn process_and_relay_message(
         };
         let scan = match known {
             Some(scan) => scan.clone(),
-            // Decrypting an attachment reveals content the pass above could not see.
             None => scan_part(engine, att_name, eff_bytes.clone(), &declared_cls).await,
         };
         if scan.retryable {

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::cdr::{extract_mime_parts, MimePartKind};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
@@ -20,6 +21,8 @@ use crate::sdk::{
 const SERVICE_NAME: &str = "ProactiveDlp";
 const SERVICE_VERSION: &str = "0.1.0";
 
+/// How many archives or emails deep DLP looks inside a file.
+const MAX_NESTING: usize = 5;
 const MAX_ZIP_ENTRIES: usize = 512;
 const MAX_ZIP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ZIP_PASSTHROUGH_ENTRY_BYTES: usize = 32 * 1024 * 1024;
@@ -1390,6 +1393,14 @@ enum TextEncoding {
     Utf16Be,
 }
 
+/// Decode UTF-16 text, or `None` if the data is not UTF-16.
+pub(crate) fn utf16_to_utf8(data: &[u8]) -> Option<String> {
+    match decode_text_with_encoding(data) {
+        (_, TextEncoding::Utf8 | TextEncoding::Utf8Bom) => None,
+        (text, _) => Some(text),
+    }
+}
+
 fn detect_bomless_utf16(data: &[u8]) -> Option<TextEncoding> {
     if data.len() < 8 || !data.len().is_multiple_of(2) {
         return None;
@@ -2624,15 +2635,131 @@ fn scan_and_redact_xml_part(
     }
 }
 
+/// Scan the contents of an archive or email found inside another file. Returns `false` if `buf` is
+/// neither, so the caller should scan it as an ordinary file.
+fn scan_nested_container(
+    name: &str,
+    buf: &[u8],
+    nesting: usize,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) -> bool {
+    let is_zip = is_zip_container(buf, "");
+    let is_email = !is_zip && is_email(buf, name);
+    if !is_zip && !is_email {
+        return false;
+    }
+    let incomplete = |collector: &mut FindingCollector, reason: &str| {
+        collector.record_inspection_failure(name, reason, policy.is_enforcing());
+    };
+    if nesting >= MAX_NESTING {
+        incomplete(collector, "Nesting exceeds the DLP inspection depth");
+        return true;
+    }
+    if is_email {
+        scan_email_parts(name, buf, nesting, true, policy, custom_rules, collector);
+        return true;
+    }
+    let Ok(mut archive) = open_zip_validated(buf) else {
+        incomplete(collector, "Nested ZIP failed structural validation");
+        return true;
+    };
+    if archive.len() > MAX_ZIP_ENTRIES {
+        incomplete(
+            collector,
+            "Nested ZIP entry count exceeds the DLP inspection cap",
+        );
+    }
+    let mut remaining = MAX_ZIP_TOTAL_BYTES;
+    for i in 0..archive.len().min(MAX_ZIP_ENTRIES) {
+        let Ok(entry) = archive.by_index(i) else {
+            incomplete(collector, "Nested ZIP entry could not be opened");
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let entry_name = String::from_utf8_lossy(entry.name_raw()).into_owned();
+        let mut content = Vec::new();
+        let read = entry
+            .take(remaining as u64 + 1)
+            .read_to_end(&mut content)
+            .is_ok();
+        if !read || content.len() > remaining {
+            incomplete(collector, "Nested ZIP entry could not be fully read");
+            if read {
+                break;
+            }
+            continue;
+        }
+        remaining -= content.len();
+        scan_zip_member_bytes(
+            &format!("{name}/{entry_name}"),
+            &content,
+            nesting + 1,
+            policy,
+            custom_rules,
+            collector,
+        );
+    }
+    true
+}
+
+fn is_email(bytes: &[u8], filename: &str) -> bool {
+    filename.to_ascii_lowercase().ends_with(".eml") || crate::cdr::looks_like_eml(bytes)
+}
+
+/// Scan the decoded parts of an email. Without `include_plain_text`, skip message text that can be
+/// read in the raw message, for a caller that scans that as well.
+fn scan_email_parts(
+    name: &str,
+    message: &[u8],
+    nesting: usize,
+    include_plain_text: bool,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) {
+    let Ok(parts) = extract_mime_parts(message) else {
+        collector.record_inspection_failure(
+            name,
+            "Email could not be decoded for DLP inspection",
+            policy.is_enforcing(),
+        );
+        return;
+    };
+    for part in &parts {
+        // A forwarded message is covered by its own parts, which follow it.
+        if part.kind == MimePartKind::Message
+            || (part.kind == MimePartKind::Text && !part.is_encoded() && !include_plain_text)
+        {
+            continue;
+        }
+        scan_zip_member_bytes(
+            &format!("{name}/{}", part.name),
+            &part.bytes,
+            nesting + 1,
+            policy,
+            custom_rules,
+            collector,
+        );
+    }
+}
+
 fn scan_zip_member_bytes(
     name: &str,
     buf: &[u8],
+    nesting: usize,
     policy: &DlpPolicy,
     custom_rules: &[CompiledCustomRule<'_>],
     collector: &mut FindingCollector,
 ) -> bool {
     let lower = name.to_ascii_lowercase();
     let prev_redact = collector.has_redact_finding;
+    if scan_nested_container(name, buf, nesting, policy, custom_rules, collector) {
+        return !prev_redact && collector.has_redact_finding;
+    }
     if lower.ends_with(".xml") || lower.ends_with(".rels") {
         let (xml_str, _) = decode_text_with_encoding(buf);
         scan_xml_text_nodes(&xml_str, name, policy, custom_rules, collector);
@@ -2779,7 +2906,7 @@ pub fn scan_bytes_dlp(
                         );
                     }
                     total_scanned_bytes = total_scanned_bytes.saturating_add(buf.len());
-                    scan_zip_member_bytes(&name, &buf, policy, &custom_rules, &mut collector);
+                    scan_zip_member_bytes(&name, &buf, 1, policy, &custom_rules, &mut collector);
                     if entry_truncated {
                         break;
                     }
@@ -2826,6 +2953,19 @@ pub fn scan_bytes_dlp(
             );
         }
         return collector.into_report();
+    }
+
+    // Emails are text, so step 3 reads them too, but it cannot see inside encoded parts.
+    if is_email(bytes, filename) {
+        scan_email_parts(
+            "email",
+            bytes,
+            0,
+            false,
+            policy,
+            &custom_rules,
+            &mut collector,
+        );
     }
 
     // 3. Plain text / CSV / HTML / SVG / XML / JSON / UTF-16LE/BE (with or without BOM)
@@ -3028,15 +3168,17 @@ pub fn redact_bytes_dlp(
                         let new_redact = scan_zip_member_bytes(
                             &name,
                             &buf,
+                            1,
                             policy,
                             &custom_rules,
                             &mut collector,
                         );
+                        let inside = format!("{name}/");
                         if new_redact
-                            || collector
-                                .by_key
-                                .values()
-                                .any(|f| f.location == name && f.action_taken == DlpAction::Redact)
+                            || collector.by_key.values().any(|f| {
+                                (f.location == name || f.location.starts_with(&inside))
+                                    && f.action_taken == DlpAction::Redact
+                            })
                         {
                             any_unredacted_sensitive = true;
                         }
@@ -3162,6 +3304,29 @@ pub fn redact_bytes_dlp(
             return (report, None);
         }
         return (report, Some(bytes.to_vec()));
+    }
+
+    // Emails are text, so step 3 redacts them too, but it cannot reach inside encoded parts.
+    if is_email(bytes, filename) {
+        scan_email_parts(
+            "email",
+            bytes,
+            0,
+            false,
+            policy,
+            &custom_rules,
+            &mut collector,
+        );
+        if collector.has_redact_finding {
+            collector.record_inspection_failure(
+                "email",
+                "Sensitive content in an encoded email part cannot be redacted; failing closed",
+                true,
+            );
+        }
+        if collector.blocked {
+            return (collector.into_report(), None);
+        }
     }
 
     // 3. Plain text / CSV / HTML / SVG / XML / JSON / Markdown (inline redaction supported)
@@ -3536,12 +3701,33 @@ impl GantryService for ProactiveDlpService {
 mod tests {
     use std::sync::Arc;
 
+    use base64::Engine as _;
     use chrono::Utc;
     use gantry_identify::identify_bytes_with_name;
     use gantry_models::{BodyFormat, FileInfo, DEFAULT_CLASSIFICATION};
 
     use super::*;
     use crate::sdk::{DefaultSignatureProvider, NoopListLookup};
+
+    #[test]
+    fn redaction_fails_closed_on_content_nested_out_of_reach() {
+        let policy = DlpPolicy::preset_redact();
+        let card = b"<p>Card 4111 1111 1111 1111</p>";
+        let nested = make_zip(&[("a.zip", &make_zip(&[("page.html", card)]))]);
+        let email = format!(
+            "From: a@example.com\r\nTo: b@example.com\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}",
+            base64::engine::general_purpose::STANDARD.encode(card)
+        );
+        for (bytes, name) in [(nested, "n.zip"), (email.into_bytes(), "m.eml")] {
+            let (report, output) = redact_bytes_dlp(&bytes, "", name, &policy);
+            assert!(report.total_matches > 0, "{name}");
+            assert!(
+                output.is_none(),
+                "{name} was released with the card number in it"
+            );
+        }
+    }
 
     fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());

@@ -11,6 +11,7 @@ use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::cdr::{extract_mime_parts, MimePartKind};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
@@ -58,6 +59,9 @@ pub const UNSCANNED_CONTENTS_KEY: &str = "unscanned_contents";
 const UNSCANNED_DEPTH: &str = "archive nesting exceeds the depth limit";
 const UNSCANNED_COUNT: &str = "embedded files exceed the extraction limit";
 const UNSCANNED_UNREADABLE: &str = "an archive member could not be unpacked";
+const UNSCANNED_LOCKED: &str = "an archive member is password-protected";
+const UNSCANNED_FORMAT: &str = "this archive format cannot be opened";
+const UNSCANNED_EMAIL: &str = "an email could not be decoded";
 
 #[derive(Debug, Serialize)]
 struct MemberRow {
@@ -441,7 +445,10 @@ fn extract_zip(
                     Err(_) => continue,
                 }
             }
-            decrypted.or_else(|| Some(Err("encrypted (password unknown)".to_string())))
+            decrypted.or_else(|| {
+                state.unscanned.insert(UNSCANNED_LOCKED);
+                Some(Err("encrypted (password unknown)".to_string()))
+            })
         } else {
             match archive.by_index(i) {
                 Ok(mut file) => match read_bounded(&mut file, read_limit) {
@@ -458,6 +465,7 @@ fn extract_zip(
                     let msg = e.to_string();
                     if msg.to_ascii_lowercase().contains("password") {
                         state.encrypted_detected = true;
+                        state.unscanned.insert(UNSCANNED_LOCKED);
                         Some(Err("encrypted (password required)".to_string()))
                     } else {
                         state.unscanned.insert(UNSCANNED_UNREADABLE);
@@ -631,6 +639,35 @@ fn extract_tar(
                 });
                 state.unscanned.insert(UNSCANNED_UNREADABLE);
             }
+        }
+    }
+}
+
+/// Unpack an email into its decoded text, attachments, and the parts of forwarded messages.
+fn extract_email(
+    data: &[u8],
+    params: &ExtractParams,
+    state: &mut ExtractState,
+    out: &mut ResultBuilder,
+) {
+    let Ok(parts) = extract_mime_parts(data) else {
+        state.unscanned.insert(UNSCANNED_EMAIL);
+        return;
+    };
+    state.container_format = "EMAIL".to_string();
+    for part in parts {
+        // A forwarded message is covered by its own parts, which follow it.
+        if part.kind == MimePartKind::Message || part.bytes.is_empty() {
+            continue;
+        }
+        if state.extracted_count >= params.max_extracted {
+            state.unscanned.insert(UNSCANNED_COUNT);
+            break;
+        }
+        let description = format!("Extracted from email ({})", params.file_name);
+        record_extracted_member(state, out, params, part.name, part.bytes, description);
+        if state.bomb_detected {
+            break;
         }
     }
 }
@@ -848,10 +885,10 @@ impl GantryService for ExtractService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Unpacks ZIP (including password-protected malware archives), GZIP, TAR, TAR.GZ containers and decodes embedded Base64/PE payloads in scripts.",
+            "Unpacks ZIP (including password-protected malware archives), GZIP, TAR, TAR.GZ containers and emails, and decodes embedded Base64/PE payloads in scripts.",
             "Extraction",
             ServiceStage::Extract,
-            "archive/.*|document/office/.*|code/.*|text/.*",
+            "archive/.*|document/.*|code/.*|text/.*",
             Some("empty|metadata/.*"),
             60,
             false,
@@ -943,8 +980,25 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
         extract_gzip(data, params, &mut state, &mut out);
     } else if is_tar_buffer(data) || ftype == "archive/tar" {
         extract_tar(data, params, &mut state, &mut out);
+    } else if crate::cdr::looks_like_eml(data)
+        || params.file_name.to_ascii_lowercase().ends_with(".eml")
+    {
+        extract_email(data, params, &mut state, &mut out);
     } else if ftype.starts_with("code/") || ftype.starts_with("text/") {
         extract_embedded_script_payloads(data, params, &mut state, &mut out);
+        // Detection rules look for ASCII, so also scan a UTF-8 copy of UTF-16 text.
+        if let Some(text) = crate::dlp::utf16_to_utf8(data) {
+            record_extracted_member(
+                &mut state,
+                &mut out,
+                params,
+                params.file_name.clone(),
+                text.into_bytes(),
+                format!("UTF-8 copy of UTF-16 text ({})", params.file_name),
+            );
+        }
+    } else if ftype.starts_with("archive/") {
+        state.unscanned.insert(UNSCANNED_FORMAT);
     }
 
     if !state.unscanned.is_empty() {

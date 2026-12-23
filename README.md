@@ -230,6 +230,7 @@ Gantry is organized as a **7-crate Cargo workspace** plus a **Vite 8 + React 19 
 - [**Administrator & Deployment Guide**](docs/ADMIN_GUIDE.md) — Production security checklist, deployment, RBAC/SoD, MFA/SSO, policies, ICAP, SIEM sinks, backups, and troubleshooting.
 - [**Enterprise & Government Readiness Audit**](docs/ENTERPRISE_READINESS_AUDIT.md) — Evidence-based PSPF / ISM / IRAP / Essential Eight gap audit and 3-sprint hardening roadmap.
 - [**Security Policy**](SECURITY.md) — Supported versions, private vulnerability reporting, PoC sample handling, and response timelines.
+- [**Assurance Matrix**](docs/ASSURANCE_MATRIX.md) — Test results for each kind of prohibited content through each way into Gantry, including what is not checked.
 - [**Living Threat Model**](THREAT_MODEL.md) — Concise assets, actors, trust boundaries, data flows, top 10 abuse cases, and STRIDE posture maintained on every major PR (and full remediation ledger in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).
 - [**Architecture Guide**](docs/ARCHITECTURE.md) — Crate dependency graph, upstream Assemblyline 4 parity & ecosystem matrices, pipeline sequence diagrams, storage layout, CDR/ingress/SIEM architecture, and extension points.
 - [**Unified API & WebSocket Contract**](docs/api-contract.md) — Complete `/api/v4/*` REST (including Enterprise CDR, fast-path ingress, ICAP, and SIEM sinks), `/api/v4/ws/*` WebSocket, `/api/v1/service/*` worker, and 23-tool `/api/v4/mcp` specifications.

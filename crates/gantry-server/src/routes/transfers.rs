@@ -963,11 +963,13 @@ fn is_cdr_clean_or_sanitized(gk_eval: &GatekeeperEvalOutput) -> bool {
         .is_some_and(|rep| matches!(rep.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised))
 }
 
-/// Council H6: DLP gate fails closed when DLP did not run (`None`) or detected any matches
+/// Council H6: DLP gate fails closed when DLP did not run (`None`), did not finish, or detected any matches
 /// (even in detect-only mode) or blocked the payload.
 fn is_dlp_blocked(gk_eval: &GatekeeperEvalOutput) -> bool {
     match gk_eval.dlp_report.as_ref() {
-        Some(rep) => rep.blocked || rep.total_matches > 0 || !rep.findings.is_empty(),
+        Some(rep) => {
+            rep.blocked || rep.truncated || rep.total_matches > 0 || !rep.findings.is_empty()
+        }
         None => true,
     }
 }
@@ -6340,17 +6342,35 @@ pub async fn ingest_diode_bundle(
     .await?;
     scan.enforce(&mut gk_eval.decision);
 
+    // The receiving side enforces its own transfer policy; the sender's may differ or be wrong.
+    let dir_eval = evaluate_directional_transfer(
+        state.markings(),
+        &dir_policy,
+        &effective_source_classification(
+            &state,
+            &verified.manifest.source_classification,
+            content_report.highest_detected_marking.as_deref(),
+        ),
+        &verified.manifest.target_classification,
+        is_cdr_clean_or_sanitized(&gk_eval) && decrypt_err.is_none(),
+        is_dlp_blocked(&gk_eval),
+    );
     let pass2_clean = gk_eval.decision.allowed
+        && dir_eval.allowed
+        && !dir_eval.requires_human_approval
         && decrypt_err.is_none()
         && content_report.hold_reasons.is_empty()
         && !content_report.block_recommended;
 
     let stored_sha = sha256_hex(&effective_bytes);
-    if pass2_clean {
+    let clean_sha = if pass2_clean {
         let out_bytes = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
         let out_sha = sha256_hex(out_bytes);
         state.filestore().put(&out_sha, out_bytes).await?;
-    }
+        Some(out_sha)
+    } else {
+        None
+    };
 
     let _ = state.db().append_audit_log(
         &admin.username,
@@ -6367,7 +6387,9 @@ pub async fn ingest_diode_bundle(
             "transfer_id": verified.manifest.transfer_id,
             "filename": verified.payload_filename,
             "payload_sha256": stored_sha,
+            "clean_sha256": clean_sha,
             "pass2_clean": pass2_clean,
+            "policy_reasons": dir_eval.reasons,
             "malware_scan": scan.audit_summary(),
         }),
     );
@@ -6379,7 +6401,9 @@ pub async fn ingest_diode_bundle(
         "manifest": verified.manifest,
         "filename": verified.payload_filename,
         "payload_sha256": stored_sha,
+        "clean_sha256": clean_sha,
         "pass2_clean": pass2_clean,
+        "pass2_policy": dir_eval,
         "pass2_content_inspection": content_report,
         "pass2_gatekeeper": gk_eval.decision,
         "pass2_malware_scan": scan,

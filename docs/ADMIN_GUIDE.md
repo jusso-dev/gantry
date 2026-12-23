@@ -462,9 +462,10 @@ Transfers, external shares, connectors, the email gateway, diode ingest, and ICA
 | Situation | Transfers, shares, connectors | Email gateway | Diode ingest | ICAP |
 | :--- | :--- | :--- | :--- | :--- |
 | ClamAV or Defender is configured but down | Held for review | `451`, so the sender retries | `503`; the bundle can be ingested again | Blocked (`ICAP-SCAN-INCOMPLETE`) |
-| Archive nested or packed beyond the limits | Held for review | Quarantined, `550` | Not accepted | Blocked |
+| Archive that is locked, damaged, in an unsupported format, or nested beyond the limits | Held for review | Quarantined, `550` | Not accepted | Blocked |
 | Malware or a high threat score | Quarantined or blocked by profile | Quarantined, `550` | Not accepted | Blocked (`ICAP-MALWARE`) |
 
+- **Tested results** for every entry path are in the [assurance matrix](ASSURANCE_MATRIX.md), including what ICAP does not check.
 - **Evidence:** Quarantine items list each engine's status under `gatekeeper_summary.malware_evidence`. Audit entries name the engines that completed, and ICAP responses carry `X-Gantry-Scan-Engines`.
 - **Engines you have not configured** do not hold files. YARA and the hash lists always run.
 - **Remote ClamAV:** Files above `TLP:AMBER` or at `PROTECTED` and higher are never sent to a ClamAV daemon on another host, so they are held. Run `clamd` on the same host to scan them.

@@ -994,6 +994,12 @@ pub struct MimePart {
 }
 
 impl MimePart {
+    /// Whether the part arrived in base64 or quoted-printable, so that its content cannot be read
+    /// in the raw message.
+    pub fn is_encoded(&self) -> bool {
+        self.slot.is_encoded
+    }
+
     /// The part's content as text in its declared character set.
     ///
     /// Fails only when plain ASCII words would not be recognisable without decoding it. Other

@@ -8,6 +8,7 @@ mod ooxml;
 mod pdf;
 pub mod watermark;
 
+pub(crate) use email::looks_like_eml;
 pub use email::{
     decode_encoded_words, extract_mime_parts, replace_mime_parts, MimePart, MimePartKind,
     MimeReplacement,
