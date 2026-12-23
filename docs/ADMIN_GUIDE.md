@@ -469,6 +469,7 @@ Transfers, external shares, connectors, the email gateway, diode ingest, and ICA
 - **Engines you have not configured** do not hold files. YARA and the hash lists always run.
 - **Remote ClamAV:** Files above `TLP:AMBER` or at `PROTECTED` and higher are never sent to a ClamAV daemon on another host, so they are held. Run `clamd` on the same host to scan them.
 - **External workers** attached through `/api/v1/service/` do not take part in these scans.
+- **Email attachments** are rebuilt wherever they sit in the message, including inside forwarded messages. Message text is scanned but not rebuilt. Everything Gantry does not rebuild is forwarded byte for byte. A message that cannot be decoded is quarantined.
 - **Email and ICAP** use local engines only. Nothing is looked up in VirusTotal or MetaDefender Cloud.
 
 ### Restart behaviour

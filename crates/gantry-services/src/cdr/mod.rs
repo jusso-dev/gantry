@@ -8,7 +8,7 @@ mod ooxml;
 mod pdf;
 pub mod watermark;
 
-pub use email::{extract_mime_leaves, MimeLeaf};
+pub use email::{extract_mime_parts, replace_mime_parts, MimePart, MimePartKind, MimeReplacement};
 pub use watermark::{apply_image_watermark, apply_pdf_watermark};
 
 use std::collections::BTreeMap;

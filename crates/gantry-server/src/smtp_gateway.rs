@@ -4,7 +4,8 @@
 //! email and MIME attachment through Gantry's malware scan, decryption, protective-marking/MIP/
 //! dirty-word detector, Deep CDR rebuild, and DLP Gatekeeper pipeline:
 //! - Clean or CDR-rebuilt messages have their attachments replaced in-place with the sanitized
-//!   bytes, stamped with `X-Gantry-Gateway`, and forwarded to `--smtp-upstream` (e.g. Microsoft
+//!   bytes, wherever they sit in the message. Everything else is forwarded byte for byte, stamped
+//!   with `X-Gantry-Gateway`, and sent to `--smtp-upstream` (e.g. Microsoft
 //!   Exchange / Postfix / smart host).
 //! - Policy-violating messages (disallowed CDR, DLP violation, marking/MIP mismatch, blocked
 //!   caveat, dirty word, un-decryptable archive) are quarantined in Gantry's SQLite transfer
@@ -18,8 +19,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use chrono::Utc;
 use gantry_core::{
     attempt_controlled_decryption, evaluate_gatekeeper_with_cdr,
@@ -31,7 +30,9 @@ use gantry_models::{
     TransferDirection, TransferQuarantineItem,
 };
 use gantry_services::dlp::DlpPolicy;
-use gantry_services::extract_mime_leaves;
+use gantry_services::{
+    extract_mime_parts, replace_mime_parts, MimePart, MimePartKind, MimeReplacement,
+};
 use gantry_store::{BlobStore, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -372,78 +373,6 @@ enum MessageOutcome {
     },
 }
 
-fn find_header_body_split(raw: &[u8]) -> Option<(usize, usize)> {
-    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-        return Some((pos, pos + 4));
-    }
-    if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
-        return Some((pos, pos + 2));
-    }
-    None
-}
-
-fn extract_mime_boundary(headers_str: &str) -> Option<String> {
-    let unfolded = headers_str.replace("\r\n ", " ").replace("\r\n\t", " ");
-    for line in unfolded.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("content-type:") {
-            if let Some(idx) = lower.find("boundary=") {
-                let rest = line[idx + 9..].trim();
-                let val = if let Some(stripped) = rest.strip_prefix('"') {
-                    stripped.split('"').next().unwrap_or("")
-                } else {
-                    rest.split([';', ' ', '\t']).next().unwrap_or("")
-                };
-                let b = val.trim();
-                if !b.is_empty() && b.len() <= 128 {
-                    return Some(b.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_part_filename(part_headers: &str) -> Option<String> {
-    let unfolded = part_headers.replace("\r\n ", " ").replace("\r\n\t", " ");
-    for line in unfolded.lines() {
-        let lower = line.to_ascii_lowercase();
-        for key in ["filename=", "name="] {
-            if let Some(idx) = lower.find(key) {
-                let rest = line[idx + key.len()..].trim();
-                let val = if let Some(stripped) = rest.strip_prefix('"') {
-                    stripped.split('"').next().unwrap_or("")
-                } else {
-                    rest.split([';', ' ', '\t']).next().unwrap_or("")
-                };
-                let clean = val.trim();
-                if !clean.is_empty() {
-                    return Some(clean.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn part_is_base64(part_headers: &str) -> bool {
-    part_headers.lines().any(|l| {
-        let lower = l.to_ascii_lowercase();
-        lower.starts_with("content-transfer-encoding:") && lower.contains("base64")
-    })
-}
-
-fn wrap_base64_76(b64: &str) -> String {
-    let mut out = String::with_capacity(b64.len() + (b64.len() / 76) * 2 + 4);
-    for chunk in b64.as_bytes().chunks(76) {
-        if let Ok(s) = std::str::from_utf8(chunk) {
-            out.push_str(s);
-            out.push_str("\r\n");
-        }
-    }
-    out
-}
-
 async fn scan_part(
     engine: &GantryEngine,
     name: &str,
@@ -484,6 +413,13 @@ fn scan_verdict(
         ));
     }
     None
+}
+
+/// `name` with the extension of `rebuilt`, or `None` if rebuilding kept the extension.
+fn with_extension_of(name: &str, rebuilt: &str) -> Option<String> {
+    let (_, extension) = rebuilt.rsplit_once('.')?;
+    let (stem, current) = name.rsplit_once('.')?;
+    (!current.eq_ignore_ascii_case(extension)).then(|| format!("{stem}.{extension}"))
 }
 
 async fn process_and_relay_message(
@@ -579,37 +515,48 @@ async fn process_and_relay_message(
         });
     }
 
-    // 2. Malware-scan every decoded body part, however deeply it is nested and whether or not it
-    //    is labelled as an attachment. Mail clients open all of them.
+    // 2. Malware-scan every decoded part, however deeply it is nested and whether or not it is
+    //    labelled as an attachment. Mail clients open all of them.
+    let mut parts: Vec<MimePart> = Vec::new();
     let mut scanned: Vec<(String, ReleaseScan)> = Vec::new();
     let mut stop: Option<(String, Vec<u8>, QuarantineReason, String, Value)> = None;
-    match extract_mime_leaves(raw_msg) {
-        Ok(leaves) => {
-            for leaf in leaves.into_iter().filter(|l| !l.bytes.is_empty()) {
-                let sha = hex::encode(Sha256::digest(&leaf.bytes));
-                if scanned.iter().any(|(seen, _)| *seen == sha) {
-                    continue;
-                }
-                let scan = scan_part(engine, &leaf.name, leaf.bytes.clone(), &declared_cls).await;
-                if scan.retryable {
-                    bail!("malware scan unavailable: {:?}", scan.hold_reason);
-                }
-                if let Some((reason, detail)) = scan_verdict(&scan, &leaf.name, &profile) {
-                    stop = Some((leaf.name, leaf.bytes, reason, detail, json!(scan)));
-                    break;
-                }
-                scanned.push((sha, scan));
-            }
-        }
+    match extract_mime_parts(raw_msg) {
+        Ok(found) => parts = found,
         Err(err) => {
             stop = Some((
                 "message.eml".to_string(),
                 raw_msg.to_vec(),
                 QuarantineReason::ManualHold,
-                format!("Email could not be decoded for malware scanning: {err}"),
+                format!("Email could not be decoded for inspection: {err}"),
                 Value::Null,
             ));
         }
+    }
+    for part in &parts {
+        // A forwarded message is scanned through its own parts. Its encoded source would only
+        // produce false alarms.
+        if part.bytes.is_empty() || part.kind == MimePartKind::Message {
+            continue;
+        }
+        let sha = hex::encode(Sha256::digest(&part.bytes));
+        if scanned.iter().any(|(seen, _)| *seen == sha) {
+            continue;
+        }
+        let scan = scan_part(engine, &part.name, part.bytes.clone(), &declared_cls).await;
+        if scan.retryable {
+            bail!("malware scan unavailable: {:?}", scan.hold_reason);
+        }
+        if let Some((reason, detail)) = scan_verdict(&scan, &part.name, &profile) {
+            stop = Some((
+                part.name.clone(),
+                part.bytes.clone(),
+                reason,
+                detail,
+                json!(scan),
+            ));
+            break;
+        }
+        scanned.push((sha, scan));
     }
     if let Some((name, bytes, reason, detail, evidence)) = stop {
         let qid = quarantine_smtp_message(
@@ -635,232 +582,189 @@ async fn process_and_relay_message(
         });
     }
 
-    // 3. Parse MIME multipart attachments, inspect & CDR-rebuild each attachment in-place.
+    // 3. Inspect and CDR-rebuild every attachment and forwarded message.
     let mut attachments_scanned = 0usize;
     let mut any_sanitised = false;
-    let rebuilt_msg: Vec<u8> = if let Some((hdr_end, body_start)) = find_header_body_split(raw_msg)
-    {
-        let headers_str = String::from_utf8_lossy(&raw_msg[..hdr_end]).into_owned();
-        if let Some(boundary) = extract_mime_boundary(&headers_str) {
-            let delimiter = format!("--{boundary}");
-            let body_str = String::from_utf8_lossy(&raw_msg[body_start..]).into_owned();
-            let segments: Vec<&str> = body_str.split(&delimiter).collect();
-            let mut out_body = String::with_capacity(body_str.len() + 256);
-
-            for (idx, seg) in segments.iter().enumerate() {
-                if idx == 0 {
-                    out_body.push_str(seg);
-                    continue;
-                }
-                out_body.push_str(&delimiter);
-                if seg.starts_with("--") {
-                    out_body.push_str(seg);
-                    continue;
-                }
-                let seg_bytes = seg.as_bytes();
-                let Some((p_hdr_end, p_body_start)) = find_header_body_split(seg_bytes) else {
-                    out_body.push_str(seg);
-                    continue;
-                };
-                let part_headers = &seg[..p_hdr_end];
-                let Some(att_name) = extract_part_filename(part_headers) else {
-                    out_body.push_str(seg);
-                    continue;
-                };
-                attachments_scanned += 1;
-
-                let is_b64 = part_is_base64(part_headers);
-                let raw_part_body = &seg[p_body_start..];
-                let att_bytes = if is_b64 {
-                    let cleaned: String = raw_part_body
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect();
-                    STANDARD
-                        .decode(cleaned)
-                        .unwrap_or_else(|_| raw_part_body.as_bytes().to_vec())
-                } else {
-                    raw_part_body.as_bytes().to_vec()
-                };
-
-                // Decrypt + inspect markings/MIP/dirty words + Deep CDR/DLP on attachment
-                let dec = attempt_controlled_decryption(
-                    &att_bytes,
-                    &att_name,
-                    None,
-                    &dir_policy.decryption_passwords,
-                );
-                let (eff_bytes, dec_err) = match dec {
-                    DecryptOutcome::NotEncrypted => (att_bytes.clone(), None),
-                    DecryptOutcome::Decrypted {
-                        plaintext_bytes, ..
-                    } => (plaintext_bytes, None),
-                    DecryptOutcome::FailedClosed { reason, .. } => {
-                        (att_bytes.clone(), Some(reason))
-                    }
-                };
-                let att_report = inspect_file_markings_and_keywords(
-                    &eff_bytes,
-                    &att_name,
-                    &declared_cls,
-                    &target_cls,
-                    &dir_policy,
-                    &storage.markings,
-                );
-
-                // Decrypting an attachment reveals content the pass above could not see.
-                let eff_sha = hex::encode(Sha256::digest(&eff_bytes));
-                let known = scanned.iter().find(|(sha, _)| *sha == eff_sha);
-                let scan = match known {
-                    Some((_, scan)) => scan.clone(),
-                    None => scan_part(engine, &att_name, eff_bytes.clone(), &declared_cls).await,
-                };
-                if scan.retryable {
-                    bail!("malware scan unavailable: {:?}", scan.hold_reason);
-                }
-                let threat = scan_verdict(&scan, &att_name, &profile);
-
-                let cdr_sandbox = config.cdr_sandbox;
-                let mut gk_eval = if cdr_sandbox {
-                    evaluate_gatekeeper_with_cdr(
-                        &eff_bytes,
-                        &att_name,
-                        scan.score,
-                        &target_cls,
-                        &profile,
-                        &cdr_policy,
-                        &dlp_policy,
-                        move |cdr_bytes, file_type, fname, policy| async move {
-                            protect_bytes_with_isolation(cdr_bytes, file_type, fname, policy, true)
-                                .await
-                        },
-                    )
-                    .await
-                } else {
-                    let gk_bytes = eff_bytes.clone();
-                    let gk_name = att_name.clone();
-                    let gk_cls = target_cls.clone();
-                    let gk_prof = profile.clone();
-                    let gk_cdr = cdr_policy.clone();
-                    let gk_dlp = dlp_policy.clone();
-                    let gk_score = scan.score;
-                    tokio::task::spawn_blocking(move || {
-                        gantry_core::evaluate_gatekeeper(
-                            &gk_bytes, &gk_name, gk_score, &gk_cls, &gk_prof, &gk_cdr, &gk_dlp,
-                        )
-                    })
-                    .await
-                    .context("SMTP attachment Gatekeeper task failed")?
-                };
-                scan.enforce(&mut gk_eval.decision);
-
-                let blocked = dec_err.is_some()
-                    || threat.is_some()
-                    || !att_report.hold_reasons.is_empty()
-                    || att_report.block_recommended
-                    || !gk_eval.decision.allowed;
-
-                if blocked {
-                    let mut reasons = Vec::new();
-                    let mut details = Vec::new();
-                    if let Some((reason, detail)) = threat {
-                        reasons.push(reason);
-                        details.push(detail);
-                    }
-                    if let Some(m) = dec_err {
-                        reasons.push(QuarantineReason::EncryptedArchive);
-                        details.push(m);
-                    }
-                    if att_report.rms_protected {
-                        reasons.push(QuarantineReason::RmsProtected);
-                    }
-                    if att_report.exceeds_declared_classification
-                        || att_report.exceeds_target_classification
-                    {
-                        reasons.push(QuarantineReason::MarkingMismatch);
-                    }
-                    if !att_report.dirty_word_hits.is_empty() {
-                        reasons.push(QuarantineReason::DirtyWordMatch);
-                    }
-                    if !att_report.blocked_caveat_hits.is_empty() {
-                        reasons.push(QuarantineReason::CaveatBlocked);
-                    }
-                    if !gk_eval.decision.allowed {
-                        reasons.push(QuarantineReason::CdrDisallowed);
-                        details.push(format!(
-                            "Attachment '{}' rejected by Gatekeeper ({:?})",
-                            att_name, gk_eval.decision.final_action
-                        ));
-                    }
-                    details.extend(att_report.hold_reasons.clone());
-                    let summary = details
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| format!("Attachment '{att_name}' blocked by policy"));
-                    let qid = quarantine_smtp_message(
-                        storage,
-                        sender,
-                        recipients,
-                        &att_name,
-                        &att_bytes,
-                        &dir_policy,
-                        &profile,
-                        &declared_cls,
-                        &target_cls,
-                        att_report.highest_detected_marking.clone(),
-                        reasons,
-                        details,
-                        att_report.block_recommended,
-                        json!(scan),
-                    )
-                    .await?;
-                    return Ok(MessageOutcome::Quarantined {
-                        quarantine_id: qid,
-                        summary,
-                    });
-                }
-
-                let rebuilt_bytes = gk_eval.output_bytes.as_deref().unwrap_or(&eff_bytes);
-                if gk_eval.decision.sanitized || rebuilt_bytes != att_bytes.as_slice() {
-                    any_sanitised = true;
-                }
-
-                // Re-emit part headers + sanitized attachment body
-                if is_b64 {
-                    out_body.push_str(part_headers);
-                    out_body.push_str("\r\n\r\n");
-                    out_body.push_str(&wrap_base64_76(&STANDARD.encode(rebuilt_bytes)));
-                } else {
-                    out_body.push_str(part_headers);
-                    out_body.push_str("\r\n\r\n");
-                    out_body.push_str(&String::from_utf8_lossy(rebuilt_bytes));
-                    if !out_body.ends_with("\r\n") {
-                        out_body.push_str("\r\n");
-                    }
-                }
-            }
-
-            let mut rebuilt = Vec::with_capacity(raw_msg.len() + 128);
-            rebuilt.extend_from_slice(
-                format!(
-                    "X-Gantry-Gateway: scanned; outcome={}; attachments={attachments_scanned}\r\n",
-                    if any_sanitised { "sanitised" } else { "clean" }
-                )
-                .as_bytes(),
-            );
-            rebuilt.extend_from_slice(&raw_msg[..body_start]);
-            rebuilt.extend_from_slice(out_body.as_bytes());
-            rebuilt
-        } else {
-            let mut rebuilt = Vec::with_capacity(raw_msg.len() + 96);
-            rebuilt
-                .extend_from_slice(b"X-Gantry-Gateway: scanned; outcome=clean; attachments=0\r\n");
-            rebuilt.extend_from_slice(raw_msg);
-            rebuilt
+    let mut replacements: Vec<MimeReplacement<'_>> = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if !matches!(part.kind, MimePartKind::Attachment | MimePartKind::Message) {
+            continue;
         }
-    } else {
-        raw_msg.to_vec()
-    };
+        attachments_scanned += 1;
+        let (att_name, att_bytes) = (&part.name, &part.bytes);
+
+        // Decrypt + inspect markings/MIP/dirty words + Deep CDR/DLP on attachment
+        let dec = attempt_controlled_decryption(
+            att_bytes,
+            att_name,
+            None,
+            &dir_policy.decryption_passwords,
+        );
+        let (eff_bytes, dec_err) = match dec {
+            DecryptOutcome::NotEncrypted => (att_bytes.clone(), None),
+            DecryptOutcome::Decrypted {
+                plaintext_bytes, ..
+            } => (plaintext_bytes, None),
+            DecryptOutcome::FailedClosed { reason, .. } => (att_bytes.clone(), Some(reason)),
+        };
+        let att_report = inspect_file_markings_and_keywords(
+            &eff_bytes,
+            att_name,
+            &declared_cls,
+            &target_cls,
+            &dir_policy,
+            &storage.markings,
+        );
+
+        let scan_of = |bytes: &[u8]| {
+            let sha = hex::encode(Sha256::digest(bytes));
+            scanned
+                .iter()
+                .find(|(seen, _)| *seen == sha)
+                .map(|(_, scan)| scan)
+        };
+        let known = if part.kind == MimePartKind::Message {
+            parts[idx + 1..]
+                .iter()
+                .take_while(|p| p.kind == MimePartKind::Enclosed)
+                .filter_map(|p| scan_of(&p.bytes))
+                .max_by_key(|scan| scan.score)
+        } else {
+            scan_of(&eff_bytes)
+        };
+        let scan = match known {
+            Some(scan) => scan.clone(),
+            // Decrypting an attachment reveals content the pass above could not see.
+            None => scan_part(engine, att_name, eff_bytes.clone(), &declared_cls).await,
+        };
+        if scan.retryable {
+            bail!("malware scan unavailable: {:?}", scan.hold_reason);
+        }
+        let threat = scan_verdict(&scan, att_name, &profile);
+
+        let cdr_sandbox = config.cdr_sandbox;
+        let mut gk_eval = if cdr_sandbox {
+            evaluate_gatekeeper_with_cdr(
+                &eff_bytes,
+                att_name,
+                scan.score,
+                &target_cls,
+                &profile,
+                &cdr_policy,
+                &dlp_policy,
+                move |cdr_bytes, file_type, fname, policy| async move {
+                    protect_bytes_with_isolation(cdr_bytes, file_type, fname, policy, true).await
+                },
+            )
+            .await
+        } else {
+            let gk_bytes = eff_bytes.clone();
+            let gk_name = att_name.clone();
+            let gk_cls = target_cls.clone();
+            let gk_prof = profile.clone();
+            let gk_cdr = cdr_policy.clone();
+            let gk_dlp = dlp_policy.clone();
+            let gk_score = scan.score;
+            tokio::task::spawn_blocking(move || {
+                gantry_core::evaluate_gatekeeper(
+                    &gk_bytes, &gk_name, gk_score, &gk_cls, &gk_prof, &gk_cdr, &gk_dlp,
+                )
+            })
+            .await
+            .context("SMTP attachment Gatekeeper task failed")?
+        };
+        scan.enforce(&mut gk_eval.decision);
+
+        let blocked = dec_err.is_some()
+            || threat.is_some()
+            || !att_report.hold_reasons.is_empty()
+            || att_report.block_recommended
+            || !gk_eval.decision.allowed;
+
+        if blocked {
+            let mut reasons = Vec::new();
+            let mut details = Vec::new();
+            if let Some((reason, detail)) = threat {
+                reasons.push(reason);
+                details.push(detail);
+            }
+            if let Some(m) = dec_err {
+                reasons.push(QuarantineReason::EncryptedArchive);
+                details.push(m);
+            }
+            if att_report.rms_protected {
+                reasons.push(QuarantineReason::RmsProtected);
+            }
+            if att_report.exceeds_declared_classification
+                || att_report.exceeds_target_classification
+            {
+                reasons.push(QuarantineReason::MarkingMismatch);
+            }
+            if !att_report.dirty_word_hits.is_empty() {
+                reasons.push(QuarantineReason::DirtyWordMatch);
+            }
+            if !att_report.blocked_caveat_hits.is_empty() {
+                reasons.push(QuarantineReason::CaveatBlocked);
+            }
+            if !gk_eval.decision.allowed {
+                reasons.push(QuarantineReason::CdrDisallowed);
+                details.push(format!(
+                    "Attachment '{}' rejected by Gatekeeper ({:?})",
+                    att_name, gk_eval.decision.final_action
+                ));
+            }
+            details.extend(att_report.hold_reasons.clone());
+            let summary = details
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("Attachment '{att_name}' blocked by policy"));
+            let qid = quarantine_smtp_message(
+                storage,
+                sender,
+                recipients,
+                att_name,
+                att_bytes,
+                &dir_policy,
+                &profile,
+                &declared_cls,
+                &target_cls,
+                att_report.highest_detected_marking.clone(),
+                reasons,
+                details,
+                att_report.block_recommended,
+                json!(scan),
+            )
+            .await?;
+            return Ok(MessageOutcome::Quarantined {
+                quarantine_id: qid,
+                summary,
+            });
+        }
+
+        let rebuilt = gk_eval.output_bytes.unwrap_or(eff_bytes);
+        any_sanitised |= gk_eval.decision.sanitized || rebuilt != *att_bytes;
+        if rebuilt != *att_bytes {
+            let renamed = gk_eval.cdr_report.and_then(|report| {
+                let name = with_extension_of(att_name, &report.sanitized_filename)?;
+                Some((name, report.mime))
+            });
+            replacements.push(MimeReplacement {
+                part,
+                bytes: rebuilt,
+                renamed,
+            });
+        }
+    }
+
+    let mut rebuilt_msg = format!(
+        "X-Gantry-Gateway: scanned; outcome={}; attachments={attachments_scanned}\r\n",
+        if any_sanitised { "sanitised" } else { "clean" }
+    )
+    .into_bytes();
+    rebuilt_msg.extend(
+        replace_mime_parts(raw_msg, replacements)
+            .map_err(|err| anyhow::anyhow!("could not reassemble the message: {err}"))?,
+    );
 
     // 4. Forward rebuilt clean message to upstream SMTP relay (if configured).
     if let Some(ref upstream) = config.upstream {
@@ -987,6 +891,22 @@ async fn read_smtp_reply<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<(
     Ok((code, full))
 }
 
+/// Encode a message for SMTP `DATA` (RFC 5321 dot-stuffing and CRLF line endings), including the
+/// line that ends it. Works on bytes because mail text is often not UTF-8.
+fn dot_stuffed(message: &[u8]) -> Vec<u8> {
+    let message = message.strip_suffix(b"\n").unwrap_or(message);
+    let mut out = Vec::with_capacity(message.len() + 64);
+    for line in message.split(|b| *b == b'\n') {
+        if line.starts_with(b".") {
+            out.push(b'.');
+        }
+        out.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b".\r\n");
+    out
+}
+
 /// Forward a clean/rebuilt message to an upstream SMTP smart host (Exchange/Postfix) with RFC 5321
 /// CRLF dot-stuffing.
 async fn forward_smtp_message(
@@ -1038,19 +958,7 @@ async fn forward_smtp_message(
         bail!("Upstream SMTP DATA rejected ({code})");
     }
 
-    // RFC 5321 dot-stuffing
-    let text = String::from_utf8_lossy(message_bytes);
-    let mut stuffed = String::with_capacity(text.len() + 64);
-    for line in text.split('\n') {
-        let l = line.strip_suffix('\r').unwrap_or(line);
-        if l.starts_with('.') {
-            stuffed.push('.');
-        }
-        stuffed.push_str(l);
-        stuffed.push_str("\r\n");
-    }
-    stuffed.push_str(".\r\n");
-    w.write_all(stuffed.as_bytes()).await?;
+    w.write_all(&dot_stuffed(message_bytes)).await?;
     w.flush().await?;
 
     let (code, _) = read_smtp_reply(&mut reader).await?;
@@ -1065,6 +973,8 @@ async fn forward_smtp_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
     use gantry_markings::{au_pspf_ism_config, ClassificationEngine};
     use gantry_services::ClamAvService;
 
@@ -1119,7 +1029,7 @@ mod tests {
         assert!(reply.starts_with("250 "), "{reply}");
         assert_eq!(delivered.lock().await.len(), 1);
 
-        // Unnamed, and one multipart deeper than the attachment loop looks.
+        // Unnamed, and inside a nested multipart.
         let eicar = STANDARD
             .encode(r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
         let nested = mixed_email(&format!(
@@ -1161,6 +1071,141 @@ mod tests {
     }
 
     use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn attachments_are_rebuilt_wherever_they_sit_and_the_rest_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let (upstream, delivered) = start_mock_upstream_exchange().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let config = SmtpGatewayConfig {
+            upstream: Some(upstream),
+            target_classification: "OFFICIAL".to_string(),
+            cdr_sandbox: false,
+            ..Default::default()
+        };
+        tokio::spawn(serve_smtp_gateway(
+            listener,
+            engine,
+            Arc::new(SmtpGatewayMetrics::new()),
+            config,
+            std::future::pending(),
+        ));
+
+        let page = "<html><body><p>Figures</p><script>alert(1)</script></body></html>";
+        let b64 = STANDARD.encode(page);
+        let base64_page = format!("Content-Transfer-Encoding: base64\r\n\r\n{b64}");
+        let html = "Content-Type: text/html; name=\"figures.html\"\r\n";
+        let cases = [
+            (
+                "one multipart deeper",
+                mixed_email(&format!(
+                    "--OUT\r\nContent-Type: multipart/related; boundary=\"IN\"\r\n\r\n\
+                     --IN\r\n{html}{base64_page}\r\n--IN--"
+                )),
+            ),
+            (
+                "no name",
+                mixed_email(&format!(
+                    "--OUT\r\nContent-Type: application/octet-stream\r\n{base64_page}"
+                )),
+            ),
+            (
+                "only an international name",
+                mixed_email(&format!(
+                    "--OUT\r\nContent-Type: text/html\r\n\
+                     Content-Disposition: attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.html\r\n\
+                     {base64_page}"
+                )),
+            ),
+            (
+                "quoted-printable",
+                mixed_email(&format!(
+                    "--OUT\r\n{html}Content-Transfer-Encoding: quoted-printable\r\n\r\n{}",
+                    page.replace("<script>", "<scr=\r\nipt>")
+                )),
+            ),
+            (
+                "inside a forwarded message",
+                mixed_email(&format!(
+                    "--OUT\r\nContent-Type: message/rfc822\r\n\r\n\
+                     From: x@external.example\r\nSubject: original\r\n\
+                     Content-Type: multipart/mixed; boundary=\"FWD\"\r\n\r\n\
+                     --FWD\r\n{html}{base64_page}\r\n--FWD--"
+                )),
+            ),
+            (
+                "the whole message",
+                format!("From: p@external.example\r\nSubject: x\r\n{html}{base64_page}"),
+            ),
+        ];
+        for (case, eml) in cases {
+            let before = extract_mime_parts(eml.as_bytes()).unwrap();
+            let decoded = |parts: &[MimePart]| {
+                parts
+                    .iter()
+                    .filter(|p| p.kind != MimePartKind::Message)
+                    .map(|p| String::from_utf8_lossy(&p.bytes).into_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                decoded(&before).iter().any(|t| t.contains("<script")),
+                "{case}"
+            );
+
+            let reply = send_raw_smtp(&addr, "p@external.example", "a@agency.gov.au", &eml).await;
+            assert!(reply.starts_with("250 "), "{case}: {reply}");
+            let message = delivered.lock().await.pop().unwrap();
+            assert!(
+                message.contains("outcome=sanitised; attachments=1"),
+                "{case}: {message}"
+            );
+            assert!(!message.contains(&b64), "{case}: {message}");
+            let after = decoded(&extract_mime_parts(message.as_bytes()).unwrap());
+            assert_eq!(after.len(), decoded(&before).len(), "{case}");
+            assert!(
+                after.iter().any(|t| t.contains("Figures")),
+                "{case}: {after:?}"
+            );
+            assert!(
+                after.iter().all(|t| !t.contains("<script")),
+                "{case}: {after:?}"
+            );
+        }
+
+        // With nothing to rebuild, the message arrives exactly as it was sent.
+        let clean = mixed_email(
+            "--OUT\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: quoted-printable\r\n\
+             \r\n<p>caf=C3=A9</p>",
+        );
+        let reply = send_raw_smtp(&addr, "p@external.example", "a@agency.gov.au", &clean).await;
+        assert!(reply.starts_with("250 "), "{reply}");
+        let message = delivered.lock().await.pop().unwrap();
+        let (stamp, rest) = message.split_once("\r\n").unwrap();
+        assert_eq!(
+            stamp,
+            "X-Gantry-Gateway: scanned; outcome=clean; attachments=0"
+        );
+        assert_eq!(rest.trim_end(), clean);
+    }
+
+    #[test]
+    fn dot_stuffing_keeps_text_that_is_not_utf8() {
+        // "voilà" in Latin-1
+        assert_eq!(
+            dot_stuffed(b"Subject: x\r\n\r\nvoil\xE0\n.hidden\r\n"),
+            b"Subject: x\r\n\r\nvoil\xE0\r\n..hidden\r\n.\r\n"
+        );
+    }
+
+    #[test]
+    fn rebuilt_attachments_take_their_new_extension() {
+        let renamed = with_extension_of("Q3 plan.docm", "Q3_plan.docx");
+        assert_eq!(renamed.as_deref(), Some("Q3 plan.docx"));
+        assert_eq!(with_extension_of("a.PDF", "a.pdf"), None);
+        assert_eq!(with_extension_of("README", "README"), None);
+    }
 
     async fn start_mock_upstream_exchange() -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
