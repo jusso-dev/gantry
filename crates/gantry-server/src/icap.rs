@@ -2654,3 +2654,54 @@ fn sanitize_header_value(raw: &str) -> String {
         .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
         .collect()
 }
+
+/// Entry point for the `icap` fuzz target in `fuzz/`: read a request as the server would, then
+/// check that rebuilding an upload form leaves its parts as they were.
+#[cfg(fuzzing)]
+pub fn fuzz_request(data: &[u8]) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut reader = data;
+        let Ok(Some(head)) = read_header_block(&mut reader).await else {
+            return;
+        };
+        let Ok(request) = parse_icap_request_headers(&head) else {
+            return;
+        };
+        let _ = (extract_policy_param(&request.uri), request.allow_204());
+        let is_respmod = request.method == "RESPMOD";
+        let mut replies = Vec::new();
+        let Ok(payload) =
+            read_encapsulated_payload(&mut reader, &mut replies, &request.headers, is_respmod)
+                .await
+        else {
+            return;
+        };
+        let (req, res) = (payload.req_hdr.as_deref(), payload.res_hdr.as_deref());
+        let _ = resolve_http_target_metadata(req, res, is_respmod);
+        for header in [req, res].into_iter().flatten() {
+            let _ = strip_range_headers(header);
+            let _ = find_non_identity_content_encoding(header);
+        }
+        let (Some(header), Some(body)) = (req, payload.body) else {
+            return;
+        };
+        let Some(content_type) = extract_http_header(header, "content-type") else {
+            return;
+        };
+        let _ = RequestText::parse(&content_type, &body);
+        let Some(boundary) = extract_multipart_boundary(&content_type) else {
+            return;
+        };
+        if let Ok(parts) = parse_multipart_parts(&body, &boundary) {
+            let rebuilt = reassemble_multipart_parts(&parts, &boundary);
+            let again = parse_multipart_parts(&rebuilt, &boundary).expect("rebuilt form is valid");
+            let flat = |parts: Vec<MultipartPart>| -> Vec<_> {
+                parts.into_iter().map(|p| (p.raw_headers, p.body)).collect()
+            };
+            assert_eq!(flat(parts), flat(again), "rebuilding changed a form");
+        }
+    });
+}

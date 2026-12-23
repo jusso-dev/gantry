@@ -94,26 +94,89 @@ fn odt(text: &str) -> Vec<u8> {
     ])
 }
 
-/// A PDF whose page text is compressed, as real ones are.
-fn pdf(text: &str) -> Vec<u8> {
+/// How a PDF stores its text.
+#[derive(Clone, Copy, PartialEq)]
+enum PdfText {
+    /// As letters.
+    Letters,
+    /// As glyph numbers with a table that says which letter each one is, as Chrome, LibreOffice,
+    /// and most other programs do.
+    Glyphs,
+    /// As glyph numbers in a watermark, which the page draws by reference.
+    Watermark,
+    /// As glyph numbers with nothing to say what they are.
+    Unreadable,
+}
+
+/// A PDF whose text is compressed, as real ones are.
+fn pdf(text: &str, stored: PdfText) -> Vec<u8> {
     use lopdf::{dictionary, Document, Object, Stream};
     let mut doc = Document::with_version("1.5");
-    let pages = doc.new_object_id();
-    let font = doc.add_object(dictionary! {
+    let mut font = dictionary! {
         "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
-    });
-    let content = format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET {}", " ".repeat(200));
+    };
+    let mut shown = format!("({text})");
+    if stored != PdfText::Letters {
+        font = dictionary! {
+            "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "ABCDEF+Sans",
+            "Encoding" => "Identity-H",
+        };
+        // Each letter's glyph number is one more than its character code.
+        let table = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+            /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
+            1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+            1 beginbfrange\n<0021> <007F> <0020>\nendbfrange\n\
+            endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend";
+        if stored != PdfText::Unreadable {
+            let table = doc.add_object(Stream::new(dictionary! {}, table.into()));
+            font.set("ToUnicode", table);
+        }
+        let codes: String = text.bytes().map(|b| format!("{:04X}", b + 1)).collect();
+        shown = format!("<{codes}>");
+    }
+    let font = doc.add_object(font);
+    let mut resources = dictionary! { "Font" => dictionary! { "F1" => font } };
+    let mut content = format!("BT /F1 12 Tf 72 720 Td {shown} Tj ET {}", " ".repeat(200));
+    if stored == PdfText::Watermark {
+        let form = dictionary! {
+            "Type" => "XObject", "Subtype" => "Form", "Resources" => resources.clone(),
+            "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        let form = doc.add_object(Stream::new(form, content.into_bytes()));
+        resources.set("XObject", dictionary! { "Fm0" => form });
+        content = "q /Fm0 Do Q".to_string();
+    }
+    let pages = doc.new_object_id();
     let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
     let page = doc.add_object(dictionary! {
         "Type" => "Page", "Parent" => pages, "Contents" => content,
         "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
-        "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        "Resources" => resources,
     });
     let tree = dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
     doc.objects.insert(pages, Object::Dictionary(tree));
     let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
     doc.trailer.set("Root", catalog);
     doc.compress();
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+fn locked_pdf() -> Vec<u8> {
+    use lopdf::{EncryptionState, EncryptionVersion, Object, Permissions, StringFormat};
+    let mut doc = lopdf::Document::load_mem(&pdf(HARMLESS, PdfText::Letters)).unwrap();
+    let id = Object::String(b"0123456789abcdef".to_vec(), StringFormat::Literal);
+    doc.trailer.set("ID", vec![id.clone(), id]);
+    let version = EncryptionVersion::V2 {
+        document: &doc,
+        owner_password: "unknown",
+        user_password: "unknown",
+        key_length: 128,
+        permissions: Permissions::all(),
+    };
+    let state = EncryptionState::try_from(version).unwrap();
+    doc.encrypt(&state).unwrap();
     let mut out = Vec::new();
     doc.save_to(&mut out).unwrap();
     out
@@ -218,11 +281,26 @@ fn displayed_samples(text: &str) -> Vec<Sample> {
             "figures.html",
             html(&format!("{start}\u{200B}{end}")),
         ),
-        ("PDF", "figures.pdf", pdf(text)),
+        (
+            "partly bold RTF",
+            "figures.rtf",
+            format!("{{\\rtf1\\ansi {{\\b {start}}}{end}\\par}}").into_bytes(),
+        ),
+        ("PDF", "figures.pdf", pdf(text, PdfText::Letters)),
+        (
+            "PDF as saved by Chrome or LibreOffice",
+            "figures.pdf",
+            pdf(text, PdfText::Glyphs),
+        ),
+        (
+            "PDF watermark",
+            "figures.pdf",
+            pdf(text, PdfText::Watermark),
+        ),
         (
             "PDF in a zip",
             "figures.zip",
-            zip_of(&[("figures.pdf", &pdf(text))]),
+            zip_of(&[("figures.pdf", &pdf(text, PdfText::Glyphs))]),
         ),
     ]
     .into_iter()
@@ -271,6 +349,7 @@ fn unreadable_samples() -> Vec<Sample> {
         nested = zip_of(&[("inner.zip", &nested)]);
     }
     [
+        ("locked PDF", "figures.pdf", locked_pdf()),
         ("locked zip", "figures.zip", locked.clone()),
         (
             "locked zip in a zip",
@@ -807,6 +886,15 @@ fn hazards() -> Vec<Hazard> {
             "File that cannot be read",
             vec![unreadable_samples()],
             false,
+        ),
+        hazard(
+            "PDF that does not say which letters it shows",
+            vec![vec![Sample {
+                wrapping: "PDF",
+                name: "figures.pdf".to_string(),
+                bytes: pdf("Figures for the last quarter", PdfText::Unreadable),
+            }]],
+            true,
         ),
         hazard(ANTIVIRUS_OUTAGE, documents(HARMLESS), false),
         hazard("Protective marking", marking, true),

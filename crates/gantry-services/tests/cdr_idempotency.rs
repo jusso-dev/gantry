@@ -573,6 +573,99 @@ fn html_and_svg_rebuild_fidelity_and_strict_idempotency() {
 }
 
 #[test]
+fn csv_formulas_are_neutralised_whatever_separator_the_spreadsheet_uses() {
+    let policy = CdrPolicy::preset_default();
+    let clean = |csv: &str| {
+        let (report, out) = protect_bytes(csv.as_bytes(), "text/csv", "a.csv", &policy);
+        (report.outcome, String::from_utf8(out.unwrap()).unwrap())
+    };
+    for (csv, expected) in [
+        (
+            "a,b\nx;=cmd|'/c calc'!A1,1\n",
+            "a,b\nx;'=cmd|'/c calc'!A1,1\n",
+        ),
+        ("a;b\nx,=HYPERLINK(1);1\n", "a;b\nx,'=HYPERLINK(1);1\n"),
+        ("a,b\nx\t @SUM(1),1\n", "a,b\nx\t' @SUM(1),1\n"),
+        ("a,b\n1,\"x;\"\"=cmd|1\"\n", "a,b\n1,\"x;'\"\"=cmd|1\"\n"),
+        ("a,b\nx;=A1,cmd|1\n", "a,b\nx;'=A1,cmd|1\n"),
+        ("a,b\n1,\"x\n=cmd|1\"\n", "a,b\n1,\"x\n'=cmd|1\"\n"),
+    ] {
+        let (outcome, out) = clean(csv);
+        assert_eq!((outcome, out.as_str()), (CdrOutcome::Sanitised, expected));
+        assert_eq!(clean(&out), (CdrOutcome::Clean, out.clone()));
+    }
+    for csv in [
+        "name,phone\nSmith; +61 400 000 000,\"x\n- first\"\n",
+        // Not ASCII within the first four bytes, where `sep=` is looked for.
+        "a\u{e9}\u{e9},b\n",
+    ] {
+        assert_eq!(clean(csv), (CdrOutcome::Clean, csv.to_string()));
+    }
+    // Removing NUL bytes must not reveal another kind of file.
+    for hidden in [
+        &b"\0PK\x03\x04a,b"[..],
+        b"\0PK\x05\x06a,b",
+        b"a,<html><script>x()</script>\0\n",
+        b"a,b\n1,%P\0DF-1.4\n",
+    ] {
+        let (report, _) = protect_bytes(hidden, "text/csv", "a.csv", &policy);
+        assert_eq!(report.outcome, CdrOutcome::Disallowed);
+    }
+    // Rows that end in a lone carriage return.
+    let (_, once) = clean("\t\u{8}x\ra,\u{5}b\t=1\n");
+    assert_eq!(clean(&once), (CdrOutcome::Clean, once.clone()));
+}
+
+/// Each of these ran in a real browser while a cleaner that read markup differently from browsers
+/// reported the page as clean.
+#[test]
+fn html_that_browsers_read_differently_is_still_disarmed() {
+    // The outputs were loaded in Chromium to confirm that nothing in them runs.
+    for (markup, cleaned) in [
+        (
+            r#"<img src=x onerror=run() <x>"#,
+            r#"&lt;img src=x onerror=run() <x>"#,
+        ),
+        (r#"<script <x>run()</script>"#, r#"&lt;script <x>run()"#),
+        (
+            r#"<iframe srcdoc="<script>run()</script>" <x></iframe>"#,
+            r#"&lt;iframe srcdoc="" <x>"#,
+        ),
+        (r#"<!--><script>run()</script>-->"#, r#"-->"#),
+        (r#"<!---><script>run()</script>-->"#, r#"-->"#),
+        (r#"<!-- --!><script>run()</script>-->"#, r#"-->"#),
+        (r#"<![CDATA[><script>run()</script>]]>"#, r#"]]>"#),
+        (r#"<?xml version="1.0" ><script>run()</script>?>"#, r#"?>"#),
+        (
+            r#"<textarea><a href="</textarea><img src=x onerror=run()>"></textarea>"#,
+            r#"<textarea>&lt;a href="</textarea><img src=x>"></textarea>"#,
+        ),
+        (
+            r#"<noscript><a href="</noscript><img src=x onerror=run()>"></noscript>"#,
+            r#"<a href="</noscript><img src=x onerror=run()>">"#,
+        ),
+        (
+            r#"<xmp><a href="</xmp><img src=x onerror=run()>"></xmp>"#,
+            r#"<a href="</xmp><img src=x onerror=run()>">"#,
+        ),
+        (
+            r#"<noframes><a href="</noframes><img src=x onerror=run()>"></noframes>"#,
+            r#"<a href="</noframes><img src=x onerror=run()>">"#,
+        ),
+    ] {
+        let page = |body: &str| format!("<html><body><p>Hello</p>{body}</body></html>");
+        let input = page(markup);
+        let policy = CdrPolicy::preset_default();
+        let (report, out) = protect_bytes(input.as_bytes(), "code/html", "a.html", &policy);
+        assert_eq!(report.outcome, CdrOutcome::Sanitised, "{markup}");
+        assert_eq!(String::from_utf8(out.unwrap()).unwrap(), page(cleaned));
+        let strict = CdrPolicy::preset_strict();
+        let (report, _) = protect_bytes(input.as_bytes(), "code/html", "a.html", &strict);
+        assert_ne!(report.outcome, CdrOutcome::Clean, "{markup}");
+    }
+}
+
+#[test]
 fn ordinary_doctypes_are_kept_and_ones_that_define_entities_are_not() {
     let strict = CdrPolicy::preset_strict();
     let page = |doctype: &str| format!("{doctype}<html><body><p>Hello</p></body></html>");

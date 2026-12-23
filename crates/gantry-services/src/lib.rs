@@ -7,6 +7,7 @@ pub mod external_intel;
 pub mod extract;
 pub mod frankenstrings;
 pub mod mde;
+pub mod pdf_text;
 pub mod safelist_badlist;
 pub mod sbom_vuln;
 pub mod script_doc;
@@ -22,8 +23,8 @@ use gantry_models::Signature;
 pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
     apply_image_watermark, apply_pdf_watermark, decode_encoded_words, disarm_bytes,
-    extract_mime_parts, protect_bytes, replace_mime_parts, CdrReport, CdrSanitizerService, DisarmedElement, MimePart, MimePartKind,
-    MimeReplacement,
+    extract_mime_parts, protect_bytes, replace_mime_parts, CdrReport, CdrSanitizerService,
+    DisarmedElement, MimePart, MimePartKind, MimeReplacement,
 };
 pub use characterize::CharacterizeService;
 pub use clamav::{
@@ -42,6 +43,7 @@ pub use mde::{
     scan_bytes_mde_local, MdeCloudStatus, MdeLocalHealth, MdeLocalScanOutcome,
     MicrosoftDefenderCloudService, MicrosoftDefenderService,
 };
+pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
 pub use safelist_badlist::SafelistBadlistService;
 pub use sbom_vuln::{
     assess_bytes_sbom_vuln, build_cyclonedx_sbom, compare_versions, extract_components,
@@ -59,7 +61,7 @@ pub use threat_feeds::{
     lookup_metadefender_ioc, parse_malwarebazaar_sha256_feed, parse_threatfox_json_feed,
     parse_yara_bundle,
 };
-pub use visible_text::{visible_html_text, without_invisible_characters};
+pub use visible_text::{displayed_text, without_invisible_characters};
 pub use yara_scanner::{
     compute_signatures_fingerprint, default_signatures, evaluate_rule, parse_yara_rules,
     CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule, YaraScannerService,

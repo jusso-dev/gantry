@@ -55,6 +55,7 @@ const LINE_ELEMENTS: &[&str] = &[
 ];
 
 /// Remove characters that take up no space, such as a zero-width space in the middle of a word.
+/// These include NUL, which is every other byte of English text in UTF-16.
 /// Returns `None` if there are none.
 pub fn without_invisible_characters(text: &str) -> Option<String> {
     text.contains(is_invisible)
@@ -62,15 +63,207 @@ pub fn without_invisible_characters(text: &str) -> Option<String> {
 }
 
 fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+    matches!(c, '\0' | '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
         | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
+}
+
+/// The text a reader sees in a web page, HTML email, or RTF document, or `None` if `source` is
+/// plain text already. Some of `source` is left out, so search that as well.
+pub fn displayed_text(source: &str) -> Option<String> {
+    if source.trim_start().starts_with("{\\rtf") {
+        Some(rtf_text(source))
+    } else {
+        visible_html_text(source)
+    }
+}
+
+/// RTF groups that hold data rather than text.
+const RTF_DATA: &[&str] = &[
+    "bkmkend",
+    "bkmkstart",
+    "blipuid",
+    "colorschememapping",
+    "colortbl",
+    "datastore",
+    "expandedcolortbl",
+    "falt",
+    "fontemb",
+    "fonttbl",
+    "generator",
+    "latentstyles",
+    "listoverridetable",
+    "listtable",
+    "objdata",
+    "panose",
+    "pict",
+    "rsidtbl",
+    "stylesheet",
+    "themedata",
+    "xmlnstbl",
+];
+
+/// RTF groups whose text stands apart from the text around them.
+const RTF_SEPARATE: &[&str] = &[
+    "annotation",
+    "author",
+    "category",
+    "company",
+    "doccomm",
+    "footer",
+    "footerf",
+    "footerl",
+    "footerr",
+    "footnote",
+    "header",
+    "headerf",
+    "headerl",
+    "headerr",
+    "keywords",
+    "manager",
+    "shptxt",
+    "sn",
+    "subject",
+    "sv",
+    "title",
+];
+
+/// The text of an RTF document. Formatting codes may appear anywhere, even inside a word:
+/// `\b PROT\b0 ECTED`.
+fn rtf_text(source: &str) -> String {
+    #[derive(Clone, Copy)]
+    struct Group {
+        is_data: bool,
+        is_separate: bool,
+        /// How many characters after `\u` repeat it for programs that do not know Unicode.
+        repeats: usize,
+    }
+    let mut out = String::with_capacity(source.len() / 2);
+    let mut group = Group {
+        is_data: false,
+        is_separate: false,
+        repeats: 1,
+    };
+    let mut outer = Vec::new();
+    let mut to_skip = 0;
+    let mut i = 0;
+    while let Some(c) = source[i..].chars().next() {
+        i += c.len_utf8();
+        let shown = match c {
+            '{' => {
+                outer.push(group);
+                group.is_separate = false;
+                to_skip = 0;
+                continue;
+            }
+            '}' => {
+                if group.is_separate {
+                    out.push('\n');
+                }
+                group = outer.pop().unwrap_or(group);
+                to_skip = 0;
+                continue;
+            }
+            '\r' | '\n' => continue,
+            '\\' => {
+                let Some(symbol) = source[i..].chars().next() else {
+                    break;
+                };
+                if symbol.is_ascii_alphabetic() {
+                    let (word, number, end) = rtf_control_word(source, i);
+                    i = end;
+                    match word {
+                        "par" | "line" | "sect" | "page" | "column" | "row" | "cell"
+                        | "nestcell" | "nestrow" => '\n',
+                        "tab" | "emspace" | "enspace" | "qmspace" => ' ',
+                        "emdash" | "endash" => '-',
+                        "lquote" | "rquote" => '\'',
+                        "ldblquote" | "rdblquote" => '"',
+                        "u" => {
+                            to_skip = group.repeats;
+                            let code = number.unwrap_or(0).rem_euclid(0x10000) as u32;
+                            if !group.is_data {
+                                out.extend(char::from_u32(code).filter(|&c| !is_invisible(c)));
+                            }
+                            continue;
+                        }
+                        "uc" => {
+                            group.repeats = number.unwrap_or(1).clamp(0, 16) as usize;
+                            continue;
+                        }
+                        "bin" => {
+                            i = (i + number.unwrap_or(0).max(0) as usize).min(source.len());
+                            while !source.is_char_boundary(i) {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        _ => {
+                            group.is_data |= RTF_DATA.binary_search(&word).is_ok();
+                            if RTF_SEPARATE.binary_search(&word).is_ok() {
+                                group.is_separate = true;
+                                out.push('\n');
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    i += symbol.len_utf8();
+                    match symbol {
+                        '\'' => {
+                            let code = source
+                                .get(i..i + 2)
+                                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                            let Some(code) = code else { continue };
+                            i += 2;
+                            char::from(code)
+                        }
+                        '\r' | '\n' => '\n',
+                        '~' => ' ',
+                        '_' => '-',
+                        '\\' | '{' | '}' => symbol,
+                        _ => continue,
+                    }
+                }
+            }
+            other => other,
+        };
+        if to_skip > 0 {
+            to_skip -= 1;
+        } else if !group.is_data && !is_invisible(shown) {
+            out.push(shown);
+        }
+    }
+    out
+}
+
+/// Read a control word such as `fs24 ` at `start`. Returns its name, its number, and where it ends,
+/// which is after the one space that may follow.
+fn rtf_control_word(source: &str, start: usize) -> (&str, Option<i32>, usize) {
+    let rest = &source[start..];
+    let name_len = rest
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    let digits = &rest[name_len..];
+    let sign = usize::from(digits.starts_with('-'));
+    let digits_len = digits[sign..]
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len() - sign);
+    let number_len = if digits_len == 0 {
+        0
+    } else {
+        sign + digits_len
+    };
+    let number = digits[..number_len].parse().ok();
+    let end = name_len + number_len;
+    let space = usize::from(rest[end..].starts_with(' '));
+    (&rest[..name_len], number, start + end + space)
 }
 
 /// The text of a web page or HTML email with its markup removed and character codes decoded.
 /// Returns `None` if `source` has neither.
 ///
 /// Attributes and comments are left out, so search `source` as well.
-pub fn visible_html_text(source: &str) -> Option<String> {
+fn visible_html_text(source: &str) -> Option<String> {
     let bytes = source.as_bytes();
     let is_tag = |i: usize| {
         bytes
@@ -220,6 +413,8 @@ mod tests {
     #[test]
     fn line_elements_are_sorted_for_searching() {
         assert!(LINE_ELEMENTS.is_sorted());
+        assert!(RTF_DATA.is_sorted());
+        assert!(RTF_SEPARATE.is_sorted());
     }
 
     #[test]
@@ -256,10 +451,44 @@ mod tests {
     }
 
     #[test]
+    fn rtf_reads_as_it_looks() {
+        for source in [
+            r"{\rtf1 PROTECTED}",
+            r"{\rtf1\ansi{\fonttbl\f0 Sans;}\f0\b PROT\b0 ECTED\par}",
+            r"{\rtf1 {\b PROT}{\i ECTED}}",
+            r"{\rtf1 PROT\-EC\'54ED}",
+            r"{\rtf1\uc1 P\u82?OTECTED}",
+            r"{\rtf1\uc2 PR\u79\'4f\'4fTECTED}",
+            r"{\rtf1{\*\shpinst{\sp{\sv PROTECTED}}}}",
+            r"{\rtf1 {\pict 00PRO}PROTECTED}",
+            "{\\rtf1 PROT\r\nECTED}",
+        ] {
+            let text = displayed_text(source).expect(source);
+            assert_eq!(text.trim(), "PROTECTED", "{source}");
+        }
+        let header = displayed_text(r"{\rtf1{\header SECRET}Body\tab x\~y\cell z}").unwrap();
+        assert_eq!(header, "\nSECRET\nBody x y\nz");
+        for source in [
+            r"{\rtf1\",
+            r"{\rtf1\'",
+            r"{\rtf1\u",
+            r"{\rtf1\bin99 é",
+            r"{\rtf1\'é}",
+            r"}}{\rtf",
+        ] {
+            let _ = displayed_text(source);
+        }
+    }
+
+    #[test]
     fn invisible_characters_are_removed() {
         assert_eq!(
             without_invisible_characters("PRO\u{200B}TEC\u{AD}TED").as_deref(),
             Some("PROTECTED")
+        );
+        assert_eq!(
+            without_invisible_characters("P\0R\0O\0").as_deref(),
+            Some("PRO")
         );
         assert_eq!(without_invisible_characters("PROTECTED"), None);
     }

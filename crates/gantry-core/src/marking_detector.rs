@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
 use gantry_services::{
-    decode_encoded_words, extract_mime_parts, visible_html_text, without_invisible_characters,
+    decode_encoded_words, displayed_text, extract_mime_parts, pdf_shown_text, without_invisible_characters,
     MimePartKind,
 };
 use quick_xml::events::Event;
@@ -31,6 +31,8 @@ use zip::ZipArchive;
 const MAX_EXTRACTED_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Text that needs no unpacking is already in memory, so more of it can be read.
 const MAX_PLAIN_TEXT_BYTES: usize = 32 * 1024 * 1024;
+/// Page drawing instructions, which are mostly not text.
+const MAX_PDF_CONTENT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CONTAINER_ENTRIES: usize = 512;
 const MAX_ZIP_RECURSION_DEPTH: usize = 3;
 
@@ -189,12 +191,12 @@ fn inspect(
         );
     }
 
-    // Read web pages and HTML email as they look on screen, as well as in their raw form.
+    // Read web pages, HTML email, and RTF as they look on screen, as well as in their raw form.
     for i in 0..segments.len() {
         if let Some(text) = without_invisible_characters(&segments[i].text) {
             segments[i].text = text;
         }
-        if let Some(text) = visible_html_text(&segments[i].text) {
+        if let Some(text) = displayed_text(&segments[i].text) {
             segments.push(ExtractedSegment {
                 source: segments[i].source.clone(),
                 text,
@@ -591,25 +593,24 @@ fn extract_eml_segments(
         }
     }
 
-    let mut special_headers = String::new();
-    for line in unfolded_headers {
-        let low = line.to_ascii_lowercase();
-        if low.starts_with("x-protective-marking:")
-            || low.starts_with("classification:")
-            || low.starts_with("sensitivity:")
-            || low.starts_with("subject:")
-            || low.starts_with("x-ms-exchange-organization-classification:")
-        {
-            // Mail software encodes the whole line as soon as one character is not ASCII.
-            special_headers.push_str(&decode_encoded_words(&line));
-            special_headers.push('\n');
-        }
+    // Mail software encodes the whole line as soon as one character is not ASCII. A code that is
+    // damaged is shown as it stands, so the raw line counts too.
+    let raw_headers = unfolded_headers.join("\n");
+    let headers = decode_encoded_words(&raw_headers);
+    let lower_headers = raw_headers.to_ascii_lowercase();
+    if ["=?utf-7", "=?unicode-1-1-utf-7", "=?utf-32"]
+        .iter()
+        .any(|charset| lower_headers.contains(charset))
+    {
+        warnings.push(format!(
+            "Email '{filename}' has a header that could not be read for protective marking inspection"
+        ));
     }
-    if !special_headers.is_empty() {
-        segments.push(ExtractedSegment {
+    for text in [Some(&headers), (headers != raw_headers).then_some(&raw_headers)] {
+        segments.extend(text.map(|text| ExtractedSegment {
             source: "eml:headers".to_string(),
-            text: special_headers,
-        });
+            text: text.clone(),
+        }));
     }
     if !body_part.trim().is_empty() {
         segments.push(ExtractedSegment {
@@ -731,6 +732,33 @@ fn extract_pdf_segments(
                 }
             }
         }
+        // Most programs store glyph numbers instead of letters, which the search above cannot read.
+        let shown = pdf_shown_text(&doc, MAX_PDF_CONTENT_BYTES);
+        for text in [
+            shown.pages.split,
+            shown.pages.joined,
+            shown.forms.split,
+            shown.forms.joined,
+        ] {
+            if !text.trim().is_empty() {
+                segments.push(ExtractedSegment {
+                    source: "pdf:content".to_string(),
+                    text,
+                });
+            }
+        }
+        if shown.incomplete {
+            warnings.push(
+                "PDF has text that could not be read for protective marking inspection; held for review"
+                    .to_string(),
+            );
+        }
+        // Anything left in a damaged object, which other readers may be able to repair.
+        segments.push(ExtractedSegment {
+            source: "pdf:raw".to_string(),
+            text: String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)])
+                .into_owned(),
+        });
         if unread_pages {
             warnings.push(format!(
                 "PDF text exceeds what can be inspected ({MAX_EXTRACTED_TEXT_BYTES} bytes); held for review"
@@ -1169,8 +1197,15 @@ fn extract_xml_mip_and_text(
     let mut reader = Reader::from_str(xml);
     let mut cur_tag = String::new();
     let mut cur_mip_buf = String::new();
+    // The same text with every element on its own line. A heading or property that is not in the
+    // list of line elements below would otherwise run into whatever follows it.
+    let mut apart = String::new();
+    let from = text_out.len();
     loop {
-        match reader.read_event() {
+        let read = text_out.len();
+        let event = reader.read_event();
+        let ends_element = matches!(event, Ok(Event::End(_)));
+        match event {
             Ok(Event::Start(e)) => {
                 cur_tag = e.name().as_ref().to_string();
                 cur_mip_buf.clear();
@@ -1185,8 +1220,13 @@ fn extract_xml_mip_and_text(
             }
             Ok(Event::Empty(e)) => {
                 let local = e.local_name();
-                if matches!(local.as_ref(), "br" | "cr" | "tab") {
+                // `text:s` is how OpenDocument stores a space at the edge of a run.
+                if matches!(local.as_ref(), "br" | "cr" | "tab" | "line-break")
+                    || e.name().as_ref() == "text:s"
+                {
                     text_out.push(' ');
+                } else if local.as_ref() == "noBreakHyphen" {
+                    text_out.push('-');
                 }
                 for attr in e.attributes().flatten() {
                     let k = attr.key.as_ref().to_string();
@@ -1236,7 +1276,7 @@ fn extract_xml_mip_and_text(
                 // Insert line breaks only at paragraph/block boundaries
                 if matches!(
                     local.as_ref(),
-                    "p" | "si" | "row" | "tr" | "tc" | "title" | "subject" | "description" | "keywords"
+                    "p" | "h" | "si" | "row" | "tr" | "tc" | "title" | "subject" | "description" | "keywords"
                 ) {
                     text_out.push('\n');
                 }
@@ -1244,6 +1284,14 @@ fn extract_xml_mip_and_text(
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
+        apart.push_str(&text_out[read..]);
+        if ends_element && !apart.ends_with('\n') {
+            apart.push('\n');
+        }
+    }
+    if apart != text_out[from..] {
+        text_out.push('\n');
+        text_out.push_str(&apart);
     }
 }
 
@@ -1454,6 +1502,65 @@ mod tests {
 
     fn au_engine() -> ClassificationEngine {
         ClassificationEngine::new(au_pspf_ism_config()).unwrap()
+    }
+
+    #[test]
+    fn every_email_header_is_checked_and_so_is_text_that_resembles_an_email() {
+        let markings = au_engine();
+        let policy = DirectionalPolicy::preset_external_exchange();
+        let detected = |text: &str, name: &str| {
+            inspect_file_markings_and_keywords(
+                text.as_bytes(), name, "OFFICIAL", "OFFICIAL", &policy, &markings,
+            )
+            .exceeds_target_classification
+        };
+        let mail = "From: a@example.com\r\nTo: b@example.com\r\nMIME-Version: 1.0\r\n";
+        for name in ["a.eml", "notes.txt"] {
+            assert!(!detected(&format!("{mail}\r\nHello"), name));
+            for header in [
+                "Comments: PROTECTED",
+                "To: PROTECTED distribution <c@example.com>",
+                "Subject: =?u PROTECTED tf-8?B?SGVsbG8=?=",
+                "Subject: =?utf-8?B?UFJPVEVDVEVE?=",
+                "Subject: =?utf-16be?B?AFAAUgBPAFQARQBDAFQARQBE?=",
+            ] {
+                assert!(detected(&format!("{mail}{header}\r\n\r\nHello"), name), "{header}");
+            }
+        }
+    }
+
+    #[test]
+    fn markings_next_to_other_elements_are_found_in_office_and_rtf_files() {
+        let markings = au_engine();
+        let policy = DirectionalPolicy::preset_external_exchange();
+        let highest = |bytes: &[u8], name: &str| {
+            inspect_file_markings_and_keywords(
+                bytes, name, "OFFICIAL", "OFFICIAL", &policy, &markings,
+            )
+            .highest_detected_marking
+        };
+        let zip = |mimetype: &str, part: &str, xml: &str| {
+            let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, content) in [(mimetype, "x"), (part, xml)] {
+                zw.start_file(name, SimpleFileOptions::default()).unwrap();
+                zw.write_all(content.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap().into_inner()
+        };
+        let (odf, office) = ("mimetype", "[Content_Types].xml");
+        for (kind, part, xml, expected) in [
+            (odf, "content.xml", "<x><text:h>PROTECTED</text:h><text:p>Body</text:p></x>", "PROTECTED"),
+            (odf, "content.xml", "<x><text:p>TOP<text:s/>SECRET</text:p></x>", "TOP SECRET"),
+            (office, "word/document.xml", "<x><w:t>TOP</w:t><w:tab/><w:t>SECRET</w:t></x>", "TOP SECRET"),
+            (office, "docProps/core.xml", "<x><cp:category>PROTECTED</cp:category><cp:contentStatus>Final</cp:contentStatus></x>", "PROTECTED"),
+            (office, "xl/worksheets/sheet1.xml", "<row><c><is><t>PROTECTED</t></is></c><c><is><t>Next</t></is></c></row>", "PROTECTED"),
+        ] {
+            let bytes = zip(kind, part, xml);
+            assert_eq!(highest(&bytes, "a.bin").as_deref(), Some(expected), "{xml}");
+        }
+        let rtf = br"{\rtf1\ansi{\header\b PROT\b0 ECTED}Body\par}";
+        assert_eq!(highest(rtf, "a.rtf").as_deref(), Some("PROTECTED"));
+        assert_eq!(highest(&zip("a.txt", "a.rtf", std::str::from_utf8(rtf).unwrap()), "a.zip").as_deref(), Some("PROTECTED"));
     }
 
     #[test]

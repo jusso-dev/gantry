@@ -210,7 +210,7 @@ pub fn decode_encoded_words(text: &str) -> String {
 
 /// Decode the encoded word at the start of `text`, returning it with its encoded length.
 fn decode_encoded_word(text: &str) -> Option<(String, usize)> {
-    let (_charset, after_charset) = text.strip_prefix("=?")?.split_once('?')?;
+    let (charset, after_charset) = text.strip_prefix("=?")?.split_once('?')?;
     let (encoding, after_encoding) = after_charset.split_once('?')?;
     let (payload, after) = after_encoding.split_once("?=")?;
     let bytes = match encoding {
@@ -219,6 +219,12 @@ fn decode_encoded_word(text: &str) -> Option<(String, usize)> {
             .ok()?,
         "q" | "Q" => decode_quoted_printable(payload.replace('_', " ").as_bytes()),
         _ => return None,
+    };
+    // The character set may be followed by a language, as in `utf-8*en`.
+    let charset = charset.split('*').next();
+    let bytes = match transcode_mime_charset_to_utf8(bytes.clone(), charset) {
+        Ok((text, _)) => text,
+        Err(_) => bytes,
     };
     Some((
         String::from_utf8_lossy(&bytes).into_owned(),
@@ -1319,7 +1325,7 @@ pub fn replace_mime_parts(
         } else {
             out.extend_from_slice(&encode_base64_wrapped(&replacement.bytes));
         }
-        if slot.boundaries.is_empty() {
+        if slot.boundaries.is_empty() && !out.ends_with(b"\n") {
             out.extend_from_slice(b"\r\n");
         }
     }
@@ -2337,6 +2343,7 @@ mod tests {
         let smuggled = "Content-Type: text/plain=?utf-8?q?=3B_name=3Da=2Eexe?=\r\n\r\nx";
         assert!(extract_mime_parts(smuggled.as_bytes()).is_err());
         assert_eq!(decode_encoded_words("a =?broken b"), "a =?broken b");
+        assert_eq!(decode_encoded_words("=?utf-16be*en?B?AEgAaQ==?="), "Hi");
     }
 
     #[test]

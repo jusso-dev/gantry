@@ -1240,6 +1240,9 @@ fn dlp_reads_web_pages_as_displayed_and_blocks_what_it_cannot_redact() {
         "4111 <b>1111</b> 1111 1111",
         "4111 11&#49;1 1111 1111",
         "4111 1111\u{200B} 1111 1111",
+        // Once in full, which can be redacted, and once broken up, which cannot.
+        "4111 1111 1111 1111 or 4111 <b>1111</b> 1111 1111",
+        "4111 1111 1111 1111 or 4111 1111\u{200B} 1111 1111",
     ] {
         let (report, output) = redact(card);
         assert!(report.blocked && output.is_none(), "{card}: {report:?}");
@@ -1247,4 +1250,18 @@ fn dlp_reads_web_pages_as_displayed_and_blocks_what_it_cannot_redact() {
         let report = scan_bytes_dlp(&zip, "", "a.zip", &policy);
         assert!(!report.findings.is_empty(), "{card} in a zip");
     }
+
+    let rtf = r"{\rtf1\ansi Card 4111 \b 1111\b0  1111 1111\par}";
+    let (report, output) = redact_bytes_dlp(rtf.as_bytes(), "", "a.rtf", &policy);
+    assert!(report.blocked && output.is_none(), "{report:?}");
+
+    // How macOS saves a run that starts with a space.
+    let content = "<office:document-content><text:p><text:span>Card 4111 1111</text:span>\
+        <text:span><text:s/>1111 1111</text:span></text:p></office:document-content>";
+    let odt = make_zip(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        ("content.xml", content.as_bytes()),
+    ]);
+    let (report, output) = redact_bytes_dlp(&odt, "", "a.odt", &policy);
+    assert!(report.blocked && output.is_none(), "{report:?}");
 }

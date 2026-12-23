@@ -1,0 +1,366 @@
+//! The text a PDF shows, for checks that look for words and numbers.
+//!
+//! Most programs do not store PDF text as letters. They store the numbers of the glyphs to draw,
+//! and each font has a table that says which letter each glyph is.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use lopdf::content::Content;
+use lopdf::{Dictionary, Document, Encoding, Object};
+
+/// Glyphs that cannot be read before the text as a whole counts as unread. Bullets and other
+/// symbols often come from fonts that do not say what they are.
+const MAX_UNREAD_GLYPHS: usize = 16;
+
+/// Text drawn by one part of a document. A word may be drawn whole, or one letter at a time with
+/// a move between each, so it is given both ways.
+#[derive(Debug, Default)]
+pub struct ShownText {
+    /// With a line break wherever the drawing position moves.
+    pub split: String,
+    /// With breaks only where the move is large enough to look like one.
+    pub joined: String,
+}
+
+#[derive(Debug, Default)]
+pub struct PdfText {
+    pub pages: ShownText,
+    /// Forms, watermarks, stamps, and annotations, which pages draw by reference.
+    pub forms: ShownText,
+    /// Whether some of the text could not be read.
+    pub incomplete: bool,
+}
+
+/// Read the text of every page and form, unpacking at most `max_bytes` of drawing instructions.
+pub fn pdf_shown_text(doc: &Document, max_bytes: usize) -> PdfText {
+    let mut reader = Reader {
+        doc,
+        encodings: HashMap::new(),
+        budget: max_bytes,
+        glyphs: 0,
+        unread_glyphs: 0,
+        incomplete: doc.is_encrypted(),
+    };
+    let (mut pages, mut forms) = (ShownText::default(), ShownText::default());
+    let mut every_font = BTreeMap::new();
+    let mut page_streams = HashSet::new();
+    for page in doc.get_pages().into_values() {
+        page_streams.extend(doc.get_page_contents(page));
+        let fonts = doc.get_page_fonts(page).unwrap_or_default();
+        every_font.extend(fonts.iter().map(|(name, font)| (name.clone(), *font)));
+        match doc.get_page_content_with_limit(page, reader.budget) {
+            Ok(content) => reader.read(&content, &[&fonts], &mut pages),
+            Err(_) => reader.incomplete = true,
+        }
+    }
+    for (id, object) in &doc.objects {
+        let Object::Stream(stream) = object else {
+            continue;
+        };
+        let is_form = stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Form");
+        if page_streams.contains(id) || !(is_form || stream.dict.has(b"PatternType")) {
+            continue;
+        }
+        let fonts = form_fonts(doc, &stream.dict);
+        match stream.decompressed_content_with_limit(reader.budget) {
+            Ok(content) => reader.read(&content, &[&fonts, &every_font], &mut forms),
+            Err(_) if stream.is_compressed() => reader.incomplete = true,
+            Err(_) => reader.read(&stream.content, &[&fonts, &every_font], &mut forms),
+        }
+    }
+    let unread = reader.unread_glyphs;
+    PdfText {
+        pages,
+        forms,
+        incomplete: reader.incomplete || (unread > MAX_UNREAD_GLYPHS && unread * 5 > reader.glyphs),
+    }
+}
+
+type Fonts<'a> = BTreeMap<Vec<u8>, &'a Dictionary>;
+
+fn form_fonts<'a>(doc: &'a Document, form: &'a Dictionary) -> Fonts<'a> {
+    let dictionary = |parent: &'a Dictionary, key: &[u8]| {
+        parent.get_deref(key, doc).and_then(Object::as_dict).ok()
+    };
+    let Some(fonts) = dictionary(form, b"Resources").and_then(|r| dictionary(r, b"Font")) else {
+        return Fonts::new();
+    };
+    fonts
+        .iter()
+        .filter_map(|(name, _)| Some((name.clone(), dictionary(fonts, name)?)))
+        .collect()
+}
+
+struct Reader<'a> {
+    doc: &'a Document,
+    /// Decoded font tables, keyed by the font's address because fonts are shared between pages.
+    encodings: HashMap<*const Dictionary, Option<Encoding<'a>>>,
+    budget: usize,
+    glyphs: usize,
+    unread_glyphs: usize,
+    incomplete: bool,
+}
+
+/// The drawing position, relative to the text shown last.
+struct Pen {
+    size: f32,
+    scale: f32,
+    /// The start of the current line, and of the text shown last, as far as they are known.
+    line: (f32, f32),
+    shown_at: (f32, f32),
+    shown_glyphs: usize,
+    moved: bool,
+}
+
+impl<'a> Reader<'a> {
+    fn read(&mut self, content: &[u8], fonts: &[&Fonts<'a>], out: &mut ShownText) {
+        self.budget = self.budget.saturating_sub(content.len());
+        let Ok(content) = Content::decode(content) else {
+            self.incomplete = true;
+            return;
+        };
+        let mut font = None;
+        let mut pen = Pen {
+            size: 1.0,
+            scale: 1.0,
+            line: (0.0, 0.0),
+            shown_at: (0.0, 0.0),
+            shown_glyphs: 0,
+            moved: false,
+        };
+        for operation in &content.operations {
+            let number = |i: usize| {
+                let operand = operation.operands.get(i);
+                operand.and_then(|n| n.as_float().ok()).unwrap_or(0.0)
+            };
+            match operation.operator.as_str() {
+                "Tf" => {
+                    let name = operation.operands.first().and_then(|n| n.as_name().ok());
+                    font = name.and_then(|name| fonts.iter().find_map(|f| f.get(name).copied()));
+                    pen.size = number(1);
+                }
+                "BT" => pen.line = (0.0, 0.0),
+                "Tm" => {
+                    pen.scale = number(0).abs().max(number(1).abs());
+                    pen.line = (number(4), number(5));
+                    pen.moved = true;
+                }
+                "Td" | "TD" => {
+                    pen.line.0 += number(0) * pen.scale;
+                    pen.line.1 += number(1) * pen.scale;
+                    pen.moved = true;
+                }
+                "T*" => {
+                    pen.line.1 -= pen.size * pen.scale;
+                    pen.moved = true;
+                }
+                // The page itself moved, by an amount that is not tracked.
+                "cm" | "Do" => {
+                    out.joined.push('\n');
+                    pen.moved = true;
+                }
+                "Tj" | "TJ" | "'" | "\"" => {
+                    if matches!(operation.operator.as_str(), "'" | "\"") {
+                        pen.line.1 -= pen.size * pen.scale;
+                        pen.moved = true;
+                    }
+                    pen.start_text(out);
+                    self.show(&operation.operands, font, &mut pen, out);
+                }
+                _ => {}
+            }
+        }
+        out.split.push('\n');
+        out.joined.push('\n');
+    }
+
+    fn show(
+        &mut self,
+        operands: &[Object],
+        font: Option<&'a Dictionary>,
+        pen: &mut Pen,
+        out: &mut ShownText,
+    ) {
+        for operand in operands {
+            match operand {
+                Object::String(codes, _) => {
+                    let text = self.decode(codes, font);
+                    pen.shown_glyphs += text.chars().count();
+                    out.split.push_str(&text);
+                    out.joined.push_str(&text);
+                }
+                Object::Array(items) => {
+                    for item in items {
+                        match item {
+                            Object::String(..) => {
+                                self.show(std::slice::from_ref(item), font, pen, out);
+                            }
+                            // Thousandths of the font size. Kerning is far smaller than this.
+                            other if other.as_float().is_ok_and(|gap| gap < -250.0) => {
+                                out.joined.push(' ');
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn decode(&mut self, codes: &[u8], font: Option<&'a Dictionary>) -> String {
+        let two_byte = font.is_some_and(|f| has_name(f, b"Subtype", b"Type0"));
+        let glyphs = if two_byte {
+            codes.len().div_ceil(2)
+        } else {
+            codes.len()
+        };
+        self.glyphs += glyphs;
+        let doc = self.doc;
+        let limit = self.budget.max(1 << 20);
+        let encoding = font.and_then(|font| {
+            self.encodings
+                .entry(std::ptr::from_ref(font))
+                .or_insert_with(|| {
+                    let encoding = font.get_font_encoding_with_limit(doc, limit).ok()?;
+                    // Without a table that can be read, two-byte codes are positions in the font
+                    // and nothing more, but the library passes them off as letters.
+                    let readable = match &encoding {
+                        Encoding::UnicodeMapEncoding(_) => true,
+                        Encoding::SimpleEncoding(name) => !two_byte || name.starts_with(b"Uni"),
+                        _ => !two_byte,
+                    };
+                    readable.then_some(encoding)
+                })
+                .as_ref()
+        });
+        let Some(text) = encoding.and_then(|e| Document::decode_text(e, codes).ok()) else {
+            self.unread_glyphs += glyphs;
+            return String::from_utf8_lossy(codes).into_owned();
+        };
+        let read = text
+            .chars()
+            .filter(|&c| c != char::REPLACEMENT_CHARACTER && !matches!(c, '\u{E000}'..='\u{F8FF}'))
+            .count();
+        self.unread_glyphs += glyphs.saturating_sub(read);
+        text
+    }
+}
+
+fn has_name(dict: &Dictionary, key: &[u8], name: &[u8]) -> bool {
+    dict.get(key).and_then(Object::as_name).ok() == Some(name)
+}
+
+impl Pen {
+    /// Separate the text about to be shown from what came before, if the position has moved.
+    fn start_text(&mut self, out: &mut ShownText) {
+        if !self.moved {
+            return;
+        }
+        self.moved = false;
+        out.split.push('\n');
+        let em = (self.size * self.scale).abs();
+        let (dx, dy) = (self.line.0 - self.shown_at.0, self.line.1 - self.shown_at.1);
+        if dy.abs() > em * 0.3 {
+            out.joined.push('\n');
+        } else if dx < 0.0 || dx > em * (1.1 * self.shown_glyphs as f32 + 0.3) {
+            out.joined.push(' ');
+        }
+        self.shown_at = self.line;
+        self.shown_glyphs = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::{dictionary, Stream};
+
+    /// A page that draws `content` with font F1, whose glyph numbers are letters plus one, and a
+    /// form that draws `form` the same way.
+    fn document(content: &str, form: &str, with_table: bool) -> Document {
+        let mut doc = Document::with_version("1.5");
+        let table = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+            /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
+            1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+            1 beginbfrange\n<0021> <007F> <0020>\nendbfrange\n\
+            endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend";
+        let mut font = dictionary! {
+            "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "ABCDEF+Sans",
+            "Encoding" => "Identity-H",
+        };
+        if with_table {
+            let table = doc.add_object(Stream::new(dictionary! {}, table.into()));
+            font.set("ToUnicode", table);
+        }
+        let font = doc.add_object(font);
+        let resources = dictionary! { "Font" => dictionary! { "F1" => font } };
+        let form = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "Resources" => resources.clone(),
+            },
+            form.into(),
+        ));
+        let mut resources = resources;
+        resources.set("XObject", dictionary! { "X1" => form });
+        let content = doc.add_object(Stream::new(dictionary! {}, content.into()));
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content, "Resources" => resources,
+        });
+        let tree = dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
+        doc.objects.insert(pages, Object::Dictionary(tree));
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        doc
+    }
+
+    fn codes(text: &str) -> String {
+        let codes: String = text.bytes().map(|b| format!("{:04X}", b + 1)).collect();
+        format!("<{codes}>")
+    }
+
+    #[test]
+    fn glyph_numbers_are_read_through_the_font_table() {
+        let line = |text: &str| format!("BT /F1 10 Tf 1 0 0 1 50 700 Tm {} Tj ET", codes(text));
+        let text = pdf_shown_text(&document(&line("PROTECTED"), &line("DRAFT"), true), 1 << 20);
+        assert_eq!(text.pages.joined.trim(), "PROTECTED");
+        assert_eq!(text.forms.joined.trim(), "DRAFT");
+        assert!(!text.incomplete);
+
+        let long = line("Nothing says which letters these are");
+        assert!(pdf_shown_text(&document(&long, "", false), 1 << 20).incomplete);
+        assert!(pdf_shown_text(&document(&long, "", true), 10).incomplete);
+        let mut damaged = document(&long, "", true);
+        for object in damaged.objects.values_mut() {
+            if let Object::Stream(stream) = object {
+                if stream.content.starts_with(b"/CIDInit") {
+                    stream.content = b"damaged".to_vec();
+                }
+            }
+        }
+        assert!(pdf_shown_text(&damaged, 1 << 20).incomplete);
+    }
+
+    #[test]
+    fn words_drawn_in_pieces_are_put_back_together() {
+        let word = "PROTECTED";
+        let letters: String = word
+            .chars()
+            .map(|c| format!("{} Tj 7 0 Td ", codes(&c.to_string())))
+            .collect();
+        let kerned = format!("[{} -20 {}] TJ", codes("PROT"), codes("ECTED"));
+        for (what, drawing) in [("letters", letters.as_str()), ("kerned", kerned.as_str())] {
+            let content = format!(
+                "BT /F1 10 Tf 50 700 Td {} Tj 60 0 Td {drawing} 0 -12 Td {} Tj ET",
+                codes("Page"),
+                codes("Next"),
+            );
+            let text = pdf_shown_text(&document(&content, "", true), 1 << 20);
+            assert!(
+                text.pages.joined.split_whitespace().any(|w| w == word),
+                "{what}: {text:?}"
+            );
+        }
+    }
+}

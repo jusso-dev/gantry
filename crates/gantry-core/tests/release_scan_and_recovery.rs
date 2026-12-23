@@ -204,7 +204,13 @@ async fn detections_uninspectable_contents_and_missing_engines_are_reported() {
     assert!(wide.score >= 500, "{wide:?}");
 
     // Unopenable archives must not count as scanned, even where CDR is turned off.
-    let sevenzip = scan(&engine, "a.7z", b"7z\xBC\xAF\x27\x1C\x00\x04rest", "TLP:CLEAR").await;
+    let sevenzip = scan(
+        &engine,
+        "a.7z",
+        b"7z\xBC\xAF\x27\x1C\x00\x04rest",
+        "TLP:CLEAR",
+    )
+    .await;
     assert!(sevenzip.hold_reason.unwrap().contains("cannot be opened"));
 
     let mut yara = engine.db().get_service("YaraScanner").unwrap().unwrap();

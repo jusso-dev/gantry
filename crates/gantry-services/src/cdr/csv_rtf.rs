@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 
-use super::{is_timed_out, make_item, sha256_hex, ReportCollector};
+use super::{is_timed_out, make_item, protect_bytes_with_depth, sha256_hex, ReportCollector};
 
 const MAX_RTF_DEPTH: usize = 64;
 
@@ -177,6 +177,40 @@ fn is_dangerous_csv_cell(val: &str) -> bool {
     }
 }
 
+/// Offsets inside a cell where a formula would start if the file were split differently.
+///
+/// Spreadsheets choose their own separator, often from the user's regional settings. Where that is
+/// a semicolon, `a,b;=cmd|...` holds a live formula even though every other cell uses commas.
+///
+/// A formula needs a function call, a DDE command, or a link to another file to do any harm, so
+/// ordinary text such as `Smith; +61 400 000 000` is left alone. `risky_later` says whether later
+/// cells in the row have one of those, because split differently they are part of the same cell.
+fn formulas_after_other_separators(value: &str, separator: u8, risky_later: bool) -> Vec<usize> {
+    let mut starts = Vec::new();
+    for other in [',', ';', '\t'] {
+        if other == separator as char {
+            continue;
+        }
+        let splits = [other, '\n', '\r'];
+        for (at, _) in value.match_indices(splits) {
+            let mut cells = value[at + 1..].splitn(2, splits);
+            let cell = cells.next().unwrap_or_default();
+            let runs_on = cells.next().is_none();
+            let shown = cell.trim_start_matches(|c: char| c == '"' || c.is_whitespace());
+            if is_dangerous_csv_cell(shown) && (is_risky(cell) || (runs_on && risky_later)) {
+                starts.push(at + 1);
+            }
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
+fn is_risky(cell: &str) -> bool {
+    cell.contains(['(', '|', '!'])
+}
+
 /// Decode UTF-16LE or UTF-16BE bytes into a UTF-8 `String`, failing closed on odd byte lengths
 /// or unpaired UTF-16 surrogates.
 fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> Result<String, &'static str> {
@@ -296,7 +330,10 @@ fn parse_excel_sep_directive(text: &str) -> Result<Option<(u8, &str)>, &'static 
     } else {
         trimmed
     };
-    if unquoted.len() >= 4 && unquoted[..4].eq_ignore_ascii_case("sep=") {
+    if unquoted
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("sep="))
+    {
         let delim_part = &unquoted[4..];
         let b = delim_part.as_bytes();
         if b.len() == 1 && !matches!(b[0], b'"' | b'\r' | b'\n' | 0) {
@@ -313,7 +350,11 @@ fn detect_csv_delimiter(text: &str, is_tsv: bool) -> u8 {
     if is_tsv {
         return b'\t';
     }
-    let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    // Rows can also end in a lone carriage return, as `parse_csv_records` allows.
+    let first_line = text
+        .split(['\n', '\r'])
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     let mut in_quotes = false;
     let mut comma_count = 0usize;
     let mut semi_count = 0usize;
@@ -546,7 +587,28 @@ pub(crate) fn protect_csv(
         "text/csv".to_string()
     };
 
-    let (decoded_text, had_bom, encoding_normalized, nul_stripped) = match decode_csv_input(bytes) {
+    // Decoding can reveal another kind of file, so what comes out gets every check that a new file
+    // does. It has no NUL bytes left, so it is not decoded a second time.
+    let decoded = decode_csv_input(bytes).and_then(|decoded| {
+        let (text, _, encoding_changed, nul_stripped) = &decoded;
+        if text.is_empty() || !(*encoding_changed || *nul_stripped > 0) {
+            return Ok(decoded);
+        }
+        let (report, _) = protect_bytes_with_depth(
+            text.as_bytes(),
+            file_type,
+            filename,
+            policy,
+            0,
+            &mut 0,
+            started,
+        );
+        match (report.outcome, report.engine.as_str()) {
+            (CdrOutcome::Clean | CdrOutcome::Sanitised, "csv-cdr") => Ok(decoded),
+            _ => Err("not acceptable as CSV text once decoded"),
+        }
+    });
+    let (decoded_text, had_bom, encoding_normalized, nul_stripped) = match decoded {
         Ok(v) => v,
         Err(reason) => {
             collector.record_issue(
@@ -797,13 +859,21 @@ pub(crate) fn protect_csv(
     let cell_count: usize = records.iter().map(Vec::len).sum();
     collector.object_count = cell_count.max(1);
 
-    let mut dangerous_cells: Vec<(usize, usize)> = Vec::new();
+    // Each cell's row, column, and the offsets in it where a formula starts.
+    let mut dangerous_cells: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     for (r_idx, row) in records.iter().enumerate() {
+        let last_risky = row.iter().rposition(|cell| is_risky(&cell.value));
         for (c_idx, cell) in row.iter().enumerate() {
             let is_sylk_header =
                 r_idx == 0 && c_idx == 0 && (cell.value == "ID" || cell.value.starts_with("ID;"));
+            let risky_later = last_risky.is_some_and(|last| last > c_idx);
+            let mut starts =
+                formulas_after_other_separators(&cell.value, final_delimiter, risky_later);
             if is_sylk_header || is_dangerous_csv_cell(&cell.value) {
-                dangerous_cells.push((r_idx, c_idx));
+                starts.insert(0, 0);
+            }
+            if !starts.is_empty() {
+                dangerous_cells.push((r_idx, c_idx, starts));
             }
         }
     }
@@ -813,7 +883,7 @@ pub(crate) fn protect_csv(
         let sample_locs: String = dangerous_cells
             .iter()
             .take(5)
-            .map(|(r, c)| format!("R{}C{}", r + 1, c + 1))
+            .map(|(r, c, _)| format!("R{}C{}", r + 1, c + 1))
             .collect::<Vec<_>>()
             .join(", ");
         let action = policy.ooxml.dde_connections;
@@ -827,9 +897,11 @@ pub(crate) fn protect_csv(
             "high",
             cnt,
         ) {
-            for (r_idx, c_idx) in dangerous_cells {
+            for (r_idx, c_idx, starts) in dangerous_cells {
                 let cell = &mut records[r_idx][c_idx];
-                cell.value.insert(0, '\'');
+                for start in starts.into_iter().rev() {
+                    cell.value.insert(start, '\'');
+                }
             }
         }
     }
@@ -1662,7 +1734,7 @@ Bob,100.00,-0.5e-2,@SUM(1+1),safe,\"-1+cmd|' /C whoami'!A0\"\r\n";
         assert!(clean_str.contains(",-0.5e-2,"));
         assert!(clean_str.contains("'=CMD|"));
         assert!(clean_str.contains("'@SUM(1+1)"));
-        assert!(clean_str.contains("\"'\t=1+1\""));
+        assert!(clean_str.contains("\"'\t'=1+1\""));
 
         // Pass 2 must be Clean
         let sha2 = sha256_hex(&clean);

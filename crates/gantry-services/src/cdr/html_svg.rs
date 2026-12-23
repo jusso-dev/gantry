@@ -294,6 +294,21 @@ fn normalize_uri_for_scheme_check(raw: &str) -> String {
 /// `image/bmp`, `image/x-icon`). Rejects ALL other schemes (`javascript:`, `vbscript:`, `file:`,
 /// `blob:`, etc.) and ALL non-raster `data:` media types (`text/html`, `image/svg+xml`,
 /// `application/xml`, `application/rdf+xml`, `text/xsl`, `application/ecmascript`, `text/css`, etc.).
+/// True for URIs that run script or load an active document when followed.
+#[allow(dead_code)] // Used by the calendar and XML rebuilds on `main`.
+pub(super) fn is_script_uri(raw: &str) -> bool {
+    let norm = normalize_uri_for_scheme_check(raw);
+    [
+        "javascript:",
+        "vbscript:",
+        "livescript:",
+        "data:text/html",
+        "data:image/svg",
+    ]
+    .iter()
+    .any(|p| norm.starts_with(p))
+}
+
 fn is_dangerous_uri(raw: &str) -> bool {
     let norm = normalize_uri_for_scheme_check(raw);
     if norm.is_empty() || norm.starts_with('#') || norm.starts_with('/') {
@@ -319,7 +334,8 @@ fn is_dangerous_uri(raw: &str) -> bool {
 
     let scheme = &norm[..colon];
     match scheme {
-        "http" | "https" | "mailto" | "tel" => false,
+        // `cid:` names another part of the same email and is inert anywhere else.
+        "http" | "https" | "mailto" | "tel" | "cid" => false,
         "data" => {
             let rest = &norm[colon + 1..];
             let media_type = rest.split([';', ',']).next().unwrap_or("");
@@ -401,7 +417,12 @@ fn is_dangerous_style(raw: &str) -> bool {
         || compact.contains("javascript:")
         || compact.contains("vbscript:")
         || compact.contains("livescript:")
-        || compact.contains("url(")
+        // `url(#id)` only points into the same document, as SVG gradients and clips do.
+        || compact
+            .replace("url(#", "")
+            .replace("url(\"#", "")
+            .replace("url('#", "")
+            .contains("url(")
         || compact.contains("@import")
         || compact.contains("behavior:")
         || compact.contains("-moz-binding")
@@ -474,6 +495,7 @@ struct ParsedAttr<'a> {
     /// Offset immediately after `=` and any whitespace before value (used when rewriting URI values).
     name_eq_end: usize,
     value: Option<&'a str>,
+    is_quoted: bool,
 }
 
 struct ParsedStartTag<'a> {
@@ -484,6 +506,31 @@ struct ParsedStartTag<'a> {
     end: usize,
     /// True if an unquoted `<` aborted this tag early before `>` was reached.
     aborted_at_lt: bool,
+    /// Stray punctuation was skipped between attributes, where parsers disagree.
+    had_stray: bool,
+}
+
+impl ParsedStartTag<'_> {
+    /// True when any HTML parser would split this tag into exactly the attributes parsed here.
+    fn is_unambiguous(&self, tag_name: &str) -> bool {
+        fn plain_name(s: &str) -> bool {
+            !s.is_empty()
+                && s.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b':' | b'_' | b'-' | b'.' | b'@' | b'*')
+                        || b >= 0x80
+                })
+        }
+        !self.had_stray
+            && plain_name(tag_name)
+            && self.attrs.iter().all(|a| {
+                plain_name(a.name)
+                    && (a.is_quoted
+                        || a.value.is_none_or(|v| {
+                            !v.contains(['"', '\'', '<', '=', '`']) && !v.ends_with('/')
+                        }))
+            })
+    }
 }
 
 fn is_tag_name_start(ch: char) -> bool {
@@ -518,6 +565,7 @@ fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
 
     let mut attrs = Vec::new();
     let mut self_closing = false;
+    let mut had_stray = false;
 
     loop {
         let sep_start = i;
@@ -531,6 +579,7 @@ fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
                     self_closing,
                     end: i,
                     aborted_at_lt: false,
+                    had_stray,
                 });
             }
             i += 1;
@@ -542,6 +591,7 @@ fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
                 self_closing: false,
                 end: i,
                 aborted_at_lt: false,
+                had_stray,
             });
         }
         if bytes[i] == b'>' {
@@ -552,6 +602,7 @@ fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
                 self_closing,
                 end: i,
                 aborted_at_lt: false,
+                had_stray,
             });
         }
         if bytes[i] == b'<' {
@@ -562,6 +613,7 @@ fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
                 self_closing: false,
                 end: i,
                 aborted_at_lt: true,
+                had_stray,
             });
         }
 
@@ -578,6 +630,7 @@ fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
             // Unexpected punctuation (e.g. stray `=`, `"`, `'`); advance one char safely
             let ch = src[i..].chars().next().unwrap();
             i += ch.len_utf8();
+            had_stray = true;
             continue;
         }
         let attr_name = &src[attr_name_start..i];
@@ -611,6 +664,7 @@ fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
                     name: attr_name,
                     name_eq_end,
                     value: Some(val),
+                    is_quoted: true,
                 });
             } else {
                 // Unquoted HTML5 attribute value: permits `/` and `` ` `` (stops only at whitespace, `>`, or `<`)
@@ -631,6 +685,7 @@ fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
                     name: attr_name,
                     name_eq_end,
                     value: Some(val),
+                    is_quoted: false,
                 });
             }
         } else {
@@ -641,6 +696,7 @@ fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
                 name: attr_name,
                 name_eq_end: i,
                 value: None,
+                is_quoted: false,
             });
         }
     }
@@ -809,6 +865,8 @@ struct PassCounters {
     srcdoc_cnt: u32,
     style_attr_cnt: u32,
     uri_attr_cnt: u32,
+    /// Comments, bogus declarations and tags rewritten because parsers read them differently.
+    ambiguous_cnt: u32,
     bad_charset: Option<String>,
 }
 
@@ -817,7 +875,58 @@ enum PassError {
     ObjLimit(usize),
 }
 
+/// Where an HTML parser ends the comment starting at `start`, and whether an XML parser agrees.
+fn html_comment_end(src: &str, start: usize) -> (usize, bool) {
+    let body_start = start + 4;
+    let body = &src[body_start..];
+    if body.starts_with('>') {
+        return (body_start + 1, false);
+    }
+    if body.starts_with("->") {
+        return (body_start + 2, false);
+    }
+    let std_end = body.find("-->");
+    let bang_end = body.find("--!>");
+    match (std_end, bang_end) {
+        (Some(s), b) if b.is_none_or(|b| s < b) => {
+            let inner = &body[..s];
+            let agreed = !inner.contains("--") && !inner.ends_with('-');
+            (body_start + s + 3, agreed)
+        }
+        (_, Some(b)) => (body_start + b + 4, false),
+        (_, None) => (src.len(), false),
+    }
+}
+
+/// End of an element whose content HTML treats as text (`title`, `textarea`): the offset of its
+/// closing tag, or the end of input.
+fn rcdata_end(src: &str, from: usize, name: &str) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = from;
+    while let Some(rel) = src[i..].find("</") {
+        let lt = i + rel;
+        let name_end = lt + 2 + name.len();
+        if bytes
+            .get(lt + 2..name_end)
+            .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+            && bytes
+                .get(name_end)
+                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+        {
+            return lt;
+        }
+        i = lt + 2;
+    }
+    src.len()
+}
+
+/// Strip active content from markup.
+///
+/// With `html` set, the output must also read the same to every parser. Text that an HTML parser
+/// could split into different tags than this one is dropped or escaped instead of copied, because
+/// an event handler hidden that way is invisible here and live in a browser.
 fn sanitize_pass(
+    html: bool,
     src: &str,
     was_utf16: bool,
     policy: &CdrPolicy,
@@ -862,6 +971,16 @@ fn sanitize_pass(
 
         // 1. Declarations: `<!DOCTYPE ...>`, `<!ENTITY ...>`, `<!-- ... -->`, `<![CDATA[ ... ]]>`
         if next == b'!' {
+            if html && src[lt..].starts_with("<!--") {
+                let (end, agreed) = html_comment_end(src, lt);
+                if agreed {
+                    out.push_str(&src[lt..end]);
+                } else {
+                    c.ambiguous_cnt = c.ambiguous_cnt.saturating_add(1);
+                }
+                i = end;
+                continue;
+            }
             if src[lt..].starts_with("<!--") {
                 let end = src[lt + 4..]
                     .find("-->")
@@ -871,7 +990,7 @@ fn sanitize_pass(
                 i = end;
                 continue;
             }
-            if src[lt..].starts_with("<![CDATA[") {
+            if !html && src[lt..].starts_with("<![CDATA[") {
                 let end = src[lt + 9..]
                     .find("]]>")
                     .map(|p| lt + 9 + p + 3)
@@ -905,12 +1024,32 @@ fn sanitize_pass(
                 i = end;
                 continue;
             }
+            if html {
+                // Any other `<!` is a bogus comment that ends at the first `>`.
+                c.ambiguous_cnt = c.ambiguous_cnt.saturating_add(1);
+                i = src[lt..].find('>').map_or(bytes.len(), |p| lt + p + 1);
+                continue;
+            }
             out.push('<');
             i = lt + 1;
             continue;
         }
 
         // 2. Processing instructions: `<?xml ...?>`, `<?xml-stylesheet ...?>`, etc.
+        if next == b'?' && html {
+            // HTML ends a processing instruction at the first `>`. Keep only an XML declaration
+            // that ends there for XML parsers too.
+            let end = src[lt..].find('>').map_or(bytes.len(), |p| lt + p + 1);
+            let pi = &src[lt..end];
+            let is_xml_decl = pi.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("<?xml"))
+                && pi.as_bytes().get(5).is_some_and(u8::is_ascii_whitespace)
+                && pi.ends_with("?>");
+            if !is_xml_decl {
+                c.xml_pi_cnt = c.xml_pi_cnt.saturating_add(1);
+                i = end;
+                continue;
+            }
+        }
         if next == b'?' {
             let end = src[lt + 2..]
                 .find("?>")
@@ -948,6 +1087,33 @@ fn sanitize_pass(
             continue;
         }
 
+        if next == b'/' && html {
+            // Closing tags can carry quoted attributes that swallow later markup, so a plain
+            // `</name>` is written in their place.
+            let name_start = lt + 2;
+            let name_len = bytes[name_start..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.'))
+                .count();
+            let name_end = name_start + name_len;
+            let starts_ok = bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic);
+            let is_plain = bytes[name_end..]
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                .is_some_and(|&b| b == b'>');
+            if !(starts_ok && is_plain) {
+                c.ambiguous_cnt = c.ambiguous_cnt.saturating_add(1);
+                i = src[lt..].find('>').map_or(bytes.len(), |p| lt + p + 1);
+                if starts_ok {
+                    let local = xml_local_name(&src[name_start..name_end]);
+                    if !matches!(local.as_str(), "script" | "style" | "iframe" | "object") {
+                        out.push_str(&format!("</{}>", &src[name_start..name_end]));
+                    }
+                }
+                continue;
+            }
+        }
+
         // 3. Stray closing tags for stripped elements (e.g. `</script>`, `</embed>`, `</base>`, `</link>`)
         if next == b'/' {
             let name_start = lt + 2;
@@ -966,6 +1132,7 @@ fn sanitize_pass(
                 j
             };
             let drop_stray_close = match close_local.as_str() {
+                "noscript" | "noembed" | "noframes" | "xmp" | "plaintext" if html => true,
                 "script" | "handler" | "style" => strip_scripts,
                 "iframe" | "object" | "embed" | "applet" | "foreignobject" | "math" | "animate"
                 | "set" | "animatetransform" | "animatemotion" | "animatecolor" | "use"
@@ -981,15 +1148,42 @@ fn sanitize_pass(
         }
 
         // 4. Start or self-closing tag
+        if html && !next.is_ascii_alphabetic() {
+            // Not a tag to an HTML parser, which shows it as text.
+            out.push('<');
+            i = lt + 1;
+            continue;
+        }
         let Some(tag) = parse_start_tag(src, lt) else {
             out.push('<');
             i = lt + 1;
             continue;
         };
+        let raw_tag_name = &src[lt + 1
+            ..src[lt + 1..tag.end]
+                .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>'))
+                .map_or(tag.end, |p| lt + 1 + p)];
+        if html
+            && !raw_tag_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+        {
+            // `<a"b='>` and similar: escape the `<`, so it can only be text.
+            c.ambiguous_cnt = c.ambiguous_cnt.saturating_add(1);
+            out.push_str("&lt;");
+            i = lt + 1;
+            continue;
+        }
 
         if tag.aborted_at_lt {
             // Incomplete tag immediately followed by another `<` (e.g. `<scr<script>`):
             // emit prefix literally and let the next iteration parse the inner `<script>`.
+            if html {
+                c.ambiguous_cnt = c.ambiguous_cnt.saturating_add(1);
+                out.push_str("&lt;");
+                i = lt + 1;
+                continue;
+            }
             out.push_str(&src[lt..tag.end]);
             i = tag.end.max(lt + 1);
             continue;
@@ -1060,6 +1254,13 @@ fn sanitize_pass(
                     out.push_str(&src[lt..block_end]);
                 }
                 i = block_end;
+                continue;
+            }
+            // Raw-text elements: whether their content is markup depends on the parser and on
+            // whether scripting is on. Unwrap them, so the content is always handled as markup.
+            "noscript" | "noembed" | "noframes" | "xmp" | "plaintext" if html => {
+                c.ambiguous_cnt = c.ambiguous_cnt.saturating_add(1);
+                i = tag.end;
                 continue;
             }
             "embed" => {
@@ -1181,6 +1382,8 @@ fn sanitize_pass(
         }
 
         // 4b. Sanitize attributes on surviving tag using exact byte spans
+        let tag_out_start = out.len();
+        let mut kept_attrs: Vec<(&str, Option<String>)> = Vec::with_capacity(tag.attrs.len());
         let mut cursor = lt;
         for attr in &tag.attrs {
             let local = xml_local_name(attr.name);
@@ -1240,6 +1443,7 @@ fn sanitize_pass(
                                 out.push_str(&src[cursor..attr.name_eq_end]);
                             }
                             out.push_str("\"#disarmed\"");
+                            kept_attrs.push((attr.name, Some("#disarmed".to_string())));
                             cursor = attr.end;
                             continue;
                         }
@@ -1248,6 +1452,7 @@ fn sanitize_pass(
             }
 
             // Attribute kept verbatim
+            kept_attrs.push((attr.name, attr.value.map(str::to_string)));
             if attr.end > cursor {
                 out.push_str(&src[cursor..attr.end]);
                 cursor = attr.end;
@@ -1257,6 +1462,49 @@ fn sanitize_pass(
             out.push_str(&src[cursor..tag.end]);
         }
         i = tag.end;
+
+        if html && !tag.is_unambiguous(raw_tag_name) {
+            // Write the attributes that were checked, in a form with only one reading.
+            c.ambiguous_cnt = c.ambiguous_cnt.saturating_add(1);
+            out.truncate(tag_out_start);
+            out.push('<');
+            out.push_str(raw_tag_name);
+            for (name, value) in &kept_attrs {
+                let clean_name: String = name
+                    .chars()
+                    .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ':' | '_' | '-' | '.'))
+                    .collect();
+                if clean_name.is_empty()
+                    || is_event_handler_attr_local_name(&xml_local_name(&clean_name))
+                {
+                    continue;
+                }
+                out.push(' ');
+                out.push_str(&clean_name);
+                if let Some(v) = value {
+                    out.push_str("=\"");
+                    out.push_str(
+                        &v.replace('"', "&quot;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;"),
+                    );
+                    out.push('"');
+                }
+            }
+            out.push_str(if tag.self_closing { "/>" } else { ">" });
+        }
+
+        if html && !tag.self_closing && matches!(tag.local_name.as_str(), "title" | "textarea") {
+            let close = rcdata_end(src, i, raw_tag_name);
+            let text = &src[i..close];
+            if text.contains('<') {
+                c.ambiguous_cnt = c.ambiguous_cnt.saturating_add(1);
+                out.push_str(&text.replace('<', "&lt;"));
+            } else {
+                out.push_str(text);
+            }
+            i = close;
+        }
     }
 
     let _ = tag_seen;
@@ -1373,7 +1621,7 @@ pub(crate) fn protect_html_svg(
         }
 
         let record_non_sanitise = pass == 0;
-        let (mut next, counts) = match sanitize_pass(&cur, was_utf16, policy, started) {
+        let (mut next, counts) = match sanitize_pass(!is_svg, &cur, was_utf16, policy, started) {
             Ok(v) => v,
             Err(PassError::Timeout) => {
                 collector.record_issue(
@@ -1717,9 +1965,34 @@ pub(crate) fn protect_html_svg(
             }
         }
 
-        // Remaining inline javascript:/vbscript:/livescript: references
-        if pat.dangerous_uri_inline.is_match(&next) {
-            let cnt = pat.dangerous_uri_inline.find_iter(&next).count() as u32;
+        if counts.ambiguous_cnt > 0 {
+            collector.record_remedy(
+                3006,
+                "HTML-AMBIGUOUS",
+                "html_svg.scripts",
+                "markup",
+                format!(
+                    "Rewrote or removed {} markup construct(s) that browsers parse differently",
+                    counts.ambiguous_cnt
+                ),
+                "medium",
+            );
+        }
+
+        // Remaining inline javascript:/vbscript:/livescript: references inside tags. In text such
+        // as "JavaScript: The Good Parts" they cannot run.
+        let inside_tag = |at: usize| match (next[..at].rfind('<'), next[..at].rfind('>')) {
+            (Some(open), Some(close)) => open > close,
+            (open, _) => open.is_some(),
+        };
+        let inline_hits: Vec<(usize, usize)> = pat
+            .dangerous_uri_inline
+            .find_iter(&next)
+            .filter(|m| is_svg || inside_tag(m.start()))
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        if !inline_hits.is_empty() {
+            let cnt = inline_hits.len() as u32;
             let act = policy.html_svg.external_uris;
             if (act == PolicyAction::Sanitise || record_non_sanitise)
                 && collector.apply_count(
@@ -1733,10 +2006,9 @@ pub(crate) fn protect_html_svg(
                     cnt,
                 )
             {
-                next = pat
-                    .dangerous_uri_inline
-                    .replace_all(&next, "disarmed:")
-                    .into_owned();
+                for &(from, to) in inline_hits.iter().rev() {
+                    next.replace_range(from..to, "disarmed:");
+                }
             }
         }
 

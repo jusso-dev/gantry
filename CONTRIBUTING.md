@@ -48,6 +48,7 @@ gantry/
 │   ├── gantry-core/           # Ingester, 5-stage DAG Dispatcher, SIEM Sinks, Alerter, Workflows
 │   └── gantry-server/         # Axum REST v4, OpenAPI 3.1, ICAP, WS, /api/v1/service/, MCP, SPA embed
 ├── frontend/                  # Vite 6 + React 19 + TypeScript + Tailwind CSS v4 console
+├── fuzz/                      # Fuzz targets for the file, email, and ICAP parsers
 ├── docs/
 │   ├── ARCHITECTURE.md        # System architecture & upstream parity matrix
 │   ├── api-contract.md        # REST API v4, WebSocket, External Worker & MCP contract
@@ -129,6 +130,30 @@ cd frontend && npm ci && npm run build && cd ..
 cargo build --release --bin gantry
 ./target/release/gantry --help
 ```
+
+---
+
+## Fuzzing the File Parsers
+
+`fuzz/` feeds damaged and unexpected input to the code that reads untrusted files, and checks more than whether it crashes:
+
+| Target | What must hold |
+| :--- | :--- |
+| `cdr` | Rebuilt files have no active content, and rebuilding them again changes nothing |
+| `email` | Replacing attachments leaves the rest of a message as it was |
+| `markings` | A protective marking is found whatever surrounds it, or the file is held |
+| `dlp` | Nothing that should be redacted is left in redacted output |
+| `icap` | Rebuilding an upload form does not change its parts |
+| `scan`, `unpack` | Reading, unpacking, and decrypting never crash, and unsigned diode bundles are refused |
+
+```bash
+rustup toolchain install nightly
+cargo install cargo-fuzz
+python3 fuzz/make_seeds.py
+cargo +nightly fuzz run markings fuzz/corpus/markings fuzz/seeds/markings -- -max_total_time=300
+```
+
+A failing input is saved in `fuzz/artifacts/`. Add a normal test for each bug you fix, because CI does not run the fuzzers.
 
 ---
 

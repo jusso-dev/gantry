@@ -13,11 +13,12 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::cdr::{extract_mime_parts, MimePartKind};
+use crate::pdf_text::pdf_shown_text;
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
 };
-use crate::visible_text::{visible_html_text, without_invisible_characters};
+use crate::visible_text::{displayed_text, without_invisible_characters};
 
 const SERVICE_NAME: &str = "ProactiveDlp";
 const SERVICE_VERSION: &str = "0.1.0";
@@ -1587,6 +1588,7 @@ fn is_text_format(bytes: &[u8], file_type: &str, filename: &str) -> bool {
     if bytes.starts_with(&[0xFF, 0xFE])
         || bytes.starts_with(&[0xFE, 0xFF])
         || bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || bytes.starts_with(b"{\\rtf")
     {
         return true;
     }
@@ -1687,6 +1689,8 @@ fn extract_printable_runs(data: &[u8], max_out: usize) -> String {
 
 struct PdfExtraction {
     text: String,
+    /// Page and watermark text with words that were drawn in pieces put back together.
+    joined: String,
     truncated: bool,
     reason: Option<String>,
 }
@@ -1753,6 +1757,7 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
         .map(|off| &bytes[off..])
         .unwrap_or(bytes);
     let mut extracted = String::new();
+    let mut joined = String::new();
     let mut truncated = false;
     let mut reason: Option<String> = None;
 
@@ -1796,6 +1801,22 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
                             });
                         }
                     }
+                }
+
+                // Watermarks, stamps, and form fields are not part of a page's own text.
+                let shown = pdf_shown_text(&doc, MAX_PDF_DECOMPRESSED_BYTES);
+                if shown.incomplete {
+                    truncated = true;
+                    reason.get_or_insert_with(|| "PDF has text that could not be read".to_string());
+                }
+                joined = shown.pages.joined;
+                joined.push_str(&shown.forms.joined);
+                if joined.len() > MAX_PDF_TEXT_BYTES {
+                    joined = String::new();
+                    truncated = true;
+                    reason.get_or_insert_with(|| {
+                        "PDF extracted text reached byte inspection cap".to_string()
+                    });
                 }
 
                 // Always inspect PDF metadata/annotations/form strings AND bounded decompressed
@@ -1898,6 +1919,7 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
 
     PdfExtraction {
         text: extracted,
+        joined,
         truncated,
         reason,
     }
@@ -1979,6 +2001,16 @@ fn is_xml_block_element(qname: &str) -> bool {
             | "table-cell"
             | "list-item"
     )
+}
+
+/// The character that an empty element stands for, such as the space OpenDocument stores as
+/// `<text:s/>`.
+fn xml_spacing_element(qname: &str) -> Option<char> {
+    match qname {
+        "text:s" | "text:tab" | "w:tab" => Some(' '),
+        "w:noBreakHyphen" => Some('-'),
+        _ => None,
+    }
 }
 
 fn scan_xml_element_attributes(
@@ -2107,6 +2139,7 @@ fn scan_xml_text_nodes(
             }
             Ok(Event::Empty(ref e)) => {
                 scan_xml_element_attributes(e, location, policy, custom_rules, collector);
+                pending_text.extend(xml_spacing_element(e.name().as_ref()));
                 if is_xml_block_element(e.name().as_ref()) {
                     flush_pending(&mut pending_text, &mut prev_context, collector);
                 }
@@ -2483,6 +2516,7 @@ fn scan_and_redact_xml_part(
                 if scan_xml_element_attributes(&e, location, policy, custom_rules, collector) {
                     unredactable_sensitive = true;
                 }
+                post_redact_coalesced.extend(xml_spacing_element(e.name().as_ref()));
                 if is_xml_block_element(e.name().as_ref())
                     || post_redact_coalesced.len() >= 128 * 1024
                 {
@@ -2748,8 +2782,8 @@ fn scan_email_parts(
     }
 }
 
-/// Scan text as a browser would show it, and report anything the scan of `source` missed because
-/// markup, character codes, or invisible characters broke it up. Returns whether any of that
+/// Scan text as a reader sees it, and report anything the scan of `source` missed because
+/// formatting, character codes, or invisible characters broke it up. Returns whether any of that
 /// should be redacted, which cannot be done in place.
 fn scan_displayed_text(
     name: &str,
@@ -2760,10 +2794,41 @@ fn scan_displayed_text(
     collector: &mut FindingCollector,
 ) -> bool {
     let cleaned = without_invisible_characters(source);
-    let Some(shown) = visible_html_text(cleaned.as_deref().unwrap_or(source)).or(cleaned) else {
-        return false;
+    match displayed_text(cleaned.as_deref().unwrap_or(source)).or(cleaned) {
+        Some(shown) => scan_again(name, source, found, &shown, policy, custom_rules, collector),
+        None => false,
+    }
+}
+
+/// Whether `text` has anything to redact, as it stands or as a reader sees it. Run on redacted
+/// output, because a value can appear twice: once in full, and once broken up so that it cannot be
+/// replaced.
+fn needs_redaction(
+    text: &str,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+) -> bool {
+    let found = |text: &str| {
+        let (spans, _) = scan_text_spans(text, "", policy, custom_rules);
+        spans.iter().any(|span| span.action == DlpAction::Redact)
     };
-    let (mut spans, cap_hit) = scan_text_spans(&shown, "", policy, custom_rules);
+    let cleaned = without_invisible_characters(text);
+    let shown = displayed_text(cleaned.as_deref().unwrap_or(text)).or(cleaned);
+    found(text) || shown.is_some_and(|shown| found(&shown))
+}
+
+/// Scan `shown`, another reading of `source`, and report what is not already in `found`. Returns
+/// whether any of that should be redacted.
+fn scan_again(
+    name: &str,
+    source: &str,
+    found: &[SpanMatch],
+    shown: &str,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) -> bool {
+    let (mut spans, cap_hit) = scan_text_spans(shown, "", policy, custom_rules);
     if cap_hit {
         collector.record_inspection_failure(
             name,
@@ -2809,6 +2874,8 @@ fn scan_zip_member_bytes(
                 );
             }
             collector.record_spans(name, &spans);
+            let (text, joined) = (&pdf.text, &pdf.joined);
+            scan_again(name, text, &spans, joined, policy, custom_rules, collector);
         }
         if pdf.truncated {
             collector.record_inspection_failure(
@@ -2977,6 +3044,15 @@ pub fn scan_bytes_dlp(
                 );
             }
             collector.record_spans("pdf:text", &spans);
+            scan_again(
+                "pdf:text",
+                &pdf.text,
+                &spans,
+                &pdf.joined,
+                policy,
+                &custom_rules,
+                &mut collector,
+            );
         }
         if pdf.truncated {
             collector.record_inspection_failure(
@@ -3318,6 +3394,15 @@ pub fn redact_bytes_dlp(
                 );
             }
             collector.record_spans("pdf:text", &spans);
+            scan_again(
+                "pdf:text",
+                &pdf.text,
+                &spans,
+                &pdf.joined,
+                policy,
+                &custom_rules,
+                &mut collector,
+            );
         }
         if pdf.truncated {
             collector.record_inspection_failure(
@@ -3396,6 +3481,14 @@ pub fn redact_bytes_dlp(
             );
             let report = collector.into_report();
             return (report, None);
+        }
+        if changed && needs_redaction(&redacted_text, policy, &custom_rules) {
+            collector.record_inspection_failure(
+                "body",
+                "Sensitive content remained after redaction; failing closed",
+                true,
+            );
+            return (collector.into_report(), None);
         }
         if changed {
             collector.redacted = true;

@@ -1,0 +1,200 @@
+//! Helpers shared by the fuzz targets.
+
+use std::io::{Cursor, Read};
+
+use mail_parser::{MessageParser, PartKind};
+use scraper::Html;
+
+/// File names the first input byte chooses between. `make_seeds.py` uses the same order.
+pub const NAMES: [&str; 21] = [
+    "a.docx", "a.docm", "a.xlsx", "a.pptx", "a.odt", "a.pdf", "a.rtf", "a.eml", "a.csv", "a.html",
+    "a.svg", "a.zip", "a.jpg", "a.png", "a.gif", "a.bmp", "a.webp", "a.bin", "a.xhtml", "a.xml",
+    "a.bat",
+];
+
+/// Split fuzzer input into a file name and the file's content.
+pub fn named_file(data: &[u8]) -> Option<(&'static str, &[u8])> {
+    let (first, content) = data.split_first()?;
+    Some((NAMES[usize::from(*first) % NAMES.len()], content))
+}
+
+/// Why a file that is about to be delivered is still dangerous, if it is.
+///
+/// Deliberately separate from the CDR code, with other people's parsers for web pages and email, so
+/// that both would have to be wrong for something to be missed.
+pub fn active_content(name: &str, bytes: &[u8], depth: u32) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    if name.ends_with(".bat") {
+        return Some("commands, or at least a name that runs them".to_string());
+    }
+    if let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) {
+        for i in 0..archive.len() {
+            let Ok(mut entry) = archive.by_index(i) else {
+                continue;
+            };
+            let name = entry.name().map(|n| n.to_string()).unwrap_or_default();
+            let lower = name.to_ascii_lowercase();
+            if ["vbaproject", "activex", "oleobject"]
+                .iter()
+                .any(|bad| lower.contains(bad))
+            {
+                return Some(format!("archive entry {name}"));
+            }
+            let mut content = Vec::new();
+            if entry
+                .by_ref()
+                .take(8 << 20)
+                .read_to_end(&mut content)
+                .is_ok()
+            {
+                if let Some(found) = active_content(&lower, &content, depth + 1) {
+                    return Some(format!("{name}: {found}"));
+                }
+            }
+        }
+        return None;
+    }
+    if bytes.starts_with(b"%PDF-") {
+        let doc = lopdf::Document::load_mem(bytes).ok()?;
+        return doc.objects.values().find_map(|object| {
+            let dict = match object {
+                lopdf::Object::Dictionary(dict) => dict,
+                lopdf::Object::Stream(stream) => &stream.dict,
+                _ => return None,
+            };
+            let bad = [
+                &b"JavaScript"[..],
+                b"JS",
+                b"Launch",
+                b"OpenAction",
+                b"AA",
+                b"EmbeddedFile",
+            ];
+            bad.iter()
+                .find(|key| dict.has(key))
+                .map(|key| format!("PDF /{}", String::from_utf8_lossy(key)))
+        });
+    }
+    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    if name.ends_with(".csv") {
+        // Whichever separator the spreadsheet uses, no cell may hold a formula that does anything.
+        return [',', ';', '\t'].iter().find_map(|separator| {
+            text.split(['\n', '\r', *separator])
+                .map(|cell| cell.trim_start_matches(|c: char| c == '"' || c.is_whitespace()))
+                // `-5,"(x)"` is a number and some text.
+                .filter(|cell| {
+                    !cell.starts_with(['+', '-'])
+                        || !cell[1..].starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                })
+                .find(|cell| cell.starts_with(['=', '+', '-', '@']) && cell.contains(['(', '|']))
+                .map(|cell| format!("formula {cell:?} when split on {separator:?}"))
+        });
+    }
+    if name.ends_with(".eml") {
+        let message = MessageParser::new().parse(bytes)?;
+        return message.parts().find_map(|part| match part.kind() {
+            PartKind::Html => active_html(&part.text()?),
+            PartKind::Binary | PartKind::InlineBinary => {
+                let name = part.attachment_name()?.to_ascii_lowercase();
+                active_content(&name, &part.decoded(), depth + 1)
+            }
+            _ => None,
+        });
+    }
+    let has = |tags: &[&str]| tags.iter().any(|tag| text.contains(tag));
+    let named = |exts: &[&str]| exts.iter().any(|ext| name.ends_with(ext));
+    // Browsers read these as XML, where different text is live.
+    if named(&[".svg", ".xml", ".xhtml"]) {
+        return active_xml(bytes);
+    }
+    if named(&[".html", ".htm"]) || has(&["<html", "<!doctype html"]) {
+        return active_html(&String::from_utf8_lossy(bytes));
+    }
+    None
+}
+
+/// Anything in a web page that runs code, as a browser would read the page.
+fn active_html(html: &str) -> Option<String> {
+    let page = Html::parse_document(html);
+    page.tree.values().find_map(|node| {
+        let element = node.as_element()?;
+        active_element(element.name(), element.attrs())
+    })
+}
+
+/// The same for XML. A browser runs whatever comes before the first syntax error, so an error only
+/// ends the search.
+fn active_xml(bytes: &[u8]) -> Option<String> {
+    xml::EventReader::new(bytes)
+        .into_iter()
+        .map_while(Result::ok)
+        .find_map(|event| match event {
+            xml::reader::XmlEvent::StartElement {
+                name, attributes, ..
+            } => {
+                let namespace = name.namespace.as_deref().unwrap_or("");
+                if !namespace.ends_with("/xhtml") && !namespace.ends_with("/svg") {
+                    return None;
+                }
+                active_element(
+                    &name.local_name.to_ascii_lowercase(),
+                    attributes
+                        .iter()
+                        .map(|a| (a.name.local_name.as_str(), a.value.as_str())),
+                )
+            }
+            _ => None,
+        })
+}
+
+fn active_element<'a>(
+    tag: &str,
+    mut attributes: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    if ["script", "iframe", "object", "embed", "applet"].contains(&tag) {
+        return Some(format!("<{tag}>"));
+    }
+    attributes.find_map(|(attribute, value)| {
+        let is_handler = !value.trim().is_empty() && HANDLERS.contains(&attribute);
+        let is_link = ["href", "src", "action", "formaction", "data"].contains(&attribute);
+        // Browsers ignore white space and control characters in the scheme.
+        let target: String = value
+            .chars()
+            .filter(|c| !c.is_whitespace() && !c.is_control())
+            .take(11)
+            .collect();
+        (is_handler || is_link && target.eq_ignore_ascii_case("javascript:"))
+            .then(|| format!("<{tag} {attribute}={value:?}>"))
+    })
+}
+
+/// Event handlers that browsers know. A name outside this list, such as `onlmad`, does nothing.
+const HANDLERS: &[&str] = &[
+    "onabort", "onafterprint", "onanimationcancel", "onanimationend", "onanimationiteration",
+    "onanimationstart", "onauxclick", "onbeforecopy", "onbeforecut", "onbeforeinput",
+    "onbeforematch", "onbeforepaste", "onbeforeprint", "onbeforetoggle", "onbeforeunload",
+    "onbegin", "onblur", "oncancel", "oncanplay", "oncanplaythrough", "onchange", "onclick",
+    "onclose", "oncommand", "oncontentvisibilityautostatechange", "oncontextlost", "oncontextmenu",
+    "oncontextrestored", "oncopy", "oncuechange", "oncut", "ondblclick", "ondrag", "ondragend",
+    "ondragenter", "ondragleave", "ondragover", "ondragstart", "ondrop", "ondurationchange",
+    "onemptied", "onend", "onended", "onerror", "onfocus", "onfocusin", "onfocusout", "onformdata",
+    "onfullscreenchange", "ongotpointercapture", "onhashchange", "oninput", "oninvalid",
+    "onkeydown", "onkeypress", "onkeyup", "onlanguagechange", "onload", "onloadeddata",
+    "onloadedmetadata", "onloadstart", "onlostpointercapture", "onmessage", "onmessageerror",
+    "onmousedown", "onmouseenter", "onmouseleave", "onmousemove", "onmouseout", "onmouseover",
+    "onmouseup", "onmousewheel", "onoffline", "ononline", "onpagehide", "onpagereveal",
+    "onpageshow", "onpageswap", "onpaste", "onpause", "onplay", "onplaying", "onpointercancel",
+    "onpointerdown", "onpointerenter", "onpointerleave", "onpointermove", "onpointerout",
+    "onpointerover", "onpointerrawupdate", "onpointerup", "onpopstate", "onprogress",
+    "onratechange", "onrejectionhandled", "onrepeat", "onreset", "onresize", "onscroll",
+    "onscrollend", "onscrollsnapchange", "onscrollsnapchanging", "onsearch",
+    "onsecuritypolicyviolation", "onseeked", "onseeking", "onselect", "onselectionchange",
+    "onselectstart", "onslotchange", "onstalled", "onstorage", "onsubmit", "onsuspend",
+    "ontimeupdate", "ontoggle", "ontouchcancel", "ontouchend", "ontouchmove", "ontouchstart",
+    "ontransitioncancel", "ontransitionend", "ontransitionrun", "ontransitionstart",
+    "onunhandledrejection", "onunload", "onvolumechange", "onwaiting", "onwebkitanimationend",
+    "onwebkitanimationiteration", "onwebkitanimationstart", "onwebkitfullscreenchange",
+    "onwebkitfullscreenerror", "onwebkittransitionend", "onwheel", "onzoom",
+];
