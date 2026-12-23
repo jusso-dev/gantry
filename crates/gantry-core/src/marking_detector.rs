@@ -160,13 +160,7 @@ fn inspect(
     let mut mip_raw_props: Vec<(String, String, String)> = Vec::new();
     let mut inspection_warnings: Vec<String> = Vec::new();
 
-    // Always include filename itself as a segment (catches SECRET_briefing.pdf etc.)
-    if !filename.trim().is_empty() {
-        segments.push(ExtractedSegment {
-            source: "filename".to_string(),
-            text: filename.to_string(),
-        });
-    }
+    push_name("filename", filename, &mut segments);
 
     if include_email_attachments {
         extract_any_file(
@@ -376,6 +370,21 @@ fn inspect(
     }
 
     report
+}
+
+/// Inspect a file or folder name. Underscores usually stand in for spaces in names, but the
+/// matching rules treat them as letters, so `SECRET_briefing.pdf` is also read with spaces.
+fn push_name(source: &str, name: &str, segments: &mut Vec<ExtractedSegment>) {
+    let mut push = |text: String| {
+        segments.push(ExtractedSegment {
+            source: source.to_string(),
+            text,
+        });
+    };
+    push(name.to_string());
+    if name.contains('_') {
+        push(name.replace('_', " "));
+    }
 }
 
 fn extract_any_file(
@@ -616,10 +625,7 @@ fn extract_eml_segments(
                 )),
             },
             (MimePartKind::Attachment | MimePartKind::Message, Some(depth)) => {
-                segments.push(ExtractedSegment {
-                    source: "eml:attachment-name".to_string(),
-                    text: part.name.clone(),
-                });
+                push_name("eml:attachment-name", &part.name, segments);
                 if depth >= MAX_ZIP_RECURSION_DEPTH {
                     warnings.push(format!(
                         "'{}' in email '{filename}' exceeded maximum inspection recursion depth ({MAX_ZIP_RECURSION_DEPTH})",
@@ -950,6 +956,7 @@ fn extract_zip_or_office_container(
         }
         let mut total_read = 0usize;
         for (idx, name) in entry_names {
+            push_name("zip:entry-name", &name, segments);
             if name.ends_with('/') {
                 continue;
             }
@@ -1322,7 +1329,8 @@ fn compiled_marking_regexes() -> &'static (Regex, Vec<(Regex, &'static str)>) {
         // without triggering on lowercase English prose like "a secret recipe".
         let patterns: &[(&str, &str)] = &[
             (r"\bTOP\s+SECRET\b", "TOP SECRET"),
-            (r"\bOFFICIAL\s*:\s*(?:SENSITIVE|Sensitive)\b", "OFFICIAL: Sensitive"),
+            // The colon is often a space or hyphen, and cannot be used in Windows file names.
+            (r"\bOFFICIAL[\s:-]+(?:SENSITIVE|Sensitive)\b", "OFFICIAL: Sensitive"),
             (r"\bTLP\s*:\s*AMBER\+STRICT\b", "TLP:AMBER+STRICT"),
             (r"\bTLP\s*:\s*RED\b", "TLP:RED"),
             (r"\bTLP\s*:\s*AMBER\b", "TLP:AMBER"),
@@ -1614,6 +1622,65 @@ mod tests {
             .map(|(case, _)| *case)
             .collect();
         assert!(missed.is_empty(), "markings missed in: {missed:?}");
+    }
+
+    #[test]
+    fn file_names_are_checked_whatever_separates_the_words() {
+        let mut policy = DirectionalPolicy::preset_external_exchange();
+        policy.dirty_words = vec!["Project Falcon".to_string(), "OP_KESTREL".to_string()];
+        let inspect_name = |name: &str| {
+            inspect_file_markings_and_keywords(
+                b"Hello",
+                name,
+                "OFFICIAL",
+                "OFFICIAL",
+                &policy,
+                &au_engine(),
+            )
+        };
+        for (name, level) in [
+            ("SECRET_briefing.pdf", "SECRET"),
+            ("2026_TOP_SECRET_plan.docx", "TOP SECRET"),
+            ("SECRET briefing.pdf", "SECRET"),
+            ("SECRET-briefing.pdf", "SECRET"),
+            ("OFFICIAL_Sensitive_brief.pdf", "OFFICIAL: SENSITIVE"),
+            ("OFFICIAL - Sensitive brief.pdf", "OFFICIAL: SENSITIVE"),
+        ] {
+            let report = inspect_name(name);
+            assert_eq!(report.highest_detected_marking.as_deref(), Some(level), "{name}");
+            assert_eq!(report.detected_markings[0].source, "filename");
+        }
+        // Dirty words match with either separator, including a word that has its own underscore.
+        for name in ["project_falcon.txt", "project falcon.txt", "op_kestrel.txt"] {
+            assert_eq!(inspect_name(name).dirty_word_hits.len(), 1, "{name}");
+        }
+        assert_eq!(
+            inspect_name("brief_AUSTEO.pdf").detected_caveats,
+            ["AUSTEO"]
+        );
+        for name in [
+            "secret_santa_list.xlsx",
+            "SECRETARY_notes.txt",
+            "OFFICIAL_report.pdf",
+        ] {
+            assert_eq!(inspect_name(name).hold_reasons, Vec::<String>::new(), "{name}");
+        }
+
+        // The names of files and folders inside an archive count as well.
+        for entry in ["SECRET_briefing.txt", "SECRET_docs/briefing.txt"] {
+            let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+            zw.start_file(entry, SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"Hello").unwrap();
+            let report = inspect_file_markings_and_keywords(
+                &zw.finish().unwrap().into_inner(),
+                "bundle.zip",
+                "OFFICIAL",
+                "OFFICIAL",
+                &policy,
+                &au_engine(),
+            );
+            assert_eq!(report.highest_detected_marking.as_deref(), Some("SECRET"), "{entry}");
+        }
     }
 
     #[test]
