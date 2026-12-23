@@ -4,6 +4,7 @@ mod calendar_text;
 mod csv_rtf;
 mod email;
 mod epub;
+pub mod file_name;
 mod html_svg;
 mod image;
 mod odf;
@@ -13,7 +14,7 @@ mod pdf;
 pub mod watermark;
 mod xml_json;
 
-pub use email::{collect_mime_leaves, replace_mime_leaves, MimeLeaf};
+pub use email::{collect_mime_leaves, decode_encoded_words, replace_mime_leaves, MimeLeaf};
 pub use watermark::{apply_image_watermark, apply_pdf_watermark};
 
 use std::collections::BTreeMap;
@@ -987,8 +988,53 @@ pub(crate) fn protect_bytes_with_depth(
     )
 }
 
+/// Clean a file, then refuse to release it if the engine that cleaned it does not suit its name.
+///
+/// Every file, attachment and archive member passes through here, so this holds however an engine
+/// was chosen below.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn protect_bytes_with_budget(
+    bytes: &[u8],
+    file_type: &str,
+    filename: &str,
+    policy: &CdrPolicy,
+    depth: u32,
+    nested_archives: &mut usize,
+    shared_uncompressed: &mut u64,
+    started: Instant,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    let (report, out) = clean_with_matching_engine(
+        bytes,
+        file_type,
+        filename,
+        policy,
+        depth,
+        nested_archives,
+        shared_uncompressed,
+        started,
+    );
+    let released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
+    let suits = |name: &str| file_name::engine_suits_name(&report.engine, &report.mime, name);
+    if !released || (suits(filename) && suits(&report.sanitized_filename)) {
+        return (report, out);
+    }
+    reject_polyglot(
+        bytes,
+        file_type,
+        filename,
+        &sanitize_filename_component(filename),
+        &report.original_sha256,
+        policy,
+        started,
+        &format!(
+            "Rejected mismatched file name: the content was cleaned by {}, but a file with this name opens as something else",
+            report.engine
+        ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_with_matching_engine(
     bytes: &[u8],
     file_type: &str,
     filename: &str,
@@ -1549,9 +1595,15 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    if csv_rtf::looks_like_rtf(bytes)
-        || matches!(file_type, "document/rtf" | "document/office/rtf")
-        || lower_name.ends_with(".rtf")
+    // From here on the formats are text, so one file can pass for several of them. The name decides
+    // which engine may take it: content that starts like an email is still a web page in `a.html`.
+    let suits_name =
+        |engine: &str, mime: &str| file_name::engine_suits_name(engine, mime, filename);
+
+    if suits_name("rtf-cdr", "")
+        && (csv_rtf::looks_like_rtf(bytes)
+            || matches!(file_type, "document/rtf" | "document/office/rtf")
+            || lower_name.ends_with(".rtf"))
     {
         return csv_rtf::protect_rtf(
             bytes,
@@ -1564,7 +1616,10 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    if !is_csv_by_name && calendar_text::looks_like_ics(bytes, file_type, &lower_name) {
+    if !is_csv_by_name
+        && suits_name("ics-cdr", "")
+        && calendar_text::looks_like_ics(bytes, file_type, &lower_name)
+    {
         return calendar_text::protect_ics(
             bytes,
             file_type,
@@ -1576,7 +1631,10 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    if !is_csv_by_name && calendar_text::looks_like_vcf(bytes, file_type, &lower_name) {
+    if !is_csv_by_name
+        && suits_name("vcf-cdr", "")
+        && calendar_text::looks_like_vcf(bytes, file_type, &lower_name)
+    {
         return calendar_text::protect_vcf(
             bytes,
             file_type,
@@ -1589,6 +1647,7 @@ pub(crate) fn protect_bytes_with_budget(
     }
 
     if !is_csv_by_name
+        && suits_name("email-cdr", "")
         && (email::looks_like_eml(bytes)
             || file_type == "document/email"
             || lower_name.ends_with(".eml"))
@@ -1638,7 +1697,7 @@ pub(crate) fn protect_bytes_with_budget(
     let is_markdown = file_type == "text/markdown"
         || lower_name.ends_with(".md")
         || lower_name.ends_with(".markdown");
-    if is_markdown && std::str::from_utf8(bytes).is_ok() {
+    if is_markdown && suits_name("text-cdr", "") && std::str::from_utf8(bytes).is_ok() {
         return calendar_text::protect_plain_text(
             bytes,
             file_type,
@@ -1650,9 +1709,19 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
+    // SVG is cleaned as XML, which keeps text that an HTML parser would run. A web page that merely
+    // contains an `<svg>` element must therefore be cleaned as HTML.
+    let is_web_page = file_name::opens_as_web_page(filename)
+        || (file_type == "code/html" && !file_name::opens_as_svg(filename));
     let is_svg_content = html_svg::looks_like_svg(bytes);
-    let is_svg =
-        file_type.starts_with("image/svg") || lower_name.ends_with(".svg") || is_svg_content;
+    // Without a name that says so, only a file that starts as SVG is treated as SVG: a browser that
+    // has to guess would show anything else as a web page.
+    let says_svg = file_name::opens_as_svg(filename) || lower_name.ends_with(".xml");
+    let is_svg = !is_web_page
+        && suits_name("html-svg-cdr", "image/svg+xml")
+        && (file_name::opens_as_svg(filename)
+            || (file_type.starts_with("image/svg") || is_svg_content)
+                && (says_svg || html_svg::starts_as_svg(bytes)));
 
     if is_svg {
         let det_method = if is_svg_content {
@@ -1673,13 +1742,11 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    let is_explicit_xml = matches!(file_type, "text/xml" | "application/xml" | "code/xml")
-        || lower_name.ends_with(".xml");
-    let is_html_content = !is_explicit_xml && html_svg::looks_like_html(bytes);
-    let is_html = file_type == "code/html"
-        || lower_name.ends_with(".html")
-        || lower_name.ends_with(".htm")
-        || is_html_content;
+    let is_explicit_xml = lower_name.ends_with(".xml")
+        || (matches!(file_type, "text/xml" | "application/xml" | "code/xml")
+            && xml_json::looks_like_xml(bytes));
+    let is_html_content = !is_explicit_xml && (is_svg_content || html_svg::looks_like_html(bytes));
+    let is_html = suits_name("html-svg-cdr", "text/html") && (is_web_page || is_html_content);
 
     if is_html {
         let det_method = if is_html_content {
@@ -1700,9 +1767,10 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    if xml_json::looks_like_xml(bytes)
-        || matches!(file_type, "text/xml" | "application/xml" | "code/xml")
-        || lower_name.ends_with(".xml")
+    if suits_name("xml-cdr", "")
+        && (xml_json::looks_like_xml(bytes)
+            || matches!(file_type, "text/xml" | "application/xml" | "code/xml")
+            || lower_name.ends_with(".xml"))
     {
         return xml_json::protect_xml(
             bytes,
@@ -1715,7 +1783,7 @@ pub(crate) fn protect_bytes_with_budget(
         );
     }
 
-    if xml_json::looks_like_json(bytes, file_type, &lower_name) {
+    if suits_name("json-cdr", "") && xml_json::looks_like_json(bytes, file_type, &lower_name) {
         return xml_json::protect_json(
             bytes,
             file_type,
@@ -1789,6 +1857,7 @@ pub fn disarm_bytes(bytes: &[u8], file_type: &str, filename: &str) -> CdrReport 
     if !bytes.is_empty()
         && bytes.len() <= policy.sys.max_input_bytes
         && (is_ooxml_candidate || is_pdf)
+        && file_name::engine_suits_name("pdf-cdr", "application/pdf", filename)
         && std::env::var_os("GANTRY_DANGERZONE_CMD").is_some()
     {
         if let Some(dz_report) = try_dangerzone_cli(bytes, &safe_name, &policy) {

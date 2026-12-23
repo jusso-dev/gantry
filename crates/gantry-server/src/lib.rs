@@ -6,6 +6,7 @@ pub mod config;
 pub mod enterprise_auth;
 pub mod error;
 pub mod icap;
+mod icap_names;
 pub mod response;
 pub mod routes;
 pub mod seccomp;

@@ -18,6 +18,7 @@ use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+use crate::icap_names::{has_filename_param, names_for_message, names_for_part, percent_decode};
 use crate::MAX_BODY_SIZE_BYTES;
 
 const ICAP_ISTAG: &str = "\"GANTRY-0.1.0\"";
@@ -487,11 +488,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     if is_respmod {
         if let Some(res_hdr) = encapsulated.res_hdr.as_deref() {
             if is_http_partial_content_response(res_hdr) {
-                let (filename, _) = resolve_http_target_metadata(
+                let filename = names_for_message(
                     effective_req_hdr.as_deref(),
                     encapsulated.res_hdr.as_deref(),
                     true,
-                );
+                    &[],
+                )
+                .filename;
                 let report = build_icap_disallowed_report(
                     policy_name,
                     if policy_name.eq_ignore_ascii_case("default") {
@@ -610,11 +613,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     //    compressed payloads cannot evade CDR inspection.
     if let Some(hdr) = target_hdr_bytes {
         if let Some(encoding) = find_non_identity_content_encoding(hdr) {
-            let (filename, _) = resolve_http_target_metadata(
+            let filename = names_for_message(
                 effective_req_hdr.as_deref(),
                 encapsulated.res_hdr.as_deref(),
                 is_respmod,
-            );
+                &body,
+            )
+            .filename;
             let report = build_icap_disallowed_report(
                 &policy.name,
                 policy_source,
@@ -634,11 +639,13 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     // 6. Enforce policy.sys.max_input_bytes BEFORE any file parsing, multipart unpacking, or
     //    worker execution so oversized payloads never reach in-process parsers or workers.
     if body.len() > policy.sys.max_input_bytes {
-        let (filename, _) = resolve_http_target_metadata(
+        let filename = names_for_message(
             effective_req_hdr.as_deref(),
             encapsulated.res_hdr.as_deref(),
             is_respmod,
-        );
+            &body,
+        )
+        .filename;
         let report = build_icap_disallowed_report(
             &policy.name,
             policy_source,
@@ -680,16 +687,18 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         }
     }
 
-    // 8. Authoritative Content-Type + RFC 5987 Content-Disposition filename resolution.
-    //    Pass authoritative Content-Type `file_type` when non-generic, or empty string `""`
-    //    to run lightweight identification inside `--cdr-worker` (or `spawn_blocking`) without
-    //    computing unused cryptographic/ssdeep digests on Tokio async worker threads.
-    let (filename, authoritative_ft) = resolve_http_target_metadata(
+    // 8. Work out every name and treatment the headers give the body.
+    //    Pass the declared `file_type` when non-generic, or empty string `""` to run lightweight
+    //    identification inside `--cdr-worker` (or `spawn_blocking`) without computing unused
+    //    cryptographic/ssdeep digests on Tokio async worker threads.
+    let names = names_for_message(
         effective_req_hdr.as_deref(),
         encapsulated.res_hdr.as_deref(),
         is_respmod,
+        &body,
     );
-    let file_type_arg = authoritative_ft.unwrap_or("").to_string();
+    let filename = names.filename.clone();
+    let file_type_arg = names.file_type.unwrap_or("").to_string();
 
     let cdr_res = crate::cdr_sandbox::protect_bytes_with_isolation(
         body.clone(),
@@ -710,6 +719,19 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         }
     };
     report.applied_policy_source = policy_source.to_string();
+    if let Some(reason) = names.refusal(&report) {
+        let report = build_icap_disallowed_report(
+            &policy.name,
+            policy_source,
+            &names.filename,
+            &body,
+            9014,
+            "ICAP-NAME-CONFLICT",
+            reason,
+        );
+        write_disallowed_response(writer, metrics, &report).await?;
+        return Ok(());
+    }
 
     write_cdr_mod_response(
         writer,
@@ -797,9 +819,9 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             }
         }
 
-        let part_cd_filename = extract_content_disposition_filename_from_block(&part.raw_headers);
+        let names = names_for_part(&part.raw_headers);
+        let has_filename = has_filename_param(&part.raw_headers);
         let part_ct = extract_header_from_block(&part.raw_headers, "content-type");
-        let part_ct_meta = part_ct.as_deref().and_then(classify_content_type);
 
         // Skip completely empty unselected `<input type="file">` fields or empty form fields.
         if part.body.is_empty() {
@@ -808,7 +830,8 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
 
         // Inspect all parts that carry a filename, carry an explicit Content-Type, or contain
         // binary / document / markup / large content (ordinary short plain-text form fields pass through).
-        let is_file_or_active_part = part_cd_filename.is_some()
+        let is_file_or_active_part = has_filename
+            || names.conflict.is_some()
             || part_ct.is_some()
             || part.body.len() > MAX_PLAIN_FORM_FIELD_BYTES
             || part.body.contains(&0u8)
@@ -820,7 +843,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
         }
 
         if part.body.len() > policy.sys.max_input_bytes {
-            let fname = part_cd_filename.unwrap_or_else(|| "multipart-part.bin".to_string());
+            let fname = names.filename.clone();
             let report = build_icap_disallowed_report(
                 &policy.name,
                 policy_source,
@@ -839,18 +862,10 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             return Ok(());
         }
 
-        let authoritative_ft =
-            part_ct_meta.and_then(|(_, ft)| if ft == "text/plain" { None } else { Some(ft) });
-        let part_filename = part_cd_filename.unwrap_or_else(|| {
-            part_ct_meta
-                .map(|(ext, _)| format!("upload.{ext}"))
-                .unwrap_or_else(|| "upload.bin".to_string())
-        });
-
         let cdr_res = crate::cdr_sandbox::protect_bytes_with_isolation(
             part.body.clone(),
-            authoritative_ft.unwrap_or("").to_string(),
-            part_filename.clone(),
+            names.file_type.unwrap_or("").to_string(),
+            names.filename.clone(),
             policy.clone(),
             cdr_sandbox,
         )
@@ -866,6 +881,19 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             }
         };
         report.applied_policy_source = policy_source.to_string();
+        if let Some(reason) = names.refusal(&report) {
+            let report = build_icap_disallowed_report(
+                &policy.name,
+                policy_source,
+                &names.filename,
+                &part.body,
+                9014,
+                "ICAP-NAME-CONFLICT",
+                reason,
+            );
+            write_disallowed_response(writer, metrics, &report).await?;
+            return Ok(());
+        }
 
         match report.outcome {
             CdrOutcome::Clean => {
@@ -1685,7 +1713,7 @@ fn extract_policy_param(uri: &str) -> PolicyQueryParam {
             if trimmed.is_empty() {
                 return PolicyQueryParam::InvalidEmpty;
             }
-            let decoded = percent_decode_basic(trimmed);
+            let decoded = percent_decode(trimmed);
             if decoded.trim().is_empty() {
                 return PolicyQueryParam::InvalidEmpty;
             }
@@ -1693,129 +1721,6 @@ fn extract_policy_param(uri: &str) -> PolicyQueryParam {
         }
     }
     PolicyQueryParam::Absent
-}
-
-fn percent_decode_basic(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-fn classify_content_type(ct_header: &str) -> Option<(&'static str, &'static str)> {
-    let mime = ct_header
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match mime.as_str() {
-        "text/html" | "application/xhtml+xml" => Some(("html", "code/html")),
-        "image/svg+xml" => Some(("svg", "image/svg")),
-        "application/pdf" => Some(("pdf", "document/pdf")),
-        "text/csv" | "application/csv" | "text/x-csv" => Some(("csv", "text/csv")),
-        "text/tab-separated-values" | "text/tsv" => Some(("tsv", "text/tab-separated-values")),
-        "application/rtf" | "text/rtf" => Some(("rtf", "document/rtf")),
-        "message/rfc822" => Some(("eml", "document/email")),
-        "image/png" => Some(("png", "image/png")),
-        "image/jpeg" | "image/jpg" => Some(("jpg", "image/jpeg")),
-        "image/gif" => Some(("gif", "image/gif")),
-        "image/bmp" | "image/x-ms-bmp" => Some(("bmp", "image/bmp")),
-        "image/webp" => Some(("webp", "image/webp")),
-        "application/zip" | "application/x-zip-compressed" => Some(("zip", "archive/zip")),
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
-            Some(("docx", "document/office/word"))
-        }
-        "application/vnd.ms-word.document.macroenabled.12" => {
-            Some(("docm", "document/office/word"))
-        }
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => {
-            Some(("xlsx", "document/office/excel"))
-        }
-        "application/vnd.ms-excel.sheet.macroenabled.12" => Some(("xlsm", "document/office/excel")),
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
-            Some(("pptx", "document/office/powerpoint"))
-        }
-        "application/vnd.ms-powerpoint.presentation.macroenabled.12" => {
-            Some(("pptm", "document/office/powerpoint"))
-        }
-        "application/vnd.oasis.opendocument.text" => Some(("odt", "document/odt/text")),
-        "application/vnd.oasis.opendocument.spreadsheet" => {
-            Some(("ods", "document/odt/spreadsheet"))
-        }
-        "application/vnd.oasis.opendocument.presentation" => {
-            Some(("odp", "document/odt/presentation"))
-        }
-        "text/plain" => Some(("txt", "text/plain")),
-        _ => None,
-    }
-}
-
-/// Resolve both display filename and authoritative HTTP `Content-Type`-derived CDR `file_type`.
-///
-/// The target message's `Content-Type` (`res-hdr` in RESPMOD, `req-hdr` in REQMOD) is honored
-/// authoritatively so a benign URL path or `Content-Disposition` extension (e.g. `note.txt`)
-/// can never suppress HTML/SVG/CSV/TSV/PDF/RTF/EML/OOXML/ODF/image CDR.
-fn resolve_http_target_metadata(
-    req_hdr: Option<&[u8]>,
-    res_hdr: Option<&[u8]>,
-    is_respmod: bool,
-) -> (String, Option<&'static str>) {
-    let target_hdr = if is_respmod { res_hdr } else { req_hdr };
-    let ct_meta = target_hdr
-        .and_then(|h| extract_http_header(h, "content-type"))
-        .and_then(|ct| classify_content_type(&ct));
-
-    // Only treat non-generic Content-Type mappings as authoritative file_type overrides.
-    let authoritative_ft =
-        ct_meta.and_then(|(_, ft)| if ft == "text/plain" { None } else { Some(ft) });
-
-    // 1. Check Content-Disposition (RFC 5987 `filename*=` preferred over `filename=`)
-    let mut candidate_name: Option<String> = None;
-    for hdr in [res_hdr, req_hdr].into_iter().flatten() {
-        if let Some(name) = extract_content_disposition_filename(hdr) {
-            candidate_name = Some(name);
-            break;
-        }
-    }
-
-    // 2. Fall back to request path in req-hdr (e.g. `GET /docs/report.docm HTTP/1.1`)
-    if candidate_name.is_none() {
-        if let Some(hdr) = req_hdr {
-            let text = String::from_utf8_lossy(hdr);
-            if let Some(first_line) = text.lines().next() {
-                if let Some(target) = first_line.split_whitespace().nth(1) {
-                    let path = target.split('?').next().unwrap_or(target);
-                    if let Some(seg) = path.rsplit('/').next() {
-                        let clean = seg.trim();
-                        if !clean.is_empty() && clean.contains('.') {
-                            candidate_name = Some(percent_decode_basic(clean));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Fall back to Content-Type extension
-    let filename = candidate_name
-        .or_else(|| ct_meta.map(|(ext, _)| format!("payload.{ext}")))
-        .unwrap_or_else(|| "payload.bin".to_string());
-
-    (filename, authoritative_ft)
 }
 
 fn is_http_partial_content_response(res_hdr: &[u8]) -> bool {
@@ -1925,50 +1830,6 @@ fn extract_header_from_block(raw_headers: &[u8], header_name_lower: &str) -> Opt
         }
     }
     None
-}
-
-fn parse_content_disposition_filename_value(cd: &str) -> Option<String> {
-    let mut ext_filename: Option<String> = None;
-    let mut basic_filename: Option<String> = None;
-
-    for part in cd.split(';') {
-        let trimmed = part.trim();
-        let Some((k, raw_v)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key_lower = k.trim().to_ascii_lowercase();
-        let val = raw_v.trim().trim_matches('"').trim_matches('\'');
-        if key_lower == "filename*" {
-            // RFC 5987 format: charset'language'percent-encoded-value (e.g. UTF-8''report%201.csv)
-            let encoded = if let Some((_, rest)) = val.split_once('\'') {
-                if let Some((_, value_part)) = rest.split_once('\'') {
-                    value_part
-                } else {
-                    rest
-                }
-            } else {
-                val
-            };
-            let decoded = percent_decode_basic(encoded);
-            if !decoded.trim().is_empty() {
-                ext_filename = Some(decoded);
-            }
-        } else if key_lower == "filename" && !val.is_empty() {
-            basic_filename = Some(val.to_string());
-        }
-    }
-
-    ext_filename.or(basic_filename)
-}
-
-fn extract_content_disposition_filename(raw_hdr: &[u8]) -> Option<String> {
-    let cd = extract_http_header(raw_hdr, "content-disposition")?;
-    parse_content_disposition_filename_value(&cd)
-}
-
-fn extract_content_disposition_filename_from_block(raw_headers: &[u8]) -> Option<String> {
-    let cd = extract_header_from_block(raw_headers, "content-disposition")?;
-    parse_content_disposition_filename_value(&cd)
 }
 
 fn has_document_or_binary_magic(bytes: &[u8]) -> bool {

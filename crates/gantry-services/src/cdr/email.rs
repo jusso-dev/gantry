@@ -11,8 +11,8 @@ use gantry_models::{
 use sha2::{Digest, Sha256};
 
 use super::{
-    is_timed_out, make_item, protect_bytes_with_depth, sanitize_filename_component, sha256_hex,
-    ReportCollector,
+    file_name, is_timed_out, make_item, protect_bytes_with_depth, sanitize_filename_component,
+    sha256_hex, ReportCollector,
 };
 
 const MAX_MIME_PARTS: usize = 64;
@@ -224,7 +224,7 @@ fn percent_decode(raw: &str) -> Vec<u8> {
 }
 
 /// Decode RFC 2047 encoded words (`=?utf-8?B?...?=`) inside a parameter value.
-fn decode_encoded_words(raw: &str) -> String {
+pub fn decode_encoded_words(raw: &str) -> String {
     let mut out = String::new();
     let mut rest = raw;
     while let Some(start) = rest.find("=?") {
@@ -293,6 +293,11 @@ fn param_name_candidates(params: &[(String, String)], key: &str) -> Vec<String> 
 fn declared_part_names(ct: &[(String, String)], cd: &[(String, String)]) -> Vec<String> {
     let mut names = param_name_candidates(cd, "filename");
     names.extend(param_name_candidates(ct, "name"));
+    // A quote cannot be part of a Windows file name, and some programs simply leave it out, so
+    // `a.b"at` has to be judged as `a.bat`.
+    for name in &mut names {
+        name.retain(|c| c != '"');
+    }
     let mut seen = BTreeSet::new();
     names.retain(|n| seen.insert(sanitize_filename_component(n).to_ascii_lowercase()));
     names
@@ -403,7 +408,12 @@ fn walk_mime(
     }
 
     let decoded = decode_transfer_encoding(parsed.body, &cte)?;
-    if ct == "message/rfc822" {
+    let names = declared_part_names(&ct_params, &cd_params);
+    // A part that says it is a message, but whose name opens as something else, is a file.
+    let opens_as_message = names
+        .iter()
+        .all(|n| file_name::engine_suits_name("email-cdr", "message/rfc822", n));
+    if ct == "message/rfc822" && opens_as_message {
         return Ok(walk_mime(&decoded, true, depth + 1, visit)?.map(|inner| {
             set_or_replace_header(
                 &mut headers,
@@ -434,7 +444,6 @@ fn walk_mime(
     } else {
         decoded
     };
-    let names = declared_part_names(&ct_params, &cd_params);
     let is_body_text = names.is_empty()
         && disposition != "attachment"
         && (is_html || (ct == "text/plain" && !is_disguised_binary(&bytes)));
@@ -572,13 +581,11 @@ fn parse_mime_header_params_strict(
                 escaped = true;
             } else if ch == '"' {
                 in_quotes = false;
-                current.push(ch);
             } else {
                 current.push(ch);
             }
         } else if ch == '"' {
             in_quotes = true;
-            current.push(ch);
         } else if ch == '(' || ch == ')' {
             return Err("RFC 5322 comment (CFWS) not permitted in structural MIME header");
         } else if ch == ';' {
@@ -627,11 +634,8 @@ fn parse_mime_header_params_strict(
         if !seen_keys.insert(key.clone()) {
             return Err("duplicate MIME header parameter");
         }
-        let mut val = v.trim().to_string();
-        if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
-            val = val[1..val.len() - 1].to_string();
-        }
-        params.push((key, val));
+        // Quotes may surround any part of a value: `a.b"at"` names the file `a.bat`.
+        params.push((key, v.trim().to_string()));
     }
     Ok((main, params))
 }
@@ -819,6 +823,19 @@ fn serialize_message(headers: &[ParsedHeader], body: &[u8]) -> Vec<u8> {
 
 /// Split a `multipart/*` body cleanly by RFC 2046 `--{boundary}` / `--{boundary}--` markers
 /// in a single O(1)-auxiliary-memory streaming pass (avoiding per-line span allocation DoS).
+/// True when mail programs could disagree on whether `line`, which is not a valid boundary, separates
+/// two parts. Some end a line at a lone carriage return, and some ignore whatever follows a boundary
+/// after white space or a control character.
+fn is_unclear_boundary(line: &[u8], delim: &[u8]) -> bool {
+    line.split(|&b| b == b'\r').any(|line| {
+        line.strip_prefix(delim).is_some_and(|rest| {
+            let rest = rest.strip_prefix(b"--").unwrap_or(rest);
+            rest.first()
+                .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        })
+    })
+}
+
 fn split_multipart_body<'a>(
     body: &'a [u8],
     boundary: &str,
@@ -860,15 +877,22 @@ fn split_multipart_body<'a>(
 
         let line = &body[line_start..content_end];
         let line_trimmed = trim_trailing_lwsp(line);
-        if line_trimmed == close_bytes {
+        let is_boundary = line_trimmed == close_bytes || line_trimmed == delim_bytes;
+        if !is_boundary && is_unclear_boundary(line, delim_bytes) {
+            return Err("MIME boundary line is malformed");
+        }
+        // Mail programs that carry on after the closing boundary would show parts that were never
+        // inspected.
+        if saw_close && line_trimmed == delim_bytes {
+            return Err("MIME parts continue after the closing boundary");
+        }
+        if line_trimmed == close_bytes && !saw_close {
             if let Some(pstart) = current_start {
                 let pend = strip_single_trailing_crlf(body, pstart, line_start);
                 parts.push(&body[pstart..pend]);
             }
             saw_close = true;
-            break;
-        }
-        if line_trimmed == delim_bytes {
+        } else if line_trimmed == delim_bytes {
             if let Some(pstart) = current_start {
                 if parts.len() >= MAX_MIME_PARTS {
                     return Err("MIME part count exceeds safety limit");
@@ -976,16 +1000,16 @@ fn format_content_type_with_param(
     let mut replaced = false;
     for (k, v) in existing_params {
         if k.eq_ignore_ascii_case(replace_key) {
-            let safe_v = sanitize_header_value(replace_val).replace('"', "");
+            let safe_v = sanitize_header_value(replace_val).replace(['"', '\\'], "_");
             out.push_str(&format!("; {replace_key}=\"{safe_v}\""));
             replaced = true;
         } else {
-            let safe_v = sanitize_header_value(v).replace('"', "");
+            let safe_v = sanitize_header_value(v).replace(['"', '\\'], "_");
             out.push_str(&format!("; {k}=\"{safe_v}\""));
         }
     }
     if !replaced {
-        let safe_v = sanitize_header_value(replace_val).replace('"', "");
+        let safe_v = sanitize_header_value(replace_val).replace(['"', '\\'], "_");
         out.push_str(&format!("; {replace_key}=\"{safe_v}\""));
     }
     out
@@ -1717,7 +1741,36 @@ fn process_mime_entity(
             infer_extension_for_mime(&content_type)
         ));
     }
+    // A forwarded message is often named after its subject, as in `Fwd: plan.xlsx`, and would then
+    // open as something it is not.
+    let named_after_subject = content_type == "message/rfc822"
+        && !file_name::runs_code(&part_names[0])
+        && !file_name::engine_suits_name("email-cdr", "message/rfc822", &part_names[0]);
+    if named_after_subject {
+        part_names[0].push_str(".eml");
+    }
     let safe_att_name = sanitize_filename_component(&part_names[0]);
+    if named_after_subject {
+        ctx.collector.record_remedy(
+            6003,
+            "EML-ATTACH",
+            "email.attachments",
+            format!("{location_prefix}/{safe_att_name}"),
+            format!("Attached message renamed to '{safe_att_name}' so that it opens as a message"),
+            "low",
+        );
+        set_or_replace_header(
+            &mut kept_headers,
+            "Content-Type",
+            format!("{content_type}; name=\"{safe_att_name}\""),
+        );
+        set_or_replace_header(
+            &mut kept_headers,
+            "Content-Disposition",
+            format!("attachment; filename=\"{safe_att_name}\""),
+        );
+        entity_modified = true;
+    }
     // Clients disagree on which of several names wins, so keep only the one inspected here.
     if part_names.len() > 1 {
         ctx.collector.record_remedy(
