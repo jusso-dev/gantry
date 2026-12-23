@@ -11,8 +11,8 @@ use gantry_models::{
 use sha2::{Digest, Sha256};
 
 use super::{
-    is_timed_out, make_item, protect_bytes_with_depth, sanitize_filename_component, sha256_hex,
-    ReportCollector,
+    file_name, is_timed_out, make_item, protect_bytes_with_depth, sanitize_filename_component,
+    sha256_hex, ReportCollector,
 };
 
 const MAX_MIME_PARTS: usize = 64;
@@ -224,7 +224,7 @@ fn percent_decode(raw: &str) -> Vec<u8> {
 }
 
 /// Decode RFC 2047 encoded words (`=?utf-8?B?...?=`) inside a parameter value.
-fn decode_encoded_words(raw: &str) -> String {
+pub fn decode_encoded_words(raw: &str) -> String {
     let mut out = String::new();
     let mut rest = raw;
     while let Some(start) = rest.find("=?") {
@@ -403,7 +403,12 @@ fn walk_mime(
     }
 
     let decoded = decode_transfer_encoding(parsed.body, &cte)?;
-    if ct == "message/rfc822" {
+    let names = declared_part_names(&ct_params, &cd_params);
+    // A part that says it is a message, but whose name opens as something else, is a file.
+    let opens_as_message = names
+        .iter()
+        .all(|n| file_name::engine_suits_name("email-cdr", "message/rfc822", n));
+    if ct == "message/rfc822" && opens_as_message {
         return Ok(walk_mime(&decoded, true, depth + 1, visit)?.map(|inner| {
             set_or_replace_header(
                 &mut headers,
@@ -434,7 +439,6 @@ fn walk_mime(
     } else {
         decoded
     };
-    let names = declared_part_names(&ct_params, &cd_params);
     let is_body_text = names.is_empty()
         && disposition != "attachment"
         && (is_html || (ct == "text/plain" && !is_disguised_binary(&bytes)));
@@ -1717,7 +1721,36 @@ fn process_mime_entity(
             infer_extension_for_mime(&content_type)
         ));
     }
+    // A forwarded message is often named after its subject, as in `Fwd: plan.xlsx`, and would then
+    // open as something it is not.
+    let named_after_subject = content_type == "message/rfc822"
+        && !file_name::runs_code(&part_names[0])
+        && !file_name::engine_suits_name("email-cdr", "message/rfc822", &part_names[0]);
+    if named_after_subject {
+        part_names[0].push_str(".eml");
+    }
     let safe_att_name = sanitize_filename_component(&part_names[0]);
+    if named_after_subject {
+        ctx.collector.record_remedy(
+            6003,
+            "EML-ATTACH",
+            "email.attachments",
+            format!("{location_prefix}/{safe_att_name}"),
+            format!("Attached message renamed to '{safe_att_name}' so that it opens as a message"),
+            "low",
+        );
+        set_or_replace_header(
+            &mut kept_headers,
+            "Content-Type",
+            format!("{content_type}; name=\"{safe_att_name}\""),
+        );
+        set_or_replace_header(
+            &mut kept_headers,
+            "Content-Disposition",
+            format!("attachment; filename=\"{safe_att_name}\""),
+        );
+        entity_modified = true;
+    }
     // Clients disagree on which of several names wins, so keep only the one inspected here.
     if part_names.len() > 1 {
         ctx.collector.record_remedy(

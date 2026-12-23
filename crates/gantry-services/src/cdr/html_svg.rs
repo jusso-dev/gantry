@@ -171,6 +171,30 @@ pub(crate) fn looks_like_svg(bytes: &[u8]) -> bool {
     lower.contains("<svg") || lower.contains(":svg")
 }
 
+/// True when the first markup is an SVG root, an XML declaration or an SVG doctype, so that a
+/// browser asked to guess the type does not read the file as a web page.
+pub(crate) fn starts_as_svg(bytes: &[u8]) -> bool {
+    let (text, _) = decode_text_with_utf16_bom(bytes);
+    let start: String = text
+        .trim_start_matches('\u{FEFF}')
+        .trim_start()
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if start.starts_with("<?xml") || start.starts_with("<!doctype svg") {
+        return true;
+    }
+    let root = start
+        .strip_prefix('<')
+        .and_then(|r| {
+            r.split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                .next()
+        })
+        .unwrap_or("");
+    root == "svg" || root.ends_with(":svg")
+}
+
 pub(crate) fn looks_like_html(bytes: &[u8]) -> bool {
     let (text, was_utf16) = decode_text_with_utf16_bom(bytes);
     if !was_utf16 && bytes.contains(&0) {
@@ -1042,7 +1066,7 @@ fn sanitize_pass(
                 .map(|p| lt + 2 + p + 2)
                 .unwrap_or(bytes.len());
             let pi_slice = &src[lt..end];
-            let pi_body = &src[lt + 2..end.saturating_sub(2).max(lt + 2)];
+            let pi_body = pi_slice[2..].strip_suffix("?>").unwrap_or(&pi_slice[2..]);
             let pi_target_len = pi_body
                 .bytes()
                 .take_while(|b| !b.is_ascii_whitespace())

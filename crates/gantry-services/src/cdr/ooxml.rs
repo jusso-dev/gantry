@@ -4143,7 +4143,11 @@ pub(crate) fn protect_ooxml_with_budget(
                     || looks_like_html(&data)
                     || looks_like_svg(&data)
                 {
-                    let is_svg = looks_like_svg(&data);
+                    // Text with an `<svg>` element inside a page still has to be cleaned as HTML.
+                    let is_svg = looks_like_svg(&data)
+                        && !looks_like_html(&data)
+                        && !lower.ends_with(".htm")
+                        && !lower.ends_with(".html");
                     let f_sha = sha256_hex(&data);
                     let (h_rep, h_out) = protect_html_svg(
                         &data,
