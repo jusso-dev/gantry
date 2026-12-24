@@ -52,6 +52,7 @@ use crate::enterprise_auth;
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::routes::auth::MaybeClientIp;
+use crate::routes::system::{csv_escape_field, AuditReader};
 use crate::routes::user::{access_was_reduced, revoke_what_they_set_up};
 use crate::state::AppState;
 
@@ -6342,25 +6343,12 @@ pub struct MonthlyReportQuery {
     pub sign: Option<bool>,
 }
 
-/// Neutralise spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`) and quote CSV cells.
-fn csv_escape_cell(s: &str) -> String {
-    let safe: std::borrow::Cow<'_, str> = match s.chars().next() {
-        Some('=' | '+' | '-' | '@' | '\t' | '\r') => std::borrow::Cow::Owned(format!("'{s}")),
-        _ => std::borrow::Cow::Borrowed(s),
-    };
-    if safe.contains([',', '"', '\n', '\r']) || safe.starts_with('\'') {
-        format!("\"{}\"", safe.replace('"', "\"\""))
-    } else {
-        safe.into_owned()
-    }
-}
-
 /// `GET /api/v4/transfer/report/monthly` — ISM-1586 / ISM-1294 / ISM-0660 monthly transfer log
 /// verification export showing who authorised what, from where to where, when, why, and how
-/// (Admin only, supports `json` / `csv` and optional Ed25519 signature).
+/// (administrators and auditors, supports `json` / `csv` and optional Ed25519 signature).
 pub async fn monthly_transfer_report(
     State(state): State<AppState>,
-    AdminUser(admin): AdminUser,
+    AuditReader(reader): AuditReader,
     Query(query): Query<MonthlyReportQuery>,
 ) -> ApiResult<ApiJson<Value>> {
     let format = query
@@ -6437,17 +6425,19 @@ pub async fn monthly_transfer_report(
             ),
             None => None,
         };
+        // `23:59:59` means all of that second, or transfers in it would be in no day's report.
+        let t = t.map(|t| match t.timestamp_subsec_nanos() {
+            0 => t + Duration::nanoseconds(999_999_999),
+            _ => t,
+        });
         (f, t)
     };
 
     let db = state.db().clone();
-    let from_s = from_dt.map(|d| d.to_rfc3339());
-    let to_s = to_dt.map(|d| d.to_rfc3339());
-    let all_items = tokio::task::spawn_blocking(move || {
-        db.list_quarantine_items_between(from_s.as_deref(), to_s.as_deref())
-    })
-    .await
-    .map_err(|e| ApiError::Internal(format!("Monthly report query task failed: {e}")))??;
+    let all_items =
+        tokio::task::spawn_blocking(move || db.quarantine_items_in_period(from_dt, to_dt))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Monthly report query task failed: {e}")))??;
 
     let mut rows = Vec::with_capacity(all_items.len());
     for item in all_items {
@@ -6516,22 +6506,18 @@ pub async fn monthly_transfer_report(
 
     let (content_type, payload_text) = if format == "csv" {
         let mut csv = String::from(
-            "transfer_id,who_submitted,who_authorised,what_filename,what_file_type,what_size_bytes,what_input_sha256,what_output_sha256,from_domain,from_classification,to_domain,to_classification,when_submitted,when_authorised,why,how_policy,how_profile,how_direction,status\n",
+            "transfer_id,who_submitted,who_authorised,what_filename,what_file_type,what_size_bytes,what_input_sha256,what_output_sha256,from_domain,from_classification,to_domain,to_classification,when_submitted,when_authorised,why,how_policy,how_profile,how_direction,status,who_approved,who_rejected,highest_detected_marking\n",
         );
         for r in &rows {
-            let auth_joined = r["who_authorised"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(";")
-                })
-                .unwrap_or_default();
+            let joined = |field: &str| {
+                let people = r[field].as_array().into_iter().flatten();
+                let people: Vec<_> = people.filter_map(Value::as_str).collect();
+                people.join(";")
+            };
             let fields = [
                 r["transfer_id"].as_str().unwrap_or(""),
                 r["who_submitted"].as_str().unwrap_or(""),
-                &auth_joined,
+                &joined("who_authorised"),
                 r["what_filename"].as_str().unwrap_or(""),
                 r["what_file_type"].as_str().unwrap_or(""),
                 &r["what_size_bytes"].to_string(),
@@ -6548,10 +6534,13 @@ pub async fn monthly_transfer_report(
                 r["how_profile"].as_str().unwrap_or(""),
                 r["how_direction"].as_str().unwrap_or(""),
                 r["status"].as_str().unwrap_or(""),
+                &joined("who_approved"),
+                &joined("who_rejected"),
+                r["highest_detected_marking"].as_str().unwrap_or(""),
             ];
             let line = fields
                 .iter()
-                .map(|f| csv_escape_cell(f))
+                .map(|f| csv_escape_field(f))
                 .collect::<Vec<_>>()
                 .join(",");
             csv.push_str(&line);
@@ -6563,7 +6552,7 @@ pub async fn monthly_transfer_report(
             "report_type": "ism_monthly_transfer_verification",
             "ism_controls": ["ISM-1586", "ISM-1294", "ISM-0660"],
             "generated_at": Utc::now().to_rfc3339(),
-            "generated_by": admin.username,
+            "generated_by": reader.username,
             "period_month": query.month,
             "from": from_dt.map(|d| d.to_rfc3339()),
             "to": to_dt.map(|d| d.to_rfc3339()),
@@ -6589,7 +6578,7 @@ pub async fn monthly_transfer_report(
     };
 
     let _ = state.db().append_audit_log(
-        &admin.username,
+        &reader.username,
         "transfer.report.monthly",
         query.month.as_deref().unwrap_or("custom"),
         "success",

@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`GANTRY_TRUSTED_PROXIES`, for running behind a load balancer or reverse proxy.** Without it, everybody behind the proxy shares one limit on sign-in attempts, so one person guessing passwords could lock out the rest.
 - Sign-ins are recorded in the audit log with the address they came from.
-- **Auditors can read, verify, and export the audit log.** They need the highest clearance as well as the `auditor` role, because entries can name files of any classification. Before, only administrators could.
+- **Auditors can read, verify, and export the audit log, and get the monthly transfer report.** They need the highest clearance as well as the `auditor` role, because entries can name files of any classification. Before, only administrators could.
 - **People who use single sign-on can review transfers when `GANTRY_REQUIRE_MFA` is on.** They could not before, because it asked for a Gantry code that they cannot set up. Their identity provider's second factor now counts, if its token says so or an administrator ticks **This provider always asks for a second factor**. Entra ID needs the tick.
 
 ### Security
@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.
 
 ### Fixed
+- **The monthly transfer report left out approvals of transfers submitted in an earlier month,** so they were in no report once that month's had been made. A transfer is now in the report of each month in which it was submitted or reviewed. The CSV also says who approved and who rejected, and the highest marking found.
 - **An audit log export left out the newest entries without saying so** once there were more than its limit (10,000 unless asked for more). It now says that it was cut short, in the signed part too when it is JSON, and how to get the rest.
 - **Connectors stopped for good after 32 files that could not be taken,** such as empty marker files in a watched folder, or objects that are too large or not readable on a server. They now wait behind the others.
 - **Files sent over a one-way link could be lost without the sender knowing.** The receiver refused names such as `report..final.txt` and files just under 32 MB, and used up the number of a bundle even if it then failed to store the file. The limit is now 31 MB, checked before sending.

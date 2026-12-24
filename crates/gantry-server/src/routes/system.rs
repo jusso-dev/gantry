@@ -458,7 +458,7 @@ pub struct AuditExportQuery {
 }
 
 /// Neutralise spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`) and quote CSV fields.
-fn csv_escape_field(s: &str) -> String {
+pub(crate) fn csv_escape_field(s: &str) -> String {
     let safe: std::borrow::Cow<'_, str> = match s.chars().next() {
         Some('=' | '+' | '-' | '@' | '\t' | '\r') => std::borrow::Cow::Owned(format!("'{s}")),
         _ => std::borrow::Cow::Borrowed(s),

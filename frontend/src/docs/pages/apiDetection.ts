@@ -947,7 +947,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
                 'GET',
                 '`/api/v4/transfer/report/monthly`',
                 'ISM-1586 / ISM-1294 / ISM-0660 transfer log report as JSON or CSV, optionally signed.',
-                'Admin',
+                'Admin, or auditor with the highest clearance',
               ],
             },
           ],

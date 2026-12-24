@@ -1357,6 +1357,48 @@ mod tests {
     }
 
     #[test]
+    fn a_transfer_is_reported_when_submitted_and_when_decided() {
+        let db = Datastore::in_memory().unwrap();
+        let at = |text: &str| -> DateTime<Utc> { text.parse().unwrap() };
+        let add = |id: &str, submitted: &str, decided: Option<&str>| {
+            let decided = decided.map(|when| {
+                serde_json::json!({ "reviewer": "sam", "action": "approve", "decided_at": when })
+            });
+            let updated = decided
+                .as_ref()
+                .map_or(submitted, |d| d["decided_at"].as_str().unwrap());
+            let item = serde_json::json!({
+                "id": id, "filename": "a.txt", "sha256": "a", "size": 1, "submitter": "jo",
+                "file_type": "text", "source_domain": "a", "target_domain": "b",
+                "classification": "TLP:CLEAR", "target_classification": "TLP:CLEAR",
+                "direction": "lateral", "policy_name": "p", "profile_name": "p",
+                "created_at": submitted, "updated_at": updated,
+                "approvals": Vec::from_iter(&decided),
+            });
+            db.put_quarantine_item(&serde_json::from_value(item).unwrap())
+                .unwrap();
+        };
+        add("december", "2026-12-31T23:59:59.999999Z", None);
+        add("both", "2026-12-30T00:00:00Z", Some("2027-01-02T00:00:00Z"));
+        add(
+            "january",
+            "2027-01-01T00:00:00Z",
+            Some("2027-01-31T23:59:59.5Z"),
+        );
+        add("late", "2026-12-01T00:00:00Z", Some("2027-02-01T00:00:00Z"));
+        let report = |from: &str, to: &str| {
+            let items = db.quarantine_items_in_period(Some(at(from)), Some(at(to)));
+            let ids: Vec<_> = items.unwrap().into_iter().map(|item| item.id).collect();
+            ids.join(" ")
+        };
+        let december = report("2026-12-01T00:00:00Z", "2026-12-31T23:59:59.999999999Z");
+        assert_eq!(december, "late both december");
+        let january = report("2027-01-01T00:00:00Z", "2027-01-31T23:59:59.999999999Z");
+        assert_eq!(january, "both january");
+        assert_eq!(db.quarantine_items_in_period(None, None).unwrap().len(), 4);
+    }
+
+    #[test]
     fn working_shares_come_first_and_hidden_ones_are_not_counted() {
         let db = Datastore::in_memory().unwrap();
         let add = |id: &str, days_ago: i64, extra: serde_json::Value| {

@@ -4825,57 +4825,29 @@ impl Datastore {
         Ok((items, next))
     }
 
-    /// Return all transfer records whose `created_at` falls within the optional RFC 3339
-    /// inclusive range (`from_ts`..=`to_ts`) in chronological order, without the UI 500-row cap
-    /// (used by the ISM-1586 monthly verification report).
-    pub fn list_quarantine_items_between(
+    /// Transfers submitted or decided on from `from` to `to`, both included, oldest first. One that
+    /// was submitted in one month and approved in the next is in the reports of both.
+    pub fn quarantine_items_in_period(
         &self,
-        from_ts: Option<&str>,
-        to_ts: Option<&str>,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
     ) -> StoreResult<Vec<TransferQuarantineItem>> {
         let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT data FROM transfer_quarantine
+             WHERE (?1 IS NULL OR created_at >= ?1 OR updated_at >= ?1)
+               AND (?2 IS NULL OR created_at <= ?2)
+             ORDER BY created_at ASC",
+        )?;
+        let is_inside =
+            |at: DateTime<Utc>| from.is_none_or(|from| at >= from) && to.is_none_or(|to| at <= to);
         let mut out = Vec::new();
-        match (from_ts, to_ts) {
-            (Some(f), Some(t)) => {
-                let mut stmt = conn.prepare(
-                    "SELECT data FROM transfer_quarantine
-                     WHERE created_at >= ?1 AND created_at <= ?2
-                     ORDER BY created_at ASC",
-                )?;
-                let rows = stmt.query_map(params![f, t], |r| r.get::<_, String>(0))?;
-                for r in rows {
-                    out.push(serde_json::from_str(&r?)?);
-                }
-            }
-            (Some(f), None) => {
-                let mut stmt = conn.prepare(
-                    "SELECT data FROM transfer_quarantine
-                     WHERE created_at >= ?1
-                     ORDER BY created_at ASC",
-                )?;
-                let rows = stmt.query_map(params![f], |r| r.get::<_, String>(0))?;
-                for r in rows {
-                    out.push(serde_json::from_str(&r?)?);
-                }
-            }
-            (None, Some(t)) => {
-                let mut stmt = conn.prepare(
-                    "SELECT data FROM transfer_quarantine
-                     WHERE created_at <= ?1
-                     ORDER BY created_at ASC",
-                )?;
-                let rows = stmt.query_map(params![t], |r| r.get::<_, String>(0))?;
-                for r in rows {
-                    out.push(serde_json::from_str(&r?)?);
-                }
-            }
-            (None, None) => {
-                let mut stmt =
-                    conn.prepare("SELECT data FROM transfer_quarantine ORDER BY created_at ASC")?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                for r in rows {
-                    out.push(serde_json::from_str(&r?)?);
-                }
+        let bounds = params![from.map(fmt_dt), to.map(fmt_dt)];
+        for data in stmt.query_map(bounds, |r| r.get::<_, String>(0))? {
+            let item: TransferQuarantineItem = serde_json::from_str(&data?)?;
+            if is_inside(item.created_at) || item.approvals.iter().any(|a| is_inside(a.decided_at))
+            {
+                out.push(item);
             }
         }
         Ok(out)

@@ -370,7 +370,7 @@ A submission whose `max_score` reaches `GANTRY_ALERT_THRESHOLD` (default `500`) 
 | 42 | GET | `/api/v4/transfer/quarantine/{id}/receipt` | User (submitter or effective admin) | Receipts, status and reports |
 | 43 | POST | `/api/v4/transfer/receipt/verify` | User | Receipts, status and reports |
 | 44 | GET | `/api/v4/transfer/status/{id}` | User (submitter or effective admin) | Receipts, status and reports |
-| 45 | GET | `/api/v4/transfer/report/monthly` | Admin | Receipts, status and reports |
+| 45 | GET | `/api/v4/transfer/report/monthly` | Admin or auditor | Receipts, status and reports |
 | 46 | POST | `/api/v4/diode/package` | Admin | Diode transport |
 | 47 | POST | `/api/v4/diode/ingest` | Admin | Diode transport |
 | 48 | GET | `/api/v4/diode/channels` | Admin | Diode transport |
@@ -6107,7 +6107,7 @@ curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 **Behaviour notes:** For non-admins, any `reason_details` entry containing `"dirty word"` is replaced with `"File matched one or more restricted policy keywords (details restricted to administrators)"`. No audit entry.
 
 #### `GET /api/v4/transfer/report/monthly`
-**Auth:** `AdminUser`.
+**Auth:** `AuditReader`: an administrator, or a user with the `auditor` role and the highest clearance.
 **Purpose:** Exports the ISM-1586 / ISM-1294 / ISM-0660 transfer log verification report (who, what, from, to, when, why, how) as JSON or CSV, with an optional Ed25519 signature.
 
 **Query parameters**
@@ -6116,11 +6116,11 @@ curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 |---|---|---|---|---|
 | `month` | string | no | — | `YYYY-MM`. Covers UTC month start to next month start minus 1 ns. Takes precedence; `from`/`to` are ignored when set. |
 | `from` | string | no | — | RFC 3339, converted to UTC. Inclusive. |
-| `to` | string | no | — | RFC 3339, converted to UTC. Inclusive. |
+| `to` | string | no | — | RFC 3339, converted to UTC. Inclusive, including the rest of that second if no fraction is given. |
 | `format` | string | no | `json` | `json` or `csv` (trimmed, case-insensitive). |
 | `sign` | bool | no | `false` | |
 
-With no bounds, all quarantine items are included.
+A transfer is included if it was submitted or reviewed in the period, so one that was submitted in one month and approved in the next is in both reports. With no bounds, all transfers are included.
 
 **Response:** Always the JSON envelope (the report is a string inside it). `api_response`:
 - `format`
@@ -6135,7 +6135,7 @@ Each row: `transfer_id`, `who_submitted`, `who_authorised` (`"reviewer(action)"`
 
 `why` is the first available of: the last decision's non-blank justification, `retention_purpose`, `urgent_justification`, the joined `reason_details`, or `"Automated policy release"`.
 
-CSV header: `transfer_id,who_submitted,who_authorised,what_filename,what_file_type,what_size_bytes,what_input_sha256,what_output_sha256,from_domain,from_classification,to_domain,to_classification,when_submitted,when_authorised,why,how_policy,how_profile,how_direction,status`. `who_authorised` is joined with `;`. Each cell is protected against formula injection: a leading `=`, `+`, `-`, `@`, tab or CR gets a `'` prefix, and the cell is quoted when it contains `,`, `"`, newline or CR, or starts with `'`.
+CSV header: `transfer_id,who_submitted,who_authorised,what_filename,what_file_type,what_size_bytes,what_input_sha256,what_output_sha256,from_domain,from_classification,to_domain,to_classification,when_submitted,when_authorised,why,how_policy,how_profile,how_direction,status,who_approved,who_rejected,highest_detected_marking`. Names are joined with `;`. Each cell is protected against formula injection: a leading `=`, `+`, `-`, `@`, tab or CR gets a `'` prefix, and the cell is quoted when it contains `,`, `"`, newline or CR, or starts with `'`.
 
 **Errors (400)**
 - `"Invalid 'format' parameter; expected 'json' or 'csv'"`
@@ -8799,8 +8799,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 - In ingest, `payload_sha256` (`stored_sha`) is the hash of `effective_bytes`. When Gatekeeper produces output bytes, the filestore key is the hash of those bytes instead (`transfers.rs:6405-6409`).
 - The ingest error text repeats itself for crypto failures: `"Diode bundle cryptographic verification failed: diode bundle cryptographic verification failed"` (`transfers.rs:6333` with `diode.rs:314`).
 - The structured guard's empty-payload error reads `"Structured payload payload cannot be empty"` (`transfers.rs:748` with `6480`).
-- The monthly report compares timestamps as strings: bounds come from `to_rfc3339()` (`+00:00` suffix, `transfers.rs:5995-5996`), while stored `created_at` uses micros with `Z` (`datastore.rs:7483`). Items at the exact `to` second, or the last microsecond of a month, can be excluded from an "inclusive" end. `from`/`to` are silently ignored when `month` is set (`transfers.rs:5930`).
-- The monthly report's CSV omits the `who_approved`, `who_rejected` and `highest_detected_marking` columns that the JSON rows include (`transfers.rs:6070`). The CSV escaper neutralises a leading `-` (`transfers.rs:5899`); the structured guard's formula check does not (`structured_data.rs:597`).
 - `mfa_verify` in `--no-auth` mode still revokes all API keys and deletes all sessions for `admin`, but issues no replacement session (`transfers.rs:4540-4553`).
 - `oidc_callback` clears the `gantry_oidc_binding` cookie only on success (`transfers.rs:5484`). Failure paths leave it in place until `Max-Age` expires. The OIDC state is consumed before the binding check (`transfers.rs:5045`).
 
