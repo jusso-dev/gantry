@@ -106,8 +106,9 @@ struct Reader<'a> {
     budget: usize,
     glyphs: usize,
     unread_glyphs: usize,
-    /// The different glyphs in the unread word being drawn.
-    unread_word: Vec<Vec<u8>>,
+    /// The different glyphs in the unread word being drawn. The same code in another font is another
+    /// glyph, so the font's address is part of it.
+    unread_word: Vec<(Option<*const Dictionary>, Vec<u8>)>,
     incomplete: bool,
     /// The file declares no font at all, so a viewer can only show its text as plain letters.
     no_fonts: bool,
@@ -241,14 +242,14 @@ impl<'a> Reader<'a> {
     }
 
     fn decode(&mut self, codes: &[u8], font: Option<&'a Dictionary>) -> String {
+        // This draws nothing, so it does not end a word either.
+        if codes.is_empty() {
+            return String::new();
+        }
         let two_byte = font.is_some_and(|f| has_name(f, b"Subtype", b"Type0"));
-        let glyphs = if two_byte {
-            codes.len().div_ceil(2)
-        } else {
-            codes.len()
-        };
-        self.glyphs += glyphs;
+        let width = if two_byte { 2 } else { 1 };
         if self.no_fonts {
+            self.glyphs += codes.len();
             self.unread_word.clear();
             return codes.iter().map(|&code| char::from(code)).collect();
         }
@@ -272,29 +273,62 @@ impl<'a> Reader<'a> {
         });
         let decode = |codes: &[u8]| encoding.and_then(|e| Document::decode_text(e, codes).ok());
         let text = decode(codes);
-        let read = text.as_deref().map_or(0, readable_letters);
+        // Some two-byte fonts mix codes of one to four bytes. The library knows where those end, and
+        // always gives a character for each.
+        let varying = two_byte
+            && text.is_some()
+            && !font.is_some_and(|f| {
+                has_name(f, b"Encoding", b"Identity-H") || has_name(f, b"Encoding", b"Identity-V")
+            });
+        let glyphs = match &text {
+            Some(text) if varying => text.chars().count(),
+            _ => codes.len().div_ceil(width),
+        };
+        let read = text
+            .as_deref()
+            .map_or(0, |text| text.chars().filter(is_readable).count());
+        self.glyphs += glyphs;
         self.unread_glyphs += glyphs.saturating_sub(read);
+        let font = font.map(std::ptr::from_ref);
         if read >= glyphs {
             self.unread_word.clear();
+        } else if let Some(text) = text.as_ref().filter(|_| varying) {
+            for (at, c) in text.char_indices() {
+                // The code is not known, so take each for a different glyph.
+                self.see_glyph(font, &at.to_ne_bytes(), is_readable(&c));
+            }
         } else {
-            for glyph in codes.chunks(if two_byte { 2 } else { 1 }) {
-                if decode(glyph).is_some_and(|text| readable_letters(&text) > 0) {
-                    self.unread_word.clear();
-                } else if !self.unread_word.iter().any(|seen| seen == glyph) {
-                    self.unread_word.push(glyph.to_vec());
-                    self.incomplete |= self.unread_word.len() >= MIN_UNREAD_WORD;
+            let is_read = |glyph: &[u8]| {
+                decode(glyph).is_some_and(|text| text.chars().any(|c| is_readable(&c)))
+            };
+            let glyphs: Vec<_> = codes.chunks(width).map(|g| (g, is_read(g))).collect();
+            for (glyph, is_read) in glyphs {
+                let layout = !two_byte && glyph[0].is_ascii_whitespace();
+                if is_read || !layout {
+                    self.see_glyph(font, glyph, is_read);
                 }
             }
         }
         text.unwrap_or_else(|| String::from_utf8_lossy(codes).into_owned())
     }
+
+    /// Follow the word being drawn, and give up on the file once it has a word that cannot be read.
+    fn see_glyph(&mut self, font: Option<*const Dictionary>, code: &[u8], is_read: bool) {
+        if is_read {
+            self.unread_word.clear();
+        } else if !self.incomplete {
+            let is_new = |(seen_font, seen): &(_, Vec<u8>)| *seen_font != font || seen != code;
+            if self.unread_word.iter().all(is_new) {
+                self.unread_word.push((font, code.to_vec()));
+                self.incomplete = self.unread_word.len() >= MIN_UNREAD_WORD;
+            }
+        }
+    }
 }
 
-/// Characters other than those that stand for "unknown" or that each font defines for itself.
-fn readable_letters(text: &str) -> usize {
-    text.chars()
-        .filter(|&c| c != char::REPLACEMENT_CHARACTER && !matches!(c, '\u{E000}'..='\u{F8FF}'))
-        .count()
+/// False for characters that stand for "unknown" or that each font defines for itself.
+fn is_readable(c: &char) -> bool {
+    *c != char::REPLACEMENT_CHARACTER && !matches!(c, '\u{E000}'..='\u{F8FF}')
 }
 
 fn has_name(dict: &Dictionary, key: &[u8], name: &[u8]) -> bool {
@@ -369,7 +403,12 @@ mod tests {
             font.set("ToUnicode", table);
         }
         let font = doc.add_object(font);
-        let resources = dictionary! { "Font" => dictionary! { "F1" => font } };
+        let copies = ["F2", "F3"].map(|name| (name, doc.objects[&font].clone()));
+        let mut fonts = dictionary! { "F1" => font };
+        for (name, copy) in copies {
+            fonts.set(name, doc.add_object(copy));
+        }
+        let resources = dictionary! { "Font" => fonts };
         let form = doc.add_object(Stream::new(
             dictionary! {
                 "Type" => "XObject", "Subtype" => "Form", "Resources" => resources.clone(),
@@ -439,7 +478,14 @@ mod tests {
             glyphs.chars().map(show).collect()
         };
         let mixed = format!("[{} {}] TJ", codes("Marked "), unread("SECRET"));
+        let spaced = format!("[{} () {} () {}] TJ", unread("R"), unread("E"), unread("L"));
+        // The same code in three fonts, each with a letter of its own there.
+        let fonts = ["F1", "F2", "F3"]
+            .map(|f| format!("/{f} 10 Tf {} Tj ", unread("A")))
+            .concat();
         for heading in [
+            spaced,
+            fonts + "/F1 10 Tf",
             format!("{} Tj", unread("SECRET")),
             format!("[{} -20 {}] TJ", unread("SEC"), unread("RET")),
             one_by_one("REL", 7),
@@ -460,6 +506,39 @@ mod tests {
         ] {
             assert!(!incomplete(&symbols), "{symbols}");
         }
+    }
+
+    #[test]
+    fn long_codes_are_not_taken_for_several_unread_glyphs() {
+        let mut doc = document("BT /F1 10 Tf <0102030405060708> Tj ET", "", true);
+        let table = "begincmap\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
+            1 begincodespacerange\n<00000000> <FFFFFFFF>\nendcodespacerange\n\
+            2 beginbfchar\n<01020304> <0041>\n<05060708> <0042>\nendbfchar\n\
+            endcmap\nCMapName currentdict /CMap defineresource pop";
+        let own_encoding = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        for object in doc.objects.values_mut() {
+            match object {
+                Object::Stream(s) if s.content.starts_with(b"/CIDInit") => {
+                    s.content = format!(
+                        "/CIDInit /ProcSet findresource begin\n12 dict begin\n{table}\nend\nend"
+                    )
+                    .into_bytes();
+                }
+                Object::Dictionary(d) if d.has(b"BaseFont") => d.set("Encoding", own_encoding),
+                _ => {}
+            }
+        }
+        let text = pdf_shown_text(&doc, 1 << 20);
+        assert_eq!((text.pages.joined.trim(), text.incomplete), ("AB", false));
+    }
+
+    #[test]
+    fn many_different_unread_glyphs_take_no_extra_time() {
+        let every_code: String = (0..=u16::MAX).map(|code| format!("{code:04X}")).collect();
+        let content = format!("BT /F1 10 Tf <{every_code}> Tj <{every_code}> Tj ET");
+        let started = std::time::Instant::now();
+        assert!(pdf_shown_text(&document(&content, "", false), 1 << 20).incomplete);
+        assert!(started.elapsed().as_secs() < 10);
     }
 
     #[test]

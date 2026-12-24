@@ -148,11 +148,31 @@ fn binary_workbooks_are_read_and_never_delivered_empty() {
     assert_eq!(found("Card", 4_111_111_111_111_111.0).1, 1);
     assert_eq!(found("Quarterly figures", 1250.5), (None, 0));
 
-    // Rebuilding would drop every sheet.
-    let workbook = embedded_samples::xlsb("Quarterly figures", 1250.5);
+    // Rebuilding would drop every sheet, whatever the main part is called.
+    let usual = embedded_samples::xlsb("Quarterly figures", 1250.5);
+    let mut renamed = usual.clone();
+    let name = b"xl/workbook.bin";
+    for at in 0..renamed.len() - name.len() {
+        if &renamed[at..at + name.len()] == name {
+            renamed[at..at + name.len()].copy_from_slice(b"xl/mainpart.bin");
+        }
+    }
     let policy = gantry_models::CdrPolicy::preset_default();
-    let (report, output) = gantry_services::protect_bytes(&workbook, "", "a.xlsb", &policy);
-    assert_eq!(report.outcome, gantry_models::CdrOutcome::Disallowed);
-    assert!(output.is_none());
-    assert!(report.issue_items[0].description.contains(".xlsx"));
+    for workbook in [usual, renamed] {
+        let (report, output) = gantry_services::protect_bytes(&workbook, "", "a.xlsb", &policy);
+        assert_eq!(report.outcome, gantry_models::CdrOutcome::Disallowed);
+        assert!(output.is_none());
+        assert!(report.issue_items[0].description.contains(".xlsx"));
+    }
+
+    // Printer settings in an ordinary workbook are binary too, and hold nothing to miss.
+    let settings = [0x53, 0, 0x6E, 0, 0xFF, 0xFF, 0xFF, 0x80, 1, 2, 3];
+    for (part, incomplete) in [
+        ("xl/printerSettings/printerSettings1.bin", false),
+        ("xl/worksheets/sheet1.bin", true),
+    ] {
+        let workbook = embedded_samples::docx(part, &settings);
+        let report = scan_bytes_dlp(&workbook, "", "a.xlsx", &DlpPolicy::preset_strict());
+        assert_eq!(report.truncated, incomplete, "{part}");
+    }
 }

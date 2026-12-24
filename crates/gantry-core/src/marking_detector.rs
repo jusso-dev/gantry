@@ -488,7 +488,13 @@ fn extract_any_file(
     match rtf_objects(bytes) {
         Some(Ok(files)) => {
             for file in files {
-                *unpack_budget = unpack_budget.saturating_sub(file.bytes.len());
+                if file.bytes.len() > MAX_PLAIN_TEXT_BYTES.min(*unpack_budget) {
+                    warnings.push(format!(
+                        "Files embedded in '{filename}' exceeded total extraction budget; held for review"
+                    ));
+                    break;
+                }
+                *unpack_budget -= file.bytes.len();
                 extract_inner_file(
                     &file.bytes,
                     &file.name,

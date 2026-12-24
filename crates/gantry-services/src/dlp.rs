@@ -3187,6 +3187,10 @@ fn scan_rtf_objects(
         }
     };
     for file in files {
+        if file.bytes.len() > collector.unpack_allowance() {
+            let reason = "Embedded files exceed the DLP inspection limit";
+            return collector.record_inspection_failure(name, reason, policy.is_enforcing());
+        }
         collector.spend(file.bytes.len());
         let path = format!("{name}/{}", file.name);
         scan_zip_member_bytes(
@@ -3369,7 +3373,12 @@ fn scan_zip_member_bytes(
         if xlsb::is_workbook_part(name) {
             // The records come first, because they keep each value apart from its neighbours. The
             // rest catches text in records that are not read here.
-            printable = [xlsb::cell_text(buf), printable, wide_runs(buf)].join("\n");
+            let (cells, complete) = xlsb::cell_text(buf);
+            if !complete && xlsb::has_cells(name, buf) {
+                let reason = "Binary workbook part could not be read to the end";
+                collector.record_inspection_failure(name, reason, policy.is_enforcing());
+            }
+            printable = [cells, printable, wide_runs(buf)].join("\n");
         }
         if !printable.is_empty() {
             let (spans, cap_hit) = scan_text_spans(&printable, "", policy, custom_rules);

@@ -63,9 +63,12 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
         let path = path.to_string_lossy().into_owned();
         let name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
         let files = if name.eq_ignore_ascii_case("\u{1}Ole10Native") {
+            // A copy of part of the stream, which is already counted.
             ole10_native_file(&content)?.into_iter().collect()
         } else if name.eq_ignore_ascii_case("PowerPoint Document") {
-            powerpoint_objects(&content, remaining as usize)?
+            let objects = powerpoint_objects(&content, remaining as usize)?;
+            remaining -= objects.iter().map(|o| o.bytes.len() as u64).sum::<u64>();
+            objects
         } else {
             Vec::new()
         };
@@ -76,8 +79,6 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
             embedded: None,
         });
         for file in files {
-            // A package is a copy of part of its stream, but a compressed object can be far larger.
-            remaining = remaining.saturating_sub(file.bytes.len() as u64);
             streams.push(Ole2Stream {
                 path: format!("{path}/{}", file.name),
                 bytes: file.bytes,
