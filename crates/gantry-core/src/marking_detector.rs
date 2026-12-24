@@ -667,6 +667,12 @@ fn extract_any_file(
                 warnings.push(format!(
                     "'{filename}' could not be opened for marking inspection: {reason}"
                 ));
+                // What it does not compress can be seen all the same.
+                let shown = &bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)];
+                segments.push(ExtractedSegment {
+                    source: format!("raw:{filename}"),
+                    text: String::from_utf8_lossy(shown).into_owned(),
+                });
                 return;
             }
         };
@@ -728,6 +734,13 @@ fn extract_any_file(
                 source: source.clone(),
                 text,
             }));
+            // Windows programs and many other files keep text with two bytes for each letter.
+            if !is_picture && bytes.contains(&0) {
+                segments.push(ExtractedSegment {
+                    source: source.clone(),
+                    text: wide_runs(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)]),
+                });
+            }
             segments.push(ExtractedSegment { source, text });
         }
     }

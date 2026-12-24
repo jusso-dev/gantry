@@ -1,4 +1,5 @@
-//! Files written into a web page or a drawing as `data:` addresses.
+//! Files written as text: into a web page or a drawing as `data:` addresses, or as the whole of a
+//! text file, which is how they were once sent by email.
 
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
@@ -8,15 +9,16 @@ use base64::Engine;
 const MIN_CHARS: usize = 16;
 const MAX_FILES: usize = 1024;
 
+const CONFIG: GeneralPurposeConfig = GeneralPurposeConfig::new()
+    .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+    .with_decode_allow_trailing_bits(true);
+const DECODER: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD, CONFIG);
+
 /// The files in `text`, up to `max_bytes` in total. Fails if there are more.
 pub fn data_uris(text: &str, max_bytes: usize) -> Result<Vec<Vec<u8>>, String> {
-    const CONFIG: GeneralPurposeConfig = GeneralPurposeConfig::new()
-        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
-        .with_decode_allow_trailing_bits(true);
-    const DECODER: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD, CONFIG);
-
-    let mut files = Vec::new();
-    let mut total = 0;
+    // Decoding makes it shorter.
+    let mut files: Vec<_> = whole_file(text).into_iter().collect();
+    let mut total = files.iter().map(Vec::len).sum::<usize>();
     let bytes = text.as_bytes();
     let mut at = 0;
     while let Some(next) = bytes[at..]
@@ -75,6 +77,49 @@ pub fn data_uris(text: &str, max_bytes: usize) -> Result<Vec<Vec<u8>>, String> {
     Ok(files)
 }
 
+/// The file that all of `text` stands for, in Base64 or as `uuencode` writes it.
+fn whole_file(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    if first.starts_with("begin-base64 ") {
+        return decoded(rest.split("====").next()?);
+    }
+    if first.starts_with("begin ") {
+        return Some(uudecoded(rest));
+    }
+    if text.len() < MIN_CHARS {
+        return None;
+    }
+    // Any long word is Base64 too, and stands for nothing that makes sense.
+    let file = decoded(text)?;
+    let is_text = std::str::from_utf8(&file)
+        .is_ok_and(|text| !text.chars().any(|c| c.is_control() && !c.is_whitespace()));
+    (is_text || gantry_identify::identify_binary(&file).is_some()).then_some(file)
+}
+
+fn decoded(text: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    DECODER.decode(digits).ok()
+}
+
+/// Each line starts with how many bytes it stands for, and has four characters for every three.
+fn uudecoded(text: &str) -> Vec<u8> {
+    let value = |b: Option<&u8>| u32::from(b.map_or(0, |b| b.wrapping_sub(b' ') & 0x3F));
+    let mut out = Vec::new();
+    for line in text.lines().map(str::as_bytes) {
+        let Some((_, digits)) = line.split_first().filter(|_| line != b"end") else {
+            break;
+        };
+        let end = out.len() + value(line.first()) as usize;
+        for group in digits.chunks(4) {
+            let bits = (0..4).fold(0, |all, n| all << 6 | value(group.get(n)));
+            out.extend(&bits.to_be_bytes()[1..]);
+        }
+        out.truncate(end);
+    }
+    out
+}
+
 fn percent_decoded(data: &[u8]) -> Vec<u8> {
     let digit = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
     let mut out = Vec::with_capacity(data.len());
@@ -118,5 +163,29 @@ mod tests {
             assert!(read(text).is_empty(), "{text}");
         }
         assert!(data_uris(page, 20).is_err());
+    }
+
+    #[test]
+    fn a_text_file_that_stands_for_another_is_decoded() {
+        let read = |text: &str| data_uris(text, 1000).unwrap();
+        let whole = [b"Project plan\nSECRET\n".to_vec()];
+        assert_eq!(read("UHJvamVjdCBwbGFuClNFQ1JFVAo=\n"), whole);
+        assert_eq!(read("UHJvamVjdCBw\r\nbGFuClNFQ1JF\r\nVAo"), whole);
+        assert_eq!(
+            read("begin-base64 644 a.txt\nUHJvamVjdCBwbGFuClNFQ1JFVAo=\n====\n"),
+            whole
+        );
+        assert_eq!(
+            read("begin 644 a.txt\n44')O:F5C=\"!P;&%N\"E-%0U)%5`H`\n`\nend\n"),
+            whole
+        );
+        for text in [
+            "antidisestablishmentarianism",
+            "Begin the day early.",
+            "begin ",
+            "c2hvcnQ=",
+        ] {
+            assert!(read(text).iter().all(Vec::is_empty), "{text}");
+        }
     }
 }

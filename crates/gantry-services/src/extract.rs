@@ -949,8 +949,9 @@ pub type Unpacked = Result<Vec<(String, Vec<u8>)>, String>;
 
 /// Open a gzip, bzip2, xz, Zstandard, 7z or tar file, unpacking at most `max_bytes`.
 ///
-/// Returns `None` for anything else, including ZIP and email, which callers handle themselves. RAR
-/// and CAB are recognised but always fail, because nothing here can open them.
+/// Returns `None` for anything else, including ZIP and email, which callers handle themselves. Other
+/// archives, disk images, and encrypted files are recognised but always fail, because nothing here
+/// can open them.
 pub fn unpack_compressed(data: &[u8], name: &str, max_bytes: usize) -> Option<Unpacked> {
     if let Some(format) = StreamFormat::detect(data) {
         return Some(match format.decompress(data, max_bytes) {
@@ -962,10 +963,66 @@ pub fn unpack_compressed(data: &[u8], name: &str, max_bytes: usize) -> Option<Un
     if data.starts_with(b"7z\xBC\xAF\x27\x1C") {
         return Some(unpack_7z(data, max_bytes));
     }
-    if data.starts_with(b"Rar!\x1A\x07") || data.starts_with(b"MSCF\0\0\0\0") {
-        return Some(Err("RAR and CAB archives cannot be opened".to_string()));
+    if let Some(kind) = unreadable_container(data) {
+        return Some(Err(format!("{kind} cannot be opened")));
     }
     is_tar_buffer(data).then(|| unpack_tar(data, max_bytes))
+}
+
+/// What kind of file holds other files, or hides what it holds, in a way that cannot be read here.
+fn unreadable_container(data: &[u8]) -> Option<&'static str> {
+    const STARTS: &[(usize, &[u8], &str)] = &[
+        (0, b"Rar!\x1A\x07", "RAR archives"),
+        (0, b"MSCF\0\0\0\0", "CAB archives"),
+        (0, b"\x1F\x9D", "compress (.Z) files"),
+        (0, b"\x1F\xA0", "compress (.Z) files"),
+        (0, b"LZIP", "lzip files"),
+        (0, b"\x89LZO\0\r\n\x1A\n", "lzop files"),
+        (0, b"LRZI", "lrzip files"),
+        (0, b"xar!", "XAR archives"),
+        (0, b"!<arch>\n", "ar archives"),
+        (0, b"070701", "cpio archives"),
+        (0, b"070702", "cpio archives"),
+        (0, b"070707", "cpio archives"),
+        (0, b"\xC7\x71", "cpio archives"),
+        (2, b"-lh", "LHA archives"),
+        (7, b"**ACE**", "ACE archives"),
+        (0, b"EGGA", "EGG archives"),
+        (0, b"ALZ\x01", "ALZ archives"),
+        (0, b"SIT!", "StuffIt archives"),
+        (0, b"StuffIt (c)", "StuffIt archives"),
+        (0, b"ITSF\x03\0\0\0", "compiled help files"),
+        (0, b"!BDN", "Outlook data files"),
+        (0, b"\xE4\x52\x5C\x7B\x8C\xD8\xA7\x4D", "OneNote files"),
+        (0, b"MSWIM\0\0\0", "disk images"),
+        (0, b"vhdxfile", "disk images"),
+        (0, b"conectix", "disk images"),
+        (0, b"KDMV", "disk images"),
+        (0, b"QFI\xFB", "disk images"),
+        (0, b"hsqs", "disk images"),
+        (32769, b"CD001", "disk images"),
+        (3, b"-FVE-FS-", "encrypted disk images"),
+        (0, b"LUKS\xBA\xBE", "encrypted disk images"),
+        (0, b"Salted__", "encrypted files"),
+        (0, b"age-encryption.org/", "encrypted files"),
+        (0, b"-----BEGIN PGP MESSAGE-----", "encrypted files"),
+        (0, b"\x03\xD9\xA2\x9A", "password databases"),
+    ];
+    let starts = |at: usize, with: &[u8]| data.get(at..).is_some_and(|d| d.starts_with(with));
+    let found = STARTS.iter().find(|(at, with, _)| starts(*at, with));
+    if let Some((_, _, kind)) = found {
+        return Some(kind);
+    }
+    // These two say what they are at the end.
+    let end = data.len().checked_sub(512).map(|at| &data[at..]);
+    if end.is_some_and(|end| end.starts_with(b"koly") || end.starts_with(b"conectix")) {
+        return Some("disk images");
+    }
+    // The settings that nearly every program uses, and then a size or the lack of one.
+    let size: Option<[u8; 8]> = data.get(5..13).and_then(|size| size.try_into().ok());
+    let is_lzma = data.starts_with(b"\x5D\0\0")
+        && size.is_some_and(|size| u64::from_le_bytes(size) == u64::MAX || size[5..] == [0; 3]);
+    is_lzma.then_some("LZMA files")
 }
 
 fn unpack_7z(data: &[u8], max_bytes: usize) -> Unpacked {

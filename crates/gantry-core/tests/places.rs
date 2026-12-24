@@ -529,3 +529,53 @@ fn nothing_that_was_found_is_released_after_redaction() {
         assert_eq!(output, Some(bytes), "{place}");
     }
 }
+
+/// What is inside these cannot be read, and saying nothing would look like finding nothing.
+#[test]
+fn a_file_that_cannot_be_opened_is_held() {
+    let markings = ClassificationEngine::new(au_pspf_ism_config()).unwrap();
+    let reasons = |bytes: &[u8]| {
+        let policy = DirectionalPolicy::default();
+        let report = inspect_file_markings_and_keywords(
+            bytes, "a.dat", "OFFICIAL", "OFFICIAL", &policy, &markings,
+        );
+        report.hold_reasons.join(" ")
+    };
+    let filler = [0x5A; 1024];
+    let at = |offset: usize, magic: &[u8]| {
+        let mut bytes = vec![0x20; offset];
+        bytes.extend(magic);
+        bytes.extend(filler);
+        bytes
+    };
+    let mut dmg = filler.to_vec();
+    dmg[512..516].copy_from_slice(b"koly");
+    let lzma = [&b"\x5D\0\0\x80\0"[..], &[0xFF; 8], &filler].concat();
+    for (kind, bytes) in [
+        ("RAR", at(0, b"Rar!\x1A\x07\x01\0")),
+        ("compress", at(0, b"\x1F\x9D\x90")),
+        ("LZMA", lzma),
+        ("cpio", at(0, b"070701")),
+        ("LHA", at(2, b"-lh5-")),
+        ("disk image", at(32769, b"CD001")),
+        ("disk image", dmg),
+        ("OneNote", at(0, b"\xE4\x52\x5C\x7B\x8C\xD8\xA7\x4D")),
+        ("encrypted", at(0, b"-----BEGIN PGP MESSAGE-----\n")),
+    ] {
+        let found = reasons(&bytes);
+        assert!(
+            found.contains(kind) && found.contains("cannot be opened"),
+            "{kind}: {found}"
+        );
+        let report = scan_bytes_dlp(&bytes, "", "a.dat", &DlpPolicy::preset_strict());
+        assert!(report.blocked, "{kind}: {report:?}");
+    }
+    for ordinary in [
+        &b"Minutes of the meeting\n"[..],
+        b"MZ\0\0 a program",
+        &filler,
+        b"\x5D is a bracket",
+    ] {
+        assert_eq!(reasons(ordinary), "", "{ordinary:?}");
+    }
+}

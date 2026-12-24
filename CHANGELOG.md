@@ -51,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Excel page headers with formatting codes, names of sheets and table columns, prompts, pivot tables, and text around numbers.
   - PDF notes, form fields, bookmarks, layers, and page numbers, and files attached to a PDF, which were not opened.
   - Pictures and files written into a web page as `data:` addresses, web pages saved as `.mht`, long lines in calendar files, sections of a presentation, and comments of a ZIP file.
+- **Archives and other containers that Gantry cannot open passed the marking and DLP checks without a word,** except RAR and CAB. Disk images, OneNote and Outlook data files, encrypted files, and more than a dozen older kinds of archive are now held, with the reason. Text files that consist of Base64 or `uuencode` are decoded first, and text in programs is read.
 - **Text in EMF and WMF drawings was not read,** such as the labels of a chart or diagram pasted from Visio or Excel, in new and old Office files, RTF, and files of their own. It now is, whether or not reading pictures is on.
 - **A scanned page that a PDF stores as thin strips was not read,** because the cuts go through the letters, and nothing said so. The strips are now put together first.
 - A password-protected ZIP with a file named like `report..final.txt` could not be opened. When a ZIP is held although the password was right, the reason now says why, such as contents over 64 MB or a second password.
