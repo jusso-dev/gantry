@@ -30,7 +30,9 @@ pub mod visible_text;
 mod xls;
 mod xlsb;
 pub mod xml_text;
+mod yara_condition;
 pub mod yara_scanner;
+mod yara_strings;
 
 use std::sync::Arc;
 
@@ -108,7 +110,7 @@ pub use tip::{
 };
 pub use visible_text::{displayed_text, with_plain_letters, without_invisible_characters};
 pub use yara_scanner::{
-    check_rule, compute_signatures_fingerprint, default_signatures, evaluate_rule,
+    check_rule, check_rules, compute_signatures_fingerprint, default_signatures, evaluate_rule,
     parse_yara_rules, superseded_builtin_signature_bodies, CompiledYaraRuleset, RuleMatch,
     StringMatch, YaraRule, YaraScannerService,
 };

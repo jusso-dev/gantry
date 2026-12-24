@@ -2,7 +2,7 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::Utc;
 use gantry_models::{SearchResult, Signature, SignatureStatus, Stats};
-use gantry_services::{check_rule, parse_yara_rules};
+use gantry_services::{check_rules, parse_yara_rules};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -125,10 +125,8 @@ async fn validate_signature_body(sig_type: &str, data: &str) -> ApiResult<()> {
                 "YARA signature exceeds maximum of {MAX_SIGNATURE_RULES} rules per signature"
             )));
         }
-        for rule in &rules {
-            check_rule(rule)
-                .map_err(|e| ApiError::BadRequest(format!("Unsupported YARA rule: {e}")))?;
-        }
+        check_rules(&rules)
+            .map_err(|e| ApiError::BadRequest(format!("Unsupported YARA rule: {e}")))?;
         let total_strings: usize = rules.iter().map(|r| r.strings.len()).sum();
         if total_strings > MAX_SIGNATURE_STRINGS_TOTAL {
             return Err(ApiError::BadRequest(format!(

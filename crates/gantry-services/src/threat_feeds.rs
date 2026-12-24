@@ -18,7 +18,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::external_intel::{build_pinned_http_client, is_tlp_red};
-use crate::yara_scanner::{check_rule, parse_yara_rules, MetaValue};
+use crate::yara_scanner::{check_rules, parse_yara_rules, MetaValue, YaraRule};
 
 const MD_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FEED_ERRORS: usize = 50;
@@ -970,10 +970,36 @@ fn deterministic_yara_sig_id(source_name: &str, rule_name: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// The source of a rule, after private copies of the rules that it refers to.
+fn with_rules_it_needs(rule: &YaraRule, block: &str, earlier: &[(YaraRule, String)]) -> String {
+    let refers_to = |rule: &YaraRule, name: &str| {
+        rule.condition
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "_$#@!".contains(c)))
+            .any(|word| word == name)
+    };
+    let mut needed: Vec<&(YaraRule, String)> = Vec::new();
+    for candidate in earlier.iter().rev() {
+        let name = &candidate.0.name;
+        if refers_to(rule, name) || needed.iter().any(|(other, _)| refers_to(other, name)) {
+            needed.push(candidate);
+        }
+    }
+    let mut source = String::new();
+    for (other, block) in needed.iter().rev() {
+        if !other.is_private {
+            source.push_str("private ");
+        }
+        source.push_str(block);
+        source.push_str("\n\n");
+    }
+    source + block
+}
+
 /// Validate and extract individual YARA rules from a multi-rule `.yar`/`.yara` bundle
 /// using [`crate::yara_scanner::parse_yara_rules`].
 ///
-/// Preserves each individual rule's source text in `Signature::data` and constructs
+/// Preserves each individual rule's source text in `Signature::data`, with the rules that it refers
+/// to. Private rules are only used in that way, because they are not meant to be reported. Constructs
 /// deployed YARA [`Signature`] records (`status: SignatureStatus::Deployed`,
 /// `sig_type: "yara"`, `source: source_name`) capped at `max_rules`.
 ///
@@ -1012,6 +1038,7 @@ pub fn parse_yara_bundle(
     let mut skipped = 0usize;
     let mut errors = Vec::new();
     let mut seen_names = HashSet::new();
+    let mut earlier: Vec<(YaraRule, String)> = Vec::new();
     let now = Utc::now();
     let src_label = if source_name.trim().is_empty() {
         "yara_feed"
@@ -1047,13 +1074,34 @@ pub fn parse_yara_bundle(
         };
 
         for rule in parsed {
-            if let Err(e) = check_rule(&rule) {
+            if rule.is_global {
                 skipped += 1;
-                push_capped_error(&mut errors, e);
+                let name = &rule.name;
+                push_capped_error(
+                    &mut errors,
+                    format!("rule '{name}' is global, which is only possible within one signature"),
+                );
                 continue;
             }
             if !seen_names.insert(rule.name.clone()) {
                 skipped += 1;
+                continue;
+            }
+            let data = with_rules_it_needs(&rule, &block_src, &earlier);
+            let is_private = rule.is_private;
+            let checked = parse_yara_rules(&data).and_then(|mut rules| {
+                if let Some(last) = rules.last_mut() {
+                    last.is_private = false;
+                }
+                check_rules(&rules)
+            });
+            if let Err(e) = checked {
+                skipped += 1;
+                push_capped_error(&mut errors, e);
+                continue;
+            }
+            earlier.push((rule.clone(), block_src.clone()));
+            if is_private {
                 continue;
             }
             if signatures.len() >= effective_max {
@@ -1077,7 +1125,7 @@ pub fn parse_yara_bundle(
                 name: rule.name,
                 source: src_label.to_string(),
                 sig_type: "yara".to_string(),
-                data: block_src.clone(),
+                data,
                 status: SignatureStatus::Deployed,
                 classification: DEFAULT_CLASSIFICATION.to_string(),
                 author,
@@ -1642,6 +1690,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::yara_scanner::CompiledYaraRuleset;
 
     #[test]
     fn true_type_verification_detects_masquerading_and_avoids_false_positives() {
@@ -1847,12 +1896,19 @@ mod tests {
                 condition:
                     $re
             }
+
+            rule Detect_Gamma {
+                condition:
+                    Detect_Beta and not Detect_Alpha
+            }
+
+            global rule Everywhere { condition: filesize < 1MB }
         "#;
 
         let (sigs, skipped, errors) = parse_yara_bundle(bundle, "community_yara", 10);
         assert_eq!(sigs.len(), 2);
-        assert_eq!(skipped, 1);
-        assert_eq!(errors.len(), 1);
+        assert_eq!(skipped, 2);
+        assert_eq!(errors.len(), 2);
 
         assert_eq!(sigs[0].name, "Detect_Alpha");
         assert_eq!(sigs[0].sig_type, "yara");
@@ -1863,9 +1919,15 @@ mod tests {
         assert!(sigs[0].data.contains("ALPHA_BEACON_123"));
         assert!(parse_yara_rules(&sigs[0].data).is_ok());
 
-        assert_eq!(sigs[1].name, "Detect_Beta");
-        assert!(sigs[1].data.starts_with("private rule Detect_Beta"));
-        assert!(parse_yara_rules(&sigs[1].data).is_ok());
+        // The rules that this one refers to come with it, and are not reported on their own.
+        assert_eq!(sigs[1].name, "Detect_Gamma");
+        let ruleset = CompiledYaraRuleset::compile_signatures(&sigs);
+        let names = |data: &[u8]| -> Vec<String> {
+            let hits = ruleset.scan(data).into_iter();
+            hits.map(|hit| hit.rule.name).collect()
+        };
+        assert_eq!(names(b"beta_1/drop"), ["Detect_Gamma"]);
+        assert_eq!(names(b"beta_1/drop ALPHA_BEACON_123"), ["Detect_Alpha"]);
     }
 
     #[test]

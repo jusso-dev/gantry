@@ -382,7 +382,7 @@ Source: `crates/gantry-services/src/frankenstrings.rs`. Scans the first 8 MiB fo
 Source: `crates/gantry-services/src/yara_scanner.rs`. See section 7.
 
 - `YARA-1`: one section per matching rule. Score is the rule's `meta.score`: an integer clamped to 0..2000, a string that parses as an integer (also clamped), or 500 if missing or unparseable (`meta_score`, line 2496). ATT&CK IDs come from `meta.mitre_attack` (or `attack_id`, `mitre_attck`), separated by commas, spaces or semicolons. The section's classification is the signature's classification.
-- `YARA-2`: emitted (score 0) when the scan hit a safety limit: input over 32 MiB (only the first 32 MiB is scanned), the literal prefilter's 2,000,000-event cap, or a hex pattern's backtracking budget. It is also emitted when a deployed rule or pattern cannot be used. In each case the scan counts as incomplete, and the file is not released on the strength of it.
+- `YARA-2`: emitted (score 0) when the scan hit a safety limit: input over 32 MiB (only the first 32 MiB is scanned), too much time, or more matches than are kept. It is also emitted when a deployed rule or pattern cannot be used. In each case the scan counts as incomplete, and the file is not released on the strength of it.
 
 ### 6.8 ScriptDocAnalyzer (`SCR-*`)
 
@@ -461,19 +461,21 @@ Security tools, training material and documentation that quote these strings (fo
 
 - Only signatures with status `DEPLOYED` and type `yara` (or empty type) are loaded. **`NOISY` and `DISABLED` both remove a rule from scanning**; `NOISY` does not mean "run but score 0".
 - Signatures whose classification the submission or submitter cannot see are not run for that submission.
-- A signature whose source fails to parse is skipped entirely (all rules in it), with a warning in the server log. A rule whose condition fails to tokenise or evaluate is skipped at scan time, also with a warning. Neither shows up in the result.
+- If a deployed signature cannot be used, for example because an older version of Gantry accepted it, every scan says so (`YARA-2`) and counts as incomplete until the signature is changed or disabled.
 - The compiled rule set is cached by a fingerprint of the deployed signatures, so edits and status changes apply to the next scan without a restart.
 
 ### 7.3 Supported YARA syntax (pure-Rust engine)
 
-This is a subset of YARA. Anything not listed is unsupported.
+Rules mean what they mean in YARA 4.5. `crates/gantry-services/tests/yara_reference.rs` compares the engine with results of the original; `scripts/yara_reference_cases.py` makes more cases. What is not supported is refused when a signature is saved or imported, with the reason, and never read as something else.
 
 **Rule structure**
 
 - `rule NAME : tag1 tag2 { meta: ... strings: ... condition: ... }`. `condition:` is required.
-- `private` and `global` prefixes are accepted and **ignored**: such rules behave as ordinary rules and are reported when they match.
-- `import` and `include` are not supported. A source containing them fails to parse ("expected 'rule'") and the whole signature is skipped.
-- Comments `//` and `/* */` are stripped.
+- One signature can hold several rules. A condition can name a rule that comes before it in the same signature.
+- `private` rules are not reported. They are there for other rules to refer to.
+- If a `global` rule does not match, neither does any other rule in the same signature.
+- `import` is accepted, but conditions that use a module (`pe`, `math`, `hash`, and so on) are refused. `include` is not supported.
+- **Importing a file of rules** makes one signature for each rule, with private copies of the rules it refers to. Global rules cannot be imported in that way.
 
 **Meta**
 
@@ -483,44 +485,41 @@ This is a subset of YARA. Anything not listed is unsupported.
 **Text strings** `"..."`
 
 - Escapes: `\n`, `\r`, `\t`, `\\`, `\"`, `\xHH`; any other escaped character is taken literally.
-- Modifiers: `nocase`, `ascii`, `wide`, `fullword`. With neither `ascii` nor `wide`, `ascii` is assumed.
-- Unrecognised modifiers (`xor`, `base64`, `base64wide`, `private`) are **silently ignored**, so the string matches as plain text.
+- Modifiers: `nocase`, `ascii`, `wide`, `fullword`, `xor`, `xor(1-255)`, `base64`, `base64wide`, both also with an alphabet of your own, and `private`.
 
 **Hex strings** `{ ... }`
 
-- Bytes `4D`, wildcards `??`, nibble wildcards `4?` and `?D`, jumps `[n]`, `[n-m]` and `[n-]` (open-ended jumps become `[n-max(n,64)]`). Jumps are capped at 4096.
-- Alternation `( AA | BB )` and `~` negation are **not** supported; the signature fails to parse.
+- Bytes `4D`, wildcards `??`, `4?`, and `?D`, negation `~4D`, alternatives `( AA | BB CC )`, and jumps `[n]`, `[n-m]`, `[n-]`, and `[-]` of any length.
 
 **Regular expressions** `/.../`
 
-- Rust `regex` syntax, matched over bytes with Unicode disabled. No back-references or look-around.
-- Trailing flag `i` sets `nocase`; other flag letters are accepted and ignored. Modifiers `nocase` and `wide` work; `ascii` and `fullword` are accepted and ignored (no word boundary is enforced for regexes).
-- Each regex is limited to 512 KiB compiled size. Invalid or oversized regexes are skipped (the string never matches).
+- YARA's syntax, with the flags `i` and `s` and the modifiers `nocase`, `ascii`, `wide`, `fullword`, and `private`. There are no back-references and no look-around.
 
 **Conditions**
 
-- Boolean: `and`, `or`, `not`, parentheses, `true`, `false`.
-- Comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=` on integers.
-- `$a` (matched), `#a` (match count; at most 50 matches are recorded per string), `@a` (offset of the first match, or -1).
-- `any of`, `all of`, `none of`, `N of` followed by `them` or `( $a, $b, $prefix* )`.
-- `filesize`; integer literals in decimal or `0x` hex, with `KB` or `MB` suffixes.
-- `uint8(off)`, `uint16(off)`, `uint32(off)`, `uint16be(off)`, `uint32be(off)`; out-of-range reads return -1.
-- **Not supported:** `at`, `in (a..b)`, `for ... of`, `@a[i]`, `!a[i]`, `int8`/`int16`/`int32`, arithmetic and bitwise operators, `contains`, `matches`, `startswith`, `defined`, `entrypoint`, percentage quantifiers, modules (`pe`, `math`, `hash` and so on). Most of these cause a tokenise or evaluation error and the rule is skipped (for example `..`, `[`, `%`, `+` and `.` are rejected characters, and `for`, `entrypoint` or `int8(` are rejected identifiers).
-- **Silent exception:** the evaluator stops after the first complete expression and ignores any tokens left over. So `$a at 0` is evaluated as just `$a`, which makes the rule match more often than intended. Do not use `at` (use `@a == 0` instead) and keep conditions well-formed.
+- `and`, `or`, `not`, `defined`, parentheses, `true`, `false`, and comparisons.
+- `$a`, `$a at 0`, `$a in (0..100)`, `#a`, `#a in (0..100)`, `@a`, `@a[2]`, `!a`, and `!a[2]`.
+- `any`, `all`, `none`, a number, or a percentage `of them` or `of ($a, $b*)`, also with `at` or `in`.
+- `for any of them : ( $ at 0 )`, `for all i in (1..#a) : ( @a[i] < 100 )`, and loops over a list of numbers.
+- `+ - * \ % & | ^ ~ << >>`, numbers in decimal, `0x`, and `0o`, with `KB` or `MB`.
+- `filesize`, and `int8`, `int16`, `int32`, `uint8`, `uint16`, and `uint32`, also with `be`.
+- **Not supported:** modules, comparisons of text (`contains`, `matches`, and so on), `entrypoint`, and numbers with a decimal point.
+- A string that is listed twice in a set counts once. YARA counts it twice.
 
-**Limits** (constants at the top of `yara_scanner.rs`)
+**Limits.** If one of them stops a rule from being decided, the scan counts as incomplete (`YARA-2`), and the reason names the rule.
 
 | Limit | Value |
 | --- | --- |
 | Bytes scanned per file | 32 MiB |
+| Time to look for strings in a file | 20 seconds |
 | Rules per signature source / per rule set | 500 / 5,000 |
 | Strings per rule / per rule set | 512 / 25,000 |
 | Text literal length | 65,536 bytes |
 | Regexes per rule / per rule set | 32 / 256 |
+| Compiled size of a regex | 512 KiB |
 | Hex tokens per pattern | 1,024 |
-| Matches recorded per string | 50 |
+| Matches kept per string | 50, or up to 10,000 if the condition counts matches or asks where they are |
 | Condition tokens / nesting depth | 2,048 / 64 |
-| Literal prefilter events per scan | 2,000,000 |
 
 ---
 
