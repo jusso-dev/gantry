@@ -593,5 +593,12 @@ pub async fn save_user_settings(
             "User '{username}' not found or inactive"
         )));
     }
+    let _ = state.db().append_audit_log(
+        &caller.user.username,
+        "user.settings.update",
+        &username,
+        "success",
+        json!({ "default_classification": clamped.classification }),
+    );
     ok(json!({ "success": true }))
 }

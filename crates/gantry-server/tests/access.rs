@@ -274,3 +274,39 @@ async fn nothing_secret_is_shown_to_an_ordinary_user() {
     }
     assert!(asked > 50);
 }
+
+/// Somebody who sent malware must not be able to remove every sign of it.
+#[tokio::test]
+async fn deleting_a_submission_or_dismissing_an_alert_leaves_a_trace() {
+    let server = Server::new();
+    let jo = server.person("jo", false);
+    let eicar = r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+    let file = json!({ "filename": "a.com", "content": eicar, "persist": "always" });
+    let (status, reply) = server.call(&jo, "post", "/api/v4/ingest", &file).await;
+    assert_eq!(status, 200, "{reply}");
+    let db = server.engine.db();
+    let alerts = db
+        .search_alerts("*", 0, 10, None, None, None)
+        .unwrap()
+        .items;
+    let alert = alerts.first().expect("an alert").clone();
+    let path = format!("/api/v4/alert/status/{}", alert.alert_id);
+    let dismiss = json!({ "status": "NON-MALICIOUS" });
+    let (status, reply) = server.call(&jo, "post", &path, &dismiss).await;
+    assert_eq!(status, 200, "{reply}");
+    let path = format!("/api/v4/submission/{}", alert.sid);
+    let (status, reply) = server.call(&jo, "delete", &path, &Value::Null).await;
+    assert_eq!(status, 200, "{reply}");
+
+    let entry = |action: &str| {
+        let (entries, _) = db.list_audit_logs(10, 0, Some(action)).unwrap();
+        assert_eq!(entries.len(), 1, "{action}");
+        assert_eq!(entries[0].actor, "jo");
+        entries[0].clone()
+    };
+    assert_eq!(entry("alert.update").detail["status"], "NON-MALICIOUS");
+    let deleted = entry("submission.delete");
+    assert_eq!(deleted.target, alert.sid);
+    assert!(deleted.detail["max_score"].as_i64().unwrap() >= 1000);
+    assert_eq!(deleted.detail["sha256"].as_array().unwrap().len(), 1);
+}

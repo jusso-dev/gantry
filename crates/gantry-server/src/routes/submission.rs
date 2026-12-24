@@ -184,5 +184,21 @@ pub async fn delete_submission(
 
     // Cancel any in-flight dispatcher task and remove the submission/alert atomically (X-8b85d60174).
     state.engine.delete_submission(&sid)?;
+    // Its alerts went with it, so this is all that is left to say what was there.
+    let files: Vec<&str> = sub.files.iter().map(|f| f.sha256.as_str()).collect();
+    let _ = state.db().append_audit_log(
+        &caller.user.username,
+        "submission.delete",
+        &sid,
+        "success",
+        json!({
+            "classification": sub.classification,
+            "submitter": sub.params.submitter,
+            "max_score": sub.max_score,
+            "verdict": sub.verdict,
+            "file_count": files.len(),
+            "sha256": files.iter().take(50).collect::<Vec<_>>(),
+        }),
+    );
     ok(json!({ "success": true }))
 }

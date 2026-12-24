@@ -958,6 +958,7 @@ impl SinkEvent {
     pub fn from_audit_entry(entry: &AuditLogEntry) -> Self {
         /// Actions whose target is an account, a setting, or a share, and not a file.
         const NAMES_NO_FILE: &[&str] = &[
+            "alert.",
             "auth.",
             "badlist.",
             "cdr.policy.",
@@ -973,6 +974,7 @@ impl SinkEvent {
             "siem.",
             "signature.",
             "sso.",
+            "submission.",
             "system.",
             "user.",
             "workflow.",

@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **ICAP: when a check took too long, the connection just closed.** The proxy now gets an error, so that it does not take it for a passing fault. After a method that is not supported, the connection closes, so that the rest of that request is not read as another one. A request without the header that says where its body starts is refused, instead of let through.
 - The console's content security policy no longer allows scripts inside the page.
 - Addresses of webhooks that could not be reached are no longer written to the log, because they often contain a secret.
+- **Deleting a submission, which also deletes its alerts, left nothing in the audit log.** Neither did changing an alert, for example to say that it is not malicious. Both are recorded now, with the score and the hashes of what was deleted.
 - **The patterns of custom DLP rules were shown to every user.** They can be as secret as the words in a transfer policy, which were hidden already. Only administrators see them now, and the addresses of threat intelligence platforms.
 - Somebody with many addresses could stop everybody from signing in by filling the list of recent sign-in attempts.
 - No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.

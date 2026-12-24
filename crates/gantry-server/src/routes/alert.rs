@@ -341,6 +341,20 @@ pub(crate) fn edit_alert(
         state
             .events()
             .publish_live(LiveEvent::AlertUpdated(Box::new(alert.clone())));
+        let _ = state.db().append_audit_log(
+            &user.username,
+            "alert.update",
+            alert_id,
+            "success",
+            serde_json::json!({
+                "status": alert.status,
+                "priority": alert.priority,
+                "owner": alert.owner,
+                "labels": alert.labels,
+                "says_malicious": alert.verdict_malicious.contains(&user.username),
+                "says_not_malicious": alert.verdict_non_malicious.contains(&user.username),
+            }),
+        );
     }
     Ok(alert)
 }
