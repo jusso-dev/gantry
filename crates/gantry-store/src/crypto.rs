@@ -11,8 +11,9 @@ use std::sync::Arc;
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -84,7 +85,7 @@ impl AtRestCipher {
     /// Generate a fresh random 256-bit master key from the OS CSPRNG.
     pub fn generate() -> Self {
         let mut key = [0u8; 32];
-        OsRng.fill_bytes(&mut key);
+        UnwrapErr(SysRng).fill_bytes(&mut key);
         Self::from_raw_bytes(key)
     }
 
@@ -168,7 +169,7 @@ impl AtRestCipher {
         if auto_create_if_enabled || env_enabled {
             std::fs::create_dir_all(data_dir)?;
             let mut key = Zeroizing::new([0u8; 32]);
-            OsRng.fill_bytes(&mut *key);
+            UnwrapErr(SysRng).fill_bytes(&mut *key);
             let encoded = Zeroizing::new(hex::encode(key.as_slice()));
             let tmp_path = data_dir.join(format!(
                 ".gantry.master.key.{}.tmp",
@@ -220,7 +221,7 @@ impl AtRestCipher {
     pub fn encrypt_string(&self, context_aad: &str, plaintext: &str) -> StoreResult<String> {
         let key = self.less_safe_key()?;
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         let mut in_out = plaintext.as_bytes().to_vec();
         key.seal_in_place_append_tag(nonce, Aad::from(context_aad.as_bytes()), &mut in_out)
@@ -275,7 +276,7 @@ impl AtRestCipher {
     pub fn encrypt_blob(&self, sha256: &str, plaintext: &[u8]) -> StoreResult<Vec<u8>> {
         let key = self.less_safe_key()?;
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
         let aad_str = format!("blob:{}", sha256.trim().to_ascii_lowercase());
         let mut ct = plaintext.to_vec();

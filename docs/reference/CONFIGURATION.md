@@ -867,7 +867,7 @@ Back up `gantry.db` (online SQLite backup) and `filestore/` together. Store `gan
 
 | Setting | Value |
 | :--- | :--- |
-| Base images | `node:22-alpine` (console build), `rust:bookworm` (binary build), `debian:bookworm-slim` (runtime) |
+| Base images | `node:26-alpine` (console build), `rust:bookworm` (binary build), `debian:bookworm-slim` (runtime) |
 | Runtime packages | `ca-certificates` only. **`curl` is not installed.** |
 | User | `gantry`, UID `10001`, system user, home `/data`, shell `/usr/sbin/nologin` |
 | Working directory | `/data` |

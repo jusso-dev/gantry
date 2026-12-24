@@ -12,8 +12,9 @@ use anyhow::{bail, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -223,7 +224,7 @@ fn totp_code_for_step(key: &[u8], step: u64) -> String {
 /// uppercase Base32 string.
 pub fn generate_totp_secret() -> String {
     let mut secret = [0u8; 20];
-    OsRng.fill_bytes(&mut secret);
+    UnwrapErr(SysRng).fill_bytes(&mut secret);
     base32_encode(&secret)
 }
 
@@ -338,7 +339,7 @@ pub fn generate_recovery_codes(count: usize) -> (Vec<String>, Vec<String>) {
     let mut buf = [0u8; 12];
 
     for _ in 0..count {
-        OsRng.fill_bytes(&mut buf);
+        UnwrapErr(SysRng).fill_bytes(&mut buf);
         let mut code = String::with_capacity(14);
         for (idx, &b) in buf.iter().enumerate() {
             if idx > 0 && idx.is_multiple_of(4) {
@@ -390,7 +391,7 @@ pub fn consume_recovery_code(candidate: &str, hashes: &mut Vec<String>) -> bool 
 /// - `code_challenge`: `BASE64URL_NO_PAD(SHA256(code_verifier))`.
 pub fn generate_pkce_pair() -> (String, String) {
     let mut entropy = [0u8; 32];
-    OsRng.fill_bytes(&mut entropy);
+    UnwrapErr(SysRng).fill_bytes(&mut entropy);
     let verifier = URL_SAFE_NO_PAD.encode(entropy);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     (verifier, challenge)
@@ -399,7 +400,7 @@ pub fn generate_pkce_pair() -> (String, String) {
 /// Generate a 256-bit (32-byte) cryptographically random OIDC `state` token encoded as hex.
 pub fn generate_state_token() -> String {
     let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

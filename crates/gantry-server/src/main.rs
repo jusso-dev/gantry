@@ -21,8 +21,9 @@ use gantry_services::{
     VulnSbomService,
 };
 use gantry_store::Storage;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -203,7 +204,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     );
                 }
                 let mut entropy = [0u8; 24];
-                OsRng.fill_bytes(&mut entropy);
+                UnwrapErr(SysRng).fill_bytes(&mut entropy);
                 (URL_SAFE_NO_PAD.encode(entropy), true)
             }
         };

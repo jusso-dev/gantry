@@ -9,7 +9,7 @@ use axum::Json;
 use chrono::Utc;
 use gantry_models::ApiKeyRecord;
 use gantry_store::{hash_api_key, verify_password};
-use rand::RngCore;
+use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -468,7 +468,7 @@ pub async fn create_apikey(
     }
 
     let mut random_bytes = [0u8; 24];
-    rand::thread_rng().fill_bytes(&mut random_bytes);
+    rand::rng().fill_bytes(&mut random_bytes);
     let raw_key = format!("gnt_{}", hex::encode(random_bytes));
 
     let record = ApiKeyRecord {
