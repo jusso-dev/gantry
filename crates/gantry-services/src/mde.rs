@@ -289,6 +289,21 @@ pub fn parse_mdatp_scan_output(
         return MdeLocalScanOutcome::Error("scanner reported 0 files scanned".to_string());
     }
 
+    // A command that does something else also exits with 0. `mdatp` counts what it scanned, and
+    // `MpCmdRun` names the file.
+    let lower = combined.to_ascii_lowercase();
+    let says_it_scanned = [
+        "file(s) scanned",
+        "threat(s) detected",
+        "found no threats",
+        "scan finished",
+    ];
+    if !says_it_scanned.iter().any(|text| lower.contains(text)) {
+        return MdeLocalScanOutcome::Error(
+            "the scanner did not say that it scanned the file".to_string(),
+        );
+    }
+
     MdeLocalScanOutcome::Clean
 }
 
@@ -1434,6 +1449,20 @@ Threat name: Virus:DOS/EICAR_Test_File
         assert_eq!(
             parse_mdatp_scan_output(count_only, "", Some(0)),
             MdeLocalScanOutcome::Detected(vec!["MicrosoftDefender.Malware".to_string()])
+        );
+
+        // It has to say that it scanned something, or a wrong command would pass every file.
+        for silent in ["", "Usage: mdatp [command]\n", "0 file(s) scanned"] {
+            let outcome = parse_mdatp_scan_output(silent, "", Some(0));
+            assert!(
+                matches!(outcome, MdeLocalScanOutcome::Error(_)),
+                "{silent:?}: {outcome:?}"
+            );
+        }
+        let windows = "Scan starting...\r\nScan finished.\r\nScanning C:\\a found no threats.\r\n";
+        assert_eq!(
+            parse_mdatp_scan_output(windows, "", Some(0)),
+            MdeLocalScanOutcome::Clean
         );
 
         // Non-zero exit without threat yields Error

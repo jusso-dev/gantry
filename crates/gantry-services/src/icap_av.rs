@@ -547,7 +547,10 @@ pub async fn scan_icap_av_endpoint(
             let has_http_reply = get_header(&headers, "encapsulated")
                 .is_some_and(|v| v.to_ascii_lowercase().contains("res-hdr"));
             if !has_http_reply {
-                return Ok(IcapAvScanOutcome::Clean { istag, latency_ms });
+                bail!(
+                    "ICAP AV endpoint '{}' returned 200 without a response in it",
+                    ep.raw_uri
+                );
             }
             let status = tokio::time::timeout(
                 ICAP_IO_TIMEOUT,
@@ -921,5 +924,60 @@ impl GantryService for IcapMultiAvService {
         }
 
         Ok(rb.build())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_an_answer_that_passes_the_file_counts_as_clean() {
+        let block_page = "HTTP/1.1 403 Forbidden\r\n\r\n";
+        let passed = "HTTP/1.1 200 OK\r\n\r\n";
+        let end = passed.len();
+        for (answer, expected) in [
+            ("ICAP/1.0 204 No Content\r\n\r\n".to_string(), "clean"),
+            (
+                format!("ICAP/1.0 200 OK\r\nEncapsulated: res-hdr=0, res-body={end}\r\n\r\n{passed}0\r\n\r\n"),
+                "clean",
+            ),
+            (
+                format!("ICAP/1.0 200 OK\r\nEncapsulated: res-hdr=0, null-body=26\r\n\r\n{block_page}"),
+                "infected",
+            ),
+            (
+                "ICAP/1.0 200 OK\r\nX-Infection-Found: Type=0; Resolution=2; Threat=EICAR;\r\n\r\n".to_string(),
+                "infected",
+            ),
+            // None of these say anything about the file.
+            ("ICAP/1.0 200 OK\r\n\r\n".to_string(), "error"),
+            ("ICAP/1.0 200 OK\r\nEncapsulated: null-body=0\r\n\r\n".to_string(), "error"),
+            ("ICAP/1.0 500 Server Error\r\n\r\n".to_string(), "error"),
+            ("ICAP/1.0 404 Not Found\r\n\r\n".to_string(), "error"),
+            ("nonsense\r\n\r\n".to_string(), "error"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let reply = answer.clone();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"0\r\n\r\n") {
+                    let mut part = [0; 1024];
+                    let read = stream.read(&mut part).await.unwrap();
+                    request.extend_from_slice(&part[..read]);
+                }
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let endpoint = &parse_icap_av_endpoints(&format!("icap://127.0.0.1:{port}/scan")).unwrap()[0];
+            let outcome = scan_icap_av_endpoint(endpoint, "a.txt", b"text", "OFFICIAL").await;
+            let found = match outcome {
+                Ok(IcapAvScanOutcome::Clean { .. }) => "clean",
+                Ok(IcapAvScanOutcome::Infected { .. }) => "infected",
+                Err(_) => "error",
+            };
+            assert_eq!(found, expected, "{answer}");
+        }
     }
 }
