@@ -135,6 +135,45 @@ fn declares_font(object: &Object) -> bool {
     }
 }
 
+/// Text drawn in one go, and where it starts.
+struct Piece {
+    at: (f32, f32),
+    /// The height of a line.
+    em: f32,
+    text: String,
+}
+
+impl Piece {
+    fn is_on_line_of(&self, other: &Self) -> bool {
+        (self.at.1 - other.at.1).abs() <= 0.3 * self.em.max(other.em)
+    }
+}
+
+/// The lines whose pieces were not drawn one after the other from left to right, as they look on
+/// the page. Every other line is right as it was drawn.
+fn lines_by_position(pieces: &[Piece]) -> String {
+    let mut order: Vec<usize> = (0..pieces.len()).collect();
+    order.sort_by(|&a, &b| pieces[b].at.1.total_cmp(&pieces[a].at.1));
+    let mut out = String::new();
+    for line in order.chunk_by_mut(|&a, &b| pieces[a].is_on_line_of(&pieces[b])) {
+        line.sort_by(|&a, &b| pieces[a].at.0.total_cmp(&pieces[b].at.0));
+        if line.is_sorted_by(|a, b| a + 1 == *b) {
+            continue;
+        }
+        let mut end = f32::INFINITY;
+        for piece in line.iter().map(|&at| &pieces[at]) {
+            if piece.at.0 > end {
+                out.push(' ');
+            }
+            out.push_str(&piece.text);
+            let glyphs = piece.text.chars().count() as f32;
+            end = piece.at.0 + piece.em * (1.1 * glyphs + 0.3);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// The drawing position, relative to the text shown last.
 struct Pen {
     size: f32,
@@ -162,6 +201,8 @@ impl<'a> Reader<'a> {
             shown_glyphs: 0,
             moved: false,
         };
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut by_position = String::new();
         for operation in &content.operations {
             let number = |i: usize| {
                 let operand = operation.operands.get(i);
@@ -199,22 +240,37 @@ impl<'a> Reader<'a> {
                     self.unread_word.clear();
                     out.joined.push('\n');
                     pen.moved = true;
+                    by_position.push_str(&lines_by_position(&pieces));
+                    pieces.clear();
                 }
                 "Tj" | "TJ" | "'" | "\"" => {
                     if matches!(operation.operator.as_str(), "'" | "\"") {
                         pen.line.1 -= pen.size * pen.scale;
                         pen.moved = true;
                     }
+                    let has_moved = pen.moved;
                     if pen.start_text(out) {
                         self.unread_word.clear();
                     }
+                    let from = out.joined.len();
                     self.show(&operation.operands, font, &mut pen, out);
+                    let text = &out.joined[from..];
+                    match pieces.last_mut().filter(|_| !has_moved) {
+                        Some(piece) => piece.text.push_str(text),
+                        None => pieces.push(Piece {
+                            at: pen.line,
+                            em: (pen.size * pen.scale).abs(),
+                            text: text.to_string(),
+                        }),
+                    }
                 }
                 _ => {}
             }
         }
         out.split.push('\n');
         out.joined.push('\n');
+        by_position.push_str(&lines_by_position(&pieces));
+        out.joined.push_str(&by_position);
         self.unread_word.clear();
     }
 
@@ -561,7 +617,24 @@ mod tests {
             .map(|c| format!("{} Tj 7 0 Td ", codes(&c.to_string())))
             .collect();
         let kerned = format!("[{} -20 {}] TJ", codes("PROT"), codes("ECTED"));
-        for (what, drawing) in [("letters", letters.as_str()), ("kerned", kerned.as_str())] {
+        let backwards = format!("63 0 Td {}", {
+            let letters = word.chars().rev();
+            let letters = letters.map(|c| format!("-7 0 Td {} Tj ", codes(&c.to_string())));
+            letters.collect::<String>()
+        });
+        // Half of the word, something on the next line, and then the rest of it.
+        let halves = format!(
+            "{} Tj 0 -24 Td {} Tj 28 24 Td {} Tj",
+            codes("PROT"),
+            codes("Below"),
+            codes("ECTED")
+        );
+        for (what, drawing) in [
+            ("letters", letters.as_str()),
+            ("kerned", kerned.as_str()),
+            ("backwards", backwards.as_str()),
+            ("halves", halves.as_str()),
+        ] {
             let content = format!(
                 "BT /F1 10 Tf 50 700 Td {} Tj 60 0 Td {drawing} 0 -12 Td {} Tj ET",
                 codes("Page"),
