@@ -726,6 +726,9 @@ impl FakeS3 {
                 return (StatusCode::NO_CONTENT, Vec::new());
             }
             s3.downloads.lock().unwrap().push(key.clone());
+            if key.starts_with("denied/") {
+                return (StatusCode::FORBIDDEN, Vec::new());
+            }
             let found = objects.get(&key).cloned();
             if let Some(newer) = s3.replacements.lock().unwrap().remove(&key) {
                 objects.insert(key, newer);
@@ -936,4 +939,36 @@ async fn files_that_cannot_be_taken_do_not_block_the_ones_after_them() {
         h.run_connector("drop").await;
     }
     assert_eq!(h.connector("drop").files_processed, 2);
+}
+
+/// One bad object must not cost a place in every sweep, or enough of them would stop the connector.
+#[tokio::test]
+async fn objects_that_cannot_be_downloaded_do_not_block_the_ones_after_them() {
+    let h = Harness::new();
+    let s3 = FakeS3::default();
+    let endpoint = s3.start().await;
+    for n in 0..40 {
+        s3.put(&format!("denied/{n:02}.csv"), "id\n1\n");
+    }
+    s3.put("report.csv", "id\n2\n");
+    h.save_connector(
+        "s3-denied",
+        json!({
+            "kind": "s3", "delete_source_after_ingest": true,
+            "mft_config": { "endpoint": endpoint, "bucket_or_drive": "drop" },
+        }),
+    )
+    .await;
+    for _ in 0..2 {
+        h.run_connector("s3-denied").await;
+    }
+    assert!(
+        !s3.keys().contains(&"report.csv".to_string()),
+        "it was reached"
+    );
+    let problem = h.connector("s3-denied").last_error.expect("still surfaced");
+    assert!(problem.contains("403"), "{problem}");
+    let tried: std::collections::BTreeSet<_> =
+        s3.downloads.lock().unwrap().iter().cloned().collect();
+    assert_eq!(tried.len(), 41, "every one gets another turn");
 }

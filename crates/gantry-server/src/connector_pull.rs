@@ -13,8 +13,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use gantry_core::{
-    claimed_file, is_claimed, is_partial_upload_name, local_name_for_remote, remote_file_problem,
-    resolve_mft_secret, RemoteMftObject,
+    claimed_file, is_claimed, is_partial_upload_name, is_too_large, local_name_for_remote,
+    remote_file_problem, resolve_mft_secret, RemoteMftObject, TOO_LARGE_PROBLEM,
 };
 use gantry_models::{ConnectorKind, MftEndpointConfig, TransferConnector};
 use serde_json::{json, Value};
@@ -40,6 +40,12 @@ const RECHECK_AFTER_SECS: i64 = 61;
 /// after a long run of already ingested ones are still reached.
 static LISTING_POSITIONS: LazyLock<Mutex<HashMap<(String, String), String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Files that could not be downloaded, by connector and source, and in what order that happened.
+/// They wait behind the others, or enough of them would take every place in every sweep.
+static FAILED_DOWNLOADS: LazyLock<Mutex<HashMap<(String, String), FailedFiles>>> =
+    LazyLock::new(Mutex::default);
+type FailedFiles = HashMap<String, u64>;
 
 fn note(name: &str, status: &str, reason: impl std::fmt::Display) -> Value {
     json!({ "filename": name, "status": status, "reason": reason.to_string() })
@@ -159,6 +165,46 @@ impl Pull<'_> {
         ))
     }
 
+    /// Put files that failed before after the rest, longest ago first.
+    fn failed_last(&self, files: Vec<RemoteMftObject>) -> Vec<RemoteMftObject> {
+        let failures = FAILED_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(failed) = failures.get(&(self.conn.id.clone(), self.source.clone())) else {
+            return files;
+        };
+        let (mut again, mut ordered): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|file| failed.contains_key(&file.remote_key));
+        again.sort_by_key(|file| failed.get(&file.remote_key).copied());
+        ordered.append(&mut again);
+        ordered
+    }
+
+    fn failed_before(&self, file: &RemoteMftObject) -> bool {
+        FAILED_DOWNLOADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(self.conn.id.clone(), self.source.clone()))
+            .is_some_and(|failed| failed.contains_key(&file.remote_key))
+    }
+
+    fn remember_download(&self, file: &RemoteMftObject, worked: bool) {
+        /// Far more than one sweep can meet. Beyond it, start again.
+        const MOST_REMEMBERED: usize = 10_000;
+        let mut failures = FAILED_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let failed = failures
+            .entry((self.conn.id.clone(), self.source.clone()))
+            .or_default();
+        if worked {
+            failed.remove(&file.remote_key);
+            return;
+        }
+        if failed.len() >= MOST_REMEMBERED {
+            failed.clear();
+        }
+        let last = failed.values().copied().max().unwrap_or(0);
+        failed.insert(file.remote_key.clone(), last + 1);
+    }
+
     fn mark_seen(&self, file: &RemoteMftObject) -> Result<()> {
         self.record(file, &file.version)
     }
@@ -172,7 +218,7 @@ impl Pull<'_> {
     }
 
     /// Collect files to pull from a store that lists its contents in pages.
-    async fn list_wanted<F, Fut>(&self, list_page: F) -> Result<Vec<RemoteMftObject>>
+    async fn list_wanted<F, Fut>(&mut self, list_page: F) -> Result<Vec<RemoteMftObject>>
     where
         F: Fn(Option<String>) -> Fut,
         Fut: Future<Output = Result<gantry_core::ObjectPage>>,
@@ -186,16 +232,24 @@ impl Pull<'_> {
         }
 
         let mut wanted = Vec::new();
+        let mut again = Vec::new();
         for _ in 0..MAX_LISTING_PAGES {
             let (page, next) = list_page(page_token.clone()).await?;
             for file in page {
-                if !matches!(self.history(&file)?, History::Ingested) {
+                if matches!(self.history(&file)?, History::Ingested) {
+                    continue;
+                }
+                if is_too_large(&file) {
+                    self.notes
+                        .push(note(&file.filename, "error", TOO_LARGE_PROBLEM));
+                } else if self.failed_before(&file) {
+                    again.push(file);
+                } else {
                     wanted.push(file);
                 }
             }
             if wanted.len() >= MAX_CONNECTOR_SWEEP_FILES {
                 // Come back to this page, which may hold more than one sweep takes.
-                wanted.truncate(MAX_CONNECTOR_SWEEP_FILES);
                 break;
             }
             page_token = next;
@@ -206,6 +260,8 @@ impl Pull<'_> {
         if let Some(token) = page_token.filter(|_| self.skip_seen) {
             positions().insert(position_key, token);
         }
+        wanted.extend(self.failed_last(again));
+        wanted.truncate(MAX_CONNECTOR_SWEEP_FILES);
         Ok(wanted)
     }
 
@@ -321,7 +377,8 @@ impl Pull<'_> {
 
         let mut wanted: Vec<RemoteMftObject> = Vec::new();
         let mut budget = MAX_SWEEP_BYTES;
-        for file in self.list_file_server(password).await? {
+        let listed = self.list_file_server(password).await?;
+        for file in self.failed_last(listed) {
             if is_partial_upload_name(&file.remote_key) {
                 continue;
             }
@@ -469,6 +526,7 @@ impl Pull<'_> {
 
     /// Write a downloaded file to staging. Returns whether it is safely there.
     async fn stage(&mut self, file: &RemoteMftObject, fetched: Result<Vec<u8>>) -> Result<bool> {
+        self.remember_download(file, fetched.is_ok());
         let stored = match fetched {
             Ok(bytes) => {
                 let dir = self.staging.to_path_buf();
@@ -576,7 +634,7 @@ mod tests {
         }))
         .unwrap();
         let mft = MftEndpointConfig::default();
-        let pull = Pull {
+        let mut pull = Pull {
             state: &state,
             conn: &conn,
             mft: &mft,

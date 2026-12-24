@@ -1497,10 +1497,14 @@ pub fn remote_file_problem(file: &RemoteMftObject) -> Option<&'static str> {
     if !is_safe_remote_name(&file.remote_key) {
         return Some("file name contains unsupported characters");
     }
-    if file.size.is_some_and(|s| s > MAX_MFT_OBJECT_BYTES as u64) {
-        return Some("file exceeds the connector size limit");
-    }
-    None
+    is_too_large(file).then_some(TOO_LARGE_PROBLEM)
+}
+
+pub const TOO_LARGE_PROBLEM: &str = "file exceeds the connector size limit";
+
+/// Whether the server lists a file as larger than a connector will download.
+pub fn is_too_large(file: &RemoteMftObject) -> bool {
+    file.size.is_some_and(|s| s > MAX_MFT_OBJECT_BYTES as u64)
 }
 
 /// Whether a remote name follows a common convention for an upload still in progress.
