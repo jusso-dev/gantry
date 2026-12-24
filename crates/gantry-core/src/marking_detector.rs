@@ -444,7 +444,7 @@ fn inspect(
                 found_caveats.insert(cav.to_string());
             }
         }
-        if releasable_to_regex().is_match(&normalized_ws) {
+        if releasable_to_regex().is_match(&seg.text) {
             found_caveats.insert("REL TO".to_string());
         }
         // The file decides how many there are, so do not list them all.
@@ -464,7 +464,7 @@ fn inspect(
             let target_tok = trimmed.to_ascii_uppercase();
             let matched = if target_tok == "REL" {
                 has_caveat("REL TO")
-                    || releasable_to_regex().is_match(&normalized_ws)
+                    || releasable_to_regex().is_match(&seg.text)
                     || normalized_ws.contains("//REL")
                     || normalized_ws.contains("REL/")
             } else {
@@ -2318,8 +2318,11 @@ fn scan_segment_for_markings(
 fn releasable_to_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"//\s*REL\b|\bREL (?:FVEY\b|[A-Z]{3}(?: ?[/,] ?[A-Z]{3})+\b)")
-            .expect("rel regex")
+        Regex::new(concat!(
+            r"(?m)//\s*REL(?:\s+(?:TO|FVEY|[A-Z]{3})\b|[\s)\]]*(?:$|//))",
+            r"|\bREL\s(?:FVEY\b|[A-Z]{3}(?:\s?[/,]\s?[A-Z]{3})+\b)",
+        ))
+        .expect("rel regex")
     })
 }
 
@@ -2945,7 +2948,12 @@ mod tests {
                 "{name}: {text}"
             );
         }
-        for text in ["SECRET//REL FVEY", "SECRET//REL AUS/GBR", "REL AUS/CAN/USA"] {
+        for text in [
+            "SECRET//REL FVEY",
+            "SECRET//REL AUS/GBR",
+            "REL AUS/CAN/USA",
+            "(S//REL)\nBody",
+        ] {
             let report = inspect("a.txt", text, &au_engine());
             assert_eq!(report.detected_caveats, ["REL TO"], "{text}");
         }
@@ -2954,6 +2962,7 @@ mod tests {
             "access = Granted",
             "rel=\"stylesheet\"",
             "REL ASE",
+            "//REL/notes",
         ] {
             let report = inspect("a.txt", harmless, &au_engine());
             assert!(report.detected_caveats.is_empty(), "{harmless}: {report:?}");
