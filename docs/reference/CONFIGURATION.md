@@ -541,7 +541,7 @@ Behaviour:
 - **`--smtp-allowed-domains` (`GANTRY_SMTP_ALLOWED_DOMAINS`)** is a comma-separated list of recipient domains. Other recipients get `550 5.7.1`. When unset, Gantry relays to any domain and logs a warning on a non-loopback bind.
 - Forwarding to the upstream uses plain SMTP (`EHLO gantry.local`) with a 15-second connect timeout. No STARTTLS or SMTP AUTH support exists in the gateway code, on either the listening or the forwarding side.
 - **`--smtp-policy` must name an existing policy.** If it does not, Gantry logs a warning at start-up and defers all mail with `451` until the policy exists. Built-in names: `one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`.
-- The Gatekeeper profile is fixed to `email-gateway` and is not configurable. If it is missing from the database the built-in profile is used. Its CDR policy is the profile's `cdr_policy_name`.
+- The Gatekeeper profile is fixed to `email-gateway` and is not configurable. If it is missing from the database the built-in profile is used. Its CDR and DLP policies are the ones that the profile names. If one of them does not exist, mail is refused with a temporary error (`451`), so that the sending server tries again.
 - Limits (fixed in code): 64 concurrent connections, 25 MiB per message, 100 recipients, 60-second I/O timeout.
 - CDR runs under `--cdr-sandbox`.
 - The container image does not `EXPOSE` an SMTP port; publish one yourself.

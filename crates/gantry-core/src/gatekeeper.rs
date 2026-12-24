@@ -244,7 +244,19 @@ fn evaluate_stages_1_to_3(
     let mut dlp_report: Option<DlpReport> = None;
     let mut dlp_matches = 0usize;
 
-    if profile.dlp_mode != DlpGateMode::Off {
+    if profile.dlp_mode == DlpGateMode::Off {
+        stages.push(GatekeeperStageOutcome {
+            stage: "proactive_dlp".to_string(),
+            status: "skipped".to_string(),
+            detail: "Disabled by profile".to_string(),
+        });
+    } else if !dlp_policy.enabled {
+        stages.push(GatekeeperStageOutcome {
+            stage: "proactive_dlp".to_string(),
+            status: "skipped".to_string(),
+            detail: format!("DLP policy '{}' is turned off", dlp_policy.name),
+        });
+    } else {
         let mut effective_dlp = dlp_policy.clone();
         // F-bee7457758: Apply DlpGateMode overrides consistently to all built-in categories
         // (including `pii_action`) as well as `custom_rules`.
@@ -388,12 +400,6 @@ fn evaluate_stages_1_to_3(
             });
         }
         dlp_report = Some(rep);
-    } else {
-        stages.push(GatekeeperStageOutcome {
-            stage: "proactive_dlp".to_string(),
-            status: "skipped".to_string(),
-            detail: "Disabled by profile".to_string(),
-        });
     }
 
     GatekeeperEvalState {

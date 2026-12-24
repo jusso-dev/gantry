@@ -893,13 +893,8 @@ async fn dispatch_tool(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default")
                 .to_ascii_lowercase();
-            let policy = state
-                .db()
-                .get_dlp_policy_json(&policy_name)
-                .ok()
-                .flatten()
-                .and_then(|v| serde_json::from_value::<gantry_services::dlp::DlpPolicy>(v).ok())
-                .unwrap_or_else(|| gantry_services::dlp::DlpPolicy::from_mode(&policy_name));
+            let policy =
+                crate::policies::dlp_policy(state.db(), &policy_name).map_err(|e| e.to_string())?;
 
             let (bytes, ftype, fname) =
                 if let Some(sha) = args.get("sha256").and_then(Value::as_str) {

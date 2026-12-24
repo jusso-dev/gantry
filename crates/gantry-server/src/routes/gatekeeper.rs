@@ -13,10 +13,9 @@ use gantry_core::gatekeeper::evaluate_gatekeeper_with_cdr;
 use gantry_core::{ReleaseScanRequest, ScanScope};
 use gantry_identify::identify_bytes_with_name;
 use gantry_models::{
-    BadlistEntry, CdrPolicy, CveSeverityGate, DlpGateMode, EncryptedArchiveAction,
-    GatekeeperAction, GatekeeperProfile, IocReputationResult, ListEntryType,
-    MetaDefenderQuotaBucket, MetaDefenderStatusSnapshot, Signature, ThreatFeedKind,
-    ThreatFeedSyncSummary, User,
+    BadlistEntry, CveSeverityGate, DlpGateMode, EncryptedArchiveAction, GatekeeperAction,
+    GatekeeperProfile, IocReputationResult, ListEntryType, MetaDefenderQuotaBucket,
+    MetaDefenderStatusSnapshot, Signature, ThreatFeedKind, ThreatFeedSyncSummary, User,
 };
 use gantry_services::dlp::{redact_bytes_dlp, scan_bytes_dlp, DlpAction, DlpPolicy};
 use gantry_services::external_intel::is_tlp_red;
@@ -32,11 +31,13 @@ use serde_json::{json, Value};
 use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::enterprise_auth::ApiRateLimiter;
 use crate::error::{ApiError, ApiResult};
+use crate::policies::{
+    self, is_builtin, BUILTIN_DLP_POLICY_NAMES, BUILTIN_GATEKEEPER_PROFILE_NAMES,
+};
 use crate::response::{ok, ApiJson};
+use crate::routes::transfers::refuse_if_connectors_use;
 use crate::state::AppState;
 
-const BUILTIN_PROFILE_NAMES: [&str; 4] = ["default", "zero-trust", "email-gateway", "kiosk"];
-const BUILTIN_DLP_POLICY_NAMES: [&str; 3] = ["default", "strict", "redact"];
 const DEFAULT_INLINE_SCAN_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_FEED_IMPORT_ENTRIES: usize = 10_000;
 const DEFAULT_FEED_IMPORT_ENTRIES: usize = 5_000;
@@ -55,12 +56,6 @@ fn metadefender_user_rate_limiter() -> &'static ApiRateLimiter {
     LIMITER.get_or_init(|| ApiRateLimiter::new(METADEFENDER_IOC_USER_RPM))
 }
 
-fn is_builtin_profile_name(name: &str) -> bool {
-    BUILTIN_PROFILE_NAMES
-        .iter()
-        .any(|b| b.eq_ignore_ascii_case(name))
-}
-
 fn builtin_profile_preset(name: &str) -> Option<GatekeeperProfile> {
     match name.trim().to_ascii_lowercase().as_str() {
         "default" => Some(GatekeeperProfile::preset_default()),
@@ -69,12 +64,6 @@ fn builtin_profile_preset(name: &str) -> Option<GatekeeperProfile> {
         "kiosk" => Some(GatekeeperProfile::preset_kiosk()),
         _ => None,
     }
-}
-
-fn is_builtin_dlp_policy_name(name: &str) -> bool {
-    BUILTIN_DLP_POLICY_NAMES
-        .iter()
-        .any(|b| b.eq_ignore_ascii_case(name))
 }
 
 fn validate_identifier_name(raw: &str, label: &str) -> ApiResult<String> {
@@ -156,45 +145,6 @@ fn decode_json_bytes(
             "JSON {context} request requires 'content' or 'content_base64'"
         )))
     }
-}
-
-fn resolve_cdr_policy_strict(state: &AppState, policy_name: &str) -> ApiResult<CdrPolicy> {
-    let norm = policy_name.trim().to_ascii_lowercase();
-    let effective_name = if norm.is_empty() {
-        "default"
-    } else {
-        norm.as_str()
-    };
-    if let Some(found) = state.db().get_cdr_policy(effective_name)? {
-        return Ok(found);
-    }
-    if effective_name == "default" {
-        return Ok(CdrPolicy::preset_default());
-    }
-    Err(ApiError::NotFound(format!(
-        "CDR policy '{effective_name}' not found"
-    )))
-}
-
-fn resolve_dlp_policy(state: &AppState, policy_name: &str) -> ApiResult<DlpPolicy> {
-    let norm = policy_name.trim().to_ascii_lowercase();
-    let effective_name = if norm.is_empty() {
-        "default"
-    } else {
-        norm.as_str()
-    };
-    if let Some(val) = state.db().get_dlp_policy_json(effective_name)? {
-        let parsed = serde_json::from_value::<DlpPolicy>(val).map_err(|e| {
-            ApiError::Internal(format!("Corrupted DLP policy '{effective_name}': {e}"))
-        })?;
-        return Ok(parsed);
-    }
-    if is_builtin_dlp_policy_name(effective_name) {
-        return Ok(DlpPolicy::from_mode(effective_name));
-    }
-    Err(ApiError::NotFound(format!(
-        "DLP policy '{effective_name}' not found"
-    )))
 }
 
 fn policy_has_enforce_action(policy: &DlpPolicy) -> bool {
@@ -341,7 +291,7 @@ pub async fn put_profile(
     Json(input): Json<GatekeeperProfileInput>,
 ) -> ApiResult<ApiJson<GatekeeperProfile>> {
     let normalized_name = validate_identifier_name(&name, "Gatekeeper profile")?;
-    let is_builtin = is_builtin_profile_name(&normalized_name);
+    let is_builtin = is_builtin(&BUILTIN_GATEKEEPER_PROFILE_NAMES, &normalized_name);
 
     let existing = state.db().get_gatekeeper_profile(&normalized_name)?;
     let is_new_custom = existing.is_none() && !is_builtin;
@@ -389,6 +339,13 @@ pub async fn put_profile(
         updated: Utc::now(),
     };
 
+    // A profile that names a policy which does not exist would hold or refuse every file.
+    let exists = policies::cdr_policy(state.db(), &profile.cdr_policy_name)
+        .map(drop)
+        .and_then(|()| policies::dlp_policy(state.db(), &profile.dlp_policy_name).map(drop));
+    if let Err(ApiError::NotFound(why)) = exists {
+        return Err(ApiError::BadRequest(why));
+    }
     state.db().put_gatekeeper_profile(&profile)?;
     let _ = state.db().append_audit_log(
         &admin.username,
@@ -410,6 +367,9 @@ pub async fn delete_profile(
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let normalized = name.trim().to_ascii_lowercase();
+    refuse_if_connectors_use("Gatekeeper profile", &normalized, &state, |conn| {
+        &conn.profile_name
+    })?;
     let deleted = state.db().delete_gatekeeper_profile(&normalized)?;
     let _ = state.db().append_audit_log(
         &admin.username,
@@ -527,14 +487,7 @@ pub async fn evaluate(
     let final_filename = filename.unwrap_or_else(|| "upload.bin".to_string());
 
     let profile = if let Some(requested_name) = profile_name {
-        let norm_name = requested_name.trim().to_ascii_lowercase();
-        // Fail closed on missing or deleted built-in/custom profiles (X-cd712e564b, X-781c088d03).
-        state
-            .db()
-            .get_gatekeeper_profile(&norm_name)?
-            .ok_or_else(|| {
-                ApiError::NotFound(format!("Gatekeeper profile '{norm_name}' not found"))
-            })?
+        policies::gatekeeper_profile(state.db(), &requested_name)?
     } else {
         state
             .db()
@@ -542,8 +495,8 @@ pub async fn evaluate(
             .unwrap_or_else(GatekeeperProfile::preset_default)
     };
 
-    let cdr_policy = resolve_cdr_policy_strict(&state, &profile.cdr_policy_name)?;
-    let dlp_policy = resolve_dlp_policy(&state, &profile.dlp_policy_name)?;
+    let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+    let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
 
     let classification =
         state.normalize_and_check_classification(&user, classification_raw.as_deref())?;
@@ -710,7 +663,7 @@ pub async fn put_dlp_policy(
     Json(mut policy): Json<DlpPolicy>,
 ) -> ApiResult<ApiJson<DlpPolicy>> {
     let normalized_name = validate_identifier_name(&name, "DLP policy")?;
-    let is_builtin = is_builtin_dlp_policy_name(&normalized_name);
+    let is_builtin = is_builtin(&BUILTIN_DLP_POLICY_NAMES, &normalized_name);
     policy.name = normalized_name;
 
     let value = serde_json::to_value(&policy)?;
@@ -738,7 +691,7 @@ pub async fn delete_dlp_policy(
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let normalized = name.trim().to_ascii_lowercase();
-    if is_builtin_dlp_policy_name(&normalized) {
+    if is_builtin(&BUILTIN_DLP_POLICY_NAMES, &normalized) {
         return Err(ApiError::BadRequest(format!(
             "Cannot delete built-in DLP policy '{normalized}'"
         )));
@@ -863,7 +816,7 @@ pub async fn scan_dlp(
     ensure_payload_bounds(&state, &bytes, "DLP scan")?;
 
     let final_filename = filename.unwrap_or_else(|| "upload.txt".to_string());
-    let mut policy = resolve_dlp_policy(&state, policy_name.as_deref().unwrap_or("default"))?;
+    let mut policy = policies::dlp_policy(state.db(), policy_name.as_deref().unwrap_or("default"))?;
     let redact_requested = redact_opt.unwrap_or(false);
 
     if redact_requested {

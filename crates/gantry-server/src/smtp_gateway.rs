@@ -27,7 +27,6 @@ use gantry_models::{
     TransferDirection, TransferQuarantineItem,
 };
 use gantry_services::cdr::{collect_mime_leaves, replace_mime_leaves, LeafReplacement};
-use gantry_services::dlp::DlpPolicy;
 use gantry_store::{BlobStore, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,6 +39,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::cdr_sandbox::protect_bytes_with_isolation;
+use crate::policies;
 use crate::routes::transfers::apply_content_reasons;
 
 const MAX_SMTP_CONNECTIONS: usize = 64;
@@ -546,21 +546,14 @@ async fn process_and_relay_message(
                 .into_iter()
                 .find(|p| p.name == config.gatekeeper_profile)
         })
-        .unwrap_or_else(|| {
-            GatekeeperProfile::builtins()
-                .into_iter()
-                .find(|p| p.name == "email-gateway")
-                .unwrap_or_else(|| GatekeeperProfile::builtins().remove(0))
-        });
-    let cdr_policy = storage
-        .db
-        .get_cdr_policy(&profile.cdr_policy_name)?
-        .unwrap_or_default();
-    let dlp_policy: DlpPolicy = storage
-        .db
-        .get_dlp_policy_json(&profile.dlp_policy_name)?
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+        .with_context(|| {
+            format!(
+                "SMTP Gatekeeper profile '{}' does not exist",
+                config.gatekeeper_profile
+            )
+        })?;
+    let cdr_policy = policies::cdr_policy(&storage.db, &profile.cdr_policy_name)?;
+    let dlp_policy = policies::dlp_policy(&storage.db, &profile.dlp_policy_name)?;
 
     let target_cls = if config.target_classification.trim().is_empty() {
         storage.markings.unrestricted().to_string()
@@ -1729,6 +1722,54 @@ mod tests {
         ));
         let reply = send_raw_smtp(&addr, "a@external.example", "b@agency.gov.au", &eml).await;
         assert!(reply.starts_with("250 "), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn mail_is_checked_with_the_policies_that_the_profile_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        let (upstream, delivered) = start_mock_upstream_exchange().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let config = SmtpGatewayConfig {
+            upstream: Some(upstream),
+            target_classification: "OFFICIAL".to_string(),
+            cdr_sandbox: false,
+            ..Default::default()
+        };
+        tokio::spawn(serve_smtp_gateway(
+            listener,
+            engine.clone(),
+            Arc::new(SmtpGatewayMetrics::new()),
+            config,
+            std::future::pending(),
+        ));
+        let attachment = STANDARD.encode("Contact: jo.citizen@example.org, 0412 345 678\n");
+        let eml = mixed_email(&format!(
+            "--OUT\r\nContent-Type: text/plain; name=\"contacts.txt\"\r\n\
+             Content-Disposition: attachment; filename=\"contacts.txt\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{attachment}"
+        ));
+        let send = || send_raw_smtp(&addr, "a@external.example", "b@agency.gov.au", &eml);
+        let mut profile = GatekeeperProfile::preset_email_gateway();
+
+        // The default policy allows personal information. The strict one looks for it.
+        engine.db().put_gatekeeper_profile(&profile).unwrap();
+        assert!(send().await.starts_with("250 "));
+        profile.dlp_policy_name = "strict".to_string();
+        engine.db().put_gatekeeper_profile(&profile).unwrap();
+        let reply = send().await;
+        assert!(reply.starts_with("550 5.7.1"), "{reply}");
+
+        // A policy that does not exist is a fault here, so the sender's server tries again later.
+        for (dlp, cdr) in [("missing", "default"), ("default", "missing")] {
+            profile.dlp_policy_name = dlp.to_string();
+            profile.cdr_policy_name = cdr.to_string();
+            engine.db().put_gatekeeper_profile(&profile).unwrap();
+            let reply = send().await;
+            assert!(reply.starts_with("451 "), "{reply}");
+        }
+        assert_eq!(delivered.lock().await.len(), 1);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod error;
 pub mod icap;
 mod icap_names;
 mod icap_text;
+mod policies;
 pub mod response;
 pub mod routes;
 pub mod seccomp;

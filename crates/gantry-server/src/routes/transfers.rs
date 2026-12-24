@@ -50,21 +50,13 @@ use crate::client_ip::ClientIp;
 use crate::connector_pull::{pull_remote_files, TEMP_PREFIX};
 use crate::enterprise_auth;
 use crate::error::{ApiError, ApiResult};
+use crate::policies;
 use crate::response::{ok, ApiJson};
 use crate::routes::auth::MaybeClientIp;
 use crate::routes::system::{csv_escape_field, AuditReader};
 use crate::routes::user::{access_was_reduced, revoke_what_they_set_up};
 use crate::state::AppState;
 
-const BUILTIN_DIRECTIONAL_POLICY_NAMES: [&str; 3] = [
-    "one-way-low-to-high",
-    "bidirectional-controlled",
-    "external-exchange",
-];
-const BUILTIN_GATEKEEPER_PROFILE_NAMES: [&str; 4] =
-    ["default", "zero-trust", "email-gateway", "kiosk"];
-const BUILTIN_CDR_POLICY_NAMES: [&str; 3] = ["default", "strict", "permissive"];
-const BUILTIN_DLP_POLICY_NAMES: [&str; 3] = ["default", "strict", "redact"];
 const DEFAULT_INLINE_SCAN_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
 const IDEMPOTENCY_IN_PROGRESS_TTL_SECS: i64 = 120;
@@ -130,119 +122,6 @@ fn validate_sha256_hex(raw: &str) -> ApiResult<String> {
         )));
     }
     Ok(lower)
-}
-
-fn is_builtin_directional_policy_name(name: &str) -> bool {
-    BUILTIN_DIRECTIONAL_POLICY_NAMES
-        .iter()
-        .any(|b| b.eq_ignore_ascii_case(name))
-}
-
-fn resolve_gatekeeper_profile(state: &AppState, name: &str) -> ApiResult<GatekeeperProfile> {
-    let trimmed = name.trim();
-    let normalized = if trimmed.is_empty() {
-        "default".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    };
-    if let Some(found) = state.db().get_gatekeeper_profile(&normalized)? {
-        return Ok(found);
-    }
-    if !trimmed.is_empty()
-        && normalized != trimmed
-        && !BUILTIN_GATEKEEPER_PROFILE_NAMES.contains(&normalized.as_str())
-    {
-        if let Some(found) = state.db().get_gatekeeper_profile(trimmed)? {
-            return Ok(found);
-        }
-    }
-    Err(ApiError::NotFound(format!(
-        "Gatekeeper profile '{normalized}' not found"
-    )))
-}
-
-fn resolve_directional_policy(state: &AppState, name: &str) -> ApiResult<DirectionalPolicy> {
-    let trimmed = name.trim();
-    let normalized = if trimmed.is_empty() {
-        "bidirectional-controlled".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    };
-    if let Some(found) = state.db().get_directional_policy(&normalized)? {
-        return Ok(found);
-    }
-    if !trimmed.is_empty()
-        && normalized != trimmed
-        && !is_builtin_directional_policy_name(&normalized)
-    {
-        if let Some(found) = state.db().get_directional_policy(trimmed)? {
-            return Ok(found);
-        }
-    }
-    Err(ApiError::NotFound(format!(
-        "Directional policy '{normalized}' not found"
-    )))
-}
-
-fn resolve_cdr_policy(state: &AppState, name: &str) -> ApiResult<CdrPolicy> {
-    let trimmed = name.trim();
-    let normalized = if trimmed.is_empty() {
-        "default".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    };
-    if let Some(found) = state.db().get_cdr_policy(&normalized)? {
-        return Ok(found);
-    }
-    if !trimmed.is_empty()
-        && normalized != trimmed
-        && !BUILTIN_CDR_POLICY_NAMES.contains(&normalized.as_str())
-    {
-        if let Some(found) = state.db().get_cdr_policy(trimmed)? {
-            return Ok(found);
-        }
-    }
-    Err(ApiError::NotFound(format!(
-        "CDR policy '{normalized}' not found"
-    )))
-}
-
-fn resolve_dlp_policy(state: &AppState, name: &str) -> ApiResult<DlpPolicy> {
-    let trimmed = name.trim();
-    let normalized = if trimmed.is_empty() {
-        "default".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    };
-    if let Some(val) = state.db().get_dlp_policy_json(&normalized)? {
-        let parsed = serde_json::from_value::<DlpPolicy>(val).map_err(|e| {
-            ApiError::Internal(format!(
-                "Corrupt DLP policy '{normalized}' in datastore: {e}"
-            ))
-        })?;
-        return Ok(parsed);
-    }
-    if !trimmed.is_empty()
-        && normalized != trimmed
-        && !BUILTIN_DLP_POLICY_NAMES.contains(&normalized.as_str())
-    {
-        if let Some(val) = state.db().get_dlp_policy_json(trimmed)? {
-            let parsed = serde_json::from_value::<DlpPolicy>(val).map_err(|e| {
-                ApiError::Internal(format!("Corrupt DLP policy '{trimmed}' in datastore: {e}"))
-            })?;
-            return Ok(parsed);
-        }
-    }
-    // Built-in DLP policies are not pre-seeded in SQLite until customized via PUT;
-    // any missing/deleted custom DLP policy fails closed with 404.
-    match normalized.as_str() {
-        "default" => Ok(DlpPolicy::preset_default()),
-        "strict" => Ok(DlpPolicy::preset_strict()),
-        "redact" => Ok(DlpPolicy::preset_redact()),
-        _ => Err(ApiError::NotFound(format!(
-            "DLP policy '{normalized}' not found"
-        ))),
-    }
 }
 
 fn sanitize_metadata_filename(raw: &str, default_name: &str) -> String {
@@ -1322,7 +1201,7 @@ pub fn merged_directional_policies(state: &AppState) -> ApiResult<Vec<Directiona
     }
 
     let mut items = Vec::with_capacity(by_name.len());
-    for builtin in BUILTIN_DIRECTIONAL_POLICY_NAMES {
+    for builtin in policies::BUILTIN_DIRECTIONAL_POLICY_NAMES {
         if let Some(p) = by_name.remove(builtin) {
             items.push(p);
         }
@@ -1362,7 +1241,10 @@ pub async fn put_directional_policy(
 ) -> ApiResult<ApiJson<DirectionalPolicy>> {
     let normalized_name =
         validate_identifier_name(&name, "Directional policy")?.to_ascii_lowercase();
-    let is_builtin = is_builtin_directional_policy_name(&normalized_name);
+    let is_builtin = policies::is_builtin(
+        &policies::BUILTIN_DIRECTIONAL_POLICY_NAMES,
+        &normalized_name,
+    );
     if normalized_name == "one-way-low-to-high"
         && (policy.allow_high_to_low || policy.allow_urgent_override)
     {
@@ -1430,6 +1312,9 @@ pub async fn delete_directional_policy(
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let normalized = name.trim().to_ascii_lowercase();
+    refuse_if_connectors_use("directional policy", &normalized, &state, |conn| {
+        &conn.directional_policy_name
+    })?;
     let deleted = state.db().delete_directional_policy(&normalized)?;
     let _ = state.db().append_audit_log(
         &admin.username,
@@ -1442,6 +1327,29 @@ pub async fn delete_directional_policy(
         "deleted": deleted,
         "name": normalized,
     }))
+}
+
+/// Refuse to delete a profile or policy that connectors still name, because they would stop.
+pub(crate) fn refuse_if_connectors_use(
+    what: &str,
+    name: &str,
+    state: &AppState,
+    named: impl Fn(&TransferConnector) -> &str,
+) -> ApiResult<()> {
+    let users: Vec<String> = state
+        .db()
+        .list_transfer_connectors()?
+        .into_iter()
+        .filter(|conn| named(conn).trim().eq_ignore_ascii_case(name))
+        .map(|conn| conn.name)
+        .collect();
+    if users.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::Conflict(format!(
+        "Cannot delete {what} '{name}': still used by connector(s): {}",
+        users.join(", ")
+    )))
 }
 
 // ============================================================================
@@ -1846,10 +1754,10 @@ pub async fn submit_transfer(
         }
     }
 
-    let profile = resolve_gatekeeper_profile(&state, &effective_profile_name)?;
-    let cdr_policy = resolve_cdr_policy(&state, &profile.cdr_policy_name)?;
-    let dlp_policy = resolve_dlp_policy(&state, &profile.dlp_policy_name)?;
-    let dir_policy = resolve_directional_policy(&state, &effective_policy_name)?;
+    let profile = policies::gatekeeper_profile(state.db(), &effective_profile_name)?;
+    let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+    let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
+    let dir_policy = policies::directional_policy(state.db(), &effective_policy_name)?;
 
     state.filestore().put(&orig_sha, &bytes).await?;
 
@@ -2480,7 +2388,7 @@ pub async fn review_quarantine(
             // X-de4cc246b4 & X-67cd454859: Fail closed if the governing directional policy was
             // deleted, and ALWAYS re-evaluate against the live DirectionalPolicy.
             let dir_policy =
-                resolve_directional_policy(&state, &item.policy_name).map_err(|_| {
+                policies::directional_policy(state.db(), &item.policy_name).map_err(|_| {
                     ApiError::Forbidden(format!(
                         "Directional policy '{}' no longer exists; transfer cannot be approved",
                         item.policy_name
@@ -2812,7 +2720,7 @@ fn authorise_release_blob(state: &AppState, item: &TransferQuarantineItem) -> Ap
 
     // X-de4cc246b4 & X-67cd454859: Fail closed if the directional policy was deleted and
     // re-enforce current directional prohibitions (direction & max_target_classification).
-    let dir_policy = resolve_directional_policy(state, &item.policy_name).map_err(|_| {
+    let dir_policy = policies::directional_policy(state.db(), &item.policy_name).map_err(|_| {
         ApiError::Forbidden(format!(
             "Directional policy '{}' no longer exists; transfer download is blocked",
             item.policy_name
@@ -3017,7 +2925,7 @@ pub async fn create_share(
     let requested_profile_name = non_empty(req.profile_name)
         .unwrap_or_else(|| "default".to_string())
         .to_ascii_lowercase();
-    let profile = resolve_gatekeeper_profile(&state, &requested_profile_name)?;
+    let profile = policies::gatekeeper_profile(state.db(), &requested_profile_name)?;
     let profile_name = profile.name.clone();
 
     let now = Utc::now();
@@ -3112,7 +3020,8 @@ pub async fn create_share(
                     if !has_valid_human_approval {
                         return false;
                     }
-                    let Ok(dir_policy) = resolve_directional_policy(&state, &it.policy_name) else {
+                    let Ok(dir_policy) = policies::directional_policy(state.db(), &it.policy_name)
+                    else {
                         return false;
                     };
                     let has_override = it.approvals.iter().any(|a| a.urgent_override);
@@ -3476,10 +3385,10 @@ async fn receive_share_upload(
     let orig_sha = sha256_hex(&bytes);
     state.filestore().put(&orig_sha, &bytes).await?;
 
-    let profile = resolve_gatekeeper_profile(&state, &share.profile_name)?;
-    let cdr_policy = resolve_cdr_policy(&state, &profile.cdr_policy_name)?;
-    let dlp_policy = resolve_dlp_policy(&state, &profile.dlp_policy_name)?;
-    let dir_policy = resolve_directional_policy(&state, "external-exchange")?;
+    let profile = policies::gatekeeper_profile(state.db(), &share.profile_name)?;
+    let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+    let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
+    let dir_policy = policies::directional_policy(state.db(), "external-exchange")?;
     let external_actor = format!("external:{}", share.entity_name);
 
     let (decrypt_outcome, effective_bytes, decrypt_failed_reason, content_report) =
@@ -3813,6 +3722,14 @@ pub async fn put_connector(
             d
         }
     };
+    let exists = policies::gatekeeper_profile(state.db(), &conn.profile_name)
+        .map(drop)
+        .and_then(|()| {
+            policies::directional_policy(state.db(), &conn.directional_policy_name).map(drop)
+        });
+    if let Err(ApiError::NotFound(why)) = exists {
+        return Err(ApiError::BadRequest(why));
+    }
     conn.poll_interval_secs = conn.poll_interval_secs.clamp(5, 86_400);
 
     if matches!(
@@ -4222,10 +4139,10 @@ async fn sweep_connector_locked(
         .map_err(|e| ApiError::Internal(format!("Failed creating quarantine directory: {e}")))?;
 
     // Resolve policies before pulling, so a misconfigured connector never empties its source.
-    let profile = resolve_gatekeeper_profile(state, &conn.profile_name)?;
-    let cdr_policy = resolve_cdr_policy(state, &profile.cdr_policy_name)?;
-    let dlp_policy = resolve_dlp_policy(state, &profile.dlp_policy_name)?;
-    let dir_policy = resolve_directional_policy(state, &conn.directional_policy_name)?;
+    let profile = policies::gatekeeper_profile(state.db(), &conn.profile_name)?;
+    let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+    let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
+    let dir_policy = policies::directional_policy(state.db(), &conn.directional_policy_name)?;
 
     let src_cls_raw = conn.classification.trim();
     let classification = if src_cls_raw.is_empty() {
@@ -6864,10 +6781,10 @@ pub async fn ingest_diode_bundle(
         .unwrap_or("default")
         .trim()
         .to_ascii_lowercase();
-    let dir_policy = resolve_directional_policy(&state, &policy_name)?;
-    let profile = resolve_gatekeeper_profile(&state, &profile_name)?;
-    let cdr_policy = resolve_cdr_policy(&state, &profile.cdr_policy_name)?;
-    let dlp_policy = resolve_dlp_policy(&state, &profile.dlp_policy_name)?;
+    let dir_policy = policies::directional_policy(state.db(), &policy_name)?;
+    let profile = policies::gatekeeper_profile(state.db(), &profile_name)?;
+    let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+    let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
 
     // Keep the payload even if Pass-2 holds it. The sender cannot be asked for another copy.
     let received_sha = sha256_hex(&verified.payload_bytes);

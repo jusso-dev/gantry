@@ -4035,9 +4035,9 @@ curl -sS -X POST "https://gantry.example/api/v4/cdr/protect?format=binary&name=r
 | `block_on_type_mismatch` | bool | no | base | |
 | `max_threat_score` | i32 | no | base | Must be at least 0 |
 | `dlp_mode` | enum | no | base | `off` \| `detect` \| `redact` \| `block` |
-| `dlp_policy_name` | string | no | base | Lower-cased. **Existence is not checked.** |
+| `dlp_policy_name` | string | no | base | Lower-cased. Must exist. |
 | `cdr_enabled` | bool | no | base | |
-| `cdr_policy_name` | string | no | base | Lower-cased. **Existence is not checked.** |
+| `cdr_policy_name` | string | no | base | Lower-cased. Must exist. |
 | `cdr_watermark` | bool | no | base | |
 | `cve_gate` | enum | no | base | `none` \| `critical` \| `high` \| `medium` \| `low` |
 | `encrypted_archive_action` | enum | no | base | `allow` \| `quarantine` \| `block` |
@@ -4047,6 +4047,7 @@ curl -sS -X POST "https://gantry.example/api/v4/cdr/protect?format=binary&name=r
 **Errors:**
 - `400 "Gatekeeper profile name must be 1-64 characters and contain only ASCII alphanumeric, '-', or '_' characters"`
 - `400 "max_threat_score must be >= 0"`
+- `400 "CDR policy '<name>' not found"`, `400 "DLP policy '<name>' not found"`
 
 **Behaviour notes:** Writes audit action `gatekeeper_profile.save` with detail `{ is_builtin, channel }`.
 
@@ -4059,7 +4060,7 @@ curl -sS -X POST "https://gantry.example/api/v4/cdr/protect?format=binary&name=r
 | `name` | string | yes | — | Trimmed and lower-cased |
 
 **Response:** `api_response: { "deleted": bool, "name": "<name>" }`. Returns **200 with `deleted: false`** when the profile did not exist.
-**Errors:** `400 "cannot delete built-in 'default' Gatekeeper profile"`. This comes from the store layer and applies to `default` only.
+**Errors:** `400 "cannot delete built-in 'default' Gatekeeper profile"`. This comes from the store layer and applies to `default` only. `409 "Cannot delete Gatekeeper profile '<name>': still used by connector(s): <list>"`.
 **Behaviour notes:**
 - The built-ins `zero-trust`, `email-gateway` and `kiosk` **can** be deleted. After deletion, evaluation requests that name them fail with 404.
 - Audit action `gatekeeper_profile.delete` (result `success`, detail `{ deleted }`) is written even when nothing was deleted.
@@ -5167,7 +5168,7 @@ Preset values that differ from the serde defaults:
 
 **Response:** `api_response` = `{ "deleted": bool, "name": string }`. `deleted` is `false` when no row matched.
 
-**Errors:** 400 `"cannot delete built-in directional policy"` for the three built-in names. An override of a built-in therefore cannot be removed through this endpoint.
+**Errors:** 400 `"cannot delete built-in directional policy"` for the three built-in names. An override of a built-in therefore cannot be removed through this endpoint. 409 `"Cannot delete directional policy '<name>': still used by connector(s): <list>"`.
 
 **Behaviour notes:**
 - Audit action `directional_policy.delete`, result `success`, with details `{deleted}`.
@@ -5887,6 +5888,7 @@ All fields default (`#[serde(default)]`).
 | Status | Message |
 |---|---|
 | 400 | `"Transfer connector name must be 1-64 characters and contain only ASCII alphanumeric, '-', or '_' characters"` |
+| 400 | `"Gatekeeper profile '<name>' not found"`, `"Directional policy '<name>' not found"` |
 | 400 | `"Connector kind '<kind>' requires 'mft_config'"` (kinds `sftp`, `smb`, `s3`, `sharepoint`) |
 | 400 | `mft_config` validation message (see above) |
 | 400 | `"Invalid watch_subdir: <reason>"`, `"Invalid output_subdir: <reason>"`, `"Invalid quarantine_subdir: <reason>"` |

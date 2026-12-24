@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 
 use crate::icap_names::{has_filename_param, names_for_message, names_for_part, percent_decode};
 use crate::icap_text::{is_markup, RequestText};
+use crate::policies;
 use crate::MAX_BODY_SIZE_BYTES;
 
 const ICAP_ISTAG: &str = "\"GANTRY-0.1.0\"";
@@ -1156,11 +1157,7 @@ impl UploadRules {
             .db()
             .get_directional_policy(&settings.policy)?
             .ok_or_else(|| anyhow::anyhow!("transfer policy '{}' not found", settings.policy))?;
-        // The built-in DLP policy is stored only once an administrator has changed it.
-        let dlp = match engine.db().get_dlp_policy_json("default")? {
-            Some(stored) => serde_json::from_value(stored)?,
-            None => DlpPolicy::preset_default(),
-        };
+        let dlp = policies::dlp_policy(engine.db(), "default")?;
         let header = |name: &str| {
             let value = request.headers.get(name)?;
             Some(

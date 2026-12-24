@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.
 - **Connectors only send credentials where they belong.** SharePoint could be set up to send its client secret to any address, and without encryption. The secret now goes only to Microsoft's sign-in hosts, and SharePoint and Azure Blob need `https://`.
 - **Names that lead to a cloud metadata service are refused for connectors and single sign-on,** each time Gantry connects. Before, only the address as typed was checked for single sign-on, and nothing was for connectors. OpenCTI and MISP connections now also refuse IPv6 addresses with a metadata address inside.
+- **The email gateway checked mail with the `default` DLP policy when its profile named `strict` or `redact`,** unless somebody had edited that policy before. Personal information, which only those two look for, was let through. A policy that does not exist was replaced by the default one too, and now mail waits until that is put right.
+- **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
 - **The console offers the deployment's own markings everywhere.** Submitting a file, creating a user, and looking up an indicator only offered TLP markings, so with the Australian preset the real names were not shown and `TOP SECRET` could not be chosen.
