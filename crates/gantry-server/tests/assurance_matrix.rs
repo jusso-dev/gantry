@@ -772,7 +772,12 @@ impl Gantry {
             Entry::Connector => {
                 let transfers = self.dir.path().join("transfers");
                 std::fs::create_dir_all(transfers.join("in")).unwrap();
-                std::fs::write(transfers.join("in").join(&sample.name), &sample.bytes).unwrap();
+                let path = transfers.join("in").join(&sample.name);
+                std::fs::write(&path, &sample.bytes).unwrap();
+                // The connector waits to see whether a new file is still being written.
+                let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(earlier).unwrap();
                 let (status, reply) = self
                     .post("/api/v4/transfer/connectors/c/run", Value::Null)
                     .await;
