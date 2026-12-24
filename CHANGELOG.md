@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - **A web page could run script after it was cleaned** if the browser read it in the Japanese character set ISO-2022-JP, where an escape character changes what the characters after it mean. Control characters are now removed from pages, SVG pictures, and HTML email. ICAP refuses pages whose header declares a character set that Gantry does not read, and corrects the header when it converts one.
+- Text that turns into a web page once its control characters are removed, such as `<scr` and `ipt>` with a zero byte between them, is now cleaned as a page.
 - **An encrypted message in the body of an email was let through without being read.** Encrypted files were held already. PGP, age, S/MIME, OpenSSL, and Ansible Vault text is now held wherever it is in an email or a text file, and DLP reports it.
 - **Small files could keep the server busy for minutes or hours.** Three shapes did: a PDF with many streams that never end, a file that repeats the first line of a private key, and JSON with many long numbers, such as an ordinary map file. The time now grows in step with the size.
 - **Words that are broken up with hidden letters are found,** in web pages, email, RTF, and Word files, by the marking checks and by DLP. This is a common way to get past mail filters.

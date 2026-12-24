@@ -512,3 +512,36 @@ fn control_characters_do_not_reach_a_browser() {
         assert!(out.contains('\t'), "{name}: {out:?}");
     }
 }
+
+/// Taking control characters out of text can leave a web page, which then needs cleaning as one.
+#[test]
+fn text_that_becomes_a_page_is_cleaned_as_a_page() {
+    let policy = CdrPolicy::preset_default();
+    for hidden in [
+        "a <scr\0ipt>x()</script><b>b</b>",
+        "a <scr\u{1b}[0mipt>x()</script><b>b</b>",
+        "<ht\u{200b}ml><img src=x onerror=x()></html>",
+        "a <sv\0g onload=x()></svg>",
+        "a <\0a href='javascript:x()'>b</a>",
+    ] {
+        let email = format!("From: a@example.com\r\nSubject: a\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=a.txt\r\n\r\n{hidden}\r\n");
+        for (name, bytes) in [("a.txt", hidden), ("README", hidden), ("a.eml", &email)] {
+            let (report, out) = protect_bytes(bytes.as_bytes(), "text/plain", name, &policy);
+            assert_eq!(
+                report.outcome,
+                CdrOutcome::Sanitised,
+                "{name} {hidden:?}: {report:?}"
+            );
+            assert_eq!(report.original_size, bytes.len());
+            let out = out.unwrap();
+            for leaf in collect_mime_leaves(&out).unwrap_or_default() {
+                let text = String::from_utf8_lossy(&leaf.bytes).into_owned();
+                assert!(!text.contains("x()"), "{name} {hidden:?}: {text}");
+            }
+            let text = String::from_utf8_lossy(&out);
+            assert!(!text.contains("x()"), "{name} {hidden:?}: {text}");
+            let (again, second) = protect_bytes(&out, "text/plain", name, &policy);
+            assert_eq!(second, Some(out), "{name} {hidden:?}: {again:?}");
+        }
+    }
+}
