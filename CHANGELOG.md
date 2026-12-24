@@ -22,12 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Losing a group at the identity provider now revokes what was set up with it.** API keys, share links, workflows, and other sessions went on working, although they end when an administrator takes the same access away in Gantry.
 - A single sign-on that was already under way could enable an account that an administrator was disabling, and two people whose names come out the same could get one account by signing in for the first time together.
 - Sign-in attempts from IPv6 are counted by network. One connection has enough addresses to use a new one each time.
+- Somebody with many addresses could stop everybody from signing in by filling the list of recent sign-in attempts.
 - No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.
 
 ### Fixed
 - **An audit log export left out the newest entries without saying so** once there were more than its limit (10,000 unless asked for more). It now says that it was cut short, in the signed part too when it is JSON, and how to get the rest.
 - **Connectors stopped for good after 32 files that could not be taken,** such as empty marker files in a watched folder, or objects that are too large or not readable on a server. They now wait behind the others.
 - A connector whose sweep crashed did not run again until a restart.
+- The list of external shares showed only the newest 100, so an older link that still worked could not be found or revoked in the console. Working links now come first, and the rest can be loaded. For an auditor without the highest clearance, the total counted shares that they may not see.
 - People could not see their own transfers, and reviewers missed older ones still waiting, if there were 100 newer ones. The console now shows everything waiting, and can load older transfers.
 - **Copies of rejected and expired quarantined files could stay on disk, and their share links stay valid,** if more than 500 newer items had been rejected or had expired. Every item is now cleaned up, including those missed before.
 - **Email gateway: one recipient that the mail server refused stopped the message for all of them.** Each recipient is now checked with the mail server as the sender names them, so the sender hears about that one and the rest get the message.

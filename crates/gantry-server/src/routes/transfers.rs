@@ -2988,14 +2988,13 @@ pub async fn list_shares(
     let offset = q.offset.unwrap_or(0);
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
 
-    let (page, total_matching) =
-        state
-            .db()
-            .list_external_shares_page(owner_filter, active_only, offset, limit)?;
-    let items: Vec<ExternalShare> = page
-        .into_iter()
-        .filter(|share| state.ensure_accessible(user, &share.classification).is_ok())
-        .collect();
+    let (items, total_matching) = state.db().list_external_shares_page(
+        owner_filter,
+        active_only,
+        |marking| state.ensure_accessible(user, marking).is_ok(),
+        offset,
+        limit,
+    )?;
     let total = items.len();
     ok(json!({
         "items": items,

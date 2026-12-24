@@ -2406,11 +2406,14 @@ function ExternalSharesTab({
   loadingShares,
   gatekeeperProfiles,
   onRefreshShares,
+  onLoadMoreShares,
 }: {
   shares: ExternalShare[];
   loadingShares: boolean;
   gatekeeperProfiles: GatekeeperProfileOption[];
   onRefreshShares: () => Promise<void>;
+  /** Missing when every share is shown. */
+  onLoadMoreShares?: () => Promise<void>;
 }) {
   const toast = useToast();
 
@@ -3011,6 +3014,19 @@ function ExternalSharesTab({
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {onLoadMoreShares && (
+            <div className="p-3 border-t border-[var(--color-rule)] text-center">
+              <button
+                type="button"
+                onClick={() => void onLoadMoreShares()}
+                disabled={loadingShares}
+                className="g-btn-secondary h-8 px-3 text-xs"
+              >
+                Load more shares
+              </button>
             </div>
           )}
         </section>
@@ -4622,6 +4638,7 @@ export function TransfersPage() {
 
   const [shares, setShares] = useState<ExternalShare[]>([]);
   const [loadingShares, setLoadingShares] = useState(false);
+  const [shareTotal, setShareTotal] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [gatekeeperProfiles, setGatekeeperProfiles] = useState<GatekeeperProfileOption[]>(
@@ -4679,6 +4696,7 @@ export function TransfersPage() {
     try {
       const raw = await apiRequest<unknown>('/api/v4/shares');
       setShares(extractRawList(raw).map(normalizeExternalShare));
+      setShareTotal(asNumber(asRecord(raw).total_matching, 0));
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed loading external shares');
@@ -4686,6 +4704,23 @@ export function TransfersPage() {
       setLoadingShares(false);
     }
   }, []);
+
+  const loadMoreShares = useCallback(async () => {
+    setLoadingShares(true);
+    try {
+      const raw = await apiRequest<unknown>(`/api/v4/shares?offset=${shares.length}`);
+      const more = extractRawList(raw).map(normalizeExternalShare);
+      // A new share moves the rest along by one, so the first of these may be shown already.
+      const shown = new Set(shares.map((share) => share.id));
+      const added = more.filter((share) => !shown.has(share.id));
+      setShares([...shares, ...added]);
+      setShareTotal(added.length > 0 ? asNumber(asRecord(raw).total_matching, 0) : shares.length);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed loading more external shares');
+    } finally {
+      setLoadingShares(false);
+    }
+  }, [shares]);
 
   const loadGatekeeperProfiles = useCallback(async () => {
     try {
@@ -4844,6 +4879,7 @@ export function TransfersPage() {
             loadingShares={loadingShares}
             gatekeeperProfiles={gatekeeperProfiles}
             onRefreshShares={loadShares}
+            onLoadMoreShares={shares.length < shareTotal ? loadMoreShares : undefined}
           />
         )}
         {activeTab === 'identity' && (

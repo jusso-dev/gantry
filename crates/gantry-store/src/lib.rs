@@ -1357,6 +1357,47 @@ mod tests {
     }
 
     #[test]
+    fn working_shares_come_first_and_hidden_ones_are_not_counted() {
+        let db = Datastore::in_memory().unwrap();
+        let add = |id: &str, days_ago: i64, extra: serde_json::Value| {
+            let mut share = serde_json::json!({
+                "id": id, "entity_name": "Partner", "created_by": "jo", "classification": "TLP:CLEAR",
+                "expires_at": Utc::now() + Duration::days(1),
+                "created_at": Utc::now() - Duration::days(days_ago),
+            });
+            let extra = extra.as_object().unwrap().clone();
+            share.as_object_mut().unwrap().extend(extra);
+            let mut share: gantry_models::ExternalShare = serde_json::from_value(share).unwrap();
+            share.token_hash = id.to_string();
+            db.put_external_share(&share).unwrap();
+        };
+        add("works", 9, serde_json::json!({}));
+        add("revoked", 1, serde_json::json!({ "revoked": true }));
+        add(
+            "expired",
+            2,
+            serde_json::json!({ "expires_at": Utc::now() - Duration::days(1) }),
+        );
+        add(
+            "hidden",
+            0,
+            serde_json::json!({ "classification": "TLP:RED" }),
+        );
+        let page = |offset, limit| {
+            let may_see = |marking: &str| marking != "TLP:RED";
+            let (shares, total) = db
+                .list_external_shares_page(None, false, may_see, offset, limit)
+                .unwrap();
+            let ids: Vec<_> = shares.into_iter().map(|share| share.id).collect();
+            (ids.join(" "), total)
+        };
+        assert_eq!(page(0, 2), ("works revoked".to_string(), 3));
+        assert_eq!(page(2, 2), ("expired".to_string(), 3));
+        let nobody = db.list_external_shares_page(None, true, |_| false, 0, 9);
+        assert_eq!(nobody.unwrap(), (Vec::new(), 0));
+    }
+
+    #[test]
     fn a_session_ends_when_nobody_uses_it() {
         let db = Datastore::in_memory().unwrap();
         let session = |minutes_ago: i64| {

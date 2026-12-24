@@ -32,6 +32,26 @@ fn hash_rate_key(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
+/// Make room in a full list of attempts. Refusing new entries instead would let somebody with many
+/// addresses stop everybody from signing in.
+fn forget_least_important_attempts(map: &mut HashMap<String, (u32, Instant)>, now: Instant) {
+    map.retain(|_, (_, since)| now.duration_since(*since) < Duration::from_secs(300));
+    let excess =
+        (map.len() + MAX_LOGIN_FAILURE_ENTRIES / 10).saturating_sub(MAX_LOGIN_FAILURE_ENTRIES);
+    if excess == 0 {
+        return;
+    }
+    // Those with the most attempts are holding somebody back, so they go last.
+    let mut entries: Vec<_> = map
+        .iter()
+        .map(|(key, entry)| (*entry, key.clone()))
+        .collect();
+    entries.select_nth_unstable(excess - 1);
+    for (_, key) in entries.drain(..excess) {
+        map.remove(&key);
+    }
+}
+
 /// Runtime configuration metadata for the built-in RFC 3507 ICAP CDR gateway.
 #[derive(Debug, Clone)]
 pub struct IcapRuntimeConfig {
@@ -216,49 +236,10 @@ impl AppState {
             return true;
         }
         if map.len() >= MAX_LOGIN_FAILURE_ENTRIES {
-            map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
-        }
-        if map.len() >= MAX_LOGIN_FAILURE_ENTRIES {
-            return false;
+            forget_least_important_attempts(&mut map, now);
         }
         map.insert(hashed, (1, now));
         true
-    }
-
-    /// Check whether `key` is currently rate-limited for failed login attempts
-    /// (max 15 failures per 5-minute window).
-    pub fn is_login_rate_limited(&self, key: &str) -> bool {
-        let hashed = hash_rate_key(key);
-        let mut map = self
-            .login_failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
-        map.get(&hashed).is_some_and(|(count, _)| *count >= 15)
-    }
-
-    pub fn record_login_failure(&self, key: &str) {
-        let hashed = hash_rate_key(key);
-        let mut map = self
-            .login_failures
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if let Some(entry) = map.get_mut(&hashed) {
-            if now.duration_since(entry.1) >= Duration::from_secs(300) {
-                *entry = (1, now);
-            } else {
-                entry.0 = entry.0.saturating_add(1);
-            }
-            return;
-        }
-        if map.len() >= MAX_LOGIN_FAILURE_ENTRIES {
-            map.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(300));
-        }
-        if map.len() < MAX_LOGIN_FAILURE_ENTRIES {
-            map.insert(hashed, (1, now));
-        }
     }
 
     pub fn clear_login_failures(&self, key: &str) {
@@ -368,5 +349,25 @@ impl AppState {
             .map_err(|e| ApiError::BadRequest(format!("Invalid classification: {e}")))?;
         self.ensure_accessible(user, &normalized)?;
         Ok(normalized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flood_of_attempts_does_not_lock_everybody_out_or_lift_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::in_memory(dir.path(), Default::default()).unwrap();
+        let engine = GantryEngine::new(storage, gantry_core::EngineConfig::default());
+        let state = AppState::new(engine, false, None, 500);
+        while state.try_consume_login_attempt("login:guesser", 5) {}
+        for n in 0..MAX_LOGIN_FAILURE_ENTRIES * 2 {
+            assert!(state.try_consume_login_attempt(&format!("login_ip:{n}"), 60));
+        }
+        assert!(state.login_failures.lock().unwrap().len() <= MAX_LOGIN_FAILURE_ENTRIES);
+        assert!(state.try_consume_login_attempt("login:someone-else", 5));
+        assert!(!state.try_consume_login_attempt("login:guesser", 5));
     }
 }

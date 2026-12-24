@@ -5296,59 +5296,42 @@ impl Datastore {
         .transpose()
     }
 
-    pub fn list_external_shares(&self) -> StoreResult<Vec<ExternalShare>> {
-        let conn = self.conn()?;
-        let now_s = fmt_dt(Utc::now());
-        let mut stmt = conn.prepare(
-            "SELECT token_hash, passphrase_hash, data FROM external_shares
-             ORDER BY revoked ASC, CASE WHEN expires_at > ?1 THEN 0 ELSE 1 END ASC, created_at DESC
-             LIMIT 200",
-        )?;
-        let rows = stmt.query_map(params![&now_s], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (th, ph, d) = r?;
-            let mut s: ExternalShare = serde_json::from_str(&d)?;
-            s.token_hash = th;
-            s.passphrase_hash = ph;
-            out.push(s);
-        }
-        Ok(out)
-    }
-
-    /// Paginated external share listing with SQL-level owner and active-status filtering.
-    /// Returns `(page_items, total_matching)`.
+    /// A page of external shares, usable ones first and then newest first, and how many there are.
+    /// `may_see` says which classifications count; the rest are left out of both.
     pub fn list_external_shares_page(
         &self,
         created_by: Option<&str>,
         active_only: bool,
+        may_see: impl Fn(&str) -> bool,
         offset: u64,
         limit: u64,
     ) -> StoreResult<(Vec<ExternalShare>, u64)> {
         let conn = self.conn()?;
-        let mut conds: Vec<&'static str> = Vec::new();
-        let mut binds: Vec<SqlValue> = Vec::new();
+        let now = SqlValue::Text(fmt_dt(Utc::now()));
+        let markings = conn
+            .prepare("SELECT DISTINCT COALESCE(data ->> '$.classification', 'TLP:CLEAR') FROM external_shares")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut binds: Vec<SqlValue> = markings
+            .into_iter()
+            .filter(|marking| may_see(marking))
+            .map(SqlValue::Text)
+            .collect();
+        let mut conds = vec![format!(
+            "COALESCE(data ->> '$.classification', 'TLP:CLEAR') IN ({})",
+            vec!["?"; binds.len()].join(", ")
+        )];
 
         if let Some(owner) = created_by.map(str::trim).filter(|s| !s.is_empty()) {
-            conds.push("created_by = ?");
+            conds.push("created_by = ?".to_string());
             binds.push(SqlValue::Text(owner.to_string()));
         }
         if active_only {
-            conds.push("revoked = 0 AND expires_at > ?");
-            binds.push(SqlValue::Text(fmt_dt(Utc::now())));
+            conds.push("revoked = 0 AND expires_at > ?".to_string());
+            binds.push(now.clone());
         }
 
-        let where_sql = if conds.is_empty() {
-            "1 = 1".to_string()
-        } else {
-            conds.join(" AND ")
-        };
+        let where_sql = conds.join(" AND ");
 
         let count_refs: Vec<&dyn ToSql> = binds.iter().map(|v| v as &dyn ToSql).collect();
         let total: i64 = conn.query_row(
@@ -5360,6 +5343,7 @@ impl Datastore {
         let cap = limit.clamp(1, 500) as i64;
         let off = offset as i64;
         let mut data_binds = binds;
+        data_binds.push(now);
         data_binds.push(SqlValue::Integer(cap));
         data_binds.push(SqlValue::Integer(off));
         let data_refs: Vec<&dyn ToSql> = data_binds.iter().map(|v| v as &dyn ToSql).collect();
@@ -5367,7 +5351,7 @@ impl Datastore {
         let mut stmt = conn.prepare(&format!(
             "SELECT token_hash, passphrase_hash, data FROM external_shares
              WHERE {where_sql}
-             ORDER BY created_at DESC
+             ORDER BY (revoked = 0 AND expires_at > ?) DESC, created_at DESC, id
              LIMIT ? OFFSET ?"
         ))?;
         let rows = stmt.query_map(data_refs.as_slice(), |r| {

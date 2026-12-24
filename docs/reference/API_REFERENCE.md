@@ -5507,9 +5507,9 @@ The blob served is `clean_sha256` if present, otherwise the original `sha256`. T
 ### External shares
 
 #### `GET /api/v4/shares`
-**Auth:** `CallerAuth` (`R`). Effective admins and holders of role `"auditor"` see every share. Everyone else sees only shares they created. Shares whose `classification` the caller is not cleared for are removed from the page.
+**Auth:** `CallerAuth` (`R`). Effective admins and holders of role `"auditor"` see every share. Everyone else sees only shares they created. Shares whose `classification` the caller is not cleared for are left out.
 
-**Purpose:** Lists external share links and dropboxes, newest first.
+**Purpose:** Lists external share links and dropboxes. Those that still work come first, then the newest.
 
 **Query parameters**
 
@@ -5520,8 +5520,8 @@ The blob served is `clean_sha256` if present, otherwise the original `sha256`. T
 | `active_only` | bool | no | `false` | When true, only `revoked = 0 AND expires_at > now`. |
 
 **Response:** `api_response` = `{ "items": Share[], "total": number, "offset": number, "limit": number, "total_matching": number }`.
-- `total` is the number of items on this page after clearance filtering.
-- `total_matching` is the store's count before clearance filtering.
+- `total` is the number of items on this page.
+- `total_matching` is the number of shares the caller may see, on all pages.
 - `token_hash` and `passphrase_hash` are never included.
 
 **Errors:** authentication errors only.
