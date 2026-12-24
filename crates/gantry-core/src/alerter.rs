@@ -119,10 +119,6 @@ impl Alerter {
         } else {
             submission.classification.clone()
         };
-        if let Some(ref info) = root_file_info {
-            classification = max_c12n_fail_closed(markings, &classification, &info.classification);
-        }
-
         for res in results_map.values() {
             classification = max_c12n_fail_closed(markings, &classification, &res.classification);
             if markings.enforce()

@@ -129,6 +129,21 @@ enum StageExecOutcome {
     Cancelled,
 }
 
+/// What the content of a file says about it, without when, how often, or as what it was submitted
+/// before.
+fn own_copy(file: FileInfo, classification: &str, submission: &Submission) -> FileInfo {
+    FileInfo {
+        classification: classification.to_string(),
+        expiry_ts: submission.expiry_ts,
+        seen_first: submission.times.submitted,
+        seen_last: submission.times.submitted,
+        seen_count: 1,
+        labels: Vec::new(),
+        uri_info: None,
+        ..file
+    }
+}
+
 struct ChildEdgeGroup {
     sha256: String,
     names: Vec<String>,
@@ -407,6 +422,10 @@ impl Dispatcher {
         let mut error_keys_set: HashSet<String> = HashSet::new();
         let mut per_file_scores: BTreeMap<String, i32> = BTreeMap::new();
         let mut work_queue: VecDeque<WorkItem> = VecDeque::new();
+        // Files whose content came with this submission, and what they are marked here. Somebody
+        // may have submitted the same content with a higher marking, which this submitter must not
+        // learn about, but their own copy still has to be scanned.
+        let mut own_files: HashMap<String, String> = HashMap::new();
 
         // Deduplicate root files by lowercase SHA-256 before queuing.
         let mut seen_roots: HashSet<String> = HashSet::new();
@@ -416,6 +435,7 @@ impl Dispatcher {
                 continue;
             }
             all_file_shas.insert(sha.clone());
+            own_files.insert(sha.clone(), effective_sub_c12n.clone());
             let mut ancestors = HashSet::new();
             ancestors.insert(sha.clone());
             work_queue.push_back(WorkItem {
@@ -444,7 +464,7 @@ impl Dispatcher {
                 DispatchBackend::Ephemeral { files, .. } => files.get(&item.sha256).cloned(),
                 DispatchBackend::Persistent { .. } => self.storage.db.get_file(&item.sha256)?,
             };
-            let Some(file_info) = file_info_opt else {
+            let Some(mut file_info) = file_info_opt else {
                 self.record_dispatch_error(
                     backend,
                     &sid,
@@ -460,15 +480,34 @@ impl Dispatcher {
                 continue;
             };
 
-            // Enforce clearance on extracted children before loading raw bytes or running services
-            // so an injected reference to an existing higher-classified file can never be analyzed.
-            if item.depth > 0
-                && !self.is_item_allowed_for_submission(
-                    &submission.classification,
-                    &submitter_c12n,
-                    &file_info.classification,
-                )
-            {
+            // Enforce clearance on files that are only referred to, before loading raw bytes or
+            // running services, so an injected reference to an existing higher-classified file can
+            // never be analyzed.
+            if let Some(own_c12n) = own_files.get(&item.sha256) {
+                let known_as = file_info.classification.clone();
+                // Somebody who may know about the higher marking gets it for their submission too.
+                if !is_ephemeral
+                    && !self.is_item_allowed_for_submission(own_c12n, own_c12n, &known_as)
+                    && !self.is_accessible(&known_as, Some(&submitter_c12n))
+                {
+                    file_info = own_copy(file_info, own_c12n, &submission);
+                    let _ = self.storage.db.append_audit_log(
+                        &submission.params.submitter,
+                        "submission.marked_higher_before",
+                        &sid,
+                        "notice",
+                        serde_json::json!({
+                            "sha256": item.sha256,
+                            "submitted_as": own_c12n,
+                            "known_as": known_as,
+                        }),
+                    );
+                }
+            } else if !self.is_item_allowed_for_submission(
+                &submission.classification,
+                &submitter_c12n,
+                &file_info.classification,
+            ) {
                 warn!(
                     sid = %sid,
                     sha256 = %item.sha256,
@@ -705,6 +744,7 @@ impl Dispatcher {
                                     &submission.classification,
                                     &submitter_c12n,
                                     &file_temp_data,
+                                    &own_files,
                                     &mut all_file_shas,
                                     &mut total_extracted,
                                     &mut work_queue,
@@ -926,6 +966,15 @@ impl Dispatcher {
                                     }
                                     None => final_c12n.clone(),
                                 };
+
+                                if !art.is_supplementary {
+                                    own_files
+                                        .entry(child_sha.clone())
+                                        .and_modify(|c| {
+                                            *c = self.max_c12n_fail_closed(c, &child_c12n)
+                                        })
+                                        .or_insert_with(|| child_c12n.clone());
+                                }
 
                                 let now = Utc::now();
                                 let child_info = file_info_from_ident(
@@ -1198,6 +1247,7 @@ impl Dispatcher {
                                     &final_c12n,
                                     &submitter_c12n,
                                     &file_temp_data,
+                                    &own_files,
                                     &mut all_file_shas,
                                     &mut total_extracted,
                                     &mut work_queue,
@@ -1886,6 +1936,7 @@ impl Dispatcher {
         classification: &str,
         submitter_c12n: &str,
         temp_data: &Arc<BTreeMap<String, serde_json::Value>>,
+        own_files: &HashMap<String, String>,
         all_file_shas: &mut HashSet<String>,
         total_extracted: &mut u32,
         work_queue: &mut VecDeque<WorkItem>,
@@ -1899,6 +1950,7 @@ impl Dispatcher {
 
         // Verify existing child metadata clearance before inserting tree edges or queuing.
         let child_meta_c12n = match backend {
+            _ if own_files.contains_key(&child_sha) => None,
             DispatchBackend::Ephemeral { files, .. } => {
                 files.get(&child_sha).map(|f| f.classification.clone())
             }
@@ -2469,11 +2521,7 @@ impl Dispatcher {
             }
         }
         let all_shas: Vec<String> = sha_set.into_iter().collect();
-        let raw_files = self.storage.db.get_files_batch(&all_shas)?;
-        let files: BTreeMap<String, FileInfo> = raw_files
-            .into_iter()
-            .filter(|(_, f)| self.is_accessible(&f.classification, user_classification))
-            .collect();
+        let files = self.files_of_submission(&submission, &all_shas, user_classification)?;
 
         let raw_results = self.storage.db.get_results_batch(&submission.results)?;
         let raw_results_count = raw_results.len();
@@ -2549,6 +2597,24 @@ impl Dispatcher {
         }))
     }
 
+    /// The files of a submission that this person may see. If the same content has been submitted
+    /// with a higher marking, they see the copy in this submission.
+    fn files_of_submission(
+        &self,
+        submission: &Submission,
+        sha256s: &[String],
+        user_classification: Option<&str>,
+    ) -> CoreResult<BTreeMap<String, FileInfo>> {
+        let mut files = self.storage.db.get_files_batch(sha256s)?;
+        for file in files.values_mut() {
+            if !self.is_accessible(&file.classification, user_classification) {
+                let copy = own_copy(file.clone(), &submission.classification, submission);
+                *file = copy;
+            }
+        }
+        Ok(files)
+    }
+
     /// Build the cycle-safe, truncation-safe recursive `FileTreeNode` forest for `sid`.
     pub fn build_file_tree(
         &self,
@@ -2572,11 +2638,7 @@ impl Dispatcher {
             sha_set.insert(edge.sha256.to_ascii_lowercase());
         }
         let all_shas: Vec<String> = sha_set.into_iter().collect();
-        let raw_files = self.storage.db.get_files_batch(&all_shas)?;
-        let files: BTreeMap<String, FileInfo> = raw_files
-            .into_iter()
-            .filter(|(_, f)| self.is_accessible(&f.classification, user_classification))
-            .collect();
+        let files = self.files_of_submission(&submission, &all_shas, user_classification)?;
 
         let raw_results = self.storage.db.get_results_batch(&submission.results)?;
         let mut results: BTreeMap<String, AnalysisResult> = BTreeMap::new();
