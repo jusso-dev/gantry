@@ -722,10 +722,14 @@ impl Dispatcher {
                             }
                         }
                         StageExecOutcome::Executed(mut exec) => {
-                            let mut incomplete_reason = exec
-                                .temp_data_updates
-                                .remove(gantry_services::SCAN_INCOMPLETE_KEY)
-                                .map(|v| v.as_str().unwrap_or("content was skipped").to_string());
+                            let mut note = |key: &str| {
+                                exec.temp_data_updates.remove(key).map(|v| {
+                                    v.as_str().unwrap_or("content was skipped").to_string()
+                                })
+                            };
+                            let incomplete_reason = note(gantry_services::SCAN_INCOMPLETE_KEY);
+                            let mut unavailable_reason =
+                                note(gantry_services::SCAN_UNAVAILABLE_KEY);
                             if !exec.temp_data_updates.is_empty() {
                                 let td = Arc::make_mut(&mut file_temp_data);
                                 for (k, v) in &exec.temp_data_updates {
@@ -743,8 +747,8 @@ impl Dispatcher {
                                     &mut exec.sections,
                                 )
                                 .await;
-                            if lists_checked.is_err() && incomplete_reason.is_none() {
-                                incomplete_reason =
+                            if lists_checked.is_err() && unavailable_reason.is_none() {
+                                unavailable_reason =
                                     Some("the badlist could not be checked".to_string());
                             }
 
@@ -799,7 +803,11 @@ impl Dispatcher {
                             //    to filestore/DB, or buffering native extracted artifacts.
                             let mut batch_new_extracted: u32 = 0;
                             let mut truncated = false;
-                            if let Some(reason) = incomplete_reason {
+                            for (reason, error_type) in [
+                                (incomplete_reason, ErrorType::MaxFilesReached),
+                                (unavailable_reason, ErrorType::ServiceDown),
+                            ] {
+                                let Some(reason) = reason else { continue };
                                 truncated = true;
                                 self.record_dispatch_error(
                                     backend,
@@ -807,7 +815,7 @@ impl Dispatcher {
                                     &item.sha256,
                                     &exec.spec.name,
                                     &exec.spec.version,
-                                    ErrorType::MaxFilesReached,
+                                    error_type,
                                     reason,
                                     &final_c12n,
                                     &mut error_keys,

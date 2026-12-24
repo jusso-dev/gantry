@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An encoded word left unfinished in an email header could hide the ones after it, and thousands of them could tie up the gateway.
 - Identical email attachments were scanned once, so a badlisted file name was missed on the second.
 - Plain text uploaded through ICAP under a program's name, such as `PUT /run.bat`, was treated as typed text and let through.
+- An archive full of small, highly compressed files could keep the marking and DLP checks unpacking for a very long time. All archives inside one file now share a limit of 128 MB for markings and 64 MB for DLP, and a file that exceeds it is held.
+- YARA rules that count more than 50 matches of a string, or look for one late in a file, could miss.
+- An Outlook message with a readable body hid that a message attached to it had a body Gantry cannot read.
+- Remote files with names over 128 characters lost their extension and were held.
 - A file was reported as fully scanned when YARA stopped at a safety limit, or when the badlist or the rules could not be read from the database.
 - **Connectors could delete a file that had just been replaced on the server, without reading the new one.** They now delete only the version they stored.
 - Connectors skipped a changed file if an SFTP server gave it the same size and minute, if the connector had been pointed at another folder, or if it came after several thousand files already ingested. Azure Blob files left at the source were ingested again on every poll.

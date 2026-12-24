@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use gantry_core::{
-    claimed_file, is_partial_upload_name, local_name_for_remote, remote_file_problem,
+    claimed_file, is_claimed, is_partial_upload_name, local_name_for_remote, remote_file_problem,
     resolve_mft_secret, RemoteMftObject,
 };
 use gantry_models::{ConnectorKind, MftEndpointConfig, TransferConnector};
@@ -409,20 +409,13 @@ impl Pull<'_> {
         let mut listed_names = Vec::new();
         let mut files = Vec::new();
         for file in wanted {
-            let target = if self.conn.delete_source_after_ingest {
-                claimed_file(&file)
-            } else {
-                Some(file.clone())
-            };
-            match target {
-                Some(target) => {
-                    listed_names.push(file.remote_key);
-                    files.push(target);
-                }
-                None => self
-                    .notes
-                    .push(note(&file.filename, "error", "file name is too long")),
-            }
+            let claim = self
+                .conn
+                .delete_source_after_ingest
+                .then(|| claimed_file(&file))
+                .flatten();
+            files.push(claim.unwrap_or_else(|| file.clone()));
+            listed_names.push(file.remote_key);
         }
         let renames: Vec<(&str, &str)> = listed_names
             .iter()
@@ -459,7 +452,11 @@ impl Pull<'_> {
                 continue;
             }
             if self.conn.delete_source_after_ingest {
-                staged.push(file.clone());
+                if file.remote_key == listed_names[idx] && !is_claimed(file) {
+                    self.left_at_source(file, "its name is too long to delete it safely")?;
+                } else {
+                    staged.push(file.clone());
+                }
             } else if recheck.is_some() {
                 // A later rewrite gets a different time, so this version is now certain.
                 self.mark_seen(file)?;

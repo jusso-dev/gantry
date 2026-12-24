@@ -55,7 +55,7 @@ pub use marking_detector::{
 pub use mft_connectors::{
     azure_blob_delete_object, azure_blob_get_object, azure_blob_list_objects, azure_blob_list_page,
     azure_blob_put_object, azure_blob_resolve_auth, build_azure_shared_key_auth,
-    build_s3_sigv4_headers, claimed_file, is_allowed_mft_secret_env, is_connector_due,
+    build_s3_sigv4_headers, claimed_file, is_allowed_mft_secret_env, is_claimed, is_connector_due,
     is_partial_upload_name, local_name_for_remote, remote_file_problem,
     resolve_azure_outbound_target, resolve_mft_secret, s3_delete_object, s3_get_object,
     s3_list_objects, s3_list_page, s3_put_object, sftp_delete_files, sftp_fetch_files,

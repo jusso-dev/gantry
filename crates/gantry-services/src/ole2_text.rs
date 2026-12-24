@@ -61,8 +61,15 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
             bytes: content,
         });
     }
-    let has = |name: &str| streams.iter().any(|s| s.path.contains(name));
-    if has(COMPRESSED_BODY) && !has(PLAIN_BODY) {
+    // A message can hold other messages, each in a folder of its own.
+    let bodies = |name: &'static str| {
+        streams.iter().filter_map(move |s| {
+            let (folder, stream) = s.path.rsplit_once(['/', '\\']).unwrap_or(("", &s.path));
+            stream.starts_with(name).then_some(folder)
+        })
+    };
+    let readable: Vec<&str> = bodies(PLAIN_BODY).collect();
+    if bodies(COMPRESSED_BODY).any(|folder| !readable.contains(&folder)) {
         return Err("the message text is only stored in a compressed form".to_string());
     }
     Ok(streams)
@@ -161,5 +168,16 @@ mod tests {
         assert!(read_ole2(&file(&[("/a", &[1; 100])]), 10).unwrap().is_err());
         let compressed = file(&[("/__substg1.0_10090102", b"LZFu")]);
         assert!(read_ole2(&compressed, 1 << 20).unwrap().is_err());
+
+        // The text of the outer message says nothing about the one inside it.
+        let mut nested = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        nested.create_storage("/inner").unwrap();
+        for name in ["/__substg1.0_1000001F", "/inner/__substg1.0_10090102"] {
+            let mut stream = nested.create_stream(name).unwrap();
+            stream.write_all(b"text").unwrap();
+        }
+        nested.flush().unwrap();
+        let nested = nested.into_inner().into_inner();
+        assert!(read_ole2(&nested, 1 << 20).unwrap().is_err());
     }
 }

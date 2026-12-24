@@ -1455,6 +1455,15 @@ mod tests {
         let first = db.record_diode_receive_sequence("low", 1).unwrap();
         assert!(first.accepted);
         assert!(first.outstanding_missing_sequences.is_empty());
+        // A long outage does not make it forget any.
+        for seq in 1..=4_100 {
+            db.defer_diode_receive_sequence("outage", seq).unwrap();
+        }
+        let newest = db.record_diode_receive_sequence("outage", 4_101).unwrap();
+        assert!(newest.accepted);
+        let last = db.record_diode_receive_sequence("outage", 4_100).unwrap();
+        assert!(last.accepted);
+
         // Deferring a used number must not open it again.
         db.defer_diode_receive_sequence("low", 1).unwrap();
         assert!(

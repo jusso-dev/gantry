@@ -29,6 +29,8 @@ const SERVICE_VERSION: &str = "0.1.0";
 const MAX_NESTING: usize = 5;
 const MAX_ZIP_ENTRIES: usize = 512;
 const MAX_ZIP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Most bytes unpacked from files inside one file, however deeply they are nested.
+const MAX_NESTED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ZIP_PASSTHROUGH_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ZIP_TOTAL_PASSTHROUGH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PDF_INPUT_BYTES: usize = 32 * 1024 * 1024;
@@ -1475,6 +1477,8 @@ struct FindingCollector {
     redacted: bool,
     truncated: bool,
     has_redact_finding: bool,
+    /// What is left of `MAX_NESTED_BYTES`.
+    unpack_budget: usize,
     // Keyed by (rule_id, location, masked_match) -> DlpFinding
     by_key: BTreeMap<(String, String, String), DlpFinding>,
     bucket_counts: BTreeMap<(String, String), usize>,
@@ -1488,9 +1492,19 @@ impl FindingCollector {
             redacted: false,
             truncated: false,
             has_redact_finding: false,
+            unpack_budget: MAX_NESTED_BYTES,
             by_key: BTreeMap::new(),
             bucket_counts: BTreeMap::new(),
         }
+    }
+
+    /// The most one nested container may still unpack to.
+    fn unpack_allowance(&self) -> usize {
+        self.unpack_budget.min(MAX_ZIP_TOTAL_BYTES)
+    }
+
+    fn spend(&mut self, bytes: usize) {
+        self.unpack_budget = self.unpack_budget.saturating_sub(bytes);
     }
 
     /// Record an inspection limit, malformed container, or unredactable sensitive artifact.
@@ -2996,8 +3010,14 @@ fn scan_nested_container(
 ) -> bool {
     let is_zip = is_zip_container(buf, "");
     let unpacked = (!is_zip)
-        .then(|| unpack_compressed(buf, name, MAX_ZIP_TOTAL_BYTES))
+        .then(|| unpack_compressed(buf, name, collector.unpack_allowance()))
         .flatten();
+    if let Some(ref unpacked) = unpacked {
+        // A failed attempt may have unpacked everything it was allowed to.
+        collector.spend(unpacked.as_ref().map_or(MAX_ZIP_TOTAL_BYTES, |files| {
+            files.iter().map(|(_, content)| content.len()).sum()
+        }));
+    }
     let is_email = !is_zip && unpacked.is_none() && is_email(buf, name);
     let is_ole2 = read_ole2(buf, 0).is_some();
     if !is_zip && unpacked.is_none() && !is_email && !is_ole2 {
@@ -3051,7 +3071,7 @@ fn scan_nested_container(
             "Nested ZIP entry count exceeds the DLP inspection cap",
         );
     }
-    let mut remaining = MAX_ZIP_TOTAL_BYTES;
+    let mut remaining = collector.unpack_allowance();
     for i in 0..archive.len().min(MAX_ZIP_ENTRIES) {
         let Ok(entry) = archive.by_index(i) else {
             incomplete(collector, "Nested ZIP entry could not be opened");
@@ -3074,6 +3094,7 @@ fn scan_nested_container(
             continue;
         }
         remaining -= content.len();
+        collector.spend(content.len());
         scan_zip_member_bytes(
             &format!("{name}/{entry_name}"),
             &content,
@@ -3095,7 +3116,7 @@ fn scan_ole2(
     custom_rules: &[CompiledCustomRule<'_>],
     collector: &mut FindingCollector,
 ) -> bool {
-    let Some(streams) = read_ole2(buf, MAX_ZIP_TOTAL_BYTES) else {
+    let Some(streams) = read_ole2(buf, collector.unpack_allowance()) else {
         return false;
     };
     let streams = match streams {
@@ -3110,6 +3131,7 @@ fn scan_ole2(
         }
     };
     for stream in streams {
+        collector.spend(stream.bytes.len());
         let path = format!("{name}{}", stream.path);
         let (spans, cap_hit) = scan_text_spans(&stream.text, "", policy, custom_rules);
         if cap_hit {
@@ -4290,6 +4312,22 @@ mod tests {
             let report = scan_bytes_dlp(&legacy_file(embedded), "", "a.doc", &policy);
             assert!(report.total_matches > 0, "{report:?}");
         }
+    }
+
+    #[test]
+    fn many_small_files_cannot_unpack_without_end() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        gz.write_all(&vec![0; MAX_ZIP_TOTAL_BYTES - 1]).unwrap();
+        let bomb = gz.finish().unwrap();
+        let names: Vec<String> = (0..200).map(|i| format!("{i}.gz")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (&n[..], &bomb[..])).collect();
+        let mut collector = FindingCollector::new("test");
+        let policy = DlpPolicy::preset_redact();
+        for (name, bytes) in &entries {
+            scan_nested_container(name, bytes, 1, &policy, &[], &mut collector);
+        }
+        assert_eq!(collector.unpack_budget, 0);
+        assert!(collector.truncated && collector.blocked);
     }
 
     #[test]

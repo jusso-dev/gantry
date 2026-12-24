@@ -73,8 +73,21 @@ pub fn displayed_text(source: &str) -> Option<String> {
     if source.trim_start().starts_with("{\\rtf") {
         return Some(rtf_text(source));
     }
-    let unescaped = without_unicode_escapes(source);
-    visible_html_text(unescaped.as_deref().unwrap_or(source)).or(unescaped)
+    // A web page shows `\u0050` as it stands, and a program reading JSON does not. The file does not
+    // say which it is for, so give both readings.
+    let shown = visible_html_text(source);
+    let Some(unescaped) = without_unicode_escapes(source) else {
+        return shown;
+    };
+    let shown_unescaped = visible_html_text(&unescaped);
+    let readings = [shown, Some(unescaped), shown_unescaped];
+    Some(
+        readings
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// Replace `\u0050` escapes, which JSON may use for any letter, with what they stand for. JSON can
@@ -537,6 +550,16 @@ mod tests {
             assert!(text.contains("PROTECTED"), "{source}: {text}");
         }
         assert_eq!(displayed_text(r#"{"a":"C:\\temp\n"}"#), None);
+        // Neither reading may hide what the other shows.
+        for source in [
+            r"<p>\u003cscript\u003ePRO<b>TECTED</b>\u003c/script\u003e</p>",
+            r#"{"a":"\u003cscript\u003e\u0050ROTECTED\u003c/script\u003e"}"#,
+        ] {
+            assert!(
+                displayed_text(source).unwrap().contains("PROTECTED"),
+                "{source}"
+            );
+        }
         for source in ["\\u", "\\u00", "\\u00é9", "\\ud83d", "\\", "\\\\u0050"] {
             let _ = displayed_text(source);
         }

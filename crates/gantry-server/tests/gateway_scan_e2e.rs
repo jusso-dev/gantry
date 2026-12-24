@@ -355,6 +355,14 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
             page("TLP:AMBER"),
         ),
         (
+            "form stored as a file",
+            "REQMOD",
+            "",
+            "PUT /report.csv HTTP/1.1\r\nHost: paste.example\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\r\n",
+            "note=Project%20Falcon".to_string(),
+        ),
+        (
             "outbound JSON with letters written as codes",
             "RESPMOD",
             "?outbound=true",
@@ -385,7 +393,7 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
         assert!(reply.starts_with("ICAP/1.0 204"), "{what}: {reply}");
     }
     let status = metrics.snapshot(true, None, String::new());
-    assert_eq!(status.upload_blocked_count, 6);
+    assert_eq!(status.upload_blocked_count, 7);
 
     // Requests that a web site's own pages send.
     let typed = |content_type: &str| {

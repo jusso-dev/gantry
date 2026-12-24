@@ -4776,10 +4776,8 @@ impl Datastore {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut missing: Vec<u64> = serde_json::from_str(&missing_json).unwrap_or_default();
-        if sequence_number > last_seq.max(0) as u64
-            && missing.len() < 4096
-            && !missing.contains(&sequence_number)
-        {
+        // Only a correctly signed bundle gets here, so the list needs no limit of its own.
+        if sequence_number > last_seq.max(0) as u64 && !missing.contains(&sequence_number) {
             missing.push(sequence_number);
             tx.execute(
                 "UPDATE diode_channels SET missing_json = ?1, updated_at = ?2 WHERE channel_id = ?3",

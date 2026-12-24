@@ -32,6 +32,7 @@ const ICAP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ICAP_HEADER_BYTES: usize = 64 * 1024;
 const ICAP_CHUNK_SIZE: usize = 64 * 1024;
+const REFUSED: &str = "Refusing to send";
 
 /// Parsed configuration for a single outbound ICAP AV endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,7 +464,7 @@ pub async fn scan_icap_av_endpoint(
     let (addr, all_private) = resolve_validated_icap_addr(ep).await?;
     if is_tlp_red(classification) && !all_private {
         bail!(
-            "Refusing to send TLP:RED submission to non-private ICAP AV endpoint '{}'",
+            "{REFUSED} TLP:RED submission to non-private ICAP AV endpoint '{}'",
             ep.raw_uri
         );
     }
@@ -826,14 +827,19 @@ impl GantryService for IcapMultiAvService {
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            if !fail_closed && infected.is_empty() && clean_count == 0 {
+            // Policy keeps the file from an appliance outside the private network however often it is
+            // scanned. Anything else may work later.
+            let refused = errors.iter().any(|(_, why)| why.starts_with(REFUSED));
+            if !refused && infected.is_empty() && clean_count == 0 && !fail_closed {
                 tracing::warn!(engines = %silent, "no ICAP antivirus appliance completed the scan");
                 bail!("no ICAP antivirus appliance completed the scan ({silent})");
             }
-            rb.add_temp_data(
-                crate::SCAN_INCOMPLETE_KEY,
-                serde_json::json!(format!("no verdict from {silent}")),
-            );
+            let key = if refused {
+                crate::SCAN_INCOMPLETE_KEY
+            } else {
+                crate::SCAN_UNAVAILABLE_KEY
+            };
+            rb.add_temp_data(key, serde_json::json!(format!("no verdict from {silent}")));
         }
 
         let infected_count = infected.len() as u32;

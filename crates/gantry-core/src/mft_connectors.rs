@@ -216,7 +216,8 @@ fn sanitize_leaf_filename(raw: &str) -> String {
         .next()
         .unwrap_or("object.bin")
         .trim();
-    let clean: String = leaf
+    const MAX_CHARS: usize = 128;
+    let mut clean: String = leaf
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
@@ -225,8 +226,14 @@ fn sanitize_leaf_filename(raw: &str) -> String {
                 '_'
             }
         })
-        .take(128)
         .collect();
+    if clean.len() > MAX_CHARS {
+        // The extension decides how the file is checked and opened, so shorten what comes before it.
+        let ext_at = clean.rfind('.').filter(|at| clean.len() - at <= 16);
+        let ext = ext_at.map_or(String::new(), |at| clean[at..].to_string());
+        clean.truncate(MAX_CHARS - ext.len());
+        clean.push_str(&ext);
+    }
     if clean.is_empty() || clean == "." || clean == ".." {
         "object.bin".to_string()
     } else {
@@ -1115,7 +1122,7 @@ const CLAIM_TAG_LEN: usize = 12;
 /// A file that already has such a name, left by an interrupted sweep, keeps it. Returns `None`
 /// when the new name would be too long.
 pub fn claimed_file(file: &RemoteMftObject) -> Option<RemoteMftObject> {
-    if original_name(&file.remote_key) != file.remote_key {
+    if is_claimed(file) {
         return Some(file.clone());
     }
     let tag = uuid::Uuid::new_v4().simple().to_string();
@@ -1128,6 +1135,11 @@ pub fn claimed_file(file: &RemoteMftObject) -> Option<RemoteMftObject> {
         remote_key,
         ..file.clone()
     })
+}
+
+/// Whether a file has the private name that [`claimed_file`] gives.
+pub fn is_claimed(file: &RemoteMftObject) -> bool {
+    original_name(&file.remote_key) != file.remote_key
 }
 
 /// The name a file had before [`claimed_file`] renamed it.
@@ -1999,6 +2011,15 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn long_names_are_shortened_without_losing_their_extension() {
+        let name = format!("{}.csv", "n".repeat(240));
+        let short = sanitize_leaf_filename(&name);
+        assert_eq!((short.len(), short.ends_with("n.csv")), (128, true));
+        assert_eq!(sanitize_leaf_filename(&"n".repeat(240)).len(), 128);
+        assert_eq!(sanitize_leaf_filename("a/b c.csv"), "b_c.csv");
+    }
 
     #[test]
     fn validates_mft_secret_env_namespace_and_schedule_due() {

@@ -73,6 +73,15 @@ pub struct EngineRun {
     pub detail: Option<String>,
 }
 
+/// What a scan covered, and why it does not cover everything if it does not.
+#[derive(Debug, Default)]
+pub(crate) struct ScanCoverage {
+    pub engines: Vec<EngineRun>,
+    pub incomplete_reasons: Vec<String>,
+    /// Something was missing for a reason that has nothing to do with the file.
+    pub outage: bool,
+}
+
 /// Which services take part in a release scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanScope {
@@ -140,10 +149,6 @@ impl ReleaseScan {
         } else {
             None
         };
-        let engine_unavailable = scan
-            .engines
-            .iter()
-            .any(|e| e.status == EngineRunStatus::Failed);
         Self {
             complete: scan.complete,
             score: scan.score,
@@ -152,7 +157,7 @@ impl ReleaseScan {
                 .iter()
                 .any(|h| KNOWN_MALWARE_HEURISTICS.contains(&h.as_str())),
             engines: scan.engines.clone(),
-            retryable: !scan.complete && engine_unavailable,
+            retryable: !scan.complete && scan.outage,
             hold_reason,
         }
     }
@@ -268,9 +273,12 @@ impl GantryEngine {
         submission: &Submission,
         results: &BTreeMap<String, AnalysisResult>,
         errors: &[AnalysisError],
-    ) -> CoreResult<(Vec<EngineRun>, Vec<String>)> {
+    ) -> CoreResult<ScanCoverage> {
         let Some(root) = submission.files.first() else {
-            return Ok((Vec::new(), vec!["no file was scanned".to_string()]));
+            return Ok(ScanCoverage {
+                incomplete_reasons: vec!["no file was scanned".to_string()],
+                ..Default::default()
+            });
         };
         let empty_file = root.size == 0;
         let on_root = |r: &&AnalysisResult| r.sha256.eq_ignore_ascii_case(&root.sha256);
@@ -306,12 +314,12 @@ impl GantryEngine {
                 .filter(|e| e.service_name == spec.name)
                 .partition(|e| e.error_type == ErrorType::MaxFilesReached);
             let failed = !faults.is_empty()
-                || result.is_some_and(|r| {
-                    r.sections
-                        .iter()
-                        .filter_map(|s| s.heuristic.as_ref())
-                        .any(|h| SCAN_FAILED_HEURISTICS.contains(&h.heur_id.as_str()))
-                });
+                || results
+                    .values()
+                    .filter(|r| r.service_name == spec.name)
+                    .flat_map(|r| &r.sections)
+                    .filter_map(|s| s.heuristic.as_ref())
+                    .any(|h| SCAN_FAILED_HEURISTICS.contains(&h.heur_id.as_str()));
 
             let (status, detail) = match availability {
                 _ if !spec.enabled => (EngineRunStatus::Disabled, None),
@@ -365,21 +373,24 @@ impl GantryEngine {
         if !antivirus_completed && !safelisted && !empty_file && reasons.is_empty() {
             reasons.insert("no malware engine is enabled".to_string());
         }
+        let mut outage = engines.iter().any(|e| e.status == EngineRunStatus::Failed);
         for err in errors {
             let is_engine = engines.iter().any(|e| e.name == err.service_name);
             if is_engine || NON_GATING_SERVICES.contains(&err.service_name.as_str()) {
                 continue;
             }
+            outage |= err.error_type == ErrorType::ServiceDown;
             reasons.insert(match err.error_type {
                 ErrorType::MaxDepthReached => "archive nesting exceeds the depth limit".to_string(),
                 // The extractor says what it could not unpack or pass on; nothing scanned that.
-                ErrorType::MaxFilesReached => err.message.clone(),
+                ErrorType::MaxFilesReached | ErrorType::ServiceDown => err.message.clone(),
                 _ => format!("{} could not finish inspecting the file", err.service_name),
             });
         }
-        Ok((
+        Ok(ScanCoverage {
             engines,
-            reasons.into_iter().take(MAX_REPORTED_REASONS).collect(),
-        ))
+            incomplete_reasons: reasons.into_iter().take(MAX_REPORTED_REASONS).collect(),
+            outage,
+        })
     }
 }

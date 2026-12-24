@@ -144,6 +144,9 @@ async fn pull_from_both(dir: &Path) {
         )
         .await;
 
+        // Too long to be renamed first, so it is ingested and left where it is.
+        let long = format!("{}.csv", "n".repeat(236));
+        std::fs::write(remote.join(&long), "id\n4\n").unwrap();
         // Left behind by a sweep that was interrupted after renaming the file.
         std::fs::write(remote.join("late.csv.0123456789ab.gantry-claim"), "id\n3\n").unwrap();
         // The sender replaces a file as soon as Gantry starts on it.
@@ -167,8 +170,9 @@ async fn pull_from_both(dir: &Path) {
             )
         };
         let report = run().await;
-        assert_eq!(report["processed"], 3, "{kind}: {report}");
-        assert_eq!(report["released"], 3, "{kind}: {report}");
+        assert_eq!(report["processed"], 4, "{kind}: {report}");
+        assert_eq!(report["released"], 4, "{kind}: {report}");
+        std::fs::remove_file(remote.join(&long)).unwrap();
         assert!(sender.join().unwrap(), "{kind}");
         assert_eq!(
             std::fs::read_to_string(remote.join("-dash.csv")).unwrap(),

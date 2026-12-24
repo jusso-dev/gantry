@@ -758,7 +758,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     // that runs or opens as a page, as in `PUT /run.bat`, is a file.
     let stored_as_unsafe_file = names.names_file
         && !file_name::engine_suits_name("text-check", "text/plain", &names.filename);
-    let request_text = if is_respmod || stored_as_unsafe_file {
+    let request_text = if is_respmod {
         None
     } else {
         target_hdr_bytes
@@ -766,7 +766,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
             .and_then(|ct| RequestText::parse(&ct, &body))
     };
     let inspected = match request_text {
-        Some(text) => {
+        Some(text) if !stored_as_unsafe_file => {
             inspect_text(
                 engine,
                 metrics,
@@ -778,19 +778,46 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
             )
             .await
         }
-        None => {
-            inspect_object(
-                engine,
-                metrics,
-                &policy,
-                policy_source,
-                &body,
-                file_type_arg,
-                &filename,
-                cdr_sandbox,
-                upload.as_ref(),
-            )
-            .await
+        text => {
+            // The file checks see the body as it was sent, so check what it decodes to as well.
+            let refusal = match (&upload, &text) {
+                (Some(rules), Some(text)) => {
+                    rules
+                        .violation(engine, metrics, &filename, text.text.as_bytes())
+                        .await
+                }
+                _ => Ok(None),
+            };
+            match refusal {
+                Ok(Some(reason)) => Ok(Inspected {
+                    report: build_icap_disallowed_report(
+                        &policy.name,
+                        policy_source,
+                        &filename,
+                        &body,
+                        9016,
+                        "ICAP-UPLOAD-POLICY",
+                        reason,
+                    ),
+                    output: None,
+                    engines: String::new(),
+                }),
+                Ok(None) => {
+                    inspect_object(
+                        engine,
+                        metrics,
+                        &policy,
+                        policy_source,
+                        &body,
+                        file_type_arg,
+                        &filename,
+                        cdr_sandbox,
+                        upload.as_ref(),
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            }
         }
     };
 

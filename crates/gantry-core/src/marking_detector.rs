@@ -33,6 +33,8 @@ const MAX_EXTRACTED_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PLAIN_TEXT_BYTES: usize = 32 * 1024 * 1024;
 /// Page drawing instructions, which are mostly not text.
 const MAX_PDF_CONTENT_BYTES: usize = 256 * 1024 * 1024;
+/// Most bytes unpacked from one file, however its archives are nested.
+const MAX_UNPACKED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CONTAINER_ENTRIES: usize = 512;
 const MAX_ZIP_RECURSION_DEPTH: usize = 3;
 
@@ -166,6 +168,7 @@ fn inspect(
     let mut segments: Vec<ExtractedSegment> = Vec::new();
     let mut mip_raw_props: Vec<(String, String, String)> = Vec::new();
     let mut inspection_warnings: Vec<String> = Vec::new();
+    let mut unpack_budget = MAX_UNPACKED_BYTES;
 
     push_name("filename", filename, &mut segments);
 
@@ -178,6 +181,7 @@ fn inspect(
             &mut segments,
             &mut mip_raw_props,
             &mut inspection_warnings,
+            &mut unpack_budget,
         );
     } else {
         report.format_inspected = "eml".to_string();
@@ -188,6 +192,7 @@ fn inspect(
             &mut segments,
             &mut mip_raw_props,
             &mut inspection_warnings,
+            &mut unpack_budget,
         );
     }
 
@@ -438,6 +443,7 @@ fn holds_a_file(bytes: &[u8]) -> bool {
         || looks_like_eml(bytes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_any_file(
     bytes: &[u8],
     filename: &str,
@@ -446,6 +452,7 @@ fn extract_any_file(
     segments: &mut Vec<ExtractedSegment>,
     mip_raw_props: &mut Vec<(String, String, String)>,
     warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
 ) {
     let lower_name = filename.to_ascii_lowercase();
     if bytes.starts_with(b"%PDF-") {
@@ -462,8 +469,9 @@ fn extract_any_file(
             segments,
             mip_raw_props,
             warnings,
+            unpack_budget,
         );
-    } else if let Some(streams) = read_ole2(bytes, MAX_PLAIN_TEXT_BYTES) {
+    } else if let Some(streams) = read_ole2(bytes, MAX_PLAIN_TEXT_BYTES.min(*unpack_budget)) {
         if depth == 0 {
             *format_out = "legacy-office".to_string();
         }
@@ -477,6 +485,7 @@ fn extract_any_file(
             }
         };
         for stream in streams {
+            *unpack_budget = unpack_budget.saturating_sub(stream.bytes.len());
             // Attachments and embedded documents are whole files in a stream of their own.
             if depth < MAX_ZIP_RECURSION_DEPTH && holds_a_file(&stream.bytes) {
                 extract_any_file(
@@ -487,6 +496,7 @@ fn extract_any_file(
                     segments,
                     mip_raw_props,
                     warnings,
+                    unpack_budget,
                 );
             }
             if !stream.text.is_empty() {
@@ -496,7 +506,9 @@ fn extract_any_file(
                 });
             }
         }
-    } else if let Some(unpacked) = unpack_compressed(bytes, filename, MAX_PLAIN_TEXT_BYTES) {
+    } else if let Some(unpacked) =
+        unpack_compressed(bytes, filename, MAX_PLAIN_TEXT_BYTES.min(*unpack_budget))
+    {
         if depth == 0 {
             *format_out = "archive".to_string();
         }
@@ -509,12 +521,17 @@ fn extract_any_file(
         let files = match unpacked {
             Ok(files) => files,
             Err(reason) => {
+                // It may have been unpacked up to the limit before it failed.
+                *unpack_budget = unpack_budget.saturating_sub(MAX_PLAIN_TEXT_BYTES);
                 warnings.push(format!(
                     "'{filename}' could not be opened for marking inspection: {reason}"
                 ));
                 return;
             }
         };
+        for (_, content) in &files {
+            *unpack_budget = unpack_budget.saturating_sub(content.len());
+        }
         for (name, content) in files {
             push_name("zip:entry-name", &name, segments);
             extract_any_file(
@@ -525,6 +542,7 @@ fn extract_any_file(
                 segments,
                 mip_raw_props,
                 warnings,
+                unpack_budget,
             );
         }
     } else if lower_name.ends_with(".eml") || looks_like_eml(bytes) {
@@ -538,6 +556,7 @@ fn extract_any_file(
             segments,
             mip_raw_props,
             warnings,
+            unpack_budget,
         );
     } else {
         if depth == 0 {
@@ -684,6 +703,7 @@ fn extract_eml_segments(
     segments: &mut Vec<ExtractedSegment>,
     mip_raw_props: &mut Vec<(String, String, String)>,
     warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
 ) {
     let cap = bytes.len().min(MAX_PLAIN_TEXT_BYTES);
     let raw = String::from_utf8_lossy(&bytes[..cap]);
@@ -784,6 +804,7 @@ fn extract_eml_segments(
                     segments,
                     mip_raw_props,
                     warnings,
+                    unpack_budget,
                 );
             }
             // Enclosed parts are reached through the forwarded message that holds them.
@@ -1005,6 +1026,7 @@ fn extract_pdf_text_operators(stream_text: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_zip_or_office_container(
     bytes: &[u8],
     filename: &str,
@@ -1013,6 +1035,7 @@ fn extract_zip_or_office_container(
     segments: &mut Vec<ExtractedSegment>,
     mip_props: &mut Vec<(String, String, String)>,
     warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
 ) {
     let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
         warnings.push(format!(
@@ -1145,7 +1168,7 @@ fn extract_zip_or_office_container(
             if name.ends_with('/') {
                 continue;
             }
-            if total_read >= MAX_PLAIN_TEXT_BYTES {
+            if total_read >= MAX_PLAIN_TEXT_BYTES || *unpack_budget == 0 {
                 warnings.push(format!(
                     "Archive '{filename}' exceeded total extraction budget; held for review"
                 ));
@@ -1157,12 +1180,15 @@ fn extract_zip_or_office_container(
                 ));
                 continue;
             };
-            let remaining = MAX_PLAIN_TEXT_BYTES.saturating_sub(total_read);
+            let remaining = MAX_PLAIN_TEXT_BYTES
+                .saturating_sub(total_read)
+                .min(*unpack_budget);
             let mut buf = Vec::new();
             let read = (&mut entry)
                 .take(remaining as u64 + 1)
                 .read_to_end(&mut buf);
             total_read += buf.len();
+            *unpack_budget = unpack_budget.saturating_sub(buf.len());
             if read.is_err() || buf.len() > remaining {
                 warnings.push(format!(
                     "Archive entry '{name}' in '{filename}' could not be read to the end; held for review"
@@ -1177,6 +1203,7 @@ fn extract_zip_or_office_container(
                 segments,
                 mip_props,
                 warnings,
+                unpack_budget,
             );
         }
     }

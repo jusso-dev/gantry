@@ -203,6 +203,48 @@ async fn antivirus_outage_is_a_failed_scan_in_both_modes() {
     }
 }
 
+/// Answers nothing on the files inside an archive, in the mode that reports this as a result.
+#[tokio::test]
+async fn an_outage_on_a_file_inside_an_archive_is_worth_retrying() {
+    use gantry_services::{GantryService, ServiceOutput, ServiceRequest};
+
+    struct FailsOnMembers(ClamAvService);
+    #[async_trait::async_trait]
+    impl GantryService for FailsOnMembers {
+        fn spec(&self) -> gantry_models::ServiceSpec {
+            self.0.spec()
+        }
+        fn scan_engine(
+            &self,
+            classification: &str,
+            settings: &std::collections::BTreeMap<String, serde_json::Value>,
+        ) -> Option<gantry_services::ScanEngineAvailability> {
+            self.0.scan_engine(classification, settings)
+        }
+        async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
+            if req.depth == 0 {
+                return Ok(ServiceOutput::default());
+            }
+            self.0.execute(req).await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_engine(dir.path());
+    let clam = ClamAvService::with_addr_fail_closed("127.0.0.1:1", true);
+    engine
+        .registry()
+        .register_native(Arc::new(FailsOnMembers(clam)));
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("a.txt", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"figures").unwrap();
+    let zip = zip.finish().unwrap().into_inner();
+    let down = scan(&engine, "a.zip", &zip, "TLP:CLEAR").await;
+    assert_eq!(status_of(&down, "ClamAV"), EngineRunStatus::Failed);
+    assert!(down.retryable && down.hold_reason.is_some(), "{down:?}");
+}
+
 /// Everything here once let a file through with part of the checking left out.
 #[tokio::test]
 async fn a_check_that_did_not_happen_holds_the_file() {

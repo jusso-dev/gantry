@@ -166,7 +166,17 @@ fn ends_as_number(cell: &str) -> bool {
     let Some(rest) = cell.strip_prefix(['+', '-']) else {
         return false;
     };
-    let rest = rest.trim_start_matches(number);
+    let mut rest = rest.trim_start_matches(number);
+    if let Some(fraction) = rest.strip_prefix('.') {
+        rest = fraction.trim_start_matches(number);
+    }
+    // `1.5e-3`, in text that is already in lower case.
+    if let Some(exponent) = rest.strip_prefix('e') {
+        let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        if digits.starts_with(|c: char| c.is_ascii_digit()) {
+            rest = digits.trim_start_matches(number);
+        }
+    }
     let Some(after) = rest.strip_prefix(',') else {
         return rest.starts_with(';');
     };

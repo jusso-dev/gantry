@@ -28,6 +28,10 @@ use gantry_models::Signature;
 /// it as an error, so the scan is reported as incomplete rather than clean.
 pub const SCAN_INCOMPLETE_KEY: &str = "scan_incomplete";
 
+/// The same, for a reason that has nothing to do with the file, such as an appliance that did not
+/// answer. Scanning the file again later may succeed.
+pub const SCAN_UNAVAILABLE_KEY: &str = "scan_unavailable";
+
 pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
     apply_image_watermark, apply_pdf_watermark, decode_encoded_words, disarm_bytes,

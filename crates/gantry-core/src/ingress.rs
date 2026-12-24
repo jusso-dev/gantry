@@ -110,6 +110,10 @@ pub struct StrelkaScanSummary {
     pub engines: Vec<EngineRun>,
     #[serde(default)]
     pub incomplete_reasons: Vec<String>,
+    /// The scan is incomplete for a reason that has nothing to do with the file, so trying again
+    /// later may succeed.
+    #[serde(skip)]
+    pub outage: bool,
     /// The file scored as malicious on findings the caller is not cleared to see.
     #[serde(skip)]
     pub withheld_detection: bool,
@@ -450,8 +454,7 @@ impl GantryEngine {
         let verdict = Verdict::from_score(score);
         let malicious = score >= alert_threshold;
         let withheld_detection = !malicious && completed.max_score >= alert_threshold;
-        let (engines, incomplete_reasons) =
-            self.assess_scan_coverage(&completed, &results_map, &errors)?;
+        let coverage = self.assess_scan_coverage(&completed, &results_map, &errors)?;
 
         let tags: BTreeMap<String, Vec<String>> = tags_sets
             .into_iter()
@@ -476,9 +479,10 @@ impl GantryEngine {
                 attack_ids: attack_ids_set.into_iter().collect(),
                 tags,
                 extracted_count,
-                complete: incomplete_reasons.is_empty(),
-                engines,
-                incomplete_reasons,
+                complete: coverage.incomplete_reasons.is_empty(),
+                engines: coverage.engines,
+                incomplete_reasons: coverage.incomplete_reasons,
+                outage: coverage.outage,
                 withheld_detection,
                 failed_services: failed_set.into_iter().collect(),
             },
