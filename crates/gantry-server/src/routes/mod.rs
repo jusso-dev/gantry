@@ -439,3 +439,31 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v4/ws/submission/{sid}", get(ws::ws_submission))
         .route("/api/v4/ws/events", get(ws::ws_events))
 }
+
+/// The longest password that is tried on a file.
+const MAX_FILE_PASSWORD_BYTES: usize = 256;
+
+/// A password that somebody sent for the file they are uploading, or `None` if it is blank. One that
+/// cannot be used is refused, because the file would otherwise be reported as if there was none.
+pub(crate) fn file_password(raw: &str) -> crate::error::ApiResult<Option<String>> {
+    let password = raw.trim();
+    if password.len() > MAX_FILE_PASSWORD_BYTES {
+        return Err(crate::error::ApiError::BadRequest(format!(
+            "The file password is longer than {MAX_FILE_PASSWORD_BYTES} bytes"
+        )));
+    }
+    Ok((!password.is_empty()).then(|| password.to_string()))
+}
+
+/// The password in the `X-File-Password` header, which may hold any letters in UTF-8.
+pub(crate) fn file_password_header(
+    headers: &axum::http::HeaderMap,
+) -> crate::error::ApiResult<Option<String>> {
+    let Some(value) = headers.get("x-file-password") else {
+        return Ok(None);
+    };
+    let password = std::str::from_utf8(value.as_bytes()).map_err(|_| {
+        crate::error::ApiError::BadRequest("The X-File-Password header is not UTF-8".to_string())
+    })?;
+    file_password(password)
+}

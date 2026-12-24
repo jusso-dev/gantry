@@ -1477,14 +1477,7 @@ pub async fn submit_transfer(
     let mut retention_days = query.retention_days;
     let mut retention_purpose = non_empty(query.retention_purpose);
     let mut run_scan = query.run_scan;
-    let hdr_password = req
-        .headers()
-        .get("x-file-password")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let mut file_password = hdr_password;
+    let mut file_password = super::file_password_header(req.headers())?;
 
     let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
         let mut multipart = Multipart::from_request(req, &state).await.map_err(|e| {
@@ -1554,7 +1547,7 @@ pub async fn submit_transfer(
                         run_scan = parse_bool_str(trimmed);
                     }
                     "password" | "file_password" if file_password.is_none() => {
-                        file_password = Some(trimmed.to_string());
+                        file_password = super::file_password(trimmed)?;
                     }
                     _ => {}
                 }
@@ -1615,7 +1608,7 @@ pub async fn submit_transfer(
             run_scan = body.run_scan;
         }
         if file_password.is_none() {
-            file_password = non_empty(body.password);
+            file_password = super::file_password(body.password.as_deref().unwrap_or_default())?;
         }
         decode_json_bytes(body.content, body.content_base64, "transfer")?
     } else {

@@ -729,13 +729,7 @@ pub async fn protect(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let mut file_password = req
-        .headers()
-        .get("x-file-password")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 256)
-        .map(str::to_string);
+    let mut file_password = super::file_password_header(req.headers())?;
 
     let mut policy_name = non_empty(query.policy);
     let mut format = non_empty(query.format);
@@ -776,10 +770,8 @@ pub async fn protect(
                     }
                     "format" if format.is_none() => format = Some(trimmed.to_string()),
                     "name" if filename.is_none() => filename = Some(trimmed.to_string()),
-                    "password" | "file_password"
-                        if file_password.is_none() && trimmed.len() <= 256 =>
-                    {
-                        file_password = Some(trimmed.to_string());
+                    "password" | "file_password" if file_password.is_none() => {
+                        file_password = super::file_password(trimmed)?;
                     }
                     _ => {}
                 }

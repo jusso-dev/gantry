@@ -1325,7 +1325,7 @@ The sanitised bytes themselves are never serialised.
 | Name | Required | Notes |
 |---|---|---|
 | `Content-Type` | yes | A value starting with `multipart/form-data` selects multipart mode. Anything else is parsed as JSON, and axum's `Json` extractor requires `application/json`. |
-| `X-File-Password` | no | Trimmed. Ignored if empty or longer than 256 bytes. Takes precedence over the multipart `password`/`file_password` part. Kept in memory only (`#[serde(skip)]`) and merged into the services' `passwords` temporary data. At most 8 distinct passwords are used. |
+| `X-File-Password` | no | Trimmed. Ignored if empty. UTF-8, at most 256 bytes; anything else is refused with 400. Takes precedence over the multipart `password`/`file_password` part. Kept in memory only (`#[serde(skip)]`) and merged into the services' `passwords` temporary data. At most 8 distinct passwords are used. |
 
 **Request body: multipart**
 
@@ -1333,7 +1333,7 @@ The sanitised bytes themselves are never serialised.
 |---|---|---|---|---|
 | `bin`, `file`, or any part with a filename | file | at least one | up to 64 file parts | The part's filename is used. If it is blank, the name becomes `upload-<n>.bin`. Each part becomes one root file of the single submission. |
 | `json` or `params` | JSON text (SubmissionParamsPatch) | no | 64 KiB | Blank text is ignored. If several are sent, the last one wins. |
-| `password` or `file_password` | text | no | 512-byte part; value ≤ 256 bytes once trimmed | Read only when `X-File-Password` is absent. |
+| `password` or `file_password` | text | no | 512-byte part; value ≤ 256 bytes once trimmed, or 400 | Read only when `X-File-Password` is absent. |
 | any other part without a filename | — | — | — | Ignored. |
 
 **Request body: JSON**
@@ -3904,7 +3904,7 @@ Sources: `crates/gantry-server/src/routes/{cdr,gatekeeper,tip}.rs`, with models 
 |---|---|
 | `X-Filename` / `X-File-Name` | Filename, used when `?name=` is absent |
 | `X-Gantry-Policy-Json` | Dynamic policy: raw JSON starting with `{`, or base64 of that JSON. Takes precedence over the multipart `policy_json` part. |
-| `X-File-Password` | Candidate decryption password. Must be at most 256 chars; longer values are silently ignored. Used only in memory and never serialised. |
+| `X-File-Password` | Candidate decryption password. UTF-8, at most 256 bytes; anything else is refused with 400. Used only in memory and never serialised. |
 
 **Filename resolution:** `?name=`, then `X-Filename` / `X-File-Name`, then multipart `name`, then the multipart part's filename, then `upload.bin`.
 
