@@ -20,7 +20,7 @@ use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
 use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, pdf_shown_text, read_ole2,
-    unpack_compressed, without_invisible_characters, MimePartKind,
+    rtf_objects, unpack_compressed, without_invisible_characters, MimePartKind,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -443,6 +443,35 @@ fn holds_a_file(bytes: &[u8]) -> bool {
         || looks_like_eml(bytes)
 }
 
+/// Read a file found inside another one, which is `depth` levels down itself.
+fn extract_inner_file(
+    bytes: &[u8],
+    name: &str,
+    depth: usize,
+    segments: &mut Vec<ExtractedSegment>,
+    mip_raw_props: &mut Vec<(String, String, String)>,
+    warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
+) {
+    push_name("embedded:name", name, segments);
+    if depth >= MAX_ZIP_RECURSION_DEPTH {
+        warnings.push(format!(
+            "Embedded file '{name}' exceeded maximum inspection recursion depth ({MAX_ZIP_RECURSION_DEPTH})"
+        ));
+        return;
+    }
+    extract_any_file(
+        bytes,
+        name,
+        depth + 1,
+        &mut String::new(),
+        segments,
+        mip_raw_props,
+        warnings,
+        unpack_budget,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_any_file(
     bytes: &[u8],
@@ -455,6 +484,27 @@ fn extract_any_file(
     unpack_budget: &mut usize,
 ) {
     let lower_name = filename.to_ascii_lowercase();
+    // The rest of an RTF document is read as text below.
+    match rtf_objects(bytes) {
+        Some(Ok(files)) => {
+            for file in files {
+                *unpack_budget = unpack_budget.saturating_sub(file.bytes.len());
+                extract_inner_file(
+                    &file.bytes,
+                    &file.name,
+                    depth,
+                    segments,
+                    mip_raw_props,
+                    warnings,
+                    unpack_budget,
+                );
+            }
+        }
+        Some(Err(reason)) => warnings.push(format!(
+            "'{filename}' could not be read for marking inspection: {reason}"
+        )),
+        None => {}
+    }
     if bytes.starts_with(b"%PDF-") {
         if depth == 0 {
             *format_out = "pdf".to_string();
@@ -487,12 +537,11 @@ fn extract_any_file(
         for stream in streams {
             *unpack_budget = unpack_budget.saturating_sub(stream.bytes.len());
             // Attachments and embedded documents are whole files in a stream of their own.
-            if depth < MAX_ZIP_RECURSION_DEPTH && holds_a_file(&stream.bytes) {
-                extract_any_file(
+            if stream.embedded.is_some() || holds_a_file(&stream.bytes) {
+                extract_inner_file(
                     &stream.bytes,
-                    &stream.path,
-                    depth + 1,
-                    &mut String::new(),
+                    stream.embedded.as_ref().unwrap_or(&stream.path),
+                    depth,
                     segments,
                     mip_raw_props,
                     warnings,
@@ -600,6 +649,40 @@ fn is_ooxml_formatting_part(lower: &str) -> bool {
                 | "presprops.xml"
                 | "viewprops.xml"
         )
+}
+
+/// Parts of an Office or OpenDocument file that hold settings and never the reader's text. The
+/// `customXml` folder can list every classification a site uses, as choices and not as a marking.
+fn is_office_housekeeping(lower: &str) -> bool {
+    let leaf = lower.rsplit('/').next().unwrap_or(lower);
+    let is_xml = leaf.ends_with(".xml") || leaf.ends_with(".vml");
+    leaf.is_empty()
+        || leaf.ends_with(".rels")
+        || matches!(
+            leaf,
+            "[content_types].xml" | "mimetype" | "manifest.rdf" | "layout-cache" | "settings.xml"
+        )
+        || ((leaf.ends_with(".odttf") || leaf.ends_with(".fntdata")) && lower.contains("/fonts/"))
+        || (is_xml
+            && [
+                "word/",
+                "xl/",
+                "ppt/",
+                "docprops/",
+                "customxml/",
+                "meta-inf/",
+                "configurations2/",
+            ]
+            .iter()
+            .any(|folder| lower.starts_with(folder)))
+}
+
+fn is_picture_or_sound(bytes: &[u8]) -> bool {
+    gantry_identify::identify_binary(bytes).is_some_and(|found| {
+        ["image/", "audio/", "video/"]
+            .iter()
+            .any(|kind| found.file_type.starts_with(kind))
+    })
 }
 
 fn decode_text_utf8_or_utf16(bytes: &[u8]) -> String {
@@ -1111,8 +1194,10 @@ fn extract_zip_or_office_container(
                 break;
             }
             let lower = name.to_ascii_lowercase();
+            let leaf = lower.rsplit('/').next().unwrap_or(&lower);
             let interesting = if is_odf {
-                matches!(lower.as_str(), "meta.xml" | "styles.xml" | "content.xml")
+                // Embedded charts and tables are documents in a folder of their own.
+                matches!(leaf, "meta.xml" | "styles.xml" | "content.xml")
             } else {
                 lower == "docprops/core.xml"
                     || lower == "docprops/custom.xml"
@@ -1124,7 +1209,7 @@ fn extract_zip_or_office_container(
                         && lower.ends_with(".xml")
                         && !is_ooxml_formatting_part(&lower))
             };
-            if !interesting {
+            if !interesting && is_office_housekeeping(&lower) {
                 continue;
             }
 
@@ -1134,6 +1219,32 @@ fn extract_zip_or_office_container(
                 ));
                 continue;
             };
+            if !interesting {
+                // An embedded file, or one that has no place in a document at all.
+                let remaining = MAX_PLAIN_TEXT_BYTES.min(*unpack_budget);
+                let mut buf = Vec::new();
+                let read = (&mut entry)
+                    .take(remaining as u64 + 1)
+                    .read_to_end(&mut buf);
+                *unpack_budget = unpack_budget.saturating_sub(buf.len());
+                if read.is_err() || buf.len() > remaining {
+                    warnings.push(format!(
+                        "'{name}' in '{filename}' could not be read to the end; held for review"
+                    ));
+                }
+                if !is_picture_or_sound(&buf) {
+                    extract_inner_file(
+                        &buf,
+                        &name,
+                        depth,
+                        segments,
+                        mip_props,
+                        warnings,
+                        unpack_budget,
+                    );
+                }
+                continue;
+            }
             let remaining = MAX_EXTRACTED_TEXT_BYTES.saturating_sub(total_read);
             let mut buf = Vec::new();
             let _ = (&mut entry).take(remaining as u64).read_to_end(&mut buf);

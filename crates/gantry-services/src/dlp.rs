@@ -13,6 +13,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::cdr::{extract_mime_parts, MimePartKind};
+use crate::embedded::rtf_objects;
 use crate::extract::unpack_compressed;
 use crate::ole2_text::read_ole2;
 use crate::pdf_text::pdf_shown_text;
@@ -3145,7 +3146,8 @@ fn scan_ole2(
         // Attachments and embedded documents are whole files in a stream of their own. The rest are
         // parts of this document, whose text was scanned above.
         let kind = identify_bytes_with_name(&stream.bytes, None).file_type;
-        let scan = if kind.starts_with("document/") || kind == "code/html" {
+        let is_file = kind.starts_with("document/") || kind == "code/html";
+        let scan = if is_file || stream.embedded.is_some() {
             scan_zip_member_bytes
         } else {
             scan_nested_container
@@ -3160,6 +3162,41 @@ fn scan_ole2(
         );
     }
     true
+}
+
+/// Scan the files embedded in an RTF document. Does nothing for any other file.
+fn scan_rtf_objects(
+    name: &str,
+    buf: &[u8],
+    nesting: usize,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) {
+    let files = match rtf_objects(buf) {
+        None => return,
+        Some(Ok(files)) if files.is_empty() || nesting < MAX_NESTING => files,
+        Some(Ok(_)) => {
+            let reason = "Nesting exceeds the DLP inspection depth";
+            return collector.record_inspection_failure(name, reason, policy.is_enforcing());
+        }
+        Some(Err(reason)) => {
+            let reason = format!("RTF not inspected: {reason}");
+            return collector.record_inspection_failure(name, &reason, policy.is_enforcing());
+        }
+    };
+    for file in files {
+        collector.spend(file.bytes.len());
+        let path = format!("{name}/{}", file.name);
+        scan_zip_member_bytes(
+            &path,
+            &file.bytes,
+            nesting + 1,
+            policy,
+            custom_rules,
+            collector,
+        );
+    }
 }
 
 /// True for compressed files other than ZIP, and for legacy Office and Outlook files, which keep
@@ -3283,6 +3320,7 @@ fn scan_zip_member_bytes(
 ) -> bool {
     let lower = name.to_ascii_lowercase();
     let prev_redact = collector.has_redact_finding;
+    scan_rtf_objects(name, buf, nesting, policy, custom_rules, collector);
     if scan_nested_container(name, buf, nesting, policy, custom_rules, collector) {
         return !prev_redact && collector.has_redact_finding;
     }
@@ -3498,6 +3536,9 @@ pub fn scan_bytes_dlp(
         scan_nested_container(filename, bytes, 0, policy, &custom_rules, &mut collector);
         return collector.into_report();
     }
+
+    // RTF is text as well, apart from the files embedded in it.
+    scan_rtf_objects(filename, bytes, 0, policy, &custom_rules, &mut collector);
 
     // Emails are text, so step 3 reads them too, but it cannot see inside encoded parts.
     if is_email(bytes, filename) {
@@ -3872,6 +3913,19 @@ pub fn redact_bytes_dlp(
         }
         let blocked = collector.blocked;
         return (collector.into_report(), (!blocked).then(|| bytes.to_vec()));
+    }
+
+    // RTF is text as well, but nothing can be redacted inside the files embedded in it.
+    scan_rtf_objects(filename, bytes, 0, policy, &custom_rules, &mut collector);
+    if collector.has_redact_finding {
+        collector.record_inspection_failure(
+            filename,
+            "Sensitive content in an embedded file cannot be redacted; failing closed",
+            true,
+        );
+    }
+    if collector.blocked {
+        return (collector.into_report(), None);
     }
 
     // Emails are text, so step 3 redacts them too, but it cannot reach inside encoded parts.

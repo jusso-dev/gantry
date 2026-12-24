@@ -11,6 +11,9 @@ use lopdf::{Dictionary, Document, Encoding, Object};
 /// Glyphs that cannot be read before the text as a whole counts as unread. Bullets and other
 /// symbols often come from fonts that do not say what they are.
 const MAX_UNREAD_GLYPHS: usize = 16;
+/// Different unread glyphs side by side that must be a word, such as a heading in a font of its own.
+/// The shortest caveats have this many letters. A row of stars or boxes repeats one or two.
+const MIN_UNREAD_WORD: usize = 3;
 
 /// Text drawn by one part of a document. A word may be drawn whole, or one letter at a time with
 /// a move between each, so it is given both ways.
@@ -39,6 +42,7 @@ pub fn pdf_shown_text(doc: &Document, max_bytes: usize) -> PdfText {
         budget: max_bytes,
         glyphs: 0,
         unread_glyphs: 0,
+        unread_word: Vec::new(),
         incomplete: doc.is_encrypted(),
         no_fonts: !doc.objects.values().any(declares_font),
     };
@@ -102,6 +106,8 @@ struct Reader<'a> {
     budget: usize,
     glyphs: usize,
     unread_glyphs: usize,
+    /// The different glyphs in the unread word being drawn.
+    unread_word: Vec<Vec<u8>>,
     incomplete: bool,
     /// The file declares no font at all, so a viewer can only show its text as plain letters.
     no_fonts: bool,
@@ -177,6 +183,7 @@ impl<'a> Reader<'a> {
                 }
                 // The page itself moved, by an amount that is not tracked.
                 "cm" | "Do" => {
+                    self.unread_word.clear();
                     out.joined.push('\n');
                     pen.moved = true;
                 }
@@ -185,7 +192,9 @@ impl<'a> Reader<'a> {
                         pen.line.1 -= pen.size * pen.scale;
                         pen.moved = true;
                     }
-                    pen.start_text(out);
+                    if pen.start_text(out) {
+                        self.unread_word.clear();
+                    }
                     self.show(&operation.operands, font, &mut pen, out);
                 }
                 _ => {}
@@ -193,6 +202,7 @@ impl<'a> Reader<'a> {
         }
         out.split.push('\n');
         out.joined.push('\n');
+        self.unread_word.clear();
     }
 
     fn show(
@@ -218,6 +228,7 @@ impl<'a> Reader<'a> {
                             }
                             // Thousandths of the font size. Kerning is far smaller than this.
                             other if other.as_float().is_ok_and(|gap| gap < -250.0) => {
+                                self.unread_word.clear();
                                 out.joined.push(' ');
                             }
                             _ => {}
@@ -238,6 +249,7 @@ impl<'a> Reader<'a> {
         };
         self.glyphs += glyphs;
         if self.no_fonts {
+            self.unread_word.clear();
             return codes.iter().map(|&code| char::from(code)).collect();
         }
         let doc = self.doc;
@@ -258,17 +270,31 @@ impl<'a> Reader<'a> {
                 })
                 .as_ref()
         });
-        let Some(text) = encoding.and_then(|e| Document::decode_text(e, codes).ok()) else {
-            self.unread_glyphs += glyphs;
-            return String::from_utf8_lossy(codes).into_owned();
-        };
-        let read = text
-            .chars()
-            .filter(|&c| c != char::REPLACEMENT_CHARACTER && !matches!(c, '\u{E000}'..='\u{F8FF}'))
-            .count();
+        let decode = |codes: &[u8]| encoding.and_then(|e| Document::decode_text(e, codes).ok());
+        let text = decode(codes);
+        let read = text.as_deref().map_or(0, readable_letters);
         self.unread_glyphs += glyphs.saturating_sub(read);
-        text
+        if read >= glyphs {
+            self.unread_word.clear();
+        } else {
+            for glyph in codes.chunks(if two_byte { 2 } else { 1 }) {
+                if decode(glyph).is_some_and(|text| readable_letters(&text) > 0) {
+                    self.unread_word.clear();
+                } else if !self.unread_word.iter().any(|seen| seen == glyph) {
+                    self.unread_word.push(glyph.to_vec());
+                    self.incomplete |= self.unread_word.len() >= MIN_UNREAD_WORD;
+                }
+            }
+        }
+        text.unwrap_or_else(|| String::from_utf8_lossy(codes).into_owned())
     }
+}
+
+/// Characters other than those that stand for "unknown" or that each font defines for itself.
+fn readable_letters(text: &str) -> usize {
+    text.chars()
+        .filter(|&c| c != char::REPLACEMENT_CHARACTER && !matches!(c, '\u{E000}'..='\u{F8FF}'))
+        .count()
 }
 
 fn has_name(dict: &Dictionary, key: &[u8], name: &[u8]) -> bool {
@@ -277,21 +303,26 @@ fn has_name(dict: &Dictionary, key: &[u8], name: &[u8]) -> bool {
 
 impl Pen {
     /// Separate the text about to be shown from what came before, if the position has moved.
-    fn start_text(&mut self, out: &mut ShownText) {
+    /// Returns whether it starts a new word.
+    fn start_text(&mut self, out: &mut ShownText) -> bool {
         if !self.moved {
-            return;
+            return false;
         }
         self.moved = false;
         out.split.push('\n');
         let em = (self.size * self.scale).abs();
         let (dx, dy) = (self.line.0 - self.shown_at.0, self.line.1 - self.shown_at.1);
-        if dy.abs() > em * 0.3 {
-            out.joined.push('\n');
+        let gap = if dy.abs() > em * 0.3 {
+            Some('\n')
         } else if dx < 0.0 || dx > em * (1.1 * self.shown_glyphs as f32 + 0.3) {
-            out.joined.push(' ');
-        }
+            Some(' ')
+        } else {
+            None
+        };
+        out.joined.extend(gap);
         self.shown_at = self.line;
         self.shown_glyphs = 0;
+        gap.is_some()
     }
 }
 
@@ -386,6 +417,49 @@ mod tests {
             }
         }
         assert!(pdf_shown_text(&damaged, 1 << 20).incomplete);
+    }
+
+    #[test]
+    fn an_unread_word_counts_however_much_of_the_rest_is_read() {
+        // Glyphs that the font's table leaves out.
+        let unread = |glyphs: &str| {
+            let codes: String = glyphs
+                .bytes()
+                .map(|b| format!("{:04X}", u16::from(b) + 0x200))
+                .collect();
+            format!("<{codes}>")
+        };
+        let body = format!("0 -20 Td {} Tj ", codes("Ordinary text that is read. ")).repeat(40);
+        let incomplete = |drawing: &str| {
+            let content = format!("BT /F1 10 Tf 50 700 Td {drawing} {body} ET");
+            pdf_shown_text(&document(&content, "", true), 1 << 20).incomplete
+        };
+        let one_by_one = |glyphs: &str, step: u32| -> String {
+            let show = |c: char| format!("{} Tj {step} 0 Td ", unread(&c.to_string()));
+            glyphs.chars().map(show).collect()
+        };
+        let mixed = format!("[{} {}] TJ", codes("Marked "), unread("SECRET"));
+        for heading in [
+            format!("{} Tj", unread("SECRET")),
+            format!("[{} -20 {}] TJ", unread("SEC"), unread("RET")),
+            one_by_one("REL", 7),
+            mixed,
+        ] {
+            assert!(incomplete(&heading), "{heading}");
+        }
+        for symbols in [
+            String::new(),
+            format!("{} Tj", unread("*")),
+            // A rating, and three icons with space between them.
+            format!("{} Tj", unread("*****-----")),
+            one_by_one("abc", 40),
+            // Bullets of different kinds, each with its own line of text.
+            ["a", "b", "c", "d"]
+                .map(|b| format!("{} Tj {} Tj 0 -12 Td ", unread(b), codes(" item")))
+                .concat(),
+        ] {
+            assert!(!incomplete(&symbols), "{symbols}");
+        }
     }
 
     #[test]

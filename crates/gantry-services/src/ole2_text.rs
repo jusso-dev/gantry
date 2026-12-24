@@ -6,6 +6,8 @@
 
 use std::io::{Cursor, Read};
 
+use crate::embedded::{ole10_native_file, powerpoint_objects};
+
 const MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 /// Shorter runs are nearly always binary data that happens to look like letters.
 const MIN_RUN: usize = 4;
@@ -16,12 +18,15 @@ const MAX_STREAMS: usize = 4096;
 const PLAIN_BODY: &str = "__substg1.0_1000";
 const COMPRESSED_BODY: &str = "__substg1.0_1009";
 
-/// One stream: its path in the file, its bytes, and the text found in it.
+/// One stream: its path in the file, its bytes, and the text found in it. Or a file that was
+/// embedded in the document, unpacked from the stream that holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ole2Stream {
     pub path: String,
     pub bytes: Vec<u8>,
     pub text: String,
+    /// The name of an embedded file. Its text is not searched here, because it can have any format.
+    pub embedded: Option<String>,
 }
 
 /// Read every stream of a legacy Office or Outlook file, up to `max_bytes` in total.
@@ -55,11 +60,31 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
             return Err(format!("it holds more than {max_bytes} bytes"));
         }
         remaining -= content.len() as u64;
+        let path = path.to_string_lossy().into_owned();
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
+        let files = if name.eq_ignore_ascii_case("\u{1}Ole10Native") {
+            ole10_native_file(&content)?.into_iter().collect()
+        } else if name.eq_ignore_ascii_case("PowerPoint Document") {
+            powerpoint_objects(&content, remaining as usize)?
+        } else {
+            Vec::new()
+        };
         streams.push(Ole2Stream {
-            path: path.to_string_lossy().into_owned(),
             text: readable_runs(&content),
+            path: path.clone(),
             bytes: content,
+            embedded: None,
         });
+        for file in files {
+            // A package is a copy of part of its stream, but a compressed object can be far larger.
+            remaining = remaining.saturating_sub(file.bytes.len() as u64);
+            streams.push(Ole2Stream {
+                path: format!("{path}/{}", file.name),
+                bytes: file.bytes,
+                text: String::new(),
+                embedded: Some(file.name),
+            });
+        }
     }
     // A message can hold other messages, each in a folder of its own.
     let bodies = |name: &'static str| {

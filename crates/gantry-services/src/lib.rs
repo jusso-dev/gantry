@@ -3,6 +3,7 @@ pub mod cdr;
 pub mod characterize;
 pub mod clamav;
 pub mod dlp;
+pub mod embedded;
 pub mod external_intel;
 pub mod extract;
 pub mod frankenstrings;
@@ -48,6 +49,7 @@ pub use dlp::{
     DlpAction, DlpCategory, DlpCustomRule, DlpFinding, DlpPolicy, DlpReport, DlpSeverity,
     ProactiveDlpService,
 };
+pub use embedded::{rtf_objects, EmbeddedFile};
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
 pub use extract::{unpack_compressed, ExtractService};
 pub use frankenstrings::FrankenStringsService;
