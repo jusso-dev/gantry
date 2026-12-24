@@ -136,6 +136,31 @@ fn a_file_is_checked_wherever_it_hides_in_a_document() {
 }
 
 #[test]
+fn legacy_workbooks_are_read_like_new_ones() {
+    let found = |bytes: &[u8]| {
+        let (marking, reasons) = marking("a.xls", bytes);
+        let dlp = scan_bytes_dlp(bytes, "", "a.xls", &DlpPolicy::preset_strict());
+        (marking, dlp.findings.len(), dlp.truncated, reasons)
+    };
+    let workbook = |text: &str, number: f64| found(&embedded_samples::xls(text, number));
+    let (marking, cards, truncated, reasons) = workbook("PROTECTED", 1.0);
+    assert_eq!(marking.as_deref(), Some("PROTECTED"));
+    assert_eq!((cards, truncated), (0, false));
+    assert_eq!(workbook("Card 4111 1111 1111 1111", 1.0).1, 1);
+    assert_eq!(workbook("Card", 4_111_111_111_111_111.0).1, 1);
+    assert_eq!(
+        workbook("Quarterly figures", 1250.5),
+        (None, 0, false, vec![])
+    );
+
+    // A sheet that stops in the middle is not taken for one that was read.
+    let start = [0x09, 0x08, 4, 0, 0, 6, 0x10, 0];
+    let cut = [&start[..], &[0x03, 0x02, 14, 0, 0, 0]].concat();
+    let (_, _, truncated, reasons) = found(&embedded_samples::ole2(&[("/Workbook", &cut)]));
+    assert!(truncated && !reasons.is_empty());
+}
+
+#[test]
 fn binary_workbooks_are_read_and_never_delivered_empty() {
     let found = |text: &str, number: f64| {
         let workbook = embedded_samples::xlsb(text, number);

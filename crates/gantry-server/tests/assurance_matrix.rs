@@ -430,6 +430,11 @@ fn displayed_samples(text: &str) -> Vec<Sample> {
     let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
     [
         (
+            "legacy Excel workbook",
+            "figures.xls",
+            embedded_samples::xls(text, 1250.5),
+        ),
+        (
             "legacy Word document",
             "figures.doc",
             ole2_of(&[(
@@ -1123,7 +1128,15 @@ fn hazards() -> Vec<Hazard> {
         hazard("Dirty word", documents("Notes on Project Falcon"), true),
         hazard(
             "Card number (DLP)",
-            documents("Card 4111 1111 1111 1111"),
+            [
+                documents("Card 4111 1111 1111 1111"),
+                vec![vec![Sample {
+                    wrapping: "number in a legacy Excel workbook",
+                    name: "figures.xls".to_string(),
+                    bytes: embedded_samples::xls(HARMLESS, 4_111_111_111_111_111.0),
+                }]],
+            ]
+            .concat(),
             true,
         ),
     ]

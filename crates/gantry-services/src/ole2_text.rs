@@ -7,6 +7,7 @@
 use std::io::{Cursor, Read};
 
 use crate::embedded::{ole10_native_file, powerpoint_objects};
+use crate::xls::workbook_text;
 
 const MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 /// Shorter runs are nearly always binary data that happens to look like letters.
@@ -72,8 +73,13 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
         } else {
             Vec::new()
         };
+        let mut text = readable_runs(&content);
+        // Excel 95 calls it `Book`.
+        if name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book") {
+            text.push_str(&workbook_text(&content)?);
+        }
         streams.push(Ole2Stream {
-            text: readable_runs(&content),
+            text,
             path: path.clone(),
             bytes: content,
             embedded: None,
@@ -102,7 +108,7 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
 }
 
 /// Every run of printable characters, read as 8-bit text and as UTF-16.
-fn readable_runs(bytes: &[u8]) -> String {
+pub(crate) fn readable_runs(bytes: &[u8]) -> String {
     let mut out = String::new();
     collect_runs(bytes.iter().map(|&b| Some(char::from(b))), &mut out);
     out + &wide_runs(bytes)

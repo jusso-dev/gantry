@@ -103,7 +103,7 @@ fn wide_text(data: &[u8]) -> Option<String> {
 }
 
 /// Excel's short form: a whole number or the top half of a fraction, perhaps times 100.
-fn rk_value(rk: u32) -> f64 {
+pub(crate) fn rk_value(rk: u32) -> f64 {
     let value = if rk & 2 != 0 {
         f64::from(rk.cast_signed() >> 2)
     } else {
@@ -118,7 +118,7 @@ fn rk_value(rk: u32) -> f64 {
 
 /// As a person would type it. Extreme values get an exponent, because written out in full they have
 /// hundreds of digits.
-fn number(value: f64) -> String {
+pub(crate) fn number(value: f64) -> String {
     if value == 0.0 || (1e-6..1e18).contains(&value.abs()) {
         format!("{value}")
     } else {
