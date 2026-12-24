@@ -232,6 +232,12 @@ fn inspect(
         }
     }
 
+    for seg in &segments {
+        for (field, value) in mip_fields_in_text(&seg.text) {
+            mip_raw_props.push((seg.source.clone(), field, value));
+        }
+    }
+
     // 3. Parse Microsoft Purview (MIP) sensitivity labels from extracted properties
     //    (Council M1: ONLY treat `enabled == true` labels as active; hold unmapped enabled labels!)
     report.mip_labels = parse_mip_labels(&mip_raw_props, &policy.mip_label_map, markings);
@@ -366,7 +372,12 @@ fn inspect(
         if releasable_to_regex().is_match(&normalized_ws) {
             found_caveats.insert("REL TO".to_string());
         }
-        found_caveats.extend(fields.iter().cloned());
+        // The file decides how many there are, so do not list them all.
+        for field in &fields {
+            if found_caveats.len() < MAX_LISTED_CAVEATS {
+                found_caveats.insert(field.clone());
+            }
+        }
 
         // Check policy blocked_caveats (case-sensitive uppercase; normalize bare "REL" to "REL TO"
         // unless appearing inside explicit caveat delimiters like "//REL" or "REL TO")
@@ -458,6 +469,18 @@ fn inspect(
             .push("Policy-restricted keyword detected in document content".to_string());
     }
 
+    // The file decides how many of these there are. A few are enough to act on.
+    let left_out = report.hold_reasons.len().saturating_sub(MAX_LISTED);
+    report.hold_reasons.truncate(MAX_LISTED);
+    if left_out > 0 {
+        report
+            .hold_reasons
+            .push(format!("{left_out} more reasons are not listed"));
+    }
+    report.mip_labels.truncate(MAX_LISTED);
+    report.detected_markings.truncate(MAX_LISTED);
+    report.dirty_word_hits.truncate(MAX_LISTED);
+    report.blocked_caveat_hits.truncate(MAX_LISTED);
     report
 }
 
@@ -1886,12 +1909,44 @@ fn extract_xml_mip_and_text(
     text_out.push_str(&attributes);
 }
 
+/// Microsoft Purview label fields written as text, as `(field name, value)`.
+///
+/// Outlook and Exchange put them in the `msip_labels` header, Outlook in `<meta>` elements, and
+/// Office in the custom properties of the web pages it saves.
+fn mip_fields_in_text(text: &str) -> Vec<(String, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        // Long header lines are folded, so there can be white space inside a name.
+        Regex::new(concat!(
+            r"(?i)MSIP_Label_\s*([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\s*_\s*([a-z]{2,20})",
+            r#"(?:\s*=\s*([^;\r\n]{0,200})|["']\s+content\s*=\s*["']([^"'<>]{0,200})|[^<>]{0,80}>([^<]{0,200})<)"#,
+        ))
+        .expect("label field regex")
+    });
+    re.captures_iter(text)
+        .filter_map(|cap| {
+            let value = cap.get(3).or_else(|| cap.get(4)).or_else(|| cap.get(5))?;
+            Some((
+                format!("MSIP_Label_{}_{}", &cap[1], &cap[2]),
+                value.as_str().trim().to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// The labels that `props` describe. There can be several copies of one, in different files of an
+/// archive for example. It is active if any copy is, and each name it goes by is listed, so that a
+/// copy which says something else cannot hide it.
 fn parse_mip_labels(
     props: &[(String, String, String)],
     custom_map: &BTreeMap<String, String>,
     markings: &ClassificationEngine,
 ) -> Vec<MipSensitivityLabel> {
-    let mut by_guid: BTreeMap<String, MipSensitivityLabel> = BTreeMap::new();
+    struct Copies {
+        first: MipSensitivityLabel,
+        names: BTreeSet<String>,
+    }
+    let mut by_guid: BTreeMap<String, Copies> = BTreeMap::new();
     for (source, raw_key, value) in props {
         let Some(pos) = raw_key.find("MSIP_Label_") else {
             continue;
@@ -1900,43 +1955,54 @@ fn parse_mip_labels(
         let Some((guid, field)) = rest.split_once('_') else {
             continue;
         };
-        let entry = by_guid
-            .entry(guid.to_string())
-            .or_insert_with(|| MipSensitivityLabel {
-                guid: guid.to_string(),
-                name: None,
-                enabled: false,
-                site_id: None,
-                method: None,
-                mapped_classification: None,
-                source: source.clone(),
+        let label = by_guid
+            .entry(guid.to_ascii_lowercase())
+            .or_insert_with(|| Copies {
+                first: MipSensitivityLabel {
+                    guid: guid.to_string(),
+                    name: None,
+                    enabled: false,
+                    site_id: None,
+                    method: None,
+                    mapped_classification: None,
+                    source: source.clone(),
+                },
+                names: BTreeSet::new(),
             });
+        let first = &mut label.first;
         match field.to_ascii_lowercase().as_str() {
-            "name" => entry.name = Some(value.clone()),
-            "enabled" => entry.enabled = value.eq_ignore_ascii_case("true") || value == "1",
-            "siteid" => entry.site_id = Some(value.clone()),
-            "method" => entry.method = Some(value.clone()),
+            "name" if !value.trim().is_empty() => {
+                label.names.insert(value.trim().to_string());
+            }
+            "enabled" => first.enabled |= value.eq_ignore_ascii_case("true") || value == "1",
+            "siteid" if first.site_id.is_none() => first.site_id = Some(value.clone()),
+            "method" if first.method.is_none() => first.method = Some(value.clone()),
             _ => {}
         }
     }
 
-    let mut out = Vec::new();
-    for (_, mut lbl) in by_guid {
-        let mut mapped = custom_map
+    let mapped_from = |key: &str| {
+        custom_map
             .iter()
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case(&lbl.guid))
-            .map(|(_, v)| v.clone());
-        if mapped.is_none() {
-            if let Some(ref name) = lbl.name {
-                mapped = custom_map
-                    .iter()
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(name.trim()))
-                    .map(|(_, v)| v.clone())
-                    .or_else(|| infer_classification_from_label_name(name, markings));
-            }
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+    };
+    let mut out = Vec::new();
+    for Copies { mut first, names } in by_guid.into_values() {
+        first.mapped_classification = mapped_from(&first.guid);
+        if first.mapped_classification.is_some() || names.is_empty() {
+            first.name = names.into_iter().next();
+            out.push(first);
+            continue;
         }
-        lbl.mapped_classification = mapped;
-        out.push(lbl);
+        out.extend(
+            names.into_iter().map(|name| MipSensitivityLabel {
+                mapped_classification: mapped_from(&name)
+                    .or_else(|| infer_classification_from_label_name(&name, markings)),
+                name: Some(name),
+                ..first.clone()
+            }),
+        );
     }
     out
 }
@@ -2068,6 +2134,12 @@ fn releasable_to_regex() -> &'static Regex {
             .expect("rel regex")
     })
 }
+
+/// The most caveats that a report names.
+const MAX_LISTED_CAVEATS: usize = 32;
+
+/// The most of anything else that a report lists.
+const MAX_LISTED: usize = 100;
 
 /// The caveats and information management markers in the fields of the email standard, such as
 /// `CAVEAT=SH:NATIONAL-CABINET` and `ACCESS=Personal-Privacy`, as they are written elsewhere.
@@ -2328,6 +2400,145 @@ mod tests {
         assert_eq!(report.dirty_word_hits[0].term, "Project Falcon");
     }
 
+    const LABEL: &str = "defa4170-0d19-0005-0004-bc88714345d2";
+
+    fn label_fields(enabled: &str, name: &str) -> String {
+        format!(
+            "MSIP_Label_{LABEL}_Enabled={enabled}; MSIP_Label_{LABEL}_SiteId=x; \
+             MSIP_Label_{LABEL}_Name={name}; MSIP_Label_{LABEL}_Method=Privileged"
+        )
+    }
+
+    #[test]
+    fn reads_purview_labels_in_email_and_web_pages() {
+        let fields = label_fields("True", "Board only");
+        let office_html = format!(
+            "<html><!--[if gte mso 9]><xml><o:CustomDocumentProperties>\
+             <o:MSIP_Label_{LABEL}_Enabled dt:dt=\"string\">true</o:MSIP_Label_{LABEL}_Enabled>\
+             <o:MSIP_Label_{LABEL}_Name dt:dt=\"string\">Board only</o:MSIP_Label_{LABEL}_Name>\
+             </o:CustomDocumentProperties></xml><![endif]--></html>"
+        );
+        let meta = format!(
+            "<html><meta name=\"MSIP_Label_{LABEL}_Enabled\" content=\"true\">\
+             <meta name='MSIP_Label_{LABEL}_Name' content='Board only'></html>"
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&fields);
+        let mut policy = DirectionalPolicy::preset_external_exchange();
+        for (name, file) in [
+            ("a.eml", eml_with(&format!("msip_labels: {fields}"), "Hi")),
+            (
+                "a.eml",
+                eml_with(
+                    &format!(
+                        "MSIP_Labels: {}",
+                        fields
+                            .replace("_Enabled", "\r\n _Enabled")
+                            .replace("; ", ";\r\n\t")
+                    ),
+                    "Hi",
+                ),
+            ),
+            (
+                "a.eml",
+                eml_with(&format!("msip_labels: =?utf-8?B?{encoded}?="), "Hi"),
+            ),
+            ("a.html", office_html.into_bytes()),
+            ("a.html", meta.into_bytes()),
+        ] {
+            let shown = String::from_utf8_lossy(&file).into_owned();
+            let mut inspect = |mapped_to: Option<&str>| {
+                policy.mip_label_map.clear();
+                if let Some(marking) = mapped_to {
+                    policy
+                        .mip_label_map
+                        .insert(LABEL.to_uppercase(), marking.to_string());
+                }
+                inspect_file_markings_and_keywords(
+                    &file,
+                    name,
+                    "OFFICIAL",
+                    "OFFICIAL",
+                    &policy,
+                    &au_engine(),
+                )
+            };
+            let unmapped = inspect(None);
+            assert_eq!(unmapped.mip_labels.len(), 1, "{shown}");
+            assert!(unmapped.hold_reasons[0].contains("Board only"), "{shown}");
+            let mapped = inspect(Some("SECRET"));
+            assert_eq!(
+                mapped.highest_detected_marking.as_deref(),
+                Some("SECRET"),
+                "{shown}"
+            );
+            assert!(inspect(Some("OFFICIAL")).hold_reasons.is_empty(), "{shown}");
+        }
+    }
+
+    #[test]
+    fn another_copy_of_a_label_cannot_turn_it_off() {
+        let real = label_fields("True", "SECRET");
+        for decoy in [
+            label_fields("False", "SECRET"),
+            label_fields("True", "OFFICIAL"),
+        ] {
+            let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, fields) in [("0.eml", &decoy), ("1.eml", &real), ("2.eml", &decoy)] {
+                zw.start_file(name, SimpleFileOptions::default()).unwrap();
+                zw.write_all(&eml_with(&format!("msip_labels: {fields}"), "Hi"))
+                    .unwrap();
+            }
+            let zip = zw.finish().unwrap().into_inner();
+            let office = |fields: &str| {
+                let props: String = fields
+                    .split("; ")
+                    .filter_map(|field| field.split_once('='))
+                    .map(|(name, value)| {
+                        format!(
+                            "<property name=\"{name}\"><vt:lpwstr>{value}</vt:lpwstr></property>"
+                        )
+                    })
+                    .collect();
+                let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+                for (name, xml) in [
+                    ("[Content_Types].xml", "<Types/>".to_string()),
+                    (
+                        "docProps/custom.xml",
+                        format!("<Properties>{props}</Properties>"),
+                    ),
+                ] {
+                    zw.start_file(name, SimpleFileOptions::default()).unwrap();
+                    zw.write_all(xml.as_bytes()).unwrap();
+                }
+                zw.finish().unwrap().into_inner()
+            };
+            let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, fields) in [("0.docx", &decoy), ("1.docx", &real), ("2.docx", &decoy)] {
+                zw.start_file(name, SimpleFileOptions::default()).unwrap();
+                zw.write_all(&office(fields)).unwrap();
+            }
+            let documents = zw.finish().unwrap().into_inner();
+            let twice = eml_with(
+                &format!("msip_labels: {real}\r\nmsip_labels: {decoy}"),
+                "Hi",
+            );
+            for (name, file) in [("docs.zip", documents), ("a.zip", zip), ("a.eml", twice)] {
+                let report = inspect_file_markings_and_keywords(
+                    &file,
+                    name,
+                    "OFFICIAL",
+                    "OFFICIAL",
+                    &DirectionalPolicy::preset_external_exchange(),
+                    &au_engine(),
+                );
+                let active = report.mip_labels.iter().any(|label| {
+                    label.enabled && label.mapped_classification.as_deref() == Some("SECRET")
+                });
+                assert!(active, "{name}, {decoy}: {:?}", report.mip_labels);
+            }
+        }
+    }
+
     #[test]
     fn recurses_into_generic_zip_and_html_rel_attr_does_not_false_positive() {
         let mut cur = Cursor::new(Vec::new());
@@ -2449,6 +2660,24 @@ mod tests {
             }
         }
         assert!(missed.is_empty(), "{}", missed.join("\n"));
+
+        let labels: String = (0..5000)
+            .map(|i| format!("MSIP_Label_{i:08x}-0d19-0005-0004-bc88714345d2_Enabled=true\n"))
+            .collect();
+        let report = inspect_eml(&eml_with("Subject: x", &labels));
+        assert_eq!(report.mip_labels.len(), MAX_LISTED);
+        assert_eq!(
+            report.hold_reasons.last().unwrap(),
+            "4900 more reasons are not listed"
+        );
+
+        let many: String = (0..5000).map(|i| format!("CAVEAT=C:WORD{i}, ")).collect();
+        let report = inspect_eml(&eml_with("Subject: x", &format!("{many} NATIONAL CABINET")));
+        assert!(report.hold_reasons.len() < 50 && report.exceeds_declared_classification);
+        assert!(report
+            .detected_caveats
+            .iter()
+            .any(|c| c == "NATIONAL CABINET"));
     }
 
     #[test]

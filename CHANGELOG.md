@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **A Microsoft Purview label could be turned off by a second file.** In an archive, the last copy of a label counted, so a labelled document was not held if another document had the same label switched off or under another name. Now every copy counts.
+- **Purview labels on email and web pages are read,** not only those on Office files and PDFs. Labelled mail follows the policy's label mapping, and mail with a label that has no mapping is held.
 - **`SEC=TOP-SECRET` was read as SECRET.** That is how the government's email marking standard writes it, and lower case was not read at all. Mail so marked was let through to a SECRET system. The standard's other fields are now read too: `NATIONAL-CABINET`, `REL`, codeword, foreign government, and exclusive-for caveats, and the privacy, legal, and secrecy markers. Mail with a codeword, foreign government, or exclusive-for caveat is always held.
 - Markings are found when they are written with hyphens, underscores, or no space, such as `TLP-RED` in a file name, and `//REL FVEY` counts as a releasability caveat.
 - **`GANTRY_REQUIRE_MFA` now checks that a second factor was used to sign in,** not only that the person has one set up. Single sign-on never asked for it.
