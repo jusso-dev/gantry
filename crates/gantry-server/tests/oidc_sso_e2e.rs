@@ -147,6 +147,10 @@ async fn start_mock_idp() -> (String, MockIdpState) {
 }
 
 async fn setup_gantry_app() -> (tempfile::TempDir, Router, String) {
+    setup_gantry_app_with(false).await
+}
+
+async fn setup_gantry_app_with(require_mfa: bool) -> (tempfile::TempDir, Router, String) {
     let dir = tempdir().expect("tempdir");
     let classification = ClassificationEngine::new(au_pspf_ism_config()).expect("au pspf");
     let storage = Storage::open(dir.path(), classification).expect("storage");
@@ -179,6 +183,7 @@ async fn setup_gantry_app() -> (tempfile::TempDir, Router, String) {
 
     let state = AppState::new(engine, false, None, 500)
         .with_runtime_flags(false, false)
+        .with_defence_auth_policy(require_mfa, false)
         .with_oidc_allow_loopback(true);
     let router = build_router(state);
     (
@@ -863,6 +868,7 @@ async fn an_open_page_does_not_keep_a_session_alive() {
             username: "admin".to_string(),
             created_at: Utc::now() - chrono::Duration::minutes(minutes),
             expires_at: Utc::now() + chrono::Duration::hours(8),
+            second_factor: false,
         };
         engine.db().put_session(&session).unwrap();
         session.token
@@ -1007,4 +1013,79 @@ async fn losing_a_group_revokes_what_was_set_up_with_it() {
     // Somebody else whose name comes out the same does not get the account.
     let other = json!({ "sub": "other", "preferred_username": "JO@agency.gov.au" });
     assert_eq!(sign_in(&app, &idp, other).await.0, StatusCode::FORBIDDEN);
+}
+
+/// With `GANTRY_REQUIRE_MFA`, reviewing needs a second factor in this sign-in. For single sign-on
+/// that is up to the provider, because Gantry does not ask for its own code there.
+#[tokio::test]
+async fn reviewing_after_single_sign_on_needs_the_providers_second_factor() {
+    let (issuer, idp) = start_mock_idp().await;
+    let (dir, app, admin) = setup_gantry_app_with(true).await;
+    let mut provider = json!({
+        "id": "agency", "name": "Agency", "issuer_url": issuer, "client_id": "gantry",
+        "enabled": true, "allow_jit_provisioning": true,
+        "redirect_uri": "http://127.0.0.1:8080/api/v4/auth/oidc/callback",
+        "role_mappings": { "Approvers": ["approver"] },
+    });
+    let uri = "/api/v4/auth/sso/providers/agency";
+    assert_eq!(
+        send(&app, put_json(uri, &admin, &provider)).await.0,
+        StatusCode::OK
+    );
+    let jo = |amr: Value| json!({ "sub": "jo", "preferred_username": "jo", "groups": ["Approvers"], "amr": amr });
+    // Reviewing a transfer that does not exist gets past the check to `404`.
+    let review = async |claims: Value| {
+        let (status, headers, body) = sign_in(&app, &idp, claims).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut cookies = headers.get_all(header::SET_COOKIE).iter();
+        let cookie = cookies
+            .find_map(|c| {
+                let cookie = c.to_str().ok()?.split(';').next()?;
+                cookie.starts_with("gantry_session=").then_some(cookie)
+            })
+            .unwrap();
+        let request = |method: &str, uri: &str, body: Value| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap()
+        };
+        let (_, _, mfa) = send(&app, request("GET", "/api/v4/auth/mfa/status", Value::Null)).await;
+        assert_eq!(mfa["api_response"]["single_sign_on"], true);
+        let body = json!({ "action": "approve", "justification": "Checked by hand" });
+        let uri = "/api/v4/transfer/quarantine/none/review";
+        let (status, _, reply) = send(&app, request("POST", uri, body)).await;
+        let was_let_in = status == StatusCode::NOT_FOUND;
+        assert!(was_let_in || status == StatusCode::FORBIDDEN, "{reply}");
+        assert_eq!(mfa["api_response"]["signed_in_with_mfa"], was_let_in);
+        was_let_in
+    };
+
+    assert!(!review(jo(Value::Null)).await);
+    assert!(!review(jo(json!(["pwd"]))).await);
+    assert!(review(jo(json!(["pwd", "mfa"]))).await);
+
+    // A Gantry code of their own does not count, because nobody asked for it.
+    let db = gantry_store::Datastore::open(dir.path().join("gantry.db")).unwrap();
+    db.put_user_mfa(&gantry_store::UserMfaRecord {
+        username: "jo".to_string(),
+        secret_b32: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".to_string(),
+        enabled: true,
+        enrolled_at: Some(Utc::now()),
+        last_used_step: None,
+        recovery_hashes: Vec::new(),
+    })
+    .unwrap();
+    assert!(!review(jo(json!(["pwd"]))).await);
+
+    // An administrator can say that the provider always asks for one.
+    provider["enforces_mfa"] = json!(true);
+    assert_eq!(
+        send(&app, put_json(uri, &admin, &provider)).await.0,
+        StatusCode::OK
+    );
+    assert!(review(jo(Value::Null)).await);
 }

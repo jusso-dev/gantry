@@ -766,6 +766,8 @@ pub struct VerifiedOidcIdentity {
     pub email: String,
     pub groups: Vec<String>,
     pub issuer: String,
+    /// The provider says that a second factor was used (RFC 8176).
+    pub second_factor: bool,
 }
 
 /// Validate an OIDC URL, optionally allowing loopback `http://127.0.0.1` / `http://localhost`
@@ -1403,6 +1405,9 @@ pub fn verify_oidc_id_token(
         email,
         groups: group_set.into_iter().collect(),
         issuer: token_iss.to_string(),
+        second_factor: extract_string_list_claim(&claims, "amr")
+            .iter()
+            .any(|method| method == "mfa"),
     })
 }
 

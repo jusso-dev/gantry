@@ -1203,6 +1203,12 @@ pub struct MfaStatusResponse {
     /// `true` when a secret has been issued by `/mfa/enroll` but not yet confirmed via `/mfa/verify`.
     #[serde(default)]
     pub pending: bool,
+    /// Whether a second factor was used to sign in this time.
+    #[serde(default)]
+    pub signed_in_with_mfa: bool,
+    /// Whether the account signs in through an identity provider.
+    #[serde(default)]
+    pub single_sign_on: bool,
 }
 
 /// Enterprise SSO (OpenID Connect) identity provider configuration.
@@ -1243,6 +1249,9 @@ pub struct SsoProviderConfig {
     /// Safe default `false`: admins must opt in to just-in-time user provisioning per provider.
     #[serde(default)]
     pub allow_jit_provisioning: bool,
+    /// The provider asks everybody for a second factor, even if its tokens do not say so.
+    #[serde(default)]
+    pub enforces_mfa: bool,
     #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
 }

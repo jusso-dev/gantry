@@ -187,6 +187,8 @@ interface MfaStatus {
   remaining_recovery_codes: number;
   enrolled_at: string | null;
   last_verified_at: string | null;
+  signed_in_with_mfa: boolean;
+  single_sign_on: boolean;
 }
 
 interface MfaEnrollResponse {
@@ -251,6 +253,7 @@ interface OidcProviderConfig {
   scopes: string[];
   group_claim: string;
   allow_jit_provisioning: boolean;
+  enforces_mfa: boolean;
   allowed_tenant_ids: string[];
   authorization_endpoint: string | null;
   token_endpoint: string | null;
@@ -344,6 +347,7 @@ function makeEmptyOidcDraft(): OidcProviderConfig {
     scopes: DEFAULT_OIDC_SCOPES,
     group_claim: 'groups',
     allow_jit_provisioning: false,
+    enforces_mfa: false,
     allowed_tenant_ids: [],
     authorization_endpoint: null,
     token_endpoint: null,
@@ -608,6 +612,8 @@ function normalizeMfaStatus(raw: unknown): MfaStatus {
     ),
     enrolled_at: asNullableString(o.enrolled_at),
     last_verified_at: asNullableString(o.last_verified_at),
+    signed_in_with_mfa: asBoolean(o.signed_in_with_mfa, false),
+    single_sign_on: asBoolean(o.single_sign_on, false),
   };
 }
 
@@ -693,6 +699,7 @@ function normalizeOidcProvider(raw: unknown): OidcProviderConfig {
     scopes: scopes.length > 0 ? scopes : DEFAULT_OIDC_SCOPES,
     group_claim: asString(o.group_claim, 'groups'),
     allow_jit_provisioning: asBoolean(o.allow_jit_provisioning, false),
+    enforces_mfa: asBoolean(o.enforces_mfa, false),
     allowed_tenant_ids: asStringArray(o.allowed_tenant_ids),
     authorization_endpoint: asNullableString(o.authorization_endpoint),
     token_endpoint: asNullableString(o.token_endpoint),
@@ -3038,6 +3045,8 @@ function IdentityAndConnectorsTab({
   const [mfaStatus, setMfaStatus] = useState<MfaStatus | null>(null);
   const [loadingMfa, setLoadingMfa] = useState(false);
   const [enrollingMfa, setEnrollingMfa] = useState(false);
+  // Their account has no Gantry password to confirm, and single sign-on never asks for the code.
+  const ssoHandlesMfa = Boolean(mfaStatus?.single_sign_on && !mfaStatus.enrolled);
   const [showEnrollForm, setShowEnrollForm] = useState(false);
   const [enrollPassword, setEnrollPassword] = useState('');
   const [disablePassword, setDisablePassword] = useState('');
@@ -3447,6 +3456,33 @@ function IdentityAndConnectorsTab({
           </button>
         </div>
 
+        {ssoHandlesMfa ? (
+          <div className="p-4 space-y-1">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="text-xs font-semibold text-[var(--color-ink)]">
+                Handled by your identity provider
+              </span>
+              <StatusDot
+                label={mfaStatus?.signed_in_with_mfa ? 'Used at this sign-in' : 'Not confirmed'}
+                dotClass={
+                  mfaStatus?.signed_in_with_mfa
+                    ? 'bg-[var(--verdict-safe)]'
+                    : 'bg-[var(--verdict-suspicious)]'
+                }
+                textClass={
+                  mfaStatus?.signed_in_with_mfa
+                    ? 'text-[var(--verdict-safe)]'
+                    : 'text-[var(--verdict-suspicious)]'
+                }
+              />
+            </div>
+            <p className="text-[11px] text-[var(--color-muted)]">
+              {mfaStatus?.signed_in_with_mfa
+                ? 'You use single sign-on, so there is nothing to set up here.'
+                : 'You use single sign-on, and your provider did not say that it asked you for a second factor. If reviewing a transfer is refused because of that, ask an administrator to check the provider’s settings.'}
+            </p>
+          </div>
+        ) : (
         <div className="p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1">
@@ -3740,6 +3776,7 @@ function IdentityAndConnectorsTab({
             </form>
           )}
         </div>
+        )}
       </section>
 
       {/* ================================================================== */}
@@ -4487,6 +4524,24 @@ function IdentityAndConnectorsTab({
                     New accounts get the lowest clearance unless a group mapping raises it. While this
                     is off, only people who have signed in through this provider before can use it, so
                     nobody can use a new provider. Accounts made in Gantry are not linked to it.
+                  </p>
+                </div>
+
+                <div className="space-y-0.5">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={ssoDraft.enforces_mfa}
+                      onChange={(e) => setSsoDraft({ ...ssoDraft, enforces_mfa: e.target.checked })}
+                      aria-describedby="sso-mfa-help"
+                      className="accent-[var(--color-accent)]"
+                    />
+                    <span>This provider always asks for a second factor</span>
+                  </label>
+                  <p id="sso-mfa-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
+                    Gantry cannot check this, so tick it only if the provider enforces it for everybody.
+                    It matters when reviewers must use multi-factor authentication. Leave it off if the
+                    provider reports the second factor itself (<code>amr</code>). Entra ID does not.
                   </p>
                 </div>
 

@@ -112,6 +112,7 @@ async fn encryption_at_rest_protects_sqlite_secrets_and_filestore_blobs_on_disk(
         clearance_mappings: BTreeMap::new(),
         allowed_tenant_ids: vec!["tenant".into()],
         allow_jit_provisioning: false,
+        enforces_mfa: false,
         updated_at: Utc::now(),
     };
     storage.db.put_sso_provider(&sso).unwrap();

@@ -56,6 +56,8 @@ pub struct Session {
     pub username: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// Whether a second factor was used to sign in, here or at the identity provider.
+    pub second_factor: bool,
 }
 
 /// Parent-child file relationship edge within a submission.
@@ -1229,6 +1231,7 @@ impl Datastore {
         migrate_access_lvl_columns(&mut conn)?;
         migrate_oidc_states_columns(&mut conn)?;
         migrate_sessions_last_active(&mut conn)?;
+        migrate_sessions_second_factor(&mut conn)?;
         migrate_quarantine_cleaned_up(&conn)?;
         migrate_audit_log_hash_chain(&mut conn)?;
         // Invalidate any legacy unhashed session tokens that are not 64-char SHA-256 hex digests.
@@ -4130,6 +4133,16 @@ impl Datastore {
     // ------------------------------------------------------------------------
 
     pub fn create_session(&self, username: &str, ttl_secs: i64) -> StoreResult<Session> {
+        self.create_session_with(username, ttl_secs, false)
+    }
+
+    /// Like [`Self::create_session`], recording whether a second factor was used.
+    pub fn create_session_with(
+        &self,
+        username: &str,
+        ttl_secs: i64,
+        second_factor: bool,
+    ) -> StoreResult<Session> {
         let raw_now = Utc::now();
         let now = DateTime::from_timestamp_micros(raw_now.timestamp_micros()).unwrap_or(raw_now);
         let session = Session {
@@ -4137,6 +4150,7 @@ impl Datastore {
             username: username.to_string(),
             created_at: now,
             expires_at: now + ChronoDuration::seconds(ttl_secs.max(1)),
+            second_factor,
         };
         self.put_session(&session)?;
         Ok(session)
@@ -4146,18 +4160,20 @@ impl Datastore {
         let conn = self.conn()?;
         let token_hash = hash_api_key(&session.token);
         conn.execute(
-            "INSERT INTO sessions (token, username, created_at, expires_at, last_active_at)
-             VALUES (?1, ?2, ?3, ?4, ?3)
+            "INSERT INTO sessions (token, username, created_at, expires_at, last_active_at, second_factor)
+             VALUES (?1, ?2, ?3, ?4, ?3, ?5)
              ON CONFLICT(token) DO UPDATE SET
                 username = excluded.username,
                 created_at = excluded.created_at,
                 expires_at = excluded.expires_at,
-                last_active_at = excluded.last_active_at",
+                last_active_at = excluded.last_active_at,
+                second_factor = excluded.second_factor",
             params![
                 token_hash,
                 session.username,
                 fmt_dt(session.created_at),
                 fmt_dt(session.expires_at),
+                session.second_factor,
             ],
         )?;
         Ok(())
@@ -4168,15 +4184,15 @@ impl Datastore {
     pub fn get_session(&self, token: &str) -> StoreResult<Option<Session>> {
         let conn = self.conn()?;
         let token_hash = hash_api_key(token);
-        let row: Option<(String, String, String, String)> = conn
+        let row: Option<(String, String, String, String, bool)> = conn
             .query_row(
-                "SELECT token, username, created_at, expires_at
+                "SELECT token, username, created_at, expires_at, second_factor
                  FROM sessions WHERE token = ?1",
                 params![&token_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((stored_tok, username, created_s, expires_s)) = row else {
+        let Some((stored_tok, username, created_s, expires_s, second_factor)) = row else {
             return Ok(None);
         };
         let created_at = parse_dt(&created_s)?;
@@ -4193,6 +4209,7 @@ impl Datastore {
             username,
             created_at,
             expires_at,
+            second_factor,
         }))
     }
 
@@ -4901,6 +4918,16 @@ impl Datastore {
             )
             .optional()?;
         Ok(uname)
+    }
+
+    /// Whether this account belongs to somebody who uses single sign-on.
+    pub fn has_oidc_identity(&self, username: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM oidc_identities WHERE username = ?1)",
+            params![username],
+            |r| r.get(0),
+        )?)
     }
 
     /// Atomically allocate the next monotonic outbound sequence number (`>= 1`) for a diode channel.
@@ -6063,11 +6090,17 @@ impl Datastore {
     }
 
     pub fn delete_user_mfa(&self, username: &str) -> StoreResult<bool> {
-        let conn = self.conn()?;
-        let deleted = conn.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
             "DELETE FROM user_mfa WHERE username = ?1",
             params![username],
         )?;
+        tx.execute(
+            "UPDATE sessions SET second_factor = 0 WHERE username = ?1",
+            params![username],
+        )?;
+        tx.commit()?;
         Ok(deleted > 0)
     }
 
@@ -8195,6 +8228,25 @@ fn migrate_sessions_last_active(conn: &mut rusqlite::Connection) -> StoreResult<
     Ok(())
 }
 
+fn migrate_sessions_second_factor(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+    if !has_column(conn, "sessions", "second_factor")? {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "ALTER TABLE sessions ADD COLUMN second_factor INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        // Signing in with a password always asked for the code. Single sign-on never did.
+        tx.execute(
+            "UPDATE sessions SET second_factor = 1
+             WHERE username IN (SELECT username FROM user_mfa WHERE enabled = 1)
+               AND username NOT IN (SELECT username FROM oidc_identities)",
+            [],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 const CLASSIFIED_TABLES: &[&str] = &[
     "submissions",
     "files",
@@ -8829,7 +8881,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     username TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    last_active_at TEXT
+    last_active_at TEXT,
+    second_factor INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);

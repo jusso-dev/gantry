@@ -980,6 +980,7 @@ mod tests {
                 username: "admin".to_string(),
                 created_at: past - Duration::hours(1),
                 expires_at: past,
+                second_factor: false,
             })
             .unwrap();
 
@@ -1321,6 +1322,41 @@ mod tests {
     }
 
     #[test]
+    fn an_upgrade_keeps_who_signed_in_with_a_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gantry.db");
+        let db = Datastore::open(&path).unwrap();
+        let mfa = |username: &str| UserMfaRecord {
+            username: username.to_string(),
+            secret_b32: "GEZDGNBVGY3TQOJQ".to_string(),
+            enabled: true,
+            enrolled_at: None,
+            last_used_step: None,
+            recovery_hashes: Vec::new(),
+        };
+        db.put_user_mfa(&mfa("with-code")).unwrap();
+        db.put_user_mfa(&mfa("single-sign-on")).unwrap();
+        let people = ["with-code", "single-sign-on", "password-only"];
+        let tokens = people.map(|name| db.create_session(name, 3600).unwrap().token);
+        drop(db);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN second_factor;
+             INSERT INTO oidc_identities (provider_id, issuer, subject, username, created_at)
+             VALUES ('p', 'i', 's', 'single-sign-on', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Datastore::open(&path).unwrap();
+        let used = |token: &String| db.get_session(token).unwrap().unwrap().second_factor;
+        assert_eq!(tokens.each_ref().map(used), [true, false, false]);
+        // Turning it off means that the next review needs it to be set up again.
+        db.delete_user_mfa("with-code").unwrap();
+        assert!(!used(&tokens[0]));
+    }
+
+    #[test]
     fn a_session_ends_when_nobody_uses_it() {
         let db = Datastore::in_memory().unwrap();
         let session = |minutes_ago: i64| {
@@ -1329,6 +1365,7 @@ mod tests {
                 username: "alice".to_string(),
                 created_at: Utc::now() - Duration::minutes(minutes_ago),
                 expires_at: Utc::now() + Duration::hours(8),
+                second_factor: false,
             };
             db.put_session(&session).unwrap();
             session.token

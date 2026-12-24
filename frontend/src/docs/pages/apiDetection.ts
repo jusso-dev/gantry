@@ -254,7 +254,7 @@ export const PAGES: DocPage[] = [
         heading: 'MFA, password policy, bootstrap admin and login throttling',
         bullets: [
           'TOTP MFA is per user. When it is on, `POST /api/v4/auth/login` needs `totp_code` or `recovery_code`. Enrolment endpoints accept the session cookie only; API keys are rejected.',
-          '`GANTRY_REQUIRE_MFA=true` is enforced in one place only: quarantine review refuses reviewers who have not enrolled TOTP. It does not ask for a code at review time.',
+          '`GANTRY_REQUIRE_MFA=true` is enforced in one place only: quarantine review refuses anybody who did not use a second factor to sign in. With single sign-on, that is a provider that says so in its token (`amr`) or has `enforces_mfa` on. It does not ask for a code at review time.',
           '`GANTRY_ISM_PASSWORD_POLICY=true` enforces ISM-0421 passphrase complexity (14 or more characters, or 10 or more with three of the four character classes) when a password is set.',
           'Bootstrap administrator: on a new datastore the server creates `admin`. If `GANTRY_ADMIN_PASSWORD` is set it is used (on a non-loopback bind the value `gantry-admin` is refused). If it is unset on a loopback bind, a random password is written once to `bootstrap-admin-password.txt` in the data directory. If it is unset on any other bind, the server refuses to start.',
           'Login throttling, per 5-minute window: 60 attempts per IP, 15 per IP and username, and 5 MFA code attempts per IP and username. Throttled logins return `401 Too many failed login attempts; please wait before retrying` (401, not 429).',

@@ -4373,7 +4373,7 @@ async fn government_tender_pillars_cross_domain_sod_mfa_shares_idempotency_and_c
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // Login with single-use recovery code succeeds
-    let (st, _, _) = h
+    let (st, signed_in, _) = h
         .json_req(
             Method::POST,
             "/api/v4/auth/login",
@@ -4386,6 +4386,12 @@ async fn government_tender_pillars_cross_domain_sod_mfa_shares_idempotency_and_c
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+    let cookie = signed_in["set-cookie"].to_str().unwrap();
+    let (_, _, status) = h
+        .json_req(Method::GET, "/api/v4/auth/mfa/status", Some(cookie), None)
+        .await;
+    assert_eq!(status["api_response"]["signed_in_with_mfa"], true);
+    assert_eq!(status["api_response"]["single_sign_on"], false);
 
     // Reusing the same recovery code must fail (single-use burn!)
     let (st, _, _) = h

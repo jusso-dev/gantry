@@ -2387,21 +2387,30 @@ pub async fn review_quarantine(
         ));
     }
     if state.require_mfa && !state.no_auth {
-        let mfa_active = state
-            .db()
-            .get_user_mfa(&user.username)?
-            .is_some_and(|m| m.enabled);
-        if !mfa_active {
+        // Single sign-on does not ask for the Gantry code, so having one is not enough in a browser.
+        let used_mfa = if caller.is_session_cookie {
+            caller.session_second_factor
+        } else {
+            state
+                .db()
+                .get_user_mfa(&user.username)?
+                .is_some_and(|m| m.enabled)
+        };
+        if !used_mfa {
             let _ = state.db().append_audit_log(
                 &user.username,
                 "transfer.mfa_required_blocked",
                 id.trim(),
                 "denied",
-                json!({ "reason": "GANTRY_REQUIRE_MFA active but reviewer has no active TOTP MFA" }),
+                json!({ "reason": "GANTRY_REQUIRE_MFA active but reviewer did not sign in with a second factor" }),
             );
             return Err(ApiError::Forbidden(
-                "Organization policy (GANTRY_REQUIRE_MFA) requires active TOTP MFA enrollment before approving or reviewing cross-domain transfers"
-                    .to_string(),
+                if state.db().has_oidc_identity(&user.username)? {
+                    "Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA), and your identity provider did not say that it asked you for a second factor. Ask an administrator to check the provider's settings."
+                } else {
+                    "Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA). Turn on two-factor authentication under Transfers → Folders & identity."
+                }
+                .to_string(),
             ));
         }
     }
@@ -4811,17 +4820,21 @@ pub struct MfaCodeRequest {
 /// `GET /api/v4/auth/mfa/status` — Return TOTP MFA enrollment status for the current user.
 pub async fn mfa_status(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<MfaStatusResponse>> {
-    let status = match state.db().get_user_mfa(&user.username)? {
+    let user = &caller.user;
+    let mut status = match state.db().get_user_mfa(&user.username)? {
         Some(rec) => MfaStatusResponse {
             enabled: rec.enabled,
             enrolled_at: rec.enrolled_at,
             recovery_codes_remaining: rec.recovery_hashes.len(),
             pending: !rec.enabled,
+            ..MfaStatusResponse::default()
         },
         None => MfaStatusResponse::default(),
     };
+    status.signed_in_with_mfa = caller.session_second_factor;
+    status.single_sign_on = state.db().has_oidc_identity(&user.username)?;
     ok(status)
 }
 
@@ -4994,7 +5007,7 @@ pub async fn mfa_verify(
         Some(
             state
                 .db()
-                .create_session(&user.username, state.session_duration_secs)?,
+                .create_session_with(&user.username, state.session_duration_secs, true)?,
         )
     } else {
         None
@@ -5017,6 +5030,8 @@ pub async fn mfa_verify(
         enrolled_at: activated.enrolled_at,
         recovery_codes_remaining: activated.recovery_hashes.len(),
         pending: false,
+        signed_in_with_mfa: true,
+        single_sign_on: state.db().has_oidc_identity(&user.username)?,
     })?;
     if let Some(session) = rotated_session {
         let secure_attr = if request_is_https(&headers, &state) {
@@ -5930,15 +5945,19 @@ async fn complete_oidc_login(
     }
 
     // 8. Issue hashed Gantry session cookie & clear single-use binding cookie.
-    let session = state
-        .db()
-        .create_session(&user_record.username, state.session_duration_secs)?;
+    let second_factor = verified.second_factor || provider.enforces_mfa;
+    let session = state.db().create_session_with(
+        &user_record.username,
+        state.session_duration_secs,
+        second_factor,
+    )?;
     audit(
         &user_record.username,
         "auth.oidc.login",
         &provider.id,
         "success",
         json!({ "access_reduced": access_reduced,
+            "second_factor": second_factor,
             "issuer": verified.issuer,
             "subject": verified.subject,
             "is_admin": user_record.is_admin,

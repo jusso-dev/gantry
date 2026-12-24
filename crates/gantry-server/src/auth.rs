@@ -47,7 +47,9 @@ impl ApiKeyAcls {
 
 /// Internal request extension marking that `AuthUser` authenticated via `gantry_session` cookie.
 #[derive(Debug, Clone, Copy)]
-struct SessionCookieAuth;
+struct SessionCookieAuth {
+    second_factor: bool,
+}
 
 /// Authenticated caller with principal metadata (API-key ACLs and session-cookie origin).
 #[derive(Debug, Clone)]
@@ -55,6 +57,8 @@ pub struct CallerAuth {
     pub user: User,
     pub api_key_acls: Option<Vec<String>>,
     pub is_session_cookie: bool,
+    /// Whether a second factor was used to start this browser session.
+    pub session_second_factor: bool,
 }
 
 impl CallerAuth {
@@ -269,7 +273,9 @@ impl FromRequestParts<AppState> for AuthUser {
                             .map_err(ApiError::from)?
                         {
                             if user.is_active {
-                                parts.extensions.insert(SessionCookieAuth);
+                                parts.extensions.insert(SessionCookieAuth {
+                                    second_factor: session.second_factor,
+                                });
                                 return Ok(AuthUser(user));
                             }
                             return Err(ApiError::Unauthorized(
@@ -299,11 +305,12 @@ impl FromRequestParts<AppState> for CallerAuth {
             .extensions
             .get::<ApiKeyAcls>()
             .map(|acls| acls.0.clone());
-        let is_session_cookie = parts.extensions.get::<SessionCookieAuth>().is_some();
+        let session = parts.extensions.get::<SessionCookieAuth>();
         Ok(CallerAuth {
             user,
             api_key_acls,
-            is_session_cookie,
+            is_session_cookie: session.is_some(),
+            session_second_factor: session.is_some_and(|s| s.second_factor),
         })
     }
 }

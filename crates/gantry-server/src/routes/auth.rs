@@ -184,6 +184,7 @@ pub async fn login(
     }
 
     // Enforce TOTP MFA / single-use recovery code when enabled on the account.
+    let mut second_factor = false;
     if let Some(mfa) = state.db().get_user_mfa(&user.username)? {
         if mfa.enabled {
             let supplied_totp = req
@@ -244,6 +245,7 @@ pub async fn login(
                 ));
             }
             state.clear_login_failures(&mfa_rate_key);
+            second_factor = true;
         }
     }
 
@@ -267,9 +269,11 @@ pub async fn login(
 
     state.clear_login_failures(&pair_rate_key);
 
-    let session = state
-        .db()
-        .create_session(&fresh_user.username, state.session_duration_secs)?;
+    let session = state.db().create_session_with(
+        &fresh_user.username,
+        state.session_duration_secs,
+        second_factor,
+    )?;
     // Atomically update ONLY `last_login` (never full-row `put_user` with a stale snapshot).
     let _ = state
         .db()

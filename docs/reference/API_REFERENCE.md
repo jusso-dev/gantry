@@ -139,7 +139,7 @@ Role matching in `caller_has_explicit_role` is case-insensitive but does not tri
 ### 2.6 MFA and password policy
 
 - **TOTP MFA** is per user. When enabled, `POST /api/v4/auth/login` requires `totp_code` or `recovery_code` (see [5.2](#post-apiv4authlogin)). Enrolment endpoints are in [section 6](#6-users-and-mfa).
-- **`GANTRY_REQUIRE_MFA=true`** is enforced in exactly one place: `POST /api/v4/transfer/quarantine/{id}/review` refuses reviewers who have not enrolled TOTP (`transfers.rs:2249`). It does not force a TOTP code at review time, and it is not checked by any admin policy mutation, despite the flag's help text (`config.rs:35`).
+- **`GANTRY_REQUIRE_MFA=true`** is enforced in exactly one place: `POST /api/v4/transfer/quarantine/{id}/review` refuses reviewers who did not use a second factor to sign in. With single sign-on, that is a provider whose ID token has `mfa` in `amr`, or whose `enforces_mfa` setting is on. For an API key, its owner must have TOTP enabled. It does not force a TOTP code at review time, and it is not checked by any admin policy mutation, despite the flag's help text (`config.rs:35`).
 - **`GANTRY_ISM_PASSWORD_POLICY=true`** enforces ISM-0421 passphrase complexity (14 or more characters, or 10 or more with three of the four character classes) when a password is set through `POST /api/v4/user/{username}`.
 
 ### 2.7 Bootstrap administrator
@@ -898,10 +898,10 @@ curl -fsS -X POST https://gantry.example/api/v4/user/jsmith \
 - Rate limit: buckets `mfa_enroll:`, `mfa_verify:` and `mfa_disable:` followed by the lowercased username. Each allows 5 attempts (`MAX_MFA_ATTEMPTS`) per 300 s window, counted per attempt, not per failure. The bucket is cleared on success.
 
 #### `GET /api/v4/auth/mfa/status`
-**Auth:** `AuthUser`. API keys need ACL `R`.
+**Auth:** `CallerAuth`. API keys need ACL `R`.
 **Purpose:** Returns the caller's MFA enrolment status.
 **Path parameters / Query parameters / Request body:** None.
-**Response:** `api_response` = `MfaStatusResponse`. With no record, `{enabled:false, enrolled_at:null, recovery_codes_remaining:0, pending:false}`. A pending (unverified) enrolment shows `enabled:false`, `pending:true` and `recovery_codes_remaining:8`.
+**Response:** `api_response` = `MfaStatusResponse`. With no record, `{enabled:false, enrolled_at:null, recovery_codes_remaining:0, pending:false}`. `signed_in_with_mfa` says whether a second factor was used for this session, and `single_sign_on` whether the account belongs to an identity provider. A pending (unverified) enrolment shows `enabled:false`, `pending:true` and `recovery_codes_remaining:8`.
 **Errors:** Standard auth errors.
 
 #### `POST /api/v4/auth/mfa/enroll`
@@ -5381,7 +5381,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 #### `POST /api/v4/transfer/quarantine/{id}/review`
 **Auth:** `CallerAuth` (an API key needs `W`). Checks run in this order:
 1. `caller_can_approve`: effective admin or role `"approver"`.
-2. If `GANTRY_REQUIRE_MFA` / `--require-mfa` is on and the server is not in `--no-auth` mode, the reviewer must have **enrolled and enabled** TOTP MFA. No TOTP code is requested or verified in this call.
+2. If `GANTRY_REQUIRE_MFA` / `--require-mfa` is on and the server is not in `--no-auth` mode, the reviewer must have signed in with a second factor (see [2.6](#26-mfa-and-password-policy)). No TOTP code is requested or verified in this call.
 3. `urgent_override: true` requires an effective admin.
 4. Clearance for `classification`, `target_classification` and `highest_detected_marking`.
 5. Separation of duties: the reviewer must differ from `submitter` and from `sponsor` (case-insensitive).
@@ -5421,7 +5421,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 **Errors:**
 - 403:
   - `"Approver or administrator role required to review quarantined transfers"`
-  - `"Organization policy (GANTRY_REQUIRE_MFA) requires active TOTP MFA enrollment before approving or reviewing cross-domain transfers"`
+  - `"Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA)…"`, and what to do about it
   - `"Only an administrator with extended (E) privileges may use urgent_override"`
   - `"Insufficient classification clearance"`
   - `"Separation of duties violation: submitter cannot review or approve their own transfer"`
@@ -6394,6 +6394,7 @@ Source: `crates/gantry-server/src/routes/transfers.rs:4710-5580` and `crates/gan
 | `clearance_mappings` | map\<string, string\> | no | `{}` | IdP group to clearance. The highest rank wins. |
 | `allowed_tenant_ids` | string[] | no | `[]` | Entra ID multi-tenant (`{tenantid}`, `common`, `organizations`) issuer matching works only if this is non-empty and contains the token's `tid`. |
 | `allow_jit_provisioning` | bool | no | `false` | |
+| `enforces_mfa` | bool | no | `false` | The provider asks everybody for a second factor, even if its tokens do not say so. |
 | `updated_at` | RFC 3339 | no | now | Overwritten on PUT. Any change invalidates outstanding OIDC states. |
 
 **OIDC URL validation** (`validate_oidc_url`, `enterprise_auth.rs:425`):

@@ -229,7 +229,9 @@ Each operator (especially `admin` and `approver` accounts) should enroll RFC 623
 4. Enter the 6-digit code and click **Verify & activate** (`POST /api/v4/auth/mfa/verify`).
 5. Subsequent logins will return an MFA challenge requiring a 6-digit `totp_code` or single-use `recovery_code` (strictly rate-limited to 5 attempts per window).
 
-`GANTRY_REQUIRE_MFA=true` is enforced in one place only: reviewing quarantined transfers (`POST /api/v4/transfer/quarantine/{id}/review`) is refused for reviewers who have not enrolled TOTP. It does not force MFA at sign-in or for admin changes.
+`GANTRY_REQUIRE_MFA=true` is enforced in one place only: reviewing quarantined transfers (`POST /api/v4/transfer/quarantine/{id}/review`) is refused for reviewers who did not use a second factor when they signed in. It does not force MFA at sign-in or for admin changes.
+
+People who use single sign-on do not get asked for a Gantry code, so for them the second factor is up to the identity provider. It counts if the provider's token says so (`mfa` in the `amr` claim), or if you tick **This provider always asks for a second factor** in its settings. Tick it only if the provider enforces that for everybody, because Gantry cannot check. Entra ID leaves `amr` out, so it needs the tick.
 
 To reset a user's MFA (for example a lost device), an administrator calls `DELETE /api/v4/user/{username}/mfa`; there is no console control for this. It also signs the user out everywhere and revokes their API keys.
 
@@ -251,6 +253,7 @@ Configure single sign-on (Entra ID / Azure AD, Okta, Keycloak, Authentik, PingFe
    - **Group Claim**: `groups`
    - **Role Mappings**: map IdP group names/IDs to Gantry roles (e.g. `SG-Gantry-Approvers` → `approver`, `SG-Gantry-Auditors` → `auditor`, `SG-Gantry-Admins` → `admin`). Only a mapped role of `admin` or `administrator` grants administrator rights; `administration` does not.
    - **Clearance Mappings**: map IdP groups to max classification (e.g. `SG-Clearance-NV1` → `SECRET`)
+   - **This provider always asks for a second factor**: see [Enforcing TOTP MFA](#3-enforcing-totp-mfa--recovery-codes) above.
    - **Create an account when someone first signs in**: tick this unless everyone already has an account from this provider. While it is off, nobody new can sign in.
 4. Save, sign out, and use the **Continue with …** button on the sign-in page. If it fails, the reason is in **Status → Security Audit Log** under `auth.oidc.authorize` if the provider's page never opened, and `auth.oidc.callback` if it did.
 
@@ -603,7 +606,7 @@ Under the **Detection** section in the left rail:
 - **Readiness:** `GET /readyz` (unauthenticated — verifies SQLite datastore + filestore accessibility; wire to load balancer & readiness probe).
 - **Prometheus Metrics:** `GET /metrics` — exposes `gantry_uptime_seconds`, `gantry_storage_bytes`, `gantry_queue_depth`, `gantry_active_submissions`, `gantry_external_queue_depth`, `gantry_live_ws_subscribers`, `gantry_records_total{collection=...}`, and `gantry_icap_*` counters. Requires admin auth by default; set `GANTRY_METRICS_PUBLIC=true` only if `/metrics` is restricted to an internal scrape network.
 - **JSON Logging:** Set `GANTRY_LOG_FORMAT=json` and `GANTRY_LOG_LEVEL=info` (or fine-grained `RUST_LOG=info,gantry_server=debug`) for log shippers. `RUST_LOG` takes precedence when set, and the container image and compose file always set it, so in Docker change `RUST_LOG` rather than `GANTRY_LOG_LEVEL`.
-- **Security Audit Log:** Inspect logins, MFA events, user/role changes, policy edits, quarantine decisions, and feed imports on **System → Status** (`/status`) or via `GET /api/v4/system/audit?limit=50&action=auth.login` (admin-only).
+- **Security Audit Log:** Inspect logins, MFA events, user/role changes, policy edits, quarantine decisions, and feed imports on **System → Status** (`/status`) or via `GET /api/v4/system/audit?limit=50&action=auth.login` (administrators, and auditors with the highest clearance).
 
 ### 2. Safe Backup & Restore
 
@@ -692,6 +695,6 @@ curl -fsS http://127.0.0.1:8080/readyz
 | `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | `15` | Minutes without activity before a person is signed out (`0` disables) |
 | `--ocr-models` | `GANTRY_OCR_MODELS` | *(off; on in the container)* | Folder with the text recognition models, which turns on reading of pictures and scanned pages |
 | `--ocr-seconds` | `GANTRY_OCR_SECONDS` | `30` | Seconds allowed for reading the pictures in one file; a file that needs longer is held |
-| `--require-mfa` | `GANTRY_REQUIRE_MFA` | `false` | Require TOTP enrolment before a reviewer can review quarantined transfers (the only place it is enforced) |
+| `--require-mfa` | `GANTRY_REQUIRE_MFA` | `false` | Require a second factor at sign-in before a reviewer can review quarantined transfers (the only place it is enforced) |
 
 This table is a selection. For every flag and environment variable, see the [Configuration Reference](reference/CONFIGURATION.md).

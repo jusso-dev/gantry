@@ -255,7 +255,7 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 | `--cookie-secure` | `GANTRY_COOKIE_SECURE` | Flag / `true`, `false` | `false` | Always mark the `gantry_session` cookie `Secure` and send HSTS. |
 | `--metrics-public` | `GANTRY_METRICS_PUBLIC` | Flag / `true`, `false` | `false` | Allow unauthenticated `GET /metrics`. |
 | `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | Unsigned 32-bit integer | `600` | Requests per minute per client IP. `0` disables rate limiting. |
-| `--require-mfa` | `GANTRY_REQUIRE_MFA` | Flag / `true`, `false` | `false` | Require active TOTP MFA before reviewing quarantined transfers. |
+| `--require-mfa` | `GANTRY_REQUIRE_MFA` | Flag / `true`, `false` | `false` | Require a second factor at sign-in before reviewing quarantined transfers. |
 | `--trusted-proxies` | `GANTRY_TRUSTED_PROXIES` | Addresses and CIDR ranges, comma-separated | Unset | Load balancers and reverse proxies whose `X-Forwarded-For` header is believed. |
 | `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | Minutes | `15` | Sign people out after this long without activity. `0` sets no limit. |
 | `--ocr-models` | `GANTRY_OCR_MODELS` | Folder | Unset (`/usr/share/gantry/ocr` in the container) | Read the text in pictures and scanned pages, using the models in this folder. |
@@ -332,7 +332,8 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 ### `--require-mfa` / `GANTRY_REQUIRE_MFA`
 
 - The final value is the flag value OR the environment value. Both are read.
-- Enforced in one place: `POST /api/v4/transfer/quarantine/{id}/review`. A reviewer without enabled TOTP MFA gets HTTP 403: `Organization policy (GANTRY_REQUIRE_MFA) requires active TOTP MFA enrollment before approving or reviewing cross-domain transfers`, and an audit event `transfer.mfa_required_blocked` is written.
+- Enforced in one place: `POST /api/v4/transfer/quarantine/{id}/review`. A reviewer who signed in without a second factor gets HTTP 403, and an audit event `transfer.mfa_required_blocked` is written. For an API key, its owner must have TOTP enabled.
+- With single sign-on, the second factor counts if the provider's ID token has `mfa` in `amr`, or if the provider's `enforces_mfa` setting is on.
 - The flag help text also mentions "admin policy mutations". No such check exists in the code.
 - Not enforced when `--no-auth` is on.
 - Users enrol MFA from the console (see §20).
