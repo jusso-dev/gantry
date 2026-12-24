@@ -3436,10 +3436,12 @@ function IdentityAndConnectorsTab({
         <div className="g-panel-header">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Two-factor authentication (TOTP)
+              {ssoHandlesMfa ? 'Two-factor authentication' : 'Two-factor authentication (TOTP)'}
             </h2>
             <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
-              Authenticator app enrollment and offline recovery codes.
+              {ssoHandlesMfa
+                ? 'A second check of who you are when you sign in.'
+                : 'Authenticator app enrollment and offline recovery codes.'}
             </p>
           </div>
           <button
