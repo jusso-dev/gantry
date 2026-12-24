@@ -2409,7 +2409,18 @@ impl<'a> CondEval<'a> {
         res
     }
 
+    /// How many matches were kept of the string counted next, if there may be more.
+    fn open_count(&self) -> Option<i64> {
+        match self.peek() {
+            Some(CondTok::StringCount(id)) if self.cut_short.contains(id.as_str()) => {
+                Some(self.matches.get(id.as_str()).map_or(0, Vec::len) as i64)
+            }
+            _ => None,
+        }
+    }
+
     fn parse_cmp(&mut self) -> Result<EvalVal, String> {
+        let open_lhs = self.open_count();
         let lhs = self.parse_primary()?;
         let op = match self.peek() {
             Some(
@@ -2423,10 +2434,19 @@ impl<'a> CondEval<'a> {
             _ => return Ok(lhs),
         };
         self.next();
+        let open_rhs = self.open_count();
         let rhs = self.parse_primary()?;
         let a = lhs.as_int();
         let b = rhs.as_int();
         let res = match op {
+            // The real count can be any number from the kept one up.
+            CondTok::Eq if self.assume && open_lhs.or(open_rhs).is_some() => {
+                match (open_lhs, open_rhs) {
+                    (Some(kept), None) => b >= kept,
+                    (None, Some(kept)) => a >= kept,
+                    _ => true,
+                }
+            }
             CondTok::Eq => a == b,
             CondTok::Ne => a != b,
             CondTok::Lt => a < b,
@@ -3671,6 +3691,10 @@ rule Regex_Ascii_And_Wide {
         assert_eq!(scan("#a == 75", &many(75)), found);
         assert_eq!(scan("#a == 3", &many(500)), clean);
         assert_eq!(scan("#a > 20000", &many(20_001)), unsure);
+        assert_eq!(scan("#a == 10001", &many(10_001)), unsure);
+        assert_eq!(scan("10001 == #a", &many(10_001)), unsure);
+        assert_eq!(scan("#a == 10001", &many(9_000)), clean);
+        assert_eq!(scan("#a == 3 and #a > 20000", &many(20_001)), clean);
         // Matches are kept from the start of the file, so an early position is certain.
         let late = [b"  ".to_vec(), many(500)].concat();
         assert_eq!(scan("$a at 0", &late), clean);
