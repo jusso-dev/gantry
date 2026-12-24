@@ -47,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **A misspelt clearance in a single sign-on provider's group mappings is refused when it is saved.** People in that group used to get the lowest clearance with no explanation. The audit log now has the mappings, because they decide who is an administrator.
+- The audit log records when an external scanning service registers for the first time or changes version.
 - **Emails about transfers use the government's spelling of markings.** Gantry wrote `SEC=OFFICIAL: Sensitive` with a space, which mail systems set up as Microsoft suggests take to be OFFICIAL. The messages also have the date, ID, and encoding headers that they lacked, and file names with accents arrive intact.
 - **The console offers the deployment's own markings everywhere.** Submitting a file, creating a user, and looking up an indicator only offered TLP markings, so with the Australian preset the real names were not shown and `TOP SECRET` could not be chosen.
 - **Looking up an indicator with a restricted marking checks the local badlist.** The page said so, but the lookup was refused before that, so a known bad file was not reported. Nothing is sent to outside services, as before.

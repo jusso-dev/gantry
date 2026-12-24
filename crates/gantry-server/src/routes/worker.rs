@@ -200,7 +200,22 @@ pub async fn register_service(
             "External service manifest must include a non-empty 'name'".to_string(),
         ));
     }
+    let before = state.engine.registry().get_spec(spec.name.trim())?;
     let registered = state.engine.registry().register_external(spec)?;
+    // Workers register each time they start. Only something new is worth recording.
+    if before.is_none_or(|before| before.version != registered.version) {
+        let _ = state.db().append_audit_log(
+            "external_worker",
+            "service.register",
+            &registered.name,
+            "success",
+            json!({
+                "version": registered.version,
+                "stage": registered.stage,
+                "enabled": registered.enabled,
+            }),
+        );
+    }
     ok(registered)
 }
 

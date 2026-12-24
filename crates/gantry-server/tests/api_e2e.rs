@@ -1069,6 +1069,25 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(reg["api_response"]["is_external"], true);
+    let mut manifest = reg["api_response"].clone();
+    for (version, recorded) in [("1.0.0", 1), ("1.1.0", 2), ("1.1.0", 2)] {
+        manifest["version"] = json!(version);
+        let (st, _, body) = h
+            .json_req(
+                Method::PUT,
+                "/api/v1/service/register",
+                None,
+                Some(manifest.clone()),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (_, entries) = h
+            .state
+            .db()
+            .list_audit_logs(10, 0, Some("service.register"))
+            .unwrap();
+        assert_eq!(entries, recorded, "version {version}");
+    }
 
     let blob = b"worker-extracted-artifact";
     let blob_sha = hex::encode(Sha256::digest(blob));

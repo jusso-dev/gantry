@@ -43,6 +43,8 @@ pub fn au_pspf_ism_config() -> ClassificationDefinition {
                 short_name: "OS".to_string(),
                 aliases: vec![
                     "OFFICIAL:SENSITIVE".to_string(),
+                    "OFFICIAL-SENSITIVE".to_string(),
+                    "OFFICIAL SENSITIVE".to_string(),
                     "O:S".to_string(),
                     "SENSITIVE".to_string(),
                     "TLP:GREEN".to_string(),
@@ -89,7 +91,11 @@ pub fn au_pspf_ism_config() -> ClassificationDefinition {
                 lvl: 140,
                 name: "TOP SECRET".to_string(),
                 short_name: "TS".to_string(),
-                aliases: vec!["TOP_SECRET".to_string(), "TOPSECRET".to_string()],
+                aliases: vec![
+                    "TOP_SECRET".to_string(),
+                    "TOP-SECRET".to_string(),
+                    "TOPSECRET".to_string(),
+                ],
                 css: CssStyle {
                     color: Color::Error,
                     banner: Some("#7f1d1d".to_string()),
@@ -279,10 +285,17 @@ mod tests {
                 .unwrap(),
             "TS"
         );
-        assert_eq!(
-            engine.normalize_classification("TOPSECRET", true).unwrap(),
-            "TOP SECRET"
-        );
+        for (written, level) in [
+            ("TOPSECRET", "TOP SECRET"),
+            ("Top-Secret", "TOP SECRET"),
+            ("OFFICIAL-Sensitive", "OFFICIAL: SENSITIVE"),
+            ("OFFICIAL Sensitive", "OFFICIAL: SENSITIVE"),
+        ] {
+            assert_eq!(
+                engine.normalize_classification(written, true).unwrap(),
+                level
+            );
+        }
     }
 
     #[test]

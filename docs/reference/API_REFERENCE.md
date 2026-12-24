@@ -6399,7 +6399,7 @@ Source: `crates/gantry-server/src/routes/transfers.rs:4710-5580` and `crates/gan
 | `scopes` | string[] | no | `[]` | If empty, `openid profile email` is used. |
 | `group_claim` | string | no | `"groups"` | Extra claim read for groups. |
 | `role_mappings` | map\<string, string[]\> | no | `{}` | IdP group to Gantry roles. Group names match case-insensitively. |
-| `clearance_mappings` | map\<string, string\> | no | `{}` | IdP group to clearance. The highest rank wins. |
+| `clearance_mappings` | map\<string, string\> | no | `{}` | IdP group to clearance. Each one must be a marking that this deployment has, otherwise 400 `"clearance_mappings: '<group>' has a marking that does not exist: …"`. The highest level wins. |
 | `allowed_tenant_ids` | string[] | no | `[]` | Entra ID multi-tenant (`{tenantid}`, `common`, `organizations`) issuer matching works only if this is non-empty and contains the token's `tid`. |
 | `allow_jit_provisioning` | bool | no | `false` | |
 | `enforces_mfa` | bool | no | `false` | The provider asks everybody for a second factor, even if its tokens do not say so. |
@@ -6414,18 +6414,6 @@ Source: `crates/gantry-server/src/routes/transfers.rs:4710-5580` and `crates/gan
 - Rejected IPs: any non-global IP (`is_forbidden_callback_ip`).
 - Error format: `"<label> must use https://"`, `"<label> failed SSRF validation: …"`, and so on.
 - A test-only loopback mode (`AppState::with_oidc_allow_loopback`) allows `http://127.0.0.1:`, `http://localhost:` and `http://[::1]:`. It is not exposed through configuration.
-
-**Clearance rank** (`clearance_rank`). The part before `//` is upper-cased, then ranked:
-
-| Rank | Labels |
-|---|---|
-| 100 | OFFICIAL, O, UNOFFICIAL, UNCLASSIFIED, UNRESTRICTED, U, TLP:CLEAR, TLP:WHITE, TLP:C, TLP:W |
-| 110 | OFFICIAL: SENSITIVE, OFFICIAL:SENSITIVE, OS, O:S, SENSITIVE, TLP:GREEN, TLP:G |
-| 120 | PROTECTED, P, PROT, CONFIDENTIAL, TLP:AMBER, TLP:A |
-| 125 | TLP:AMBER+STRICT, TLP:AMBER_STRICT, TLP:A+S |
-| 130 | SECRET, S, SEC, RESTRICTED, TLP:RED, TLP:R |
-| 140 | TOP SECRET, TOP_SECRET, TOPSECRET, TS |
-| 0 | anything else |
 
 #### `GET /api/v4/auth/sso/providers`
 **Auth:** **Unauthenticated access allowed.** The handler tries `AdminUser` internally. If that fails for any reason, including bad credentials, the caller gets the public view with no error.

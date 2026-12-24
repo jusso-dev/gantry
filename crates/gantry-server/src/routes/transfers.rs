@@ -360,22 +360,6 @@ fn is_external_egress_prohibited(state: &AppState, classification: &str) -> bool
     if state.is_restricted_classification(classification) {
         return true;
     }
-    let upper = classification.trim().to_ascii_uppercase();
-    let base = upper.split("//").next().unwrap_or(&upper).trim();
-    if matches!(
-        base,
-        "TLP:RED"
-            | "TLP:R"
-            | "TLP:AMBER+STRICT"
-            | "TLP:AMBER_STRICT"
-            | "TLP:A+S"
-            | "SECRET"
-            | "TOP SECRET"
-            | "TOP_SECRET"
-            | "TOPSECRET"
-    ) {
-        return true;
-    }
     if !state
         .markings()
         .restricted()
@@ -5239,6 +5223,14 @@ pub async fn put_sso_provider(
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
 
+    for (group, clearance) in &p.clearance_mappings {
+        if let Err(err) = state.markings().parts(clearance) {
+            return Err(ApiError::BadRequest(format!(
+                "clearance_mappings: '{group}' has a marking that does not exist: {err}"
+            )));
+        }
+    }
+
     p.updated_at = Utc::now();
     state.db().put_sso_provider(&p)?;
     let _ = state.db().append_audit_log(
@@ -5251,6 +5243,10 @@ pub async fn put_sso_provider(
             "kind": p.kind,
             "enabled": p.enabled,
             "issuer_url": p.issuer_url,
+            "role_mappings": p.role_mappings,
+            "clearance_mappings": p.clearance_mappings,
+            "allow_jit_provisioning": p.allow_jit_provisioning,
+            "enforces_mfa": p.enforces_mfa,
         }),
     );
 
@@ -5723,12 +5719,11 @@ async fn complete_oidc_login(
     })?;
 
     // 6. Map external IdP groups/roles to Gantry roles and security clearance.
-    let default_clearance = state.markings().unrestricted().to_string();
     let (mut mapped_roles, mapped_clearance) = enterprise_auth::map_external_groups(
         &verified.groups,
         &provider.role_mappings,
         &provider.clearance_mappings,
-        &default_clearance,
+        state.markings(),
     );
     if mapped_roles.is_empty() {
         mapped_roles.push("user".to_string());
@@ -5739,7 +5734,7 @@ async fn complete_oidc_login(
     let normalized_clearance = state
         .markings()
         .normalize_classification(&mapped_clearance, true)
-        .unwrap_or(default_clearance);
+        .unwrap_or_else(|_| state.markings().unrestricted().to_string());
 
     // 7. Resolve user strictly via durable `(provider_id, issuer, subject)` identity binding
     //    (Council C1: NEVER auto-link to an existing unlinked local account by username/email!).

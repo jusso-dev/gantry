@@ -101,3 +101,33 @@ async fn a_dlp_policy_that_is_turned_off_is_reported_as_skipped() {
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("DLP policy 'agency' is turned off"), "{body}");
 }
+
+#[tokio::test]
+async fn a_clearance_that_does_not_exist_is_refused_when_saving_a_provider() {
+    let server = Server::new();
+    let admin = server.person("root", true);
+    let path = "/api/v4/auth/sso/providers/agency";
+    let provider = |clearance: &str| {
+        json!({
+            "id": "agency", "name": "Agency", "kind": "oidc", "enabled": false,
+            "issuer_url": "https://login.example.org", "client_id": "gantry",
+            "redirect_uri": "https://gantry.example.org/api/v4/auth/oidc/callback",
+            "clearance_mappings": { "Cleared": clearance },
+        })
+    };
+    let (status, body) = server
+        .call(&admin, "put", path, &provider("TLP:AMBR"))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("'Cleared' has a marking"), "{body}");
+    let (status, body) = server
+        .call(&admin, "put", path, &provider("TLP:AMBER"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (entries, _) = server
+        .engine
+        .db()
+        .list_audit_logs(1, 0, Some("sso.save"))
+        .unwrap();
+    assert!(format!("{:?}", entries[0]).contains("TLP:AMBER"));
+}
