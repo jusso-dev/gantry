@@ -662,15 +662,37 @@ fn extract_ole2(
         let is_file = ["executable/", "archive/", "document/", "code/html"]
             .iter()
             .any(|kind| file_type.starts_with(kind));
-        if !is_attachment && !is_file {
+        if !is_attachment && !is_file && stream.embedded.is_none() {
             continue;
         }
         if state.limit_reached(params.max_extracted) {
             break;
         }
-        let (name, _) = sanitize_member_name(&stream.path);
+        let (name, _) = sanitize_member_name(stream.embedded.as_ref().unwrap_or(&stream.path));
         let description = format!("Embedded in {}", params.file_name);
         record_extracted_member(state, out, params, name, stream.bytes, description);
+    }
+}
+
+/// Unpack the files embedded in an RTF document.
+fn extract_rtf_objects(
+    objects: Result<Vec<crate::EmbeddedFile>, String>,
+    params: &ExtractParams,
+    state: &mut ExtractState,
+    out: &mut ResultBuilder,
+) {
+    let files = match objects {
+        Ok(files) => files,
+        Err(reason) => return state.note_not_inspected(reason),
+    };
+    state.container_format = "RTF".to_string();
+    for file in files {
+        if state.limit_reached(params.max_extracted) {
+            break;
+        }
+        let (name, _) = sanitize_member_name(&file.name);
+        let description = format!("Embedded in {}", params.file_name);
+        record_extracted_member(state, out, params, name, file.bytes, description);
     }
 }
 
@@ -1275,6 +1297,8 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
         extract_tar(data, params, &mut state, &mut out);
     } else if let Some(streams) = crate::read_ole2(data, MAX_TOTAL_EXTRACTED) {
         extract_ole2(streams, params, &mut state, &mut out);
+    } else if let Some(objects) = crate::rtf_objects(data) {
+        extract_rtf_objects(objects, params, &mut state, &mut out);
     } else if crate::cdr::looks_like_eml(data)
         || params.file_name.to_ascii_lowercase().ends_with(".eml")
     {

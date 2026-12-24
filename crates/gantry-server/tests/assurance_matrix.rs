@@ -7,6 +7,9 @@
 //! The results are published in `docs/ASSURANCE_MATRIX.md`, and this test fails if that file is out
 //! of date. After an intended change, run it with `GANTRY_UPDATE_DOCS=1` and review the difference.
 
+#[path = "../../gantry-core/tests/support/embedded_samples.rs"]
+mod embedded_samples;
+
 use std::collections::BTreeSet;
 use std::io::{Cursor, Write};
 use std::path::{Path as FsPath, PathBuf};
@@ -106,6 +109,8 @@ enum PdfText {
     Watermark,
     /// As glyph numbers with nothing to say what they are.
     Unreadable,
+    /// As glyph numbers, with a heading whose glyphs the table leaves out.
+    UnreadableHeading,
 }
 
 /// A PDF whose text is compressed, as real ones are.
@@ -133,6 +138,9 @@ fn pdf(text: &str, stored: PdfText) -> Vec<u8> {
         }
         let codes: String = text.bytes().map(|b| format!("{:04X}", b + 1)).collect();
         shown = format!("<{codes}>");
+        if stored == PdfText::UnreadableHeading {
+            shown = format!("<02530245024302520245> Tj 0 -20 Td {shown}");
+        }
     }
     let font = doc.add_object(font);
     let mut resources = dictionary! { "Font" => dictionary! { "F1" => font } };
@@ -573,6 +581,11 @@ fn unreadable_samples() -> Vec<Sample> {
             [b"MZ".as_slice(), &[0; 600]].concat(),
         ),
         ("web page named as a PDF", "figures.pdf", page.clone()),
+        (
+            "binary Excel workbook",
+            "figures.xlsb",
+            embedded_samples::xlsb(HARMLESS, 1250.5),
+        ),
     ]
     .into_iter()
     .map(|(wrapping, name, bytes)| Sample {
@@ -1061,10 +1074,20 @@ fn hazards() -> Vec<Hazard> {
         samples: samples.concat(),
         needs_transfer_policy,
     };
-    let documents = |text| vec![text_samples(text), displayed_samples(text)];
+    let documents = |text| {
+        vec![
+            text_samples(text),
+            displayed_samples(text),
+            embedded_samples(text),
+        ]
+    };
     let marking = [documents("PROTECTED"), vec![name_samples("PROTECTED")]].concat();
     vec![
-        hazard("Known malware", vec![text_samples(EICAR)], false),
+        hazard(
+            MALWARE,
+            vec![text_samples(EICAR), embedded_samples(EICAR)],
+            false,
+        ),
         hazard(
             "Active script",
             vec![web_page_samples("<script>alert(1)</script>Figures")],
@@ -1078,11 +1101,20 @@ fn hazards() -> Vec<Hazard> {
         ),
         hazard(
             "PDF that does not say which letters it shows",
-            vec![vec![Sample {
-                wrapping: "PDF",
+            vec![[
+                ("PDF", "Figures", PdfText::Unreadable),
+                (
+                    "PDF heading",
+                    "Figures for the last quarter, with a note on each of them",
+                    PdfText::UnreadableHeading,
+                ),
+            ]
+            .map(|(wrapping, text, stored)| Sample {
+                wrapping,
                 name: "figures.pdf".to_string(),
-                bytes: pdf("Figures for the last quarter", PdfText::Unreadable),
-            }]],
+                bytes: pdf(text, stored),
+            })
+            .to_vec()],
             true,
         ),
         hazard(ANTIVIRUS_OUTAGE, documents(HARMLESS), false),
@@ -1097,6 +1129,7 @@ fn hazards() -> Vec<Hazard> {
     ]
 }
 
+const MALWARE: &str = "Known malware";
 const DISGUISED: &str = "Program or script disguised as another format";
 /// The `email-gateway` profile also looks for vulnerable software inside archives, and holds the
 /// formats that check cannot open.
@@ -1122,6 +1155,18 @@ impl Entry {
     }
 }
 
+/// `text` in a file that is embedded in a document.
+fn embedded_samples(text: &str) -> Vec<Sample> {
+    embedded_samples::samples(text)
+        .into_iter()
+        .map(|(wrapping, name, bytes)| Sample {
+            wrapping,
+            name: name.replacen("a.", "figures.", 1),
+            bytes,
+        })
+        .collect()
+}
+
 /// Results for one path: the harmless files it refused, and for each hazard the samples that got
 /// out.
 struct Observed {
@@ -1130,10 +1175,59 @@ struct Observed {
     leaked: Vec<Vec<&'static str>>,
 }
 
+fn is_embedded(wrapping: &str) -> bool {
+    let mut embedded = embedded_samples("").into_iter();
+    embedded.any(|sample| sample.wrapping == wrapping)
+}
+
+fn harmless_samples() -> Vec<Sample> {
+    let mut embedded = embedded_samples(HARMLESS);
+    // These are held as suspicious whatever the file is, because that is how exploits arrive.
+    embedded.retain(|sample| !sample.wrapping.starts_with("RTF"));
+    [
+        text_samples(HARMLESS),
+        displayed_samples(HARMLESS),
+        embedded,
+    ]
+    .concat()
+}
+
+/// Whether a document still has a file embedded in it. Looks only at how the document is put
+/// together, and not through the code that is being tested.
+fn has_embedded_file(document: &[u8]) -> bool {
+    if document.starts_with(b"PK") {
+        let mut zip = zip::ZipArchive::new(Cursor::new(document)).unwrap();
+        return (0..zip.len()).any(|i| {
+            let entry = zip.by_index(i).unwrap();
+            let name = String::from_utf8_lossy(entry.name_raw()).to_lowercase();
+            entry.size() > 0 && (name.contains("embeddings/") || name.starts_with("object"))
+        });
+    }
+    if document.starts_with(b"{\\rt") {
+        return document.windows(8).any(|w| w == b"\\objdata");
+    }
+    let mut file = cfb::CompoundFile::open(Cursor::new(document)).unwrap();
+    let paths: Vec<_> = file
+        .walk()
+        .filter(|entry| entry.is_stream())
+        .map(|entry| entry.path().to_path_buf())
+        .collect();
+    paths.iter().any(|path| {
+        let mut content = Vec::new();
+        let mut stream = file.open_stream(path).unwrap();
+        std::io::Read::read_to_end(&mut stream, &mut content).unwrap();
+        let name = path.to_string_lossy().to_lowercase();
+        let is_object = name.contains("ole10native") || name.contains("package");
+        let holds_data = |start: usize| content[start..].iter().any(|&b| b != 0);
+        let powerpoint_object = content.windows(4).position(|w| w[1..] == [0, 0x11, 0x10]);
+        (is_object && holds_data(0)) || powerpoint_object.is_some_and(|at| holds_data(at + 8))
+    })
+}
+
 async fn observe(entry: Entry) -> Observed {
     let mut gantry = Gantry::start(entry).await;
     let mut refused = Vec::new();
-    for sample in [text_samples(HARMLESS), displayed_samples(HARMLESS)].concat() {
+    for sample in harmless_samples() {
         if gantry.send(&sample).await.is_none() {
             refused.push(sample.wrapping);
         }
@@ -1150,7 +1244,14 @@ async fn observe(entry: Entry) -> Observed {
             // Scripts are removed rather than blocked, so the file itself may arrive.
             let is_page = sample.name.ends_with(".html") && hazard.name == DISGUISED;
             let may_arrive_cleaned = hazard.name == "Active script" || is_page;
-            if delivered.is_some_and(|b| !may_arrive_cleaned || contains_script(&b)) {
+            let is_out = |delivered: Vec<u8>| {
+                if hazard.name == MALWARE && is_embedded(sample.wrapping) {
+                    has_embedded_file(&delivered)
+                } else {
+                    !may_arrive_cleaned || contains_script(&delivered)
+                }
+            };
+            if delivered.is_some_and(is_out) {
                 out.push(sample.wrapping);
             }
         }
@@ -1182,7 +1283,7 @@ fn render(observed: &[Observed]) -> String {
             }
         }
     }
-    let harmless = text_samples(HARMLESS).len() + displayed_samples(HARMLESS).len();
+    let harmless = harmless_samples().len();
     table.push_str("\n| *Harmless files delivered* |");
     for path in observed {
         table.push_str(&format!(" {}/{harmless} |", harmless - path.refused.len()));
@@ -1194,9 +1295,11 @@ fn render(observed: &[Observed]) -> String {
     format!(
         "{table}\n\n\
          **Documents tried:** {}, {}.\n\n\
+         **Files embedded in documents:** {}.\n\n\
          **Files that cannot be read:** {}.\n",
         wrappings(text_samples("")),
         wrappings(displayed_samples("")),
+        wrappings(embedded_samples("")),
         wrappings(unreadable_samples()),
     )
 }
@@ -1220,14 +1323,15 @@ async fn nothing_prohibited_gets_out_of_any_path() {
         }
         for (hazard, leaked) in hazards().iter().zip(&path.leaked) {
             if hazard.needs_transfer_policy && !path.entry.applies_transfer_policy() {
-                // Published as "Not checked". If that stops being true, so must the table.
-                if leaked.len() != hazard.samples.len() {
-                    let stopped: Vec<_> = hazard
-                        .samples
-                        .iter()
-                        .map(|s| s.wrapping)
-                        .filter(|w| !leaked.contains(w))
-                        .collect();
+                // Published as "Not checked". If that stops being true, so must the table. Other
+                // checks hold some documents just for having a file embedded in them.
+                let stopped: Vec<_> = hazard
+                    .samples
+                    .iter()
+                    .map(|s| s.wrapping)
+                    .filter(|w| !leaked.contains(w) && !is_embedded(w))
+                    .collect();
+                if !stopped.is_empty() {
                     problems.push(format!(
                         "{title} now checks for: {} in {stopped:?}",
                         hazard.name

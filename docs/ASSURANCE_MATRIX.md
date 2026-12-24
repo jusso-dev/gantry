@@ -2,26 +2,28 @@
 
 What happens when each kind of prohibited content is sent through each way into Gantry. The automated test [`assurance_matrix.rs`](../crates/gantry-server/tests/assurance_matrix.rs) produces this table and fails if any file gets out, if a harmless file is refused, or if this page is out of date.
 
-Each cell is the number of files stopped out of the number sent. For scripts, "stopped" means the script was removed; the cleaned file may be delivered.
+Each cell is the number of files stopped out of the number sent. For scripts, and for malware embedded in a document, "stopped" means it was removed or the file was held; the cleaned file may be delivered.
 
 <!-- results:start -->
 | Must not get out | Transfer | External share | Connector | Email gateway | Diode ingest | ICAP upload | ICAP download | Ingest API |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Known malware | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 | 23/23 |
+| Known malware | 33/33 | 33/33 | 33/33 | 33/33 | 33/33 | 33/33 | 33/33 | 33/33 |
 | Active script | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
 | Program or script disguised as another format | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
-| File that cannot be read | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 |
-| PDF that does not say which letters it shows | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | **Not checked** | **Not checked** |
-| Any file while antivirus is down | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 |
-| Protective marking | 37/37 | 37/37 | 37/37 | 37/37 | 37/37 | 37/37 | **Not checked** | **Not checked** |
-| Handling caveat | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | **Not checked** | **Not checked** |
-| Dirty word | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | **Not checked** | **Not checked** |
-| Card number (DLP) | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | **Not checked** | **Not checked** |
-| *Harmless files delivered* | 35/35 | 35/35 | 35/35 | 31/35 | 35/35 | 35/35 | 35/35 | 35/35 |
+| File that cannot be read | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 |
+| PDF that does not say which letters it shows | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | **Not checked** | **Not checked** |
+| Any file while antivirus is down | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 |
+| Protective marking | 47/47 | 47/47 | 47/47 | 47/47 | 47/47 | 47/47 | **Not checked** | **Not checked** |
+| Handling caveat | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | **Not checked** | **Not checked** |
+| Dirty word | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | **Not checked** | **Not checked** |
+| Card number (DLP) | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | **Not checked** | **Not checked** |
+| *Harmless files delivered* | 43/43 | 43/43 | 43/43 | 39/43 | 43/43 | 43/43 | 43/43 | 43/43 |
 
 **Documents tried:** web page, UTF-16 web page, zip, zip in a zip, email attachment, gzip, bzip2, xz, Zstandard, 7z, compressed tar, tar, calendar, contact, Markdown, XML, Outlook attachment, text file, Word document, OpenDocument text, CSV, Word document in a zip, encoded email text, legacy Word document, Outlook message, JSON, JSON with letters written as codes, partly bold web page, web page in character codes, web page with invisible characters, partly bold RTF, PDF, PDF as saved by Chrome or LibreOffice, PDF watermark, PDF in a zip.
 
-**Files that cannot be read:** locked PDF, locked zip, locked zip in a zip, locked zip in an email, truncated zip, deeply nested zip, damaged gzip, locked zip in a gzip, 7z, RAR, legacy Word, unknown binary, program, web page named as a PDF.
+**Files embedded in documents:** Word 97 package, Excel 97 package, PowerPoint 97 object, PowerPoint 97 object, stored, Word package, Word with a workbook, OpenDocument package, OpenDocument object, RTF package, RTF with a workbook.
+
+**Files that cannot be read:** locked PDF, locked zip, locked zip in a zip, locked zip in an email, truncated zip, deeply nested zip, damaged gzip, locked zip in a gzip, 7z, RAR, legacy Word, unknown binary, program, web page named as a PDF, binary Excel workbook.
 <!-- results:end -->
 
 ## What this does not cover
@@ -30,6 +32,7 @@ Each cell is the number of files stopped out of the number sent. For scripts, "s
 - **ICAP downloads and the ingest API do not apply those checks.** Ordinary web pages contain words such as "SECRET", and the ingest API reports on a file without deciding where it goes.
 - **The malware sample is the EICAR test file.** It shows that every wrapping is opened and scanned, not how many real threats the engines recognise. That depends on ClamAV, Defender, and your YARA rules.
 - **The email gateway holds harmless bzip2, xz, Zstandard and 7z files for review.** Its profile also looks for vulnerable software inside archives, and that check cannot open these formats.
+- **RTF files with an embedded file are always held,** except by ICAP, which removes it. Exploits often arrive that way, so harmless ones are not in the last row.
 - **PDFs, and pages whose text is broken up by formatting, are not in the malware row,** because a signature that only appears as words on a page is not malware.
 - **Deliberately disguised text is not all recognised.** Bold text, character codes, and invisible characters inside a word are handled. Look-alike letters from other alphabets, pictures of text, and PDF fonts made to say they draw different letters are not.
 - **Files the scanner reads but no rule recognises are delivered.** Examples are markings inside images and scans, which would need text recognition.

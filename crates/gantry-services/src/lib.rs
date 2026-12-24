@@ -3,6 +3,7 @@ pub mod cdr;
 pub mod characterize;
 pub mod clamav;
 pub mod dlp;
+pub mod embedded;
 pub mod external_intel;
 pub mod extract;
 pub mod frankenstrings;
@@ -18,6 +19,7 @@ pub mod sdk;
 pub mod threat_feeds;
 pub mod tip;
 pub mod visible_text;
+mod xlsb;
 pub mod yara_scanner;
 
 use std::sync::Arc;
@@ -48,6 +50,7 @@ pub use dlp::{
     DlpAction, DlpCategory, DlpCustomRule, DlpFinding, DlpPolicy, DlpReport, DlpSeverity,
     ProactiveDlpService,
 };
+pub use embedded::{rtf_objects, EmbeddedFile};
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
 pub use extract::{unpack_compressed, ExtractService};
 pub use frankenstrings::FrankenStringsService;
@@ -66,7 +69,7 @@ pub use metadefender_core::{
     check_metadefender_core_health, MetaDefenderCoreEngineHit, MetaDefenderCoreEngineInfo,
     MetaDefenderCoreHealthSnapshot, MetaDefenderCoreService,
 };
-pub use ole2_text::{read_ole2, Ole2Stream};
+pub use ole2_text::{read_ole2, wide_runs, Ole2Stream};
 pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
 pub use safelist_badlist::SafelistBadlistService;
 pub use sbom_vuln::{

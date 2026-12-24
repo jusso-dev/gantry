@@ -2260,6 +2260,19 @@ fn classify_bad_content_type(
     }
 }
 
+/// Only XML parts can be rebuilt. Without this, what is left would be an empty workbook.
+fn refuse_binary_workbook(collector: &mut ReportCollector, location: &str) {
+    collector.record_issue(
+        2015,
+        "OOXML-BINARY",
+        "ooxml.structure",
+        location,
+        "Binary Excel workbooks (.xlsb) cannot be rebuilt. Save the file as .xlsx and send that",
+        "medium",
+        ProcessingResultCode::UnsupportedFileType,
+    );
+}
+
 #[derive(Debug, Default)]
 struct ContentTypeMap {
     defaults: BTreeMap<String, String>,
@@ -3241,6 +3254,31 @@ pub(crate) fn protect_ooxml_with_budget(
             continue;
         }
 
+        // The usual name. One with another name is caught below by its content type.
+        if name_lower == "xl/workbook.bin" {
+            refuse_binary_workbook(&mut collector, &name);
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "ooxml-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    default_mime_for_type(file_type, safe_name),
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
+
         // Enforce ECMA-376 part allow-list
         if !is_ecma376_allowlisted_part(&name_lower) {
             collector.record_remedy(
@@ -4066,6 +4104,11 @@ pub(crate) fn protect_ooxml_with_budget(
     } else {
         ContentTypeMap::default()
     };
+
+    let mut declared_types = ct_map.defaults.values().chain(ct_map.overrides.values());
+    if declared_types.any(|ct| ct.to_ascii_lowercase().contains("ms-excel.sheet.binary")) {
+        refuse_binary_workbook(&mut collector, safe_name);
+    }
 
     // Pre-Pass-2 filter: enforce Content_Types classification, altChunk stripping, and drop
     // unrecognized non-XML binary parts outside media/embeddings/fonts BEFORE rewriting `.rels`
