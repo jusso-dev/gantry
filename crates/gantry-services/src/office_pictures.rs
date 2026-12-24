@@ -1,8 +1,11 @@
 //! Pictures in legacy Office files (`.doc`, `.xls`, `.ppt`) and RTF, taken out as files of their own
 //! so that they are read like any other.
 //!
-//! Pictures made of drawing instructions (EMF, WMF, and PICT) are left where they are.
+//! Drawings (EMF and WMF) are taken out too, because Office compresses them.
 
+use std::io::Read;
+
+use crate::picture_text;
 use crate::xls::record;
 
 /// The types of a stored picture (MS-ODRAW 2.2.23): JPEG, PNG, bitmap, TIFF, and JPEG for print.
@@ -11,6 +14,11 @@ const PNG: u16 = 0xF01E;
 const BITMAP: u16 = 0xF01F;
 const TIFF: u16 = 0xF029;
 const PRINT_JPEG: u16 = 0xF02A;
+/// The same for drawings.
+const EMF: u16 = 0xF01A;
+const WMF: u16 = 0xF01B;
+/// Most that one drawing may unpack to.
+const MAX_DRAWING_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Records of an Excel workbook that hold its pictures, and those of its page headers.
 const DRAWING_GROUP: u16 = 0x00EB;
@@ -25,8 +33,8 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
 }
 
-/// Every picture in a stream of a Word or PowerPoint file. Other parts of the file point at them, so
-/// this looks at every position.
+/// Every drawing in a stream of a Word or PowerPoint file, and every picture if those can be read.
+/// Other parts of the file point at them, so this looks at every position.
 pub(crate) fn stored_pictures(stream: &[u8]) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
     let mut at = 0;
@@ -45,7 +53,9 @@ pub(crate) fn stored_pictures(stream: &[u8]) -> Vec<Vec<u8>> {
 /// The picture whose record starts `data`, and the length of the record.
 fn stored_picture(data: &[u8]) -> Option<(Vec<u8>, usize)> {
     let (options, kind) = (u16_at(data, 0)?, u16_at(data, 2)?);
-    if options & 0xF != 0 || !matches!(kind, JPEG | PNG | BITMAP | TIFF | PRINT_JPEG) {
+    let is_picture = matches!(kind, JPEG | PNG | BITMAP | TIFF | PRINT_JPEG);
+    let is_drawing = matches!(kind, EMF | WMF);
+    if options & 0xF != 0 || !(is_drawing || is_picture && picture_text::is_enabled()) {
         return None;
     }
     // A picture that is cut short is still taken, so that it is reported as unreadable.
@@ -54,6 +64,9 @@ fn stored_picture(data: &[u8]) -> Option<(Vec<u8>, usize)> {
         .min(data.len());
     // One or two checksums and a tag come before the picture itself.
     let checksums = if options >> 4 & 1 == 1 { 32 } else { 16 };
+    if is_drawing {
+        return Some((stored_drawing(data.get(8 + checksums..end)?)?, end));
+    }
     let picture = data.get(8 + checksums + 1..end)?;
     let picture = match kind {
         JPEG | PRINT_JPEG if picture.starts_with(b"\xFF\xD8") => picture.to_vec(),
@@ -65,8 +78,22 @@ fn stored_picture(data: &[u8]) -> Option<(Vec<u8>, usize)> {
     Some((picture, end))
 }
 
+/// A drawing, which is nearly always compressed.
+fn stored_drawing(data: &[u8]) -> Option<Vec<u8>> {
+    const NOT_COMPRESSED: u8 = 0xFE;
+    let (header, content) = data.split_at_checked(34)?;
+    if header[32] == NOT_COMPRESSED {
+        return Some(content.to_vec());
+    }
+    let mut out = Vec::new();
+    let mut content = flate2::read::ZlibDecoder::new(content).take(MAX_DRAWING_BYTES);
+    // What comes before any damage is still worth reading.
+    let _ = content.read_to_end(&mut out);
+    (!out.is_empty()).then_some(out)
+}
+
 /// A bitmap as a `.bmp` file, which starts with a header that Office leaves out.
-fn bitmap_file(bitmap: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn bitmap_file(bitmap: &[u8]) -> Option<Vec<u8>> {
     const BITFIELDS: u32 = 3;
     let header = u32_at(bitmap, 0)?;
     let (depth, colours, masks) = match header {
@@ -94,7 +121,7 @@ fn bitmap_file(bitmap: &[u8]) -> Option<Vec<u8>> {
     Some(file)
 }
 
-/// Every picture in the main stream of an Excel workbook, which cuts them into records of 8 KB.
+/// The same for the main stream of an Excel workbook, which cuts them into records of 8 KB.
 pub(crate) fn workbook_pictures(stream: &[u8]) -> Vec<Vec<u8>> {
     let mut drawings = Vec::new();
     let mut continues = false;
@@ -115,7 +142,7 @@ pub(crate) fn workbook_pictures(stream: &[u8]) -> Vec<Vec<u8>> {
     stored_pictures(&drawings)
 }
 
-/// Every picture in an RTF document.
+/// Every drawing in an RTF document, and every picture if those can be read.
 pub(crate) fn rtf_pictures(text: &[u8]) -> Vec<Vec<u8>> {
     const WORD: &[u8] = b"\\pict";
     let mut found = Vec::new();
@@ -138,6 +165,7 @@ fn rtf_picture(text: &[u8]) -> (Option<Vec<u8>>, usize) {
         File,
         Bitmap,
         Drawing,
+        Other,
     }
     let mut kind = Kind::File;
     let mut data = Vec::new();
@@ -167,9 +195,8 @@ fn rtf_picture(text: &[u8]) -> (Option<Vec<u8>>, usize) {
                 }
                 match word {
                     b"dibitmap" => kind = Kind::Bitmap,
-                    b"emfblip" | b"wmetafile" | b"macpict" | b"pmmetafile" | b"wbitmap" => {
-                        kind = Kind::Drawing;
-                    }
+                    b"emfblip" | b"wmetafile" => kind = Kind::Drawing,
+                    b"macpict" | b"pmmetafile" | b"wbitmap" => kind = Kind::Other,
                     // That many bytes follow as they are.
                     b"bin" => {
                         let len = std::str::from_utf8(number)
@@ -198,9 +225,11 @@ fn rtf_picture(text: &[u8]) -> (Option<Vec<u8>>, usize) {
     }
     let picture = match kind {
         _ if data.is_empty() => None,
+        Kind::Drawing => Some(data),
+        Kind::Other => None,
+        _ if !picture_text::is_enabled() => None,
         Kind::File => Some(data),
         Kind::Bitmap => bitmap_file(&data),
-        Kind::Drawing => None,
     };
     (picture, at.min(text.len()))
 }
@@ -210,6 +239,10 @@ mod tests {
     use super::*;
 
     const PICTURE: &[u8] = b"\x89PNG and the rest";
+
+    fn start() {
+        picture_text::enable_without_models(std::time::Duration::from_secs(5));
+    }
 
     fn stored(options: u16, kind: u16, picture: &[u8]) -> Vec<u8> {
         let checksums = if options >> 4 & 1 == 1 { 32 } else { 16 };
@@ -222,6 +255,7 @@ mod tests {
 
     #[test]
     fn stored_pictures_are_found_wherever_they_are() {
+        start();
         let one = stored(0x6E00, PNG, PICTURE);
         let two = stored(0x6E10, PNG, PICTURE);
         let stream = [b"text \x1E\xF0".as_slice(), &one, b"x", &two, b"end"].concat();
@@ -230,11 +264,12 @@ mod tests {
         let cut = &one[..one.len() - 5];
         assert_eq!(stored_pictures(cut), [&PICTURE[..PICTURE.len() - 5]]);
         assert!(stored_pictures(&stored(0x6E00, PNG, b"something else")).is_empty());
-        assert!(stored_pictures(&stored(0x3D40, 0xF01A, PICTURE)).is_empty());
+        assert!(stored_pictures(&stored(0x5420, 0xF01C, PICTURE)).is_empty());
     }
 
     #[test]
     fn a_picture_that_excel_cut_up_is_put_together() {
+        start();
         let whole = stored(0x6E00, PNG, PICTURE);
         let record = |kind: u16, data: &[u8]| {
             let len = data.len() as u16;
@@ -253,12 +288,13 @@ mod tests {
 
     #[test]
     fn pictures_in_rtf_are_found() {
+        start();
         let digits = hex::encode(PICTURE);
         let (start, end) = digits.split_at(7);
         let mut rtf = format!(
             r"{{\rtf1 \picture no {{\*\shppict{{\pict{{\*\picprop{{\sn 1234}}}}\picw10\pngblip
               {{\*\blipuid 0123456789abcdef}}{start}
-              {end}}}}}{{\nonshppict{{\pict\wmetafile8 0100}}}}{{\pict\pngblip\bin{} ",
+              {end}}}}}{{\nonshppict{{\pict\macpict 0100}}}}{{\pict\pngblip\bin{} ",
             PICTURE.len()
         )
         .into_bytes();
@@ -276,7 +312,32 @@ mod tests {
     }
 
     #[test]
+    fn drawings_are_unpacked() {
+        let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        std::io::Write::write_all(&mut packed, b"a drawing").unwrap();
+        let with_header = |kind: u8, content: &[u8]| {
+            let mut header = [0; 34];
+            header[32] = kind;
+            // `stored` adds the tag that pictures have and drawings do not.
+            let mut out = stored(0x3D40, EMF, &[&header[..], content].concat());
+            out.remove(24);
+            let len = u32_at(&out, 4).unwrap() - 1;
+            out[4..8].copy_from_slice(&len.to_le_bytes());
+            out
+        };
+        let stream = [
+            with_header(0, &packed.finish().unwrap()),
+            with_header(0xFE, b"as it is"),
+        ];
+        let expected = [b"a drawing".to_vec(), b"as it is".to_vec()];
+        assert_eq!(stored_pictures(&stream.concat()), expected);
+        let rtf = br"{\rtf1{\pict\emfblip 6162}{\pict\wmetafile8 6364}{\pict\macpict 65}}";
+        assert_eq!(rtf_pictures(rtf), [b"ab", b"cd"]);
+    }
+
+    #[test]
     fn a_bitmap_gets_the_header_that_office_leaves_out() {
+        start();
         // Two rows of two pixels, with a table of two colours.
         let mut bitmap = Vec::new();
         for part in [40u32, 2, 2, 1 | 1 << 16, 0, 8, 0, 0, 0, 0] {

@@ -13,6 +13,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::cdr::{extract_mime_parts, MimePartKind};
+use crate::drawings::read_drawing;
 use crate::embedded::rtf_objects;
 use crate::extract::unpack_compressed;
 use crate::ole2_text::{read_ole2, wide_runs};
@@ -3340,8 +3341,8 @@ fn scan_again(
     spans.iter().any(|span| span.action == DlpAction::Redact)
 }
 
-/// Scan the text in a picture, if reading pictures is on and `bytes` is one. Nothing in a picture can
-/// be redacted.
+/// Scan the text in a drawing, or in a picture if reading those is on. Nothing in either can be
+/// redacted.
 fn scan_picture(
     name: &str,
     bytes: &[u8],
@@ -3349,8 +3350,17 @@ fn scan_picture(
     custom_rules: &[CompiledCustomRule<'_>],
     collector: &mut FindingCollector,
 ) {
-    let Some(picture) = picture_text::read_picture(bytes, name) else {
-        return;
+    let drawing = read_drawing(bytes);
+    let text = drawing.as_ref().map(|drawing| drawing.text.clone());
+    for picture in drawing.into_iter().flat_map(|drawing| drawing.pictures) {
+        scan_picture(name, &picture, policy, custom_rules, collector);
+    }
+    let picture = match text {
+        Some(text) => picture_text::PictureText { text, unread: None },
+        None => match picture_text::read_picture(bytes, name) {
+            Some(picture) => picture,
+            None => return,
+        },
     };
     let (spans, cap_hit) = scan_text_spans(&picture.text, "", policy, custom_rules);
     if cap_hit {

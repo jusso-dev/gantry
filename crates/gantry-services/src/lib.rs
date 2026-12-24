@@ -3,6 +3,7 @@ pub mod cdr;
 pub mod characterize;
 pub mod clamav;
 pub mod dlp;
+pub mod drawings;
 pub mod embedded;
 pub mod external_intel;
 pub mod extract;

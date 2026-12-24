@@ -6,6 +6,7 @@
 
 use std::io::{Cursor, Read};
 
+use crate::drawings::read_drawing;
 use crate::embedded::{ole10_native_file, powerpoint_objects, EmbeddedFile};
 use crate::office_pictures::{stored_pictures, workbook_pictures};
 use crate::picture_text;
@@ -84,25 +85,24 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
         let is_workbook =
             name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book");
         let mut embedded = None;
-        if picture_text::is_enabled() {
-            // Copies of parts of the stream, which are already counted.
-            let pictures = if is_workbook {
-                workbook_pictures(&content)
-            } else {
-                stored_pictures(&content)
-            };
-            files.extend(
-                pictures
-                    .into_iter()
-                    .enumerate()
-                    .map(|(n, bytes)| EmbeddedFile {
-                        name: format!("picture {}", n + 1),
-                        bytes,
-                    }),
-            );
-            if name.starts_with(ATTACHMENT) && picture_text::is_picture(&content, "") {
-                embedded = Some(name.to_string());
-            }
+        // Copies of parts of the stream, which are already counted.
+        let pictures = if is_workbook {
+            workbook_pictures(&content)
+        } else {
+            stored_pictures(&content)
+        };
+        files.extend(
+            pictures
+                .into_iter()
+                .enumerate()
+                .map(|(n, bytes)| EmbeddedFile {
+                    name: format!("picture {}", n + 1),
+                    bytes,
+                }),
+        );
+        let is_picture = picture_text::is_enabled() && picture_text::is_picture(&content, "");
+        if name.starts_with(ATTACHMENT) && (is_picture || read_drawing(&content).is_some()) {
+            embedded = Some(name.to_string());
         }
         if is_workbook {
             match workbook_text(&content) {

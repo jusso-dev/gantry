@@ -342,6 +342,85 @@ fn a_marking_on_a_later_frame_is_found() {
     }
 }
 
+/// An EMF drawing with a line of text and a picture, as a chart pasted from another program is.
+fn emf_drawing(text: &str, picture: Option<&image::GrayImage>) -> Vec<u8> {
+    let numbers = |list: &[u32]| -> Vec<u8> { list.iter().flat_map(|n| n.to_le_bytes()).collect() };
+    let mut head = vec![0; 80];
+    head[32..36].copy_from_slice(b" EMF");
+    let letters: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let line = [
+        numbers(&[0; 9]),
+        numbers(&[text.len() as u32, 76, 0, 0, 0, 0, 0, 0]),
+        letters,
+    ];
+    let mut records = vec![(1, head), (84, line.concat())];
+    if let Some(picture) = picture {
+        let mut bmp = Cursor::new(Vec::new());
+        picture.write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
+        let bmp = bmp.into_inner();
+        let dots = u32::from_le_bytes(bmp[10..14].try_into().unwrap()) - 14;
+        let place = [
+            numbers(&[0; 10]),
+            numbers(&[80, dots, 80 + dots, bmp.len() as u32 - 14 - dots]),
+            numbers(&[0; 4]),
+            bmp[14..].to_vec(),
+        ];
+        records.push((81, place.concat()));
+    }
+    let mut out = Vec::new();
+    for (kind, body) in records {
+        out.extend(numbers(&[kind, body.len() as u32 + 8]));
+        out.extend(body);
+    }
+    out
+}
+
+#[test]
+fn drawings_are_read_wherever_they_are() {
+    let labelled = emf_drawing("SECRET network plan", None);
+    let scanned = emf_drawing("Figure 1", Some(&upright_scan()));
+    let mut docx = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, body) in [
+        ("[Content_Types].xml", b"<Types/>".as_slice()),
+        (
+            "word/document.xml",
+            b"<w:document><w:t>See below</w:t></w:document>",
+        ),
+        ("word/media/image1.emf", &labelled),
+    ] {
+        docx.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        docx.write_all(body).unwrap();
+    }
+    let docx = docx.finish().unwrap().into_inner();
+    let mut packed = flate2::write::ZlibEncoder::new(vec![0; 16 + 34], Default::default());
+    packed.write_all(&labelled).unwrap();
+    let packed = packed.finish().unwrap();
+    let mut record = [0u16.to_le_bytes(), 0xF01Au16.to_le_bytes()].concat();
+    record.extend((packed.len() as u32).to_le_bytes());
+    record.extend(packed);
+    for (name, bytes, marking) in [
+        ("plan.emf", labelled.clone(), "SECRET"),
+        ("scan.emf", scanned, "PROTECTED"),
+        ("plan.docx", docx, "SECRET"),
+        ("plan.doc", legacy_file("/Data", &record), "SECRET"),
+        ("plan.rtf", rtf_with(&labelled, "emfblip"), "SECRET"),
+    ] {
+        let report = inspect(&bytes, name);
+        let found = report.highest_detected_marking.as_deref();
+        assert_eq!(found, Some(marking), "{name}: {report:?}");
+    }
+    let card = emf_drawing("Card 4111 1111 1111 1111", None);
+    for (name, bytes) in [
+        ("a.emf", card.clone()),
+        ("a.rtf", rtf_with(&card, "emfblip")),
+    ] {
+        let report = scan_bytes_dlp(&bytes, "", name, &DlpPolicy::preset_strict());
+        let has_card = report.findings.iter().any(|f| f.rule_id == "DLP-CC-LUHN");
+        assert!(has_card, "{name}: {:?}", report.findings);
+    }
+}
+
 /// Some scanners cut a page into strips, and the cuts go through the letters.
 #[test]
 fn a_page_stored_as_strips_is_put_together() {

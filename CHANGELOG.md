@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sending and receiving over one-way channels of the same name on one server shared a count, so bundles were refused as repeats.
 - A bundle whose marking the receiving side does not know was stored where nobody could see it. It is now refused with the reason, and can be ingested again.
 - **Pictures in older Office files (`.doc`, `.xls`, `.ppt`), in RTF, and attached to Outlook messages were not read for markings and sensitive data,** and nothing said so. They now are, if reading pictures is on. More of these files will be held.
+- **Text in EMF and WMF drawings was not read,** such as the labels of a chart or diagram pasted from Visio or Excel, in new and old Office files, RTF, and files of their own. It now is, whether or not reading pictures is on.
 - **A scanned page that a PDF stores as thin strips was not read,** because the cuts go through the letters, and nothing said so. The strips are now put together first.
 - A password-protected ZIP with a file named like `report..final.txt` could not be opened. When a ZIP is held although the password was right, the reason now says why, such as contents over 64 MB or a second password.
 - A connector whose sweep crashed did not run again until a restart.

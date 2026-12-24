@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 
 use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
+use gantry_services::drawings::read_drawing;
 use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, pdf_shown_text, picture_text,
     read_ole2, rtf_objects, unpack_compressed, wide_runs, with_plain_letters,
@@ -530,6 +531,19 @@ fn extract_any_file(
     let is_picture = picture.is_some();
     if let Some(picture) = picture {
         push_picture_text(&format!("picture:{filename}"), picture, segments, warnings);
+    }
+    if let Some(drawing) = read_drawing(bytes) {
+        for text in [drawing.text, drawing.joined] {
+            segments.push(ExtractedSegment {
+                source: format!("drawing:{filename}"),
+                text,
+            });
+        }
+        for picture in &drawing.pictures {
+            if let Some(picture) = picture_text::read_picture(picture, "") {
+                push_picture_text(&format!("drawing:{filename}"), picture, segments, warnings);
+            }
+        }
     }
     // The rest of an RTF document is read as text below.
     match rtf_objects(bytes) {

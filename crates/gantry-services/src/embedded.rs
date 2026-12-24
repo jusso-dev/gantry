@@ -10,7 +10,6 @@ use gantry_identify::identify_binary;
 
 use crate::cdr::file_name;
 use crate::office_pictures::rtf_pictures;
-use crate::picture_text;
 
 const OLE2_MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 /// Longer names and paths than Windows allows mean the data is not what it claims to be.
@@ -195,8 +194,8 @@ fn starts_zlib(data: &[u8]) -> bool {
         if method & 0x0F == 8 && (u16::from(*method) << 8 | u16::from(*flags)) % 31 == 0)
 }
 
-/// The objects embedded in an RTF document, and its pictures if those can be read. `None` if it is
-/// not RTF or has none.
+/// The objects embedded in an RTF document, its drawings, and its pictures if those can be read.
+/// `None` if it is not RTF or has none.
 pub fn rtf_objects(data: &[u8]) -> Option<Result<Vec<EmbeddedFile>, String>> {
     const WORD: &[u8] = b"\\objdata";
     let text = data.trim_ascii_start();
@@ -226,14 +225,12 @@ pub fn rtf_objects(data: &[u8]) -> Option<Result<Vec<EmbeddedFile>, String>> {
             Err(reason) => return Some(Err(reason)),
         }
     }
-    if picture_text::is_enabled() {
-        for (n, bytes) in rtf_pictures(text).into_iter().enumerate() {
-            found = true;
-            files.push(EmbeddedFile {
-                name: format!("picture {}", n + 1),
-                bytes,
-            });
-        }
+    for (n, bytes) in rtf_pictures(text).into_iter().enumerate() {
+        found = true;
+        files.push(EmbeddedFile {
+            name: format!("picture {}", n + 1),
+            bytes,
+        });
     }
     found.then_some(Ok(files))
 }
