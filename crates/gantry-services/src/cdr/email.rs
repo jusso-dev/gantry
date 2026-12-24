@@ -697,7 +697,7 @@ fn parse_mime_header_params_strict(
             let Some((maj, min)) = main.split_once('/') else {
                 return Err("malformed Content-Type missing '/' subtype separator");
             };
-            if maj.is_empty() || min.is_empty() || min.contains('/') {
+            if !is_mime_token(maj) || !is_mime_token(min) {
                 return Err("malformed Content-Type media type token");
             }
         }
@@ -714,7 +714,7 @@ fn parse_mime_header_params_strict(
             return Err("malformed MIME header parameter missing '='");
         };
         let key = k.trim().to_ascii_lowercase();
-        if key.is_empty() || key.chars().any(char::is_whitespace) {
+        if !is_mime_token(&key) {
             return Err("invalid MIME header parameter name");
         }
         if !seen_keys.insert(key.clone()) {
@@ -724,6 +724,13 @@ fn parse_mime_header_params_strict(
         params.push((key, v.trim().to_string()));
     }
     Ok((main, params))
+}
+
+/// Whether a type or a parameter name uses only the characters that RFC 2045 allows. Others would
+/// have been in quotes, which are gone by now, and would mean something else when written back.
+fn is_mime_token(token: &str) -> bool {
+    let is_allowed = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`{|}~".contains(&b);
+    !token.is_empty() && token.bytes().all(is_allowed)
 }
 
 fn get_param<'a>(params: &'a [(String, String)], key_lower: &str) -> Option<&'a str> {
@@ -2601,6 +2608,30 @@ pub(crate) fn protect_eml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Quotes are gone once a header is read, so what they hid would change it when written back.
+    #[test]
+    fn names_that_need_quotes_are_refused() {
+        for bad in [
+            "text/html; nam\"a(e=.tml\"",
+            "text/html; \"a;name\"=b",
+            "text/\"html;x\"",
+            "text/ht(ml",
+            "te<xt/html",
+            "text/html; na:me=a.bat",
+        ] {
+            let headers = format!("Subject: a\r\nContent-Type: {bad}\r\n\r\nx\r\n");
+            assert!(collect_mime_leaves(headers.as_bytes()).is_err(), "{bad}");
+        }
+        for good in [
+            "text/html; charset=utf-8",
+            "application/vnd.ms-excel.sheet.macroEnabled.12; name=\"a (1).xlsm\"",
+            "text/plain; format=flowed; delsp=yes; x-mac-type=\"54455854\"; name*0*=UTF-8''a",
+        ] {
+            let headers = format!("Subject: a\r\nContent-Type: {good}\r\n\r\nx\r\n");
+            assert!(collect_mime_leaves(headers.as_bytes()).is_ok(), "{good}");
+        }
+    }
 
     const NESTED: &str = "From: a@example.com\r\nMIME-Version: 1.0\r\n\
         Content-Type: multipart/mixed; boundary=\"OUT\"\r\n\r\npreamble\r\n\

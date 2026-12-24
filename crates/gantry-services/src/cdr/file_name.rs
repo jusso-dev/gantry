@@ -35,6 +35,8 @@ const PLAIN_TEXT: &[&str] = &[
     "yml",
 ];
 
+const JSON: &[&str] = &["json", "geojson", "jsonld", "har", "webmanifest"];
+
 const WEB_PAGE: &[&str] = &["html", "htm", "xhtml", "xht", "shtml", "shtm", "stm"];
 
 /// Extensions that run code, change settings or open a web page or link when the file is opened.
@@ -306,7 +308,7 @@ pub fn engine_suits_name(engine: &str, mime: &str, filename: &str) -> bool {
             "xml", "xsd", "wsdl", "rss", "atom", "kml", "gpx", "gml", "plist", "config", "resx",
             "xliff", "xlf", "xmp",
         ],
-        "json-cdr" => &["json", "geojson", "jsonld", "har", "webmanifest"],
+        "json-cdr" => JSON,
         // An empty attachment or archive member holds nothing to run.
         "empty-file" => return true,
         _ => return every_reading(filename, |ext| !RUNS_OR_OPENS_PAGE.contains(&ext)),
@@ -328,6 +330,12 @@ pub fn opens_as_web_page(filename: &str) -> bool {
     extensions(filename)
         .iter()
         .any(|ext| WEB_PAGE.contains(&ext.as_str()))
+}
+
+/// True when the name is for JSON.
+pub fn opens_as_json(filename: &str) -> bool {
+    let readings = extensions(filename);
+    !readings.is_empty() && readings.iter().all(|e| JSON.contains(&e.as_str()))
 }
 
 /// True when the name opens as an SVG image.

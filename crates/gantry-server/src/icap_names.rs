@@ -90,9 +90,45 @@ pub(crate) fn classify_content_type(ct_header: &str) -> Option<(&'static str, &'
         }
         "text/xml" | "application/xml" => Some(("xml", "application/xml")),
         m if m.ends_with("+xml") => Some(("xml", "application/xml")),
+        "application/json" | "text/json" => Some(("json", "application/json")),
+        m if m.ends_with("+json") => Some(("json", "application/json")),
+        "text/markdown" => Some(("md", "text/markdown")),
+        "text/calendar" => Some(("ics", "text/calendar")),
+        "text/vcard" | "text/x-vcard" => Some(("vcf", "text/vcard")),
         "text/plain" => Some(("txt", "text/plain")),
         _ => None,
     }
+}
+
+/// Why the character set that the headers declare cannot be trusted to give the text that was
+/// inspected. A browser believes the header rather than the page.
+fn charset_conflict(content_type: &str, body: &[u8]) -> Option<&'static str> {
+    let (ext, _) = classify_content_type(content_type)?;
+    let is_text = matches!(ext, "csv" | "tsv" | "txt" | "json" | "md" | "ics" | "vcf");
+    if !shown_as_markup(ext) && (!is_text || std::str::from_utf8(body).is_ok()) {
+        return None;
+    }
+    let is_read = |name: &str| {
+        let name = name.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "" | "utf-8"
+                | "utf8"
+                | "us-ascii"
+                | "ascii"
+                | "iso-8859-1"
+                | "latin1"
+                | "windows-1252"
+                | "cp1252"
+                | "utf-16"
+                | "utf-16le"
+                | "utf-16be"
+        )
+    };
+    split_params(content_type)
+        .iter()
+        .any(|(key, value)| key == "charset" && !is_read(value))
+        .then_some("The message declares a character set that Gantry does not read")
 }
 
 /// Types that a browser interprets as markup when it shows the body.
@@ -308,6 +344,10 @@ pub(crate) fn names_for_message(
     });
     let mut names = names_from_block(own, url_name, is_respmod.then_some(body));
     names.names_file |= !to_program;
+    names.conflict = names.conflict.or_else(|| {
+        let types = header_values(own, "content-type");
+        types.iter().find_map(|t| charset_conflict(t, body))
+    });
     names
 }
 
@@ -324,12 +364,16 @@ pub(crate) fn has_filename_param(raw_headers: &[u8]) -> bool {
 }
 
 /// Work out the names for one part of a multipart upload.
-pub(crate) fn names_for_part(raw_headers: &[u8]) -> BodyNames {
+pub(crate) fn names_for_part(raw_headers: &[u8], body: &[u8]) -> BodyNames {
     let block = String::from_utf8_lossy(raw_headers);
     let mut names = names_from_block(&block, None, None);
     if let Some(ext) = names.filename.strip_prefix("payload.") {
         names.filename = format!("upload.{ext}");
     }
+    names.conflict = names.conflict.or_else(|| {
+        let types = header_values(&block, "content-type");
+        types.iter().find_map(|t| charset_conflict(t, body))
+    });
     names
 }
 
@@ -420,6 +464,16 @@ mod tests {
             ("/report.docm", "application/octet-stream", "report.docm"),
             ("http://example.com", "text/html", "payload.html"),
             ("/", "application/pdf", "payload.pdf"),
+            ("/api/v1/items", "application/json", "payload.json"),
+            (
+                "/api?id=1",
+                "application/problem+json; charset=utf-8",
+                "payload.json",
+            ),
+            ("/map.geojson", "application/geo+json", "map.geojson"),
+            ("/feed.php", "application/json", "feed.json"),
+            ("/README", "text/markdown", "payload.md"),
+            ("/calendar", "text/calendar", "payload.ics"),
         ] {
             let got = response(url, &format!("Content-Type: {ct}"));
             assert_eq!(got.filename, want, "{url} {ct}");
@@ -479,6 +533,54 @@ mod tests {
         .conflict
         .is_some());
         assert!(response("/a", "Content-Type: text/html").conflict.is_none());
+    }
+
+    #[test]
+    fn a_character_set_that_is_not_read_is_refused() {
+        let conflict = |content_type: &str, body: &[u8]| {
+            let headers = format!("Content-Type: {content_type}");
+            response_with_body("/a", &headers, body).conflict.is_some()
+        };
+        for charset in [
+            "iso-2022-jp",
+            "ISO-2022-JP",
+            "\"utf-7\"",
+            "shift_jis",
+            "utf-8; charset=utf-7",
+        ] {
+            for kind in [
+                "text/html",
+                "application/xhtml+xml",
+                "image/svg+xml",
+                "text/xml",
+            ] {
+                assert!(
+                    conflict(&format!("{kind}; charset={charset}"), b"<a>"),
+                    "{charset}"
+                );
+            }
+        }
+        for charset in [
+            "utf-8",
+            "\"UTF-8\"",
+            "iso-8859-1",
+            "windows-1252",
+            "utf-16",
+            "us-ascii",
+        ] {
+            assert!(
+                !conflict(&format!("text/html; charset={charset}"), b"<a>"),
+                "{charset}"
+            );
+        }
+        assert!(!conflict("text/html", b"<a>"));
+        // Plain ASCII is the same in nearly every character set, and binary files have none.
+        assert!(!conflict("text/csv; charset=iso-8859-2", b"a,b"));
+        assert!(conflict("text/csv; charset=iso-8859-2", b"a,\xB3"));
+        assert!(!conflict(
+            "application/pdf; charset=binary",
+            b"%PDF-1.4 \xB3"
+        ));
     }
 
     #[test]

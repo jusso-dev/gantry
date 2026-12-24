@@ -350,6 +350,18 @@ fn plain_text_is_released_under_names_that_only_show_it() {
         let engine = released(text, "text/plain", name, &policy);
         assert_eq!(engine.as_deref(), Some("text-cdr"), "{name}");
     }
+    for (name, engine) in [
+        ("a.txt", "text-cdr"),
+        ("a.log", "text-cdr"),
+        ("a.json", "json-cdr"),
+        ("map.geojson", "json-cdr"),
+        ("site.webmanifest", "json-cdr"),
+        ("payload.bin", "json-cdr"),
+        ("README", "json-cdr"),
+    ] {
+        let found = released(b"{\"a\":[1,2]}", "code/json", name, &policy);
+        assert_eq!(found.as_deref(), Some(engine), "{name}");
+    }
     // Windows acts on these, or there is no telling what opens them.
     for name in [
         "a.ini",
@@ -475,4 +487,28 @@ fn text_from_windows_programs_is_released_as_utf_8() {
         out.is_none() && report.outcome == CdrOutcome::Disallowed,
         "{report:?}"
     );
+}
+
+/// In ISO-2022-JP, which a browser may guess or be told to use, an escape character makes it read
+/// quotes as part of a letter. Here `onerror` is then an attribute, and script runs.
+#[test]
+fn control_characters_do_not_reach_a_browser() {
+    let policy = CdrPolicy::preset_default();
+    let trick = "<html><body><img alt=\"\u{1b}$B\">a\u{1b}(B<img alt=\" src=x onerror=x() \">\u{e}\u{f}\u{7f}\t</body></html>";
+    let email = format!("From: a@example.com\r\nSubject: a\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n{trick}\r\n");
+    for (name, kind, bytes) in [
+        ("a.html", "code/html", trick.to_string()),
+        ("a.txt", "code/html", trick.to_string()),
+        ("a.eml", "document/email", email),
+    ] {
+        let (report, out) = protect_bytes(bytes.as_bytes(), kind, name, &policy);
+        let out = String::from_utf8(out.unwrap_or_default()).unwrap();
+        assert_eq!(report.outcome, CdrOutcome::Sanitised, "{name}");
+        assert!(out.contains("<img alt=\"$B\">a(B<img"), "{name}: {out:?}");
+        assert!(
+            !out.contains(['\u{1b}', '\u{e}', '\u{f}', '\u{7f}']),
+            "{name}: {out:?}"
+        );
+        assert!(out.contains('\t'), "{name}: {out:?}");
+    }
 }

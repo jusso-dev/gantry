@@ -63,6 +63,7 @@ pub fn letter_by_number(element: &BytesStart<'_>) -> Option<char> {
 /// can break up a word.
 pub fn without_hidden_runs(xml: &str) -> Option<String> {
     static RUN: OnceLock<Regex> = OnceLock::new();
+    static RUN_END: OnceLock<Regex> = OnceLock::new();
     static HIDDEN: OnceLock<Regex> = OnceLock::new();
     if !xml.contains("vanish") {
         return None;
@@ -74,14 +75,19 @@ pub fn without_hidden_runs(xml: &str) -> Option<String> {
         Regex::new(r"<(?:\w+:)?vanish(?:\s*/?>|\s+[^>]*?=\s*.(?:1|true|on)\b)")
             .expect("hidden regex")
     });
-    let shown = run.replace_all(xml, |run: &regex::Captures<'_>| {
+    // Only up to the last end tag: in a damaged part, looking for the end of every run after that
+    // would take a search of the whole rest each time.
+    let run_end = RUN_END.get_or_init(|| Regex::new(r"</(?:\w+:)?r>").expect("run end regex"));
+    let end = run_end.find_iter(xml).last()?.end();
+    let (runs, rest) = xml.split_at(end);
+    let shown = run.replace_all(runs, |run: &regex::Captures<'_>| {
         if hidden.is_match(&run[0]) {
             String::new()
         } else {
             run[0].to_string()
         }
     });
-    (shown.len() < xml.len()).then(|| shown.into_owned())
+    (shown.len() < runs.len()).then(|| shown.into_owned() + rest)
 }
 
 /// The page headers and footers of a workbook as they are printed, one for each line of `text` that
@@ -189,6 +195,22 @@ pub fn whole_card_lines(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_runs_are_left_out_and_a_damaged_part_is_not_slow() {
+        let shown = "<w:r><w:t>SEC</w:t></w:r>";
+        let hidden = "<w:r><w:rPr><w:vanish/></w:rPr><w:t>x</w:t></w:r>";
+        let rest = "<w:r><w:t>RET";
+        assert_eq!(
+            without_hidden_runs(&format!("{shown}{hidden}{shown}{rest}")),
+            Some(format!("{shown}{shown}{rest}"))
+        );
+        assert_eq!(without_hidden_runs(&format!("{shown}<w:vanish/>")), None);
+        let started = std::time::Instant::now();
+        let damaged = format!("{hidden}{}", "<w:r>".repeat(400_000));
+        assert!(without_hidden_runs(&damaged).is_some());
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    }
 
     #[test]
     fn page_headers_are_read_as_printed() {

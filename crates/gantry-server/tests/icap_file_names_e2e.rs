@@ -27,8 +27,8 @@ async fn start() -> (String, TempDir) {
     (addr, dir)
 }
 
-/// Returns `blocked`, `harmful` when the body came back with its active part, or `safe`.
-async fn send(addr: &str, method: &str, req: &str, res: Option<&str>, body: &[u8]) -> String {
+/// The whole answer to one ICAP request.
+async fn exchange(addr: &str, method: &str, req: &str, res: Option<&str>, body: &[u8]) -> String {
     let headers = format!("{req}{}", res.unwrap_or(""));
     let parts = match res {
         Some(_) => format!(
@@ -51,7 +51,12 @@ async fn send(addr: &str, method: &str, req: &str, res: Option<&str>, body: &[u8
     stream.shutdown().await.unwrap();
     let mut out = Vec::new();
     stream.read_to_end(&mut out).await.unwrap();
-    let text = String::from_utf8_lossy(&out).into_owned();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Returns `blocked`, `harmful` when the body came back with its active part, or `safe`.
+async fn send(addr: &str, method: &str, req: &str, res: Option<&str>, body: &[u8]) -> String {
+    let text = exchange(addr, method, req, res, body).await;
     let outcome = text
         .lines()
         .find_map(|l| l.strip_prefix("X-Gantry-CDR-Outcome: "))
@@ -223,4 +228,45 @@ async fn disguised_uploads_are_blocked() {
         send(&addr, "REQMOD", req, None, email.as_bytes()).await,
         "blocked"
     );
+}
+
+/// Browsers believe the character set in the header, so it has to be the one that Gantry read.
+#[tokio::test]
+async fn the_declared_character_set_is_the_one_that_was_inspected() {
+    let (addr, _dir) = start().await;
+    let page = b"<html><body><p>Hello</p></body></html>";
+    for charset in ["iso-2022-jp", "utf-7", "shift_jis"] {
+        let headers = format!("Content-Type: text/html; charset={charset}\r\n");
+        assert_eq!(
+            respond(&addr, "/", &headers, page).await,
+            "blocked",
+            "{charset}"
+        );
+    }
+
+    let western = b"<html><body><p>Caf\xE9</p></body></html>";
+    let request = "GET / HTTP/1.1\r\nHost: files.example.invalid\r\n\r\n";
+    for headers in [
+        "Content-Type: text/html; charset=iso-8859-1; a=b\r\n",
+        "Content-Type: text/html; a=b;\r\n charset=\"ISO-8859-1\"\r\n",
+        "Content-Type: text/html; a=b\r\n",
+    ] {
+        let response = format!("HTTP/1.1 200 OK\r\n{headers}X-Other: 1\r\n\r\n");
+        let answer = exchange(&addr, "RESPMOD", request, Some(&response), western).await;
+        assert!(
+            answer.contains("\u{feff}<html><body><p>Café</p>"),
+            "{answer}"
+        );
+        let kind = "\r\nContent-Type: text/html; a=b; charset=utf-8\r\nX-Other: 1\r\n";
+        assert!(answer.contains(kind), "{answer}");
+        assert!(!answer.to_lowercase().contains("iso-8859"), "{answer}");
+    }
+
+    let upload = b"--F\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.csv\"\r\n\
+        Content-Type: text/csv; charset=windows-1252\r\n\r\nName\r\nZo\xEB Smith\r\n--F--\r\n";
+    let request = "POST / HTTP/1.1\r\nHost: files.example.invalid\r\n\
+        Content-Type: multipart/form-data; boundary=F\r\n\r\n";
+    let answer = exchange(&addr, "REQMOD", request, None, upload).await;
+    let part = "filename=\"a.csv\"\r\nContent-Type: text/csv; charset=utf-8\r\n\r\n\u{feff}Name\r\nZoë Smith\r\n--F--";
+    assert!(answer.contains(part), "{answer}");
 }

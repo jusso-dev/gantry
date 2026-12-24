@@ -731,6 +731,7 @@ Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) 
 | `EPUB-ZIPSLIP` | 5002 | CDR-1 (fallback) |
 | `HTML-APPLET` | 3002 | CDR-2 |
 | `HTML-BASE` | 3004 | CDR-1 (fallback) |
+| `HTML-CONTROL` | 3009 | CDR-1 (fallback) |
 | `HTML-ENCODING` | 3005 | CDR-1 (fallback) |
 | `HTML-IFRAME` | 3002 | CDR-2 |
 | `HTML-LINK` | 3004 | CDR-1 (fallback) |

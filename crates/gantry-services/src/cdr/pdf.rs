@@ -113,6 +113,8 @@ fn skip_pdf_hex_string(data: &[u8], start: usize) -> usize {
 fn raw_contains_encrypt_token(bytes: &[u8]) -> bool {
     let mut i = 0usize;
     let mut last_non_ws_was_dict_end = false;
+    // Once there is no `endstream` ahead, there is none for any later stream either.
+    let mut may_end = true;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'%' {
@@ -154,7 +156,7 @@ fn raw_contains_encrypt_token(bytes: &[u8]) -> bool {
             } else {
                 None
             };
-            if let Some(el) = eol_len {
+            if let Some(el) = eol_len.filter(|_| may_end) {
                 let body_start = after + el;
                 if let Some(rel) = bytes[body_start..]
                     .windows(9)
@@ -164,6 +166,7 @@ fn raw_contains_encrypt_token(bytes: &[u8]) -> bool {
                     last_non_ws_was_dict_end = false;
                     continue;
                 }
+                may_end = false;
             }
         }
         if b == b'/' {
@@ -2672,5 +2675,27 @@ fn sanitize_lopdf_dict(
         if names_dict.is_empty() {
             dict.remove(b"Names");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_that_never_end_do_not_slow_the_search_for_encryption() {
+        let stream = "1 0 obj<</Length 1>>stream\n";
+        let started = Instant::now();
+        let many = stream.repeat(200_000);
+        assert!(!raw_contains_encrypt_token(many.as_bytes()));
+        assert!(raw_contains_encrypt_token(
+            format!("{many}<</Encrypt 1 0 R>>").as_bytes()
+        ));
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+        // What is inside a stream does not count.
+        let inside = format!("{stream}<</Encrypt 1 0 R>>\nendstream\n{stream}");
+        assert!(!raw_contains_encrypt_token(inside.as_bytes()));
+        let after = format!("{inside}<</Encrypt 1 0 R>>");
+        assert!(raw_contains_encrypt_token(after.as_bytes()));
     }
 }

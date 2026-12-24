@@ -36,7 +36,8 @@ pub(crate) fn looks_like_vcf(bytes: &[u8], file_type: &str, lower_name: &str) ->
 }
 
 pub(crate) fn is_plain_text_or_markdown(file_type: &str, lower_name: &str) -> bool {
-    if file_type.starts_with("code/") || file_type.starts_with("executable/") {
+    let is_code = file_type.starts_with("code/") && file_type != "code/json";
+    if is_code || file_type.starts_with("executable/") {
         return false;
     }
     file_type == "text/markdown" || file_name::is_plain_text(lower_name, file_type == "text/plain")

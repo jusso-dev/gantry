@@ -1351,7 +1351,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
         // The names of fields and files leave with the form too.
         form_text.push(&String::from_utf8_lossy(&part.raw_headers));
 
-        let names = names_for_part(&part.raw_headers);
+        let names = names_for_part(&part.raw_headers, &part.body);
         let has_filename = has_filename_param(&part.raw_headers);
         let part_ct = extract_header_from_block(&part.raw_headers, "content-type");
 
@@ -1445,6 +1445,11 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             CdrOutcome::Sanitised => {
                 let rebuilt = sanitized_opt.unwrap_or_else(|| part.body.clone());
                 part.body = rebuilt;
+                if was_converted(&report) {
+                    if let Ok(headers) = std::str::from_utf8(&part.raw_headers) {
+                        part.raw_headers = declare_utf8(headers).into_bytes();
+                    }
+                }
                 any_sanitised = true;
                 last_engine = report.engine;
                 last_result_code = report.result_code;
@@ -2577,7 +2582,10 @@ fn reassemble_multipart_parts(parts: &[MultipartPart], boundary: &str) -> Vec<u8
 /// - Strips `Transfer-Encoding`, `Content-Encoding`, `Content-Range`, `Range`, `If-Range`
 /// - Injects `X-Gantry-CDR-Outcome`, `X-Gantry-CDR-Engine`, `X-Gantry-CDR-Policy`, `X-Gantry-CDR-Sanitised-Count`
 fn rewrite_http_headers(raw_hdr: &[u8], new_len: usize, report: &CdrAnalysisReport) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw_hdr);
+    let mut text = String::from_utf8_lossy(raw_hdr).into_owned();
+    if was_converted(report) {
+        text = declare_utf8(&text);
+    }
     let mut lines = text.lines();
     let start_line = lines
         .next()
@@ -2640,6 +2648,52 @@ fn rewrite_http_headers(raw_hdr: &[u8], new_len: usize, report: &CdrAnalysisRepo
     ));
     out.push_str("\r\n");
     out.into_bytes()
+}
+
+/// Whether the text was in another character set, so that the headers have to be changed as well.
+fn was_converted(report: &CdrAnalysisReport) -> bool {
+    report.remedy_items.iter().any(|i| i.code == "TXT-ENCODING")
+}
+
+/// Headers with the character set in `Content-Type` changed to UTF-8.
+fn declare_utf8(headers: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut is_type = false;
+    for line in headers.lines() {
+        // The rest of the header before it.
+        let is_continued = line.starts_with([' ', '\t']);
+        if !is_continued {
+            let name = line.split(':').next().unwrap_or_default().trim();
+            is_type = name.eq_ignore_ascii_case("content-type");
+        }
+        match (is_type, is_continued) {
+            (false, _) => out.push(line.to_string()),
+            (true, false) => out.push(line.trim_end().to_string()),
+            (true, true) => {
+                let last = out.last_mut().expect("follows a header");
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+        }
+    }
+    for line in &mut out {
+        let name = line.split(':').next().unwrap_or_default().trim();
+        if name.eq_ignore_ascii_case("content-type") {
+            *line = with_utf8_charset(line);
+        }
+    }
+    out.join("\r\n")
+}
+
+/// A `Content-Type` header with any `charset` replaced by UTF-8.
+fn with_utf8_charset(header: &str) -> String {
+    let mut parts = header.split(';').map(str::trim);
+    let kind = parts.next().unwrap_or_default().to_string();
+    let others = parts.filter(|part| {
+        let name = part.split('=').next().unwrap_or_default().trim();
+        !name.is_empty() && !name.eq_ignore_ascii_case("charset")
+    });
+    others.fold(kind, |header, part| header + "; " + part) + "; charset=utf-8"
 }
 
 fn sanitize_header_value(raw: &str) -> String {

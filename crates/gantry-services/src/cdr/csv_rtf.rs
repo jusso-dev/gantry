@@ -149,7 +149,10 @@ fn is_plain_signed_number(trimmed: &str) -> bool {
 /// ASCII control characters, Unicode whitespace, or BOMs preceding triggers) while allowing
 /// benign signed numbers such as `-123.45` or `+42`.
 fn is_dangerous_csv_cell(val: &str) -> bool {
-    let Some(raw_first) = val.chars().next() else {
+    let is_filler = |c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}';
+    let trimmed = val.trim_start_matches(is_filler);
+    // A cell with only a tab or a space in it holds nothing to run.
+    let (Some(raw_first), Some(first)) = (val.chars().next(), trimmed.chars().next()) else {
         return false;
     };
     if matches!(raw_first, '\t' | '\r' | '\n' | '=' | '@' | '|')
@@ -158,20 +161,11 @@ fn is_dangerous_csv_cell(val: &str) -> bool {
     {
         return true;
     }
-    let trimmed =
-        val.trim_start_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}');
-    let Some(first) = trimmed.chars().next() else {
-        return false;
-    };
     match first {
         '=' | '@' | '|' | '\t' | '\r' | '\n' => true,
         // Spreadsheets in East Asian locales accept the fullwidth forms too.
         '＝' | '＠' | '＋' | '－' => true,
-        '+' | '-' => {
-            let num_trimmed = trimmed
-                .trim_end_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}');
-            !is_plain_signed_number(num_trimmed)
-        }
+        '+' | '-' => !is_plain_signed_number(trimmed.trim_end_matches(is_filler)),
         _ => false,
     }
 }
@@ -2048,6 +2042,20 @@ pub(crate) fn protect_rtf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cells_with_only_blanks_are_not_formulas() {
+        for blank in ["", " ", "\t", "\r", "\n \t", "\u{8}", "\u{feff}"] {
+            assert!(!is_dangerous_csv_cell(blank), "{blank:?}");
+            for formula in ["=1+1", "@SUM(1)", "+a", "|x"] {
+                assert!(
+                    is_dangerous_csv_cell(&format!("{blank}{formula}")),
+                    "{blank:?}{formula}"
+                );
+            }
+        }
+        assert!(is_dangerous_csv_cell("\tx") && !is_dangerous_csv_cell(" x"));
+    }
 
     #[test]
     fn csv_neutralizes_formulas_preserves_signed_numbers_and_is_idempotent() {

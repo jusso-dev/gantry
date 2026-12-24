@@ -1530,6 +1530,26 @@ pub(crate) fn protect_html_svg(
         }
     };
 
+    // A browser that takes the page to be in ISO-2022-JP lets an escape character change what the
+    // characters after it mean, so that harmless text becomes an attribute. Control characters have
+    // no use in markup, and XML does not allow them.
+    let is_control =
+        |c: char| c == '\x7F' || (c < ' ' && !matches!(c, '\t' | '\n' | '\r' | '\x0C'));
+    let controls = cur.matches(is_control).count();
+    if controls > 0 {
+        cur.retain(|c| !is_control(c));
+        collector.record_remedy(
+            3009,
+            "HTML-CONTROL",
+            "html_svg.structure",
+            safe_name,
+            format!(
+                "Removed {controls} control character(s), which can hide markup from inspection"
+            ),
+            "medium",
+        );
+    }
+
     // Count markup tags and enforce `policy.sys.max_object_count` and timeout BEFORE entering the loop
     let tag_count = cur.as_bytes().iter().filter(|&&b| b == b'<').count().max(1);
     collector.object_count = tag_count;

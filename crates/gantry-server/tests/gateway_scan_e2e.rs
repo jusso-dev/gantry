@@ -445,7 +445,7 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
             r#"{"a":"<p onclick='x()'>Hi</p>"}"#,
             Some("ICAP-FILE-IN-TEXT"),
         ),
-        (&json, r#"{"a":"#, Some("ICAP-UNSUPPORTED-FORMAT")),
+        (&json, r#"{"a":"#, Some("JSON-MALFORMED")),
         (&json, &virus, Some("ICAP-MALWARE")),
         (
             &typed("application/x-protobuf"),

@@ -596,7 +596,7 @@ struct DlpPatterns {
     stripe_key: Regex,
     gcp_key: Regex,
     slack_token: Regex,
-    pem_key: Regex,
+    pem_line: Regex,
     jwt: Regex,
     // Financial
     credit_card: Regex,
@@ -614,6 +614,24 @@ struct DlpPatterns {
     phone: Regex,
 }
 
+/// Private keys in PEM format, each up to its END line, and whether it has one. One pass, because a
+/// search for the end from every BEGIN line takes minutes in a file that has nothing but those.
+fn private_keys(text: &str, line: &Regex) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut keys = Vec::new();
+    // BEGIN lines that no END line has followed yet.
+    let mut open: Vec<std::ops::Range<usize>> = Vec::new();
+    for found in line.find_iter(text) {
+        if found.as_str().starts_with("-----BEGIN") {
+            open.push(found.range());
+        } else if let Some(first) = open.first() {
+            keys.push((first.start..found.end(), true));
+            open.clear();
+        }
+    }
+    keys.extend(open.into_iter().map(|begin| (begin, false)));
+    keys
+}
+
 fn patterns() -> &'static DlpPatterns {
     static P: OnceLock<DlpPatterns> = OnceLock::new();
     P.get_or_init(|| DlpPatterns {
@@ -625,8 +643,8 @@ fn patterns() -> &'static DlpPatterns {
         stripe_key: Regex::new(r"(?:sk|rk)_live_[0-9a-zA-Z]{24,}").unwrap(),
         gcp_key: Regex::new(r"AIza[0-9A-Za-z_-]{35}").unwrap(),
         slack_token: Regex::new(r"xox[baprs]-[0-9A-Za-z-]{10,48}").unwrap(),
-        pem_key: Regex::new(
-            r"(?s)-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----)?",
+        pem_line: Regex::new(
+            r"-----(?:BEGIN|END) (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----",
         )
         .unwrap(),
         jwt: Regex::new(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
@@ -921,23 +939,23 @@ fn scan_text_spans(
     if !cap_reached && policy.secrets_action != DlpAction::Allow {
         let action = policy.secrets_action;
 
-        for m in pat.pem_key.find_iter(text) {
+        for (key, is_whole) in private_keys(text, &pat.pem_line) {
             // Without an END line the key body lies outside this match (Word stores one line per
             // paragraph), so redacting would release it. Block instead.
-            let action = if action == DlpAction::Redact && !m.as_str().contains("-----END") {
+            let action = if action == DlpAction::Redact && !is_whole {
                 DlpAction::Block
             } else {
                 action
             };
             push_span!(SpanMatch {
-                start: m.start(),
-                end: m.end(),
+                start: key.start,
+                end: key.end,
                 rule_id: "DLP-PEM-KEY".to_string(),
                 rule_name: "PEM Private Key".to_string(),
                 category: DlpCategory::Secret,
                 severity: DlpSeverity::Critical,
                 action,
-                masked_match: mask_sensitive_value(m.as_str()),
+                masked_match: mask_sensitive_value(&text[key.clone()]),
                 priority: 5,
             });
         }
@@ -4646,6 +4664,36 @@ mod tests {
     use gantry_models::{BodyFormat, FileInfo, DEFAULT_CLASSIFICATION};
 
     use super::*;
+
+    /// Without the pairing in one pass, this took a minute.
+    #[test]
+    fn private_keys_are_found_whole_in_one_pass() {
+        let line = &patterns().pem_line;
+        let begin = "-----BEGIN RSA PRIVATE KEY-----";
+        let end = "-----END RSA PRIVATE KEY-----";
+        let key = format!("{begin}\nQUJD\n{end}");
+        let found = |text: &str| -> Vec<(String, bool)> {
+            let keys = private_keys(text, line);
+            keys.into_iter()
+                .map(|(at, whole)| (text[at].to_string(), whole))
+                .collect()
+        };
+        let text = format!("{end} a {key} b {key} c {begin} d {begin}");
+        let whole = (key.clone(), true);
+        let half = (begin.to_string(), false);
+        assert_eq!(found(&text), [whole.clone(), whole, half.clone(), half]);
+        let text = format!("{begin} a {key} b");
+        assert_eq!(found(&text), [(format!("{begin} a {key}"), true)]);
+
+        let started = std::time::Instant::now();
+        let many = format!("{begin}\n").repeat(60_000);
+        let report = scan_bytes_dlp(many.as_bytes(), "", "a.txt", &DlpPolicy::preset_strict());
+        assert!(
+            report.blocked && started.elapsed().as_secs() < 30,
+            "{:?}",
+            started.elapsed()
+        );
+    }
     use crate::sdk::{DefaultSignatureProvider, NoopListLookup};
 
     fn legacy_file(content: &[u8]) -> Vec<u8> {

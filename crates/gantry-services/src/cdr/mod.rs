@@ -1920,7 +1920,7 @@ fn clean_with_matching_engine(
         );
     }
 
-    if suits_name("json-cdr", "") && xml_json::looks_like_json(bytes, file_type, &lower_name) {
+    if suits_name("json-cdr", "") && xml_json::looks_like_json(file_type, &lower_name) {
         return xml_json::protect_json(
             bytes,
             file_type,
