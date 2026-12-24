@@ -128,7 +128,7 @@ fn sanitize_opf_xml(
                         "ooxml.metadata",
                         format!("{path}/dc:{local}"),
                         format!("Stripped EPUB metadata element <{local}>"),
-                        "medium",
+                        "low",
                     )
                 {
                     skip_depth = 1;
@@ -154,7 +154,7 @@ fn sanitize_opf_xml(
                             "ooxml.metadata",
                             format!("{path}/meta"),
                             "Stripped EPUB author/generator <meta> property",
-                            "medium",
+                            "low",
                         )
                     {
                         skip_depth = 1;
@@ -208,7 +208,7 @@ fn sanitize_opf_xml(
                             "ooxml.metadata",
                             format!("{path}/meta"),
                             "Stripped EPUB author/generator <meta/> property",
-                            "medium",
+                            "low",
                         )
                     {
                         changed = true;

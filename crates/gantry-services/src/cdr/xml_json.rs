@@ -521,7 +521,7 @@ pub(crate) fn protect_xml(
             "xml.structure",
             safe_name,
             "XML document contains no root element",
-            "medium",
+            "low",
             ProcessingResultCode::Rejected,
         );
     }
@@ -559,7 +559,7 @@ pub(crate) fn protect_xml(
             "xml.comments",
             safe_name,
             "Stripped XML comments to eliminate covert channels",
-            "medium",
+            "low",
             comments_stripped,
         );
     }
@@ -571,7 +571,7 @@ pub(crate) fn protect_xml(
             "xml.cdata",
             safe_name,
             "Flattened XML CDATA sections into escaped canonical text",
-            "medium",
+            "low",
             cdata_flattened,
         );
     }

@@ -796,6 +796,7 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
     let mut is_archive = false;
     let mut has_vba_project = false;
     let mut has_odf_scripts_dir = false;
+    let mut is_odf = false;
     let mut invalid_utf8_names = 0usize;
 
     // If OOXML/ODF/ZIP (including prepended SFX/polyglot stubs), validate structure and inspect
@@ -831,6 +832,8 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
                     {
                         has_odf_scripts_dir = true;
                     }
+                    is_odf |=
+                        matches!(lower_name.as_str(), "meta-inf/manifest.xml" | "content.xml");
                     let interesting = lower_name.ends_with(".rels")
                         || lower_name.ends_with(".xml")
                         || lower_name.contains("vbaproject.bin")
@@ -934,7 +937,8 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
         });
     }
 
-    if has_odf_scripts_dir {
+    // Java packages can be called this too.
+    if has_odf_scripts_dir && is_odf {
         sigs.insert("odf_embedded_scripts".to_string(), 1);
         rows.push(IndicatorRow {
             indicator: "ODF Basic/Scripts Directory".to_string(),
@@ -1493,6 +1497,13 @@ mod pdf_token_tests {
             (
                 "other workbook",
                 linked("externalLinkPath", "file:///C:/Work/Book2.xlsx"),
+            ),
+            (
+                "Java library",
+                office_file(&[
+                    ("META-INF/MANIFEST.MF", "Manifest-Version: 1.0"),
+                    ("org/example/basic/A.class", "x"),
+                ]),
             ),
             (
                 "about macros",

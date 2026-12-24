@@ -1032,12 +1032,15 @@ fn push_picture_text(
     }
 }
 
-fn is_picture_or_sound(bytes: &[u8]) -> bool {
-    gantry_identify::identify_binary(bytes).is_some_and(|found| {
-        ["image/", "audio/", "video/"]
-            .iter()
-            .any(|kind| found.file_type.starts_with(kind))
-    })
+/// Whether this is a kind of picture that has nothing but dots in it. Drawings also have text, and
+/// other media can hold things that cannot be checked here.
+fn is_photo(bytes: &[u8]) -> bool {
+    const KINDS: &[&str] = &[
+        "bmp", "gif", "icon", "jpeg", "png", "pnm", "qoi", "tiff", "webp",
+    ];
+    gantry_identify::identify_binary(bytes)
+        .and_then(|found| found.file_type.strip_prefix("image/").map(str::to_string))
+        .is_some_and(|kind| KINDS.contains(&kind.as_str()))
 }
 
 fn decode_text_utf8_or_utf16(bytes: &[u8]) -> String {
@@ -1672,7 +1675,7 @@ fn extract_zip_or_office_container(
                 }
                 if let Some(picture) = picture_text::read_picture(&buf, &name) {
                     push_picture_text(&format!("picture:{name}"), picture, segments, warnings);
-                } else if !is_picture_or_sound(&buf) {
+                } else if !is_photo(&buf) {
                     extract_inner_file(
                         &buf,
                         &name,

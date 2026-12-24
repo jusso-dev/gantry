@@ -1699,7 +1699,7 @@ fn process_mime_entity(
                 "email.headers",
                 format!("{location_prefix}/header/{}", hdr.name),
                 format!("Stripped sensitive/tracking email header '{}'", hdr.name),
-                "medium",
+                "low",
                 "sanitised",
                 1,
             ));
@@ -1920,7 +1920,7 @@ fn process_mime_entity(
                 "email.html_body",
                 location_prefix,
                 "Transcoded non-UTF-8 MIME HTML/SVG body charset to canonical UTF-8",
-                "medium",
+                "low",
             );
             entity_modified = true;
         }
@@ -1970,7 +1970,7 @@ fn process_mime_entity(
                     format!(
                         "Sanitized active content in email {content_type} body ({item_cnt} finding(s))"
                     ),
-                    "high",
+                    "low",
                     "sanitised",
                     item_cnt,
                 ));
@@ -2256,7 +2256,7 @@ fn process_mime_entity(
                     "Recursively disarmed email attachment '{}' via {}",
                     safe_att_name, child_report.engine
                 ),
-                "high",
+                "low",
                 "sanitised",
                 1,
             ));

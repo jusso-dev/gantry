@@ -4,8 +4,9 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use flate2::read::MultiGzDecoder;
-use gantry_identify::{identify_bytes_with_name, open_zip_validated};
+use bzip2::bufread::BzDecoder;
+use flate2::bufread::GzDecoder;
+use gantry_identify::{identify_bytes_with_name, identify_closed_container, open_zip_validated};
 use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 use regex::Regex;
 use serde::Serialize;
@@ -39,8 +40,11 @@ const MAX_PASSWORD_BYTES: usize = 256;
 const MAX_DECRYPT_ATTEMPTS: usize = 128;
 /// Compression ratio threshold above which large expansions are treated as archive bombs.
 const MAX_COMPRESSION_RATIO: f64 = 100.0;
-/// Minimum expanded size before ratio check triggers an archive bomb heuristic (1 MiB).
-const BOMB_MIN_EXPANDED_BYTES: usize = 1024 * 1024;
+/// Expanded size from which the ratio counts. Ordinary logs and tables that repeat themselves reach
+/// high ratios too, and what is smaller than this can simply be unpacked and scanned.
+const BOMB_MIN_EXPANDED_BYTES: usize = MAX_MEMBER_SIZE;
+/// Most bytes read from a compressed TAR, including members that are passed over.
+const MAX_TAR_STREAM: u64 = 512 * 1024 * 1024;
 
 const DEFAULT_PASSWORDS: &[&str] = &[
     "infected",
@@ -616,17 +620,20 @@ fn extract_zip(
     }
 }
 
+/// Where a TAR says what it is.
+const TAR_HEADER_BYTES: usize = 512;
+
 fn is_tar_buffer(data: &[u8]) -> bool {
     data.len() >= 265 && &data[257..262] == b"ustar"
 }
 
 fn extract_tar(
-    data: &[u8],
+    data: impl Read,
     params: &ExtractParams,
     state: &mut ExtractState,
     out: &mut ResultBuilder,
 ) {
-    let mut archive = tar::Archive::new(Cursor::new(data));
+    let mut archive = tar::Archive::new(data);
     let Ok(entries) = archive.entries() else {
         return;
     };
@@ -650,6 +657,7 @@ fn extract_tar(
             state.malformed_warnings.push(format!(
                 "TAR header #{inspected} is corrupt; later entries could not be read"
             ));
+            state.note_not_inspected("the TAR archive is damaged and could not be read to the end");
             break;
         };
         let entry_type = entry.header().entry_type();
@@ -710,6 +718,7 @@ fn extract_tar(
                 }
             }
             Err(e) => {
+                state.note_not_inspected(format!("'{safe_name}' could not be read: {e}"));
                 state.push_row(MemberRow {
                     name: safe_name,
                     size: declared_size,
@@ -858,18 +867,55 @@ impl StreamFormat {
             .map_or_else(|| format!("{name}.unpacked"), str::to_string)
     }
 
+    fn reader(self, data: &[u8]) -> std::io::Result<Box<dyn Read + '_>> {
+        Ok(match self {
+            Self::Gzip => Box::new(Members {
+                open: GzDecoder::new,
+                rest: GzDecoder::into_inner,
+                current: Some(GzDecoder::new(data)),
+            }),
+            Self::Bzip2 => Box::new(Members {
+                open: BzDecoder::new,
+                rest: BzDecoder::into_inner,
+                current: Some(BzDecoder::new(data)),
+            }),
+            Self::Xz => Box::new(lzma_rust2::XzReader::new_mem_limit(
+                Cursor::new(data),
+                true,
+                128 * 1024,
+            )),
+            Self::Zstd => Box::new(zstd::stream::read::Decoder::new(Cursor::new(data))?),
+        })
+    }
+
     /// Returns at most `max_bytes`, and whether there was more.
     fn decompress(self, data: &[u8], max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)> {
-        let src = Cursor::new(data);
-        match self {
-            Self::Gzip => read_bounded(MultiGzDecoder::new(src), max_bytes),
-            Self::Bzip2 => read_bounded(bzip2::read::MultiBzDecoder::new(src), max_bytes),
-            Self::Xz => read_bounded(
-                lzma_rust2::XzReader::new_mem_limit(src, true, 128 * 1024),
-                max_bytes,
-            ),
-            Self::Zstd => read_bounded(zstd::stream::read::Decoder::new(src)?, max_bytes),
+        read_bounded(self.reader(data)?, max_bytes)
+    }
+}
+
+/// Reads the parts of a compressed file one after another. Like the programs for these formats, it
+/// takes no notice of zeros at the end, which fill up a block on a tape or a disk.
+struct Members<'a, D> {
+    open: fn(&'a [u8]) -> D,
+    /// What follows the part that was read.
+    rest: fn(D) -> &'a [u8],
+    current: Option<D>,
+}
+
+impl<D: Read> Read for Members<'_, D> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while let Some(member) = &mut self.current {
+            let read = member.read(buf)?;
+            if read > 0 || buf.is_empty() {
+                return Ok(read);
+            }
+            let rest = self.current.take().map(self.rest).unwrap_or_default();
+            if rest.iter().any(|byte| *byte != 0) {
+                self.current = Some((self.open)(rest));
+            }
         }
+        Ok(0)
     }
 }
 
@@ -975,12 +1021,38 @@ fn extract_stream(
     state: &mut ExtractState,
     out: &mut ResultBuilder,
 ) {
-    let compressed_len = data.len().max(1);
+    let compressed_len = data.len().max(1) as f64;
     let label = format.label();
+    state.container_format = label.to_string();
+
+    let start = format.decompress(data, TAR_HEADER_BYTES);
+    if start.is_ok_and(|(start, _)| is_tar_buffer(&start)) {
+        state.container_format = if label == "GZIP" {
+            "TAR.GZ".to_string()
+        } else {
+            format!("TAR.{label}")
+        };
+        if let Ok(tar) = format.reader(data) {
+            let mut tar = tar.take(MAX_TAR_STREAM);
+            extract_tar(&mut tar, params, state, out);
+            if tar.limit() == 0 {
+                state.malformed_warnings.clear();
+                state.note_not_inspected("archive exceeded the decompression budget");
+                if MAX_TAR_STREAM as f64 / compressed_len > MAX_COMPRESSION_RATIO {
+                    state.bomb_detected = true;
+                    state.bomb_details.push(format!(
+                        "{}: {label} expanded to >= {MAX_TAR_STREAM} bytes",
+                        params.file_name
+                    ));
+                }
+            }
+        }
+        return;
+    }
+
     let (decompressed, exceeded) = match format.decompress(data, MAX_MEMBER_SIZE) {
         Ok(v) => v,
         Err(e) => {
-            state.container_format = label.to_string();
             state
                 .malformed_warnings
                 .push(format!("{label} stream is corrupt: {e}"));
@@ -990,10 +1062,12 @@ fn extract_stream(
     };
     state.charge_decompressed(decompressed.len());
 
-    let ratio = decompressed.len() as f64 / compressed_len as f64;
-    if exceeded || (decompressed.len() >= BOMB_MIN_EXPANDED_BYTES && ratio > MAX_COMPRESSION_RATIO)
-    {
-        state.container_format = label.to_string();
+    let ratio = decompressed.len() as f64 / compressed_len;
+    if exceeded && ratio <= MAX_COMPRESSION_RATIO {
+        state.pass_over_large(format.inner_name(&params.file_name), decompressed.len());
+        return;
+    }
+    if exceeded {
         state.bomb_detected = true;
         state.bomb_details.push(format!(
             "{}: {label} expanded to >= {} bytes ({ratio:.1}x ratio)",
@@ -1010,17 +1084,6 @@ fn extract_stream(
         return;
     }
 
-    if is_tar_buffer(&decompressed) {
-        state.container_format = if label == "GZIP" {
-            "TAR.GZ".to_string()
-        } else {
-            format!("TAR.{label}")
-        };
-        extract_tar(&decompressed, params, state, out);
-        return;
-    }
-
-    state.container_format = label.to_string();
     let base_name = format.inner_name(&params.file_name);
 
     let desc = format!("Decompressed from {label} stream ({})", params.file_name);
@@ -1046,8 +1109,8 @@ pub fn unpack_compressed(data: &[u8], name: &str, max_bytes: usize) -> Option<Un
     if data.starts_with(b"7z\xBC\xAF\x27\x1C") {
         return Some(unpack_7z(data, max_bytes));
     }
-    if let Some(kind) = unreadable_container(data) {
-        return Some(Err(format!("{kind} cannot be opened")));
+    if let Some(found) = identify_closed_container(data) {
+        return Some(Err(format!("{} cannot be opened", found.kind)));
     }
     is_tar_buffer(data).then(|| unpack_tar(data, max_bytes))
 }
@@ -1076,95 +1139,8 @@ pub fn holds_encrypted_text(text: &str) -> bool {
         let data = data.as_str();
         base64::engine::general_purpose::STANDARD
             .decode(&data[..data.len() / 4 * 4])
-            .is_ok_and(|data| unreadable_container(&data).is_some())
+            .is_ok_and(|data| identify_closed_container(&data).is_some())
     })
-}
-
-/// What kind of file holds other files, or hides what it holds, in a way that cannot be read here.
-fn unreadable_container(data: &[u8]) -> Option<&'static str> {
-    const STARTS: &[(usize, &[u8], &str)] = &[
-        (0, b"Rar!\x1A\x07", "RAR archives"),
-        (0, b"MSCF\0\0\0\0", "CAB archives"),
-        (0, b"\x1F\x9D", "compress (.Z) files"),
-        (0, b"\x1F\xA0", "compress (.Z) files"),
-        (0, b"LZIP", "lzip files"),
-        (0, b"\x89LZO\0\r\n\x1A\n", "lzop files"),
-        (0, b"LRZI", "lrzip files"),
-        (0, b"xar!", "XAR archives"),
-        (0, b"!<arch>\n", "ar archives"),
-        (0, b"070701", "cpio archives"),
-        (0, b"070702", "cpio archives"),
-        (0, b"070707", "cpio archives"),
-        (0, b"\xC7\x71", "cpio archives"),
-        (2, b"-lh", "LHA archives"),
-        (7, b"**ACE**", "ACE archives"),
-        (0, b"EGGA", "EGG archives"),
-        (0, b"ALZ\x01", "ALZ archives"),
-        (0, b"SIT!", "StuffIt archives"),
-        (0, b"StuffIt (c)", "StuffIt archives"),
-        (0, b"ITSF\x03\0\0\0", "compiled help files"),
-        (0, b"!BDN", "Outlook data files"),
-        (0, b"\xE4\x52\x5C\x7B\x8C\xD8\xA7\x4D", "OneNote files"),
-        (0, b"MSWIM\0\0\0", "disk images"),
-        (0, b"vhdxfile", "disk images"),
-        (0, b"conectix", "disk images"),
-        (0, b"KDMV", "disk images"),
-        (0, b"QFI\xFB", "disk images"),
-        (0, b"hsqs", "disk images"),
-        (32769, b"CD001", "disk images"),
-        (3, b"-FVE-FS-", "encrypted disk images"),
-        (0, b"LUKS\xBA\xBE", "encrypted disk images"),
-        (0, b"Salted__", "encrypted files"),
-        (0, b"age-encryption.org/", "encrypted files"),
-        (0, b"-----BEGIN PGP MESSAGE-----", "encrypted files"),
-        (0, b"\x03\xD9\xA2\x9A", "password databases"),
-        (0, b"\x78\x9F\x3E\x22", "Outlook winmail.dat files"),
-        (4, b"Standard ACE DB", "Access databases"),
-        (4, b"Standard Jet DB", "Access databases"),
-        (32769, b"BEA01", "disk images"),
-        (32769, b"NSR0", "disk images"),
-        (1024, b"H+\0\x04", "disk images"),
-        (1024, b"HX\0\x05", "disk images"),
-        (0, b"\xED\xAB\xEE\xDB", "RPM packages"),
-        (0, b"\x60\xEA", "ARJ archives"),
-        (0, b"\x04\x22\x4D\x18", "LZ4 files"),
-        (0, b"\x02\x21\x4C\x18", "LZ4 files"),
-        (0, b"\xFF\x06\0\0sNaPpY", "Snappy files"),
-        (0, b"PACK\0\0\0", "Git packs"),
-        (0, b"# v2 git bundle", "Git bundles"),
-        (0, b"PAR1", "Parquet files"),
-    ];
-    let starts = |at: usize, with: &[u8]| data.get(at..).is_some_and(|d| d.starts_with(with));
-    let found = STARTS.iter().find(|(at, with, _)| starts(*at, with));
-    if let Some((_, _, kind)) = found {
-        return Some(kind);
-    }
-    // S/MIME messages say what they are in an object identifier near the start.
-    const ENCRYPTED: &[&[u8]] = &[
-        b"\x2A\x86\x48\x86\xF7\x0D\x01\x07\x03",
-        b"\x2A\x86\x48\x86\xF7\x0D\x01\x07\x06",
-        b"\x2A\x86\x48\x86\xF7\x0D\x01\x09\x10\x01\x17",
-    ];
-    if data.starts_with(b"\x30") {
-        let head = &data[..data.len().min(32)];
-        let holds = |id: &[u8]| head.windows(id.len()).any(|bytes| bytes == id);
-        if ENCRYPTED.iter().any(|id| holds(id)) {
-            return Some("encrypted files");
-        }
-        if holds(b"\x2A\x86\x48\x86\xF7\x0D\x01\x09\x10\x01\x09") {
-            return Some("compressed messages");
-        }
-    }
-    // These two say what they are at the end.
-    let end = data.len().checked_sub(512).map(|at| &data[at..]);
-    if end.is_some_and(|end| end.starts_with(b"koly") || end.starts_with(b"conectix")) {
-        return Some("disk images");
-    }
-    // The settings that nearly every program uses, and then a size or the lack of one.
-    let size: Option<[u8; 8]> = data.get(5..13).and_then(|size| size.try_into().ok());
-    let is_lzma = data.starts_with(b"\x5D\0\0")
-        && size.is_some_and(|size| u64::from_le_bytes(size) == u64::MAX || size[5..] == [0; 3]);
-    is_lzma.then_some("LZMA files")
 }
 
 fn unpack_7z(data: &[u8], max_bytes: usize) -> Unpacked {
@@ -1497,8 +1473,6 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
         extract_stream(format, data, params, &mut state, &mut out);
     } else if data.starts_with(b"7z\xBC\xAF\x27\x1C") {
         extract_7z(data, params, &mut state, &mut out);
-    } else if data.starts_with(b"Rar!\x1A\x07") || data.starts_with(b"MSCF\0\0\0\0") {
-        state.note_not_inspected("RAR and CAB archives cannot be unpacked for scanning");
     } else if is_tar_buffer(data) || ftype == "archive/tar" {
         extract_tar(data, params, &mut state, &mut out);
     } else if let Some(streams) = crate::read_ole2(data, MAX_TOTAL_EXTRACTED) {
@@ -1522,6 +1496,8 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
                 format!("UTF-8 copy of UTF-16 text ({})", params.file_name),
             );
         }
+    } else if let Some(found) = identify_closed_container(data) {
+        state.note_not_inspected(format!("{} cannot be opened for scanning", found.kind));
     } else if ftype.starts_with("archive/") {
         state.note_not_inspected("this archive format cannot be opened");
     }

@@ -44,9 +44,13 @@ fn compute_fixed_buckets(data: &[u8], num_buckets: usize) -> Vec<f64> {
 }
 
 fn is_inherently_compressed_type(file_type: &str) -> bool {
-    matches!(
-        file_type,
-        "archive/zip"
+    let is_media = ["audio/", "video/", "font/"]
+        .iter()
+        .any(|kind| file_type.starts_with(kind));
+    is_media
+        || matches!(
+            file_type,
+            "archive/zip"
             | "archive/gzip"
             | "archive/7-zip"
             | "archive/rar"
@@ -72,7 +76,16 @@ fn is_inherently_compressed_type(file_type: &str) -> bool {
             | "archive/zstd"
             | "archive/cabinet"
             | "image/tiff"
-    )
+            | "image/avif"
+            | "image/heif"
+            | "image/icon"
+            | "image/jp2"
+            | "archive/lz4"
+            | "archive/lzip"
+            | "archive/lzma"
+            | "archive/rpm"
+            | "archive/dmg"
+        )
 }
 
 fn expected_type_prefixes_for_ext(ext: &str) -> Option<&'static [&'static str]> {
@@ -99,17 +112,12 @@ fn expected_type_prefixes_for_ext(ext: &str) -> Option<&'static [&'static str]> 
         "gif" => Some(&["image/gif"]),
         "exe" | "scr" | "com" => Some(&["executable/windows/pe"]),
         "dll" => Some(&["executable/windows/dll", "executable/windows/pe"]),
-        "elf" | "so" => Some(&["executable/linux/"]),
-        "txt" | "log" | "csv" | "md" => Some(&["text/", "code/"]),
-        "html" | "htm" => Some(&["code/html", "code/xml", "text/"]),
-        "js" => Some(&["code/javascript", "text/"]),
-        "ps1" => Some(&["code/powershell", "text/"]),
-        "py" => Some(&["code/python", "text/"]),
-        "sh" => Some(&["code/shell", "text/"]),
-        "bat" | "cmd" => Some(&["code/batch", "text/"]),
-        "vbs" => Some(&["code/vbs", "text/"]),
-        "json" => Some(&["code/json", "text/"]),
-        "xml" => Some(&["code/xml", "text/"]),
+        "elf" => Some(&["executable/linux/"]),
+        // On a Mac, extensions of Python and many other programs are called this too.
+        "so" => Some(&["executable/linux/", "executable/mach-o"]),
+        // Which language a text is in is a guess, and often there are several in one file.
+        "txt" | "log" | "csv" | "md" | "html" | "htm" | "js" | "ps1" | "py" | "sh" | "bat"
+        | "cmd" | "vbs" | "json" | "xml" => Some(&["text/", "code/", "image/svg"]),
         _ => None,
     }
 }

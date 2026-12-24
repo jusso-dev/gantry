@@ -1000,7 +1000,7 @@ fn inspect_and_strip_tiff(
             "image.structure",
             "image/tiff",
             format!("TIFF has {page_count} pages, which cannot be rebuilt without losing all but the first; convert it to PDF"),
-            "medium",
+            "low",
             ProcessingResultCode::BlockedByCdr,
         );
         return None;
@@ -1016,7 +1016,7 @@ fn inspect_and_strip_tiff(
             "image.metadata",
             "image/tiff/ifd",
             "Stripped TIFF metadata tags (EXIF/GPS/XMP/IPTC/ICC/Software) via full pixel re-encode",
-            "medium",
+            "low",
             meta_tags_found,
         );
     }

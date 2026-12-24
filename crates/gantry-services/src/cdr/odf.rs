@@ -1669,7 +1669,7 @@ pub(crate) fn protect_odf_with_budget(
                     "odf.structure",
                     "mimetype",
                     "Normalized non-canonical OpenDocument mimetype placement/compression",
-                    "medium",
+                    "low",
                 );
             }
             mimetype_bytes = Some(buf);

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -5,7 +6,7 @@ use regex::Regex;
 use crate::magic::TypeMatch;
 
 /// Maximum input byte length validated by full-buffer `serde_json` parsing.
-const MAX_JSON_VALIDATE_BYTES: usize = 1024 * 1024;
+const MAX_JSON_VALIDATE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum leading whitespace/comment prefix skipped when locating markup roots.
 const MAX_LEADING_SKIP_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum text window inspected for HTML/SVG markup signatures beyond leading padding.
@@ -80,6 +81,57 @@ fn rules() -> &'static TextRules {
         )
         .unwrap(),
     })
+}
+
+/// Whether text starts with the headers of an email. Most emails hold a web page further down, so
+/// this has to be known before looking for one. One header is enough if the file is `called_one`.
+fn starts_as_email(text: &str, called_one: bool) -> bool {
+    /// Only messages have these. Answers of web servers and settings files can have the others.
+    const OF_MESSAGES: &[&str] = &[
+        "from",
+        "received",
+        "return-path",
+        "message-id",
+        "mime-version",
+        "delivered-to",
+        "x-protective-marking",
+    ];
+    const COMMON: &[&str] = &[
+        "to",
+        "cc",
+        "bcc",
+        "subject",
+        "date",
+        "sender",
+        "reply-to",
+        "content-type",
+    ];
+    let (mut of_messages, mut known, mut in_header) = (0, HashSet::new(), false);
+    let mut lines = text.lines().peekable();
+    // Mailboxes put a line of their own in front of each message.
+    lines.next_if(|line| line.starts_with("From "));
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with([' ', '\t']) && in_header {
+            continue;
+        }
+        in_header = true;
+        let Some((name, _)) = line.split_once(':') else {
+            return false;
+        };
+        let is_name = |b: u8| b.is_ascii_graphic();
+        if name.is_empty() || !name.trim_end().bytes().all(is_name) {
+            return false;
+        }
+        let name = name.trim_end().to_ascii_lowercase();
+        let is_of_messages = OF_MESSAGES.contains(&name.as_str());
+        if (is_of_messages || COMMON.contains(&name.as_str())) && known.insert(name) {
+            of_messages += usize::from(is_of_messages);
+        }
+    }
+    (called_one && !known.is_empty()) || (of_messages > 0 && known.len() >= 2)
 }
 
 fn decode_utf16_bounded(data: &[u8], endian: Utf16Endian, max_bytes: usize) -> Option<String> {
@@ -409,6 +461,18 @@ pub fn identify_text(data: &[u8], filename: Option<&str>) -> TypeMatch {
     if starts_with_ascii_ci(trimmed, "BEGIN:VCARD") {
         return TypeMatch::new("text/vcard", "text/vcard", "vCard contact data");
     }
+    let ext = filename
+        .and_then(|f| f.rsplit('.').next())
+        .map(|e| e.to_ascii_lowercase());
+    // Browsers go by the name, and show whatever a web page or drawing starts with.
+    let opens_in_browser = matches!(
+        ext.as_deref(),
+        Some("html" | "htm" | "xhtml" | "shtml" | "xht" | "hta" | "svg" | "xml")
+    );
+    let called_email = matches!(ext.as_deref(), Some("eml" | "mht" | "mhtml" | "mbox"));
+    if !opens_in_browser && starts_as_email(trimmed, called_email) {
+        return TypeMatch::new("document/email", "message/rfc822", "RFC 5322 mail text");
+    }
 
     // 1. Shebang inspection
     if let Some(first_line) = trimmed.lines().next() {
@@ -530,6 +594,10 @@ pub fn identify_text(data: &[u8], filename: Option<&str>) -> TypeMatch {
         return TypeMatch::new("document/email", "message/rfc822", "RFC 5322 mail text");
     }
 
+    if starts_with_ascii_ci(trimmed, "<?php") {
+        return TypeMatch::new("code/php", "application/x-php", "PHP script");
+    }
+
     // 6. Scored language classification across PowerShell, Python, Batch, VBS, JS, Shell, C
     let script_scan = if markup_trimmed.len() > MAX_SCRIPT_SCAN_BYTES {
         let mut end = MAX_SCRIPT_SCAN_BYTES;
@@ -547,10 +615,6 @@ pub fn identify_text(data: &[u8], filename: Option<&str>) -> TypeMatch {
     let bat_hits = r.batch_strong.find_iter(script_scan).count();
     let sh_hits = r.shell_strong.find_iter(script_scan).count();
     let c_hits = r.c_strong.find_iter(script_scan).count();
-
-    let ext = filename
-        .and_then(|f| f.rsplit('.').next())
-        .map(|e| e.to_ascii_lowercase());
 
     let mut candidates: [(&str, &str, &str, usize); 7] = [
         (

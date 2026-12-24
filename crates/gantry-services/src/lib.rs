@@ -714,6 +714,142 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_what_could_run_counts_as_active_content() {
+        let svg = |doctype: &str| {
+            format!(
+                "<?xml version=\"1.0\"?>\n{doctype}\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+            )
+        };
+        let mail = |body: &str| {
+            format!(
+                "Received: from a (b [192.0.2.1]) by c; Mon, 1 Jan 2026 00:00:00 +0000\r\n\
+                 From: a@example.org\r\nTo: b@example.org\r\nSubject: Hello\r\n\
+                 MIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n{body}\r\n"
+            )
+        };
+        let page =
+            |head: &str| format!("<!DOCTYPE html><html><head>{head}</head><body>a</body></html>");
+        let style = "<link rel=\"stylesheet\" href=\"a.css\"><style>p { color: red }</style>";
+        for (name, content, expected) in [
+            ("a.html", page(style), vec![]),
+            ("a.html", page("<script>a()</script>"), vec!["CDR-3"]),
+            (
+                "a.html",
+                page("<meta http-equiv=\"refresh\" content=\"0;url=b\">"),
+                vec!["CDR-1"],
+            ),
+            (
+                "a.svg",
+                svg("<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\"\n \
+                     \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">"),
+                vec![],
+            ),
+            (
+                "a.svg",
+                svg("<!DOCTYPE svg SYSTEM \"http://a.example/a.dtd\">"),
+                vec!["CDR-1"],
+            ),
+            (
+                "a.svg",
+                svg("<!DOCTYPE svg [<!ENTITY a \"b\">]>"),
+                vec!["CDR-1"],
+            ),
+            ("a.eml", mail(&page(style)), vec![]),
+            ("a.eml", mail(&page("<script>a()</script>")), vec!["CDR-3"]),
+        ] {
+            let request = make_request(
+                name,
+                content.clone().into_bytes(),
+                Arc::new(NoopListLookup),
+                Arc::new(DefaultSignatureProvider),
+                false,
+            );
+            let out = cdr::CdrSanitizerService::new()
+                .execute(&request)
+                .await
+                .unwrap();
+            assert!(!out.sections.is_empty(), "{content}");
+            assert_eq!(fired(&out), expected, "{content}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_compressed_files_are_unpacked_and_not_called_bombs() {
+        use flate2::{write::GzEncoder, Compression};
+        let gzip = |data: &[u8]| {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+            gz.write_all(data).unwrap();
+            gz.finish().unwrap()
+        };
+        let reason = |out: &ServiceOutput| {
+            let reason = out.temp_data_updates.get(SCAN_INCOMPLETE_KEY);
+            reason.map(ToString::to_string).unwrap_or_default()
+        };
+        // Repeats too far apart for the compression to notice.
+        let noise = |len: u32| -> Vec<u8> {
+            (0..len / 4)
+                .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
+                .collect()
+        };
+
+        // A log that says the same thing all day.
+        let log = b"2026-01-01 00:00:00 INFO nothing happened\n".repeat(60_000);
+        let packed = gzip(&log);
+        assert!(log.len() > 100 * packed.len());
+        let out = extracted("day.log.gz", packed.clone()).await;
+        assert_eq!((fired(&out), reason(&out).as_str()), (vec![], ""));
+        assert_eq!(out.extracted[0].data.len(), log.len());
+
+        // Parts one after another, and zeros that fill up the block.
+        let mut padded = [gzip(b"first "), gzip(b"second")].concat();
+        padded.resize(2048, 0);
+        let out = extracted("two.txt.gz", padded.clone()).await;
+        assert_eq!((fired(&out), reason(&out).as_str()), (vec![], ""));
+        assert_eq!(out.extracted[0].data.as_slice(), b"first second");
+        padded.extend(b"something else");
+        let out = extracted("two.txt.gz", padded).await;
+        assert_eq!(fired(&out), ["EXT-4"]);
+        assert!(reason(&out).contains("could not be unpacked"));
+
+        // Too large to inspect, but not suspicious.
+        let out = extracted("video.gz", gzip(&noise(26 << 20))).await;
+        assert!(fired(&out).is_empty());
+        assert!(
+            reason(&out).contains("'video' is larger than"),
+            "{}",
+            reason(&out)
+        );
+
+        // A backup of more than one member can hold.
+        let tar = |sizes: &[(&str, u32)]| {
+            let mut tar = tar::Builder::new(Vec::new());
+            for (name, size) in sizes {
+                let mut header = tar::Header::new_ustar();
+                header.set_size(u64::from(size / 4 * 4));
+                header.set_mode(0o644);
+                tar.append_data(&mut header, name, noise(*size).as_slice())
+                    .unwrap();
+            }
+            tar.into_inner().unwrap()
+        };
+        let backup = tar(&[
+            ("a.bin", 12 << 20),
+            ("b.bin", 12 << 20),
+            ("c.bin", 12 << 20),
+        ]);
+        let out = extracted("backup.tar.gz", gzip(&backup)).await;
+        assert_eq!((fired(&out), reason(&out).as_str()), (vec![], ""));
+        assert_eq!(out.extracted.len(), 3);
+
+        // What comes after a damaged entry was not looked at.
+        let mut damaged = tar(&[("a.bin", 4096), ("b.bin", 4096)]);
+        damaged[512 + 4096 + 148] ^= 1;
+        let out = extracted("a.tar", damaged).await;
+        assert_eq!((fired(&out), out.extracted.len()), (vec!["EXT-4"], 1));
+        assert!(reason(&out).contains("damaged"), "{}", reason(&out));
+    }
+
+    #[tokio::test]
     async fn extract_unpacks_zip_with_nested_executable_and_blocks_gzip_bomb() {
         let svc = ExtractService::new();
         let pe = make_rich_pe32();
@@ -771,8 +907,8 @@ mod tests {
         assert_eq!(out_tgz.extracted.len(), 1);
         assert_eq!(out_tgz.extracted[0].name, "run.sh");
 
-        // Test GZIP bomb detection (>1 MiB expanded with >100x compression ratio)
-        let zeros = vec![0u8; 2 * 1024 * 1024];
+        // More than can be inspected, from next to nothing.
+        let zeros = vec![0u8; 26 * 1024 * 1024];
         let mut gz_bomb = GzEncoder::new(Vec::new(), Compression::best());
         gz_bomb.write_all(&zeros).unwrap();
         let bomb_bytes = gz_bomb.finish().unwrap();

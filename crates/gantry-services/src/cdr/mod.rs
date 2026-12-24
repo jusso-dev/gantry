@@ -754,6 +754,7 @@ pub(crate) fn looks_like_zip(bytes: &[u8]) -> bool {
 /// links, fonts, and pictures that are saved again. They are listed in the report but do not score,
 /// unless something could not be made safe and the file was blocked.
 const ROUTINE_REMOVALS: &[&str] = &[
+    "ODF-IMAGE",
     "IMG-COM",
     "IMG-EXIF",
     "IMG-METADATA",
@@ -2300,7 +2301,7 @@ impl GantryService for CdrSanitizerService {
 
         for item in &all_items {
             let is_issue = issue_ptrs.contains(&(*item as *const CdrReportItem));
-            if ROUTINE_REMOVALS.contains(&item.code.as_str()) {
+            if item.risk_level == "low" || ROUTINE_REMOVALS.contains(&item.code.as_str()) {
                 if is_issue {
                     *cdr2_sigs.entry(item.code.clone()).or_insert(0) += 1;
                 }

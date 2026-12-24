@@ -12,7 +12,7 @@ pub use digests::{
     compute_digests, compute_entropy, compute_entropy_profile, dotdump_preview, FileDigests,
 };
 pub use magic::{
-    identify_binary, open_zip_validated, validate_zip_bytes, TypeMatch,
+    identify_binary, identify_closed_container, open_zip_validated, validate_zip_bytes, TypeMatch,
     MAX_ZIP64_EXTENSIBLE_DATA_SIZE, MAX_ZIP_CENTRAL_DIRECTORY_SIZE,
 };
 pub use ssdeep::compute_ssdeep;
@@ -227,6 +227,94 @@ mod tests {
 
         let rtf = b"{\\rtf1\\ansi Hello World}";
         assert_eq!(identify_bytes(rtf).file_type, "document/office/rtf");
+    }
+
+    #[test]
+    fn an_email_is_an_email_whatever_is_in_it() {
+        let page = "\n\n<html><body onload=\"a()\"><script>x</script></body></html>";
+        for headers in [
+            "From: a@example.org\nTo: b@example.org\nSubject: Hello",
+            "Received: from a (b [192.0.2.1])\n\tby c; Mon, 1 Jan 2026\nDate: today",
+            "MIME-Version: 1.0\nContent-Type: text/html",
+            "DKIM-Signature: v=1;\n\tb=abc\n h=from\nFrom: a@example.org\nTo: b@example.org",
+            "X-Mailer: a\nX-Protective-Marking: VER=2018.4\nSubject: a",
+            "From MAILER-DAEMON Mon Jan  1 00:00:00 2026\nMessage-ID: <1@a>\nDate: today",
+        ] {
+            for line_end in ["\n", "\r\n"] {
+                let mail = format!("{headers}{page}").replace('\n', line_end);
+                let found = |name| identify_bytes_with_name(mail.as_bytes(), Some(name)).file_type;
+                assert_eq!(found("a.eml"), "document/email", "{headers}");
+                assert_eq!(found("message"), "document/email", "{headers}");
+                // A browser opens this one, and shows the page.
+                assert_eq!(found("a.html"), "code/html", "{headers}");
+            }
+        }
+        for other in [
+            "HTTP/1.1 200 OK\nDate: today\nContent-Type: text/html\n\n<html></html>",
+            "Date: today\nContent-Type: text/html\n\n<html></html>",
+            "From: a@example.org\n<html><body>",
+            "Notes from: me\nTo: you\n<body >",
+        ] {
+            assert_eq!(
+                identify_bytes(other.as_bytes()).file_type,
+                "code/html",
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_json_is_json_even_with_markup_in_it() {
+        let entry = r#"{"text":"<div onclick=\"a()\"><script>x</script></div>"},"#;
+        let json = format!("[{}0]", entry.repeat(30_000));
+        assert!(json.len() > 1024 * 1024);
+        assert_eq!(identify_bytes(json.as_bytes()).file_type, "code/json");
+    }
+
+    #[test]
+    fn names_media_and_containers_that_cannot_be_opened() {
+        let at = |offset: usize, magic: &[u8]| {
+            let mut data = vec![0u8; offset + 64];
+            data[offset..offset + magic.len()].copy_from_slice(magic);
+            data
+        };
+        let mut disk = vec![1u8; 2048];
+        disk[1536..1540].copy_from_slice(b"koly");
+        for (data, expected) in [
+            (at(0, b"wOF2\0\x01\0\0"), "font/woff2"),
+            (at(0, b"\0\x01\0\0\0\x0E\0\x80\0\x03\0\x60GSUB"), "font/ttf"),
+            (at(0, b"RIFF\x10\0\0\0WAVEfmt "), "audio/wav"),
+            (at(0, b"\0\0\0\x20ftypisom"), "video/mp4"),
+            (at(0, b"\0\0\0\x20ftypheic"), "image/heif"),
+            (at(32769, b"CD001"), "archive/iso"),
+            (at(0, b"!<arch>\ndebian-binary   "), "archive/ar"),
+            (
+                at(0, b"\xE4\x52\x5C\x7B\x8C\xD8\xA7\x4D"),
+                "document/office/onenote",
+            ),
+            (at(4, b"Standard Jet DB"), "document/office/access"),
+            (
+                at(0, b"\0\x01\0\0Standard ACE DB"),
+                "document/office/access",
+            ),
+            (disk, "archive/dmg"),
+        ] {
+            assert_eq!(identify_bytes(&data).file_type, expected);
+        }
+        // Text can start in the same way.
+        for text in [
+            "ID3 tags hold the name of a song.",
+            "070701,Sydney,12",
+            "true if it is on",
+            "LZIP is a program",
+            "-----BEGIN PGP MESSAGE-----\n\nhQ==\n",
+        ] {
+            assert_eq!(
+                identify_bytes(text.as_bytes()).file_type,
+                "text/plain",
+                "{text}"
+            );
+        }
     }
 
     #[test]

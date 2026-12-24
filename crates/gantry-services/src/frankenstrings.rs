@@ -310,6 +310,26 @@ fn is_public_routable_ip(s: &str) -> bool {
     true
 }
 
+/// Whether what looks like an address is a version or an object identifier, which programs and
+/// certificates are full of.
+fn is_other_number(text: &str, start: usize, end: usize) -> bool {
+    let (before, after) = (&text.as_bytes()[..start], &text.as_bytes()[end..]);
+    // Part of a longer number, such as 1.3.6.1.5.5.7.3.
+    let goes_on = matches!(after, [b'.', next, ..] if next.is_ascii_digit());
+    if goes_on || matches!(before, [.., last, b'.'] if last.is_ascii_digit()) {
+        return true;
+    }
+    let port = matches!(after, [b':', next, ..] if next.is_ascii_digit());
+    if port || before.ends_with(b"//") || before.ends_with(b"@") {
+        return false;
+    }
+    let number = &text[start..end];
+    // The names of fields in certificates, networks rather than computers, and numbered versions.
+    let is_field = number.starts_with("2.5.29.") || number.starts_with("2.5.4.");
+    let near = String::from_utf8_lossy(&before[before.len().saturating_sub(16)..]).to_lowercase();
+    is_field || number.ends_with(".0") || near.contains("version")
+}
+
 fn is_valid_domain(domain: &str, tld: &str) -> bool {
     let lower_tld = tld.to_ascii_lowercase();
     if !CURATED_TLDS.contains(&lower_tld.as_str()) {
@@ -437,7 +457,10 @@ fn scan_iocs_in_text(text: &str, source: &str, iocs: &mut IocCollector) {
                 }
             }
             let val = full.as_str();
-            if is_public_routable_ip(val) && iocs.ips.insert(val.to_string()) {
+            if is_public_routable_ip(val)
+                && !is_other_number(text, full.start(), full.end())
+                && iocs.ips.insert(val.to_string())
+            {
                 push_ioc_row(iocs, "ipv4", val.to_string(), source);
             }
         }
@@ -1210,6 +1233,25 @@ mod tests {
         assert_eq!(found("LibreOffice/7.0.4.2$Linux_X86_64 v8.8.4.4"), 0);
         assert_eq!(found("http://8.8.4.4/a"), 1);
         assert_eq!(found("connect 8.8.4.4 now"), 1);
+        for other in [
+            "System.Runtime, Version=8.8.4.4, Culture=neutral",
+            "FileVersion\n17.8.4.4",
+            "ProductName 15.1.0.0",
+            "id 1.3.6.1.5.5.7.3 and 1.2.840.113549.1.12.1.3",
+            "2.5.29.17 2.5.4.3",
+        ] {
+            assert_eq!(found(other), 0, "{other}");
+        }
+        for address in [
+            "8.8.4.4.",
+            "8.8.4.4. 5 more",
+            "8.8.8.8.in-addr.arpa",
+            "http://17.8.4.0/a",
+            "17.8.4.0:443",
+            "user@17.8.4.0",
+        ] {
+            assert_eq!(found(address), 1, "{address}");
+        }
     }
 
     #[test]

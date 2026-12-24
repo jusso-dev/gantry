@@ -1291,12 +1291,33 @@ rule Suspicious_PDF_JavaScript : pdf javascript {
 }
 "#;
 
+/// Took any program with the name of the function for one that patches it. Many parts of Windows
+/// have it, because they write events or have scripts scanned.
+const AMSI_RULE_V1: &str = r#"
+rule Windows_AMSI_ETW_Bypass : evasion amsi {
+    meta:
+        description = "AMSI or ETW patching/bypass indicator"
+        author = "Gantry"
+        score = 750
+        mitre_attack = "T1562.001"
+        implant = "AMSI-Bypass"
+    strings:
+        $a1 = "AmsiScanBuffer" ascii wide
+        $a2 = "amsiInitFailed" nocase ascii wide
+        $a3 = "System.Management.Automation.AmsiUtils" nocase ascii wide
+        $e1 = "EtwEventWrite" ascii wide
+    condition:
+        any of ($a*) or $e1
+}
+"#;
+
 /// `(signature id, superseded rule body)` pairs. A stored built-in whose body still equals a
 /// superseded version is replaced with the current body on startup; edited copies are kept.
 pub fn superseded_builtin_signature_bodies() -> &'static [(&'static str, &'static str)] {
     &[
         ("gantry_pdf_js", PDF_JS_RULE_V1),
         ("gantry_pdf_js", PDF_JS_RULE_V2),
+        ("gantry_amsi_etw_bypass", AMSI_RULE_V1),
     ]
 }
 
@@ -1580,8 +1601,17 @@ rule Windows_AMSI_ETW_Bypass : evasion amsi {
         $a2 = "amsiInitFailed" nocase ascii wide
         $a3 = "System.Management.Automation.AmsiUtils" nocase ascii wide
         $e1 = "EtwEventWrite" ascii wide
+        $program = { 4D 5A }
+        $change1 = "VirtualProtect" nocase ascii wide
+        $change2 = "NtProtectVirtualMemory" nocase ascii wide
+        $change3 = "WriteProcessMemory" nocase ascii wide
+        $uses_amsi = "AmsiInitialize" ascii wide
+        $uses_etw = "EventRegister" ascii wide
     condition:
-        any of ($a*) or $e1
+        $a3
+        or (not $program at 0 and ($a1 or $a2 or $e1))
+        or ($program at 0 and any of ($change*)
+            and (($a1 and not $uses_amsi) or ($e1 and not $uses_etw)))
 }
 "#,
         ),
@@ -2299,6 +2329,37 @@ rule Wide_Odd_Offset {
                 "{}",
                 String::from_utf8_lossy(c)
             );
+        }
+    }
+
+    #[test]
+    fn a_program_that_uses_amsi_or_events_does_not_switch_them_off() {
+        let rule = default_signatures()
+            .into_iter()
+            .find(|s| s.id == "gantry_amsi_etw_bypass")
+            .unwrap();
+        assert!(superseded_builtin_signature_bodies()
+            .iter()
+            .any(|(id, body)| *id == rule.id && *body != rule.data));
+        let rule = parse_yara_rules(&rule.data).unwrap().remove(0);
+        let matches = |data: &str| evaluate_rule(&rule, data.as_bytes()).unwrap().is_some();
+        for bypass in [
+            "[Ref].Assembly.GetType('System.Management.Automation.AmsiUtils')",
+            "$x.GetField('amsiInitFailed','NonPublic,Static').SetValue($null,$true)",
+            "$a = GetProcAddress $lib \"AmsiScanBuffer\"",
+            "MZ.. amsi.dll AmsiScanBuffer VirtualProtect GetProcAddress",
+            "MZ.. ntdll.dll EtwEventWrite NtProtectVirtualMemory",
+            "MZ.. System.Management.Automation.AmsiUtils",
+        ] {
+            assert!(matches(bypass), "{bypass}");
+        }
+        for ordinary in [
+            "MZ.. EtwEventRegister EtwEventWrite VirtualProtect GetProcAddress",
+            "MZ.. AmsiInitialize AmsiScanBuffer VirtualProtect",
+            "MZ.. amsiInitFailed",
+            "MZ.. EtwEventWrite",
+        ] {
+            assert!(!matches(ordinary), "{ordinary}");
         }
     }
 

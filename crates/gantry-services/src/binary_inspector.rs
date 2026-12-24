@@ -620,6 +620,8 @@ fn inspect_macho(
     }
 
     let mut sec_count = 0usize;
+    // What a compiler writes for the linker has everything in one segment that allows it all.
+    let is_object = macho.header.filetype == goblin::mach::header::MH_OBJECT;
     for seg in &macho.segments {
         if findings.sections_inspected >= MAX_INSPECTED_SECTIONS {
             break;
@@ -644,7 +646,7 @@ fn inspect_macho(
                 let name = sec.name().unwrap_or("").to_string();
                 let (entropy, scanned_len) = findings.bounded_entropy(sec_data);
                 let ent_rounded = (entropy * 1000.0).round() / 1000.0;
-                if is_w && is_x {
+                if is_w && is_x && !is_object {
                     findings
                         .record_packer_reason(format!("Mach-O section '{name}' in RWX segment"));
                 }
@@ -676,7 +678,7 @@ fn inspect_macho(
             let end = start.saturating_add(seg.filesize as usize).min(data.len());
             let slice = &data[start..end];
             let (entropy, scanned_len) = findings.bounded_entropy(slice);
-            if is_w && is_x {
+            if is_w && is_x && !is_object {
                 findings.record_packer_reason(format!(
                     "Mach-O segment '{seg_name}' has RWX permissions"
                 ));

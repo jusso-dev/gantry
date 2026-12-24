@@ -539,7 +539,12 @@ pub fn identify_binary(data: &[u8]) -> Option<TypeMatch> {
         ));
     }
 
-    // 13. POSIX TAR (checked after unambiguous offset-0 binary signatures, with header checksum verification)
+    // 13. Formats that only have a name so far: nothing here looks inside them.
+    if let Some(found) = identify_media(data) {
+        return Some(found);
+    }
+
+    // 14. POSIX TAR (checked after unambiguous offset-0 binary signatures, with header checksum verification)
     if is_valid_posix_tar_header(data) {
         return Some(TypeMatch::new(
             "archive/tar",
@@ -548,6 +553,242 @@ pub fn identify_binary(data: &[u8]) -> Option<TypeMatch> {
         ));
     }
 
+    // Encrypted text is still text.
+    identify_closed_container(data)
+        .filter(|_| !crate::is_likely_text(data))
+        .map(|found| TypeMatch::new(found.file_type, "application/octet-stream", found.kind))
+}
+
+/// Fonts, sound, video, and pictures of the less common kinds.
+fn identify_media(data: &[u8]) -> Option<TypeMatch> {
+    // Text can start with the same letters.
+    if crate::is_likely_text(data) {
+        return None;
+    }
+    const STARTS: &[(&[u8], &str, &str, &str)] = &[
+        (b"wOFF", "font/woff", "font/woff", "Web Open Font Format"),
+        (
+            b"wOF2",
+            "font/woff2",
+            "font/woff2",
+            "Web Open Font Format 2",
+        ),
+        (b"OTTO", "font/otf", "font/otf", "OpenType font"),
+        (
+            b"ttcf",
+            "font/collection",
+            "font/collection",
+            "TrueType font collection",
+        ),
+        (
+            b"ID3",
+            "audio/mpeg",
+            "audio/mpeg",
+            "MP3 audio with an ID3 tag",
+        ),
+        (b"OggS", "audio/ogg", "application/ogg", "Ogg data"),
+        (b"fLaC", "audio/flac", "audio/flac", "FLAC audio"),
+        (
+            b"\x1A\x45\xDF\xA3",
+            "video/matroska",
+            "video/x-matroska",
+            "Matroska or WebM video",
+        ),
+        (
+            b"8BPS\0\x01",
+            "image/psd",
+            "image/vnd.adobe.photoshop",
+            "Photoshop image",
+        ),
+        (
+            b"\0\0\0\x0CjP  \r\n\x87\n",
+            "image/jp2",
+            "image/jp2",
+            "JPEG 2000 image",
+        ),
+        (
+            b"\xD7\xCD\xC6\x9A",
+            "image/wmf",
+            "image/wmf",
+            "Windows metafile",
+        ),
+        (
+            b"FasdUAS ",
+            "code/applescript",
+            "application/octet-stream",
+            "compiled AppleScript",
+        ),
+    ];
+    let named = |&(_, file_type, mime, kind): &(&[u8], &str, &str, &str)| {
+        TypeMatch::new(file_type, mime, kind)
+    };
+    if let Some(found) = STARTS.iter().find(|(start, ..)| data.starts_with(start)) {
+        return Some(named(found));
+    }
+    let at = |from: usize, with: &[u8]| data.get(from..).is_some_and(|d| d.starts_with(with));
+    // TrueType: a version, the number of tables, and then the name of the first table.
+    if at(0, b"\0\x01\0\0") || at(0, b"true") {
+        let tables = data.get(4..6).map(|n| u16::from_be_bytes([n[0], n[1]]));
+        let name = data
+            .get(12..16)
+            .is_some_and(|name| name.iter().all(|b| b.is_ascii_graphic() || *b == b' '));
+        if tables.is_some_and(|n| (1..=64).contains(&n)) && name {
+            return Some(TypeMatch::new("font/ttf", "font/ttf", "TrueType font"));
+        }
+    }
+    if at(0, b"RIFF") {
+        return match data.get(8..12)? {
+            b"WAVE" => Some(TypeMatch::new("audio/wav", "audio/wav", "WAVE audio")),
+            b"AVI " => Some(TypeMatch::new("video/avi", "video/x-msvideo", "AVI video")),
+            b"ACON" => Some(TypeMatch::new(
+                "image/ani",
+                "application/x-navi-animation",
+                "Windows animated cursor",
+            )),
+            _ => None,
+        };
+    }
+    if at(4, b"ftyp") {
+        return Some(match data.get(8..12)? {
+            b"avif" | b"avis" => TypeMatch::new("image/avif", "image/avif", "AVIF image"),
+            b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => {
+                TypeMatch::new("image/heif", "image/heif", "HEIF image")
+            }
+            b"qt  " => TypeMatch::new("video/quicktime", "video/quicktime", "QuickTime video"),
+            b"M4A " | b"M4B " => TypeMatch::new("audio/mp4", "audio/mp4", "MPEG-4 audio"),
+            _ => TypeMatch::new("video/mp4", "video/mp4", "MPEG-4 video"),
+        });
+    }
+    (at(0, b"\x01\0\0\0") && at(40, b" EMF"))
+        .then(|| TypeMatch::new("image/emf", "image/emf", "Windows enhanced metafile"))
+}
+
+const ENCRYPTED: &str = "archive/encrypted";
+
+/// A file that holds others, or hides what it holds, in a way that cannot be read here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosedContainer {
+    pub file_type: &'static str,
+    /// What files of this kind are called, in the plural.
+    pub kind: &'static str,
+}
+
+/// Recognise a [`ClosedContainer`].
+pub fn identify_closed_container(data: &[u8]) -> Option<ClosedContainer> {
+    const DISK: &str = "disk images";
+    const STARTS: &[(usize, &[u8], &str, &str)] = &[
+        (0, b"Rar!\x1A\x07", "archive/rar", "RAR archives"),
+        (0, b"MSCF\0\0\0\0", "archive/cabinet", "CAB archives"),
+        (0, b"\x1F\x9D", "archive/compress", "compress (.Z) files"),
+        (0, b"\x1F\xA0", "archive/compress", "compress (.Z) files"),
+        (0, b"LZIP", "archive/lzip", "lzip files"),
+        (0, b"\x89LZO\0\r\n\x1A\n", "archive/lzop", "lzop files"),
+        (0, b"LRZI", "archive/lrzip", "lrzip files"),
+        (0, b"xar!", "archive/xar", "XAR archives"),
+        (0, b"!<arch>\n", "archive/ar", "ar archives"),
+        (0, b"070701", "archive/cpio", "cpio archives"),
+        (0, b"070702", "archive/cpio", "cpio archives"),
+        (0, b"070707", "archive/cpio", "cpio archives"),
+        (0, b"\xC7\x71", "archive/cpio", "cpio archives"),
+        (2, b"-lh", "archive/lha", "LHA archives"),
+        (7, b"**ACE**", "archive/ace", "ACE archives"),
+        (0, b"EGGA", "archive/egg", "EGG archives"),
+        (0, b"ALZ\x01", "archive/alz", "ALZ archives"),
+        (0, b"SIT!", "archive/stuffit", "StuffIt archives"),
+        (0, b"StuffIt (c)", "archive/stuffit", "StuffIt archives"),
+        (0, b"ITSF\x03\0\0\0", "archive/chm", "compiled help files"),
+        (0, b"!BDN", "archive/pst", "Outlook data files"),
+        (
+            0,
+            b"\xE4\x52\x5C\x7B\x8C\xD8\xA7\x4D",
+            "document/office/onenote",
+            "OneNote files",
+        ),
+        (0, b"MSWIM\0\0\0", "archive/wim", DISK),
+        (0, b"vhdxfile", "archive/vhd", DISK),
+        (0, b"conectix", "archive/vhd", DISK),
+        (0, b"KDMV", "archive/vmdk", DISK),
+        (0, b"QFI\xFB", "archive/qcow", DISK),
+        (0, b"hsqs", "archive/squashfs", DISK),
+        (32769, b"CD001", "archive/iso", DISK),
+        (3, b"-FVE-FS-", ENCRYPTED, "encrypted disk images"),
+        (0, b"LUKS\xBA\xBE", ENCRYPTED, "encrypted disk images"),
+        (0, b"Salted__", ENCRYPTED, "encrypted files"),
+        (0, b"age-encryption.org/", ENCRYPTED, "encrypted files"),
+        (
+            0,
+            b"-----BEGIN PGP MESSAGE-----",
+            ENCRYPTED,
+            "encrypted files",
+        ),
+        (0, b"\x03\xD9\xA2\x9A", ENCRYPTED, "password databases"),
+        (
+            0,
+            b"\x78\x9F\x3E\x22",
+            "archive/tnef",
+            "Outlook winmail.dat files",
+        ),
+        (
+            4,
+            b"Standard ACE DB",
+            "document/office/access",
+            "Access databases",
+        ),
+        (
+            4,
+            b"Standard Jet DB",
+            "document/office/access",
+            "Access databases",
+        ),
+        (32769, b"BEA01", "archive/udf", DISK),
+        (32769, b"NSR0", "archive/udf", DISK),
+        (1024, b"H+\0\x04", "archive/hfs", DISK),
+        (1024, b"HX\0\x05", "archive/hfs", DISK),
+        (0, b"\xED\xAB\xEE\xDB", "archive/rpm", "RPM packages"),
+        (0, b"\x60\xEA", "archive/arj", "ARJ archives"),
+        (0, b"\x04\x22\x4D\x18", "archive/lz4", "LZ4 files"),
+        (0, b"\x02\x21\x4C\x18", "archive/lz4", "LZ4 files"),
+        (0, b"\xFF\x06\0\0sNaPpY", "archive/snappy", "Snappy files"),
+        (0, b"PACK\0\0\0", "archive/git", "Git packs"),
+        (0, b"# v2 git bundle", "archive/git", "Git bundles"),
+        (0, b"PAR1", "archive/parquet", "Parquet files"),
+    ];
+    let of = |file_type, kind| Some(ClosedContainer { file_type, kind });
+    let starts = |at: usize, with: &[u8]| data.get(at..).is_some_and(|d| d.starts_with(with));
+    let found = STARTS.iter().find(|(at, with, ..)| starts(*at, with));
+    if let Some((_, _, file_type, kind)) = found {
+        return of(file_type, kind);
+    }
+    // S/MIME messages say what they are in an object identifier near the start.
+    const SECRET: &[&[u8]] = &[
+        b"\x2A\x86\x48\x86\xF7\x0D\x01\x07\x03",
+        b"\x2A\x86\x48\x86\xF7\x0D\x01\x07\x06",
+        b"\x2A\x86\x48\x86\xF7\x0D\x01\x09\x10\x01\x17",
+    ];
+    if data.starts_with(b"\x30") {
+        let head = &data[..data.len().min(32)];
+        if SECRET.iter().any(|id| contains_bytes(head, id)) {
+            return of(ENCRYPTED, "encrypted files");
+        }
+        if contains_bytes(head, b"\x2A\x86\x48\x86\xF7\x0D\x01\x09\x10\x01\x09") {
+            return of("archive/smime", "compressed messages");
+        }
+    }
+    // These two say what they are at the end.
+    let end = data.len().checked_sub(512).map(|at| &data[at..]);
+    if end.is_some_and(|end| end.starts_with(b"koly")) {
+        return of("archive/dmg", DISK);
+    }
+    if end.is_some_and(|end| end.starts_with(b"conectix")) {
+        return of("archive/vhd", DISK);
+    }
+    // The settings that nearly every program uses, and then a size or the lack of one.
+    let size: Option<[u8; 8]> = data.get(5..13).and_then(|size| size.try_into().ok());
+    let is_lzma = data.starts_with(b"\x5D\0\0")
+        && size.is_some_and(|size| u64::from_le_bytes(size) == u64::MAX || size[5..] == [0; 3]);
+    if is_lzma {
+        return of("archive/lzma", "LZMA files");
+    }
     None
 }
 

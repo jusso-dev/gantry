@@ -13,6 +13,7 @@ const MAX_SANITISE_PASSES: usize = 16;
 struct InlinePatterns {
     dangerous_uri_inline: Regex,
     plain_html_doctype: Regex,
+    plain_svg_doctype: Regex,
 }
 
 fn inline_patterns() -> &'static InlinePatterns {
@@ -24,6 +25,11 @@ fn inline_patterns() -> &'static InlinePatterns {
             r#"(?i)^<!doctype\s+html(?:\s+system\s+["']about:legacy-compat["']"#,
             r#"|\s+public\s+["']-//(?:W3C|IETF)//DTD [\w .]+//EN["']"#,
             r#"(?:\s*["']https?://www\.w3\.org/[\w./-]*["'])?)?\s*>$"#,
+        ))
+        .unwrap(),
+        plain_svg_doctype: Regex::new(concat!(
+            r#"(?i)^<!doctype\s+svg\s+public\s+["']-//W3C//DTD SVG [\w .]+//EN["']"#,
+            r#"\s*["']https?://www\.w3\.org/[\w./-]*["']\s*(?:\[\s*\]\s*)?>$"#,
         ))
         .unwrap(),
     })
@@ -811,6 +817,8 @@ fn extract_xml_decl_encoding(pi: &str) -> Option<String> {
 #[derive(Default)]
 struct PassCounters {
     doctype_cnt: u32,
+    /// Those that only say which version of SVG it is, as most drawing programs write them.
+    plain_doctype_cnt: u32,
     xml_pi_cnt: u32,
     script_cnt: u32,
     handler_cnt: u32,
@@ -982,7 +990,11 @@ fn sanitize_pass(
                     i = end;
                     continue;
                 }
-                c.doctype_cnt = c.doctype_cnt.saturating_add(1);
+                if inline_patterns().plain_svg_doctype.is_match(&src[lt..end]) {
+                    c.plain_doctype_cnt = c.plain_doctype_cnt.saturating_add(1);
+                } else {
+                    c.doctype_cnt = c.doctype_cnt.saturating_add(1);
+                }
                 if !strip_xml_entities {
                     out.push_str(&src[lt..end]);
                 }
@@ -1670,6 +1682,21 @@ pub(crate) fn protect_html_svg(
                 );
             }
         }
+        if counts.plain_doctype_cnt > 0 {
+            let act = policy.html_svg.xml_entities;
+            if act == PolicyAction::Sanitise || record_non_sanitise {
+                let _ = collector.apply_count(
+                    act,
+                    3005,
+                    "SVG-DOCTYPE",
+                    "html_svg.xml_entities",
+                    "<!DOCTYPE svg>",
+                    "Standard SVG document type, which defines nothing",
+                    "low",
+                    counts.plain_doctype_cnt,
+                );
+            }
+        }
         if counts.xml_pi_cnt > 0 {
             let act = policy.html_svg.xml_entities;
             if act == PolicyAction::Sanitise || record_non_sanitise {
@@ -1725,7 +1752,7 @@ pub(crate) fn protect_html_svg(
                     "html_svg.scripts",
                     "<style>",
                     "<style> stylesheet block",
-                    "medium",
+                    "low",
                     counts.style_el_cnt,
                 );
             }
@@ -1860,7 +1887,7 @@ pub(crate) fn protect_html_svg(
                     "html_svg.external_uris",
                     "<link>",
                     "<link> external resource / stylesheet element",
-                    "high",
+                    "low",
                     counts.link_cnt,
                 );
             }
