@@ -267,6 +267,15 @@ fn inspect(
 
     // Read web pages, HTML email, and RTF as they look on screen, as well as in their raw form.
     for i in 0..segments.len() {
+        // The characters that turn text around are among those taken out next.
+        if is_turned_around(&segments[i].text) {
+            let shown = without_invisible_characters(&segments[i].text);
+            let shown = shown.as_deref().unwrap_or(&segments[i].text);
+            segments.push(ExtractedSegment {
+                source: segments[i].source.clone(),
+                text: shown.chars().rev().collect(),
+            });
+        }
         if let Some(text) = without_invisible_characters(&segments[i].text) {
             segments[i].text = text;
         }
@@ -280,8 +289,11 @@ fn inspect(
     // Then as words written with letters from other alphabets, or with digits, are meant to look.
     for i in 0..segments.len() {
         let plain = with_plain_letters(&segments[i].text);
-        let spelled = digits_read_as_letters(plain.as_deref().unwrap_or(&segments[i].text));
-        for text in plain.into_iter().chain(spelled) {
+        let shown = plain.as_deref().unwrap_or(&segments[i].text);
+        let spelled = digits_read_as_letters(shown);
+        let closed_up = letters_set_apart(shown);
+        let others = [spelled, closed_up].into_iter().flatten();
+        for text in plain.clone().into_iter().chain(others) {
             segments.push(ExtractedSegment {
                 source: segments[i].source.clone(),
                 text,
@@ -545,6 +557,41 @@ fn inspect(
     report.dirty_word_hits.truncate(MAX_LISTED);
     report.blocked_caveat_hits.truncate(MAX_LISTED);
     report
+}
+
+/// The words in `text` whose letters stand apart, as in `S E C R E T` or one below the other, put
+/// back together. More space than that is between words. Returns `None` if there are none.
+fn letters_set_apart(text: &str) -> Option<String> {
+    static WORDS: OnceLock<Regex> = OnceLock::new();
+    let words = WORDS.get_or_init(|| {
+        Regex::new(r"\b[A-Z](?:\s{1,6}[A-Z:]){4,40}\b").expect("spaced word regex")
+    });
+    let mut out = String::new();
+    for found in words.find_iter(text).take(1000) {
+        let mut spaces = 0;
+        for c in found.as_str().chars() {
+            if c.is_whitespace() {
+                spaces += 1;
+                continue;
+            }
+            if spaces > 1 {
+                out.push(' ');
+            }
+            spaces = 0;
+            out.push(c);
+        }
+        out.push('\n');
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether some of `text` is shown from right to left although its letters go the other way.
+fn is_turned_around(text: &str) -> bool {
+    static MARKUP: OnceLock<Regex> = OnceLock::new();
+    text.contains(['\u{202E}', '\u{202D}'])
+        || MARKUP
+            .get_or_init(|| Regex::new(r"(?i)<bdo\b|bidi-override").expect("direction regex"))
+            .is_match(text)
 }
 
 /// `text` with the letters put back in words in capitals where one or two digits stand in for them,
@@ -1903,6 +1950,10 @@ fn extract_xml_mip_and_text(
     let mut attributes = String::new();
     // Whether the text that follows is shown in capitals, however it was typed.
     let mut in_capitals = false;
+    // The same text without what Word hides, if there is any. That can break up a word.
+    let mut visible = String::new();
+    let mut in_hidden = false;
+    let mut has_hidden = false;
     let from = text_out.len();
     loop {
         let read = text_out.len();
@@ -1913,6 +1964,7 @@ fn extract_xml_mip_and_text(
             let element: &str = element.as_ref();
             if matches!(element, "r" | "p") {
                 in_capitals = false;
+                in_hidden = false;
             }
             let mut is_off = false;
             for attr in e.attributes().flatten() {
@@ -1929,6 +1981,8 @@ fn extract_xml_mip_and_text(
                 }
             }
             in_capitals |= matches!(element, "caps" | "smallCaps") && !is_off;
+            in_hidden |= element == "vanish" && !is_off;
+            has_hidden |= in_hidden;
             if element == "sym" {
                 text_out.extend(letter_by_number(e));
             }
@@ -2025,9 +2079,16 @@ fn extract_xml_mip_and_text(
             _ => {}
         }
         apart.push_str(&text_out[read..]);
+        if !in_hidden {
+            visible.push_str(&text_out[read..]);
+        }
         if ends_element && !apart.ends_with('\n') {
             apart.push('\n');
         }
+    }
+    if has_hidden {
+        apart.push('\n');
+        apart.push_str(&visible);
     }
     if apart != text_out[from..] {
         text_out.push('\n');
@@ -2860,6 +2921,22 @@ mod tests {
             ("TLP-RED report.txt", "x", &tlp, "TLP:RED"),
             ("TLP_AMBER_STRICT.txt", "x", &tlp, "TLP:AMBER+STRICT"),
             ("a.txt", "TLP AMBER", &tlp, "TLP:AMBER"),
+            ("a.txt", "S E C R E T\n\nPlan", &au_engine(), "SECRET"),
+            ("a.txt", "T O P   S E C R E T", &au_engine(), "TOP SECRET"),
+            ("a.txt", "S\nE\nC\nR\nE\nT\n", &au_engine(), "SECRET"),
+            ("a.txt", "T L P : R E D", &tlp, "TLP:RED"),
+            (
+                "a.txt",
+                "\u{202E}TERCES\u{202C} plan",
+                &au_engine(),
+                "SECRET",
+            ),
+            (
+                "a.html",
+                "<bdo dir=rtl>TERCES</bdo>",
+                &au_engine(),
+                "SECRET",
+            ),
         ] {
             let report = inspect(name, text, engine);
             assert_eq!(

@@ -18,7 +18,9 @@ use crate::drawings::read_drawing;
 use crate::embedded::rtf_objects;
 use crate::embedded::EmbeddedFile;
 use crate::extract::unpack_compressed;
-use crate::office_text::{letter_by_number, sheet_page_headers, whole_card_lines};
+use crate::office_text::{
+    letter_by_number, sheet_page_headers, whole_card_lines, without_hidden_runs,
+};
 use crate::ole2_text::{read_ole2, wide_runs};
 use crate::pdf_extras::{attached_files, pdf_attachments};
 use crate::pdf_text::pdf_shown_text;
@@ -2414,6 +2416,30 @@ fn scan_xml_element_attributes(
 /// Scan an XML document's coalesced text/CDATA runs, attributes, and comments for DLP matches
 /// without modifying it. Coalesces adjacent text across inline runs (e.g. `<w:t>`), comments,
 /// and CDATA so split secrets cannot evade inspection.
+/// Scan a Word part again without the text that Word hides, which can break up a number. Returns
+/// whether that finds something to redact.
+fn scan_without_hidden_runs(
+    xml: &str,
+    location: &str,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) -> bool {
+    let Some(shown) = without_hidden_runs(xml) else {
+        return false;
+    };
+    let mut again = FindingCollector::new("");
+    scan_xml_text_nodes(&shown, location, policy, custom_rules, &mut again);
+    let mut redact = false;
+    for (key, finding) in again.by_key {
+        redact |= finding.action_taken == DlpAction::Redact;
+        collector.blocked |= finding.action_taken == DlpAction::Block;
+        collector.by_key.entry(key).or_insert(finding);
+    }
+    collector.has_redact_finding |= redact;
+    redact
+}
+
 fn scan_xml_text_nodes(
     xml: &str,
     location: &str,
@@ -3504,6 +3530,7 @@ fn scan_zip_member_bytes(
         }
         let (xml_str, _) = decode_text_with_encoding(buf);
         scan_xml_text_nodes(&xml_str, name, policy, custom_rules, collector);
+        scan_without_hidden_runs(&xml_str, name, policy, custom_rules, collector);
         scan_page_headers(name, &xml_str, policy, custom_rules, collector);
     } else if looks_like_pdf(buf, "", name) {
         let pdf = extract_pdf_text(buf);
@@ -3940,6 +3967,13 @@ pub fn redact_bytes_dlp(
                             } else {
                                 buf
                             };
+                            any_unredacted_sensitive |= scan_without_hidden_runs(
+                                &decode_text_with_encoding(&rewritten).0,
+                                &name,
+                                policy,
+                                &custom_rules,
+                                &mut collector,
+                            );
                             // Letters given by their number are read, but cannot be rewritten.
                             if xml_str.contains(":sym ") {
                                 let (left, _) = decode_text_with_encoding(&rewritten);

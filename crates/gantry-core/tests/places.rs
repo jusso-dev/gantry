@@ -20,6 +20,12 @@ const OFFICE: &[(&str, &str, &str, &str)] = &[
         "<w:p><w:r><w:t>@1</w:t></w:r><w:r><w:t>@2</w:t></w:r></w:p>",
     ),
     (
+        "around hidden text",
+        "a.docx",
+        "word/document.xml",
+        "<w:p><w:r><w:t>@1</w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>x</w:t></w:r><w:r><w:t>@2</w:t></w:r></w:p>",
+    ),
+    (
         "deleted text",
         "a.docx",
         "word/document.xml",
@@ -74,6 +80,24 @@ const OFFICE: &[(&str, &str, &str, &str)] = &[
         "a.docx",
         "word/numbering.xml",
         "<w:lvl><w:lvlText w:val=\"@\"/></w:lvl>",
+    ),
+    (
+        "number of a list",
+        "a.odt",
+        "styles.xml",
+        "<text:list-level-style-number style:num-prefix=\"@\"/>",
+    ),
+    (
+        "field",
+        "a.odt",
+        "content.xml",
+        "<text:user-field-decl office:string-value=\"@\"/><text:p>-</text:p>",
+    ),
+    (
+        "conditional text",
+        "a.odt",
+        "content.xml",
+        "<text:conditional-text text:string-value-if-true=\"@\">-</text:conditional-text>",
     ),
     ("header", "a.docx", "word/header1.xml", "<w:t>@</w:t>"),
     (
@@ -262,6 +286,8 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("title", "a.html", "<html><title>@</title></html>"),
     ("text for a missing picture", "a.html", "<html><img alt=\"@\"></html>"),
     ("text from a style", "a.html", "<html><style>p::before{content:\"@\"}</style></html>"),
+    ("around hidden text", "a.html", "<html>@1<b style=\"font-size:0\">x</b>@2</html>"),
+    ("around hidden text", "a.rtf", r"{\rtf1 @1{\v x}@2}"),
     ("split text", "a.svg", "<svg><text>@1<tspan>@2</tspan></text></svg>"),
     ("header", "a.rtf", r"{\rtf1{\header @}x}"),
     ("title", "a.rtf", r"{\rtf1{\info{\title @}}x}"),

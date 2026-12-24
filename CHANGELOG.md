@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **Words that are broken up with hidden letters are found,** in web pages, email, RTF, and Word files, by the marking checks and by DLP. This is a common way to get past mail filters.
+- Markings are also found when their letters are spaced out (`S E C R E T`), when text is turned around with a direction mark, and in fields and list numbers of OpenDocument files.
 - Words in a PDF are found when their letters are not drawn in the order in which they are read.
 - **Office and OpenDocument files in other character sets are refused.** Their standards only allow UTF-8 and UTF-16. A part in EBCDIC, for example, was not read, and rebuilding left its links and fields in.
 - **Markings are found in more places in Word files:** in a document body that is stored under the name of a settings part, in bullets, in fields bound to custom data, and in letters given by their number in a font.

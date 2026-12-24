@@ -2,6 +2,8 @@
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
+use regex::Regex;
+use std::sync::OnceLock;
 
 /// Whether a program shows the value of this attribute as text, going by the names without their
 /// prefixes. Most attributes are settings, and some list choices that a document does not use.
@@ -14,6 +16,14 @@ pub fn is_shown_attribute(element: &str, attribute: &str) -> bool {
         "shape" => attribute == "alt",
         // Bullets and numbers in front of a paragraph.
         "lvlText" => attribute == "val",
+        "list-level-style-number" | "outline-level-style" => {
+            matches!(attribute, "num-prefix" | "num-suffix")
+        }
+        // Fields that LibreOffice fills in when it opens the file.
+        "user-field-decl" | "variable-set" | "hidden-text" => attribute == "string-value",
+        "conditional-text" => {
+            matches!(attribute, "string-value-if-true" | "string-value-if-false")
+        }
         // Tabs, tables, and named cells of a workbook, and the sections of a presentation.
         "sheet" | "table" | "tableColumn" | "definedName" | "section" => attribute == "name",
         // The box that appears when a cell is selected, or is given a wrong value.
@@ -47,6 +57,31 @@ pub fn letter_by_number(element: &BytesStart<'_>) -> Option<char> {
     // The first 256 are often moved to where fonts keep letters of their own.
     let letter = letter.map(|n| if n >> 8 == 0xF0 { n & 0xFF } else { n })?;
     char::from_u32(letter).filter(|c| !c.is_control())
+}
+
+/// The XML of a Word part without the runs that Word hides, or `None` if it has none. Hidden letters
+/// can break up a word.
+pub fn without_hidden_runs(xml: &str) -> Option<String> {
+    static RUN: OnceLock<Regex> = OnceLock::new();
+    static HIDDEN: OnceLock<Regex> = OnceLock::new();
+    if !xml.contains("vanish") {
+        return None;
+    }
+    let run = RUN.get_or_init(|| {
+        Regex::new(r"(?s)<(?:\w+:)?r(?:\s[^>]*)?>.*?</(?:\w+:)?r>").expect("run regex")
+    });
+    let hidden = HIDDEN.get_or_init(|| {
+        Regex::new(r"<(?:\w+:)?vanish(?:\s*/?>|\s+[^>]*?=\s*.(?:1|true|on)\b)")
+            .expect("hidden regex")
+    });
+    let shown = run.replace_all(xml, |run: &regex::Captures<'_>| {
+        if hidden.is_match(&run[0]) {
+            String::new()
+        } else {
+            run[0].to_string()
+        }
+    });
+    (shown.len() < xml.len()).then(|| shown.into_owned())
 }
 
 /// The page headers and footers of a workbook as they are printed, one for each line of `text` that
