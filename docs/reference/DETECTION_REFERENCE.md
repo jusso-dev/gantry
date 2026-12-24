@@ -319,7 +319,7 @@ Source: `crates/gantry-services/src/extract.rs`.
 | ID | Trigger |
 | --- | --- |
 | `EXT-1` | A ZIP member is encrypted, or opening it reports a password is needed. Fires whether or not a password unlocked it. Passwords tried, in order: the `password` service param, `passwords` from submission data (up to 8 from the submit request), then `infected`, `malware`, `password`, `virus`, `1234`, `123456`, `infected123`, `pass`. At most 32 passwords and 128 decryption attempts. |
-| `EXT-2` | A member's declared or actual size exceeds 25 MiB; or it expands to at least 1 MiB at a ratio above 100:1; or total decompressed bytes exceed 100 MiB; or a GZIP stream expands beyond those limits. |
+| `EXT-2` | A member expands to at least 1 MiB at a ratio above 100:1, or to more than its header says; or a compressed stream does. A member over 25 MiB, or more than 100 MiB in total, does not score. It counts as not fully scanned, so a transfer of it is held, and the other members are still scanned. |
 | `EXT-3` | Any extracted member whose detected type starts with `executable/`, or whose name ends with `.exe .dll .scr .com .cpl .msi .bat .cmd .ps1 .vbs .vbe .js .jse .hta .wsf .elf .so .sh .jar .apk`. Also applies to Base64 payloads decoded from scripts. |
 | `EXT-4` | ZIP structural validation fails (bad or multiple EOCD, ZIP64 errors, central-directory bounds, duplicate entry names, multi-disk), an entry header cannot be read, or an entry name is not valid UTF-8. An archive with more than 1024 files does not score. It counts as not fully scanned, so a transfer of it is held. |
 
@@ -651,7 +651,7 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 4001 | `IMG-METADATA` | image.metadata | medium | Image metadata (EXIF, XMP, IPTC, comments, or ancillary chunks) | None; CDR-2 if it was blocked |
 | 4002 | `IMG-TRAILING` | image.trailing_data | high | Trailing polyglot data appended after image EOF or IEND marker | CDR-1 |
 | 4003 | `IMG-REENCODE` | image.structure | low | Image pixel buffer decoded and cleanly re-encoded | None; CDR-2 if it was blocked |
-| 4004 | `IMG-DIMLIMIT` | image.structure | high | Image dimension or pixel budget limit exceeded | CDR-1 |
+| 4004 | `IMG-DIMLIMIT` | image.structure | high | A picture is over 52 megapixels or 16,384 pixels on a side, or its pixels take more than 200 MiB | CDR-1 |
 | 5001 | `ARCH-ZIPSLIP-NORM` | archive.unsafe_entry_paths | high | Unsafe archive entry path (Zip Slip) normalised | CDR-1 |
 | 5002 | `ARCH-ZIPSLIP-DENY` | archive.unsafe_entry_paths | high | Unsafe archive entry path (Zip Slip) disallowed | CDR-1 |
 | 5003 | `ARCH-EXEC` | archive.strip_executables | high | Executable archive member stripped or blocked | CDR-1 |
@@ -946,7 +946,7 @@ A releasability caveat that was not declared holds the file. So does a codeword,
 
 **Where Gantry looks:** file names, text, headers and footers, comments, notes, properties, bullets, hidden and deleted text, attachments, embedded files, and archives up to three levels deep. Pictures and scanned pages are read if the text recognition models are installed. The rebuilt file is inspected as well, because that is the one that is released.
 
-**What is held because it cannot be read:** encrypted files, damaged files, files over the limits (512 entries in an archive, 128 MiB unpacked, 4 MiB of text in an Office file), Office files that are not in UTF-8 or UTF-16, and these formats: RAR, CAB, ARJ, LHA, ACE, cpio, RPM, LZ4, `winmail.dat`, OneNote, Outlook data files, Access databases, compiled help, disk images, Git packs, and Parquet.
+**What is held because it cannot be read:** encrypted files, damaged files, files over the limits (512 entries in an archive, 128 MiB unpacked, 32 MiB of text in a document), Office files that are not in UTF-8 or UTF-16, and these formats: RAR, CAB, ARJ, LHA, ACE, cpio, RPM, LZ4, `winmail.dat`, OneNote, Outlook data files, Access databases, compiled help, disk images, Git packs, and Parquet.
 
 **What it does not do:** Gantry looks for the words of a marking. It does not judge whether unmarked content is sensitive, and it does not calculate formulas or run scripts to see what they would show. Somebody who sets out to hide a marking may find a way, so use review by a second person for transfers from high to low.
 

@@ -86,6 +86,21 @@ impl ExtractState {
         }
     }
 
+    /// Pass over a member that is too large to inspect. That is no sign of an attack in itself.
+    fn pass_over_large(&mut self, name: String, size: usize) {
+        self.note_not_inspected(format!(
+            "'{name}' is larger than the {} MiB that can be inspected",
+            MAX_MEMBER_SIZE / (1024 * 1024)
+        ));
+        self.push_row(MemberRow {
+            name,
+            size,
+            file_type: "unknown".to_string(),
+            sha256: String::new(),
+            status: "skipped (size limit)".to_string(),
+        });
+    }
+
     /// True once a limit stops extraction, recording that members remain.
     fn limit_reached(&mut self, max_extracted: usize) -> bool {
         if self.extracted_count >= max_extracted {
@@ -256,17 +271,13 @@ fn record_extracted_member(
     }
 
     if state.total_extracted_bytes.saturating_add(data.len()) > MAX_TOTAL_EXTRACTED {
-        state.bomb_detected = true;
-        state.bomb_details.push(format!(
-            "{name}: aggregate extracted size exceeds {} MiB safety limit",
-            MAX_TOTAL_EXTRACTED / (1024 * 1024)
-        ));
+        state.note_not_inspected("archive exceeded the decompression budget");
         state.push_row(MemberRow {
             name,
             size: data.len(),
             file_type: "unknown".to_string(),
             sha256: String::new(),
-            status: "blocked (total size limit)".to_string(),
+            status: "skipped (total size limit)".to_string(),
         });
         return;
     }
@@ -393,9 +404,7 @@ fn extract_zip(
 
         // Zip-bomb pre-check on declared header sizes
         let declared_ratio = declared_size as f64 / compressed_size as f64;
-        if declared_size > MAX_MEMBER_SIZE
-            || (declared_size >= BOMB_MIN_EXPANDED_BYTES && declared_ratio > MAX_COMPRESSION_RATIO)
-        {
+        if declared_size >= BOMB_MIN_EXPANDED_BYTES && declared_ratio > MAX_COMPRESSION_RATIO {
             state.bomb_detected = true;
             state.bomb_details.push(format!(
                 "{safe_name}: declared {declared_size} bytes from {compressed_size} compressed ({declared_ratio:.1}x)"
@@ -410,13 +419,14 @@ fn extract_zip(
             break;
         }
 
+        if declared_size > MAX_MEMBER_SIZE {
+            state.pass_over_large(safe_name, declared_size);
+            continue;
+        }
+
         let remaining_budget = state.remaining_decompression_budget();
         if remaining_budget == 0 {
-            state.bomb_detected = true;
-            state.bomb_details.push(format!(
-                "{safe_name}: cumulative decompression budget ({} MiB) exhausted",
-                MAX_TOTAL_EXTRACTED / (1024 * 1024)
-            ));
+            state.note_not_inspected("archive exceeded the decompression budget");
             break;
         }
         let read_limit = MAX_MEMBER_SIZE.min(remaining_budget);
@@ -477,6 +487,12 @@ fn extract_zip(
         match read_result {
             Some(Ok((member_bytes, exceeded))) => {
                 let actual_ratio = member_bytes.len() as f64 / compressed_size as f64;
+                // The header gives a size that would have fitted in what is left.
+                let is_honest = declared_size > read_limit;
+                if exceeded && is_honest && actual_ratio <= MAX_COMPRESSION_RATIO {
+                    state.note_not_inspected("archive exceeded the decompression budget");
+                    break;
+                }
                 if exceeded
                     || (member_bytes.len() >= BOMB_MIN_EXPANDED_BYTES
                         && actual_ratio > MAX_COMPRESSION_RATIO)
@@ -585,27 +601,13 @@ fn extract_tar(
 
         let declared_size = entry.header().size().unwrap_or(0) as usize;
         if declared_size > MAX_MEMBER_SIZE {
-            state.bomb_detected = true;
-            state.bomb_details.push(format!(
-                "{safe_name}: TAR member size {declared_size} exceeds 25 MiB limit"
-            ));
-            state.push_row(MemberRow {
-                name: safe_name,
-                size: declared_size,
-                file_type: "unknown".to_string(),
-                sha256: String::new(),
-                status: "blocked (size limit)".to_string(),
-            });
-            break;
+            state.pass_over_large(safe_name, declared_size);
+            continue;
         }
 
         let remaining_budget = state.remaining_decompression_budget();
         if remaining_budget == 0 {
-            state.bomb_detected = true;
-            state.bomb_details.push(format!(
-                "{safe_name}: cumulative TAR extraction budget ({} MiB) exhausted",
-                MAX_TOTAL_EXTRACTED / (1024 * 1024)
-            ));
+            state.note_not_inspected("archive exceeded the decompression budget");
             break;
         }
         let read_limit = MAX_MEMBER_SIZE.min(remaining_budget);
@@ -614,10 +616,7 @@ fn extract_tar(
             Ok((member_bytes, exceeded)) => {
                 state.charge_decompressed(member_bytes.len());
                 if exceeded {
-                    state.bomb_detected = true;
-                    state
-                        .bomb_details
-                        .push(format!("{safe_name}: exceeded 25 MiB or cumulative limit"));
+                    state.note_not_inspected("archive exceeded the decompression budget");
                     break;
                 }
                 let desc = format!("Extracted from TAR archive ({})", params.file_name);
@@ -1311,7 +1310,7 @@ impl GantryService for ExtractService {
                     SERVICE_NAME,
                     "EXT-2",
                     "Archive Bomb / Excessive Compression Ratio",
-                    "Archive expansion exceeded compression ratio or safe member size ceiling.",
+                    "Archive unpacks to more than 100 times its size, or to more than it declares.",
                     "archive/.*",
                     500,
                     Some(500),

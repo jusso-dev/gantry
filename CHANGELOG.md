@@ -61,6 +61,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Office files no longer score 150 for the names of their own XML formats.
 - **Routine clean-up no longer scores.** Removing the metadata of a photograph, a comment, or LibreOffice's toolbar settings made the file "suspicious". So did being an OpenDocument file or a TIFF, and having a version number that looks like an address. In a sample of 709 harmless files, 12 were called malicious and 304 suspicious or worse. Now it is 5 and 189, and those 5 are scripts and web pages with scripts.
 - An archive with more than 1,024 files is held as not fully scanned, instead of being called malicious.
+- So is one with a file over 25 MB in it, which was called a decompression bomb. The other files in it are now scanned.
+- **Photographs from current phones can be transferred.** Anything over 13 megapixels was refused. The limit is now 52, and pictures that are over it are no longer called corrupt.
+- **Spreadsheets with more than about 10,000 rows can be transferred.** They were refused as ZIP bombs. CSV, JSON, and XML files had the same limit of 100,000 cells, values, or elements, which is now 2 million.
+- DLP no longer takes the decimals of a number for a card number, or a hexadecimal number for a bank account in a country that does not exist.
+- Large files are checked for markings about twice as fast.
 - **A misspelt clearance in a single sign-on provider's group mappings is refused when it is saved.** People in that group used to get the lowest clearance with no explanation. The audit log now has the mappings, because they decide who is an administrator.
 - The audit log records when an external scanning service registers for the first time or changes version.
 - **Emails about transfers use the government's spelling of markings.** Gantry wrote `SEC=OFFICIAL: Sensitive` with a space, which mail systems set up as Microsoft suggests take to be OFFICIAL. The messages also have the date, ID, and encoding headers that they lacked, and file names with accents arrive intact.

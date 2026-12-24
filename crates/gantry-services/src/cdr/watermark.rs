@@ -7,8 +7,8 @@ use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 const MAX_WATERMARK_LABEL_CHARS: usize = 96;
 const DEFAULT_WATERMARK_LABEL: &str = "Sanitized by Gantry CDR";
 const MAX_WATERMARK_IMAGE_DIM: u32 = 16_384;
-const MAX_WATERMARK_IMAGE_PIXELS: u64 = 16_000_000;
-const MAX_WATERMARK_IMAGE_ALLOC: u64 = 64 * 1024 * 1024;
+const MAX_WATERMARK_IMAGE_PIXELS: u64 = super::image::MAX_IMAGE_PIXELS;
+const MAX_WATERMARK_IMAGE_ALLOC: u64 = 210 * 1024 * 1024;
 const WATERMARK_FONT_RESOURCE_NAME: &str = "GantryWmF1";
 
 /// Sanitize a watermark provenance label to printable ASCII (`0x20..=0x7E`),

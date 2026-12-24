@@ -630,6 +630,15 @@ fn default_icap_malware_scan() -> bool {
     true
 }
 
+impl SysPolicyLimits {
+    /// The most XML elements, JSON values, or table cells in a file. An ordinary spreadsheet has
+    /// several for each cell, and they are far smaller than the objects that `max_object_count` is
+    /// for.
+    pub fn max_element_count(&self) -> usize {
+        self.max_object_count.saturating_mul(20)
+    }
+}
+
 impl Default for SysPolicyLimits {
     fn default() -> Self {
         Self {

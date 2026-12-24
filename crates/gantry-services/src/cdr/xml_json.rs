@@ -294,7 +294,7 @@ pub(crate) fn protect_xml(
                 browser_active |= active;
                 depth += 1;
                 elements_seen += 1;
-                if depth > MAX_XML_DEPTH || elements_seen > policy.sys.max_object_count {
+                if depth > MAX_XML_DEPTH || elements_seen > policy.sys.max_element_count() {
                     collector.record_issue(
                         6106,
                         "XML-LIMIT",
@@ -352,7 +352,7 @@ pub(crate) fn protect_xml(
                 browser_ns |= ns;
                 browser_active |= active;
                 elements_seen += 1;
-                if depth + 1 > MAX_XML_DEPTH || elements_seen > policy.sys.max_object_count {
+                if depth + 1 > MAX_XML_DEPTH || elements_seen > policy.sys.max_element_count() {
                     collector.record_issue(
                         6106,
                         "XML-LIMIT",
@@ -902,7 +902,7 @@ pub(crate) fn protect_json(
     };
 
     let mut nodes_seen = 0usize;
-    let max_nodes = policy.sys.max_object_count.max(1024);
+    let max_nodes = policy.sys.max_element_count().max(1024);
     let canonical = match canonicalize_json_value(parsed, 1, max_nodes, &mut nodes_seen) {
         Ok(v) => v,
         Err(err) => {

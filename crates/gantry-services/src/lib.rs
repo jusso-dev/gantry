@@ -500,6 +500,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_large_file_in_an_archive_is_passed_over_and_the_rest_is_scanned() {
+        // It repeats too far apart for the compression to notice.
+        let video: Vec<u8> = (0..26u32 << 18)
+            .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
+            .collect();
+        let mut program = vec![0u8; 0x200];
+        program[..2].copy_from_slice(b"MZ");
+        program[0x3C] = 0x80;
+        program[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let zip = make_zip(&[("video.mp4", &video), ("setup.exe", &program)]);
+        let request = make_request(
+            "holiday.zip",
+            zip,
+            Arc::new(NoopListLookup),
+            Arc::new(DefaultSignatureProvider),
+            false,
+        );
+        let out = ExtractService::new().execute(&request).await.unwrap();
+        let rules: Vec<&str> = out
+            .sections
+            .iter()
+            .filter_map(|s| s.heuristic.as_ref().map(|h| h.heur_id.as_str()))
+            .collect();
+        assert_eq!(rules, ["EXT-3"], "only the program counts");
+        let reason = out.temp_data_updates[SCAN_INCOMPLETE_KEY].to_string();
+        assert!(reason.contains("'video.mp4' is larger than"), "{reason}");
+    }
+
+    #[tokio::test]
     async fn extract_unpacks_zip_with_nested_executable_and_blocks_gzip_bomb() {
         let svc = ExtractService::new();
         let pe = make_rich_pe32();

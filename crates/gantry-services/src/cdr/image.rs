@@ -8,8 +8,9 @@ use image::{ImageFormat, ImageReader, Limits};
 use super::{is_timed_out, make_item, sha256_hex, ReportCollector};
 
 const MAX_IMAGE_DIM: u32 = 16_384;
-const MAX_IMAGE_PIXELS: u64 = 16_000_000;
-const MAX_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+/// Enough for the 48 and 50 megapixel cameras in phones.
+pub(super) const MAX_IMAGE_PIXELS: u64 = 52_000_000;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_DETAILED_IMG_META_ITEMS: usize = 32;
 const MIN_EXPANSION_FLOOR_BYTES: u64 = 256 * 1024;
 
@@ -395,15 +396,32 @@ pub(crate) fn protect_image(
 
     let mut dyn_img = match decoded {
         Ok(img) => img,
-        Err(_) => {
+        Err(err) => {
+            let is_too_big = matches!(err, image::ImageError::Limits(_));
             collector.record_issue(
                 4004,
-                "IMG-CORRUPT",
+                if is_too_big {
+                    "IMG-DIMLIMIT"
+                } else {
+                    "IMG-CORRUPT"
+                },
                 "image.structure",
                 format.mime(),
-                format!("Corrupt or undecodable {} image bitstream", format.mime()),
+                if is_too_big {
+                    format!(
+                        "The pixels of this {} image take more memory than the limit of {} MiB",
+                        format.mime(),
+                        max_pixel_bytes(policy) >> 20
+                    )
+                } else {
+                    format!("Corrupt or undecodable {} image bitstream", format.mime())
+                },
                 "high",
-                ProcessingResultCode::Rejected,
+                if is_too_big {
+                    ProcessingResultCode::StructuralLimitExceeded
+                } else {
+                    ProcessingResultCode::Rejected
+                },
             );
             return (
                 collector.into_report(
@@ -460,7 +478,7 @@ pub(crate) fn protect_image(
 
     let max_out_bytes = match format {
         SupportedImageFormat::Bmp => compute_bmp_output_budget(bytes.len(), policy) as usize,
-        _ => policy.sys.max_stream_bytes.min(MAX_IMAGE_ALLOC_BYTES) as usize,
+        _ => max_pixel_bytes(policy) as usize,
     };
 
     let reencoded = match encode_clean_image(dyn_img, format, max_out_bytes) {
@@ -573,8 +591,7 @@ fn validate_dimensions_and_budget(
     }
 
     let decoded_rgba_bytes = pixels.saturating_mul(4);
-    let max_pixel_alloc =
-        MAX_IMAGE_ALLOC_BYTES.min(policy.sys.max_stream_bytes.max(16 * 1024 * 1024));
+    let max_pixel_alloc = max_pixel_bytes(policy);
     if decoded_rgba_bytes > max_pixel_alloc {
         collector.record_issue(
             9003,
@@ -612,12 +629,19 @@ fn validate_dimensions_and_budget(
     true
 }
 
+/// The most memory that the pixels of one picture may take. They take far more than the file does,
+/// so this is a multiple of what the policy allows for a compressed stream.
+fn max_pixel_bytes(policy: &CdrPolicy) -> u64 {
+    let allowed = policy.sys.max_stream_bytes.saturating_mul(4);
+    MAX_IMAGE_ALLOC_BYTES.min(allowed.max(16 * 1024 * 1024))
+}
+
 fn bounded_limits(policy: Option<&CdrPolicy>) -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_IMAGE_DIM);
     limits.max_image_height = Some(MAX_IMAGE_DIM);
     let alloc_cap = match policy {
-        Some(p) => MAX_IMAGE_ALLOC_BYTES.min(p.sys.max_stream_bytes.max(16 * 1024 * 1024)),
+        Some(policy) => max_pixel_bytes(policy),
         None => MAX_IMAGE_ALLOC_BYTES,
     };
     limits.max_alloc = Some(alloc_cap);

@@ -16,7 +16,7 @@ const MAX_PDF_REPORT_ITEMS: usize = 512;
 const MAX_PDF_FILTER_CHAIN: usize = 4;
 const MIN_PDF_STREAM_EXPANSION_FLOOR: u64 = 256 * 1024;
 const MAX_PDF_RAW_IMAGE_DIM: i64 = 16_384;
-const MAX_PDF_RAW_IMAGE_PIXELS: i64 = 16_000_000;
+const MAX_PDF_RAW_IMAGE_PIXELS: i64 = super::image::MAX_IMAGE_PIXELS as i64;
 
 pub(crate) fn find_pdf_header(bytes: &[u8]) -> Option<usize> {
     let limit = bytes.len().min(1024);

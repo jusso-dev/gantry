@@ -519,8 +519,21 @@ fn known_iban_length(country: &str) -> Option<usize> {
         "MT" | "SC" => Some(31),
         "LC" => Some(32),
         "RU" => Some(33),
+        "FK" => Some(18),
+        "HN" => Some(28),
+        // Not in the registry, but used by banks.
+        "AO" | "CV" | "GW" | "MZ" => Some(25),
+        "DZ" | "IR" => Some(26),
+        "CF" | "CG" | "CM" | "GA" | "GQ" | "KM" | "MG" | "TD" => Some(27),
+        "BF" | "BJ" | "CI" | "MA" | "ML" | "NE" | "SN" | "TG" => Some(28),
         _ => None,
     }
+}
+
+/// Whether the digits at `start` are the decimals of a number, such as `0.3411123412341234`.
+fn is_after_decimal_point(text: &str, start: usize) -> bool {
+    let before = &text.as_bytes()[..start];
+    matches!(before, [.., digit, b'.'] if digit.is_ascii_digit())
 }
 
 /// Validate an IBAN using ISO 7064 mod-97 (`rem == 1`) and ISO 13616 country lengths.
@@ -547,12 +560,10 @@ pub fn iban_mod97_valid(candidate: &str) -> bool {
         return false;
     }
 
-    // Check official length when country code is in the ISO 13616 registry.
-    let country = &cleaned[..2];
-    if let Some(expected_len) = known_iban_length(country) {
-        if bytes.len() != expected_len {
-            return false;
-        }
+    // Without this, one long hexadecimal number in a few hundred is an account in a country that
+    // does not exist.
+    if known_iban_length(&cleaned[..2]) != Some(bytes.len()) {
+        return false;
     }
 
     // Require at least 6 digits in the BBAN to prevent random uppercase alphanumeric identifiers.
@@ -642,7 +653,7 @@ fn patterns() -> &'static DlpPatterns {
         au_medicare: Regex::new(r"[2-6]\d{3}[ -]?\d{5}[ -]?\d").unwrap(),
         au_passport: Regex::new(r"(?:PA|PB|PC|PD|PE|RA|RB|N|E|M|L|D|C|R)[0-9]{7}").unwrap(),
         us_ssn: Regex::new(r"\d{3}-\d{2}-\d{4}").unwrap(),
-        email: Regex::new(r"\b[A-Za-z0-9._%+-]{2,64}@[A-Za-z0-9.-]{2,128}\.[A-Za-z]{2,10}\b")
+        email: Regex::new(r"(?-u:\b)[A-Za-z0-9._%+-]{2,64}@[A-Za-z0-9.-]{2,128}\.[A-Za-z]{2,10}(?-u:\b)")
             .unwrap(),
         phone: Regex::new(
             r"(?:\+[1-9]\d{0,2}[ -]?(?:\(\d{1,4}\)[ -]?)?(?:\d[ -]?){7,12}\d|\(\d{2,3}\)[ -]?\d{3,4}[ -]?\d{4}|04\d{2}[ -]\d{3}[ -]\d{3}|\b\d{3}[ -]\d{3}[ -]\d{4}\b)",
@@ -1045,7 +1056,9 @@ fn scan_text_spans(
         let action = policy.financial_action;
 
         for m in find_accepted(&pat.credit_card, text, |m| {
-            is_alnum_boundary(text, m.start(), m.end()) && luhn_valid(&digits_of(m.as_str()))
+            is_alnum_boundary(text, m.start(), m.end())
+                && !is_after_decimal_point(text, m.start())
+                && luhn_valid(&digits_of(m.as_str()))
         }) {
             if !is_alnum_boundary(text, m.start(), m.end()) {
                 continue;
@@ -4847,10 +4860,37 @@ mod tests {
     }
 
     #[test]
+    fn the_decimals_of_a_number_are_not_a_card() {
+        let count = |text: &str| {
+            let report = scan_bytes_dlp(text.as_bytes(), "", "a.csv", &DlpPolicy::preset_strict());
+            let cards = report
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == "DLP-CC-LUHN");
+            cards.map(|f| f.count).sum::<usize>()
+        };
+        assert_eq!(count("0.4111111111111111,-3.4111111111111111\n"), 0);
+        assert_eq!(count("Card.4111111111111111\n"), 1);
+        assert_eq!(count("4111111111111111,4111 1111 1111 1111\n"), 2);
+    }
+
+    #[test]
     fn iban_mod97_and_us_ssn_validation() {
         assert!(iban_mod97_valid("GB82 WEST 1234 5698 7654 32"));
         assert!(iban_mod97_valid("DE89370400440532013000"));
         assert!(!iban_mod97_valid("GB82 WEST 1234 5698 7654 33"));
+        // The checksum is right, but there is no such country.
+        let made_up = (0..97)
+            .map(|check| format!("DF{check:02}1234567890123456"))
+            .find(|iban| {
+                let digits = format!("{}1315{}", &iban[4..], &iban[2..4]);
+                let left = digits
+                    .bytes()
+                    .fold(0, |rem, b| (rem * 10 + u32::from(b - b'0')) % 97);
+                left == 1
+            })
+            .unwrap();
+        assert!(!iban_mod97_valid(&made_up), "{made_up}");
 
         let policy = DlpPolicy::preset_default();
         let payload = b"Wire to GB82 WEST 1234 5698 7654 32 PAID or DE89370400440532013000.\n\

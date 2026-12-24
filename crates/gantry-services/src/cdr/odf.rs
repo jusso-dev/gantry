@@ -189,12 +189,12 @@ fn check_odf_xml_budget(
         );
         return false;
     }
-    if collector.object_count.saturating_add(elem_count) > policy.sys.max_object_count {
+    if collector.object_count.saturating_add(elem_count) > policy.sys.max_element_count() {
         record_odf_malformed(
             path,
             format!(
-                "OpenDocument XML object count exceeds policy limit ({})",
-                policy.sys.max_object_count
+                "The document has more XML elements than the limit of {}",
+                policy.sys.max_element_count()
             ),
             ProcessingResultCode::StructuralLimitExceeded,
             collector,

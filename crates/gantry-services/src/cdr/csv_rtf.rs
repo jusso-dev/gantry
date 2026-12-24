@@ -783,7 +783,7 @@ pub(crate) fn protect_csv(
     let (mut records, line_ending, trailing_newline) = match parse_csv_records(
         text,
         parse_delimiter,
-        policy.sys.max_object_count,
+        policy.sys.max_element_count(),
         started,
         policy,
     ) {
@@ -827,8 +827,8 @@ pub(crate) fn protect_csv(
                 "sys.limits",
                 safe_name,
                 format!(
-                    "CSV cell count ({count}) exceeds policy max_object_count ({})",
-                    policy.sys.max_object_count
+                    "The table has more cells than the limit of {}",
+                    policy.sys.max_element_count()
                 ),
                 "high",
                 ProcessingResultCode::StructuralLimitExceeded,
@@ -2165,10 +2165,10 @@ Bob,100.00,-0.5e-2,@SUM(1+1),safe,\"-1+cmd|' /C whoami'!A0\"\r\n";
 
         let mut tiny_policy = CdrPolicy::preset_default();
         tiny_policy.sys.max_object_count = 3;
-        let big_csv = b"a,b,c,d\n";
-        let sha_big = sha256_hex(big_csv);
+        let big_csv = b"a,b,c,d\n".repeat(tiny_policy.sys.max_element_count() / 4 + 1);
+        let sha_big = sha256_hex(&big_csv);
         let (rep_lim, out_lim) = protect_csv(
-            big_csv,
+            &big_csv,
             "text/csv",
             "big.csv",
             "big.csv",

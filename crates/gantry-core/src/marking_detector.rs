@@ -36,8 +36,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
-const MAX_EXTRACTED_TEXT_BYTES: usize = 4 * 1024 * 1024;
-/// Text that needs no unpacking is already in memory, so more of it can be read.
+/// The most text read from one document.
+const MAX_EXTRACTED_TEXT_BYTES: usize = 32 * 1024 * 1024;
+/// The most of a file that is read as it stands.
 const MAX_PLAIN_TEXT_BYTES: usize = 32 * 1024 * 1024;
 /// Page drawing instructions, which are mostly not text.
 const MAX_PDF_CONTENT_BYTES: usize = 256 * 1024 * 1024;
@@ -430,7 +431,7 @@ fn inspect(
     for seg in &segments {
         let normalized_ws = collapse_whitespace(&seg.text);
         let upper_ws = normalized_ws.to_ascii_uppercase();
-        let without_hyphens = with_spaces_for_hyphens(&normalized_ws);
+        let without_hyphens = hyphens_as_spaces(&normalized_ws);
         let fields = caveat_fields(&normalized_ws);
         let has_caveat = |name: &str| {
             // Case-sensitive uppercase match for known caveats to avoid prose false positives
@@ -564,7 +565,7 @@ fn inspect(
 fn letters_set_apart(text: &str) -> Option<String> {
     static WORDS: OnceLock<Regex> = OnceLock::new();
     let words = WORDS.get_or_init(|| {
-        Regex::new(r"\b[A-Z](?:\s{1,6}[A-Z:]){4,40}\b").expect("spaced word regex")
+        Regex::new(r"(?-u:\b)[A-Z](?:\s{1,6}[A-Z:]){4,40}(?-u:\b)").expect("spaced word regex")
     });
     let mut out = String::new();
     for found in words.find_iter(text).take(1000) {
@@ -590,7 +591,7 @@ fn is_turned_around(text: &str) -> bool {
     static MARKUP: OnceLock<Regex> = OnceLock::new();
     text.contains(['\u{202E}', '\u{202D}'])
         || MARKUP
-            .get_or_init(|| Regex::new(r"(?i)<bdo\b|bidi-override").expect("direction regex"))
+            .get_or_init(|| Regex::new(r"(?i)<bdo(?-u:\b)|bidi-override").expect("direction regex"))
             .is_match(text)
 }
 
@@ -599,7 +600,8 @@ fn is_turned_around(text: &str) -> bool {
 fn digits_read_as_letters(text: &str) -> Option<String> {
     static WORD: OnceLock<Regex> = OnceLock::new();
     let word = WORD.get_or_init(|| {
-        Regex::new(r"\b(?:[A-Z]+[013578]|[013578][A-Z])[A-Z013578]*\b").expect("word regex")
+        Regex::new(r"(?-u:\b)(?:[A-Z]+[013578]|[013578][A-Z])[A-Z013578]*(?-u:\b)")
+            .expect("word regex")
     });
     let mut changed = false;
     let spelled = word.replace_all(text, |found: &regex::Captures<'_>| {
@@ -2246,7 +2248,7 @@ fn compiled_marking_regexes() -> &'static (Regex, Vec<(Regex, &'static str)>) {
     static RE: OnceLock<(Regex, Vec<(Regex, &'static str)>)> = OnceLock::new();
     RE.get_or_init(|| {
         let sec_re = Regex::new(
-            r"(?i)\bSEC\s*=\s*(TOP[\s_\p{Pd}]*SECRET|SECRET|PROTECTED|OFFICIAL[\s:_\p{Pd}]+SENSITIVE|OFFICIAL|UNOFFICIAL)\b",
+            r"(?i)(?-u:\b)SEC\s*=\s*(TOP[\s_\p{Pd}]*SECRET|SECRET|PROTECTED|OFFICIAL[\s:_\p{Pd}]+SENSITIVE|OFFICIAL|UNOFFICIAL)(?-u:\b)",
         )
         .expect("sec regex");
         // Strict uppercase word-boundary matching so plain banners (`PROTECTED`, `SECRET`,
@@ -2254,17 +2256,17 @@ fn compiled_marking_regexes() -> &'static (Regex, Vec<(Regex, &'static str)>) {
         // without triggering on lowercase English prose like "a secret recipe".
         let patterns: &[(&str, &str)] = &[
             // The email standard has "TOP-SECRET".
-            (r"\bTOP[\s_\p{Pd}]*SECRET\b", "TOP SECRET"),
+            (r"(?-u:\b)TOP[\s_\p{Pd}]*SECRET(?-u:\b)", "TOP SECRET"),
             // The colon is often a space or hyphen, and cannot be used in Windows file names.
-            (r"\bOFFICIAL[\s:_\p{Pd}]+(?:SENSITIVE|Sensitive)\b", "OFFICIAL: Sensitive"),
-            (r"\bTLP[\s:_\p{Pd}]+AMBER[\s+_\p{Pd}]+STRICT\b", "TLP:AMBER+STRICT"),
-            (r"\bTLP[\s:_\p{Pd}]+RED\b", "TLP:RED"),
-            (r"\bTLP[\s:_\p{Pd}]+AMBER\b", "TLP:AMBER"),
-            (r"\bTLP[\s:_\p{Pd}]+GREEN\b", "TLP:GREEN"),
-            (r"\bTLP[\s:_\p{Pd}]+CLEAR\b", "TLP:CLEAR"),
-            (r"\bSECRET\b", "SECRET"),
-            (r"\bPROTECTED\b", "PROTECTED"),
-            (r"\bOFFICIAL\b", "OFFICIAL"),
+            (r"(?-u:\b)OFFICIAL[\s:_\p{Pd}]+(?:SENSITIVE|Sensitive)(?-u:\b)", "OFFICIAL: Sensitive"),
+            (r"(?-u:\b)TLP[\s:_\p{Pd}]+AMBER[\s+_\p{Pd}]+STRICT(?-u:\b)", "TLP:AMBER+STRICT"),
+            (r"(?-u:\b)TLP[\s:_\p{Pd}]+RED(?-u:\b)", "TLP:RED"),
+            (r"(?-u:\b)TLP[\s:_\p{Pd}]+AMBER(?-u:\b)", "TLP:AMBER"),
+            (r"(?-u:\b)TLP[\s:_\p{Pd}]+GREEN(?-u:\b)", "TLP:GREEN"),
+            (r"(?-u:\b)TLP[\s:_\p{Pd}]+CLEAR(?-u:\b)", "TLP:CLEAR"),
+            (r"(?-u:\b)SECRET(?-u:\b)", "SECRET"),
+            (r"(?-u:\b)PROTECTED(?-u:\b)", "PROTECTED"),
+            (r"(?-u:\b)OFFICIAL(?-u:\b)", "OFFICIAL"),
         ];
         let compiled = patterns
             .iter()
@@ -2319,8 +2321,8 @@ fn releasable_to_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(concat!(
-            r"(?m)//\s*REL(?:\s+(?:TO|FVEY|[A-Z]{3})\b|[\s)\]]*(?:$|//))",
-            r"|\bREL\s(?:FVEY\b|[A-Z]{3}(?:\s?[/,]\s?[A-Z]{3})+\b)",
+            r"(?m)//\s*REL(?:\s+(?:TO|FVEY|[A-Z]{3})(?-u:\b)|[\s)\]]*(?:$|//))",
+            r"|(?-u:\b)REL\s(?:FVEY(?-u:\b)|[A-Z]{3}(?:\s?[/,]\s?[A-Z]{3})+(?-u:\b))",
         ))
         .expect("rel regex")
     })
@@ -2338,7 +2340,7 @@ fn caveat_fields(text: &str) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:CAVEAT\s*=\s*(SH|RI|C|FG)\s*:|ACCESS\s*=)\s*([\p{L}\p{N}][^,\]\r\n]{0,80})",
+            r"(?i)(?-u:\b)(?:CAVEAT\s*=\s*(SH|RI|C|FG)\s*:|ACCESS\s*=)\s*([\p{L}\p{N}][^,\]\r\n]{0,80})",
         )
         .expect("caveat field regex")
     });
@@ -2362,18 +2364,22 @@ fn caveat_fields(text: &str) -> Vec<String> {
 }
 
 fn with_spaces_for_hyphens(s: &str) -> String {
-    let spaced: String = s
-        .chars()
-        .map(|c| match c {
-            '-' | '_' | '\u{2010}'..='\u{2015}' => ' ',
-            c => c,
-        })
-        .collect();
-    collapse_whitespace(&spaced)
+    collapse_whitespace(&hyphens_as_spaces(s))
+}
+
+fn hyphens_as_spaces(s: &str) -> String {
+    s.replace(|c| matches!(c, '-' | '_' | '\u{2010}'..='\u{2015}'), " ")
 }
 
 fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn contains_word_token(haystack: &str, needle: &str) -> bool {
@@ -2527,7 +2533,6 @@ mod tests {
             )
         };
         let mut text = "word ".repeat(1_200_000);
-        assert!(text.len() > MAX_EXTRACTED_TEXT_BYTES);
         assert!(inspect(text.as_bytes()).hold_reasons.is_empty());
         text.push_str("PROTECTED");
         assert!(!inspect(text.as_bytes()).hold_reasons.is_empty());
