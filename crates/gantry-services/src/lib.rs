@@ -533,6 +533,186 @@ mod tests {
         assert!(reason.contains("'video.mp4' is larger than"), "{reason}");
     }
 
+    /// A PDF with scripts of three kinds and two attached files.
+    fn make_pdf_with_contents() -> lopdf::Document {
+        use lopdf::{dictionary, Object, Stream};
+        let mut doc = lopdf::Document::with_version("1.7");
+        let mut packed = |dict, content: &[u8]| {
+            let mut stream = Stream::new(dict, content.to_vec());
+            stream.compress().unwrap();
+            doc.add_object(stream)
+        };
+        let script = packed(
+            dictionary! {},
+            b"app.alert('in a stream, which is long enough');",
+        );
+        let form = packed(
+            dictionary! {},
+            b"<xdp><template><script contentType=\"application/x-javascript\">if (1 &lt; 2) \
+              app.alert('in a form');</script><script/></template></xdp>",
+        );
+        let kind = || dictionary! { "Type" => "EmbeddedFile" };
+        let program = packed(kind(), &[b"MZ".as_slice(), &[0; 200]].concat());
+        let notes = packed(kind(), b"notes that are attached, notes that are attached");
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages });
+        doc.objects.insert(
+            pages,
+            dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into(),
+        );
+        let attached = |name, file| {
+            Object::from(dictionary! {
+                "Type" => "Filespec",
+                "UF" => Object::string_literal(name),
+                "EF" => dictionary! { "F" => file },
+            })
+        };
+        let action = |script| dictionary! { "S" => "JavaScript", "JS" => script };
+        let catalog = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages,
+            "OpenAction" => action(script.into()),
+            "AA" => dictionary! { "WC" => action(Object::string_literal("app.alert('in place');")) },
+            "AcroForm" => dictionary! { "XFA" => vec![Object::string_literal("template"), form.into()] },
+            "AF" => vec![attached("setup.bin", program), attached("notes.txt", notes)],
+        });
+        doc.trailer.set("Root", catalog);
+        doc.trailer
+            .set("ID", vec![Object::string_literal("0123456789abcdef"); 2]);
+        doc
+    }
+
+    async fn extracted(name: &str, bytes: Vec<u8>) -> ServiceOutput {
+        let request = make_request(
+            name,
+            bytes,
+            Arc::new(NoopListLookup),
+            Arc::new(DefaultSignatureProvider),
+            false,
+        );
+        ExtractService::new().execute(&request).await.unwrap()
+    }
+
+    fn fired(out: &ServiceOutput) -> Vec<&str> {
+        let heuristics = out.sections.iter().filter_map(|s| s.heuristic.as_ref());
+        heuristics.map(|h| h.heur_id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn what_a_pdf_holds_is_analysed_too() {
+        let mut plain = Vec::new();
+        make_pdf_with_contents().save_to(&mut plain).unwrap();
+        let mut packed = Vec::new();
+        let options = lopdf::SaveOptions::builder()
+            .use_object_streams(true)
+            .use_xref_streams(true)
+            .build();
+        make_pdf_with_contents()
+            .save_with_options(&mut packed, options)
+            .unwrap();
+        // Readers also find a PDF behind other bytes.
+        let behind = [b"junk\n".as_slice(), &plain].concat();
+        for pdf in [plain.clone(), packed, behind] {
+            let out = extracted("form.pdf", pdf).await;
+            let names: Vec<_> = out.extracted.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["scripts.js", "setup.bin", "notes.txt"]);
+            let scripts = String::from_utf8_lossy(&out.extracted[0].data);
+            for script in [
+                "in a stream",
+                "in place",
+                "if (1 < 2) app.alert('in a form')",
+            ] {
+                assert!(scripts.contains(script), "{script}: {scripts}");
+            }
+            assert_eq!(
+                out.extracted[2].data.as_slice(),
+                b"notes that are attached, notes that are attached"
+            );
+            assert!(!out.temp_data_updates.contains_key(SCAN_INCOMPLETE_KEY));
+        }
+
+        // Neither a PDF without any of this nor text about PDFs has something to unpack.
+        let mut empty = make_pdf_with_contents();
+        let root = empty
+            .trailer
+            .get(b"Root")
+            .and_then(lopdf::Object::as_reference)
+            .unwrap();
+        for key in ["OpenAction", "AA", "AcroForm", "AF"] {
+            let catalog = empty.objects.get_mut(&root).unwrap();
+            catalog.as_dict_mut().unwrap().remove(key.as_bytes());
+        }
+        empty.prune_objects();
+        let mut bytes = Vec::new();
+        empty.save_to(&mut bytes).unwrap();
+        for (name, bytes) in [
+            ("a.pdf", bytes),
+            (
+                "a.txt",
+                b"A PDF starts with %PDF-1.7 and a line break.".to_vec(),
+            ),
+        ] {
+            let out = extracted(name, bytes).await;
+            assert!(
+                out.extracted.is_empty() && out.sections.is_empty(),
+                "{name}"
+            );
+            assert!(
+                !out.temp_data_updates.contains_key(SCAN_INCOMPLETE_KEY),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pdf_that_cannot_be_opened_is_not_called_scanned() {
+        let locked = |password: &str| {
+            let mut doc = make_pdf_with_contents();
+            let version = lopdf::EncryptionVersion::V2 {
+                document: &doc,
+                owner_password: "owner",
+                user_password: password,
+                key_length: 128,
+                permissions: lopdf::Permissions::all(),
+            };
+            let state = lopdf::EncryptionState::try_from(version).unwrap();
+            doc.encrypt(&state).unwrap();
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes).unwrap();
+            bytes
+        };
+        let reason = |out: &ServiceOutput| {
+            let reason = out.temp_data_updates.get(SCAN_INCOMPLETE_KEY);
+            reason.map(ToString::to_string).unwrap_or_default()
+        };
+
+        // Nothing needs to be known to read this one.
+        let out = extracted("restricted.pdf", locked("")).await;
+        assert_eq!((out.extracted.len(), reason(&out).as_str()), (3, ""));
+
+        // A password that is tried on archives too. What is inside is found in the copy.
+        let out = extracted("a.pdf", locked("infected")).await;
+        assert_eq!((fired(&out), reason(&out).as_str()), (vec!["EXT-1"], ""));
+        let [copy] = out.extracted.as_slice() else {
+            panic!("{:?}", out.extracted.len())
+        };
+        assert_eq!(
+            extracted("a.pdf", copy.data.to_vec()).await.extracted.len(),
+            3
+        );
+
+        let out = extracted("a.pdf", locked("not to be guessed")).await;
+        assert_eq!((fired(&out), out.extracted.len()), (vec!["EXT-1"], 0));
+        assert!(
+            reason(&out).contains("no known password"),
+            "{}",
+            reason(&out)
+        );
+
+        let out = extracted("a.pdf", b"%PDF-1.7\nnothing else".to_vec()).await;
+        assert!(reason(&out).contains("damaged"), "{}", reason(&out));
+    }
+
     #[tokio::test]
     async fn extract_unpacks_zip_with_nested_executable_and_blocks_gzip_bomb() {
         let svc = ExtractService::new();
@@ -1864,6 +2044,51 @@ endobj\n\
             ("docProps/core.xml", core_xml.as_bytes()),
             ("docProps/app.xml", app_xml.as_bytes()),
         ])
+    }
+
+    #[test]
+    fn the_page_shown_first_is_a_link_and_not_an_action() {
+        use gantry_models::{CdrOutcome, CdrPolicy, PolicyAction};
+        let pdf = |action: &str| {
+            format!(
+                "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R /OpenAction {action} >>\nendobj\n\
+                 2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+                 3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>\nendobj\n\
+                 4 0 obj\n<< /S /GoTo /D [3 0 R /Fit] >>\nendobj\n\
+                 trailer\n<< /Root 1 0 R /Size 5 >>\n%%EOF"
+            )
+        };
+        let mut no_actions = CdrPolicy::preset_default();
+        no_actions.pdf.actions = PolicyAction::Disallow;
+        let mut keep_links = no_actions.clone();
+        keep_links.pdf.internal_hyperlinks = PolicyAction::Allow;
+        for (action, policy, outcome, kept) in [
+            ("[3 0 R /Fit]", &no_actions, CdrOutcome::Sanitised, false),
+            ("4 0 R", &no_actions, CdrOutcome::Sanitised, false),
+            ("[3 0 R /Fit]", &keep_links, CdrOutcome::Sanitised, true),
+            (
+                "<< /S /JavaScript /JS (a) >>",
+                &no_actions,
+                CdrOutcome::Disallowed,
+                false,
+            ),
+            (
+                "<< /S /URI /URI (https://a.example/) >>",
+                &keep_links,
+                CdrOutcome::Disallowed,
+                false,
+            ),
+        ] {
+            let (report, bytes) =
+                protect_bytes(pdf(action).as_bytes(), "document/pdf", "a.pdf", policy);
+            assert_eq!(
+                report.outcome, outcome,
+                "{action}: {:?}",
+                report.issue_items
+            );
+            let text = String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned();
+            assert_eq!(text.contains("/OpenAction"), kept, "{action}: {text}");
+        }
     }
 
     #[test]

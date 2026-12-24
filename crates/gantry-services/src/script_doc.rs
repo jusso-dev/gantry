@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
 
@@ -8,6 +8,7 @@ use gantry_models::{ServiceSpec, ServiceStage};
 use regex::Regex;
 use serde::Serialize;
 
+use crate::pdf_extras::{opens_at_a_page, pdf_targets};
 use crate::sdk::{
     heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
     ServiceOutput, ServiceRequest,
@@ -220,14 +221,14 @@ fn count_pdf_name_tokens(data: &[u8], streams: &[(usize, usize)], kw: &[u8]) -> 
     count
 }
 
-/// Count PDF name keys/values across every parsed object, including objects packed inside
-/// compressed object streams (`/ObjStm`) and names written with `#xx` escapes.
+/// Open a PDF with all of its objects, including those packed inside compressed object streams
+/// (`/ObjStm`).
 ///
-/// Returns `None` (incomplete) when the document fails to parse, when any object the
-/// cross-reference table places in an object stream was not loaded (the lenient loader can
-/// drop a malformed `/ObjStm`), or when the traversal limit is reached. Callers then keep the
-/// raw byte scan over stream bodies, so a partially parsed PDF cannot hide keys (fail closed).
-fn count_parsed_pdf_names(data: &[u8]) -> Option<BTreeMap<Vec<u8>, usize>> {
+/// Returns `None` when the document fails to parse, or when any object the cross-reference table
+/// places in an object stream was not loaded (the lenient loader can drop a malformed `/ObjStm`).
+/// Callers then keep the raw byte scan over stream bodies, so a partially parsed PDF cannot hide
+/// keys (fail closed).
+fn parse_pdf_completely(data: &[u8]) -> Option<lopdf::Document> {
     let opts = lopdf::LoadOptions {
         max_decompressed_size: Some(64 * 1024 * 1024),
         ..Default::default()
@@ -237,9 +238,12 @@ fn count_parsed_pdf_names(data: &[u8]) -> Option<BTreeMap<Vec<u8>, usize>> {
         !matches!(entry, lopdf::xref::XrefEntry::Compressed { .. })
             || doc.objects.contains_key(&(*num, 0))
     });
-    if !objstm_members_loaded {
-        return None;
-    }
+    objstm_members_loaded.then_some(doc)
+}
+
+/// Count PDF name keys/values across every parsed object, also names written with `#xx` escapes.
+/// `None` when the traversal limit is reached.
+fn count_parsed_pdf_names(doc: &lopdf::Document) -> Option<BTreeMap<Vec<u8>, usize>> {
     let mut counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
     let mut stack: Vec<&lopdf::Object> = doc.objects.values().collect();
     stack.extend(doc.trailer.iter().map(|(_, v)| v));
@@ -274,13 +278,14 @@ fn analyze_pdf(data: &[u8], out: &mut ResultBuilder) {
     let bounded = &data[..data.len().min(MAX_RAW_TEXT_SCAN_BYTES)];
     let text = String::from_utf8_lossy(bounded);
     let lower = text.to_ascii_lowercase();
-    let parsed = count_parsed_pdf_names(bounded);
+    let doc = parse_pdf_completely(data);
+    let parsed = doc.as_ref().and_then(count_parsed_pdf_names);
     // Only discount hits inside stream bodies when the structure parsed, so a malformed
     // PDF cannot hide real keys from both passes (fail closed).
-    let streams = if parsed.is_some() {
-        pdf_stream_body_ranges(bounded)
+    let (searched, streams) = if parsed.is_some() {
+        (bounded, pdf_stream_body_ranges(bounded))
     } else {
-        Vec::new()
+        (data, Vec::new())
     };
     let keywords: &[(&str, bool, &str)] = &[
         ("/JavaScript", true, "active_script"),
@@ -295,6 +300,7 @@ fn analyze_pdf(data: &[u8], out: &mut ResultBuilder) {
         ("/URI", false, "external_uri"),
     ];
 
+    let opens_at_a_page = parsed.is_some() && doc.as_ref().is_some_and(opens_at_a_page);
     let mut rows = Vec::new();
     let mut active_hits = 0usize;
     let mut sigs = BTreeMap::new();
@@ -302,13 +308,18 @@ fn analyze_pdf(data: &[u8], out: &mut ResultBuilder) {
     for &(kw, is_active, cat) in keywords {
         // Raw token scan catches malformed PDFs lopdf cannot parse; the parsed count
         // catches keys hidden in compressed object streams or `#xx`-escaped names.
-        let raw = count_pdf_name_tokens(bounded, &streams, kw.as_bytes());
+        let raw = count_pdf_name_tokens(searched, &streams, kw.as_bytes());
         let structural = parsed
             .as_ref()
             .and_then(|c| c.get(kw.trim_start_matches('/').as_bytes()))
             .copied()
             .unwrap_or(0);
         let count = raw.max(structural);
+        let (is_active, cat) = if kw == "/OpenAction" && opens_at_a_page {
+            (false, "first_page")
+        } else {
+            (is_active, cat)
+        };
         if count > 0 {
             if is_active {
                 active_hits += count;
@@ -323,16 +334,26 @@ fn analyze_pdf(data: &[u8], out: &mut ResultBuilder) {
         }
     }
 
-    let mut uris = Vec::new();
-    let mut seen_uris: HashSet<String> = HashSet::new();
-    for cap in doc_patterns().pdf_uri.captures_iter(&text) {
-        if uris.len() >= MAX_EXTRACTED_ITEMS {
-            break;
-        }
-        let u = truncate_str(cap.get(1).unwrap().as_str(), MAX_ITEM_LEN);
-        if seen_uris.insert(u.clone()) {
-            uris.push(u);
-        }
+    let mut targets = doc.as_ref().map(pdf_targets).unwrap_or_default();
+    if doc.is_none() {
+        let found = doc_patterns().pdf_uri.captures_iter(&text);
+        targets.web.extend(found.map(|cap| cap[1].to_string()));
+    }
+    let first = |targets: &BTreeSet<String>| -> Vec<String> {
+        let targets = targets.iter().take(MAX_EXTRACTED_ITEMS);
+        targets.map(|t| truncate_str(t, MAX_ITEM_LEN)).collect()
+    };
+    let (uris, shares) = (first(&targets.web), first(&targets.shares));
+    for (kind, found) in [
+        ("starts a program", first(&targets.programs)),
+        ("file on a network share", shares.clone()),
+    ] {
+        rows.extend(found.into_iter().map(|sample| IndicatorRow {
+            indicator: kind.to_string(),
+            count: 1,
+            category: "external_file".to_string(),
+            sample,
+        }));
     }
 
     if rows.is_empty() && uris.is_empty() {
@@ -363,6 +384,23 @@ fn analyze_pdf(data: &[u8], out: &mut ResultBuilder) {
     }
 
     out.add_section(sec);
+
+    if !shares.is_empty() {
+        let mut sec = SectionBuilder::new("PDF Refers to a File on a Network Share")
+            .text(shares.join("\n"))
+            .heuristic(section_heuristic(
+                "SCR-5",
+                "PDF Link to a Network Share",
+                500,
+                &["T1187"],
+                BTreeMap::from([("network_share".to_string(), shares.len() as u32)]),
+                "Opening the file or following the link asks another computer for a file. That computer learns who the user is, and can get their password hash.",
+            ));
+        for share in shares {
+            sec = sec.tag("network.static.unc_path", share);
+        }
+        out.add_section(sec);
+    }
 }
 
 fn analyze_html_js(text: &str, out: &mut ResultBuilder) {
@@ -1064,6 +1102,16 @@ impl GantryService for ScriptDocAnalyzerService {
                     Some(500),
                     &["T1566.001"],
                 ),
+                heuristic_def(
+                    SERVICE_NAME,
+                    "SCR-5",
+                    "PDF Link to a Network Share",
+                    "PDF has a link or an action that opens a file on another computer.",
+                    "document/pdf",
+                    500,
+                    Some(500),
+                    &["T1187"],
+                ),
             ],
         )
     }
@@ -1212,6 +1260,105 @@ mod pdf_token_tests {
         assert_eq!(score(&out), 350);
     }
 
+    /// The heuristics and tags of a one-page PDF with these entries in its catalog.
+    fn judged(entries: &str) -> (Vec<String>, String) {
+        let pdf = format!(
+            "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R {entries} >>\nendobj\n\
+             2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+             3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n\
+             4 0 obj\n[3 0 R /XYZ 0 792 null]\nendobj\n\
+             5 0 obj\n<< /S /GoTo /D [3 0 R /Fit] >>\nendobj\n\
+             trailer\n<< /Root 1 0 R /Size 6 >>\n%%EOF"
+        );
+        let mut doc = lopdf::Document::load_mem(pdf.as_bytes()).unwrap();
+        let mut packed = Vec::new();
+        let options = lopdf::SaveOptions::builder()
+            .use_object_streams(true)
+            .use_xref_streams(true)
+            .build();
+        doc.save_with_options(&mut packed, options).unwrap();
+        let found = |pdf: &[u8]| {
+            let out = run_script_doc_blocking(pdf, "document/pdf");
+            let heuristics = out.sections.iter().filter_map(|s| s.heuristic.as_ref());
+            let tags = out.sections.iter().flat_map(|s| &s.tags);
+            (
+                heuristics.map(|h| h.heur_id.clone()).collect::<Vec<_>>(),
+                format!("{:?}", tags.collect::<Vec<_>>()),
+            )
+        };
+        let plain = found(pdf.as_bytes());
+        assert_eq!(plain, found(&packed), "{entries}");
+        plain
+    }
+
+    #[test]
+    fn choosing_the_first_page_is_not_active_content() {
+        for harmless in [
+            "/OpenAction [3 0 R /Fit]",
+            "/OpenAction 4 0 R",
+            "/OpenAction 5 0 R",
+            "/OpenAction << /S /GoTo /D (chapter1) >>",
+            "/OpenAction (chapter1)",
+        ] {
+            assert!(judged(harmless).0.is_empty(), "{harmless}");
+        }
+        for active in [
+            "/OpenAction << /S /URI /URI (https://a.example/) >>",
+            "/OpenAction << /S /GoTo /D [3 0 R /Fit] /Next << /S /Launch /F (a.exe) >> >>",
+            "/OpenAction << /S /Named /N /Print >>",
+            "/OpenAction 9 0 R",
+            "/OpenAction 5 0 R /AA << /WC << /S /JavaScript /JS (a) >> >>",
+        ] {
+            assert_eq!(judged(active).0, ["SCR-1"], "{active}");
+        }
+    }
+
+    #[test]
+    fn finds_where_a_pdf_leads_however_it_is_written() {
+        let link = |target: &str| judged(&format!("/A << /S /URI /URI {target} >>"));
+        for (written, address) in [
+            (
+                "(https://a.example/\\(1\\)?b=c d)",
+                "https://a.example/(1)?b=c d",
+            ),
+            (
+                "<68747470733A2F2F622E6578616D706C652F>",
+                "https://b.example/",
+            ),
+            ("(HTTPS://c.example/\\303\\251)", "HTTPS://c.example/é"),
+        ] {
+            let (heuristics, tags) = link(written);
+            assert!(heuristics.is_empty(), "{written}");
+            assert!(tags.contains(&format!("{address:?}")), "{written}: {tags}");
+        }
+        for share in [
+            "/A << /S /GoToR /F (\\\\\\\\files.example\\\\a\\\\b.pdf) /D [0 /Fit] >>",
+            "/A << /S /GoToE /F << /Type /Filespec /UF (//files.example/a/b.pdf) >> >>",
+            "/A << /S /URI /URI (file://files.example/a) >>",
+            "/A << /S /URI /URI (file:////files.example/a) >>",
+        ] {
+            let (heuristics, tags) = judged(share);
+            assert_eq!(heuristics, ["SCR-5"], "{share}");
+            assert!(tags.contains("files.example"), "{share}: {tags}");
+        }
+        for here in [
+            "/A << /S /GoToR /F (annex.pdf) /D [0 /Fit] >>",
+            "/A << /S /GoToR /F (/C/Work/annex.pdf) /D [0 /Fit] >>",
+            "/A << /S /URI /URI (file:///C:/Work/annex.pdf) >>",
+            "/A << /S /URI /URI (mailto:a@example.org) >>",
+            "/A << /S /URI /URI (//localhost/a) >>",
+        ] {
+            assert!(judged(here).0.is_empty(), "{here}");
+        }
+    }
+
+    #[test]
+    fn says_which_program_a_pdf_starts() {
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /OpenAction << /S /Launch /Win << /F (cmd.exe) /P (/c calc) >> >> >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF";
+        let out = run_script_doc_blocking(pdf, "document/pdf");
+        assert!(format!("{:?}", out.sections).contains("cmd.exe /c calc"));
+    }
+
     #[test]
     fn unparseable_pdf_fails_closed() {
         // Truncated/garbled structure: stream bodies are not discounted.
@@ -1270,7 +1417,7 @@ mod pdf_token_tests {
     fn javascript_in_well_formed_uncompressed_object_stream_is_detected() {
         let pdf = pdf_with_objstm("/First 4", "4 0 << /S /JavaScript /JS (app.alert(1)) >>");
         assert!(
-            count_parsed_pdf_names(&pdf).is_some(),
+            parse_pdf_completely(&pdf).is_some(),
             "well-formed fixture must parse fully"
         );
         assert_eq!(score(&pdf), 350);
@@ -1285,7 +1432,7 @@ mod pdf_token_tests {
             lopdf::Document::load_mem(&pdf).is_ok(),
             "fixture must still load leniently"
         );
-        assert!(count_parsed_pdf_names(&pdf).is_none());
+        assert!(parse_pdf_completely(&pdf).is_none());
         assert_eq!(score(&pdf), 350);
     }
 

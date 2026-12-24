@@ -625,6 +625,8 @@ struct PdfRefResolver {
     names: BTreeMap<ObjectId, Vec<u8>>,
     refs: BTreeMap<ObjectId, ObjectId>,
     name_arrays: BTreeMap<ObjectId, Vec<Object>>,
+    /// `/OpenAction` does no more than to choose the page that is shown first.
+    opens_at_a_page: bool,
 }
 
 enum ResolvedName<'a> {
@@ -667,6 +669,7 @@ impl PdfRefResolver {
             names,
             refs,
             name_arrays,
+            opens_at_a_page: crate::pdf_extras::opens_at_a_page(doc),
         }
     }
 
@@ -2411,6 +2414,22 @@ fn sanitize_lopdf_dict(
         dict.remove(b"JavaScript");
     }
 
+    let opens_at_a_page = resolver.opens_at_a_page && dict.has(b"OpenAction");
+    if opens_at_a_page
+        && pdf_apply(
+            collector,
+            policy.pdf.internal_hyperlinks,
+            1006,
+            "PDF-GOTO",
+            "pdf.internal_hyperlinks",
+            join_pdf_loc(loc, b"OpenAction"),
+            "Page that is shown first (/OpenAction)",
+            "medium",
+        )
+    {
+        dict.remove(b"OpenAction");
+    }
+
     // Active action dictionary keys (`1002`)
     for &(key, code, desc) in &[
         (
@@ -2485,6 +2504,7 @@ fn sanitize_lopdf_dict(
         (b"GoToE".as_slice(), "PDF-ACTION", "Embedded /GoToE action"),
     ] {
         if dict.has(key)
+            && !(opens_at_a_page && key == b"OpenAction")
             && pdf_apply(
                 collector,
                 policy.pdf.actions,

@@ -6,6 +6,7 @@
 
 use std::io::{Cursor, Read, Write};
 
+use gantry_services::pdf_extras::{open_pdf, unlock_pdf, OpenedPdf};
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -219,147 +220,42 @@ fn try_decrypt_pdf(bytes: &[u8], candidates: &[(String, &'static str)]) -> Decry
             remediation: "Reduce PDF file size or submit an unencrypted copy.".to_string(),
         };
     }
-    let has_encrypt_token = bytes.windows(8).any(|w| w == b"/Encrypt");
-    let mut doc = match lopdf::Document::load_mem(bytes) {
-        Ok(d) => d,
-        Err(_) => {
-            if has_encrypt_token {
-                for (pw, source) in candidates {
-                    if let Ok(mut d) = lopdf::Document::load_mem_with_options(
-                        bytes,
-                        lopdf::LoadOptions::with_password(pw),
-                    ) {
-                        if !d.is_encrypted() || d.decrypt(pw).is_ok() {
-                            if let Ok(lopdf::Object::Reference(enc_id)) = d.trailer.get(b"Encrypt")
-                            {
-                                let enc_id = *enc_id;
-                                d.objects.remove(&enc_id);
-                            }
-                            d.trailer.remove(b"Encrypt");
-                            d.encryption_state = None;
-                            d.renumber_objects();
-                            let mut out = Vec::new();
-                            if d.save_to(&mut out).is_ok() && !out.is_empty() {
-                                return DecryptOutcome::Decrypted {
-                                    format: "pdf".to_string(),
-                                    password_source: (*source).to_string(),
-                                    entries_decrypted: 1,
-                                    plaintext_bytes: out,
-                                };
-                            }
-                        }
-                    }
-                }
-                return DecryptOutcome::FailedClosed {
-                    format: "pdf".to_string(),
-                    reason: if candidates.is_empty() {
-                        "PDF document is encrypted and no decryption password was supplied or configured"
-                            .to_string()
-                    } else {
-                        format!(
-                            "Encrypted PDF could not be decrypted with {} candidate password(s)",
-                            candidates.len()
-                        )
-                    },
-                    remediation:
-                        "Remove password/RMS protection from the PDF or provide a matching decryption password."
-                            .to_string(),
-                };
-            }
-            return DecryptOutcome::NotEncrypted;
-        }
-    };
-
-    if !doc.is_encrypted() {
-        return DecryptOutcome::NotEncrypted;
+    match open_pdf(bytes) {
+        OpenedPdf::Encrypted => {}
+        // Rebuilding refuses one that is damaged.
+        OpenedPdf::Readable(_) | OpenedPdf::Damaged => return DecryptOutcome::NotEncrypted,
     }
 
-    if candidates.is_empty() {
-        return DecryptOutcome::FailedClosed {
-            format: "pdf".to_string(),
-            reason: "PDF document is encrypted and no decryption password was supplied or configured"
-                .to_string(),
-            remediation:
-                "Re-submit the PDF with its password via the controlled prompt or supply an unencrypted copy."
-                    .to_string(),
-        };
-    }
-
-    for (pw, source) in candidates {
-        // Reloading with `LoadOptions::with_password` is required for PDF 1.5+ encrypted
-        // object streams, where plain `load_mem` only loads the unencrypted `/Encrypt` dict.
-        if let Ok(mut d) =
-            lopdf::Document::load_mem_with_options(bytes, lopdf::LoadOptions::with_password(pw))
-        {
-            if !d.is_encrypted() || d.decrypt(pw).is_ok() {
-                if let Ok(lopdf::Object::Reference(enc_id)) = d.trailer.get(b"Encrypt") {
-                    let enc_id = *enc_id;
-                    d.objects.remove(&enc_id);
-                }
-                d.trailer.remove(b"Encrypt");
-                d.encryption_state = None;
-                d.renumber_objects();
-                let mut out = Vec::new();
-                if d.save_to(&mut out).is_ok() && !out.is_empty() {
-                    return DecryptOutcome::Decrypted {
-                        format: "pdf".to_string(),
-                        password_source: (*source).to_string(),
-                        entries_decrypted: 1,
-                        plaintext_bytes: out,
-                    };
-                }
-            }
-        }
-        let mut attempt = doc.clone();
-        if attempt.decrypt(pw).is_ok() {
-            if let Ok(lopdf::Object::Reference(enc_id)) = attempt.trailer.get(b"Encrypt") {
-                let enc_id = *enc_id;
-                attempt.objects.remove(&enc_id);
-            }
-            attempt.trailer.remove(b"Encrypt");
-            attempt.encryption_state = None;
-            attempt.renumber_objects();
-            let mut out = Vec::new();
-            if attempt.save_to(&mut out).is_ok() && !out.is_empty() {
-                return DecryptOutcome::Decrypted {
-                    format: "pdf".to_string(),
-                    password_source: (*source).to_string(),
-                    entries_decrypted: 1,
-                    plaintext_bytes: out,
-                };
-            }
-        }
-    }
-
-    // Also try empty owner password when a PDF only has permissions restrictions
-    if doc.decrypt("").is_ok() {
-        if let Ok(lopdf::Object::Reference(enc_id)) = doc.trailer.get(b"Encrypt") {
-            let enc_id = *enc_id;
-            doc.objects.remove(&enc_id);
-        }
-        doc.trailer.remove(b"Encrypt");
-        doc.encryption_state = None;
-        doc.renumber_objects();
-        let mut out = Vec::new();
-        if doc.save_to(&mut out).is_ok() && !out.is_empty() {
+    for (password, source) in candidates {
+        if let Some(plaintext_bytes) = unlock_pdf(bytes, password) {
             return DecryptOutcome::Decrypted {
                 format: "pdf".to_string(),
-                password_source: "empty_user_password".to_string(),
+                password_source: (*source).to_string(),
                 entries_decrypted: 1,
-                plaintext_bytes: out,
+                plaintext_bytes,
             };
         }
     }
 
+    let (reason, remediation) = if candidates.is_empty() {
+        (
+            "PDF document is encrypted and no decryption password was supplied or configured"
+                .to_string(),
+            "Re-submit the PDF with its password via the controlled prompt or supply an unencrypted copy.",
+        )
+    } else {
+        (
+            format!(
+                "Encrypted PDF could not be decrypted with {} candidate password(s)",
+                candidates.len()
+            ),
+            "Provide the correct PDF password through the transfer prompt or save an unencrypted PDF before uploading.",
+        )
+    };
     DecryptOutcome::FailedClosed {
         format: "pdf".to_string(),
-        reason: format!(
-            "Encrypted PDF could not be decrypted with {} candidate password(s)",
-            candidates.len()
-        ),
-        remediation:
-            "Provide the correct PDF password through the transfer prompt or save an unencrypted PDF before uploading."
-                .to_string(),
+        reason,
+        remediation: remediation.to_string(),
     }
 }
 

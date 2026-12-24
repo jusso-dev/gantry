@@ -11,7 +11,8 @@ use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::cdr::{extract_mime_parts, MimePartKind};
+use crate::cdr::{extract_mime_parts, preceded_document, MimePartKind};
+use crate::pdf_extras::{open_pdf, pdf_scripts, readable_attachments, unlock_pdf, OpenedPdf};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
@@ -247,6 +248,24 @@ fn record_extracted_member(
     data: Vec<u8>,
     description: String,
 ) {
+    let file_type = record_part(state, out, params, name.clone(), data, description);
+    if let Some(file_type) = file_type.filter(|kind| is_executable_member(&name, kind)) {
+        state
+            .executables_found
+            .push(format!("{name} ({file_type})"));
+    }
+}
+
+/// Hand something on to be analysed as a file of its own. Returns its type, unless a limit stopped
+/// it.
+fn record_part(
+    state: &mut ExtractState,
+    out: &mut ResultBuilder,
+    params: &ExtractParams,
+    name: String,
+    data: Vec<u8>,
+    description: String,
+) -> Option<String> {
     if data.is_empty() {
         state.push_row(MemberRow {
             name,
@@ -255,7 +274,7 @@ fn record_extracted_member(
             sha256: sha256_hex(&[]),
             status: "skipped (empty)".to_string(),
         });
-        return;
+        return None;
     }
 
     if state.extracted_count >= params.max_extracted {
@@ -267,7 +286,7 @@ fn record_extracted_member(
             status: "skipped (max_extracted)".to_string(),
         });
         state.limit_reached(params.max_extracted);
-        return;
+        return None;
     }
 
     if state.total_extracted_bytes.saturating_add(data.len()) > MAX_TOTAL_EXTRACTED {
@@ -279,15 +298,10 @@ fn record_extracted_member(
             sha256: String::new(),
             status: "skipped (total size limit)".to_string(),
         });
-        return;
+        return None;
     }
 
     let ident = identify_bytes_with_name(&data, Some(&name));
-    if is_executable_member(&name, &ident.file_type) {
-        state
-            .executables_found
-            .push(format!("{name} ({})", ident.file_type));
-    }
 
     state.total_extracted_bytes = state.total_extracted_bytes.saturating_add(data.len());
     state.extracted_count += 1;
@@ -303,10 +317,80 @@ fn record_extracted_member(
     state.push_row(MemberRow {
         name,
         size: ident.size as usize,
-        file_type: ident.file_type,
+        file_type: ident.file_type.clone(),
         sha256: ident.sha256,
         status,
     });
+    Some(ident.file_type)
+}
+
+/// Unpack the files attached to a PDF and its scripts. If it needs a password, pass on a copy that
+/// needs none, and leave the rest to when that is analysed.
+fn extract_pdf(
+    pdf: &[u8],
+    params: &ExtractParams,
+    state: &mut ExtractState,
+    out: &mut ResultBuilder,
+) {
+    let doc = match open_pdf(pdf) {
+        OpenedPdf::Readable(doc) => doc,
+        OpenedPdf::Encrypted => {
+            state.container_format = "PDF".to_string();
+            state.encrypted_detected = true;
+            let unlocked = params
+                .passwords
+                .iter()
+                .find_map(|password| Some((password, unlock_pdf(pdf, password)?)));
+            let Some((password, copy)) = unlocked else {
+                state.note_not_inspected("the PDF is encrypted, and no known password opens it");
+                return;
+            };
+            state.password_used = Some(password.clone());
+            let description = format!("Copy of {} without its password", params.file_name);
+            record_part(
+                state,
+                out,
+                params,
+                params.file_name.clone(),
+                copy,
+                description,
+            );
+            return;
+        }
+        OpenedPdf::Damaged => {
+            // Other types of files can mention the start of a PDF.
+            if params.file_type == "document/pdf" {
+                state.note_not_inspected("the PDF is damaged and could not be opened");
+            }
+            return;
+        }
+    };
+
+    let (files, problem) = readable_attachments(&doc, MAX_TOTAL_EXTRACTED);
+    if let Some(problem) = problem {
+        state.note_not_inspected(problem);
+    }
+    let scripts = pdf_scripts(&doc, MAX_MEMBER_SIZE).unwrap_or_else(|problem| {
+        state.note_not_inspected(problem);
+        String::new()
+    });
+    if files.is_empty() && scripts.is_empty() {
+        return;
+    }
+    state.container_format = "PDF".to_string();
+    if !scripts.is_empty() {
+        let description = format!("Scripts in {}", params.file_name);
+        let (name, scripts) = ("scripts.js".to_string(), scripts.into_bytes());
+        record_part(state, out, params, name, scripts, description);
+    }
+    for file in files {
+        if state.limit_reached(params.max_extracted) {
+            break;
+        }
+        let (name, _) = sanitize_member_name(&file.name);
+        let description = format!("Attached to {}", params.file_name);
+        record_extracted_member(state, out, params, name, file.bytes, description);
+    }
 }
 
 fn extract_zip(
@@ -1308,7 +1392,7 @@ impl GantryService for ExtractService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Unpacks ZIP (including password-protected malware archives), 7z, GZIP, BZIP2, XZ, ZSTD and TAR containers and emails, and decodes embedded Base64/PE payloads in scripts.",
+            "Unpacks ZIP (including password-protected malware archives), 7z, GZIP, BZIP2, XZ, ZSTD and TAR containers, emails, and what is attached to PDFs, and decodes embedded Base64/PE payloads in scripts.",
             "Extraction",
             ServiceStage::Extract,
             "archive/.*|document/.*|code/.*|text/.*",
@@ -1328,8 +1412,8 @@ impl GantryService for ExtractService {
                     SERVICE_NAME,
                     "EXT-1",
                     "Encrypted / Password-Protected Archive",
-                    "Archive contains password-protected or encrypted members.",
-                    "archive/.*",
+                    "Archive contains password-protected or encrypted members, or a PDF needs a password.",
+                    "archive/.*|document/pdf",
                     100,
                     Some(100),
                     &["T1027"],
@@ -1396,6 +1480,13 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
     let mut out = ResultBuilder::new();
     if !params.can_extract_more && StreamFormat::detect(data).is_some() {
         state.note_not_inspected("archive nesting exceeds the depth limit");
+    }
+
+    // A file can be a PDF and an archive at the same time.
+    if data.starts_with(b"%PDF-") {
+        extract_pdf(data, params, &mut state, &mut out);
+    } else if let Some(pdf) = preceded_document(data).pdf.filter(|_| !is_tar_buffer(data)) {
+        extract_pdf(pdf, params, &mut state, &mut out);
     }
 
     if crate::cdr::looks_like_zip(data)
@@ -1495,18 +1586,24 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
     if state.encrypted_detected {
         let mut sigs = BTreeMap::new();
         sigs.insert("encrypted_archive".to_string(), 1);
+        let what = if state.container_format == "PDF" {
+            "PDF"
+        } else {
+            "Archive"
+        };
         let msg = match &state.password_used {
             Some(pwd) => {
                 out.add_temp_data("last_archive_password", serde_json::json!(pwd));
-                "Archive was password-protected and unlocked with a supplied or common password."
-                    .to_string()
+                format!(
+                    "{what} was password-protected and unlocked with a supplied or common password."
+                )
             }
             None => {
-                "Archive is encrypted and could not be unlocked with known passwords.".to_string()
+                format!("{what} is encrypted and could not be unlocked with known passwords.")
             }
         };
         out.add_section(
-            SectionBuilder::new("Password-Protected Archive Detected")
+            SectionBuilder::new(format!("Password-Protected {what} Detected"))
                 .text(msg)
                 .heuristic(section_heuristic(
                     "EXT-1",
@@ -1514,7 +1611,7 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
                     100,
                     &["T1027"],
                     sigs,
-                    "Archive contains encrypted entries.",
+                    format!("{what} is encrypted, or has encrypted entries."),
                 ))
                 .tag("technique.obfuscation", "password_protected_archive"),
         );
