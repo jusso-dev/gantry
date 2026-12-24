@@ -35,6 +35,15 @@ const DANGEROUS_RTF_DESTINATIONS: &[&str] = &[
     "hyperlink",
 ];
 
+/// Those of them that Word puts in every file it saves.
+const ROUTINE_RTF_DESTINATIONS: &[&str] = &[
+    "colorschememapping",
+    "datastore",
+    "mmathpr",
+    "themedata",
+    "xmlnstbl",
+];
+
 /// Standalone raw RTF control words stripped if encountered outside a stripped destination group
 /// (includes every entry of `DANGEROUS_RTF_DESTINATIONS` so root-group placement cannot bypass stripping).
 const DANGEROUS_RTF_CONTROL_WORDS: &[&str] = &[
@@ -1740,7 +1749,7 @@ pub(crate) fn protect_rtf(
                         if collector.apply(
                             policy.ooxml.external_links,
                             6006,
-                            "RTF-ACTIVE",
+                            "RTF-LINK",
                             "rtf.active_content",
                             "rtf/group/hyperlink",
                             "Stripped RTF \\hyperlink destination group",
@@ -1772,7 +1781,11 @@ pub(crate) fn protect_rtf(
                             if collector.apply(
                                 action,
                                 6006,
-                                "RTF-ACTIVE",
+                                if kind == "HYPERLINK" {
+                                    "RTF-LINK"
+                                } else {
+                                    "RTF-ACTIVE"
+                                },
                                 "rtf.active_content",
                                 format!("rtf/group/field/{kind}"),
                                 format!(
@@ -1839,7 +1852,11 @@ pub(crate) fn protect_rtf(
                         if collector.apply(
                             action,
                             6006,
-                            "RTF-ACTIVE",
+                            if ROUTINE_RTF_DESTINATIONS.contains(&word_lower.as_str()) {
+                                "RTF-META"
+                            } else {
+                                "RTF-ACTIVE"
+                            },
                             "rtf.active_content",
                             format!("rtf/group/{word_lower}"),
                             desc,
@@ -1859,7 +1876,7 @@ pub(crate) fn protect_rtf(
                         if collector.apply(
                             policy.ooxml.metadata,
                             6006,
-                            "RTF-ACTIVE",
+                            "RTF-META",
                             "rtf.active_content",
                             "rtf/group/info",
                             "Stripped RTF \\info document metadata group",
@@ -1887,7 +1904,7 @@ pub(crate) fn protect_rtf(
                     if collector.apply(
                         policy.ooxml.metadata,
                         6006,
-                        "RTF-ACTIVE",
+                        "RTF-META",
                         "rtf.active_content",
                         "rtf/control/info",
                         "Stripped RTF \\info control word",

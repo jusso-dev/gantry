@@ -748,6 +748,34 @@ pub(crate) fn looks_like_zip(bytes: &[u8]) -> bool {
     false
 }
 
+/// Codes for what rebuilding changes in nearly every harmless file: metadata, comments, internal
+/// links, fonts, and pictures that are saved again. They are listed in the report but do not score,
+/// unless something could not be made safe and the file was blocked.
+const ROUTINE_REMOVALS: &[&str] = &[
+    "IMG-COM",
+    "IMG-EXIF",
+    "IMG-METADATA",
+    "IMG-REENCODE",
+    "ODF-META",
+    "ODF-SETTINGS",
+    "OLE2-META",
+    "OLE2-REBUILT",
+    "OOXML-COMMENTS",
+    "OOXML-CUSTOMXML",
+    "OOXML-FONT",
+    "OOXML-IMAGE",
+    "OOXML-INTLINK",
+    "OOXML-META",
+    "OOXML-SIG",
+    "OOXML-TRACKED",
+    "PDF-GOTO",
+    "PDF-IMAGE",
+    "PDF-META",
+    "PDF-PRUNE",
+    "PDF-SIG",
+    "RTF-META",
+];
+
 /// A PDF or ZIP that starts with something else.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Preceded<'a> {
@@ -2178,6 +2206,12 @@ impl GantryService for CdrSanitizerService {
 
         for item in &all_items {
             let is_issue = issue_ptrs.contains(&(*item as *const CdrReportItem));
+            if ROUTINE_REMOVALS.contains(&item.code.as_str()) {
+                if is_issue {
+                    *cdr2_sigs.entry(item.code.clone()).or_insert(0) += 1;
+                }
+                continue;
+            }
             match item.code.as_str() {
                 "OOXML-VBA"
                 | "OOXML-XLM"
@@ -2210,35 +2244,26 @@ impl GantryService for CdrSanitizerService {
                 "OOXML-EXTREL"
                 | "OOXML-EXTLINK"
                 | "OOXML-OLE"
-                | "OOXML-CUSTOMXML"
                 | "OOXML-REL-STRIP"
                 | "OOXML-CONTENTTYPE"
                 | "OOXML-DUPENTRY"
-                | "OOXML-META"
-                | "OOXML-COMMENTS"
-                | "OOXML-TRACKED"
                 | "OOXML-HIDDEN"
-                | "OOXML-SIG"
                 | "OOXML-FIELD"
-                | "OOXML-FONT"
-                | "OOXML-IMAGE"
                 | "OOXML-NONSPEC"
                 | "OOXML-EMBED-RECURSE"
-                | "OOXML-INTLINK"
                 | "PDF-EMBEDDED"
                 | "PDF-RICHMEDIA"
                 | "PDF-ACTION"
                 | "PDF-POLYGLOT"
                 | "PDF-URI"
                 | "PDF-REPAIR"
+                | "ODF-EXTLINK"
+                | "ODF-OBJECT"
+                | "RTF-LINK"
                 | "HTML-IFRAME"
                 | "HTML-OBJECT"
                 | "HTML-EMBED"
                 | "HTML-APPLET"
-                | "IMG-EXIF"
-                | "IMG-COM"
-                | "IMG-METADATA"
-                | "IMG-REENCODE"
                 | "ARCH-DUPENTRY"
                 | "ARCH-MAXDEPTH"
                 | "ARCH-MAXFILES"
@@ -2248,14 +2273,6 @@ impl GantryService for CdrSanitizerService {
                 }
                 "PDF-JS" | "PDF-HEXNAME" | "HTML-SCRIPT" | "HTML-EVENT" | "HTML-URI" => {
                     *cdr3_sigs.entry(item.code.clone()).or_insert(0) += 1;
-                }
-                // Normal document hygiene: internal page links, document metadata, signatures,
-                // embedded images and unreachable objects pruned during rebuild. Still listed in
-                // the sanitization table, but present in nearly every benign PDF, so not scored
-                // unless recorded as a blocked issue (e.g. a JBIG2/JPX/Crypt image).
-                "PDF-GOTO" | "PDF-META" | "PDF-SIG" | "PDF-IMAGE" | "PDF-PRUNE" if !is_issue => {}
-                "PDF-GOTO" | "PDF-META" | "PDF-SIG" | "PDF-IMAGE" | "PDF-PRUNE" => {
-                    *cdr2_sigs.entry(item.code.clone()).or_insert(0) += 1;
                 }
                 _ => {
                     *cdr1_sigs.entry(item.code.clone()).or_insert(0) += 1;

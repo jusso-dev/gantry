@@ -618,7 +618,12 @@ fn rewrite_odf_content_xml(
                     if collector.apply(
                         policy.ooxml.macros,
                         6008,
-                        "ODF-SCRIPT",
+                        // LibreOffice writes an empty list of scripts in every file.
+                        if local == "scripts" {
+                            "ODF-SETTINGS"
+                        } else {
+                            "ODF-SCRIPT"
+                        },
                         "odf.scripts",
                         path,
                         format!("OpenDocument active/script element <{qname}/>"),
@@ -1673,14 +1678,22 @@ pub(crate) fn protect_odf_with_budget(
 
         // Drop Basic/**, Scripts/**, Configurations2/**, ObjectReplacements/**, Object */**
         if is_stripped_odf_part_path(&name_lower) {
+            // LibreOffice puts toolbar settings in nearly every file, and charts in objects.
+            let (code, what, risk) = if name_lower.starts_with("configurations2") {
+                ("ODF-SETTINGS", "toolbar settings", "low")
+            } else if name_lower.starts_with("object") {
+                ("ODF-OBJECT", "embedded object", "medium")
+            } else {
+                ("ODF-SCRIPT", "script or macro", "high")
+            };
             if collector.apply(
                 policy.ooxml.macros,
                 6008,
-                "ODF-SCRIPT",
+                code,
                 "odf.scripts",
                 &name,
-                format!("Stripped OpenDocument script/macro or embedded object part '{name}'"),
-                "high",
+                format!("Stripped OpenDocument {what} '{name}'"),
+                risk,
             ) {
                 removed_parts_lower.insert(name_lower);
                 continue;
@@ -1717,7 +1730,12 @@ pub(crate) fn protect_odf_with_budget(
         if !is_odf_allowlisted_part(&name_lower) {
             collector.record_remedy(
                 6012,
-                "ODF-NONSPEC",
+                // Writer keeps where its pages break.
+                if name_lower == "layout-cache" {
+                    "ODF-SETTINGS"
+                } else {
+                    "ODF-NONSPEC"
+                },
                 "odf.structure",
                 &name,
                 format!("Dropped non-standard unrecognised OpenDocument part '{name}'"),

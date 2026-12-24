@@ -319,8 +319,8 @@ fn extract_zip(
     let total_entries = archive.len();
     let count = total_entries.min(MAX_INSPECTED_ENTRIES);
     if total_entries > MAX_INSPECTED_ENTRIES {
-        state.malformed_warnings.push(format!(
-            "ZIP contains {total_entries} entries, exceeding inspection cap of {MAX_INSPECTED_ENTRIES}"
+        state.note_not_inspected(format!(
+            "archive holds {total_entries} files, and only {MAX_INSPECTED_ENTRIES} can be inspected"
         ));
     }
     let mut decrypt_attempts: usize = 0;
@@ -539,8 +539,8 @@ fn extract_tar(
             || state.limit_reached(params.max_extracted)
         {
             if inspected >= MAX_INSPECTED_ENTRIES {
-                state.malformed_warnings.push(format!(
-                    "TAR archive exceeded inspection cap of {MAX_INSPECTED_ENTRIES} entries"
+                state.note_not_inspected(format!(
+                    "archive holds more than the {MAX_INSPECTED_ENTRIES} files that can be inspected"
                 ));
             }
             break;

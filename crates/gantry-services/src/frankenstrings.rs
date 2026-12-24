@@ -384,6 +384,9 @@ fn is_format_name(url: &str) -> bool {
         "schemas.microsoft.com",
         "schemas.openxmlformats.org",
         "schemas.xmlsoap.org",
+        // In the colour profile of most photographs.
+        "www.color.org",
+        "www.iec.ch",
         "www.aiim.org",
         "www.w3.org",
         "www.xfa.org",
@@ -425,6 +428,11 @@ fn scan_iocs_in_text(text: &str, source: &str, iocs: &mut IocCollector) {
             if full.start() > 0 {
                 let prev = text.as_bytes()[full.start() - 1];
                 if prev == b'v' || prev == b'V' {
+                    continue;
+                }
+                // Or like "LibreOffice/7.0.4.2", but not "http://1.2.3.4".
+                let before = text.as_bytes()[..full.start() - 1].last();
+                if prev == b'/' && before.is_some_and(u8::is_ascii_alphanumeric) {
                     continue;
                 }
             }
@@ -1193,6 +1201,18 @@ mod tests {
     }
 
     #[test]
+    fn version_numbers_are_not_addresses() {
+        let found = |text: &str| {
+            let mut iocs = IocCollector::default();
+            scan_iocs_in_text(text, "test", &mut iocs);
+            iocs.ips.len()
+        };
+        assert_eq!(found("LibreOffice/7.0.4.2$Linux_X86_64 v8.8.4.4"), 0);
+        assert_eq!(found("http://8.8.4.4/a"), 1);
+        assert_eq!(found("connect 8.8.4.4 now"), 1);
+    }
+
+    #[test]
     fn names_of_formats_are_not_links() {
         let found = |text: &str| {
             let mut iocs = IocCollector::default();
@@ -1202,6 +1222,7 @@ mod tests {
         for name in [
             "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
             "<svg xmlns=\"http://www.w3.org/2000/svg\">",
+            "IEC http://www.iec.ch",
         ] {
             assert_eq!(found(name), 0, "{name}");
         }

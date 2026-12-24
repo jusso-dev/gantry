@@ -321,7 +321,7 @@ Source: `crates/gantry-services/src/extract.rs`.
 | `EXT-1` | A ZIP member is encrypted, or opening it reports a password is needed. Fires whether or not a password unlocked it. Passwords tried, in order: the `password` service param, `passwords` from submission data (up to 8 from the submit request), then `infected`, `malware`, `password`, `virus`, `1234`, `123456`, `infected123`, `pass`. At most 32 passwords and 128 decryption attempts. |
 | `EXT-2` | A member's declared or actual size exceeds 25 MiB; or it expands to at least 1 MiB at a ratio above 100:1; or total decompressed bytes exceed 100 MiB; or a GZIP stream expands beyond those limits. |
 | `EXT-3` | Any extracted member whose detected type starts with `executable/`, or whose name ends with `.exe .dll .scr .com .cpl .msi .bat .cmd .ps1 .vbs .vbe .js .jse .hta .wsf .elf .so .sh .jar .apk`. Also applies to Base64 payloads decoded from scripts. |
-| `EXT-4` | ZIP structural validation fails (bad or multiple EOCD, ZIP64 errors, central-directory bounds, duplicate entry names, multi-disk), a ZIP or TAR has more than 1024 entries, an entry header cannot be read, or an entry name is not valid UTF-8. |
+| `EXT-4` | ZIP structural validation fails (bad or multiple EOCD, ZIP64 errors, central-directory bounds, duplicate entry names, multi-disk), an entry header cannot be read, or an entry name is not valid UTF-8. An archive with more than 1024 files does not score. It counts as not fully scanned, so a transfer of it is held. |
 
 Other behaviour: path-traversal names and symlinks are sanitised and tagged `file.name.anomaly` but do not score on their own. The service extracts up to `max_extracted` members (default 50, clamped to 1..200). In `code/*` and `text/*` files it decodes Base64 runs of 48 or more characters and extracts them only if they decode to an executable, archive, PDF, or text containing `http://`, `https://`, `powershell`, `invoke-`, `iex`, `downloadstring`, `cmd.exe`, `/bin/sh`, `/bin/bash`, `wscript.shell`, `eval(`, `frombase64string` or `webclient`.
 
@@ -331,7 +331,7 @@ Source: `crates/gantry-services/src/characterize.rs`.
 
 | ID | Trigger |
 | --- | --- |
-| `CHAR-1` | Whole-file Shannon entropy >= 7.2, file at least 256 bytes, and file type **not** one of: `archive/zip`, `archive/gzip`, `archive/7-zip`, `archive/rar`, `archive/bzip2`, `archive/xz`, `archive/apk`, `archive/jar`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `document/office/word`, `document/office/excel`, `document/office/powerpoint`, `document/pdf`. Encrypted files and other compressed formats are not exempt. |
+| `CHAR-1` | Whole-file Shannon entropy >= 7.2, file at least 256 bytes, and file type **not** one of: `archive/zip`, `archive/gzip`, `archive/7-zip`, `archive/rar`, `archive/bzip2`, `archive/xz`, `archive/apk`, `archive/jar`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `document/office/word`, `document/office/excel`, `document/office/powerpoint`, `document/office/visio`, `document/odt/*`, `document/epub`, `document/pdf`, `archive/zstd`, `archive/cabinet`, `image/tiff`. Encrypted files and other compressed formats are not exempt. |
 | `CHAR-2` | Any of: the file name contains a Unicode bidirectional control character (U+202A..U+202E, U+2066..U+2069, U+061C, U+200E, U+200F); a double extension where the second-last part is `pdf doc docx xls xlsx ppt pptx txt jpg png` and the last is `exe scr com bat cmd ps1 vbs js hta pif`; or the extension contradicts the detected type (table below). Trailing dots and spaces are stripped first. |
 
 Extension expectations for `CHAR-2` (the detected type must start with one of the listed prefixes; types `unknown` and `empty` are never flagged):
@@ -372,7 +372,7 @@ Source: `crates/gantry-services/src/frankenstrings.rs`. Scans the first 8 MiB fo
 
 | ID | Trigger |
 | --- | --- |
-| `FS-1` | At least one `http://` or `https://` URL, or one public routable IPv4 address, in the extracted strings, decoded Base64 or XOR-recovered text. Private, loopback, link-local, CGNAT and multicast ranges are excluded, as are addresses preceded by `v`/`V` and addresses of the form `N.0.x.0` with N <= 9. The names of XML and PDF formats on the hosts of standards bodies, such as `http://schemas.openxmlformats.org/...`, do not count. |
+| `FS-1` | At least one `http://` or `https://` URL, or one public routable IPv4 address, in the extracted strings, decoded Base64 or XOR-recovered text. Private, loopback, link-local, CGNAT and multicast ranges are excluded, as are version numbers (`v1.2.3.4`, `LibreOffice/7.0.4.2`) and addresses of the form `N.0.x.0` with N <= 9. The names of XML and PDF formats on the hosts of standards bodies, such as `http://schemas.openxmlformats.org/...`, do not count. |
 | `FS-2` | A PowerShell `-e`/`-enc`/.../`-EncodedCommand` argument decodes to UTF-16LE or mostly-printable UTF-8 text; or a Base64 run of 24 or more characters (length divisible by 4, more than 6 distinct characters, not all hex) decodes to bytes starting with `MZ` or `\x7FELF`, or to text containing `http://`, `https://`, `powershell`, `invoke-`, `iex`, `downloadstring`, `cmd.exe`, `/bin/sh`, `/bin/bash`, `wscript`, `webclient`, `frombase64string`, `start-process`, `hklm\`, `hkcu\` or `eval(`. Decoded PowerShell and executables are also extracted as child files (up to 10). |
 | `FS-3` | In the first 2 MiB, some single-byte XOR key (1 to 255, excluding 0x20) turns bytes into `http://`, `https://`, `HTTP://`, `HTTPS://`, `cmd.exe`, `CMD.EXE`, `powershell`, `PowerShell` or a Windows program. A program has to have both its headers, `MZ\x90\x00` and the `PE` one that it points to. |
 | `FS-4` | A registry key containing `\CurrentVersion\Run`, `\RunOnce`, `\Winlogon`, `\Services\`, `\Image File Execution Options`, `\SAM\`, `\Security\`, `\Policies\`, `\AppInit_DLLs` or `\shell\open\command`; or a path containing `/etc/shadow`, `/etc/passwd`, `/.ssh/`, `/etc/cron`, `/etc/rc.local`, `\lsass.exe`, `\ntds.dit`, `\system32\config\sam`, `\Startup\`, `\Login Data` or `\Credentials\` (case-insensitive). |
@@ -599,8 +599,11 @@ Sources: `crates/gantry-models/src/cdr.rs` (catalogue and policy), `crates/gantr
 `preset_default` sanitises everything except embedded images in PDF and OOXML, which are kept and cleanly re-encoded. In practice:
 
 - **PDFs:** external links (`PDF-URI`) are `CDR-2` items. `/Info` metadata (`PDF-META`), internal links (`PDF-GOTO`), signatures (`PDF-SIG`), unreachable objects or incremental updates (`PDF-PRUNE`), and re-encoded pictures (`PDF-IMAGE`) are listed in the table but do not score, unless they could not be made safe.
-- **OOXML:** document properties (`OOXML-META`), comments, tracked changes, hidden data, field codes, fonts, signatures and external links are `CDR-2` items. Most real Office documents score at least 150.
-- **Images:** EXIF/XMP/ancillary metadata and re-encoding (`IMG-METADATA`, `IMG-EXIF`, `IMG-COM`, `IMG-REENCODE`) are `CDR-2` items, so a photo with EXIF data scores 150.
+- **OOXML:** external links (`OOXML-EXTREL`), hidden data and field codes are `CDR-2` items. Document properties (`OOXML-META`), comments, tracked changes, custom XML, internal links, fonts, pictures and signatures are listed but do not score.
+- **Images:** metadata (`IMG-METADATA`, `IMG-EXIF`, `IMG-COM`) and saving the picture again (`IMG-REENCODE`) are listed but do not score.
+- **RTF, OpenDocument, and older Office files:** links are `CDR-2` items. Metadata, LibreOffice's toolbar settings (`ODF-SETTINGS`), and what Word adds to every RTF file (`RTF-META`) do not score.
+
+Everything that is listed and does not score is `CDR-2` if it could not be made safe and the file was blocked.
 
 Other presets (`strict`, `permissive`) exist, but the pipeline service always uses `default` (see 9.4).
 
@@ -627,16 +630,16 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 2002 | `OOXML-ACTIVEX` | ooxml.activex | high | OOXML ActiveX control part or XML reference | CDR-1 |
 | 2003 | `OOXML-OLE` | ooxml.embedded_files | high | OOXML embedded file or OLE object package | CDR-2 |
 | 2004 | `OOXML-EXTREL` | ooxml.external_links | medium | OOXML external relationship, remote template, or external link | CDR-2 |
-| 2005 | `OOXML-INTLINK` | ooxml.internal_hyperlinks | medium | OOXML internal hyperlink or bookmark reference | CDR-2 |
+| 2005 | `OOXML-INTLINK` | ooxml.internal_hyperlinks | medium | OOXML internal hyperlink or bookmark reference | None; CDR-2 if it was blocked |
 | 2006 | `OOXML-DDE` | ooxml.dde_connections | high | OOXML Dynamic Data Exchange (DDE) field or external data connection | CDR-1 |
-| 2007 | `OOXML-META` | ooxml.metadata | medium | OOXML document metadata (docProps/core.xml, app.xml, custom.xml) | CDR-2 |
-| 2008 | `OOXML-COMMENTS` | ooxml.review_comments | medium | OOXML document review comments | CDR-2 |
-| 2009 | `OOXML-TRACKED` | ooxml.tracked_changes | medium | OOXML tracked changes accepted into final document text | CDR-2 |
+| 2007 | `OOXML-META` | ooxml.metadata | medium | OOXML document metadata (docProps/core.xml, app.xml, custom.xml) | None; CDR-2 if it was blocked |
+| 2008 | `OOXML-COMMENTS` | ooxml.review_comments | medium | OOXML document review comments | None; CDR-2 if it was blocked |
+| 2009 | `OOXML-TRACKED` | ooxml.tracked_changes | medium | OOXML tracked changes accepted into final document text | None; CDR-2 if it was blocked |
 | 2010 | `OOXML-HIDDEN` | ooxml.hidden_data | medium | OOXML hidden sheets, slides, or text unhidden | CDR-2 |
-| 2011 | `OOXML-SIG` | ooxml.digital_signatures | low | OOXML digital signature part (_xmlsignatures) | CDR-2 |
+| 2011 | `OOXML-SIG` | ooxml.digital_signatures | low | OOXML digital signature part (_xmlsignatures) | None; CDR-2 if it was blocked |
 | 2012 | `OOXML-FIELD` | ooxml.field_codes | medium | OOXML dynamic field code flattened to cached display text | CDR-2 |
-| 2013 | `OOXML-FONT` | ooxml.embedded_fonts | low | OOXML embedded font resource part | CDR-2 |
-| 2014 | `OOXML-IMAGE` | ooxml.embedded_images | medium | OOXML embedded media image part | CDR-2 |
+| 2013 | `OOXML-FONT` | ooxml.embedded_fonts | low | OOXML embedded font resource part | None; CDR-2 if it was blocked |
+| 2014 | `OOXML-IMAGE` | ooxml.embedded_images | medium | OOXML embedded media image part | None; CDR-2 if it was blocked |
 | 2015 | `OOXML-NONSPEC` | ooxml.structure | medium | Non-ECMA-376 unrecognised OOXML package part dropped | CDR-2 |
 | 2016 | `OOXML-EMBED-RECURSE` | ooxml.embedded_files | medium | Embedded OOXML package recursively sanitised | CDR-2 |
 | 2017 | `OOXML-MAXDEPTH` | ooxml.structure | high | Maximum embedded OOXML recursion depth exceeded | CDR-1 (fallback) |
@@ -645,9 +648,9 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 3003 | `HTML-EVENT` | html_svg.event_handlers | high | Inline DOM on* event handler attribute | CDR-3 |
 | 3004 | `HTML-URI` | html_svg.external_uris | high | Executable or unsafe URI scheme (javascript:, vbscript:, data:text/html) | CDR-3 |
 | 3005 | `SVG-XXE` | html_svg.xml_entities | high | XML DTD or internal entity declaration | CDR-1 |
-| 4001 | `IMG-METADATA` | image.metadata | medium | Image metadata (EXIF, XMP, IPTC, comments, or ancillary chunks) | CDR-2 |
+| 4001 | `IMG-METADATA` | image.metadata | medium | Image metadata (EXIF, XMP, IPTC, comments, or ancillary chunks) | None; CDR-2 if it was blocked |
 | 4002 | `IMG-TRAILING` | image.trailing_data | high | Trailing polyglot data appended after image EOF or IEND marker | CDR-1 |
-| 4003 | `IMG-REENCODE` | image.structure | low | Image pixel buffer decoded and cleanly re-encoded | CDR-2 |
+| 4003 | `IMG-REENCODE` | image.structure | low | Image pixel buffer decoded and cleanly re-encoded | None; CDR-2 if it was blocked |
 | 4004 | `IMG-DIMLIMIT` | image.structure | high | Image dimension or pixel budget limit exceeded | CDR-1 |
 | 5001 | `ARCH-ZIPSLIP-NORM` | archive.unsafe_entry_paths | high | Unsafe archive entry path (Zip Slip) normalised | CDR-1 |
 | 5002 | `ARCH-ZIPSLIP-DENY` | archive.unsafe_entry_paths | high | Unsafe archive entry path (Zip Slip) disallowed | CDR-1 |
@@ -663,8 +666,8 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 6006 | `RTF-ACTIVE` | rtf.active_content | high | RTF embedded object, field, datastore, or active destination group stripped | CDR-1 (fallback) |
 | 6007 | `RTF-MALFORMED` | rtf.structure | high | Malformed, unbalanced, or overly deep RTF document rejected | CDR-1 (fallback) |
 | 6008 | `ODF-SCRIPT` | odf.scripts | high | OpenDocument Basic/Scripts part or XML script/event handler stripped | CDR-1 (fallback) |
-| 6009 | `ODF-EXTLINK` | odf.external_links | medium | OpenDocument external link or DDE source stripped | CDR-1 (fallback) |
-| 6010 | `ODF-META` | odf.metadata | low | OpenDocument metadata (meta.xml) scrubbed | CDR-1 (fallback) |
+| 6009 | `ODF-EXTLINK` | odf.external_links | medium | OpenDocument external link or DDE source stripped | CDR-2 |
+| 6010 | `ODF-META` | odf.metadata | low | OpenDocument metadata (meta.xml) scrubbed | None; CDR-2 if it was blocked |
 | 6011 | `ODF-IMAGE` | odf.embedded_images | medium | OpenDocument embedded image pixel-re-encoded | CDR-1 (fallback) |
 | 6012 | `ODF-MALFORMED` | odf.structure | high | Malformed OpenDocument archive or Zip Slip path rejected | CDR-1 (fallback) |
 | 6013 | `CDR-WATERMARK` | cdr.watermark | low | Sanitization provenance watermark applied to reconstructed artifact | CDR-1 (fallback); this code is never emitted on `origin/main` |
@@ -744,9 +747,9 @@ Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) 
 | `ICS-MALFORMED` | 6010 | CDR-1 (fallback) |
 | `ICS-VALARM-PROCEDURE` | 6012 | CDR-1 (fallback) |
 | `ICS-XMETA` | 6017 | CDR-1 (fallback) |
-| `IMG-COM` | 4001 | CDR-2 |
+| `IMG-COM` | 4001 | None; CDR-2 if it was blocked |
 | `IMG-CORRUPT` | 4004 | CDR-1 |
-| `IMG-EXIF` | 4001 | CDR-2 |
+| `IMG-EXIF` | 4001 | None; CDR-2 if it was blocked |
 | `IMG-JPEG-SOF` | 4003 | CDR-1 (fallback) |
 | `IMG-META` | 4001 | CDR-1 (fallback) |
 | `IMG-PNG-IHDR` | 4003 | CDR-1 (fallback) |
@@ -762,6 +765,8 @@ Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) 
 | `ODF-FONT` | 6012 | CDR-1 (fallback) |
 | `ODF-MIMETYPE-NORM` | 6012 | CDR-1 (fallback) |
 | `ODF-NONSPEC` | 6012 | CDR-1 (fallback) |
+| `ODF-OBJECT` | 6008 | CDR-2 |
+| `ODF-SETTINGS` | 6008, 6012 | None; CDR-2 if it was blocked |
 | `ODF-NORM-PATH` | 6012 | CDR-1 (fallback) |
 | `ODF-PARTS` | 6012 | CDR-1 (fallback) |
 | `ODF-POLYGLOT` | 6012 | CDR-1 (fallback) |
@@ -769,13 +774,13 @@ Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) 
 | `OLE2-EMBEDDED` | 2003 | CDR-1 (fallback) |
 | `OLE2-ENCRYPTED` | 1011 | CDR-1 (fallback) |
 | `OLE2-MALFORMED` | 2011 | CDR-1 (fallback) |
-| `OLE2-META` | 2007 | CDR-1 (fallback) |
+| `OLE2-META` | 2007 | None; CDR-2 if it was blocked |
 | `OLE2-REBUILD-FAIL` | 2011 | CDR-1 (fallback) |
-| `OLE2-REBUILT` | 2015 | CDR-1 (fallback) |
+| `OLE2-REBUILT` | 2015 | None; CDR-2 if it was blocked |
 | `OLE2-VBA` | 2001 | CDR-1 (fallback) |
 | `OOXML-CONTENTTYPE` | 2001, 2015 | CDR-2 |
 | `OOXML-CORRUPT` | 2015 | CDR-1 (fallback) |
-| `OOXML-CUSTOMXML` | 2004 | CDR-2 |
+| `OOXML-CUSTOMXML` | 2004 | None; CDR-2 if it was blocked |
 | `OOXML-DUPENTRY` | 2015 | CDR-2 |
 | `OOXML-ENCRYPTED` | 2015 | CDR-1 (fallback) |
 | `OOXML-EXTLINK` | 2004 | CDR-2 |
@@ -802,6 +807,8 @@ Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) 
 | `PDF-STREAMS` | 1010 | CDR-1 (fallback) |
 | `PDF-TRAILER` | 1010 | CDR-1 (fallback) |
 | `PDF-XFA` | 1003 | CDR-1 |
+| `RTF-LINK` | 6006 | CDR-2 |
+| `RTF-META` | 6006 | None; CDR-2 if it was blocked |
 | `RTF-GROUPS` | 6006 | CDR-1 (fallback) |
 | `RTF-HEADER` | 6007 | CDR-1 (fallback) |
 | `SVG-ACTIVE` | 3002 | CDR-1 (fallback) |
@@ -967,7 +974,6 @@ A releasability caveat that was not declared holds the file. So does a codeword,
 | Software or version strings produce `FS-1` | Dotted version numbers parsed as public IPv4 addresses. | `network.static.ip` values like `4.2.1.15`. |
 | Any document has `DLP-2` (300) | `DLP-AU-TFN` on a space- or hyphen-separated 9-digit group; `DLP-US-SSN` on `NNN-NN-NNNN` patterns (dates, reference numbers). Neither needs a context keyword. | DLP table rule IDs and masked values. |
 | Every document has `DLP-2` after a policy change | `ProactiveDlp` `policy_mode` set to `strict` or `redact`, which detects e-mail addresses and phone numbers. | Rule IDs `DLP-PII-EMAIL`, `DLP-PII-PHONE`. |
-| Photos are `suspicious` (150) | `CDR-2` from EXIF metadata and image re-encoding. | CDR table shows `IMG-EXIF`, `IMG-METADATA`, `IMG-REENCODE`. |
 | Legitimate Windows software has `BIN-3`/`BIN-4` (250/150) or `BIN-2` (500) | A single matching import such as `RegSetValueEx`, `WinHttpOpen` or `WriteProcessMemory` (debuggers, installers). | Import names in the section. |
 | High-entropy file has `CHAR-1` (150) | Encrypted, compressed or media content whose type is not in the exempt list (for example encrypted blobs, audio and video). | Entropy value in the section. |
 | Security training material, scripts or documentation score highly | Built-in YARA rules and `SCR-3` match quoted strings (`mimikatz`, `IEX`, `AmsiScanBuffer`, `bash -i`, `AutoOpen` with `WScript.Shell`). | YARA match snippets in prose. |
