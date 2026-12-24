@@ -15,6 +15,7 @@ use gantry_models::{
     Submission, TransferQuarantineItem, Verdict,
 };
 use gantry_services::external_intel::{is_restricted_for_egress, is_tlp_red};
+use gantry_services::net_guard::{is_metadata_host, is_special_purpose};
 use gantry_store::{AuditLogEntry, Datastore, EventHub, SiemSinkRow};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -3346,119 +3347,7 @@ async fn deliver_to_sink_with_opts(
     }
 }
 
-fn is_blocked_metadata_hostname(host_clean: &str) -> bool {
-    matches!(
-        host_clean,
-        "metadata"
-            | "instance-data"
-            | "169.254.169.254"
-            | "169.254.170.2"
-            | "100.100.100.200"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "fd00:ec2::254"
-    ) || host_clean.ends_with(".metadata.google.internal")
-        || host_clean.ends_with(".metadata.goog")
-}
-
-/// Returns `true` if `ip` belongs to cloud metadata, link-local, CGNAT, ULA, IPv4-mapped/compatible/
-/// translated IPv6, NAT64, 6to4, Teredo, site-local, discard, benchmarking, documentation,
-/// multicast, unspecified, broadcast, or reserved RFC 6890 special-purpose ranges (`F-a8ad450e8b`).
-fn is_blocked_sink_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _d] = v4.octets();
-            // 0.0.0.0/8 ("This host on this network")
-            if a == 0 {
-                return true;
-            }
-            // 100.64.0.0/10 (CGNAT / Shared Address Space, includes Alibaba metadata 100.100.100.200)
-            if a == 100 && (b & 0xC0) == 64 {
-                return true;
-            }
-            // 169.254.0.0/16 (Link-local, includes AWS/GCP/Azure metadata 169.254.169.254)
-            if v4.is_link_local() {
-                return true;
-            }
-            // 192.0.0.0/24, 192.0.2.0/24 (TEST-NET-1), 192.88.99.0/24 (6to4 relay)
-            if a == 192 && ((b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99)) {
-                return true;
-            }
-            // 198.18.0.0/15 (Benchmarking), 198.51.100.0/24 (TEST-NET-2)
-            if a == 198 && ((b == 18 || b == 19) || (b == 51 && c == 100)) {
-                return true;
-            }
-            // 203.0.113.0/24 (TEST-NET-3)
-            if a == 203 && b == 0 && c == 113 {
-                return true;
-            }
-            // 224.0.0.0/4 (Multicast), 240.0.0.0/4 (Reserved), 255.255.255.255 (Broadcast)
-            if a >= 224 || v4.is_broadcast() || v4.is_multicast() {
-                return true;
-            }
-            false
-        }
-        IpAddr::V6(v6) => {
-            // Unspecified ::
-            if v6.is_unspecified() {
-                return true;
-            }
-            // Always block IPv4-mapped ::ffff:0:0/96
-            if v6.to_ipv4_mapped().is_some() {
-                return true;
-            }
-            // Deprecated IPv4-compatible ::/96 (excluding ::1 loopback)
-            if !v6.is_loopback() && v6.to_ipv4().is_some() {
-                return true;
-            }
-            let segs = v6.segments();
-            // IPv4-translated ::ffff:0:0:0/96
-            if segs[0..5] == [0, 0, 0, 0, 0xffff] && segs[5] == 0 {
-                return true;
-            }
-            // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
-            if segs[0] == 0x0064
-                && segs[1] == 0xff9b
-                && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0])
-            {
-                return true;
-            }
-            // Discard-only 100::/64
-            if segs[0] == 0x0100 && segs[1..4] == [0, 0, 0] {
-                return true;
-            }
-            // Teredo 2001::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32
-            if segs[0] == 0x2001
-                && (segs[1] == 0x0000 || segs[1] == 0x0db8 || (segs[1] == 0x0002 && segs[2] == 0))
-            {
-                return true;
-            }
-            // 6to4 2002::/16
-            if segs[0] == 0x2002 {
-                return true;
-            }
-            // Unique Local Address fc00::/7 (includes AWS IPv6 metadata fd00:ec2::254)
-            if (segs[0] & 0xfe00) == 0xfc00 {
-                return true;
-            }
-            // Link-local fe80::/10
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // Deprecated site-local fec0::/10
-            if (segs[0] & 0xffc0) == 0xfec0 {
-                return true;
-            }
-            // Multicast ff00::/8
-            if v6.is_multicast() || (segs[0] & 0xff00) == 0xff00 {
-                return true;
-            }
-            false
-        }
-    }
-}
-
-fn is_official_entra_login_host(host: &str) -> bool {
+pub(crate) fn is_official_entra_login_host(host: &str) -> bool {
     matches!(
         host,
         "login.microsoftonline.com"
@@ -3584,7 +3473,7 @@ async fn build_pinned_sink_http_client(
         .user_agent(format!("Gantry/{}", env!("CARGO_PKG_VERSION")));
 
     if let Ok(ip) = bare_host.parse::<IpAddr>() {
-        if (require_public && is_forbidden_callback_ip(ip)) || is_blocked_sink_ip(ip) {
+        if (require_public && is_forbidden_callback_ip(ip)) || is_special_purpose(ip) {
             return Err(CoreError::InvalidInput(format!(
                 "SIEM sink IP '{ip}' is blocked (non-global / special-purpose address)"
             )));
@@ -3614,7 +3503,7 @@ async fn build_pinned_sink_http_client(
         for addr in &resolved {
             let ip = addr.ip();
             if (require_public && is_forbidden_callback_ip(ip))
-                || is_blocked_sink_ip(ip)
+                || is_special_purpose(ip)
                 || (!host_lower.eq_ignore_ascii_case("localhost") && ip.is_loopback())
             {
                 return Err(CoreError::InvalidInput(format!(
@@ -3731,13 +3620,13 @@ async fn send_cef_syslog(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_ascii_lowercase();
-    if host_clean.is_empty() || is_blocked_metadata_hostname(&host_clean) {
+    if host_clean.is_empty() || is_metadata_host(&host_clean) {
         return Err(CoreError::InvalidInput(format!(
             "cef_syslog host '{host}' is blocked"
         )));
     }
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        if is_blocked_sink_ip(ip) {
+        if is_special_purpose(ip) {
             return Err(CoreError::InvalidInput(format!(
                 "cef_syslog IP '{ip}' is blocked (special-purpose / metadata address)"
             )));
@@ -4031,13 +3920,13 @@ pub fn validate_sink_url(raw: &str) -> CoreResult<()> {
             "SIEM sink URL is missing a valid host".to_string(),
         ));
     }
-    if is_blocked_metadata_hostname(&host_clean) {
+    if is_metadata_host(&host_clean) {
         return Err(CoreError::InvalidInput(format!(
             "SIEM sink host '{raw_host}' is blocked (cloud metadata / link-local address)"
         )));
     }
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        if is_blocked_sink_ip(ip) {
+        if is_special_purpose(ip) {
             return Err(CoreError::InvalidInput(format!(
                 "SIEM sink host '{raw_host}' is blocked (cloud metadata / non-global special-purpose IP)"
             )));

@@ -17,9 +17,8 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::external_intel::{
-    is_blocked_metadata_hostname, is_blocked_metadata_or_link_local_ip, is_tlp_red,
-};
+use crate::external_intel::is_tlp_red;
+use crate::net_guard::{is_metadata_host, is_special_purpose};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
@@ -115,8 +114,11 @@ async fn build_validated_client(base_url: &str) -> anyhow::Result<(reqwest::Clie
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow!("MetaDefender Core URL missing host"))?;
-    let host_clean = host.trim_end_matches('.').to_ascii_lowercase();
-    if is_blocked_metadata_hostname(&host_clean) {
+    let host_clean = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if is_metadata_host(&host_clean) {
         bail!("MetaDefender Core host '{host}' is blocked by SSRF policy");
     }
     let port = parsed
@@ -137,7 +139,7 @@ async fn build_validated_client(base_url: &str) -> anyhow::Result<(reqwest::Clie
 
     let mut all_local_or_private = true;
     for sa in &addrs {
-        if is_blocked_metadata_or_link_local_ip(sa.ip()) {
+        if is_special_purpose(sa.ip()) {
             bail!(
                 "MetaDefender Core IP '{}' is blocked by SSRF policy",
                 sa.ip()

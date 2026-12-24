@@ -10,9 +10,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::external_intel::{
-    is_blocked_metadata_hostname, is_blocked_metadata_or_link_local_ip, is_tlp_red,
-};
+use crate::external_intel::is_tlp_red;
+use crate::net_guard::{is_metadata_host, is_special_purpose};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
@@ -77,11 +76,11 @@ fn validate_clamd_target_static(addr: &str) -> anyhow::Result<String> {
     if host_clean.is_empty() {
         bail!("clamd address '{target}' is missing host");
     }
-    if is_blocked_metadata_hostname(&host_clean) {
+    if is_metadata_host(&host_clean) {
         bail!("clamd target host '{host}' is blocked by SSRF policy");
     }
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        if is_blocked_metadata_or_link_local_ip(ip) {
+        if is_special_purpose(ip) {
             bail!("clamd target IP '{ip}' is blocked by SSRF policy");
         }
     }
@@ -100,7 +99,7 @@ async fn resolve_validated_clamd_addrs(addr: &str) -> anyhow::Result<Vec<SocketA
         bail!("clamd host '{target}' resolved to no addresses");
     }
     for sa in &addrs {
-        if is_blocked_metadata_or_link_local_ip(sa.ip()) {
+        if is_special_purpose(sa.ip()) {
             bail!(
                 "clamd host '{target}' resolved to IP '{}' which is blocked by SSRF policy",
                 sa.ip()

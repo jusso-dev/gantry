@@ -14,9 +14,12 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use gantry_models::{ConnectorKind, MftEndpointConfig};
+use gantry_services::net_guard::{is_metadata_host, is_never_a_server};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::sinks::is_official_entra_login_host;
 
 /// Maximum single file size pulled by an MFT connector (50 MiB).
 pub const MAX_MFT_OBJECT_BYTES: usize = 50 * 1024 * 1024;
@@ -51,25 +54,38 @@ pub fn is_allowed_mft_secret_env(var_name: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Azure bearer and SAS credentials travel in the request itself, so plain HTTP is only allowed
-/// to this machine (Azurite, tests).
-fn ensure_azure_transport(endpoint: &str) -> Result<()> {
-    let Some(rest) = endpoint.trim().strip_prefix("http://") else {
-        return Ok(());
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(""),
-        None => authority.split(':').next().unwrap_or(""),
-    };
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
+/// Check an address that a connector sends requests to, and return its host.
+///
+/// With `private`, credentials travel in the request itself, so plain HTTP is only allowed to this
+/// machine (Azurite, tests).
+fn check_endpoint(label: &str, raw: &str, private: bool) -> Result<String> {
+    let url = reqwest::Url::parse(raw.trim())
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .with_context(|| format!("{label} must be an http:// or https:// URL"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("{label} must not contain a user name or password");
+    }
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    let ip = host.parse::<std::net::IpAddr>().ok();
+    if is_metadata_host(&host) || ip.is_some_and(is_never_a_server) {
+        bail!("{label} host '{host}' is not a file server");
+    }
+    if private && url.scheme() == "http" && !is_this_machine(&host) {
+        bail!("{label} requires https:// for any host other than localhost");
+    }
+    Ok(host)
+}
+
+fn is_this_machine(host: &str) -> bool {
+    host == "localhost"
         || host
             .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !is_loopback {
-        bail!("AzureBlob requires https:// for any host other than localhost");
-    }
-    Ok(())
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Load a secret strictly from an allowlisted `GANTRY_MFT_*` environment variable.
@@ -131,9 +147,7 @@ pub fn validate_mft_config(kind: ConnectorKind, cfg: &MftEndpointConfig) -> Resu
     }
     match kind {
         ConnectorKind::S3 => {
-            if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
-                bail!("S3 endpoint must be an http:// or https:// URL");
-            }
+            check_endpoint("S3 endpoint", endpoint, false)?;
             if cfg
                 .bucket_or_drive
                 .as_deref()
@@ -145,10 +159,16 @@ pub fn validate_mft_config(kind: ConnectorKind, cfg: &MftEndpointConfig) -> Resu
             }
         }
         ConnectorKind::AzureBlob => {
-            if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
-                bail!("AzureBlob endpoint must be an https:// (or local http://) Storage Blob URL");
+            check_endpoint("AzureBlob endpoint", endpoint, true)?;
+            // This can name another storage account.
+            if let Some(url) = cfg
+                .remote_outbound_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| path.contains("://"))
+            {
+                check_endpoint("AzureBlob remote_outbound_path", url, true)?;
             }
-            ensure_azure_transport(endpoint)?;
             if cfg
                 .bucket_or_drive
                 .as_deref()
@@ -160,8 +180,18 @@ pub fn validate_mft_config(kind: ConnectorKind, cfg: &MftEndpointConfig) -> Resu
             }
         }
         ConnectorKind::Sharepoint => {
-            if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
-                bail!("SharePoint Graph endpoint must be an http:// or https:// URL");
+            check_endpoint("SharePoint Graph endpoint", endpoint, true)?;
+            if let Some(token_endpoint) = cfg
+                .token_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                // The client secret goes here.
+                let host = check_endpoint("SharePoint token_endpoint", token_endpoint, true)?;
+                if !is_this_machine(&host) && !is_official_entra_login_host(&host) {
+                    bail!("SharePoint token_endpoint host '{host}' is not a Microsoft Entra ID sign-in host");
+                }
             }
             if cfg
                 .bucket_or_drive
@@ -1921,7 +1951,7 @@ pub async fn azure_blob_put_object(
     validate_mft_config(ConnectorKind::AzureBlob, cfg)?;
     let (base, container, blob_key) = resolve_azure_outbound_target(cfg, out_target, out_name)?;
     ensure_plain_object_key(&blob_key)?;
-    ensure_azure_transport(&base)?;
+    check_endpoint("AzureBlob destination", &base, true)?;
     if matches!(auth, AzureBlobAuth::Sas(_))
         && !base.eq_ignore_ascii_case(cfg.endpoint.trim().trim_end_matches('/'))
     {
@@ -2134,9 +2164,66 @@ mod tests {
         assert!(validate_mft_config(ConnectorKind::AzureBlob, &cfg).is_err());
         cfg.endpoint = "http://127.0.0.1:10000".to_string();
         assert!(validate_mft_config(ConnectorKind::AzureBlob, &cfg).is_ok());
+        // This only looks local: "localhost" is a user name here.
+        cfg.endpoint = "http://localhost:x@acct.example.org".to_string();
+        assert!(validate_mft_config(ConnectorKind::AzureBlob, &cfg).is_err());
+        cfg.endpoint = "https://acct.blob.core.windows.net".to_string();
+        cfg.remote_outbound_path = Some("outbound/reports".to_string());
+        assert!(validate_mft_config(ConnectorKind::AzureBlob, &cfg).is_ok());
+        cfg.remote_outbound_path = Some("http://other.blob.core.windows.net/out".to_string());
+        assert!(validate_mft_config(ConnectorKind::AzureBlob, &cfg).is_err());
         cfg.endpoint = "//fs/share".to_string();
         cfg.remote_outbound_path = Some("x\"; put /etc/passwd p; put \"y".to_string());
         assert!(validate_mft_config(ConnectorKind::Smb, &cfg).is_err());
+    }
+
+    #[test]
+    fn credentials_only_go_where_they_should() {
+        let mut cfg = MftEndpointConfig {
+            endpoint: "https://graph.microsoft.com".to_string(),
+            bucket_or_drive: Some("drive".to_string()),
+            ..Default::default()
+        };
+        let sharepoint = |cfg: &MftEndpointConfig| {
+            validate_mft_config(ConnectorKind::Sharepoint, cfg).map_err(|e| e.to_string())
+        };
+        assert_eq!(sharepoint(&cfg), Ok(()));
+        for ok in [
+            "https://login.microsoftonline.com/t/oauth2/v2.0/token",
+            "http://127.0.0.1:9/token",
+        ] {
+            cfg.token_endpoint = Some(ok.to_string());
+            assert_eq!(sharepoint(&cfg), Ok(()), "{ok}");
+        }
+        for bad in [
+            "https://collector.example.org/token",
+            "http://login.microsoftonline.com/t/oauth2/v2.0/token",
+            "https://login.microsoftonline.com@collector.example.org/token",
+        ] {
+            cfg.token_endpoint = Some(bad.to_string());
+            assert!(sharepoint(&cfg).is_err(), "{bad}");
+        }
+        cfg.token_endpoint = None;
+        cfg.endpoint = "http://graph.microsoft.com".to_string();
+        assert!(sharepoint(&cfg).is_err());
+
+        for (endpoint, accepted) in [
+            ("https://s3.ap-southeast-2.amazonaws.com", true),
+            ("http://minio.example.org:9000", true),
+            ("http://10.0.0.5:9000", true),
+            ("http://169.254.169.254", false),
+            ("http://[::ffff:169.254.169.254]", false),
+            ("http://2852039166", false),
+            ("http://metadata.google.internal", false),
+            ("file:///etc/passwd", false),
+        ] {
+            cfg.endpoint = endpoint.to_string();
+            assert_eq!(
+                validate_mft_config(ConnectorKind::S3, &cfg).is_ok(),
+                accepted,
+                "{endpoint}"
+            );
+        }
     }
 
     #[test]

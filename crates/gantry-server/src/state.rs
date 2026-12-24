@@ -126,6 +126,7 @@ impl AppState {
             }),
         );
         let oidc_http = reqwest::Client::builder()
+            .dns_resolver(Arc::new(gantry_services::net_guard::GuardedResolver))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(15))
             .build()

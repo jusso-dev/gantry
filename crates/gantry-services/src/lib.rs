@@ -12,6 +12,7 @@ pub mod frankenstrings;
 pub mod icap_av;
 pub mod mde;
 pub mod metadefender_core;
+pub mod net_guard;
 mod office_pictures;
 pub mod office_text;
 pub mod ole2_text;

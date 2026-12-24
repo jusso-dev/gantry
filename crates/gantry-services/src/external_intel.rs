@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::net_guard::{is_metadata_host, is_non_global, is_special_purpose};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
@@ -130,124 +131,6 @@ fn tlp_red_blocked_output(service_name: &str, classification: &str) -> ServiceOu
     out.build()
 }
 
-pub(crate) fn is_blocked_metadata_hostname(host_clean: &str) -> bool {
-    matches!(
-        host_clean,
-        "metadata"
-            | "instance-data"
-            | "169.254.169.254"
-            | "metadata.google.internal"
-            | "metadata.goog"
-            | "100.100.100.200"
-            | "fd00:ec2::254"
-    ) || host_clean.ends_with(".metadata.google.internal")
-        || host_clean.ends_with(".metadata.goog")
-}
-
-/// Returns `true` if `ip` belongs to cloud metadata, link-local, CGNAT, ULA, IPv4-mapped IPv6,
-/// multicast, documentation, unspecified, broadcast, or other RFC 6890 special-purpose ranges
-/// (excluding loopback and RFC 1918 private LAN addresses).
-pub(crate) fn is_blocked_metadata_or_link_local_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _d] = v4.octets();
-            // 0.0.0.0/8 ("This host on this network")
-            if a == 0 {
-                return true;
-            }
-            // 100.64.0.0/10 (CGNAT / Shared Address Space, includes Alibaba metadata 100.100.100.200)
-            if a == 100 && (b & 0xC0) == 64 {
-                return true;
-            }
-            // 169.254.0.0/16 (Link-local, includes AWS/GCP/Azure metadata 169.254.169.254)
-            if v4.is_link_local() || v4 == Ipv4Addr::new(169, 254, 169, 254) {
-                return true;
-            }
-            // 192.0.0.0/24 (IETF Protocol Assignments), 192.0.2.0/24 (TEST-NET-1), 192.88.99.0/24 (6to4 relay)
-            if a == 192 && ((b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99)) {
-                return true;
-            }
-            // 198.18.0.0/15 (Benchmarking), 198.51.100.0/24 (TEST-NET-2)
-            if a == 198 && ((b == 18 || b == 19) || (b == 51 && c == 100)) {
-                return true;
-            }
-            // 203.0.113.0/24 (TEST-NET-3)
-            if a == 203 && b == 0 && c == 113 {
-                return true;
-            }
-            // 224.0.0.0/4 (Multicast), 240.0.0.0/4 (Reserved), 255.255.255.255 (Broadcast)
-            if a >= 224 || v4.is_broadcast() || v4.is_multicast() {
-                return true;
-            }
-            false
-        }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            // Unspecified ::
-            if v6.is_unspecified() {
-                return true;
-            }
-            // IPv4-mapped IPv6 ::ffff:0:0/96 — always block to prevent IPv4 filter bypasses
-            if v6.to_ipv4_mapped().is_some() {
-                return true;
-            }
-            // Deprecated IPv4-compatible ::/96 (excluding ::1 loopback)
-            if !v6.is_loopback() && segs[0..6] == [0, 0, 0, 0, 0, 0] {
-                return true;
-            }
-            // IPv4-translated ::ffff:0:0:0/96
-            if segs[0..5] == [0, 0, 0, 0, 0xffff] && segs[5] == 0 {
-                return true;
-            }
-            // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
-            if segs[0] == 0x0064
-                && segs[1] == 0xff9b
-                && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0])
-            {
-                return true;
-            }
-            // Discard-Only 100::/64
-            if segs[0] == 0x0100 && segs[1..4] == [0, 0, 0] {
-                return true;
-            }
-            // Teredo 2001::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32
-            if segs[0] == 0x2001
-                && (segs[1] == 0x0000 || segs[1] == 0x0db8 || (segs[1] == 0x0002 && segs[2] == 0))
-            {
-                return true;
-            }
-            // Unique Local Address fc00::/7 (includes AWS IPv6 metadata fd00:ec2::254)
-            if (segs[0] & 0xfe00) == 0xfc00
-                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-            {
-                return true;
-            }
-            // Link-Local Unicast fe80::/10
-            if (segs[0] & 0xffc0) == 0xfe80 {
-                return true;
-            }
-            // Multicast ff00::/8
-            if v6.is_multicast() || (segs[0] & 0xff00) == 0xff00 {
-                return true;
-            }
-            false
-        }
-    }
-}
-
-/// Returns `true` if `ip` is NOT a globally routable public unicast IP (blocks all RFC 6890
-/// special-purpose ranges, loopback, RFC 1918 private, link-local, ULA, CGNAT, metadata,
-/// multicast, documentation, and IPv4-mapped IPv6).
-pub(crate) fn is_non_global_ip(ip: IpAddr) -> bool {
-    if is_blocked_metadata_or_link_local_ip(ip) {
-        return true;
-    }
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => v6.is_loopback(),
-    }
-}
-
 /// Validate that an external service base URL uses `http://` or `https://` and does not
 /// target cloud instance metadata, link-local, RFC 1918 private, ULA, CGNAT, IPv4-mapped IPv6,
 /// multicast, documentation, or reserved IP ranges.
@@ -269,11 +152,11 @@ pub(crate) fn validate_external_url(raw_url: &str) -> anyhow::Result<reqwest::Ur
     if host_clean.is_empty() {
         bail!("external service URL host is empty");
     }
-    if is_blocked_metadata_hostname(&host_clean) {
+    if is_metadata_host(&host_clean) {
         bail!("external service URL targets blocked cloud metadata host '{host}'");
     }
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        if is_blocked_metadata_or_link_local_ip(ip) || (is_non_global_ip(ip) && !ip.is_loopback()) {
+        if is_special_purpose(ip) || (is_non_global(ip) && !ip.is_loopback()) {
             bail!("external service URL targets blocked non-public IP '{ip}'");
         }
     }
@@ -324,12 +207,11 @@ pub(crate) async fn build_pinned_http_client(
         .no_proxy();
 
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        if require_https_and_public && is_non_global_ip(ip) {
+        if require_https_and_public && is_non_global(ip) {
             bail!("external endpoint IP '{ip}' is not a globally routable public address");
         }
         if !require_https_and_public
-            && (is_blocked_metadata_or_link_local_ip(ip)
-                || (is_non_global_ip(ip) && !ip.is_loopback()))
+            && (is_special_purpose(ip) || (is_non_global(ip) && !ip.is_loopback()))
         {
             bail!("external endpoint IP '{ip}' is blocked by SSRF policy");
         }
@@ -347,7 +229,7 @@ pub(crate) async fn build_pinned_http_client(
             bail!("DNS lookup returned no addresses for external host '{raw_host}'");
         }
         for sa in &resolved {
-            if is_non_global_ip(sa.ip()) {
+            if is_non_global(sa.ip()) {
                 bail!(
                     "external host '{raw_host}' resolved to blocked non-global IP '{}'",
                     sa.ip()

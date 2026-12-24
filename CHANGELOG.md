@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The patterns of custom DLP rules were shown to every user.** They can be as secret as the words in a transfer policy, which were hidden already. Only administrators see them now, and the addresses of threat intelligence platforms.
 - Somebody with many addresses could stop everybody from signing in by filling the list of recent sign-in attempts.
 - No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.
+- **Connectors only send credentials where they belong.** SharePoint could be set up to send its client secret to any address, and without encryption. The secret now goes only to Microsoft's sign-in hosts, and SharePoint and Azure Blob need `https://`.
+- **Names that lead to a cloud metadata service are refused for connectors and single sign-on,** each time Gantry connects. Before, only the address as typed was checked for single sign-on, and nothing was for connectors. OpenCTI and MISP connections now also refuse IPv6 addresses with a metadata address inside.
 
 ### Fixed
 - **The console offers the deployment's own markings everywhere.** Submitting a file, creating a user, and looking up an indicator only offered TLP markings, so with the Australian preset the real names were not shown and `TOP SECRET` could not be chosen.

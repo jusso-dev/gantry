@@ -5843,7 +5843,7 @@ All fields default (`#[serde(default)]`).
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `endpoint` | string | `""` | Must not be empty or contain control characters. S3 and SharePoint: must start with `http://` or `https://`. SFTP: only `[A-Za-z0-9.-_:]` and must not start with `-`. SMB: also allows `/`, must not start with `-`. |
+| `endpoint` | string | `""` | Must not be empty or contain control characters. S3, Azure Blob, and SharePoint: an `http://` or `https://` URL without a user name or password, and not a cloud metadata or link-local address. Azure Blob and SharePoint must use `https://` unless the host is this machine, because their credentials travel in the request. SFTP: only `[A-Za-z0-9.-_:]` and must not start with `-`. SMB: also allows `/`, must not start with `-`. |
 | `port` | u16 \| null | null | |
 | `username_or_client_id` | string \| null | null | Non-secret identifier. |
 | `secret_env` | string \| null | null | Name of an environment variable. Must start with `GANTRY_MFT_`, be longer than that prefix, be at most 128 characters, and use only `A-Z0-9_`. The variable must be set and non-empty at use time. |
@@ -5852,8 +5852,8 @@ All fields default (`#[serde(default)]`).
 | `bucket_or_drive` | string \| null | null | Required (non-empty) for `s3` (bucket) and `sharepoint` (Graph drive ID). |
 | `region_or_tenant` | string \| null | null | S3 region or Entra ID tenant ID. |
 | `remote_inbound_path` | string | `""` | Must not contain `..` or control characters. |
-| `remote_outbound_path` | string \| null | null | Same rule. If set and non-empty, released files are pushed to it. |
-| `token_endpoint` | string \| null | null | OAuth2 token URL override (SharePoint). |
+| `remote_outbound_path` | string \| null | null | Same rule. If set and non-empty, released files are pushed to it. For Azure Blob it can be a URL in another storage account, with the same rules as `endpoint`. |
+| `token_endpoint` | string \| null | null | OAuth2 token URL override. SharePoint sends the client secret there, so it must be `https://` on a Microsoft Entra ID sign-in host (`login.microsoftonline.com`, `login.microsoftonline.us`, `login.chinacloudapi.cn`, `login.microsoftonline.de`) or this machine. |
 | `schedule_hint` | string \| null | null | Informational only. |
 
 `validate_mft_config` errors are returned as 400 with the `anyhow` message. Examples: `"MFT secret_env must start with 'GANTRY_MFT_' and contain only uppercase ASCII letters, digits, and underscores"`, `"MFT endpoint must not be empty for connector kind 's3'"`, `"S3 connector requires 'bucket_or_drive' (S3 bucket name)"`, `"SFTP endpoint must be a valid hostname or IP address"`.
