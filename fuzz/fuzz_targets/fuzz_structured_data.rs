@@ -4,6 +4,22 @@ use gantry_core::{
 };
 use libfuzzer_sys::fuzz_target;
 
+/// What was rebuilt must be valid, and must not change when it is rebuilt again.
+fn check(data: &[u8], rule: &StructuredSchemaRule) {
+    if let Some(rebuilt) = sanitize_structured_data(data, rule).canonical_bytes {
+        let again = sanitize_structured_data(&rebuilt, rule);
+        assert_eq!(
+            again
+                .canonical_bytes
+                .as_deref()
+                .map(String::from_utf8_lossy),
+            Some(String::from_utf8_lossy(&rebuilt)),
+            "{:?}",
+            again.validation.violations
+        );
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     if data.len() > 128 * 1024 {
         return;
@@ -24,7 +40,14 @@ fuzz_target!(|data: &[u8]| {
         csv_max_cell_bytes: 1024,
         csv_forbid_formula_prefixes: true,
     };
-    let _ = sanitize_structured_data(data, &xml_rule);
+    check(data, &xml_rule);
+
+    let json_rule = StructuredSchemaRule {
+        name: "fuzz-json".to_string(),
+        kind: StructuredSchemaKind::Json,
+        ..xml_rule.clone()
+    };
+    check(data, &json_rule);
 
     let csv_rule = StructuredSchemaRule {
         name: "fuzz-csv".to_string(),
@@ -33,5 +56,13 @@ fuzz_target!(|data: &[u8]| {
         csv_column_types: vec![CsvColumnType::Integer, CsvColumnType::String],
         ..xml_rule
     };
-    let _ = sanitize_structured_data(data, &csv_rule);
+    check(data, &csv_rule);
+
+    let any_csv_rule = StructuredSchemaRule {
+        csv_expected_headers: Vec::new(),
+        csv_column_types: Vec::new(),
+        csv_forbid_formula_prefixes: false,
+        ..csv_rule
+    };
+    check(data, &any_csv_rule);
 });

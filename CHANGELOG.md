@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A single sign-on that was already under way could enable an account that an administrator was disabling, and two people whose names come out the same could get one account by signing in for the first time together.
 - Sign-in attempts from IPv6 are counted by network. One connection has enough addresses to use a new one each time.
 - **A submitter's callback address was sent the file name, markings, and hold reasons.** It now gets only the transfer's ID, status, and direction, as documented. `GANTRY_NOTIFY_WEBHOOK_URL` still gets the rest.
+- **The structured data guard let through data that its rules were meant to stop.** Files that it wrongly passed before may now be refused:
+  - JSON Schema keywords that it did not know, and lists of types, were ignored, so nothing was checked. Many more are now supported, and nothing passes a schema with one that is not.
+  - JSON could give a key twice, so that a program could read a value that was not checked.
+  - XML could be cut short or have several root elements, and the limit on text did not cover CDATA, attributes, or text split up by comments.
+  - CSV could hide a row behind a carriage return, and a formula behind a space, a minus sign, or in a header.
 - **Content submitted through the MCP server always got the lowest marking,** so everybody could see it and outside services could be asked about it. `submit_content` now takes a `classification`, and otherwise uses the account's default.
 - **A Defender for Endpoint sink added through the API without `min_score` could block files that nothing was found in.** The default is now 500, as in the console. Sinks added that way keep a minimum of 0 until they are added again.
 - **ICAP: when a check took too long, the connection just closed.** The proxy now gets an error, so that it does not take it for a passing fault. After a method that is not supported, the connection closes, so that the rest of that request is not read as another one.
@@ -39,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A bundle whose marking the receiving side does not know was stored where nobody could see it. It is now refused with the reason, and can be ingested again.
 - A password-protected ZIP with a file named like `report..final.txt` could not be opened. When a ZIP is held although the password was right, the reason now says why, such as contents over 64 MB or a second password.
 - A connector whose sweep crashed did not run again until a restart.
+- **A one-time upload link was used up even if the upload failed,** or if the sender's connection ended during a long scan, and then the file was lost. The file is now taken in either way, and a failed upload can be tried again.
 - The list of external shares showed only the newest 100, so an older link that still worked could not be found or revoked in the console. Working links now come first, and the rest can be loaded. For an auditor without the highest clearance, the total counted shares that they may not see.
 - People could not see their own transfers, and reviewers missed older ones still waiting, if there were 100 newer ones. The console now shows everything waiting, and can load older transfers.
 - **Copies of rejected and expired quarantined files could stay on disk, and their share links stay valid,** if more than 500 newer items had been rejected or had expired. Every item is now cleaned up, including those missed before.

@@ -6298,16 +6298,18 @@ curl -sS -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/jso
 | `allowed_elements` | string[] | no | `[]` | XML local names. Empty allows all. |
 | `allowed_attributes` | string[] | no | `[]` | XML attribute local names. Empty allows all. |
 | `forbid_dtd_and_entities` | bool | no | `true` | Rejects `<!DOCTYPE` and `<!ENTITY` (case-insensitive) and DocType events. |
-| `max_text_node_bytes` | usize | no | 65 536 | |
-| `json_schema` | JSON \| null | no | null | Supported keywords: `type` (object, array, string, integer, number, boolean, null), `enum`, `minLength`, `maxLength`, `pattern` (Rust regex), `minimum`, `maximum`, `required`, `properties`, `additionalProperties` (bool; default true), `maxItems`, `items`. Other keywords are ignored. |
+| `max_text_node_bytes` | usize | no | 65 536 | For the text between two tags, including CDATA, and for each attribute value. |
+| `json_schema` | JSON \| null | no | null | Supported keywords: `type` (one or a list), `enum`, `const`, `minLength`, `maxLength`, `pattern` (Rust regex, matches anywhere unless it has `^` and `$`), `format` (`date`, `date-time`, `ipv4`, `ipv6`, `uuid`), `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `required`, `properties`, `additionalProperties`, `minProperties`, `maxProperties`, `items` (one schema), `minItems`, `maxItems`, `uniqueItems`, `allOf`, `anyOf`, `oneOf`, `not`, and notes such as `title`. **Nothing passes a schema with any other keyword,** such as `$ref`, because it could not be checked. |
 | `csv_expected_headers` | string[] | no | `[]` | Exact match after trimming. Empty means the first-line column count is used. |
-| `csv_column_types` | array | no | `[]` | Per column: `"string"`, `"integer"`, `"decimal"` (finite), `"boolean"` (`true`/`false`/`0`/`1`), `"date_iso"` (`YYYY-MM-DD` or RFC 3339), or `{"pattern":"<regex>"}`. |
+| `csv_column_types` | array | no | `[]` | Per column: `"string"`, `"integer"`, `"decimal"` (finite), `"boolean"` (`true`/`false`/`0`/`1`), `"date_iso"` (`YYYY-MM-DD` or RFC 3339), or `{"pattern":"<regex>"}`, which matches anywhere in the cell unless it has `^` and `$`. |
 | `csv_max_rows` | usize | no | 100 000 | |
 | `csv_max_cell_bytes` | usize | no | 4096 | |
-| `csv_forbid_formula_prefixes` | bool | no | `true` | Rejects cells starting with `=`, `+`, `@` or tab. |
+| `csv_forbid_formula_prefixes` | bool | no | `true` | Rejects cells and headers starting with `=`, `+`, `@`, their wide forms, a tab, or a `-` that is not part of a number. |
 
 Other validation rules:
-- XML rejects processing instructions in every case.
+- XML rejects processing instructions in every case. There must be one root element, closed, with no text outside it. References must be to a character or one of the five names that XML defines. Comments pass validation; `/sanitize` removes them.
+- JSON rejects a key given twice in one object, and numbers with more than 17 digits, because programs read them differently.
+- CSV rejects control characters, including a carriage return on its own, and quotation marks that do not enclose a whole cell. A cell cannot contain a line break.
 - The payload must be UTF-8.
 - About 32 violations are collected at most.
 
