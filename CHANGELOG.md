@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Ordinary Office files are no longer called malicious.** Any link to a web page or an email address scored 500, which holds a file. So did the word "VBA" in the text, and the letters `vba` by chance in the data of a large picture. The check now looks for macros where macros are kept, for DDE field codes, and for links that load something, start a program, or lead to a network share.
+- **One large photograph out of eight was called malicious,** because four bytes in it looked like a hidden program. A program now has to have both its headers.
+- Office files no longer score 150 for the names of their own XML formats.
 - **A misspelt clearance in a single sign-on provider's group mappings is refused when it is saved.** People in that group used to get the lowest clearance with no explanation. The audit log now has the mappings, because they decide who is an administrator.
 - The audit log records when an external scanning service registers for the first time or changes version.
 - **Emails about transfers use the government's spelling of markings.** Gantry wrote `SEC=OFFICIAL: Sensitive` with a space, which mail systems set up as Microsoft suggests take to be OFFICIAL. The messages also have the date, ID, and encoding headers that they lacked, and file names with accents arrive intact.

@@ -4,7 +4,6 @@ Gantry is open source under the Apache-2.0 licence: <https://github.com/yumaitau
 
 This document explains how Gantry analyses a file and arrives at a score and a verdict. It is written so that an analyst can explain any result without reading the source. Every ID, score and threshold below was taken from the code on `origin/main` (commit `50c2488`). Where the code's behaviour is unclear or looks unintended, this document says so rather than guessing.
 
-> **Pending change:** the unmerged branch `fix/pdf-false-positives` (commit `9dde55d`) changes several heuristics that commonly fire on benign PDFs (`SCR-1`, the `Suspicious_PDF_JavaScript` YARA rule, `DLP-AU-TFN` PDF text extraction, `CHAR-1` for PDFs, and which PDF CDR items score `CDR-2`). This document describes `origin/main` as it stands. When that branch merges, the PDF entries below will need updating.
 
 ## Contents
 
@@ -165,28 +164,23 @@ The submission summary (`build_summary_from_loaded`, dispatcher.rs line 2572) gr
 
 ## 4. Worked examples
 
-### 4.1 A benign PDF scored "highly malicious" (1450)
+### 4.1 Several heuristics on one file: they add up (illustrative)
 
-This is the case reported in commit `9dde55d` on `fix/pdf-false-positives`: a 3.6 MB image-heavy client playbook PDF, with every antivirus engine clean, scored 1450. On `origin/main` the five contributions are:
+A PDF has a JavaScript action that runs when it is opened, and links to a web page.
 
-| Service | Heuristic | Score | Why it fired on a benign file |
+| Service | Heuristic | Score | Why |
 | --- | --- | --- | --- |
-| `YaraScanner` | `YARA-1` via rule `Suspicious_PDF_JavaScript` | 500 | The rule needs `%PDF-`, any of `/JavaScript` or `/JS`, and any of `/OpenAction`, `/AA` or `/Launch`, as plain bytes anywhere in the file. `/JS` and `/AA` occurred by chance inside compressed image streams. `/OpenAction` is also common in benign PDFs. |
-| `ScriptDocAnalyzer` | `SCR-1` | 350 | Counts case-sensitive substrings `/JS`, `/AA` and others over the raw bytes, including compressed streams. One chance occurrence is enough. |
-| `ProactiveDlp` | `DLP-2` via `DLP-AU-TFN` | 300 | PDF text extraction includes printable runs from every decompressed stream. Font glyph-width arrays produced digit groups like `123 456 789`. Space-separated 9-digit groups need no context keyword, only the mod-11 check, which about 1 in 11 random groups pass. |
-| `Characterize` | `CHAR-1` | 150 | Whole-file entropy was at least 7.2. PDF is not in the list of inherently compressed types that are exempt. |
-| `CdrSanitizer` | `CDR-2` | 150 | Default CDR policy sanitises PDF metadata, internal links, signatures and external URIs. Almost every PDF has an `/Info` dictionary (`PDF-META`). |
-| **File score** | | **1450** | All five fired on the same file, so they add. |
-| **Verdict** | | `highly_malicious` | 1450 >= 1000 |
+| `YaraScanner` | `YARA-1` via rule `Suspicious_PDF_JavaScript` | 500 | `/JS` and `/OpenAction` are there, each followed by a value. |
+| `ScriptDocAnalyzer` | `SCR-1` | 350 | The same names, as keys of the document. |
+| `CdrSanitizer` | `CDR-3` | 200 | The script had to be removed. |
+| `CdrSanitizer` | `CDR-1`, `CDR-2` | 200, 150 | So had the action and the link. |
+| `FrankenStrings` | `FS-1` | 150 | The address of the web page. |
+| **File score** | | **1550** | `highly_malicious`, because 1550 >= 1000. |
 
-How an analyst could have explained and tuned this on `origin/main` (see section 13 for details):
+To tune this:
 
-- Open the `YARA Match: Suspicious_PDF_JavaScript` and `PDF Active Content Analysis` sections. The match tables show offsets and snippets; binary noise around `/JS` indicates a chance match.
-- Check the DLP table: rule `DLP-AU-TFN`, location `pdf:text`.
 - If the document is trusted, add its SHA-256 to the safelist (`SB-2`, -1000, and the file is dropped from further analysis).
-- To stop this pattern across all files, add `signature` safelist entries for the specific signature keys, for example `gantry_builtin.Suspicious_PDF_JavaScript` (zeroes that YARA hit everywhere) or `high_entropy` (zeroes every `CHAR-1`). These are global switches with a detection cost.
-
-The pending branch reports the same document scoring 150 (`CDR-2` for external links only) after its changes.
+- To stop one cause for all files, add a `signature` safelist entry for its key, for example `gantry_builtin.Suspicious_PDF_JavaScript`. That is a global switch with a detection cost.
 
 ### 4.2 Container and child: maximum, not sum (illustrative)
 
@@ -337,7 +331,7 @@ Source: `crates/gantry-services/src/characterize.rs`.
 
 | ID | Trigger |
 | --- | --- |
-| `CHAR-1` | Whole-file Shannon entropy >= 7.2, file at least 256 bytes, and file type **not** one of: `archive/zip`, `archive/gzip`, `archive/7-zip`, `archive/rar`, `archive/bzip2`, `archive/xz`, `archive/apk`, `archive/jar`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `document/office/word`, `document/office/excel`, `document/office/powerpoint`. PDFs, OLE Office files, encrypted files and other compressed formats are not exempt. |
+| `CHAR-1` | Whole-file Shannon entropy >= 7.2, file at least 256 bytes, and file type **not** one of: `archive/zip`, `archive/gzip`, `archive/7-zip`, `archive/rar`, `archive/bzip2`, `archive/xz`, `archive/apk`, `archive/jar`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `document/office/word`, `document/office/excel`, `document/office/powerpoint`, `document/pdf`. Encrypted files and other compressed formats are not exempt. |
 | `CHAR-2` | Any of: the file name contains a Unicode bidirectional control character (U+202A..U+202E, U+2066..U+2069, U+061C, U+200E, U+200F); a double extension where the second-last part is `pdf doc docx xls xlsx ppt pptx txt jpg png` and the last is `exe scr com bat cmd ps1 vbs js hta pif`; or the extension contradicts the detected type (table below). Trailing dots and spaces are stripped first. |
 
 Extension expectations for `CHAR-2` (the detected type must start with one of the listed prefixes; types `unknown` and `empty` are never flagged):
@@ -378,12 +372,10 @@ Source: `crates/gantry-services/src/frankenstrings.rs`. Scans the first 8 MiB fo
 
 | ID | Trigger |
 | --- | --- |
-| `FS-1` | At least one `http://` or `https://` URL, or one public routable IPv4 address, in the extracted strings, decoded Base64 or XOR-recovered text. Private, loopback, link-local, CGNAT and multicast ranges are excluded, as are addresses preceded by `v`/`V` and addresses of the form `N.0.x.0` with N <= 9. **There is no URL or domain allowlist**, so XML namespace URLs such as `http://schemas.openxmlformats.org/...` count. |
+| `FS-1` | At least one `http://` or `https://` URL, or one public routable IPv4 address, in the extracted strings, decoded Base64 or XOR-recovered text. Private, loopback, link-local, CGNAT and multicast ranges are excluded, as are addresses preceded by `v`/`V` and addresses of the form `N.0.x.0` with N <= 9. The names of XML and PDF formats on the hosts of standards bodies, such as `http://schemas.openxmlformats.org/...`, do not count. |
 | `FS-2` | A PowerShell `-e`/`-enc`/.../`-EncodedCommand` argument decodes to UTF-16LE or mostly-printable UTF-8 text; or a Base64 run of 24 or more characters (length divisible by 4, more than 6 distinct characters, not all hex) decodes to bytes starting with `MZ` or `\x7FELF`, or to text containing `http://`, `https://`, `powershell`, `invoke-`, `iex`, `downloadstring`, `cmd.exe`, `/bin/sh`, `/bin/bash`, `wscript`, `webclient`, `frombase64string`, `start-process`, `hklm\`, `hkcu\` or `eval(`. Decoded PowerShell and executables are also extracted as child files (up to 10). |
-| `FS-3` | In the first 2 MiB, some single-byte XOR key (1 to 255, excluding 0x20) turns bytes into `http://`, `https://`, `HTTP://`, `HTTPS://`, `cmd.exe`, `CMD.EXE`, `powershell`, `PowerShell` or the 4-byte PE header `MZ\x90\x00`. |
+| `FS-3` | In the first 2 MiB, some single-byte XOR key (1 to 255, excluding 0x20) turns bytes into `http://`, `https://`, `HTTP://`, `HTTPS://`, `cmd.exe`, `CMD.EXE`, `powershell`, `PowerShell` or a Windows program. A program has to have both its headers, `MZ\x90\x00` and the `PE` one that it points to. |
 | `FS-4` | A registry key containing `\CurrentVersion\Run`, `\RunOnce`, `\Winlogon`, `\Services\`, `\Image File Execution Options`, `\SAM\`, `\Security\`, `\Policies\`, `\AppInit_DLLs` or `\shell\open\command`; or a path containing `/etc/shadow`, `/etc/passwd`, `/.ssh/`, `/etc/cron`, `/etc/rc.local`, `\lsass.exe`, `\ntds.dit`, `\system32\config\sam`, `\Startup\`, `\Login Data` or `\Credentials\` (case-insensitive). |
-
-**Chance matches in `FS-3`.** Because the key is free, a 4-byte needle such as `MZ\x90\x00` matches random bytes with probability about 2^-24 per position. This is an estimate derived from the code, not a measurement: over the full 2 MiB window of high-entropy data (compressed or encrypted content) that gives roughly a 1 in 8 chance of a spurious `FS-3` (500). Check the XOR table: a single `MZ\x90\x00` hit with no readable strings is likely noise.
 
 ### 6.7 YaraScanner (`YARA-*`)
 
@@ -402,14 +394,10 @@ Source: `crates/gantry-services/src/script_doc.rs`. The service picks **one** pa
 
 | ID | Trigger |
 | --- | --- |
-| `SCR-1` | In the first 16 MiB, read as lossy UTF-8, a **case-sensitive substring** count of `/JavaScript`, `/JS`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, `/RichMedia` or `/XFA` is at least 1. `/AcroForm` and `/URI` are listed in the table but never score. This includes bytes inside compressed streams and partial names (`/AA` also matches `/AAPL...`). |
+| `SCR-1` | At least one of the names `/JavaScript`, `/JS`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, `/RichMedia` or `/XFA`, as a complete name outside the data of streams, or as a key in the structure of the document. That includes compressed object streams and names written with `#xx` codes. `/AcroForm` and `/URI` are listed in the table but never score. If the structure cannot be read, the raw bytes count. |
 | `SCR-2` | Case-insensitive presence of `eval(`, `unescape(`, `String.fromCharCode`, `atob(`, `document.write(`, `ActiveXObject`, `WScript.Shell` or `createObjectURL`, or an `<iframe>` hidden by `display:none`, `visibility:hidden`, `width=0` or `height=0`. External `<script src>` alone does not score. |
 | `SCR-3` | Any of: `-enc`/`-encodedcommand` followed by 12+ Base64 characters; case-insensitive `invoke-expression`, `iex ` (with trailing space), `iex(`, `downloadstring`, `downloadfile`, `frombase64string`, `net.webclient`, `-windowstyle hidden`, `-executionpolicy bypass`, `/dev/tcp/`, `bash -i`, `certutil -urlcache`, `bitsadmin /transfer`, `mshta http`; `curl`/`wget ... \| sh`/`bash`; `nc -e` style; or Python `os.system(`, `subprocess.Popen/call/run(`, `exec(base64`, `eval(compile`. |
-| `SCR-4` | Any of these case-insensitive substrings in decompressed `.rels`, `.xml`, `vbaProject.bin`, `.bas`, `.xba`, `.py` or `.js` ZIP parts (up to 100 parts, 8 MiB) **or in the first 8 MiB of raw file bytes**: `vba`, `autoopen`, `auto_open`, `document_open`, `workbook_open`, `createobject("wscript.shell")`, `wscript.shell`, `ddeauto`, `\objdata`, `script:event-listener`, `office:scripts`, `vnd.sun.star.script:`. Also: a ZIP entry name containing `vbaProject.bin`; a `Basic/` or `Scripts/` directory; any `TargetMode="External"` relationship in `.rels`; any external `xlink:href` (`http`, `file`, `smb`) in ODF XML; a ZIP that fails structural validation; or any non-UTF-8 ZIP entry name. |
-
-**Chance matches in `SCR-1` and `SCR-4`.** These count raw substrings over compressed data. Estimates derived from the code, not measurements: a case-sensitive 3-byte name such as `/JS` or `/AA` occurs about once per 16 MiB of random data per name; the case-insensitive 3-byte `vba` occurs about once per 2 MiB. So an Office or ZIP file with a few MiB of compressed content has a substantial chance of an `SCR-4` (500) from `VBA` alone, and an image-heavy PDF has a real chance of `SCR-1`. The indicator table's `sample` column shows the bytes around the match; binary noise there means a chance match.
-
-`SCR-4` also fires on external template links (`TargetMode="External"`), which are common in benign Office documents (for example hyperlinks stored as external relationships).
+| `SCR-4` | **Macros:** a ZIP entry name containing `vbaProject.bin`; a `Basic/` or `Scripts/` directory; or, in an OLE file, `_VBA_PROJECT`, `Attribute VB_Name`, `CreateObject(`, or a procedure that runs by itself (`Sub AutoOpen`). **DDE:** a field code with `DDE`, even when it is split over several runs, or a `ddeLink`. **Links that load something or start a program:** an external relationship of any type except hyperlinks, pictures, sound, video and other workbooks; and those too if they lead to a network share or have a scheme other than `http`, `https`, `mailto`, `tel` or `sms`; `ppaction://program`, `macro` and `ole`. **OpenDocument:** `script:event-listener`, `<office:script>`, `vnd.sun.star.script:`, and linked sections and objects. **RTF:** `\objdata`. **Structure:** a ZIP that fails validation, or a ZIP entry name that is not UTF-8. The text of a document does not count, so one that is about macros does not score. |
 
 ### 6.9 ProactiveDlp (`DLP-*`)
 
@@ -462,7 +450,7 @@ YARA rules run on **every file type** (`YaraScanner` accepts `.*`). Text strings
 | `gantry_webshell` | `Webshell_PHP_ASP_JSP` | 800 | T1059, T1190 | (`<?php` and `eval/assert/system/shell_exec/passthru($_POST/GET/REQUEST/COOKIE`), or `Runtime.getRuntime().exec(`, or `eval(Request.Item/Form/QueryString`. |
 | `gantry_cred_dumper` | `Credential_Dumper_Mimikatz_LSASS` | 900 | T1003.001 | Any of `sekurlsa::logonpasswords`, `lsadump::sam`, `gentilkiwi`, `mimikatz` (case-insensitive), or (`MiniDumpWriteDump` and `lsass.exe`). |
 | `gantry_ransomware_note` | `Ransomware_Note_Indicators` | 850 | T1486 | Any of `your files have been encrypted`, `all your files are encrypted`, `decrypt your files` and any of `bitcoin`, `tor browser`, `.onion`, `ransom` (case-insensitive). |
-| `gantry_pdf_js` | `Suspicious_PDF_JavaScript` | 500 | T1204.002, T1059.007 | `%PDF-` and any of (`/JavaScript`, `/JS`) and any of (`/OpenAction`, `/AA`, `/Launch`), as bytes anywhere in the file. |
+| `gantry_pdf_js` | `Suspicious_PDF_JavaScript` | 500 | T1204.002, T1059.007 | `%PDF-` and any of (`/S /JavaScript`, `/JS`) and any of (`/OpenAction`, `/AA`, `/S /Launch`), each followed by a value as the PDF format has it. |
 | `gantry_encoded_bash_dropper` | `Encoded_Bash_Dropper` | 600 | T1059.004, T1027 | `base64 -d \| sh/bash`, or `curl`/`wget` followed within 4 to 120 characters by `\| sh/bash`. |
 | `gantry_html_smuggling` | `HTML_Smuggling_Dropper` | 550 | T1027.006 | `atob(` and (`new Blob(` or `Uint8Array`) and `createObjectURL`. |
 | `gantry_amsi_etw_bypass` | `Windows_AMSI_ETW_Bypass` | 750 | T1562.001 | Any of `AmsiScanBuffer`, `amsiInitFailed` (case-insensitive), `System.Management.Automation.AmsiUtils` (case-insensitive), or `EtwEventWrite`. |
@@ -543,7 +531,7 @@ Source: `crates/gantry-services/src/dlp.rs`.
 ### 8.1 What is scanned
 
 - **ZIP containers** (including OOXML and ODF): up to 512 entries and 16 MiB of decompressed data; XML parts are scanned as text, other parts as printable runs.
-- **PDF**: page text (up to 500 pages, 8 MiB), strings from the trailer and objects (metadata, annotations, forms), and printable runs of 6+ characters from **every decompressed stream** (up to 256 streams, 16 MiB total). This includes font programs and glyph-width arrays, which is a known source of false number matches.
+- **PDF**: page text (up to 500 pages, 8 MiB), strings from the trailer and objects (metadata, annotations, forms), and printable runs of 6+ characters from decompressed streams (up to 256 streams, 16 MiB total). Font programs, pictures, and the tables of the file itself are left out.
 - **Text formats** (`text/*`, `code/*`, text BOMs, and several extensions): the decoded text.
 - **Everything else** (except images, audio and video, which the service rejects): printable runs of 6+ characters.
 
@@ -610,7 +598,7 @@ Sources: `crates/gantry-models/src/cdr.rs` (catalogue and policy), `crates/gantr
 
 `preset_default` sanitises everything except embedded images in PDF and OOXML, which are kept and cleanly re-encoded. In practice:
 
-- **PDFs:** `/Info` metadata (`PDF-META`), internal links (`PDF-GOTO`), signatures (`PDF-SIG`), external links (`PDF-URI`), unreachable objects or incremental updates (`PDF-PRUNE`), and re-encoded JPEG images (`PDF-IMAGE`) are all `CDR-2` items. Most real PDFs contain at least one, so **most PDFs score at least `CDR-2` (150)**, which on its own is a `suspicious` verdict.
+- **PDFs:** external links (`PDF-URI`) are `CDR-2` items. `/Info` metadata (`PDF-META`), internal links (`PDF-GOTO`), signatures (`PDF-SIG`), unreachable objects or incremental updates (`PDF-PRUNE`), and re-encoded pictures (`PDF-IMAGE`) are listed in the table but do not score, unless they could not be made safe.
 - **OOXML:** document properties (`OOXML-META`), comments, tracked changes, hidden data, field codes, fonts, signatures and external links are `CDR-2` items. Most real Office documents score at least 150.
 - **Images:** EXIF/XMP/ancillary metadata and re-encoding (`IMG-METADATA`, `IMG-EXIF`, `IMG-COM`, `IMG-REENCODE`) are `CDR-2` items, so a photo with EXIF data scores 150.
 
@@ -627,11 +615,11 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 1003 | `PDF-ACROFORM` | pdf.acroform | high | Interactive PDF AcroForm or dynamic XFA form | CDR-1 |
 | 1004 | `PDF-EMBEDDED` | pdf.embedded_files | high | Embedded PDF file stream or file attachment | CDR-2 |
 | 1005 | `PDF-URI` | pdf.external_links | medium | External PDF URI hyperlink action | CDR-2 |
-| 1006 | `PDF-GOTO` | pdf.internal_hyperlinks | medium | Internal PDF GoTo hyperlink action | CDR-2 |
-| 1007 | `PDF-META` | pdf.metadata | medium | PDF document metadata (/Info dictionary or /Metadata XMP stream) | CDR-2 |
-| 1008 | `PDF-SIG` | pdf.digital_signatures | low | PDF digital signature (/Sig or /ByteRange) | CDR-2 |
-| 1009 | `PDF-IMAGE` | pdf.embedded_images | medium | Embedded PDF image XObject | CDR-2 |
-| 1010 | `PDF-PRUNE` | pdf.structure | low | Unreachable PDF objects or incremental updates stripped during rebuild | CDR-2 |
+| 1006 | `PDF-GOTO` | pdf.internal_hyperlinks | medium | Internal PDF GoTo hyperlink action | None; CDR-2 if it was blocked |
+| 1007 | `PDF-META` | pdf.metadata | medium | PDF document metadata (/Info dictionary or /Metadata XMP stream) | None; CDR-2 if it was blocked |
+| 1008 | `PDF-SIG` | pdf.digital_signatures | low | PDF digital signature (/Sig or /ByteRange) | None; CDR-2 if it was blocked |
+| 1009 | `PDF-IMAGE` | pdf.embedded_images | medium | Embedded PDF image XObject | None; CDR-2 if it was blocked |
+| 1010 | `PDF-PRUNE` | pdf.structure | low | Unreachable PDF objects or incremental updates stripped during rebuild | None; CDR-2 if it was blocked |
 | 1011 | `PDF-ENCRYPTED` | pdf.structure | high | Encrypted or password-protected PDF blocked | CDR-1 |
 | 1012 | `PDF-REPAIR` | pdf.structure | medium | Malformed PDF repaired via structural fallback | CDR-2; this code is never emitted on `origin/main` |
 | 1013 | `PDF-LIMIT` | pdf.value_outside_reasonable_limits | medium | PDF structural value outside reasonable limits | CDR-1 (fallback) |
@@ -933,6 +921,29 @@ Sources: `crates/gantry-markings`, `crates/gantry-services/src/external_intel.rs
 | Visible score | Users who cannot see some results get a `max_score` and verdict recalculated from the results they can see (section 3.3). |
 | Cache | A result whose classification rose above the submission's classification is stored under a salted key and is not reused. |
 
+### 12.3 Markings inside a file
+
+Transfers, shared uploads, folder connectors, the email gateway, and checked ICAP uploads look for markings inside each file. The transfer is held if one is higher than the classification that was declared, or than the destination allows. Source: `crates/gantry-core/src/marking_detector.rs`.
+
+**What is recognised**
+
+| Kind | Examples |
+| --- | --- |
+| Australian markings | `PROTECTED`, `TOP SECRET`, `TOP-SECRET`, `OFFICIAL: Sensitive`, in capitals; `SEC=` fields in any case |
+| TLP markings | `TLP:RED`, and `TLP-RED` or `TLP RED`, because Windows file names cannot have a colon |
+| Email Protective Marking Standard | `SEC=`, `CAVEAT=` and `ACCESS=` in the `X-Protective-Marking` header, the subject, or the text |
+| Caveats | `AUSTEO`, `AGAO`, `REL`, `CABINET`, `NATIONAL CABINET`, `EYES ONLY`, and the privacy, legal and legislative secrecy markers |
+| Microsoft Purview labels | On Office files, PDFs, email and web pages. A label without a mapping in the policy (`mip_label_map`) or a name that says what it is holds the file |
+
+A releasability caveat that was not declared holds the file. So does a codeword, foreign government, or exclusive-for caveat, which cannot be declared.
+
+**Where Gantry looks:** file names, text, headers and footers, comments, notes, properties, bullets, hidden and deleted text, attachments, embedded files, and archives up to three levels deep. Pictures and scanned pages are read if the text recognition models are installed. The rebuilt file is inspected as well, because that is the one that is released.
+
+**What is held because it cannot be read:** encrypted files, damaged files, files over the limits (512 entries in an archive, 128 MiB unpacked, 4 MiB of text in an Office file), Office files that are not in UTF-8 or UTF-16, and these formats: RAR, CAB, ARJ, LHA, ACE, cpio, RPM, LZ4, `winmail.dat`, OneNote, Outlook data files, Access databases, compiled help, disk images, Git packs, and Parquet.
+
+**What it does not do:** Gantry looks for the words of a marking. It does not judge whether unmarked content is sensitive, and it does not calculate formulas or run scripts to see what they would show. Somebody who sets out to hide a marking may find a way, so use review by a second person for transfers from high to low.
+
+
 ---
 
 ## 13. Why did my file get this score?
@@ -951,18 +962,15 @@ Sources: `crates/gantry-markings`, `crates/gantry-services/src/external_intel.rs
 
 | Symptom | Likely cause | Evidence to look for |
 | --- | --- | --- |
-| Benign PDF is `suspicious` (150) | `CDR-2` from PDF metadata, links or signatures under the default CDR policy. | CDR table shows only `PDF-META`, `PDF-GOTO`, `PDF-SIG`, `PDF-URI`, `PDF-PRUNE`, `PDF-IMAGE`. |
-| Benign PDF is `malicious` or `highly_malicious` | Stacking of `YARA-1` `Suspicious_PDF_JavaScript` (500), `SCR-1` (350), `DLP-2` `DLP-AU-TFN` (300), `CHAR-1` (150), `CDR-2` (150). See 4.1. | Binary noise around `/JS` or `/AA` in the YARA and SCR-1 samples; DLP location `pdf:text`; entropy >= 7.2. |
-| Benign Office or ZIP file has `SCR-4` (500) | Chance `vba` substring in compressed bytes, or an external relationship in `.rels`. | SCR-4 table shows only `VBA` with a noisy sample, or `External Document Relationship` with an ordinary hyperlink. |
-| Office document children score `FS-1` (150), so the submission is at least `suspicious` | `Extract` unpacks OOXML parts as child files; FrankenStrings counts their XML namespace URLs as embedded URLs. Expected on most `.docx`, `.xlsx` and `.pptx` files. | `network.static.uri` tags such as `http://schemas.openxmlformats.org/...`. |
-| Large compressed or encrypted file has `FS-3` (500) | Chance single-byte XOR match of `MZ\x90\x00`. | One XOR hit for `MZ\x90\x00` and no readable decoded strings. |
+| Benign PDF is `suspicious` (150) | `CDR-2` from external links under the default CDR policy, or `FS-1` from the addresses themselves. | CDR table shows only `PDF-URI`. |
+| Benign Office file has `SCR-4` (500) | It has macros, or it loads a template, an object or a picture from somewhere else. | The SCR-4 table names it. |
 | Software or version strings produce `FS-1` | Dotted version numbers parsed as public IPv4 addresses. | `network.static.ip` values like `4.2.1.15`. |
 | Any document has `DLP-2` (300) | `DLP-AU-TFN` on a space- or hyphen-separated 9-digit group; `DLP-US-SSN` on `NNN-NN-NNNN` patterns (dates, reference numbers). Neither needs a context keyword. | DLP table rule IDs and masked values. |
 | Every document has `DLP-2` after a policy change | `ProactiveDlp` `policy_mode` set to `strict` or `redact`, which detects e-mail addresses and phone numbers. | Rule IDs `DLP-PII-EMAIL`, `DLP-PII-PHONE`. |
 | Photos are `suspicious` (150) | `CDR-2` from EXIF metadata and image re-encoding. | CDR table shows `IMG-EXIF`, `IMG-METADATA`, `IMG-REENCODE`. |
 | Legitimate Windows software has `BIN-3`/`BIN-4` (250/150) or `BIN-2` (500) | A single matching import such as `RegSetValueEx`, `WinHttpOpen` or `WriteProcessMemory` (debuggers, installers). | Import names in the section. |
-| High-entropy file has `CHAR-1` (150) | Encrypted, compressed or media content whose type is not in the exempt list (for example PDF, OLE Office files, encrypted blobs, audio and video). | Entropy value in the section. |
-| Security training material, scripts or documentation score highly | Built-in YARA rules and `SCR-3` match quoted strings (`mimikatz`, `IEX`, `AmsiScanBuffer`, `bash -i`). | YARA match snippets in prose. |
+| High-entropy file has `CHAR-1` (150) | Encrypted, compressed or media content whose type is not in the exempt list (for example encrypted blobs, audio and video). | Entropy value in the section. |
+| Security training material, scripts or documentation score highly | Built-in YARA rules and `SCR-3` match quoted strings (`mimikatz`, `IEX`, `AmsiScanBuffer`, `bash -i`, `AutoOpen` with `WScript.Shell`). | YARA match snippets in prose. |
 | Everything is `highly_malicious` | An AV connector is down with fail-closed enabled; or an ICAP appliance returns 403 for a policy reason. | `CLAMAV-2`, `ICAPAV-3`, `MDCORE-3`; ICAP threat `ICAP-Blocked-403`. |
 | Score dropped to -1000 / file skipped | File hash is safelisted. | `SB-2` section; no other services ran. |
 | A colleague sees a different score | Clearance-based redaction recalculates the score from visible results. | Summary `filtered: true`. |
