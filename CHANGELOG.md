@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sign-ins are recorded in the audit log with the address they came from.
 - **Auditors can read, verify, and export the audit log, and get the monthly transfer report.** They need the highest clearance as well as the `auditor` role, because entries can name files of any classification. Before, only administrators could.
 - **People who use single sign-on can review transfers when `GANTRY_REQUIRE_MFA` is on.** They could not before, because it asked for a Gantry code that they cannot set up. Their identity provider's second factor now counts, if its token says so or an administrator ticks **This provider always asks for a second factor**. Entra ID needs the tick.
+- **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
 - **`GANTRY_REQUIRE_MFA` now checks that a second factor was used to sign in,** not only that the person has one set up. Single sign-on never asked for it.

@@ -6951,6 +6951,7 @@ jq -r '.api_response.signature.signature_b64' export.json
 | `kind` | string | `cef_syslog`, `splunk_hec`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook` or `mde_indicators` |
 | `target` | string | Display summary with no secrets (see below) |
 | `min_score` | integer | |
+| `audit_events` | bool | Whether audit log entries are sent too |
 | `enabled` | bool | |
 | `sent_count` | u64 | In-memory counter |
 | `error_count` | u64 | In-memory counter |
@@ -6987,6 +6988,7 @@ In every case URLs have their userinfo, fragment and query removed. A removed qu
 | `kind` | string | **Yes** | — | Trimmed and case-insensitive. One of the six kinds below. |
 | `target` | string | No | — | Shorthand for host or URL, depending on kind |
 | `min_score` | i32 | No | `0`, or `500` for `mde_indicators` | Events with a score below this are not delivered. |
+| `audit_events` | bool | No | `false` | Also send audit log entries, whatever `min_score` is and without file names. Not for `mde_indicators`. See [Configuration](CONFIGURATION.md). |
 | `enabled` | bool | No | `true` | |
 
 **Kind `cef_syslog`** — RFC 5424 syslog carrying ArcSight CEF.

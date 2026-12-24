@@ -844,6 +844,9 @@ pub struct AddSinkRequest {
     pub min_score: Option<i32>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Also send audit log entries, whatever `min_score` is.
+    #[serde(default)]
+    pub audit_events: bool,
     // CEF Syslog fields
     #[serde(default)]
     pub host: Option<String>,
@@ -1191,10 +1194,17 @@ pub async fn add_sink(
         }
     };
 
+    if req.audit_events && matches!(kind, SinkKind::MdeIndicators { .. }) {
+        return Err(ApiError::BadRequest(
+            "An mde_indicators sink takes file hashes only, not audit_events".to_string(),
+        ));
+    }
+
     let cfg = SinkConfig {
         id: non_empty_trimmed(req.id).unwrap_or_default(),
         name,
         enabled: req.enabled,
+        audit_events: req.audit_events,
         kind,
     };
 
@@ -1204,7 +1214,12 @@ pub async fn add_sink(
         "siem.sink.add",
         &status.id,
         "success",
-        json!({ "name": status.name, "kind": status.kind, "target": status.target }),
+        json!({
+            "name": status.name,
+            "kind": status.kind,
+            "target": status.target,
+            "audit_events": status.audit_events,
+        }),
     );
     ok(status)
 }

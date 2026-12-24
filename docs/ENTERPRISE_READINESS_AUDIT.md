@@ -30,7 +30,6 @@ Gantry can be evaluated and piloted now, on a single server. These four things s
 | SAML and LDAP | Not available. An identity provider that speaks OpenID Connect can stand in front of either. |
 | Phishing-resistant MFA | Local accounts use TOTP codes. There are no passkeys or smart cards. Single sign-on can require them at the identity provider. |
 | MFA and single sign-on | `GANTRY_REQUIRE_MFA` relies on the identity provider for people who use single sign-on. If the provider's tokens do not say that a second factor was used, an administrator has to vouch for it. |
-| Audit events in SIEM | Alerts, scan results, separation-of-duties refusals, and threat-intelligence changes are forwarded. Other audit events, such as sign-ins and policy changes, stay in Gantry's own log. |
 | Bootstrap password | Nothing forces the first administrator to change it. |
 | Content security policy | It still allows inline scripts. |
 | Sandbox | File parsers run with system call filtering (seccomp) and resource limits, but without Landlock or a separate network namespace. Text recognition and the marking and DLP checks run in the main process. |

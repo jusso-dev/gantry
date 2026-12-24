@@ -674,6 +674,7 @@ async fn live_cdr_rebuild_and_transfer_to_splunk_sentinel_retry_cef_ecs_and_tls_
         id: "tls-syslog-1".to_string(),
         name: "SOC RFC 5425 TLS Syslog".to_string(),
         enabled: true,
+        audit_events: false,
         kind: SinkKind::CefSyslog {
             host: "127.0.0.1".to_string(),
             port: tls_port,

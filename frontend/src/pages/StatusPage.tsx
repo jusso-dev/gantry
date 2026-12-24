@@ -161,6 +161,7 @@ export function StatusPage() {
   const [sinkIndex, setSinkIndex] = useState('gantry-events');
   const [sinkSecret, setSinkSecret] = useState('');
   const [sinkMinScore, setSinkMinScore] = useState(500);
+  const [sinkAuditEvents, setSinkAuditEvents] = useState(false);
   const [mdeTenantId, setMdeTenantId] = useState('');
   const [mdeClientId, setMdeClientId] = useState('');
   const [mdeSecretEnv, setMdeSecretEnv] = useState('GANTRY_MDE_CLIENT_SECRET');
@@ -295,6 +296,7 @@ export function StatusPage() {
     setSinkIndex('gantry-events');
     setSinkSecret('');
     setSinkMinScore(500);
+    setSinkAuditEvents(false);
     setMdeTenantId('');
     setMdeClientId('');
     setMdeSecretEnv('GANTRY_MDE_CLIENT_SECRET');
@@ -403,7 +405,10 @@ export function StatusPage() {
 
     setAddBusy(true);
     try {
-      await systemApi.addSink(payload);
+      await systemApi.addSink({
+        ...payload,
+        audit_events: sinkAuditEvents && sinkKind !== 'mde_indicators',
+      });
       toast.success(`Added SIEM sink "${trimmedName}"`);
       setAddOpen(false);
       resetAddForm();
@@ -1114,6 +1119,9 @@ export function StatusPage() {
                     </td>
                     <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
                       ≥ {sink.min_score}
+                      {sink.audit_events && (
+                        <div className="text-[10px] text-[var(--color-muted)] mt-0.5">+ audit log</div>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5 tabular-nums">
@@ -1821,6 +1829,25 @@ export function StatusPage() {
               </span>
             </div>
           </div>
+
+          {sinkKind !== 'mde_indicators' && (
+            <div className="space-y-0.5">
+              <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={sinkAuditEvents}
+                  onChange={(e) => setSinkAuditEvents(e.target.checked)}
+                  aria-describedby="sink-audit-help"
+                  className="accent-[var(--color-accent)]"
+                />
+                <span>Also send the audit log</span>
+              </label>
+              <p id="sink-audit-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
+                Who signed in, changed a setting, or reviewed a transfer, whatever the minimum score.
+                File names and other details stay in Gantry.
+              </p>
+            </div>
+          )}
         </form>
       </Modal>
     </div>

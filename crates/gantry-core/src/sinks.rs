@@ -15,7 +15,7 @@ use gantry_models::{
     Submission, TransferQuarantineItem, Verdict,
 };
 use gantry_services::external_intel::{is_restricted_for_egress, is_tlp_red};
-use gantry_store::{Datastore, EventHub, SiemSinkRow};
+use gantry_store::{AuditLogEntry, Datastore, EventHub, SiemSinkRow};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderName, HeaderValue};
 use rustls_pki_types::pem::PemObject;
@@ -432,6 +432,9 @@ pub struct SinkConfig {
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Also send what is written to the audit log. `min_score` does not apply to it.
+    #[serde(default)]
+    pub audit_events: bool,
     pub kind: SinkKind,
 }
 
@@ -442,6 +445,7 @@ impl SinkConfig {
             id: self.id.clone(),
             name: self.name.clone(),
             enabled: self.enabled,
+            audit_events: self.audit_events,
             kind: self.kind.redacted(),
         }
     }
@@ -466,6 +470,8 @@ pub struct SinkStatus {
     pub target: String,
     pub min_score: i32,
     pub enabled: bool,
+    #[serde(default)]
+    pub audit_events: bool,
     pub sent_count: u64,
     pub error_count: u64,
     #[serde(default)]
@@ -909,12 +915,11 @@ impl SinkEvent {
             let truncated: String = compact.chars().take(1024).collect();
             metadata.insert("audit_details".to_string(), truncated);
         }
-        let score =
-            if outcome.eq_ignore_ascii_case("denied") || outcome.eq_ignore_ascii_case("failed") {
-                600
-            } else {
-                100
-            };
+        let score = if is_audited_failure(outcome) {
+            600
+        } else {
+            100
+        };
         Self {
             event_id: format!("aud-{}", &Uuid::new_v4().simple().to_string()[..12]),
             event_type: "audit_event".to_string(),
@@ -944,6 +949,60 @@ impl SinkEvent {
             source_host: default_source_host(),
             metadata,
         }
+    }
+
+    /// What to send of an audit log entry: who did what, when, and how it went.
+    ///
+    /// The rest can name files of any classification, so it stays in Gantry. The entry's number and
+    /// hash go along, so that a copy elsewhere shows if the log here is altered or cut short.
+    pub fn from_audit_entry(entry: &AuditLogEntry) -> Self {
+        /// Actions whose target is an account, a setting, or a share, and not a file.
+        const NAMES_NO_FILE: &[&str] = &[
+            "auth.",
+            "badlist.",
+            "cdr.policy.",
+            "connector.delete",
+            "connector.save",
+            "directional_policy.",
+            "dlp_policy.",
+            "gatekeeper_profile.",
+            "intel.",
+            "safelist.",
+            "service.",
+            "share.",
+            "siem.",
+            "signature.",
+            "sso.",
+            "system.",
+            "user.",
+            "workflow.",
+        ];
+        let names_no_file = NAMES_NO_FILE.iter().any(|a| entry.action.starts_with(a))
+            || entry.target.starts_with("tx-");
+        let target = if names_no_file { &entry.target } else { "" };
+        let mut event = Self::from_audit(
+            &entry.actor,
+            &entry.action,
+            target,
+            &entry.outcome,
+            &serde_json::Value::Null,
+        );
+        event.event_id = format!("aud-{}", entry.id);
+        event.timestamp = entry.ts;
+        event.metadata.remove("audit_details");
+        let mut add = |key: &str, value: &str| {
+            event.metadata.insert(key.to_string(), value.to_string());
+        };
+        add("audit_id", &entry.id.to_string());
+        add("audit_hash", &entry.entry_hash);
+        if entry.action.starts_with("auth.") {
+            for key in ["client_ip", "reason"] {
+                if let Some(value) = entry.detail.get(key).and_then(|v| v.as_str()) {
+                    add(key, value);
+                }
+            }
+        }
+        event
     }
 
     /// Convert an `EventHub` `LiveEvent` into a single `SinkEvent` if applicable.
@@ -1267,8 +1326,21 @@ pub fn format_cef_line(event: &SinkEvent) -> String {
         } else {
             "GANTRY_SUBMISSION"
         });
-    let name = format!("{} file detected: {}", event.verdict, event.file_name);
     let cef_sev = cef_severity_for_score(event.score);
+    let line = |name: &str, ext: &[String]| {
+        format!(
+            "<{pri}>1 {ts} {host} Gantry {pid} {msg_id} - CEF:0|Gantry|FileTriage|{}|{}|{}|{cef_sev}|{}",
+            escape_cef_header(env!("CARGO_PKG_VERSION")),
+            escape_cef_header(sig_id),
+            escape_cef_header(name),
+            ext.join(" ")
+        )
+    };
+    if event.event_type == "audit_event" {
+        let (name, ext) = cef_audit_fields(event);
+        return line(&name, &ext);
+    }
+    let name = format!("{} file detected: {}", event.verdict, event.file_name);
 
     let category = if event.alert_id.is_some() || event.event_type.starts_with("alert") {
         "alert"
@@ -1350,13 +1422,54 @@ pub fn format_cef_line(event: &SinkEvent) -> String {
         ext.push("cs6Label=Indicators".to_string());
     }
 
-    format!(
-        "<{pri}>1 {ts} {host} Gantry {pid} {msg_id} - CEF:0|Gantry|FileTriage|{}|{}|{}|{cef_sev}|{}",
-        escape_cef_header(env!("CARGO_PKG_VERSION")),
-        escape_cef_header(sig_id),
-        escape_cef_header(&name),
-        ext.join(" ")
-    )
+    line(&name, &ext)
+}
+
+/// Whether the outcome of an audited action is one that somebody may need to look into.
+fn is_audited_failure(outcome: &str) -> bool {
+    let outcome = outcome.to_ascii_lowercase();
+    [
+        "blocked", "denied", "fail", "invalid", "limited", "rejected",
+    ]
+    .iter()
+    .any(|word| outcome.contains(word))
+}
+
+/// The CEF name and fields of an audited action.
+fn cef_audit_fields(event: &SinkEvent) -> (String, Vec<String>) {
+    let get = |key: &str| event.metadata.get(key).map_or("", String::as_str);
+    let mut ext = vec![
+        format!("externalId={}", escape_cef_extension(&event.event_id)),
+        format!("rt={}", event.timestamp.timestamp_millis()),
+        format!("shost={}", escape_cef_extension(&event.source_host)),
+        "cat=audit".to_string(),
+        format!("act={}", escape_cef_extension(get("audit_action"))),
+        format!("outcome={}", escape_cef_extension(&event.verdict)),
+        format!("suser={}", escape_cef_extension(get("actor"))),
+    ];
+    let mut add = |field: &str, value: &str| {
+        if !value.is_empty() {
+            ext.push(format!("{field}={}", escape_cef_extension(value)));
+        }
+    };
+    add("duser", &event.submission_id);
+    match get("client_ip").parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => add("src", &ip.to_string()),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            add("c6a2", &ip.to_string());
+            add("c6a2Label", "Source IPv6 Address");
+        }
+        Err(_) => {}
+    }
+    add("reason", get("reason"));
+    if !get("audit_hash").is_empty() {
+        add("cn1", get("audit_id"));
+        add("cn1Label", "AuditId");
+        add("cs1", get("audit_hash"));
+        add("cs1Label", "AuditHash");
+    }
+    let name = format!("{} {}", get("audit_action"), event.verdict);
+    (name, ext)
 }
 
 /// Format a `SinkEvent` as a Microsoft Sentinel / Azure Monitor DCE/DCR JSON record.
@@ -1388,6 +1501,9 @@ pub fn format_sentinel_record(event: &SinkEvent) -> serde_json::Value {
 
 /// Format a `SinkEvent` as an Elastic Common Schema (ECS 8.11.0) JSON document.
 pub fn format_ecs_document(event: &SinkEvent) -> serde_json::Value {
+    if event.event_type == "audit_event" {
+        return format_ecs_audit_document(event);
+    }
     let event_kind = if event.alert_id.is_some() || event.event_type.starts_with("alert") {
         "alert"
     } else {
@@ -1513,6 +1629,42 @@ pub fn format_ecs_document(event: &SinkEvent) -> serde_json::Value {
             "metadata": event.metadata
         }
     })
+}
+
+/// Format an audited action as an Elastic Common Schema document.
+fn format_ecs_audit_document(event: &SinkEvent) -> serde_json::Value {
+    let get = |key: &str| event.metadata.get(key).map_or("", String::as_str);
+    let action = get("audit_action");
+    let is_failure = is_audited_failure(&event.verdict);
+    let mut document = serde_json::json!({
+        "@timestamp": event.timestamp.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "ecs": { "version": "8.11.0" },
+        "event": {
+            "kind": "event",
+            "category": [if action.starts_with("auth.") { "authentication" } else { "configuration" }],
+            "type": ["info"],
+            "action": action,
+            "outcome": if is_failure { "failure" } else { "success" },
+            "id": event.event_id,
+            "module": "gantry",
+            "dataset": "gantry.audit",
+        },
+        "observer": {
+            "vendor": "Gantry",
+            "product": "FileTriage",
+            "version": env!("CARGO_PKG_VERSION"),
+            "hostname": event.source_host,
+        },
+        "user": { "name": get("actor") },
+        "gantry": { "audit": event.metadata },
+    });
+    if !get("client_ip").is_empty() {
+        document["source"] = serde_json::json!({ "ip": get("client_ip") });
+    }
+    if !get("reason").is_empty() {
+        document["event"]["reason"] = serde_json::json!(get("reason"));
+    }
+    document
 }
 
 /// Check whether a string is a valid 64-character hexadecimal SHA-256 digest.
@@ -1697,6 +1849,7 @@ impl SinkEntry {
             target: self.config.kind.target_display(),
             min_score: self.config.kind.min_score(),
             enabled: self.config.enabled,
+            audit_events: self.config.audit_events,
             sent_count: self.sent_count.load(Ordering::Relaxed),
             error_count: self.error_count.load(Ordering::Relaxed),
             dropped_count: self.dropped_count.load(Ordering::Relaxed),
@@ -2017,12 +2170,15 @@ impl SinkManager {
     ///   `GANTRY_MDE_INDICATOR_ACTION`, `GANTRY_MDE_INDICATOR_MIN_SCORE`,
     ///   `GANTRY_MDE_INDICATOR_EXPIRATION_DAYS`)
     /// - Optional `GANTRY_SIEM_MIN_SCORE` (default `0`; MDE indicators default to `500`)
+    /// - Optional `GANTRY_SIEM_AUDIT_EVENTS` (default `false`), for all of these but MDE
     pub fn from_env(db: Option<Arc<Datastore>>) -> Self {
         let mgr = Self::with_datastore(db);
         let default_min_score = std::env::var("GANTRY_SIEM_MIN_SCORE")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .unwrap_or(0);
+        let audit_events = std::env::var("GANTRY_SIEM_AUDIT_EVENTS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
 
         // 1. CEF Syslog sink (environment-provisioned; does not overwrite persisted SQLite sinks)
         if let Ok(addr) = std::env::var("GANTRY_SYSLOG_ADDR") {
@@ -2034,6 +2190,7 @@ impl SinkManager {
                             id: "env-cef-syslog".to_string(),
                             name: "CEF Syslog (env)".to_string(),
                             enabled: true,
+                            audit_events,
                             kind: SinkKind::CefSyslog {
                                 host,
                                 port,
@@ -2074,6 +2231,7 @@ impl SinkManager {
                     id: "env-splunk-hec".to_string(),
                     name: "Splunk HEC (env)".to_string(),
                     enabled: true,
+                    audit_events,
                     kind: SinkKind::SplunkHec {
                         url: trimmed.to_string(),
                         hec_token,
@@ -2098,6 +2256,7 @@ impl SinkManager {
                     id: "env-sentinel-webhook".to_string(),
                     name: "Microsoft Sentinel Webhook (env)".to_string(),
                     enabled: true,
+                    audit_events,
                     kind: SinkKind::SentinelWebhook {
                         url: trimmed.to_string(),
                         bearer_token,
@@ -2133,6 +2292,7 @@ impl SinkManager {
                 id: "env-elastic-ecs".to_string(),
                 name: "Elastic ECS (env)".to_string(),
                 enabled: true,
+                audit_events,
                 kind: SinkKind::ElasticEcs {
                     url: elastic_url,
                     index,
@@ -2155,6 +2315,7 @@ impl SinkManager {
                     id: "env-generic-webhook".to_string(),
                     name: "Generic Webhook (env)".to_string(),
                     enabled: true,
+                    audit_events,
                     kind: SinkKind::GenericWebhook {
                         url: trimmed.to_string(),
                         secret_header,
@@ -2222,6 +2383,7 @@ impl SinkManager {
                     id: "env-mde-indicators".to_string(),
                     name: "Microsoft Defender Indicators (env)".to_string(),
                     enabled: true,
+                    audit_events: false,
                     kind: SinkKind::MdeIndicators {
                         tenant_id,
                         client_id,
@@ -2328,6 +2490,10 @@ impl SinkManager {
     /// filtering, safelist suppression, and direct per-file score verification (`X-c29be6c25a`).
     fn should_deliver_to_sink(&self, config: &SinkConfig, event: &SinkEvent) -> bool {
         if !config.enabled || event.score < config.kind.min_score() {
+            return false;
+        }
+        // These sinks get it from `forward_audit`.
+        if config.audit_events && event.event_type == "audit_event" {
             return false;
         }
         if let SinkKind::MdeIndicators { min_score, .. } = &config.kind {
@@ -2519,9 +2685,28 @@ impl SinkManager {
             .filter(|e| !e.is_cancelled() && self.should_deliver_to_sink(&e.config, event))
             .cloned()
             .collect();
+        self.enqueue_to(snapshot, event);
+    }
 
+    /// Send an audit log entry to the sinks that are set to take them.
+    pub fn forward_audit(&self, entry: &AuditLogEntry) {
+        let sinks = self.sinks.read();
+        let takes_audit_events = |e: &&Arc<SinkEntry>| {
+            e.config.audit_events
+                && e.config.enabled
+                && !e.is_cancelled()
+                && !matches!(e.config.kind, SinkKind::MdeIndicators { .. })
+        };
+        let snapshot: Vec<_> = sinks.iter().filter(takes_audit_events).cloned().collect();
+        drop(sinks);
+        if !snapshot.is_empty() {
+            self.enqueue_to(snapshot, &SinkEvent::from_audit_entry(entry));
+        }
+    }
+
+    fn enqueue_to(&self, sinks: Vec<Arc<SinkEntry>>, event: &SinkEvent) {
         let allow_loopback = self.allow_mde_test_loopback();
-        for entry in snapshot {
+        for entry in sinks {
             if let Some(tx) = entry.ensure_worker(allow_loopback, self.db.clone()) {
                 if let Err(err) = tx.try_send(event.clone()) {
                     entry.record_dropped();
@@ -4048,6 +4233,7 @@ mod tests {
             id: "mde-redaction-test".to_string(),
             name: "MDE AU".to_string(),
             enabled: true,
+            audit_events: false,
             kind: SinkKind::MdeIndicators {
                 tenant_id: "tenant-123".to_string(),
                 client_id: "client-456".to_string(),
@@ -4206,6 +4392,7 @@ mod tests {
             id: "mde-1".to_string(),
             name: "MDE AU Indicators".to_string(),
             enabled: true,
+            audit_events: false,
             kind: SinkKind::MdeIndicators {
                 tenant_id: "00000000-0000-0000-0000-000000000001".to_string(),
                 client_id: "test-client-id".to_string(),
@@ -4314,6 +4501,7 @@ mod tests {
             id: "mde-ssrf".to_string(),
             name: "SSRF Test".to_string(),
             enabled: true,
+            audit_events: false,
             kind: SinkKind::MdeIndicators {
                 tenant_id: "tenant".to_string(),
                 client_id: "client".to_string(),

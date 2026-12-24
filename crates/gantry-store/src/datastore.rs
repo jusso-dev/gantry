@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use argon2::password_hash::phc::PasswordHash;
@@ -1096,7 +1096,10 @@ pub struct SiemDlqEntry {
 pub struct Datastore {
     pool: Pool<SqliteConnectionManager>,
     cipher: Option<AtRestCipher>,
+    audit_listener: RwLock<Option<AuditListener>>,
 }
+
+type AuditListener = Box<dyn Fn(&AuditLogEntry) + Send + Sync>;
 
 impl Datastore {
     /// Open (or create) a file-backed SQLite database in WAL mode with `busy_timeout = 5000ms`
@@ -1140,7 +1143,11 @@ impl Datastore {
             .connection_timeout(Duration::from_secs(10))
             .build(manager)?;
         restrict_sqlite_files_0600(path);
-        let store = Self { pool, cipher };
+        let store = Self {
+            pool,
+            cipher,
+            audit_listener: RwLock::default(),
+        };
         store.run_migrations()?;
         restrict_sqlite_files_0600(path);
         Ok(store)
@@ -1189,7 +1196,11 @@ impl Datastore {
             .max_size(1)
             .connection_timeout(Duration::from_secs(10))
             .build(manager)?;
-        let store = Self { pool, cipher: None };
+        let store = Self {
+            pool,
+            cipher: None,
+            audit_listener: RwLock::default(),
+        };
         store.run_migrations()?;
         Ok(store)
     }
@@ -1216,7 +1227,11 @@ impl Datastore {
             .max_size(4)
             .connection_timeout(std::time::Duration::from_secs(10))
             .build(manager)?;
-        Ok(Self { pool, cipher: None })
+        Ok(Self {
+            pool,
+            cipher: None,
+            audit_listener: RwLock::default(),
+        })
     }
 
     fn conn(&self) -> StoreResult<PooledConnection<SqliteConnectionManager>> {
@@ -6567,7 +6582,9 @@ impl Datastore {
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
-        Ok(AuditLogEntry {
+        // The listener may need one too, and there are only so many.
+        drop(conn);
+        let entry = AuditLogEntry {
             id,
             ts,
             ts_raw: ts_str,
@@ -6579,7 +6596,18 @@ impl Datastore {
             detail_json_raw: detail_json,
             prev_hash,
             entry_hash,
-        })
+        };
+        let listener = self.audit_listener.read();
+        if let Some(listener) = listener.unwrap_or_else(|e| e.into_inner()).as_ref() {
+            listener(&entry);
+        }
+        Ok(entry)
+    }
+
+    /// Call `listener` with every audit log entry from now on, instead of any earlier listener.
+    pub fn on_audit(&self, listener: impl Fn(&AuditLogEntry) + Send + Sync + 'static) {
+        let slot = self.audit_listener.write();
+        *slot.unwrap_or_else(|e| e.into_inner()) = Some(Box::new(listener));
     }
 
     /// Walk the entire `audit_log` hash chain in ascending `id` order and verify every

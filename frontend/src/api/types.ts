@@ -895,6 +895,7 @@ export interface SinkStatus {
   target: string;
   min_score: number;
   enabled: boolean;
+  audit_events?: boolean;
   sent_count: number;
   error_count: number;
   last_sent?: string | null;
@@ -907,6 +908,7 @@ export interface AddSinkPayload {
   target: string;
   min_score?: number;
   enabled?: boolean;
+  audit_events?: boolean;
   host?: string;
   port?: number;
   protocol?: 'udp' | 'tcp';

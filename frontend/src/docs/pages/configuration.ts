@@ -812,6 +812,7 @@ GANTRY_NOTIFY_SMTP_FROM=gantry@agency.gov.au`,
         ],
         table: t(ENV_HEADERS, [
           ['`GANTRY_SIEM_MIN_SCORE`', 'Signed integer', '`0`', 'Minimum score for events from environment sinks.'],
+          ['`GANTRY_SIEM_AUDIT_EVENTS`', '`1`, `true`, `yes`', 'Unset (`false`)', 'Also send audit log entries to environment sinks, except Defender, whatever their score. File names are not sent.'],
           ['`GANTRY_SIEM_ALLOW_RESTRICTED`', '`1`, `true`, `yes`', 'Unset (`false`)', 'Allow export of restricted classifications. Read for every event. By default events are dropped if their classification is empty, unparseable, or restricted (TLP: `TLP:AMBER+STRICT` and above; PSPF: `PROTECTED` and above, or any caveat or dissemination group).'],
           ['`GANTRY_SINK_HOSTNAME`', 'String', 'Falls back to `HOSTNAME`, then `gantry`', 'Source host name in events. Non-printable characters removed, maximum 255 characters. In containers `HOSTNAME` is usually the container ID, so set this for a stable name.'],
         ]),

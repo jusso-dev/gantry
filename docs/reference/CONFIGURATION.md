@@ -773,10 +773,13 @@ Environment sink IDs: `env-cef-syslog`, `env-splunk-hec`, `env-sentinel-webhook`
 | Environment variable | Type / values | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `GANTRY_SIEM_MIN_SCORE` | Signed integer | `0` | Minimum score for events from environment sinks. |
+| `GANTRY_SIEM_AUDIT_EVENTS` | `1`, `true`, `yes` | Unset (`false`) | Also send audit log entries to environment sinks, except Defender. See below. |
 | `GANTRY_SIEM_ALLOW_RESTRICTED` | `1`, `true`, `yes` | Unset (`false`) | Allow export of restricted classifications. Read for every event. |
 | `GANTRY_SINK_HOSTNAME` | String | Falls back to `HOSTNAME`, then `gantry` | Source host name in events. Non-printable characters removed, maximum 255 characters. |
 
 `GANTRY_SIEM_ALLOW_RESTRICTED`: by default events are dropped if their classification is empty, unparseable, or restricted under the active preset (TLP: `TLP:AMBER+STRICT` and above; PSPF: `PROTECTED` and above, or any caveat or dissemination group). Setting it sends everything.
+
+`GANTRY_SIEM_AUDIT_EVENTS`: sinks added in the console or API have their own setting, `audit_events`. Every audit log entry is sent, whatever the minimum score, with its time, actor, action, outcome, number, and hash. The target is sent if it is an account, a setting, a share, or a transfer ID, and sign-ins include the address and the reason for a refusal. File names and other details are not sent, because they can be classified. The number and hash let the SIEM show whether Gantry's own log was altered or cut short: compare them with `GET /api/v4/system/audit/export`.
 
 In containers `HOSTNAME` is usually the container ID; set `GANTRY_SINK_HOSTNAME` for a stable name.
 
@@ -1197,7 +1200,7 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `GANTRY_NOTIFY_WEBHOOK_URL`, `GANTRY_NOTIFY_SMTP_ADDR`, `GANTRY_NOTIFY_SMTP_FROM` | 11 |
 | `GANTRY_OSV_BUNDLE_PATH`, `GANTRY_OSV_ONLINE` | 14 |
 | `GANTRY_SENTINEL_WEBHOOK_URL`, `GANTRY_SENTINEL_TOKEN` | 15 |
-| `GANTRY_SIEM_MIN_SCORE`, `GANTRY_SIEM_ALLOW_RESTRICTED`, `GANTRY_SINK_HOSTNAME` | 15 |
+| `GANTRY_SIEM_MIN_SCORE`, `GANTRY_SIEM_AUDIT_EVENTS`, `GANTRY_SIEM_ALLOW_RESTRICTED`, `GANTRY_SINK_HOSTNAME` | 15 |
 | `GANTRY_SIGNING_KEY_PEM`, `GANTRY_SIGNING_KEY_FILE` | 6 |
 | `GANTRY_SPLUNK_HEC_URL`, `_TOKEN`, `_INDEX`, `_SOURCETYPE` | 15 |
 | `GANTRY_SYSLOG_ADDR`, `GANTRY_SYSLOG_CA_PEM`, `GANTRY_SYSLOG_TLS_SERVER_NAME` | 15 |

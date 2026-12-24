@@ -123,6 +123,13 @@ impl GantryEngine {
         let submission_semaphore =
             Arc::new(Semaphore::new(config.max_concurrent_submissions.max(1)));
         let sinks = Arc::new(SinkManager::from_env(Some(storage.db.clone())));
+        // Weak, because the sinks hold the database.
+        let weak_sinks = Arc::downgrade(&sinks);
+        storage.db.on_audit(move |entry| {
+            if let Some(sinks) = weak_sinks.upgrade() {
+                sinks.forward_audit(entry);
+            }
+        });
 
         Self {
             storage,

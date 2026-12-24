@@ -1046,7 +1046,7 @@ export const PAGES: DocPage[] = [
                 'Display target from the server (for syslog `udp://host:port`; Elastic URL with ` (index=…)`). Secrets are redacted. Full value in the tooltip.',
               ],
             },
-            { cells: ['Min score', '`≥ {min_score}`'] },
+            { cells: ['Min score', '`≥ {min_score}`, and `+ audit log` if the sink gets that too'] },
             {
               cells: [
                 'Sent / errors',
@@ -1392,6 +1392,7 @@ export const PAGES: DocPage[] = [
             body: 'CEF Syslog: Protocol, Syslog Host / IP and Port. Sentinel: Target Webhook URL and optional Bearer Token. Elastic: URL or NDJSON file name, Index / Data Stream Name and optional API key. Generic Webhook: URL and optional Secret Header Value. MDE: Geo Endpoint, Tenant ID, Client ID, either the secret env var name (set that variable on the server) or an inline secret, Indicator Action and Expiration (days).',
           },
           { title: 'Set the Minimum Score Threshold', body: 'Default `500`.' },
+          { title: 'Tick Also send the audit log if you want it', body: 'Sends who signed in, changed a setting or reviewed a transfer, whatever the minimum score. File names and other details stay in Gantry. Not available for Defender.' },
           {
             title: 'Click Create sink',
             body: 'Success: toast `Added SIEM sink "{name}"`, the dialog closes and resets, the sink appears in the table, and `siem.sink.add` is written to the audit log. Failure: a toast with the client or server message, and the dialog stays open.',
