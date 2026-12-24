@@ -13,10 +13,14 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::cdr::{extract_mime_parts, MimePartKind};
+use crate::data_uri::data_uris;
 use crate::drawings::read_drawing;
 use crate::embedded::rtf_objects;
+use crate::embedded::EmbeddedFile;
 use crate::extract::unpack_compressed;
+use crate::office_text::{sheet_page_headers, whole_card_lines};
 use crate::ole2_text::{read_ole2, wide_runs};
+use crate::pdf_extras::{attached_files, pdf_attachments};
 use crate::pdf_text::pdf_shown_text;
 use crate::picture_text;
 use crate::sdk::{
@@ -1957,6 +1961,7 @@ struct PdfExtraction {
     text: String,
     /// Page and watermark text with words that were drawn in pieces put back together.
     joined: String,
+    attachments: Vec<EmbeddedFile>,
     truncated: bool,
     reason: Option<String>,
 }
@@ -2086,6 +2091,7 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
         .unwrap_or(bytes);
     let mut extracted = String::new();
     let mut joined = String::new();
+    let mut attachments = Vec::new();
     let mut truncated = false;
     let mut reason: Option<String> = None;
 
@@ -2177,7 +2183,17 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
 
                 let mut decompressed_budget = MAX_PDF_DECOMPRESSED_BYTES;
                 let mut streams_processed = 0usize;
-                let skip_streams = non_text_pdf_stream_ids(&doc);
+                let mut skip_streams = non_text_pdf_stream_ids(&doc);
+                match pdf_attachments(&doc, MAX_PDF_DECOMPRESSED_BYTES) {
+                    Ok(files) => {
+                        attachments = files;
+                        skip_streams.extend(attached_files(&doc).into_keys());
+                    }
+                    Err(problem) => {
+                        truncated = true;
+                        reason.get_or_insert_with(|| format!("PDF could not be read: {problem}"));
+                    }
+                }
                 for (obj_id, obj) in &doc.objects {
                     if text_budget > 0 && visited_objs < 4096 {
                         collect_pdf_object_strings(
@@ -2261,6 +2277,7 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
     }
 
     PdfExtraction {
+        attachments,
         text: extracted,
         joined,
         truncated,
@@ -3080,6 +3097,9 @@ fn scan_nested_container(
         incomplete(collector, "Nested ZIP failed structural validation");
         return true;
     };
+    let comment = String::from_utf8_lossy(archive.comment()).into_owned();
+    let (spans, _) = scan_text_spans(&comment, "", policy, custom_rules);
+    collector.record_spans(name, &spans);
     if archive.len() > MAX_ZIP_ENTRIES {
         incomplete(
             collector,
@@ -3230,7 +3250,15 @@ fn is_other_container(bytes: &[u8]) -> bool {
 }
 
 fn is_email(bytes: &[u8], filename: &str) -> bool {
-    filename.to_ascii_lowercase().ends_with(".eml") || crate::cdr::looks_like_eml(bytes)
+    let name = filename.to_ascii_lowercase();
+    // The last two are web pages that a browser saved in the same format.
+    let is_named = [".eml", ".mht", ".mhtml"]
+        .iter()
+        .any(|ending| name.ends_with(ending));
+    let start = bytes.trim_ascii_start().get(..13);
+    is_named
+        || start.is_some_and(|start| start.eq_ignore_ascii_case(b"mime-version:"))
+        || crate::cdr::looks_like_eml(bytes)
 }
 
 /// Scan the decoded parts of an email. Without `include_plain_text`, skip message text that can be
@@ -3294,7 +3322,8 @@ fn other_readings(source: &str) -> Vec<String> {
     let cleaned = without_invisible_characters(source);
     let shown = displayed_text(cleaned.as_deref().unwrap_or(source)).or(cleaned);
     let plain = with_plain_letters(shown.as_deref().unwrap_or(source));
-    shown.into_iter().chain(plain).collect()
+    let whole = whole_card_lines(source);
+    shown.into_iter().chain(plain).chain(whole).collect()
 }
 
 /// Whether `text` has anything to redact, as it stands or as a reader sees it. Run on redacted
@@ -3339,6 +3368,74 @@ fn scan_again(
     });
     collector.record_spans(name, &spans);
     spans.iter().any(|span| span.action == DlpAction::Redact)
+}
+
+/// Scan the files attached to a PDF.
+fn scan_attachments(
+    name: &str,
+    pdf: &PdfExtraction,
+    nesting: usize,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) {
+    for file in &pdf.attachments {
+        let path = format!("{name}/{}", file.name);
+        scan_zip_member_bytes(
+            &path,
+            &file.bytes,
+            nesting + 1,
+            policy,
+            custom_rules,
+            collector,
+        );
+    }
+}
+
+/// Scan the files that a web page or a drawing holds as `data:` addresses. Nothing in them can be
+/// redacted.
+fn scan_data_uris(
+    name: &str,
+    text: &str,
+    nesting: usize,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) {
+    match data_uris(text, collector.unpack_allowance()) {
+        Ok(files) if files.is_empty() || nesting < MAX_NESTING => {
+            for file in files {
+                collector.spend(file.len());
+                let path = format!("{name}/data");
+                scan_zip_member_bytes(&path, &file, nesting + 1, policy, custom_rules, collector);
+            }
+        }
+        Ok(_) => {
+            let reason = "Nesting exceeds the DLP inspection depth";
+            collector.record_inspection_failure(name, reason, policy.is_enforcing());
+        }
+        Err(reason) => {
+            let reason = format!("Web page not inspected in full: {reason}");
+            collector.record_inspection_failure(name, &reason, policy.is_enforcing());
+        }
+    }
+}
+
+/// Scan the page headers of a sheet as they are printed. Returns whether anything in them should be
+/// redacted that is not found in the codes as they stand, because that cannot be done in place.
+fn scan_page_headers(
+    name: &str,
+    xml: &str,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) -> bool {
+    let printed = match name.to_ascii_lowercase().starts_with("xl/") {
+        true => sheet_page_headers(xml),
+        false => return false,
+    };
+    let (found, _) = scan_text_spans(xml, "", policy, custom_rules);
+    scan_again(name, xml, &found, &printed, policy, custom_rules, collector)
 }
 
 /// Scan the text in a drawing, or in a picture if reading those is on. Nothing in either can be
@@ -3396,8 +3493,10 @@ fn scan_zip_member_bytes(
     if lower.ends_with(".xml") || lower.ends_with(".rels") {
         let (xml_str, _) = decode_text_with_encoding(buf);
         scan_xml_text_nodes(&xml_str, name, policy, custom_rules, collector);
+        scan_page_headers(name, &xml_str, policy, custom_rules, collector);
     } else if looks_like_pdf(buf, "", name) {
         let pdf = extract_pdf_text(buf);
+        scan_attachments(name, &pdf, nesting, policy, custom_rules, collector);
         if !(pdf.text.is_empty() && pdf.joined.is_empty()) {
             let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, custom_rules);
             if cap_hit {
@@ -3432,6 +3531,7 @@ fn scan_zip_member_bytes(
         }
         collector.record_spans(name, &spans);
         scan_displayed_text(name, &text, &spans, policy, custom_rules, collector);
+        scan_data_uris(name, &text, nesting, policy, custom_rules, collector);
     } else {
         let mut printable = extract_printable_runs(buf, MAX_ZIP_TOTAL_BYTES);
         if xlsb::is_workbook_part(name) {
@@ -3487,6 +3587,9 @@ pub fn scan_bytes_dlp(
     if is_zip_container(bytes, file_type) {
         match open_zip_validated(bytes) {
             Ok(mut archive) => {
+                let comment = String::from_utf8_lossy(archive.comment()).into_owned();
+                let (spans, _) = scan_text_spans(&comment, "", policy, &custom_rules);
+                collector.record_spans("zip:comment", &spans);
                 let total_entries = archive.len();
                 if total_entries > MAX_ZIP_ENTRIES {
                     collector.record_inspection_failure(
@@ -3579,6 +3682,7 @@ pub fn scan_bytes_dlp(
     // 2. PDF documents
     if looks_like_pdf(bytes, file_type, filename) {
         let pdf = extract_pdf_text(bytes);
+        scan_attachments("pdf", &pdf, 0, policy, &custom_rules, &mut collector);
         if !(pdf.text.is_empty() && pdf.joined.is_empty()) {
             let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, &custom_rules);
             if cap_hit {
@@ -3645,6 +3749,7 @@ pub fn scan_bytes_dlp(
         }
         collector.record_spans("body", &spans);
         scan_displayed_text("body", &text, &spans, policy, &custom_rules, &mut collector);
+        scan_data_uris("body", &text, 0, policy, &custom_rules, &mut collector);
         return collector.into_report();
     }
 
@@ -3695,6 +3800,9 @@ pub fn redact_bytes_dlp(
     if is_zip_container(bytes, file_type) {
         match open_zip_validated(bytes) {
             Ok(mut archive) => {
+                let comment = String::from_utf8_lossy(archive.comment()).into_owned();
+                let (spans, _) = scan_text_spans(&comment, "", policy, &custom_rules);
+                collector.record_spans("zip:comment", &spans);
                 let total_entries = archive.len();
                 if total_entries > MAX_ZIP_ENTRIES {
                     collector.record_inspection_failure(
@@ -3710,7 +3818,7 @@ pub fn redact_bytes_dlp(
                 let mut total_scanned_bytes = 0usize;
                 let mut total_passthrough_bytes = 0usize;
                 let mut any_xml_modified = false;
-                let mut any_unredacted_sensitive = false;
+                let mut any_unredacted_sensitive = collector.has_redact_finding;
                 let mut can_rebuild_zip = total_entries <= MAX_ZIP_ENTRIES;
 
                 for i in 0..total_entries.min(MAX_ZIP_ENTRIES) {
@@ -3797,6 +3905,13 @@ pub fn redact_bytes_dlp(
                             _ => decoded,
                         };
 
+                        any_unredacted_sensitive |= scan_page_headers(
+                            &name,
+                            &xml_str,
+                            policy,
+                            &custom_rules,
+                            &mut collector,
+                        );
                         if is_redactable_ooxml_part(&name) && policy.has_any_redact_action() {
                             let outcome = scan_and_redact_xml_part(
                                 &xml_str,
@@ -3943,6 +4058,7 @@ pub fn redact_bytes_dlp(
     // 2. PDF documents (inline PDF stream rewriting is not supported; fail closed on Redact findings)
     if looks_like_pdf(bytes, file_type, filename) {
         let pdf = extract_pdf_text(bytes);
+        scan_attachments("pdf", &pdf, 0, policy, &custom_rules, &mut collector);
         if !(pdf.text.is_empty() && pdf.joined.is_empty()) {
             let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, &custom_rules);
             if cap_hit {
@@ -4051,6 +4167,14 @@ pub fn redact_bytes_dlp(
     // 3. Plain text / CSV / HTML / SVG / XML / JSON / Markdown (inline redaction supported)
     if is_text_format(bytes, file_type, filename) {
         let (text, enc) = decode_text_with_encoding(bytes);
+        scan_data_uris("body", &text, 0, policy, &custom_rules, &mut collector);
+        if collector.has_redact_finding {
+            collector.record_inspection_failure(
+                "body",
+                "Sensitive content in a picture or file written into the page cannot be redacted; failing closed",
+                true,
+            );
+        }
         let (spans, cap_hit) = scan_text_spans(&text, "", policy, &custom_rules);
         if cap_hit {
             collector.record_inspection_failure("body", "DLP span match cap exceeded", enforcing);

@@ -18,7 +18,10 @@ use std::sync::OnceLock;
 
 use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
+use gantry_services::data_uri::data_uris;
 use gantry_services::drawings::read_drawing;
+use gantry_services::office_text::{excel_page_headers, is_shown_attribute, whole_card_lines};
+use gantry_services::pdf_extras::{pdf_attachments, pdf_notes};
 use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, pdf_shown_text, picture_text,
     read_ole2, rtf_objects, unpack_compressed, wide_runs, with_plain_letters,
@@ -576,7 +579,15 @@ fn extract_any_file(
         if depth == 0 {
             *format_out = "pdf".to_string();
         }
-        extract_pdf_segments(bytes, segments, mip_raw_props, warnings);
+        extract_pdf_segments(
+            bytes,
+            filename,
+            depth,
+            segments,
+            mip_raw_props,
+            warnings,
+            unpack_budget,
+        );
     } else if bytes.starts_with(b"PK\x03\x04") {
         extract_zip_or_office_container(
             bytes,
@@ -623,8 +634,15 @@ fn extract_any_file(
                 );
             }
             if !stream.text.is_empty() {
+                let source = format!("ole2:{}", stream.path);
+                if stream.path.ends_with("Workbook") || stream.path.ends_with("Book") {
+                    segments.push(ExtractedSegment {
+                        source: source.clone(),
+                        text: excel_page_headers(&stream.text),
+                    });
+                }
                 segments.push(ExtractedSegment {
-                    source: format!("ole2:{}", stream.path),
+                    source,
                     text: stream.text,
                 });
             }
@@ -668,7 +686,7 @@ fn extract_any_file(
                 unpack_budget,
             );
         }
-    } else if !is_picture && (lower_name.ends_with(".eml") || looks_like_eml(bytes)) {
+    } else if !is_picture && (is_message_name(&lower_name) || looks_like_eml(bytes)) {
         if depth == 0 {
             *format_out = "eml".to_string();
         }
@@ -691,16 +709,58 @@ fn extract_any_file(
             ));
         }
         let text = decode_text_utf8_or_utf16(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)]);
+        extract_data_uris(
+            &text,
+            filename,
+            depth,
+            segments,
+            mip_raw_props,
+            warnings,
+            unpack_budget,
+        );
         if !text.trim().is_empty() {
-            segments.push(ExtractedSegment {
-                source: if depth == 0 {
-                    "body".to_string()
-                } else {
-                    format!("zip:{filename}")
-                },
+            let source = if depth == 0 {
+                "body".to_string()
+            } else {
+                format!("zip:{filename}")
+            };
+            segments.extend(whole_card_lines(&text).map(|text| ExtractedSegment {
+                source: source.clone(),
                 text,
-            });
+            }));
+            segments.push(ExtractedSegment { source, text });
         }
+    }
+}
+
+/// Read the files that a web page or a drawing holds as `data:` addresses.
+fn extract_data_uris(
+    text: &str,
+    filename: &str,
+    depth: usize,
+    segments: &mut Vec<ExtractedSegment>,
+    mip_raw_props: &mut Vec<(String, String, String)>,
+    warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
+) {
+    match data_uris(text, MAX_PLAIN_TEXT_BYTES.min(*unpack_budget)) {
+        Ok(files) => {
+            for file in files {
+                *unpack_budget = unpack_budget.saturating_sub(file.len());
+                extract_inner_file(
+                    &file,
+                    "data",
+                    depth,
+                    segments,
+                    mip_raw_props,
+                    warnings,
+                    unpack_budget,
+                );
+            }
+        }
+        Err(reason) => warnings.push(format!(
+            "'{filename}' could not be read for marking inspection: {reason}"
+        )),
     }
 }
 
@@ -857,8 +917,19 @@ fn contains_ascii_or_utf16le(haystack: &[u8], needle: &str) -> bool {
     !utf16.is_empty() && haystack.windows(utf16.len()).any(|w| w == utf16.as_slice())
 }
 
+/// Email, and web pages that a browser saved in the same format.
+fn is_message_name(lower_name: &str) -> bool {
+    [".eml", ".mht", ".mhtml"]
+        .iter()
+        .any(|ending| lower_name.ends_with(ending))
+}
+
 fn looks_like_eml(bytes: &[u8]) -> bool {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]);
+    let first = head.trim_start().get(..13);
+    if first.is_some_and(|first| first.eq_ignore_ascii_case("mime-version:")) {
+        return true;
+    }
     let has_from = head.lines().any(|l| {
         let low = l.to_ascii_lowercase();
         low.starts_with("from:") || low.starts_with("x-protective-marking:")
@@ -939,7 +1010,7 @@ fn extract_eml_segments(
         Ok(parts) => parts,
         Err(err) => {
             // Text that merely resembles an email is fully covered by the raw body.
-            if filename.to_ascii_lowercase().ends_with(".eml") || bytes.len() > cap {
+            if is_message_name(&filename.to_ascii_lowercase()) || bytes.len() > cap {
                 warnings.push(format!(
                     "Email '{filename}' could not be decoded for protective marking inspection: {err}"
                 ));
@@ -951,6 +1022,15 @@ fn extract_eml_segments(
         match (part.kind, attachment_depth) {
             (MimePartKind::Text, _) => match part.text() {
                 Ok(text) if text.len() <= MAX_EXTRACTED_TEXT_BYTES => {
+                    extract_data_uris(
+                        &text,
+                        filename,
+                        attachment_depth.unwrap_or(0),
+                        segments,
+                        mip_raw_props,
+                        warnings,
+                        unpack_budget,
+                    );
                     segments.push(ExtractedSegment {
                         source: "eml:text".to_string(),
                         text,
@@ -991,11 +1071,41 @@ fn extract_eml_segments(
 
 fn extract_pdf_segments(
     bytes: &[u8],
+    filename: &str,
+    depth: usize,
     segments: &mut Vec<ExtractedSegment>,
     mip_props: &mut Vec<(String, String, String)>,
     warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
 ) {
     if let Ok(doc) = lopdf::Document::load_mem(bytes) {
+        segments.push(ExtractedSegment {
+            source: "pdf:notes".to_string(),
+            text: pdf_notes(&doc),
+        });
+        match pdf_attachments(&doc, MAX_PLAIN_TEXT_BYTES.min(*unpack_budget)) {
+            Ok(files) => {
+                for file in files {
+                    *unpack_budget = unpack_budget.saturating_sub(file.bytes.len());
+                    extract_inner_file(
+                        &file.bytes,
+                        &file.name,
+                        depth,
+                        segments,
+                        mip_props,
+                        warnings,
+                        unpack_budget,
+                    );
+                }
+            }
+            Err(reason) => {
+                // It may have been unpacked up to the limit before it failed.
+                *unpack_budget = unpack_budget.saturating_sub(MAX_PLAIN_TEXT_BYTES);
+                warnings.push(format!(
+                    "'{filename}' could not be read for marking inspection: {reason}"
+                ));
+            }
+        }
         if let Ok(info_ref) = doc.trailer.get(b"Info") {
             let dict_opt = match info_ref {
                 lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
@@ -1230,6 +1340,12 @@ fn extract_zip_or_office_container(
         ));
     }
 
+    push_name(
+        "zip:comment",
+        &String::from_utf8_lossy(archive.comment()),
+        segments,
+    );
+
     // Detect OOXML vs ODF vs generic ZIP from actual container structure (not extension alone!)
     let mut has_content_types = false;
     let mut has_odf_mimetype = false;
@@ -1299,6 +1415,8 @@ fn extract_zip_or_office_container(
                     || lower == "docprops/custom.xml"
                     || lower == "docprops/app.xml"
                     || lower == "docmetadata/labelinfo.xml"
+                    // It has the text that is put around numbers.
+                    || lower == "xl/styles.xml"
                     || (["word/", "xl/", "ppt/"]
                         .iter()
                         .any(|d| lower.starts_with(d))
@@ -1330,10 +1448,13 @@ fn extract_zip_or_office_container(
                 }
                 if lower.ends_with(".bin") {
                     // Binary workbooks and settings keep their text as UTF-16.
-                    segments.push(ExtractedSegment {
-                        source: name.clone(),
-                        text: wide_runs(&buf),
-                    });
+                    let text = wide_runs(&buf);
+                    for text in [excel_page_headers(&text), text] {
+                        segments.push(ExtractedSegment {
+                            source: name.clone(),
+                            text,
+                        });
+                    }
                 }
                 if let Some(picture) = picture_text::read_picture(&buf, &name) {
                     push_picture_text(&format!("picture:{name}"), picture, segments, warnings);
@@ -1366,6 +1487,11 @@ fn extract_zip_or_office_container(
             }
             let mut text_out = String::new();
             extract_xml_mip_and_text(&name, &xml, &mut text_out, mip_props);
+            if lower.starts_with("xl/") {
+                let headers = excel_page_headers(&text_out);
+                text_out.push('\n');
+                text_out.push_str(&headers);
+            }
             if !text_out.trim().is_empty() {
                 segments.push(ExtractedSegment {
                     source: name,
@@ -1588,11 +1714,37 @@ fn extract_xml_mip_and_text(
     // The same text with every element on its own line. A heading or property that is not in the
     // list of line elements below would otherwise run into whatever follows it.
     let mut apart = String::new();
+    // Text that is not between two tags: watermarks, descriptions of pictures, and names of sheets.
+    let mut attributes = String::new();
+    // Whether the text that follows is shown in capitals, however it was typed.
+    let mut in_capitals = false;
     let from = text_out.len();
     loop {
         let read = text_out.len();
         let event = reader.read_event();
         let ends_element = matches!(event, Ok(Event::End(_)));
+        if let Ok(Event::Start(e) | Event::Empty(e)) = &event {
+            let element = e.local_name();
+            let element: &str = element.as_ref();
+            if matches!(element, "r" | "p") {
+                in_capitals = false;
+            }
+            let mut is_off = false;
+            for attr in e.attributes().flatten() {
+                let name = attr.key.local_name();
+                let name: &str = name.as_ref();
+                let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::default()) else {
+                    continue;
+                };
+                is_off |= name == "val" && matches!(value.as_ref(), "0" | "false" | "off");
+                in_capitals |= element == "rPr" && name == "cap" && value != "none";
+                if is_shown_attribute(element, name) {
+                    attributes.push('\n');
+                    attributes.push_str(&value);
+                }
+            }
+            in_capitals |= matches!(element, "caps" | "smallCaps") && !is_off;
+        }
         match event {
             Ok(Event::Start(e)) => {
                 cur_tag = e.name().as_ref().to_string();
@@ -1632,7 +1784,11 @@ fn extract_xml_mip_and_text(
                 }
                 // Join text nodes within a paragraph WITHOUT injecting extra spaces so split runs
                 // like `<w:t>PRO</w:t><w:t>TECTED</w:t>` reconstruct to `PROTECTED`!
-                text_out.push_str(&t);
+                if in_capitals {
+                    text_out.push_str(&t.to_uppercase());
+                } else {
+                    text_out.push_str(&t);
+                }
             }
             Ok(Event::GeneralRef(e)) => {
                 if let Some(resolved) =
@@ -1689,6 +1845,7 @@ fn extract_xml_mip_and_text(
         text_out.push('\n');
         text_out.push_str(&apart);
     }
+    text_out.push_str(&attributes);
 }
 
 fn parse_mip_labels(
