@@ -2,7 +2,7 @@
 
 Gantry is open source under the Apache-2.0 licence: <https://github.com/yumaitau/gantry>.
 
-This document explains how Gantry analyses a file and arrives at a score and a verdict. It is written so that an analyst can explain any result without reading the source. Every ID, score and threshold below was taken from the code on `origin/main` (commit `50c2488`). Where the code's behaviour is unclear or looks unintended, this document says so rather than guessing.
+This document explains how Gantry analyses a file and arrives at a score and a verdict. It is written so that an analyst can explain any result without reading the source. The IDs, scores and thresholds below were taken from the code at commit `50c2488`, and updated where later changes are listed in `CHANGELOG.md`. Where the code's behaviour is unclear or looks unintended, this document says so rather than guessing.
 
 
 ## Contents
@@ -459,7 +459,7 @@ Security tools, training material and documentation that quote these strings (fo
 
 ### 7.2 Which signatures run
 
-- Only signatures with status `DEPLOYED` and type `yara` (or empty type) are loaded. **`NOISY` and `DISABLED` both remove a rule from scanning** on `origin/main`; `NOISY` does not mean "run but score 0".
+- Only signatures with status `DEPLOYED` and type `yara` (or empty type) are loaded. **`NOISY` and `DISABLED` both remove a rule from scanning**; `NOISY` does not mean "run but score 0".
 - Signatures whose classification the submission or submitter cannot see are not run for that submission.
 - A signature whose source fails to parse is skipped entirely (all rules in it), with a warning in the server log. A rule whose condition fails to tokenise or evaluate is skipped at scan time, also with a warning. Neither shows up in the result.
 - The compiled rule set is cached by a fingerprint of the deployed signatures, so edits and status changes apply to the next scan without a restart.
@@ -577,7 +577,7 @@ Custom rules have their own action, are limited to 64 per policy and 4096-byte p
 
 ### 8.4 Which policy the pipeline uses
 
-The `ProactiveDlp` service resolves its policy from its `policy_mode` parameter (`default`, `strict` or `redact`; any other value means `default`). The declared default is `default`. Per-submission overrides of `policy_mode` are not accepted; an administrator can change it through the service's `config` or `submission_params`. The pipeline service never reads an inline policy object, so **custom DLP rules and named stored DLP policies do not apply to pipeline scoring** on `origin/main`. Named policies are used by the gatekeeper, ingest and transfer routes.
+The `ProactiveDlp` service resolves its policy from its `policy_mode` parameter (`default`, `strict` or `redact`; any other value means `default`). The declared default is `default`. Per-submission overrides of `policy_mode` are not accepted; an administrator can change it through the service's `config` or `submission_params`. The pipeline service never reads an inline policy object, so **custom DLP rules and named stored DLP policies do not apply to pipeline scoring**. Named policies are used by the gatekeeper, ingest and transfer routes.
 
 ---
 
@@ -624,7 +624,7 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 1009 | `PDF-IMAGE` | pdf.embedded_images | medium | Embedded PDF image XObject | None; CDR-2 if it was blocked |
 | 1010 | `PDF-PRUNE` | pdf.structure | low | Unreachable PDF objects or incremental updates stripped during rebuild | None; CDR-2 if it was blocked |
 | 1011 | `PDF-ENCRYPTED` | pdf.structure | high | Encrypted or password-protected PDF blocked | CDR-1 |
-| 1012 | `PDF-REPAIR` | pdf.structure | medium | Malformed PDF repaired via structural fallback | CDR-2; this code is never emitted on `origin/main` |
+| 1012 | `PDF-REPAIR` | pdf.structure | medium | Malformed PDF repaired via structural fallback | CDR-2; this code is never emitted |
 | 1013 | `PDF-LIMIT` | pdf.value_outside_reasonable_limits | medium | PDF structural value outside reasonable limits | CDR-1 (fallback) |
 | 2001 | `OOXML-VBA` | ooxml.macros | high | OOXML VBA macro project or Excel 4.0 XLM macro | CDR-1 |
 | 2002 | `OOXML-ACTIVEX` | ooxml.activex | high | OOXML ActiveX control part or XML reference | CDR-1 |
@@ -670,7 +670,7 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 6010 | `ODF-META` | odf.metadata | low | OpenDocument metadata (meta.xml) scrubbed | None; CDR-2 if it was blocked |
 | 6011 | `ODF-IMAGE` | odf.embedded_images | medium | OpenDocument embedded image pixel-re-encoded | CDR-1 (fallback) |
 | 6012 | `ODF-MALFORMED` | odf.structure | high | Malformed OpenDocument archive or Zip Slip path rejected | CDR-1 (fallback) |
-| 6013 | `CDR-WATERMARK` | cdr.watermark | low | Sanitization provenance watermark applied to reconstructed artifact | CDR-1 (fallback); this code is never emitted on `origin/main` |
+| 6013 | `CDR-WATERMARK` | cdr.watermark | low | Sanitization provenance watermark applied to reconstructed artifact | CDR-1 (fallback); this code is never emitted |
 | 9001 | `SYS-TOOLARGE` | sys.limits | high | Input file exceeds maximum permitted byte size | CDR-1 (fallback) |
 | 9002 | `SYS-ZEROBYTES` | sys.limits | medium | Input file is zero bytes | CDR-1 (fallback) |
 | 9003 | `SYS-STREAMBOMB` | sys.limits | high | Decompression stream bomb or expansion ratio limit exceeded | CDR-1 (fallback) |
@@ -799,7 +799,7 @@ Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) 
 | `PDF-DEPTH` | 1013 | CDR-1 (fallback) |
 | `PDF-EXTSTREAM` | 1004 | CDR-1 (fallback) |
 | `PDF-HEADER` | 1010 | CDR-1 (fallback) |
-| `PDF-HEXNAME` | none; listed in the scoring map but never emitted on `origin/main` | CDR-3 |
+| `PDF-HEXNAME` | none; listed in the scoring map but never emitted | CDR-3 |
 | `PDF-LAUNCH` | 1002 | CDR-1 |
 | `PDF-MALFORMED` | 1012 | CDR-1 (fallback) |
 | `PDF-OPENACTION` | 1002 | CDR-1 |
@@ -967,7 +967,7 @@ A releasability caveat that was not declared holds the file. So does a codeword,
 6. **Check for errors.** Timeouts and depth or file limits mean part of the file tree was not analysed. Errors do not change the score but explain gaps.
 7. **Check fail-closed sections** (`CLAMAV-2`, `ICAPAV-3`, `MDCORE-3`, `MDE-2`). They indicate an outage, not malware.
 
-### 13.2 Common false-positive sources on `origin/main`
+### 13.2 Common false-positive sources
 
 | Symptom | Likely cause | Evidence to look for |
 | --- | --- | --- |
@@ -1004,18 +1004,18 @@ For true positives this stacking is harmless (the file is malicious either way).
 | Goal | Method | Scope and cost |
 | --- | --- | --- |
 | Trust one specific file | Add its SHA-256 (or SHA-1/MD5) to the safelist. `SB-2` -1000 and the file is dropped. | That exact file only. Use an expiry where possible. A badlist match on the same file wins. |
-| Silence one built-in YARA rule | `PUT /api/v4/signature/change_status/{id}/NOISY` or `DISABLED` (admin). | All files. `NOISY` and `DISABLED` both stop the rule running on `origin/main`. |
+| Silence one built-in YARA rule | `PUT /api/v4/signature/change_status/{id}/NOISY` or `DISABLED` (admin). | All files. `NOISY` and `DISABLED` both stop the rule running. |
 | Make a YARA rule stricter or score lower | Edit the signature (`PUT /api/v4/signature/{id}`): tighten the condition or lower `meta.score`. | All files. Built-in rules are not overwritten at restart once edited. |
 | Zero a heuristic everywhere for a given cause | Add a `signature` safelist entry for each signature key (section 6.1), for example `high_entropy`, `gantry_builtin.Suspicious_PDF_JavaScript`, `DLP-AU-TFN`, `PDF-META`. | Global, for every heuristic that records that key. Weigh the detection you lose. |
 | Ignore a known-good IOC | Add a `tag` safelist entry (for example `network.static.domain` = `schemas.openxmlformats.org`). | Moves the tag to safelisted. Only zeroes a heuristic when every tag in its section is safelisted. |
 | Stop a service scoring a file type | `PUT /api/v4/service/{name}` with a new `rejects` regex (for example add `\|document/pdf` to `Characterize`), or disable the service. | All submissions. The service also stops producing its informational sections for that type. |
 | Skip a service for one submission | Submit with `services.excluded` (or `selected`). | That submission only. |
-| Change DLP sensitivity | Set `ProactiveDlp` `policy_mode` through the service's `config` or `submission_params` (`default` does not report e-mail or phone). | All submissions. Custom rules cannot be applied to pipeline scoring on `origin/main`. |
+| Change DLP sensitivity | Set `ProactiveDlp` `policy_mode` through the service's `config` or `submission_params` (`default` does not report e-mail or phone). | All submissions. Custom rules cannot be applied to pipeline scoring. |
 | Change what raises an alert | `GANTRY_ALERT_THRESHOLD` (default 500). For gatekeeper flows, the profile's `max_threat_score`. | Alerting and gating only. Verdict bands are fixed. |
 | Avoid outage-driven verdicts | Leave fail-closed off for AV connectors unless you want outages to block files. | All files scanned by that connector. |
 | Re-score after a tuning change | Resubmit. List changes already invalidate the cache. Use `ignore_cache` for changes the cache key does not cover. | That submission. |
 
-What you **cannot** do through the API on `origin/main`:
+What you **cannot** do through the API:
 
 - **Change a built-in heuristic's score.** Heuristic routes are read-only (`GET /api/v4/heuristic`, `GET /api/v4/heuristic/{id}`). Services emit hard-coded scores. The only stored values the dispatcher applies are the definition's `max_score` cap and whether its score is negative; there is no supported way to edit them.
 - **Use `signature_score_map`.** It is stored on heuristic definitions but the dispatcher never reads it.
@@ -1025,7 +1025,7 @@ What you **cannot** do through the API on `origin/main`:
 
 ## 14. Source map
 
-| Topic | File (on `origin/main`) |
+| Topic | File |
 | --- | --- |
 | Service list and order | `crates/gantry-services/src/lib.rs` (`builtin_services`, line 87) |
 | SDK, heuristic and section builders | `crates/gantry-services/src/sdk.rs` |

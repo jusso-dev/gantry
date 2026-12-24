@@ -297,7 +297,7 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 ### `--api-rate-limit-rpm` / `GANTRY_API_RATE_LIMIT_RPM`
 
 - Applies to `/api/*` (except `/api/v4/ws/*`), `/metrics` and `/readyz`.
-- The key is **the TCP peer IP address only**. Credentials and `X-Forwarded-For` are not used. Behind a reverse proxy, every client shares the proxy's IP and one budget. The flag help text ("per-principal") and `docs/ADMIN_GUIDE.md` ("session, API key, or IP") describe this differently from the code.
+- Requests are counted for each client address, whoever is signed in. Behind a reverse proxy that is the proxy's address, so every client shares one budget, unless [`GANTRY_TRUSTED_PROXIES`](#--trusted-proxies--gantry_trusted_proxies) names the proxy.
 - Fixed 60-second window. Over-limit requests get HTTP 429 with `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`, `X-RateLimit-Reset` and `Retry-After`. Allowed requests also carry the rate-limit headers.
 - `/healthz` is not rate limited. `/readyz` is, which matters if a load balancer probes it often.
 - Example: `GANTRY_API_RATE_LIMIT_RPM=0` (disable, for example behind a proxy that already rate limits)
