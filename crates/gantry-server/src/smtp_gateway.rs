@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
@@ -47,6 +48,10 @@ const MAX_SMTP_MESSAGE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_SMTP_COMMAND_BYTES: usize = 4096;
 const MAX_SMTP_RECIPIENTS: usize = 100;
 const SMTP_IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the mail server may take over a finished message. RFC 5321 (4.5.3.2.6) asks for ten
+/// minutes, because giving up on a server that then accepts it means the message is sent again. The
+/// sender is waiting for Gantry in the same way, so some of that is left for scanning.
+const UPSTREAM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(7 * 60);
 
 /// Runtime configuration for the native SMTP email gateway relay.
 #[derive(Debug, Clone)]
@@ -245,6 +250,7 @@ async fn handle_smtp_session(
 
     let mut mail_from: Option<String> = None;
     let mut rcpt_to: Vec<String> = Vec::new();
+    let mut asking: Option<Upstream> = None;
 
     loop {
         let raw_line = read_line_bounded(&mut reader, MAX_SMTP_COMMAND_BYTES).await?;
@@ -273,25 +279,45 @@ async fn handle_smtp_session(
         } else if upper.starts_with("MAIL FROM:") {
             mail_from = Some(extract_envelope_addr(&trimmed[10..]));
             rcpt_to.clear();
+            stop_asking(&mut asking).await;
             w.write_all(b"250 2.1.0 Sender OK\r\n").await?;
         } else if upper.starts_with("RCPT TO:") {
-            if rcpt_to.len() >= MAX_SMTP_RECIPIENTS {
-                w.write_all(b"452 4.5.3 Too many recipients\r\n").await?;
-            } else {
-                let addr = extract_envelope_addr(&trimmed[8..]);
-                if recipient_allowed(&config, &addr) {
-                    rcpt_to.push(addr);
-                    w.write_all(b"250 2.1.5 Recipient OK\r\n").await?;
-                } else {
-                    w.write_all(
-                        b"550 5.7.1 Relaying to this recipient domain is not permitted\r\n",
-                    )
-                    .await?;
+            let addr = extract_envelope_addr(&trimmed[8..]);
+            let reply: &[u8] = if rcpt_to.len() >= MAX_SMTP_RECIPIENTS {
+                b"452 4.5.3 Too many recipients\r\n"
+            } else if !recipient_allowed(&config, &addr) {
+                b"550 5.7.1 Relaying to this recipient domain is not permitted\r\n"
+            } else if let Some(sender) = &mail_from {
+                let answer = match &config.upstream {
+                    Some(upstream) => {
+                        ask_about_recipient(&mut asking, upstream, sender, &addr).await
+                    }
+                    // Refused when the message arrives, with the reason.
+                    None => Ok(()),
+                };
+                match answer {
+                    Ok(()) => {
+                        rcpt_to.push(addr);
+                        b"250 2.1.5 Recipient OK\r\n"
+                    }
+                    Err(err) => match err.downcast_ref::<UpstreamRejected>() {
+                        Some(refusal) if (500..600).contains(&refusal.code) => {
+                            b"550 5.1.1 The mail server does not accept mail for this recipient\r\n"
+                        }
+                        _ => {
+                            warn!(error = %err, "could not check a recipient with the mail server");
+                            b"451 4.4.1 The mail server cannot take mail for this recipient now\r\n"
+                        }
+                    },
                 }
-            }
+            } else {
+                b"503 5.5.1 Need MAIL command first\r\n"
+            };
+            w.write_all(reply).await?;
         } else if upper == "RSET" {
             mail_from = None;
             rcpt_to.clear();
+            stop_asking(&mut asking).await;
             w.write_all(b"250 2.0.0 Reset OK\r\n").await?;
         } else if upper == "NOOP" {
             w.write_all(b"250 2.0.0 OK\r\n").await?;
@@ -312,6 +338,7 @@ async fn handle_smtp_session(
                 w.flush().await?;
                 continue;
             }
+            stop_asking(&mut asking).await;
             w.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
                 .await?;
             w.flush().await?;
@@ -927,115 +954,160 @@ async fn quarantine_smtp_message(
     Ok(qid)
 }
 
-async fn read_smtp_reply<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<(u16, String)> {
-    let mut full = String::new();
-    let mut code = 0u16;
-    loop {
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut line))
-            .await
-            .context("upstream SMTP reply timeout")??;
-        if n == 0 {
-            bail!("Upstream SMTP server closed connection unexpectedly");
-        }
-        full.push_str(&line);
-        if line.len() >= 3 {
-            code = line
-                .get(..3)
-                .and_then(|c| c.parse::<u16>().ok())
-                .unwrap_or(0);
-        }
-        if line.len() < 4 || line.as_bytes()[3] != b'-' {
-            break;
-        }
-    }
-    Ok((code, full))
+/// A conversation with the mail server behind Gantry.
+struct Upstream {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
 }
 
-/// Forward a clean/rebuilt message to an upstream SMTP smart host (Exchange/Postfix) with RFC 5321
-/// CRLF dot-stuffing.
-async fn forward_smtp_message(
-    upstream: &str,
-    sender: &str,
-    recipients: &[String],
-    message_bytes: &[u8],
-) -> Result<()> {
-    let stream = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(upstream))
-        .await
-        .context("upstream SMTP connect timeout")?
-        .with_context(|| format!("failed connecting to upstream SMTP '{upstream}'"))?;
-    let (r, mut w) = stream.into_split();
-    let mut reader = BufReader::new(r);
-
-    let (code, _) = read_smtp_reply(&mut reader).await?;
-    if code != 220 {
-        bail!("Upstream SMTP greeting rejected ({code})");
-    }
-    w.write_all(b"EHLO gantry.local\r\n").await?;
-    w.flush().await?;
-    let (code, _) = read_smtp_reply(&mut reader).await?;
-    if code != 250 {
-        bail!("Upstream SMTP EHLO rejected ({code})");
-    }
-
-    w.write_all(format!("MAIL FROM:<{sender}>\r\n").as_bytes())
-        .await?;
-    w.flush().await?;
-    let (code, _) = read_smtp_reply(&mut reader).await?;
-    if code != 250 {
-        bail!(UpstreamRejected {
-            stage: "MAIL FROM",
-            code
-        });
-    }
-
-    for rcpt in recipients {
-        w.write_all(format!("RCPT TO:<{rcpt}>\r\n").as_bytes())
+impl Upstream {
+    async fn connect(address: &str) -> Result<Self> {
+        let stream = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(address))
+            .await
+            .context("upstream SMTP connect timeout")?
+            .with_context(|| format!("failed connecting to upstream SMTP '{address}'"))?;
+        let (reader, writer) = stream.into_split();
+        let mut upstream = Self {
+            reader: BufReader::new(reader),
+            writer,
+        };
+        let code = upstream.reply(SMTP_IO_TIMEOUT).await?;
+        if code != 220 {
+            bail!("Upstream SMTP greeting rejected ({code})");
+        }
+        upstream
+            .command("EHLO", "EHLO gantry.local", &[250])
             .await?;
-        w.flush().await?;
-        let (code, _) = read_smtp_reply(&mut reader).await?;
-        if code != 250 && code != 251 {
+        Ok(upstream)
+    }
+
+    /// Read a whole reply and return its code.
+    async fn reply(&mut self, wait: Duration) -> Result<u16> {
+        loop {
+            let mut line = String::new();
+            let read = tokio::time::timeout(wait, self.reader.read_line(&mut line))
+                .await
+                .context("upstream SMTP reply timeout")??;
+            if read == 0 {
+                bail!("Upstream SMTP server closed connection unexpectedly");
+            }
+            // Every line but the last has a hyphen after the code.
+            if line.as_bytes().get(3) != Some(&b'-') {
+                return Ok(line.get(..3).and_then(|c| c.parse().ok()).unwrap_or(0));
+            }
+        }
+    }
+
+    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        // In pieces, so that a large message has as long as it needs while it is getting through.
+        for piece in bytes.chunks(64 * 1024) {
+            tokio::time::timeout(SMTP_IO_TIMEOUT, self.writer.write_all(piece))
+                .await
+                .context("upstream SMTP server stopped reading")??;
+        }
+        Ok(self.writer.flush().await?)
+    }
+
+    async fn command(&mut self, stage: &'static str, line: &str, accepted: &[u16]) -> Result<()> {
+        self.write(format!("{line}\r\n").as_bytes()).await?;
+        let code = self.reply(SMTP_IO_TIMEOUT).await?;
+        if !accepted.contains(&code) {
+            bail!(UpstreamRejected { stage, code });
+        }
+        Ok(())
+    }
+
+    async fn sender(&mut self, address: &str) -> Result<()> {
+        let line = format!("MAIL FROM:<{address}>");
+        self.command("MAIL FROM", &line, &[250]).await
+    }
+
+    async fn recipient(&mut self, address: &str) -> Result<()> {
+        let line = format!("RCPT TO:<{address}>");
+        self.command("RCPT TO", &line, &[250, 251]).await
+    }
+
+    /// Send the message itself, with RFC 5321 dot-stuffing, on bytes so 8-bit content is passed on
+    /// unchanged.
+    async fn message(&mut self, message: &[u8]) -> Result<()> {
+        self.command("DATA", "DATA", &[354]).await?;
+        let content = message.strip_suffix(b"\n").unwrap_or(message);
+        let mut stuffed = Vec::with_capacity(message.len() + 64);
+        for line in content.split(|&b| b == b'\n') {
+            if line.starts_with(b".") {
+                stuffed.push(b'.');
+            }
+            stuffed.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
+            stuffed.extend_from_slice(b"\r\n");
+        }
+        stuffed.extend_from_slice(b".\r\n");
+        self.write(&stuffed).await?;
+        let code = self.reply(UPSTREAM_ACCEPT_TIMEOUT).await?;
+        if code != 250 {
             bail!(UpstreamRejected {
-                stage: "RCPT TO",
+                stage: "message body",
                 code
             });
         }
+        Ok(())
     }
 
-    w.write_all(b"DATA\r\n").await?;
-    w.flush().await?;
-    let (code, _) = read_smtp_reply(&mut reader).await?;
-    if code != 354 {
-        bail!(UpstreamRejected {
-            stage: "DATA",
-            code
-        });
+    async fn quit(mut self) {
+        let _ = self.write(b"QUIT\r\n").await;
     }
+}
 
-    // RFC 5321 dot-stuffing, on bytes so 8-bit content is passed on unchanged.
-    let content = message_bytes.strip_suffix(b"\n").unwrap_or(message_bytes);
-    let mut stuffed = Vec::with_capacity(message_bytes.len() + 64);
-    for line in content.split(|&b| b == b'\n') {
-        if line.starts_with(b".") {
-            stuffed.push(b'.');
-        }
-        stuffed.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
-        stuffed.extend_from_slice(b"\r\n");
+/// Forward a clean or rebuilt message to the mail server behind Gantry (Exchange or Postfix, say).
+async fn forward_smtp_message(
+    address: &str,
+    sender: &str,
+    recipients: &[String],
+    message: &[u8],
+) -> Result<()> {
+    let mut upstream = Upstream::connect(address).await?;
+    upstream.sender(sender).await?;
+    for recipient in recipients {
+        upstream.recipient(recipient).await?;
     }
-    stuffed.extend_from_slice(b".\r\n");
-    w.write_all(&stuffed).await?;
-    w.flush().await?;
-
-    let (code, _) = read_smtp_reply(&mut reader).await?;
-    if code != 250 {
-        bail!(UpstreamRejected {
-            stage: "message body",
-            code
-        });
-    }
-    let _ = w.write_all(b"QUIT\r\n").await;
-    let _ = w.flush().await;
+    upstream.message(message).await?;
+    upstream.quit().await;
     Ok(())
+}
+
+/// Ask the mail server whether it takes mail for `recipient`, keeping the conversation open in
+/// `asking` for the next one.
+///
+/// A message can only be answered as a whole. If a recipient were refused after the others had been
+/// accepted, nobody would get it, so the sender has to hear about each one when naming them.
+async fn ask_about_recipient(
+    asking: &mut Option<Upstream>,
+    address: &str,
+    sender: &str,
+    recipient: &str,
+) -> Result<()> {
+    let mut upstream = match asking.take() {
+        Some(upstream) => upstream,
+        None => {
+            let mut upstream = Upstream::connect(address).await?;
+            upstream.sender(sender).await?;
+            upstream
+        }
+    };
+    let answer = upstream.recipient(recipient).await;
+    let still_talking = match &answer {
+        Ok(()) => true,
+        Err(err) => err.is::<UpstreamRejected>(),
+    };
+    if still_talking {
+        *asking = Some(upstream);
+    }
+    answer
+}
+
+async fn stop_asking(asking: &mut Option<Upstream>) {
+    if let Some(upstream) = asking.take() {
+        upstream.quit().await;
+    }
 }
 
 #[cfg(test)]
@@ -1046,6 +1118,18 @@ mod tests {
     use gantry_markings::{au_pspf_ism_config, ClassificationEngine};
     use gantry_services::{extract_mime_parts, ClamAvService, MimePart, MimePartKind};
     use tokio::sync::Mutex;
+
+    async fn read_smtp_reply<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<(u16, String)> {
+        let mut full = String::new();
+        loop {
+            let start = full.len();
+            anyhow::ensure!(reader.read_line(&mut full).await? > 0, "closed");
+            let line = &full[start..];
+            if line.as_bytes().get(3) != Some(&b'-') {
+                return Ok((line[..3].parse()?, full));
+            }
+        }
+    }
 
     async fn start_mock_upstream_exchange() -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1069,7 +1153,11 @@ mod tests {
                             break;
                         }
                         let up = line.trim().to_ascii_uppercase();
-                        if up.starts_with("EHLO")
+                        if up.starts_with("RCPT TO:<GONE@") {
+                            let _ = w
+                                .write_all(b"550-5.1.1 No such\r\n550 5.1.1 user\r\n")
+                                .await;
+                        } else if up.starts_with("EHLO")
                             || up.starts_with("HELO")
                             || up.starts_with("MAIL FROM")
                             || up.starts_with("RCPT TO")
@@ -1286,6 +1374,54 @@ mod tests {
         let reply = send_raw_smtp(&addr, "a@x.test", "b@agency.test", &smuggled).await;
         assert!(reply.starts_with("550 5.5.2"), "{reply}");
         assert!(delivered.lock().await.is_empty());
+    }
+
+    async fn converse(addr: &str, steps: &[(&str, u16)]) {
+        let (r, mut w) = TcpStream::connect(addr).await.unwrap().into_split();
+        let mut reader = BufReader::new(r);
+        read_smtp_reply(&mut reader).await.unwrap();
+        for (command, expected) in steps {
+            w.write_all(format!("{command}\r\n").as_bytes())
+                .await
+                .unwrap();
+            let (code, reply) = read_smtp_reply(&mut reader).await.unwrap();
+            assert_eq!(code, *expected, "{command}: {reply}");
+        }
+    }
+
+    /// One person who has left must not cost everybody else the message.
+    #[tokio::test]
+    async fn a_refused_recipient_does_not_stop_the_others_from_getting_the_message() {
+        let (upstream, delivered) = start_mock_upstream_exchange().await;
+        let (addr, _dir) = gateway(Some(upstream), &[]).await;
+        let message = format!("{HEAD}\r\nhello\r\n.");
+        converse(
+            &addr,
+            &[
+                ("EHLO test", 250),
+                ("RCPT TO:<early@agency.test>", 503),
+                ("MAIL FROM:<a@x.test>", 250),
+                ("RCPT TO:<gone@agency.test>", 550),
+                ("RCPT TO:<jo@agency.test>", 250),
+                ("RCPT TO:<gone@agency.test>", 550),
+                ("RCPT TO:<sam@agency.test>", 250),
+                ("DATA", 354),
+                (&message, 250),
+            ],
+        )
+        .await;
+        assert_eq!(delivered.lock().await.len(), 1);
+
+        // A mail server that is down is a reason to try later, not to give up.
+        let (addr, _dir) = gateway(Some("127.0.0.1:1".to_string()), &[]).await;
+        converse(
+            &addr,
+            &[
+                ("MAIL FROM:<a@x.test>", 250),
+                ("RCPT TO:<jo@agency.test>", 451),
+            ],
+        )
+        .await;
     }
 
     fn test_engine(dir: &std::path::Path) -> GantryEngine {
