@@ -1021,7 +1021,7 @@ export const PAGES: DocPage[] = [
         id: 'sinks',
         heading: 'SIEM / Sentinel output sinks',
         paragraphs: [
-          'Description: "Forward verdicts and alerts to Sentinel, Syslog, Elastic, or webhooks." Administrators see Add sink; others see `Read-only · Admin required to manage sinks`. There is no sort, filter or paging, and no edit or enable/disable control: to change a sink, delete it and add it again.',
+          'Description: "Forward verdicts, alerts, and, if chosen, the audit log to Sentinel, Syslog, Elastic, or webhooks." Administrators see Add sink; others see `Read-only · Admin required to manage sinks`. There is no sort, filter or paging, and no edit or enable/disable control: to change a sink, delete it and add it again.',
           'Sinks created from environment variables appear with IDs such as `env-cef-syslog`, `env-sentinel-webhook`, `env-elastic-ecs`, `env-generic-webhook`, `env-splunk-hec` and `env-mde-indicators`.',
           'Empty state: "No SIEM output sinks configured yet. Click Add sink above or configure via `GANTRY_SYSLOG_ADDR`, `GANTRY_SENTINEL_WEBHOOK_URL`, `GANTRY_ELASTIC_URL`, or `GANTRY_WEBHOOK_URL`."',
         ],
@@ -1046,7 +1046,7 @@ export const PAGES: DocPage[] = [
                 'Display target from the server (for syslog `udp://host:port`; Elastic URL with ` (index=…)`). Secrets are redacted. Full value in the tooltip.',
               ],
             },
-            { cells: ['Min score', '`≥ {min_score}`, and `+ audit log` if the sink gets that too'] },
+            { cells: ['Sends', '`Scans ≥ {min_score}`, and `Audit log` if the sink gets that too'] },
             {
               cells: [
                 'Sent / errors',
@@ -1082,7 +1082,7 @@ export const PAGES: DocPage[] = [
         id: 'audit-log',
         heading: 'Security audit log (administrators and auditors)',
         paragraphs: [
-          'The header shows `({total})`, an action filter field (placeholder `Filter action (e.g. auth.login)`) and a Refresh button. The table shows the 50 most recent matching entries, newest first. There is no paging, even when the total is over 50.',
+          'The header shows `({total})`, or `Newest 50 of {total}` when there are more, an action filter field (placeholder `Filter action (e.g. auth.login)`) and a Refresh button. The table shows the 50 most recent matching entries, newest first. There is no paging, even when the total is over 50.',
         ],
         table: {
           headers: ['Column', 'Content'],

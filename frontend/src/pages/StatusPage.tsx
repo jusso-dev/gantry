@@ -13,7 +13,7 @@ import {
   Shield,
   Trash2,
 } from 'lucide-react';
-import { systemApi } from '../api/client';
+import { ApiError, systemApi } from '../api/client';
 import type {
   AddSinkPayload,
   AuditLogEntry,
@@ -141,7 +141,9 @@ export function StatusPage() {
   const [auditTotal, setAuditTotal] = useState(0);
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditActionFilter, setAuditActionFilter] = useState('');
+  const [auditFilter, setAuditFilter] = useState('');
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditRefused, setAuditRefused] = useState(false);
 
   // SIEM Sinks state
   const [sinks, setSinks] = useState<SinkStatus[]>([]);
@@ -247,27 +249,29 @@ export function StatusPage() {
     [isAdmin, toast, loadAvHealth, loadMde]
   );
 
-  const loadAudit = useCallback(
-    async (actionOverride?: string) => {
-      if (!canReadAudit) return;
-      setAuditLoading(true);
-      setAuditError(null);
-      const filterVal = (actionOverride ?? auditActionFilter).trim();
-      try {
-        const res = await systemApi.audit({
-          limit: 50,
-          action: filterVal || undefined,
-        });
-        setAuditItems(Array.isArray(res?.items) ? res.items : []);
-        setAuditTotal(typeof res?.total === 'number' ? res.total : res?.items?.length ?? 0);
-      } catch (err) {
-        setAuditError(err instanceof Error ? err.message : 'Unable to load security audit log');
-      } finally {
-        setAuditLoading(false);
-      }
-    },
-    [canReadAudit, auditActionFilter]
-  );
+  const loadAudit = useCallback(async () => {
+    if (!canReadAudit) return;
+    setAuditLoading(true);
+    setAuditError(null);
+    try {
+      const res = await systemApi.audit({ limit: 50, action: auditFilter || undefined });
+      setAuditItems(Array.isArray(res?.items) ? res.items : []);
+      setAuditTotal(typeof res?.total === 'number' ? res.total : res?.items?.length ?? 0);
+      setAuditRefused(false);
+    } catch (err) {
+      setAuditRefused(err instanceof ApiError && err.statusCode === 403);
+      setAuditError(err instanceof Error ? err.message : 'Unable to load security audit log');
+    } finally {
+      setAuditLoading(false);
+    }
+  }, [canReadAudit, auditFilter]);
+
+  /** Setting a new filter reloads the page, and an unchanged one does not. */
+  const applyAuditFilter = () => {
+    const typed = auditActionFilter.trim();
+    if (typed === auditFilter) void loadAudit();
+    else setAuditFilter(typed);
+  };
 
   const refreshAll = useCallback(async () => {
     await Promise.all([
@@ -1042,7 +1046,7 @@ export function StatusPage() {
               SIEM / Sentinel output sinks
             </h2>
             <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
-              Forward verdicts and alerts to Sentinel, Syslog, Elastic, or webhooks.
+              Forward verdicts, alerts, and, if chosen, the audit log to Sentinel, Syslog, Elastic, or webhooks.
             </p>
           </div>
           {isAdmin ? (
@@ -1069,7 +1073,7 @@ export function StatusPage() {
                 <th className="px-4 py-2 font-medium">Sink</th>
                 <th className="px-4 py-2 font-medium">Type</th>
                 <th className="px-4 py-2 font-medium">Target</th>
-                <th className="px-4 py-2 font-medium text-right">Min score</th>
+                <th className="px-4 py-2 font-medium text-right">Sends</th>
                 <th className="px-4 py-2 font-medium text-right">Sent / errors</th>
                 <th className="px-4 py-2 font-medium text-right">Actions</th>
               </tr>
@@ -1118,10 +1122,8 @@ export function StatusPage() {
                       {sink.target}
                     </td>
                     <td className="px-4 py-2.5 align-middle text-right tabular-nums text-[var(--color-ink-2)] whitespace-nowrap">
-                      ≥ {sink.min_score}
-                      {sink.audit_events && (
-                        <div className="text-[10px] text-[var(--color-muted)] mt-0.5">+ audit log</div>
-                      )}
+                      Scans ≥ {sink.min_score}
+                      {sink.audit_events && <div>Audit log</div>}
                     </td>
                     <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5 tabular-nums">
@@ -1411,16 +1413,21 @@ export function StatusPage() {
               <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
                 Security audit log
               </h2>
-              <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
-                ({auditTotal.toLocaleString()})
-              </span>
+              {!auditRefused && (
+                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
+                  {auditTotal > auditItems.length
+                    ? `Newest ${auditItems.length} of ${auditTotal.toLocaleString()}`
+                    : `(${auditTotal.toLocaleString()})`}
+                </span>
+              )}
             </div>
 
+            {!auditRefused && (
             <div className="flex flex-wrap items-center gap-2">
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void loadAudit();
+                  applyAuditFilter();
                 }}
                 className="relative"
               >
@@ -1439,7 +1446,7 @@ export function StatusPage() {
               </form>
               <button
                 type="button"
-                onClick={() => void loadAudit()}
+                onClick={applyAuditFilter}
                 disabled={auditLoading}
                 className="g-btn-secondary h-7 px-2.5 text-[11px]"
               >
@@ -1450,9 +1457,18 @@ export function StatusPage() {
                 Refresh
               </button>
             </div>
+            )}
           </div>
 
-          {auditError ? (
+          {auditRefused ? (
+            <div className="p-5 flex items-center gap-2.5 text-xs text-[var(--color-muted)]">
+              <Lock className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+              <span>
+                Reading the audit log needs the highest clearance as well as the auditor role, because
+                entries can name files of any classification.
+              </span>
+            </div>
+          ) : auditError ? (
             <div className="px-4 py-6 text-xs text-[var(--verdict-critical)]">{auditError}</div>
           ) : (
             <div className="overflow-x-auto">
@@ -1501,7 +1517,7 @@ export function StatusPage() {
                   {!auditLoading && auditItems.length === 0 && (
                     <tr>
                       <td colSpan={5} className="px-4 py-8 text-center text-[var(--color-muted)]">
-                        No audit events recorded{auditActionFilter.trim() ? ` matching "${auditActionFilter.trim()}"` : ''}.
+                        No audit events recorded{auditFilter ? ` matching "${auditFilter}"` : ''}.
                       </td>
                     </tr>
                   )}
@@ -1520,7 +1536,7 @@ export function StatusPage() {
           resetAddForm();
         }}
         title="Add SIEM / Telemetry Output Sink"
-        subtitle="Route Gantry alerts & verdicts to external SIEM, Syslog, Elastic, or SOAR destinations"
+        subtitle="Send verdicts, alerts, and, if chosen, the audit log to a SIEM, syslog, Elastic, or SOAR"
         maxWidth="max-w-xl"
         footer={
           <>
@@ -1843,8 +1859,9 @@ export function StatusPage() {
                 <span>Also send the audit log</span>
               </label>
               <p id="sink-audit-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
-                Who signed in, changed a setting, or reviewed a transfer, whatever the minimum score.
-                File names and other details stay in Gantry.
+                Sends every entry, whatever the minimum score, including sign-ins, changes to settings,
+                and transfer reviews. Account names and the addresses that people sign in from are sent.
+                File names are not. To change this later, delete the sink and add it again.
               </p>
             </div>
           )}

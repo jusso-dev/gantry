@@ -2373,7 +2373,7 @@ pub async fn review_quarantine(
             );
             return Err(ApiError::Forbidden(
                 if state.db().has_oidc_identity(&user.username)? {
-                    "Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA), and your identity provider did not say that it asked you for a second factor. Ask an administrator to check the provider's settings."
+                    "Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA), and your identity provider did not say that it asked you for a second factor. Ask an administrator to check the provider's second-factor setting, then sign out and sign in again."
                 } else {
                     "Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA). Turn on two-factor authentication under Transfers → Folders & identity."
                 }

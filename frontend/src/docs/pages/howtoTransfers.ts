@@ -1014,7 +1014,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Status line',
-                '"TOTP enabled" + `Protected`, "Verification pending" + `Not enabled`, or "TOTP not enrolled" + `Not enabled`. With single sign-on: "Handled by your identity provider" + `Used at this sign-in` or `Not confirmed`',
+                '"TOTP enabled" + `Protected`, "Verification pending" + `Not enabled`, or "TOTP not enrolled" + `Not enabled`. With single sign-on: "Handled by your identity provider" + `Accepted at this sign-in` or `Not confirmed at this sign-in`',
                 'Pending comes from `pending: true` in the status response. Also shows `Remaining recovery codes: <n>` and `Enrolled <timestamp>` when known.',
               ],
             },

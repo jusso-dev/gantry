@@ -678,8 +678,11 @@ function mergeQuarantineItems(
   for (const raw of lists) {
     for (const item of extractRawList(raw).map(normalizeQuarantineItem)) byId.set(item.id, item);
   }
-  return [...byId.values()].sort((a, b) =>
-    (b.created_at ?? '').localeCompare(a.created_at ?? '')
+  // What is waiting comes first. Otherwise a page of older transfers would land in the middle.
+  const isDone = (item: TransferQuarantineItem) => Number(item.status !== 'pending_review');
+  return [...byId.values()].sort(
+    (a, b) =>
+      isDone(a) - isDone(b) || (b.created_at ?? '').localeCompare(a.created_at ?? '')
   );
 }
 
@@ -988,9 +991,10 @@ function QuarantineQueueTab({
   loading: boolean;
   selectedId: string | null;
   onSelectId: (id: string | null) => void;
-  onRefresh: () => Promise<void>;
-  /** Missing when there is nothing older. */
-  onLoadOlder?: () => Promise<void>;
+  /** `reviewed` is a transfer whose new state must be shown even if it is an old one. */
+  onRefresh: (reviewed?: unknown) => Promise<void>;
+  /** Missing when there is nothing older. Resolves to how many were added. */
+  onLoadOlder?: () => Promise<number>;
 }) {
   const { user } = useAuth();
   const toast = useToast();
@@ -1001,6 +1005,24 @@ function QuarantineQueueTab({
   const [urgentOverride, setUrgentOverride] = useState(false);
   const [submittingAction, setSubmittingAction] = useState<QuarantineReviewAction | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState<string | null>(null);
+  const [olderNote, setOlderNote] = useState('');
+
+  const handleLoadOlder = async () => {
+    if (!onLoadOlder) return;
+    setLoadingOlder(true);
+    setOlderError(null);
+    try {
+      const added = await onLoadOlder();
+      setOlderNote(`${added} older ${added === 1 ? 'transfer' : 'transfers'} added.`);
+    } catch (err) {
+      const reason = err instanceof Error ? ` (${err.message})` : '';
+      setOlderError(`Could not load older transfers${reason}. Try again.`);
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
 
   const counts = useMemo(() => {
     const map: Record<QuarantineFilter, number> = {
@@ -1086,7 +1108,7 @@ function QuarantineQueueTab({
 
     setSubmittingAction(action);
     try {
-      await apiRequest<unknown>(
+      const reviewed = await apiRequest<unknown>(
         `/api/v4/transfer/quarantine/${encodeURIComponent(selectedItem.id)}/review`,
         {
           method: 'POST',
@@ -1107,7 +1129,7 @@ function QuarantineQueueTab({
       toast.success(`Transfer "${selectedItem.filename}" ${actionLabel}.`);
       setJustification('');
       setUrgentOverride(false);
-      await onRefresh();
+      await onRefresh(reviewed);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to submit quarantine review');
     } finally {
@@ -1218,6 +1240,7 @@ function QuarantineQueueTab({
             </h2>
             <span className="text-[11px] font-mono text-[var(--color-muted)] tabular-nums">
               {filteredItems.length} / {items.length}
+              {onLoadOlder && ' loaded'}
             </span>
           </div>
 
@@ -1229,10 +1252,14 @@ function QuarantineQueueTab({
           ) : filteredItems.length === 0 ? (
             <div className="p-8 text-center space-y-1">
               <p className="text-xs font-medium text-[var(--color-ink)]">
-                No quarantined transfers match this filter.
+                {onLoadOlder
+                  ? 'No match in the transfers loaded so far.'
+                  : 'No quarantined transfers match this filter.'}
               </p>
               <p className="text-[11px] text-[var(--color-muted)]">
-                Held high-to-low releases, encrypted archives, and DLP holds appear here.
+                {onLoadOlder
+                  ? 'Load older transfers to keep looking.'
+                  : 'Held high-to-low releases, encrypted archives, and DLP holds appear here.'}
               </p>
             </div>
           ) : (
@@ -1361,17 +1388,30 @@ function QuarantineQueueTab({
           )}
 
           {onLoadOlder && (
-            <div className="p-3 border-t border-[var(--color-rule)] text-center">
+            <div className="p-3 border-t border-[var(--color-rule)] text-center space-y-1.5">
               <button
                 type="button"
-                onClick={() => void onLoadOlder()}
-                disabled={loading}
+                onClick={() => void handleLoadOlder()}
+                disabled={loading || loadingOlder}
                 className="g-btn-secondary h-8 px-3 text-xs"
               >
-                Load older transfers
+                {loadingOlder && <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />}
+                {loadingOlder ? 'Loading older transfers…' : 'Load older transfers'}
               </button>
+              {olderError ? (
+                <p role="alert" className="text-[11px] text-[var(--verdict-critical)]">
+                  {olderError}
+                </p>
+              ) : (
+                <p className="text-[11px] text-[var(--color-muted)]">
+                  Filters and counts cover the transfers loaded so far.
+                </p>
+              )}
             </div>
           )}
+          <p role="status" className="sr-only">
+            {olderNote}
+          </p>
         </section>
 
         {/* Separation of Duties Review Panel */}
@@ -2862,7 +2902,9 @@ function ExternalSharesTab({
             </div>
           ) : filteredShares.length === 0 ? (
             <div className="p-8 text-center text-xs text-[var(--color-muted)]">
-              No external shares found for this filter.
+              {onLoadMoreShares
+                ? 'No match in the shares loaded so far. Load more to keep looking.'
+                : 'No external shares found for this filter.'}
             </div>
           ) : (
             <div className="divide-y divide-[var(--color-rule)]">
@@ -3061,8 +3103,9 @@ function IdentityAndConnectorsTab({
   const [mfaStatus, setMfaStatus] = useState<MfaStatus | null>(null);
   const [loadingMfa, setLoadingMfa] = useState(false);
   const [enrollingMfa, setEnrollingMfa] = useState(false);
-  // Their account has no Gantry password to confirm, and single sign-on never asks for the code.
-  const ssoHandlesMfa = Boolean(mfaStatus?.single_sign_on && !mfaStatus.enrolled);
+  // Single sign-on never asks for a Gantry code, so having one does not help these people.
+  const ssoHandlesMfa = Boolean(mfaStatus?.single_sign_on);
+  const showsTotp = Boolean(mfaStatus && (!ssoHandlesMfa || mfaStatus.enrolled));
   const [showEnrollForm, setShowEnrollForm] = useState(false);
   const [enrollPassword, setEnrollPassword] = useState('');
   const [disablePassword, setDisablePassword] = useState('');
@@ -3452,55 +3495,72 @@ function IdentityAndConnectorsTab({
         <div className="g-panel-header">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              {ssoHandlesMfa ? 'Two-factor authentication' : 'Two-factor authentication (TOTP)'}
+              {showsTotp && !ssoHandlesMfa
+                ? 'Two-factor authentication (TOTP)'
+                : 'Two-factor authentication'}
             </h2>
             <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
-              {ssoHandlesMfa
-                ? 'A second check of who you are when you sign in.'
-                : 'Authenticator app enrollment and offline recovery codes.'}
+              {showsTotp
+                ? 'Authenticator app enrollment and offline recovery codes.'
+                : 'A second check of who you are when you sign in.'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadMfaStatus()}
-            disabled={loadingMfa}
-            className="g-btn-secondary h-8 px-2.5 text-xs"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${loadingMfa ? 'animate-spin' : ''}`}
-              strokeWidth={1.75}
-            />
-            Refresh
-          </button>
+          {(showsTotp || !mfaStatus) && (
+            <button
+              type="button"
+              onClick={() => void loadMfaStatus()}
+              disabled={loadingMfa}
+              className="g-btn-secondary h-8 px-2.5 text-xs"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loadingMfa ? 'animate-spin' : ''}`}
+                strokeWidth={1.75}
+              />
+              Refresh
+            </button>
+          )}
         </div>
 
-        {ssoHandlesMfa ? (
+        {!mfaStatus && (
+          <p className="p-4 text-xs text-[var(--color-muted)]">
+            {loadingMfa ? 'Checking two-factor status…' : 'Could not load two-factor status.'}
+          </p>
+        )}
+
+        {ssoHandlesMfa && (
           <div className="p-4 space-y-1">
             <div className="flex items-center gap-2.5 flex-wrap">
               <span className="text-xs font-semibold text-[var(--color-ink)]">
                 Handled by your identity provider
               </span>
               <StatusDot
-                label={mfaStatus?.signed_in_with_mfa ? 'Used at this sign-in' : 'Not confirmed'}
+                label={
+                  mfaStatus?.signed_in_with_mfa
+                    ? 'Accepted at this sign-in'
+                    : 'Not confirmed at this sign-in'
+                }
                 dotClass={
                   mfaStatus?.signed_in_with_mfa
                     ? 'bg-[var(--verdict-safe)]'
-                    : 'bg-[var(--verdict-suspicious)]'
+                    : 'bg-[var(--color-rule-strong)]'
                 }
                 textClass={
                   mfaStatus?.signed_in_with_mfa
                     ? 'text-[var(--verdict-safe)]'
-                    : 'text-[var(--verdict-suspicious)]'
+                    : 'text-[var(--color-muted)]'
                 }
               />
             </div>
-            <p className="text-[11px] text-[var(--color-muted)]">
+            <p className="text-[11px] text-[var(--color-muted)] max-w-3xl">
               {mfaStatus?.signed_in_with_mfa
                 ? 'You use single sign-on, so there is nothing to set up here.'
-                : 'You use single sign-on, and your provider did not say that it asked you for a second factor. If reviewing a transfer is refused because of that, ask an administrator to check the provider’s settings.'}
+                : 'You use single sign-on, and your provider did not confirm that it asked for a second factor. This matters only if Gantry refuses to let you review a transfer. If it does, ask an administrator to check the provider’s second-factor setting, then sign out and sign in again.'}
+              {mfaStatus?.enrolled &&
+                ' The code below is asked for only when you sign in with a Gantry password.'}
             </p>
           </div>
-        ) : (
+        )}
+        {showsTotp && (
         <div className="p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1">
@@ -4333,6 +4393,13 @@ function IdentityAndConnectorsTab({
                           New accounts:{' '}
                           {prov.allow_jit_provisioning ? 'created at first sign-in' : 'not created'}
                         </span>
+                        <span className="text-[var(--color-rule-strong)]">·</span>
+                        <span>
+                          Second factor:{' '}
+                          {prov.enforces_mfa
+                            ? 'always asked (set by an administrator)'
+                            : 'only if the token says so'}
+                        </span>
                       </div>
                     </div>
                   ))}
@@ -4557,9 +4624,10 @@ function IdentityAndConnectorsTab({
                     <span>This provider always asks for a second factor</span>
                   </label>
                   <p id="sso-mfa-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
-                    Gantry cannot check this, so tick it only if the provider enforces it for everybody.
-                    It matters when reviewers must use multi-factor authentication. Leave it off if the
-                    provider reports the second factor itself (<code>amr</code>). Entra ID does not.
+                    Tick this only if the provider requires a second factor from everyone. Gantry cannot
+                    check, and will trust every sign-in. Entra ID needs this, as does any provider that
+                    does not put <code>mfa</code> in the token’s <code>amr</code> claim. Used when{' '}
+                    <code>GANTRY_REQUIRE_MFA</code> is on, from each person’s next sign-in.
                   </p>
                 </div>
 
@@ -4632,6 +4700,8 @@ export function TransfersPage() {
   const [loadingQuarantine, setLoadingQuarantine] = useState(false);
   /** Where the next older page starts, or null when everything is shown. */
   const [olderFrom, setOlderFrom] = useState<number | null>(null);
+  /** How many of the newest transfers are shown, whatever their status. */
+  const newestShown = useRef(100);
 
   const [policies, setPolicies] = useState<DirectionalPolicy[]>([]);
   const [loadingPolicies, setLoadingPolicies] = useState(false);
@@ -4645,16 +4715,19 @@ export function TransfersPage() {
     FALLBACK_GATEKEEPER_PROFILES
   );
 
-  const loadQuarantine = useCallback(async () => {
+  const loadQuarantine = useCallback(async (reviewed?: unknown) => {
     setLoadingQuarantine(true);
     try {
-      // Everything still waiting comes first, however long ago it arrived.
+      // As many as were shown, so that a refresh does not take older ones away.
+      const limit = Math.min(500, newestShown.current);
+      // Everything still waiting is loaded, however long ago it arrived.
       const [waiting, recent] = await Promise.all([
         apiRequest<unknown>('/api/v4/transfer/quarantine?status=pending_review&limit=500'),
-        apiRequest<unknown>('/api/v4/transfer/quarantine'),
+        apiRequest<unknown>(`/api/v4/transfer/quarantine?limit=${limit}`),
       ]);
-      setQuarantineItems(mergeQuarantineItems([waiting, recent]));
-      setOlderFrom(asBoolean(asRecord(recent).has_more, false) ? extractRawList(recent).length : null);
+      setQuarantineItems(mergeQuarantineItems([waiting, recent, reviewed ? [reviewed] : []]));
+      const hasMore = asBoolean(asRecord(recent).has_more, false);
+      setOlderFrom(hasMore ? extractRawList(recent).length : null);
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed loading quarantine queue');
@@ -4664,19 +4737,24 @@ export function TransfersPage() {
   }, []);
 
   const loadOlderQuarantine = useCallback(async () => {
-    if (olderFrom === null) return;
-    setLoadingQuarantine(true);
-    try {
-      const raw = await apiRequest<unknown>(`/api/v4/transfer/quarantine?offset=${olderFrom}`);
-      const older = extractRawList(raw);
-      setQuarantineItems((shown) => mergeQuarantineItems([older], shown));
-      setOlderFrom(asBoolean(asRecord(raw).has_more, false) ? olderFrom + older.length : null);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Failed loading older transfers');
-    } finally {
-      setLoadingQuarantine(false);
+    const shown = new Set(quarantineItems.map((item) => item.id));
+    const pages: unknown[] = [];
+    let added = 0;
+    let next = olderFrom;
+    // A page can hold only transfers that are shown already, because they are still waiting.
+    while (next !== null && added === 0) {
+      const raw = await apiRequest<unknown>(`/api/v4/transfer/quarantine?offset=${next}`);
+      const page = extractRawList(raw);
+      pages.push(page);
+      added = page.filter((item) => !shown.has(asString(asRecord(item).id, ''))).length;
+      newestShown.current = Math.max(newestShown.current, next + page.length);
+      const hasMore = page.length > 0 && asBoolean(asRecord(raw).has_more, false);
+      next = hasMore ? next + page.length : null;
     }
-  }, [olderFrom]);
+    setQuarantineItems((items) => mergeQuarantineItems(pages, items));
+    setOlderFrom(next);
+    return added;
+  }, [olderFrom, quarantineItems]);
 
   const loadPolicies = useCallback(async () => {
     setLoadingPolicies(true);
@@ -4858,7 +4936,7 @@ export function TransfersPage() {
             selectedId={selectedQuarantineId}
             onSelectId={setSelectedQuarantineId}
             onRefresh={loadQuarantine}
-          onLoadOlder={olderFrom === null ? undefined : loadOlderQuarantine}
+            onLoadOlder={olderFrom === null ? undefined : loadOlderQuarantine}
           />
         )}
         {activeTab === 'directional' && (
