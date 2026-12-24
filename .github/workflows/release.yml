@@ -95,9 +95,13 @@ jobs:
             --cap-drop=ALL --security-opt=no-new-privileges:true "$TAG"
           trap 'docker logs gantry' ERR
           for _ in $(seq 1 30); do curl -fs http://127.0.0.1:18080/readyz && break; sleep 1; done
-          curl -fsS http://127.0.0.1:18080/readyz | grep -q '"status":"ready"'
-          docker exec gantry /usr/local/bin/gantry --sandbox-selftest | grep -q '"seccomp_supported":true'
-          docker logs gantry 2>&1 | grep -q 'reading the text in pictures'
+          # Not piped to grep: it stops at the first match, and the program still writing then fails.
+          ready="$(curl -fsS http://127.0.0.1:18080/readyz)"
+          sandbox="$(docker exec gantry /usr/local/bin/gantry --sandbox-selftest)"
+          log="$(docker logs gantry 2>&1)"
+          [[ "$ready" == *'"status":"ready"'* ]]
+          [[ "$sandbox" == *'"seccomp_supported":true'* ]]
+          [[ "$log" == *'reading the text in pictures'* ]]
 
       - name: Scan with Trivy (HIGH/CRITICAL gate)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
