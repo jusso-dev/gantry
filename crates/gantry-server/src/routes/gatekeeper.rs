@@ -664,7 +664,7 @@ struct DlpScanJsonBody {
 /// `GET /api/v4/dlp/policy` — List built-in and custom Proactive DLP policies.
 pub async fn list_dlp_policies(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<Value>> {
     let mut by_name: BTreeMap<String, DlpPolicy> = BTreeMap::new();
     for preset in [
@@ -688,6 +688,12 @@ pub async fn list_dlp_policies(
         }
     }
     policies.extend(by_name.into_values());
+    // What a rule looks for can be as secret as what it is meant to stop.
+    if !caller.is_effective_admin() {
+        for rule in policies.iter_mut().flat_map(|p| &mut p.custom_rules) {
+            rule.pattern = "[hidden]".to_string();
+        }
+    }
 
     let total = policies.len();
     ok(json!({

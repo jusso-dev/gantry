@@ -4182,7 +4182,7 @@ curl -sS -X POST "https://gantry.example/api/v4/gatekeeper/evaluate" \
 
 #### `GET /api/v4/dlp/policy`
 **Auth:** `AuthUser`.
-**Purpose:** Lists the built-in DLP presets combined with stored policies. A stored policy with the same name replaces the preset.
+**Purpose:** Lists the built-in DLP presets combined with stored policies. A stored policy with the same name replaces the preset. The `pattern` of a custom rule is `[hidden]` unless the caller is an effective administrator.
 **Response:** `api_response: { "items": DlpPolicy[], "total": number }`. Ordering is `default`, `strict`, `redact`, then custom policies in name order.
 **Behaviour notes:**
 - Stored rows that fail to deserialise are silently skipped.
@@ -4480,7 +4480,7 @@ curl -sS -X POST "https://gantry.example/api/v4/intel/ioc" \
 
 #### `GET /api/v4/intel/tip`
 **Auth:** `AuthUser`. Not admin-only.
-**Purpose:** Lists TIP connectors with their secrets redacted.
+**Purpose:** Lists TIP connectors with their secrets redacted. `url` is empty unless the caller is an effective administrator.
 **Response:** `api_response` is a `TipConnectorPublic[]`. See [TIP connector object](#tip-connector-object). Rows whose stored config cannot be parsed are skipped silently.
 
 #### `POST /api/v4/intel/tip`

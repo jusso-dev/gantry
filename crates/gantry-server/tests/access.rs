@@ -1,0 +1,276 @@
+//! Who can reach what. Every route in the router is tried, so a new one that does not check who is
+//! asking is found here.
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request};
+use axum::Router;
+use gantry_core::{EngineConfig, GantryEngine};
+use gantry_models::User;
+use gantry_server::{build_router, AppState};
+use gantry_store::Storage;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+/// The path and method of every route.
+fn routes() -> Vec<(String, &'static str)> {
+    let source = include_str!("../src/routes/mod.rs");
+    let mut found = Vec::new();
+    for route in source.split(".route(").skip(1) {
+        let mut quoted = route.splitn(3, '"');
+        let path = quoted.nth(1).unwrap();
+        let handlers = quoted.next().unwrap();
+        let handlers = handlers.split("\n        .").next().unwrap();
+        for method in ["get", "post", "put", "delete", "patch"] {
+            if handlers.contains(&format!("{method}(")) {
+                found.push((path.to_string(), method));
+            }
+        }
+    }
+    assert!(found.len() > 130, "the router could not be read");
+    found
+}
+
+struct Server {
+    app: Router,
+    engine: GantryEngine,
+    _dir: tempfile::TempDir,
+}
+
+impl Server {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path(), Default::default()).unwrap();
+        let engine = GantryEngine::new(storage, EngineConfig::default());
+        engine.bootstrap().unwrap();
+        let state =
+            AppState::new(engine.clone(), false, None, 500).with_runtime_flags(false, false);
+        Self {
+            app: build_router(state),
+            engine,
+            _dir: dir,
+        }
+    }
+
+    /// Add somebody, and return their session cookie.
+    fn person(&self, name: &str, is_admin: bool) -> String {
+        let clearance = if is_admin { "TLP:RED" } else { "TLP:CLEAR" };
+        let user: User = serde_json::from_value(json!({
+            "username": name, "name": name, "classification": clearance, "roles": ["user"],
+            "is_admin": is_admin, "is_active": true, "password_hash": "CANARY-password-hash",
+            "email": format!("{name}@example.test"), "created": chrono::Utc::now(),
+            "settings": { "classification": clearance },
+        }))
+        .unwrap();
+        self.engine.db().put_user(&user).unwrap();
+        let session = self.engine.db().create_session(name, 3600).unwrap();
+        format!("gantry_session={}", session.token)
+    }
+
+    async fn call(&self, who: &str, method: &str, path: &str, body: &Value) -> (u16, String) {
+        let request = Request::builder()
+            .method(method.to_uppercase().as_str())
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, who)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let body = to_bytes(response.into_body(), 32 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+#[tokio::test]
+async fn only_public_routes_answer_without_signing_in() {
+    const PUBLIC: &[&str] = &[
+        "/healthz",
+        "/readyz",
+        "/api/v4/openapi.json",
+        "/api/v4/public/share/{token}",
+        "/api/v4/public/share/{token}/upload",
+        "/api/v4/public/share/{token}/download",
+        "/api/v4/auth/sso/providers",
+        "/api/v4/auth/oidc/{id}/authorize",
+        "/api/v4/auth/login",
+        "/api/v4/auth/logout",
+    ];
+    let server = Server::new();
+    for (path, method) in routes() {
+        let (status, body) = server
+            .call("", method, &path.replace(['{', '}'], ""), &json!({}))
+            .await;
+        // Changing the providers has the same path as listing them.
+        if !PUBLIC.contains(&path.as_str()) {
+            assert_eq!(status, 401, "{method} {path}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_secret_is_shown_to_an_ordinary_user() {
+    let server = Server::new();
+    let (boss, jo) = (server.person("boss", true), server.person("jo", false));
+    let first = async |path: &str| -> Value {
+        let (_, reply) = server.call(&boss, "get", path, &Value::Null).await;
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let list = &reply["api_response"];
+        list.get("items").unwrap_or(list)[0].clone()
+    };
+    let changed = |mut value: Value, changes: Value| {
+        let changes = changes.as_object().unwrap().clone();
+        value.as_object_mut().unwrap().extend(changes);
+        value
+    };
+    let policy = changed(
+        first("/api/v4/transfer/policy").await,
+        json!({
+            "name": "mine", "is_builtin": false, "decryption_passwords": ["CANARY-password"],
+            "dirty_words": ["CANARY-word"], "blocked_caveats": ["CANARY-caveat"],
+        }),
+    );
+    let dlp = changed(
+        first("/api/v4/dlp/policy").await,
+        json!({
+            "name": "mine", "is_builtin": false,
+            "custom_rules": [{
+                "id": "C1", "name": "Rule", "pattern": "CANARY-pattern",
+                "category": "custom", "severity": "high", "action": "block",
+            }],
+        }),
+    );
+    let red = "TLP:RED";
+    for (method, path, body) in [
+        ("put", "/api/v4/transfer/policy/mine", policy),
+        ("put", "/api/v4/dlp/policy/mine", dlp),
+        (
+            "put",
+            "/api/v4/service/VirusTotal",
+            json!({ "config": { "api_key": "CANARY-key" } }),
+        ),
+        (
+            "put",
+            "/api/v4/service/ClamAV",
+            json!({ "config": { "addr": "CANARY-host:3310" } }),
+        ),
+        (
+            "put",
+            "/api/v4/auth/sso/providers/sso",
+            json!({
+                "id": "sso", "name": "Agency", "enabled": true, "client_id": "CANARY-client",
+                "issuer_url": "https://login.example.com/CANARY-tenant",
+                "authorization_endpoint": "https://login.example.com/authorize",
+                "client_secret_env": "GANTRY_OIDC_CANARY", "role_mappings": { "CANARY-group": ["admin"] },
+            }),
+        ),
+        (
+            "post",
+            "/api/v4/intel/tip",
+            json!({
+                "id": "tip", "name": "Threats", "kind": "misp", "url": "https://CANARY.example.com",
+                "api_token": "CANARY-token", "enabled": false,
+            }),
+        ),
+        (
+            "post",
+            "/api/v4/system/sinks",
+            json!({
+                "name": "CANARY-sink", "kind": "generic_webhook", "url": "https://siem.example.com/CANARY",
+            }),
+        ),
+        (
+            "post",
+            "/api/v4/badlist",
+            json!({
+                "type": "file", "hashes": { "sha256": "b".repeat(64) }, "classification": red,
+                "file": { "name": ["CANARY-file"] },
+                "sources": [{ "name": "CANARY-source", "reason": ["CANARY-reason"], "type": "user" }],
+            }),
+        ),
+        (
+            "post",
+            "/api/v4/signature",
+            json!({
+                "name": "CANARY_rule", "type": "yara", "source": "local", "classification": red,
+                "status": "DEPLOYED", "data": "rule CANARY_rule { condition: false }",
+            }),
+        ),
+        (
+            "post",
+            "/api/v4/workflow",
+            json!({
+                "name": "CANARY-workflow", "query": "sid:CANARY", "classification": red, "status": "ASSESS",
+            }),
+        ),
+        (
+            "post",
+            "/api/v4/ingest",
+            json!({
+                "filename": "CANARY.txt", "content": "CANARY text", "classification": red, "persist": "always",
+            }),
+        ),
+        (
+            "post",
+            "/api/v4/transfer/submit",
+            json!({
+                "filename": "CANARY.txt", "content": "CANARY text", "policy": "bidirectional-controlled",
+                "classification": red, "target_classification": "TLP:CLEAR",
+            }),
+        ),
+    ] {
+        let (status, reply) = server.call(&boss, method, path, &body).await;
+        assert_eq!(status, 200, "{method} {path}: {reply}");
+    }
+
+    let mut asked = 0;
+    let lists = routes()
+        .into_iter()
+        .filter(|(path, method)| *method == "get" && !path.contains('{'));
+    let searches = [
+        "submission",
+        "alert",
+        "file",
+        "result",
+        "signature",
+        "badlist",
+        "workflow",
+    ]
+    .map(|index| format!("/api/v4/search/{index}?query=*"));
+    let known = [
+        "/api/v4/transfer/policy/mine",
+        "/api/v4/service/VirusTotal",
+        "/api/v4/service/ClamAV",
+        "/api/v4/user/boss",
+        "/metrics",
+    ]
+    .map(str::to_string);
+    let by_hash = [format!("/api/v4/hash_search/{}", "b".repeat(64))];
+    let paths = lists
+        .map(|(path, _)| path)
+        .chain(searches)
+        .chain(known)
+        .chain(by_hash);
+    for path in paths {
+        let (status, reply) = server.call(&jo, "get", &path, &Value::Null).await;
+        assert!(!reply.contains("CANARY"), "{path}: {status} {reply}");
+        asked += 1;
+    }
+    for tool in [
+        "list_directional_policies",
+        "list_gatekeeper_profiles",
+        "list_quarantine",
+        "list_services",
+        "list_sinks",
+        "search_alerts",
+        "search_signatures",
+        "search_submissions",
+    ] {
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": tool, "arguments": {} },
+        });
+        let (_, reply) = server.call(&jo, "post", "/api/v4/mcp", &call).await;
+        assert!(!reply.contains("CANARY"), "{tool}: {reply}");
+    }
+    assert!(asked > 50);
+}
