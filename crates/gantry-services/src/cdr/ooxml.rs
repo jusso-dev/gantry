@@ -4292,6 +4292,10 @@ pub(crate) fn protect_ooxml_with_budget(
                 );
                 break;
             }
+            if let Err(why) = crate::xml_text::check_xml_part(&data) {
+                record_malformed_xml(&name, why, &mut collector);
+                break;
+            }
             let (text, was_utf16) = decode_xml_bytes(&data);
             if was_utf16 {
                 collector.modified = true;
@@ -4345,6 +4349,12 @@ pub(crate) fn protect_ooxml_with_budget(
         let resolved_ct = ct_map.resolve(&lower);
         let ct_is_core = resolved_ct.is_some_and(|c| c.contains("core-properties+xml"));
         let ct_is_app = resolved_ct.is_some_and(|c| c.contains("extended-properties+xml"));
+        if is_xml_like_ooxml_part(&lower, resolved_ct, &data) {
+            if let Err(why) = crate::xml_text::check_xml_part(&data) {
+                record_malformed_xml(&name, why, &mut collector);
+                break;
+            }
+        }
 
         if lower == "[content_types].xml" {
             let (text, was_utf16) = decode_xml_bytes(&data);

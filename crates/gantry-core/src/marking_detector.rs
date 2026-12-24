@@ -20,8 +20,11 @@ use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
 use gantry_services::data_uri::data_uris;
 use gantry_services::drawings::read_drawing;
-use gantry_services::office_text::{excel_page_headers, is_shown_attribute, whole_card_lines};
+use gantry_services::office_text::{
+    excel_page_headers, is_shown_attribute, letter_by_number, whole_card_lines,
+};
 use gantry_services::pdf_extras::{pdf_attachments, pdf_notes};
+use gantry_services::xml_text::decode_xml_part;
 use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, pdf_shown_text, picture_text,
     preceded_document, read_ole2, rtf_objects, unpack_compressed, wide_runs, with_plain_letters,
@@ -923,7 +926,6 @@ fn is_ooxml_formatting_part(lower: &str) -> bool {
                 | "settings.xml"
                 | "websettings.xml"
                 | "fonttable.xml"
-                | "numbering.xml"
                 | "calcchain.xml"
                 | "tablestyles.xml"
                 | "presprops.xml"
@@ -1545,6 +1547,8 @@ fn extract_zip_or_office_container(
         });
 
         let mut total_read = 0usize;
+        let mut custom_xml = Vec::new();
+        let mut shows_custom_xml = false;
         for (idx, name) in entry_names {
             if total_read >= MAX_EXTRACTED_TEXT_BYTES {
                 warnings.push(format!(
@@ -1570,7 +1574,11 @@ fn extract_zip_or_office_container(
                         && lower.ends_with(".xml")
                         && !is_ooxml_formatting_part(&lower))
             };
-            if !interesting && is_office_housekeeping(&lower) {
+            let is_housekeeping = !interesting && is_office_housekeeping(&lower);
+            let is_xml = [".xml", ".vml", ".rels", ".rdf"]
+                .iter()
+                .any(|ending| lower.ends_with(ending));
+            if is_housekeeping && !is_xml {
                 continue;
             }
 
@@ -1580,7 +1588,7 @@ fn extract_zip_or_office_container(
                 ));
                 continue;
             };
-            if !interesting {
+            if !interesting && !is_housekeeping {
                 // An embedded file, or one that has no place in a document at all.
                 let remaining = MAX_PLAIN_TEXT_BYTES.min(*unpack_budget);
                 let mut buf = Vec::new();
@@ -1625,7 +1633,21 @@ fn extract_zip_or_office_container(
             if let Some(picture) = picture_text::read_picture(&buf, &name) {
                 push_picture_text(&format!("picture:{name}"), picture, segments, warnings);
             }
-            let xml = String::from_utf8_lossy(&buf);
+            let xml = match decode_xml_part(&buf) {
+                Ok(xml) => xml,
+                Err(why) => {
+                    warnings.push(format!("'{name}' in '{filename}' could not be read: {why}"));
+                    continue;
+                }
+            };
+            shows_custom_xml |= xml.contains(":dataBinding");
+            // The document itself can have any name, even that of a part with only settings.
+            if is_housekeeping && !holds_document_text(&xml) {
+                if lower.starts_with("customxml/") {
+                    custom_xml.push((name, xml));
+                }
+                continue;
+            }
 
             if lower == "docprops/custom.xml" {
                 extract_ooxml_custom_properties(&name, &xml, mip_props);
@@ -1645,6 +1667,12 @@ fn extract_zip_or_office_container(
                     text: text_out,
                 });
             }
+        }
+        // Word fills in the fields that are bound to it when it opens the file.
+        for (name, xml) in custom_xml.into_iter().filter(|_| shows_custom_xml) {
+            let mut text = String::new();
+            extract_xml_mip_and_text(&name, &xml, &mut text, mip_props);
+            segments.push(ExtractedSegment { source: name, text });
         }
     } else {
         // Generic ZIP archive (Council H5): recursively inspect every inner file!
@@ -1849,6 +1877,16 @@ fn resolve_xml_entity(raw: &str) -> Option<String> {
 
 /// Extract text joining split XML runs (`<w:t>PRO</w:t><w:t>TECTED</w:t>`) cleanly within
 /// paragraphs (`<w:p>`, `<a:p>`, `<text:p>`, `<si>`, `<v>`), resolving XML entities & CDATA!
+/// Whether an XML part has any of the elements that hold the text of a document.
+fn holds_document_text(xml: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"<(?:[\w.-]+:)?(?:t|instrText|delText|is|si)[\s/>]")
+            .expect("text element regex")
+    })
+    .is_match(xml)
+}
+
 fn extract_xml_mip_and_text(
     source: &str,
     xml: &str,
@@ -1891,6 +1929,9 @@ fn extract_xml_mip_and_text(
                 }
             }
             in_capitals |= matches!(element, "caps" | "smallCaps") && !is_off;
+            if element == "sym" {
+                text_out.extend(letter_by_number(e));
+            }
         }
         match event {
             Ok(Event::Start(e)) => {

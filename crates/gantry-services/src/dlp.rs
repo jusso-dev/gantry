@@ -18,7 +18,7 @@ use crate::drawings::read_drawing;
 use crate::embedded::rtf_objects;
 use crate::embedded::EmbeddedFile;
 use crate::extract::unpack_compressed;
-use crate::office_text::{sheet_page_headers, whole_card_lines};
+use crate::office_text::{letter_by_number, sheet_page_headers, whole_card_lines};
 use crate::ole2_text::{read_ole2, wide_runs};
 use crate::pdf_extras::{attached_files, pdf_attachments};
 use crate::pdf_text::pdf_shown_text;
@@ -29,6 +29,7 @@ use crate::sdk::{
 };
 use crate::visible_text::{displayed_text, with_plain_letters, without_invisible_characters};
 use crate::xlsb;
+use crate::xml_text::check_xml_part;
 
 const SERVICE_NAME: &str = "ProactiveDlp";
 const SERVICE_VERSION: &str = "0.1.0";
@@ -2493,6 +2494,9 @@ fn scan_xml_text_nodes(
             }
             Ok(Event::Start(ref e)) => {
                 scan_xml_element_attributes(e, location, policy, custom_rules, collector);
+                if e.local_name().as_ref() == "sym" {
+                    pending_text.extend(letter_by_number(e));
+                }
                 if is_xml_block_element(e.name().as_ref()) {
                     flush_pending(&mut pending_text, &mut prev_context, collector);
                 }
@@ -2500,6 +2504,9 @@ fn scan_xml_text_nodes(
             Ok(Event::Empty(ref e)) => {
                 scan_xml_element_attributes(e, location, policy, custom_rules, collector);
                 pending_text.extend(xml_spacing_element(e.name().as_ref()));
+                if e.local_name().as_ref() == "sym" {
+                    pending_text.extend(letter_by_number(e));
+                }
                 if is_xml_block_element(e.name().as_ref()) {
                     flush_pending(&mut pending_text, &mut prev_context, collector);
                 }
@@ -3491,6 +3498,10 @@ fn scan_zip_member_bytes(
     // A picture can be given any name, so this comes before anything that goes by the name.
     scan_picture(name, buf, policy, custom_rules, collector);
     if lower.ends_with(".xml") || lower.ends_with(".rels") {
+        if let Err(why) = check_xml_part(buf) {
+            let reason = format!("XML not inspected: {why}");
+            collector.record_inspection_failure(name, &reason, policy.is_enforcing());
+        }
         let (xml_str, _) = decode_text_with_encoding(buf);
         scan_xml_text_nodes(&xml_str, name, policy, custom_rules, collector);
         scan_page_headers(name, &xml_str, policy, custom_rules, collector);
@@ -3923,12 +3934,28 @@ pub fn redact_bytes_dlp(
                             if outcome.unredactable_sensitive || outcome.parse_error {
                                 any_unredacted_sensitive = true;
                             }
-                            if outcome.modified {
+                            let rewritten = if outcome.modified {
                                 any_xml_modified = true;
                                 outcome.bytes
                             } else {
                                 buf
+                            };
+                            // Letters given by their number are read, but cannot be rewritten.
+                            if xml_str.contains(":sym ") {
+                                let (left, _) = decode_text_with_encoding(&rewritten);
+                                let place = format!("{name}#symbols");
+                                scan_xml_text_nodes(
+                                    &left,
+                                    &place,
+                                    policy,
+                                    &custom_rules,
+                                    &mut collector,
+                                );
+                                any_unredacted_sensitive |= collector.by_key.values().any(|f| {
+                                    f.location == place && f.action_taken == DlpAction::Redact
+                                });
                             }
+                            rewritten
                         } else {
                             let prev_redact = collector.has_redact_finding;
                             scan_xml_text_nodes(

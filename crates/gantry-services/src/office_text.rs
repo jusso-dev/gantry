@@ -1,6 +1,6 @@
 //! Text that an Office file shows but does not keep as the text of an element.
 
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 
 /// Whether a program shows the value of this attribute as text, going by the names without their
@@ -12,6 +12,8 @@ pub fn is_shown_attribute(element: &str, attribute: &str) -> bool {
         // What a picture or shape is described as.
         "docPr" | "cNvPr" => matches!(attribute, "descr" | "title"),
         "shape" => attribute == "alt",
+        // Bullets and numbers in front of a paragraph.
+        "lvlText" => attribute == "val",
         // Tabs, tables, and named cells of a workbook, and the sections of a presentation.
         "sheet" | "table" | "tableColumn" | "definedName" | "section" => attribute == "name",
         // The box that appears when a cell is selected, or is given a wrong value.
@@ -23,6 +25,28 @@ pub fn is_shown_attribute(element: &str, attribute: &str) -> bool {
         "s" => attribute == "v",
         _ => attribute == "tooltip",
     }
+}
+
+/// The letter that Word's `sym` element stands for. Fonts of symbols have pictures in its place.
+pub fn letter_by_number(element: &BytesStart<'_>) -> Option<char> {
+    let mut letter = None;
+    for attr in element.attributes().flatten() {
+        let value = attr.normalized_value(XmlVersion::default()).ok()?;
+        match attr.key.local_name().as_ref() {
+            "char" => letter = u32::from_str_radix(&value, 16).ok(),
+            "font" => {
+                let font = value.to_ascii_lowercase();
+                let pictures = ["symbol", "dings", "marlett", "mt extra"];
+                if pictures.iter().any(|name| font.contains(name)) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    // The first 256 are often moved to where fonts keep letters of their own.
+    let letter = letter.map(|n| if n >> 8 == 0xF0 { n & 0xFF } else { n })?;
+    char::from_u32(letter).filter(|c| !c.is_control())
 }
 
 /// The page headers and footers of a workbook as they are printed, one for each line of `text` that

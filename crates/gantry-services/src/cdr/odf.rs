@@ -2032,6 +2032,17 @@ pub(crate) fn protect_odf_with_budget(
                 break;
             }
             let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".xml") || lower.ends_with(".rdf") {
+                if let Err(why) = crate::xml_text::check_xml_part(&data) {
+                    record_odf_malformed(
+                        &name,
+                        why,
+                        ProcessingResultCode::Rejected,
+                        &mut collector,
+                    );
+                    break;
+                }
+            }
             if lower == "meta.xml" {
                 let (text, was_utf16) = decode_xml_bytes(&data);
                 if was_utf16 {

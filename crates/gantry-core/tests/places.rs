@@ -38,6 +38,43 @@ const OFFICE: &[(&str, &str, &str, &str)] = &[
         "<wp:docPr id=\"1\" descr=\"@\"/>",
     ),
     ("comment", "a.docx", "word/comments.xml", "<w:t>@</w:t>"),
+    // A relationship says which part is the document, and it can have any name.
+    (
+        "body called styles",
+        "a.docx",
+        "word/styles.xml",
+        "<w:t>@</w:t>",
+    ),
+    (
+        "body called theme",
+        "a.docx",
+        "word/theme/theme1.xml",
+        "<w:t>@</w:t>",
+    ),
+    (
+        "body called settings",
+        "a.docx",
+        "word/settings.xml",
+        "<w:t>@</w:t>",
+    ),
+    (
+        "body called rels",
+        "a.docx",
+        "word/_rels/a.rels",
+        "<w:t>@</w:t>",
+    ),
+    (
+        "body in custom data",
+        "a.docx",
+        "customXml/item1.xml",
+        "<w:t>@</w:t>",
+    ),
+    (
+        "bullet",
+        "a.docx",
+        "word/numbering.xml",
+        "<w:lvl><w:lvlText w:val=\"@\"/></w:lvl>",
+    ),
     ("header", "a.docx", "word/header1.xml", "<w:t>@</w:t>"),
     (
         "watermark",
@@ -328,6 +365,34 @@ fn places(word: &str) -> Vec<(String, Vec<u8>)> {
             format!("<img src=\"data:image/svg+xml;base64,{svg}\">").into_bytes(),
         ),
         (
+            "a.docx: letters by number in a font",
+            zip(
+                "",
+                &[
+                    ("[Content_Types].xml", b"<Types/>"),
+                    (
+                        "word/document.xml",
+                        codes(|c| format!("<w:sym w:font=\"Arial\" w:char=\"F0{c:02X}\"/>"))
+                            .as_bytes(),
+                    ),
+                ],
+            ),
+        ),
+        (
+            "a.docx: bound field",
+            zip(
+                "",
+                &[
+                    ("[Content_Types].xml", b"<Types/>"),
+                    ("customXml/item1.xml", fill("<a><b>@</b></a>").as_bytes()),
+                    (
+                        "word/document.xml",
+                        b"<x><w:sdt><w:dataBinding w:xpath=\"/a/b\"/><w:t>-</w:t></w:sdt></x>",
+                    ),
+                ],
+            ),
+        ),
+        (
             "a.ics: attached document",
             format!(
                 "BEGIN:VCALENDAR\r\nATTACH;ENCODING=BASE64;VALUE=BINARY:{}\r\nEND:VCALENDAR\r\n",
@@ -574,6 +639,17 @@ fn nothing_that_was_found_is_released_after_redaction() {
         assert!(again.findings.is_empty(), "{place}: {again:?}");
         assert!(report.redacted, "{place}");
     }
+    // A symbol somewhere else in the document does not stand in the way.
+    let ticked = "<x><w:p><w:sym w:font=\"Wingdings\" w:char=\"F0FE\"/><w:t>4111 1111 1111 1111</w:t></w:p></x>";
+    let ticked = zip(
+        "",
+        &[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("word/document.xml", ticked.as_bytes()),
+        ],
+    );
+    let (report, output) = redact_bytes_dlp(&ticked, "", "a.docx", &policy);
+    assert!(report.redacted && output.is_some(), "{report:?}");
     for (place, bytes) in places("MONDAY") {
         let (_, output) = redact_bytes_dlp(&bytes, "", name_of(&place), &policy);
         assert_eq!(output, Some(bytes), "{place}");
@@ -635,6 +711,18 @@ fn a_file_that_cannot_be_opened_is_held() {
         let report = scan_bytes_dlp(&bytes, "", "a.dat", &DlpPolicy::preset_strict());
         assert!(report.blocked, "{kind}: {report:?}");
     }
+    let ebcdic =
+        b"\x4C\x6F\xA7\x94\x93\x6F\x6E\x4C\xA7\x6E\xE2\xC5\xC3\xD9\xC5\xE3\x4C\x61\xA7\x6E";
+    let odd = zip(
+        "",
+        &[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("word/document.xml", ebcdic),
+        ],
+    );
+    assert!(reasons(&odd).contains("character set"), "{}", reasons(&odd));
+    let report = scan_bytes_dlp(&odd, "", "a.docx", &DlpPolicy::preset_strict());
+    assert!(report.blocked, "{report:?}");
     for ordinary in [
         &b"Minutes of the meeting\n"[..],
         b"MZ\0\0 a program",

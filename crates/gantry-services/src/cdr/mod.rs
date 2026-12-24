@@ -10,6 +10,7 @@ mod image;
 mod odf;
 mod ole2;
 mod ooxml;
+pub(crate) use ooxml::decode_xml_bytes;
 mod pdf;
 pub mod watermark;
 mod xml_json;

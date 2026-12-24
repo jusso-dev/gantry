@@ -29,6 +29,7 @@ pub mod tip;
 pub mod visible_text;
 mod xls;
 mod xlsb;
+pub mod xml_text;
 pub mod yara_scanner;
 
 use std::sync::Arc;
