@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - CSV could hide a row behind a carriage return, and a formula behind a space, a minus sign, or in a header.
 - **Content submitted through the MCP server always got the lowest marking,** so everybody could see it and outside services could be asked about it. `submit_content` now takes a `classification`, and otherwise uses the account's default.
 - **A Defender for Endpoint sink added through the API without `min_score` could block files that nothing was found in.** The default is now 500, as in the console. Sinks added that way keep a minimum of 0 until they are added again.
-- **ICAP: when a check took too long, the connection just closed.** The proxy now gets an error, so that it does not take it for a passing fault. After a method that is not supported, the connection closes, so that the rest of that request is not read as another one.
+- **ICAP: when a check took too long, the connection just closed.** The proxy now gets an error, so that it does not take it for a passing fault. After a method that is not supported, the connection closes, so that the rest of that request is not read as another one. A request without the header that says where its body starts is refused, instead of let through.
 - Addresses of webhooks that could not be reached are no longer written to the log, because they often contain a secret.
 - Somebody with many addresses could stop everybody from signing in by filling the list of recent sign-in attempts.
 - No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.

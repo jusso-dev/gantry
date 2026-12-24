@@ -2080,21 +2080,13 @@ where
     R: AsyncBufReadExt + AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    let Some(enc_raw) = headers.get("encapsulated") else {
-        return Ok(EncapsulatedPayload {
-            req_hdr: None,
-            res_hdr: None,
-            body: None,
-        });
+    // Without it there is no telling whether a body follows, which would go through unchecked.
+    let entries = match headers.get("encapsulated") {
+        Some(value) => parse_encapsulated_header(value)?,
+        None => Vec::new(),
     };
-
-    let entries = parse_encapsulated_header(enc_raw)?;
     if entries.is_empty() {
-        return Ok(EncapsulatedPayload {
-            req_hdr: None,
-            res_hdr: None,
-            body: None,
-        });
+        anyhow::bail!("The request has no Encapsulated header");
     }
 
     let mut req_hdr: Option<Vec<u8>> = None;

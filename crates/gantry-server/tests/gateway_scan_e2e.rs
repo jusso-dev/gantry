@@ -207,6 +207,14 @@ async fn icap_blocks_malware_and_failed_scans_unless_the_policy_opts_out() {
         std::future::pending(),
     ));
 
+    // Without the header that says where the body starts, a body would go through unchecked.
+    let mut stream = TcpStream::connect(&addr).await.unwrap();
+    let request = "REQMOD icap://gantry/reqmod ICAP/1.0\r\nHost: gantry\r\nAllow: 204\r\n\r\n";
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("ICAP/1.0 400"), "{reply}");
+
     // The body of a request that is not supported is not read as another request.
     let mut stream = TcpStream::connect(&addr).await.unwrap();
     let hidden = "OPTIONS icap://gantry/respmod ICAP/1.0\r\nHost: gantry\r\n\r\n";
