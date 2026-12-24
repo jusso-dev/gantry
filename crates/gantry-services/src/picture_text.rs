@@ -109,7 +109,8 @@ impl Drop for Turn<'_> {
 }
 
 struct Reader {
-    engine: OcrEngine,
+    /// `None` when only the opening of pictures is being tested.
+    engine: Option<OcrEngine>,
     turns: Turns,
     time_per_file: Duration,
     recent: Mutex<Recent>,
@@ -137,6 +138,17 @@ pub fn enable(folder: &Path, time_per_file: Duration) -> Result<()> {
         ..OcrEngineParams::default()
     })
     .map_err(|e| anyhow!("could not start text recognition: {e}"))?;
+    start(Some(engine), time_per_file);
+    Ok(())
+}
+
+/// Open pictures without reading them, which is all that fuzzing needs.
+#[doc(hidden)]
+pub fn enable_without_models(time_per_file: Duration) {
+    start(None, time_per_file);
+}
+
+fn start(engine: Option<OcrEngine>, time_per_file: Duration) {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let _ = READER.set(Reader {
         engine,
@@ -144,7 +156,6 @@ pub fn enable(folder: &Path, time_per_file: Duration) -> Result<()> {
         time_per_file,
         recent: Mutex::default(),
     });
-    Ok(())
 }
 
 pub fn is_enabled() -> bool {
@@ -420,17 +431,19 @@ impl Reader {
     }
 
     fn read_upright(&self, picture: &GrayImage) -> Result<Option<String>, String> {
+        let Some(engine) = &self.engine else {
+            return Ok(None);
+        };
         let failed = |e: &dyn std::fmt::Display| format!("text recognition failed: {e}");
         let source = ImageSource::from_bytes(picture.as_raw(), picture.dimensions())
             .map_err(|e| failed(&e))?;
-        let input = self.engine.prepare_input(source).map_err(|e| failed(&e))?;
-        let words = self.engine.detect_words(&input).map_err(|e| failed(&e))?;
+        let input = engine.prepare_input(source).map_err(|e| failed(&e))?;
+        let words = engine.detect_words(&input).map_err(|e| failed(&e))?;
         if words.is_empty() {
             return Ok(None);
         }
-        let lines = self.engine.find_text_lines(&input, &words);
-        let lines = self
-            .engine
+        let lines = engine.find_text_lines(&input, &words);
+        let lines = engine
             .recognize_text(&input, &lines)
             .map_err(|e| failed(&e))?;
         let text: Vec<String> = lines

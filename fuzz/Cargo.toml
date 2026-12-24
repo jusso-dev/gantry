@@ -74,6 +74,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "pictures"
+path = "fuzz_targets/pictures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_pdf_cdr"
 path = "fuzz_targets/fuzz_pdf_cdr.rs"
 test = false
