@@ -406,7 +406,15 @@ fn inspect_pe(pe: &goblin::pe::PE<'_>, data: &[u8], findings: &mut BinaryFinding
     let mut import_pairs = Vec::with_capacity(pe.imports.len().min(MAX_INSPECTED_IMPORTS));
     for imp in pe.imports.iter().take(MAX_INSPECTED_IMPORTS) {
         let dll = imp.dll.to_string();
-        let func = imp.name.to_string();
+        // goblin calls a function that is imported by number `ORDINAL 9`.
+        let number = imp
+            .name
+            .strip_prefix("ORDINAL ")
+            .and_then(|n| n.parse().ok());
+        let func = match number {
+            Some(number) => crate::pe_ordinals::name(&dll, number),
+            None => imp.name.to_string(),
+        };
         record_import(findings, &dll, &func);
         import_pairs.push((dll, func));
     }

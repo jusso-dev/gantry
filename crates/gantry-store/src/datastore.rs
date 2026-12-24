@@ -6658,13 +6658,18 @@ impl Datastore {
     /// Check before an automatic release that it can be recorded. This only has work to do if the
     /// newest entry could not be written. Then it writes one, which says how many are missing.
     pub fn ensure_audit_log_works(&self) -> StoreResult<()> {
-        if !self.audit_broken.load(Ordering::Relaxed) {
+        if self.audit_log_works() {
             return Ok(());
         }
         let missing = serde_json::json!({ "entries_missing": self.audit_write_failures() });
         self.write_audit_entry("system", "audit.restored", "audit_log", "success", missing)?;
         self.audit_broken.store(false, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether the newest audit entry could be written.
+    pub fn audit_log_works(&self) -> bool {
+        !self.audit_broken.load(Ordering::Relaxed)
     }
 
     /// How many audit entries could not be written since start-up.

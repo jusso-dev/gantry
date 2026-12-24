@@ -487,11 +487,12 @@ export function StatusPage() {
           role="alert"
           className="g-surface px-4 py-2.5 text-xs text-[var(--verdict-critical)] border-[var(--verdict-critical)]"
         >
+          {status.audit_log_works === false &&
+            "The audit log cannot be written to, so no files are released. Check that the server's disk is not full. "}
           {status.audit_write_failures === 1
-            ? 'An entry is missing from the audit log because it could not be written.'
-            : `${status.audit_write_failures.toLocaleString()} entries are missing from the audit log because they could not be written.`}{' '}
-          Check that the server&apos;s disk is not full. The server log says what each entry was
-          about. While this lasts, files are not released.
+            ? 'One entry is missing from the audit log. '
+            : `${status.audit_write_failures.toLocaleString()} entries are missing from the audit log. `}
+          The server log says what is missing.
         </p>
       )}
 

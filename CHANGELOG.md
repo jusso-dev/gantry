@@ -70,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- The import hash of Windows programs that import functions by number is the one that other tools have, and such functions are recognised. A program that imports `WSAStartup` by number now counts as one that uses the network.
 - The `ssdeep` hash of about one file in thirty was not the one that other tools have, so it could not be looked up elsewhere. A stored hash is corrected when the file is submitted again.
 - The advisories at `GANTRY_OSV_BUNDLE_PATH` are no longer read and parsed again for every file. If they cannot be read, or OSV.dev cannot be asked, the result says so instead of showing no vulnerabilities.
 - **Searching by date left out most of the last day.** `created:[2026-12-01 TO 2026-12-24]` stopped at the start of the 24th, and `created:>2026-12-24` included that day. A date now stands for the whole day, month, or year. Times can be used in ranges without quotes, a time zone can be given, and `created:>now-7d` works. Something that is not a date is now an error instead of finding nothing.

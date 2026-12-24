@@ -739,6 +739,7 @@ pub async fn system_status(
             "fips_mode": gantry_store::is_fips_mode(),
             "master_key_custody": gantry_store::master_key_custody_source(),
             "audit_write_failures": state.db().audit_write_failures(),
+            "audit_log_works": state.db().audit_log_works(),
             "metrics": {
                 "active_submissions": active_submissions,
                 "external_queue_depth": external_queue_depth,

@@ -72,6 +72,7 @@ async fn nothing_is_handed_over_that_cannot_be_recorded() {
     let (_, status) = get("/api/v4/system/status").await;
     let status: Value = serde_json::from_str(&status).unwrap();
     assert_eq!(status["api_response"]["audit_write_failures"], 3);
+    assert_eq!(status["api_response"]["audit_log_works"], false);
 }
 
 #[tokio::test]

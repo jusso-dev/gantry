@@ -6746,6 +6746,7 @@ curl -fsS https://gantry.example/metrics
 | `sandbox_mode` | string | `"disabled (in-process)"`, `"out-of-process (seccomp-bpf + setrlimit + cleared-env)"` (Linux x86_64/aarch64) or `"out-of-process (setrlimit + cleared-env)"` |
 | `seccomp_supported` | bool | |
 | `audit_write_failures` | integer | Audit log entries that could not be written since start-up |
+| `audit_log_works` | bool | Whether the newest entry could be written |
 | `metrics` | object | `{ active_submissions, external_queue_depth, live_subscribers, active_submission_channels }` |
 | `services_summary` | array | `{ name, stage, category, enabled, version, is_external, runs, errors, avg_ms }` |
 | `queue_depth` | integer | |

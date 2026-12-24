@@ -570,6 +570,8 @@ export interface SystemStatusResponse {
   seccomp_supported?: boolean;
   /** Audit log entries that could not be written since start-up. Administrators only. */
   audit_write_failures?: number;
+  /** Whether the newest entry could be written. */
+  audit_log_works?: boolean;
   metrics?: Record<string, unknown>;
   services_summary?: Array<{
     name: string;

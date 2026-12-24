@@ -20,6 +20,7 @@ pub mod ole2_text;
 pub mod pdf_extras;
 mod pdf_strips;
 pub mod pdf_text;
+mod pe_ordinals;
 pub mod picture_text;
 pub mod safelist_badlist;
 pub mod sbom_vuln;

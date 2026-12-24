@@ -27,7 +27,8 @@ const CHEATSHEET = [
   { syntax: 'service_name:YaraScanner AND score:>100', desc: 'Boolean AND / OR / NOT queries' },
   { syntax: 'sha256:e3b0c442*', desc: 'Prefix hash lookup across indexes' },
   { syntax: 'created:>now-7d', desc: 'The last seven days (submissions and results)' },
-  { syntax: 'created:[2026-12-01 TO 2026-12-24]', desc: 'From one day to another, both included (UTC)' },
+  { syntax: 'created:now-1d/d', desc: 'All of yesterday (UTC). Dates such as 2026-12-24 work too' },
+  { syntax: 'owner:admin', desc: 'Submissions by one person' },
 ];
 
 function getItemLink(item: Record<string, unknown>, activeIndex: string): string {
