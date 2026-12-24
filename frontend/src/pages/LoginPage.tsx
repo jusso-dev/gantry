@@ -19,7 +19,7 @@ function isMfaRequiredError(err: unknown): boolean {
 
 const SSO_ERRORS: Record<string, string> = {
   no_account:
-    'Your organisation signed you in, but you cannot use Gantry yet. Ask a Gantry administrator to give you access.',
+    'Your organisation signed you in, but you do not have access to Gantry. Ask a Gantry administrator for help.',
   failed: 'Single sign-on did not work. Try again, or ask a Gantry administrator to check the audit log.',
 };
 
@@ -52,6 +52,11 @@ export function LoginPage() {
     if (ssoError) setError(ssoError);
     // Without the list, people can still sign in with a password.
     authApi.ssoProviders().then(setSsoProviders, () => undefined);
+
+    // Going back from the identity provider can bring this page back as it was left.
+    const onShow = () => setStartingSso(null);
+    window.addEventListener('pageshow', onShow);
+    return () => window.removeEventListener('pageshow', onShow);
   }, []);
 
   const handleSso = async (id: string) => {
@@ -139,7 +144,9 @@ export function LoginPage() {
               Sign in
             </h1>
             <p className="text-xs text-[var(--color-muted)] mt-1">
-              Use your operator credentials to continue.
+              {ssoProviders.length > 0
+                ? 'Use your Gantry password or your organisation’s sign-in.'
+                : 'Use your operator credentials to continue.'}
             </p>
           </div>
 
@@ -270,7 +277,7 @@ export function LoginPage() {
                   type="button"
                   onClick={() => void handleSso(provider.id)}
                   disabled={startingSso !== null}
-                  className="g-btn-secondary w-full"
+                  className="g-btn-secondary w-full h-auto min-h-[2.125rem] py-1.5 whitespace-normal leading-snug"
                 >
                   {startingSso === provider.id
                     ? `Opening ${provider.name}…`

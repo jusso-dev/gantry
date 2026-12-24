@@ -6,7 +6,7 @@
 
 ## Purpose and access
 
-The Transfers page (`/transfers`) is where you move files between security domains under a directional policy, review transfers held in quarantine, create tokenised external share links and dropboxes, enrol your own TOTP two-factor authentication, and (as an administrator) configure watched-folder connectors, OIDC/SSO providers and the AD/LDAPS directory.
+The Transfers page (`/transfers`) is where you move files between security domains under a directional policy, review transfers held in quarantine, create tokenised external share links and dropboxes, enrol your own TOTP two-factor authentication, and (as an administrator) configure watched-folder connectors and single sign-on.
 
 - **Navigation:** left sidebar, group **Sanitize & transfer**, item **Transfers**.
 - **Router gating:** none. Any signed-in user can open the page (`App.tsx` registers `transfers` inside the authenticated layout with no admin check). Unauthenticated visitors see the login page.
@@ -34,7 +34,7 @@ Access is decided per action, partly by the UI and finally by the backend. The b
 | List shares | Admins and auditors see all shares within clearance; others see only shares they created | Backend |
 | Revoke a share | Share creator or admin | Backend only |
 | TOTP enrol / verify / disable | The signed-in user for their own account; interactive session only (API keys rejected) | Backend |
-| Watched folders, OIDC/SSO providers, AD/LDAPS directory | Admin | UI hides the panels for non-admins; backend `AdminUser` |
+| Watched folders, single sign-on providers | Admin | UI hides the panels for non-admins; backend `AdminUser` |
 
 ## Layout
 
@@ -116,7 +116,7 @@ Three stacked sections, preceded by a section error banner when any load fails:
 
 1. **Two-factor authentication (TOTP)** — subtitle "Authenticator app enrollment and offline recovery codes." Available to every user.
 2. **Watched folders** — subtitle "Confined-root directories routed through Gatekeeper and directional policies." Admin only. Left (7/12): optional **Last sweep** result block, then the connector list. Right (5/12): the **Add watched folder** / **Edit connector: `<id>`** form.
-3. **OIDC & LDAPS** — subtitle "Map SSO claims and directory groups to roles and clearances. Secrets reference environment variables only." Admin only. Left half: **OIDC / SSO providers (n)** list and **Configure OIDC provider** form. Right half: **Active Directory / LDAPS** form.
+3. **Single sign-on** — Admin only. The list of providers, then the **Configure OIDC provider** form.
 
 ## Controls
 
@@ -291,48 +291,29 @@ After a page reload, a pending (unverified) enrolment shows "Verification pendin
 
 The form always sends `kind: "watched_folder"` for new connectors. There is no kind selector.
 
-**OIDC & LDAPS (admin): OIDC / SSO providers**
+**Single sign-on (admin)**
 
 | Control | Type | Options/default | Validation | Action/API |
 | --- | --- | --- | --- | --- |
 | **Refresh** | Button | — | — | `GET /api/v4/auth/sso/providers` |
-| Provider row | Display | Name, ID, `Enabled`/`Disabled`, issuer URL, `Client: <id>`, `Secret env: $<name>`, `Claim: <group claim>` | — | — |
+| Provider row | Display | Name, ID, `Enabled`/`Disabled`, issuer URL, client ID, group claim, and whether new people get an account | — | A SAML provider saved by an earlier version shows `SAML is not available` |
 | Edit (pencil) / Delete (bin) | Icon buttons, delete has no confirmation | — | — | Edit loads the provider into the form; delete calls `DELETE /api/v4/auth/sso/providers/{id}` |
 | **Reset** | Button | — | — | Clears the form |
-| **Provider ID \*** | Text, placeholder "keycloak-gov", `required` | Empty | Lower-cased, then `^[a-z0-9][a-z0-9_-]{0,63}$`: "Provider ID must use lowercase letters, digits, hyphens, or underscores." | Path parameter and `id` |
-| **Display name** | Text, placeholder "Agency OIDC" | Empty | Blank → ID | `name` |
-| **Issuer URL \*** | Text, placeholder "https://idp.agency.internal/realms/gantry", `required` | Empty | UI: "Issuer URL and Client ID are required." Backend validates by building a test authorise URL; failures return `400` with the validator's message. | `issuer_url` |
-| **Client ID \*** | Text, placeholder "gantry-web", `required` | Empty | As above | `client_id` |
-| **Client secret env var** | Text, placeholder "GANTRY_OIDC_CLIENT_SECRET" | `GANTRY_OIDC_CLIENT_SECRET` | Backend: must start with `GANTRY_OIDC_`, ≤ 128 characters, only `A–Z`, `0–9`, `_` (`400 "client_secret_env must start with 'GANTRY_OIDC_' and contain only uppercase ASCII letters, digits, and underscores"`) | `client_secret_env` |
-| **Group claim** | Text, placeholder "groups" | `groups` | — | `group_claim` |
-| **Scopes** | Text, placeholder "openid, profile, email, groups" | `openid, profile, email, groups` | Split on commas and whitespace; empty → `openid`, `profile`, `email` | `scopes` |
-| **Provider protocol** | Select | `OIDC (PKCE S256)` = `oidc` (default), `OAuth 2.0` = `oauth2`, `SAML 2.0` = `saml` | Backend accepts only these three | `kind` |
-| **Redirect URI (absolute)** | Text, placeholder "https://gantry.agency.gov.au/api/v4/auth/oidc/callback" | `<browser origin>/api/v4/auth/oidc/callback` | Backend URL validation when non-empty | `redirect_uri` |
-| **Group → role mappings** | Row editor (**Add mapping**, two text fields "Directory / IdP group" and value placeholder "approver, admin", remove ×) | No rows ("No group mappings configured.") | Rows with a blank group or no roles are dropped; roles split on commas | `role_mappings` |
-| **Group → clearance mappings** | Row editor, value placeholder "SECRET" | No rows | Rows with blank group or value are dropped | `clearance_mappings` |
-| **Enable OIDC provider** | Checkbox | Checked | — | `enabled` |
+| **Provider ID \*** | Text, `required` | Empty | Lower-cased, then `^[a-z0-9][a-z0-9_-]{0,63}$` | Path parameter and `id` |
+| **Display name** | Text | Empty | Blank → ID | `name`, shown on the sign-in button |
+| **Issuer URL \*** | Text, `required` | Empty | Must be a public `https://` address | `issuer_url`. The provider's other addresses are looked up from it. |
+| **Client ID \*** | Text, `required` | Empty | — | `client_id` |
+| **Client secret variable** | Text | Empty | Must start with `GANTRY_OIDC_`, ≤ 128 characters, only `A–Z`, `0–9`, `_` | `client_secret_env`. The server never returns it, so when you edit a provider, leave this blank to keep the saved one. |
+| **Group claim** | Text | `groups` | — | `group_claim` |
+| **Scopes** | Text | `openid, profile, email` | Split on commas and whitespace | `scopes`. Add `groups` only if the provider needs it. Entra ID rejects it. |
+| **Provider protocol** | Select | `OIDC (PKCE S256)` (default), `OAuth 2.0` | — | `kind`. Both use OpenID Connect. |
+| **Redirect URI (absolute)** | Text | `<browser origin>/api/v4/auth/oidc/callback` | Backend URL validation when non-empty | `redirect_uri`. Register the same address with the provider. |
+| **Group → role mappings** | Row editor | No rows | Rows with a blank group or no roles are dropped; roles split on commas | `role_mappings` |
+| **Group → clearance mappings** | Row editor | No rows | Rows with blank group or value are dropped | `clearance_mappings` |
+| **Allowed Entra tenant IDs** | Text | Empty | — | `allowed_tenant_ids`. Only needed when the issuer URL covers several tenants. |
+| **Create an account when someone first signs in** | Checkbox | Off | — | `allow_jit_provisioning`. While it is off, nobody new can sign in with this provider. |
+| **Enable OIDC provider** | Checkbox | Checked | — | `enabled`. Enabled providers appear on the sign-in page. |
 | **Save OIDC provider** | Submit | — | As above | `PUT /api/v4/auth/sso/providers/{id}` |
-
-**OIDC & LDAPS (admin): Active Directory / LDAPS**
-
-| Control | Type | Options/default | Validation | Action/API |
-| --- | --- | --- | --- | --- |
-| **Reload** | Button | — | — | `GET /api/v4/auth/directory` |
-| **Enable LDAPS / AD directory integration** | Checkbox + status (`Active`/`Disabled`, reflects the unsaved checkbox) | Server value (default off) | Backend: enabled with blank host → `400 "Directory host is required when directory synchronization is enabled"` | `enabled` |
-| **Transport** | Select | `LDAPS (TLS 636)` = `ldaps` (default), `LDAP + StartTLS` = `ldap_starttls` | Backend rejects anything else: `400 "Directory protocol must be 'ldaps' or 'ldap_starttls' (plaintext LDAP is not permitted)"` | `protocol`. Changing it does not change the port. |
-| **Directory host** | Text, placeholder "ad.agency.internal" | Server value | See Enable | `host` |
-| **Port** | Number, 1–65535 | Server value (default 636) | Non-numeric → 636 | `port` |
-| **Base DN** | Text | Server value; UI placeholder default `DC=agency,DC=internal` only if the server omits the field | — | `base_dn` |
-| **Bind DN** | Text | Server value; fallback `CN=svc-gantry,OU=ServiceAccounts,DC=agency,DC=internal` | — | `bind_dn` |
-| **Bind password env var** | Text | Server value; fallback `GANTRY_LDAP_BIND_PASSWORD` | Blank is stored as unset; no format check | `bind_password_env` |
-| **User search filter** | Text | Server value (server default `(objectClass=person)`) | — | `user_filter` |
-| **Group search filter** | Text | Server value | — | `group_filter` |
-| **Sync interval (min)** | Number, 1–1440 | Server value (default 15) | Non-numeric → 15; backend clamps 1–1440 | `sync_interval_mins` |
-| **AD group DN → role mappings** | Row editor, value placeholder "approver, user" | Server mappings | As OIDC | `role_mappings` |
-| **AD group DN → clearance mappings** | Row editor, value placeholder "PROTECTED" | Server mappings | As OIDC | `clearance_mappings` |
-| **Save directory configuration** | Submit | — | As above | `PUT /api/v4/auth/directory` |
-
-Static notes in this panel: "TLS required (`ldaps` or `ldap_starttls`); plaintext LDAP is rejected." and "Bind passwords are read from the host environment variable at runtime and never stored in SQLite."
 
 ## User flows
 
@@ -502,24 +483,14 @@ For a pending (unverified) enrolment, **Confirm disable** cancels it without a c
 
 Editing through this form can drop fields the form does not show; see known issues.
 
-### 19. Configure an OIDC/SSO provider (administrators)
+### 19. Set up single sign-on (administrators)
 
-1. Export the client secret on the Gantry host in a variable whose name starts with `GANTRY_OIDC_`.
-2. In **Configure OIDC provider**, fill **Provider ID**, **Display name**, **Issuer URL**, **Client ID**, **Client secret env var**, **Group claim**, **Scopes**, **Provider protocol** and **Redirect URI (absolute)**.
-3. Add group → role and group → clearance mappings.
-4. Leave **Enable OIDC provider** ticked to make it available at login.
-5. Click **Save OIDC provider**. Toast `Saved OIDC/SSO provider "<id>".` The form resets and the list reloads.
-6. To change a provider, click its pencil, edit, and save. To remove it, click the bin (toast `Deleted OIDC provider "<id>".`).
-
-Login starts at `GET /api/v4/auth/oidc/{id}/authorize`, which only works for enabled providers. Whether `oauth2` and `saml` providers have a working login flow is not clear from the code reviewed; the authorise and callback handlers are OIDC-oriented.
-
-### 20. Configure AD/LDAPS (administrators)
-
-1. Export the bind password on the Gantry host (for example `GANTRY_LDAP_BIND_PASSWORD`).
-2. In **Active Directory / LDAPS**, tick **Enable LDAPS / AD directory integration**.
-3. Choose **Transport**, then set **Port** to match (636 for LDAPS, typically 389 for StartTLS; the port does not change automatically).
-4. Fill **Directory host**, **Base DN**, **Bind DN**, **Bind password env var**, both search filters, **Sync interval (min)** and the group mappings.
-5. Click **Save directory configuration**. Toast "Saved AD/LDAP directory sync configuration." and the form reloads from the server.
+1. Register Gantry with your identity provider as a web application, with the redirect URI `https://<your-gantry-host>/api/v4/auth/oidc/callback`.
+2. Put the client secret on the Gantry host in a variable whose name starts with `GANTRY_OIDC_`, and restart Gantry.
+3. In **Configure OIDC provider**, fill in the ID, display name, issuer URL, client ID and client secret variable.
+4. Add group → role and group → clearance mappings. For Entra ID, use group object IDs.
+5. Tick **Create an account when someone first signs in**, unless everyone already has an account from this provider. Someone in none of the mapped groups gets the `user` role and the lowest clearance.
+6. Click **Save OIDC provider**, sign out, and try the new button on the sign-in page.
 
 ### Not on this page
 
@@ -561,7 +532,7 @@ Diode bundle packaging/ingest, structured-payload validation, signed release rec
 
 - **Quarantine, you submitted or sponsored the item:** red alert "Separation of duties: submitter cannot self-approve" — "Signed in as `<you>`, who submitted this transfer. Another authorized reviewer (`approver` or `admin`) must review and release it." Justification, override and all three buttons are disabled. The comparison is case-insensitive and covers the sponsor too. If the backend is reached anyway (for example by API), it returns `403 "Separation of duties violation: submitter cannot review or approve their own transfer"` or `403 "Separation of duties violation: share or connector sponsor cannot review or approve transfers they sponsored"` and writes a `transfer.sod_blocked` audit entry. Admins are not exempt.
 - **Quarantine, you are not an approver or admin:** amber notice "Reviewer authorization required" — "Only accounts with `approver` or `admin` privileges may approve, remediate, or reject quarantined transfers." Controls are disabled. Backend: `403 "Approver or administrator role required to review quarantined transfers"`. Users without approver, auditor or admin roles only see their own submissions in the queue.
-- **Folders & identity, non-admin:** **Watched folders** shows "Administrator privileges are required to manage watched folders."; **OIDC & LDAPS** shows "Administrator privileges are required to configure OIDC and LDAPS identity providers." No admin API calls are made. The TOTP section still works.
+- **Folders & identity, non-admin:** **Watched folders** shows "Administrator privileges are required to manage watched folders."; **Single sign-on** shows "Only administrators can set up single sign-on." No admin API calls are made. The TOTP section still works.
 - **External shares, non-approver choosing a read-capable mode:** the form submits and the backend returns 403 (see Controls).
 - **Clearance:** items above your clearance are omitted from the quarantine and share lists; direct actions on them return `403 "Insufficient classification clearance"`.
 
@@ -573,9 +544,7 @@ These are behaviours of the current code, not intended usage:
 2. **Partial-quorum approvals show a "approved and released" toast** even though the item stays `pending_review` until enough distinct approvers have approved.
 3. **Callback URL placeholder uses a forbidden host.** `*.internal` hosts are always rejected by the backend.
 4. **Editing a connector can drop fields.** The page keeps `mft_config` and the connector's kind, but `retention_days` and `retention_purpose` are lost on save.
-5. **Editing an OIDC provider resets hidden settings.** The backend never returns `client_secret_env` in the list, so the page shows `$GANTRY_OIDC_CLIENT_SECRET` for every provider and saves that default on edit. `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `userinfo_endpoint`, `allowed_tenant_ids` and `allow_jit_provisioning` are also dropped on save.
-6. **No LDAP client found.** The directory configuration is stored and returned, but no code that connects to the directory or syncs users was found in the server crates.
-7. Upper-case connector or provider IDs created through the API are lower-cased by the page on save, which creates a new record instead of updating the original.
+5. Upper-case connector or provider IDs created through the API are lower-cased by the page on save, which creates a new record instead of updating the original.
 
 ## Related API endpoints
 
@@ -600,5 +569,4 @@ These are behaviours of the current code, not intended usage:
 | GET | `/api/v4/auth/sso/providers` | Public (admins get full config) | OIDC provider list |
 | PUT/DELETE | `/api/v4/auth/sso/providers/{id}` | Admin | Save / delete OIDC provider |
 | GET | `/api/v4/auth/oidc/{id}/authorize`, `/api/v4/auth/oidc/callback` | Public | SSO login, not this page |
-| GET/PUT | `/api/v4/auth/directory` | Admin | Active Directory / LDAPS |
 | GET | `/api/v4/transfer/quarantine/{id}/receipt`, `/api/v4/transfer/status/{id}`, `/api/v4/transfer/report/monthly`; POST `/api/v4/transfer/receipt/verify` | Various | Not in UI |

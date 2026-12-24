@@ -161,7 +161,7 @@ test.describe('Gantry E2E Workbench', () => {
     await page.getByRole('tab', { name: /Folders & identity/i }).click();
     await expect(page.getByText(/Two-factor authentication \(TOTP\)/i)).toBeVisible();
     await expect(page.getByText(/Watched folders/i).first()).toBeVisible();
-    await expect(page.getByText(/OIDC & LDAPS/i).first()).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Single sign-on' })).toBeVisible();
   });
 
   test('CDR Policies, System Status, Search, and Account pages load cleanly', async ({ page }) => {

@@ -34,8 +34,9 @@ Each cell is the number of files stopped out of the number sent. For scripts, an
 - **The email gateway holds harmless bzip2, xz, Zstandard and 7z files for review.** Its profile also looks for vulnerable software inside archives, and that check cannot open these formats.
 - **RTF files with an embedded file are always held,** except by ICAP, which removes it. Exploits often arrive that way, so harmless ones are not in the last row.
 - **PDFs, and pages whose text is broken up by formatting, are not in the malware row,** because a signature that only appears as words on a page is not malware.
-- **Deliberately disguised text is not all recognised.** Bold text, character codes, and invisible characters inside a word are handled. Look-alike letters from other alphabets, pictures of text, and PDF fonts made to say they draw different letters are not.
-- **Files the scanner reads but no rule recognises are delivered.** Examples are markings inside images and scans, which would need text recognition.
+- **Deliberately disguised text is not all recognised.** Bold text, character codes, invisible characters inside a word, and look-alike letters from other alphabets are handled. PDF fonts made to say they draw different letters are not.
+- **Text in pictures and scans is read only if `GANTRY_OCR_MODELS` is set, as it is in the container.** This table was produced without it; `picture_text.rs` tests it separately. It reads printed English and makes mistakes. In a trial on 100 synthetic A4 pages at 75 to 300 dots per inch, some blurred, skewed, or noisy, it found 98 of the markings. Handwriting, very small text, and photos taken at an angle will do worse.
+- **Files the scanner reads but no rule recognises are delivered.**
 - The test uses the built-in `default` and `email-gateway` profiles and the `external-exchange` policy, with one dirty word added. Other settings can be weaker.
 - The test runs file parsing inside the test process. To check the separate sandbox on a Linux deployment, run `gantry --sandbox-selftest`.
 

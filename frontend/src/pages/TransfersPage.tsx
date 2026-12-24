@@ -9,7 +9,6 @@ import {
   Edit3,
   Eye,
   EyeOff,
-  Info,
   KeyRound,
   Link2,
   Loader2,
@@ -4246,9 +4245,8 @@ function IdentityAndConnectorsTab({
                         <span>Claim: {prov.group_claim}</span>
                         <span className="text-[var(--color-rule-strong)]">·</span>
                         <span>
-                          {prov.allow_jit_provisioning
-                            ? 'New people get an account'
-                            : 'Existing accounts only'}
+                          New accounts:{' '}
+                          {prov.allow_jit_provisioning ? 'created at first sign-in' : 'not created'}
                         </span>
                       </div>
                     </div>
@@ -4259,7 +4257,7 @@ function IdentityAndConnectorsTab({
               {/* OIDC Provider Form */}
               <form
                 onSubmit={(e) => void handleSaveSsoProvider(e)}
-                className="space-y-3"
+                className="space-y-3 max-w-3xl"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-medium text-[var(--color-ink-2)]">
@@ -4310,10 +4308,31 @@ function IdentityAndConnectorsTab({
                     type="text"
                     value={ssoDraft.issuer_url}
                     onChange={(e) => setSsoDraft({ ...ssoDraft, issuer_url: e.target.value })}
-                    placeholder="https://idp.agency.internal/realms/gantry"
+                    placeholder="https://login.microsoftonline.com/<tenant ID>/v2.0"
                     className="g-input h-8 font-mono text-xs"
                     required
                   />
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="sso-tenants"
+                    className="block text-[11px] font-medium text-[var(--color-ink-2)]"
+                  >
+                    Allowed Entra tenant IDs
+                  </label>
+                  <input
+                    id="sso-tenants"
+                    type="text"
+                    value={ssoTenantsText}
+                    onChange={(e) => setSsoTenantsText(e.target.value)}
+                    aria-describedby="sso-tenants-help"
+                    className="g-input h-8 font-mono text-xs"
+                  />
+                  <p id="sso-tenants-help" className="text-[11px] text-[var(--color-muted)]">
+                    Required if the issuer URL contains “common”, “organizations” or “{'{tenantid}'}”;
+                    otherwise every sign-in fails. Separate IDs with commas.
+                  </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -4421,44 +4440,25 @@ function IdentityAndConnectorsTab({
                   onChange={setSsoClearanceRows}
                 />
 
-                <div className="space-y-1">
-                  <label
-                    htmlFor="sso-tenants"
-                    className="block text-[11px] font-medium text-[var(--color-ink-2)]"
-                  >
-                    Allowed Entra tenant IDs
+                <div className="space-y-0.5">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={ssoDraft.allow_jit_provisioning}
+                      onChange={(e) =>
+                        setSsoDraft({ ...ssoDraft, allow_jit_provisioning: e.target.checked })
+                      }
+                      aria-describedby="sso-jit-help"
+                      className="accent-[var(--color-accent)]"
+                    />
+                    <span>Create an account when someone first signs in</span>
                   </label>
-                  <input
-                    id="sso-tenants"
-                    type="text"
-                    value={ssoTenantsText}
-                    onChange={(e) => setSsoTenantsText(e.target.value)}
-                    className="g-input h-8 font-mono text-xs"
-                  />
-                  <p className="text-[11px] text-[var(--color-muted)]">
-                    Only needed when the issuer URL covers several tenants, such as one with
-                    “organizations” in it.
+                  <p id="sso-jit-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
+                    New accounts get the lowest clearance unless a group mapping raises it. While this
+                    is off, only people who have signed in through this provider before can use it, so
+                    nobody can use a new provider. Accounts made in Gantry are not linked to it.
                   </p>
                 </div>
-
-                <label className="flex items-start gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={ssoDraft.allow_jit_provisioning}
-                    onChange={(e) =>
-                      setSsoDraft({ ...ssoDraft, allow_jit_provisioning: e.target.checked })
-                    }
-                    className="accent-[var(--color-accent)] mt-0.5"
-                  />
-                  <span>
-                    Create an account when someone first signs in
-                    <span className="block text-[11px] text-[var(--color-muted)]">
-                      Without this, only people who already have an account from this provider can
-                      sign in. Anyone your provider lets through gets the lowest clearance unless a
-                      group below raises it.
-                    </span>
-                  </span>
-                </label>
 
                 <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
                   <input

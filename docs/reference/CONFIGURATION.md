@@ -256,6 +256,9 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 | `--metrics-public` | `GANTRY_METRICS_PUBLIC` | Flag / `true`, `false` | `false` | Allow unauthenticated `GET /metrics`. |
 | `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | Unsigned 32-bit integer | `600` | Requests per minute per client IP. `0` disables rate limiting. |
 | `--require-mfa` | `GANTRY_REQUIRE_MFA` | Flag / `true`, `false` | `false` | Require active TOTP MFA before reviewing quarantined transfers. |
+| `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | Minutes | `15` | Sign people out after this long without activity. `0` sets no limit. |
+| `--ocr-models` | `GANTRY_OCR_MODELS` | Folder | Unset (`/usr/share/gantry/ocr` in the container) | Read the text in pictures and scanned pages, using the models in this folder. |
+| `--ocr-seconds` | `GANTRY_OCR_SECONDS` | Seconds | `30` | Time allowed for the pictures in one file. |
 | `--ism-password-policy` | `GANTRY_ISM_PASSWORD_POLICY` | Flag / `true`, `false` | `false` | Enforce ISM-0421 password complexity on user passwords. |
 
 ### `--cors-origins` / `GANTRY_CORS_ORIGINS`
@@ -296,6 +299,20 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 - Fixed 60-second window. Over-limit requests get HTTP 429 with `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`, `X-RateLimit-Reset` and `Retry-After`. Allowed requests also carry the rate-limit headers.
 - `/healthz` is not rate limited. `/readyz` is, which matters if a load balancer probes it often.
 - Example: `GANTRY_API_RATE_LIMIT_RPM=0` (disable, for example behind a proxy that already rate limits)
+
+### `--session-idle-minutes` / `GANTRY_SESSION_IDLE_MINUTES`
+
+- Applies to console sessions, not to API keys. Sessions also end 24 hours after sign-in, whatever this is.
+- Keyboard and pointer input counts as activity. Requests that an open page makes by itself do not: the console marks them with `X-Gantry-Background`.
+- Live updates (WebSocket) stop within 5 seconds of the session ending.
+- A script that uses a session cookie keeps its session alive with every request it sends.
+
+### `--ocr-models` / `GANTRY_OCR_MODELS`
+
+- The folder must hold `text-detection.onnx` and `text-recognition.onnx`, which are in `models/ocr` in the source. Gantry does not start if they cannot be loaded.
+- Covers JPEG, PNG, GIF, BMP, WebP, TIFF, ICO, PNM, and QOI files, and those inside archives, email, and Office files. In PDF files it covers JPEG, fax (CCITT), and uncompressed or Flate pictures. JBIG2 and JPEG 2000 scans cannot be opened, so those files are held.
+- It reads English letters. Handwriting, very small or faint text, and pictures in legacy Office files (`.doc`, `.xls`, `.ppt`) or in EMF and WMF format are not covered.
+- A page takes about a second or two of processor time. `--ocr-seconds` limits each file, and ICAP uploads stop at 10 seconds because the proxy is waiting. A file that runs out of time is held, so raise the limit if you transfer long scanned documents.
 
 ### `--require-mfa` / `GANTRY_REQUIRE_MFA`
 
@@ -819,7 +836,6 @@ Some settings stored in the database do not hold a secret. They hold the **name*
 | OIDC/SSO provider client secret | `client_secret_env` | `GANTRY_OIDC_` followed by at least one of `A-Z 0-9 _`; at most 128 characters | **Transfers** → **Folders & identity**, or `PUT /api/v4/auth/sso/providers/{id}` | Each OIDC callback. Missing or empty: no `client_secret` is sent. |
 | MFT connector secret (SFTP, SMB, S3, SharePoint) | `mft_config.secret_env` | `GANTRY_MFT_` followed by at least one of `A-Z 0-9 _`; at most 128 characters | **Transfers** → **Folders & identity**, or `PUT /api/v4/transfer/connectors/{id}` | Each connector run. Missing: run fails with `Required MFT secret environment variable '<name>' is not set`. |
 | MDE indicator sink (API-created) | `client_secret_env` | `GANTRY_MDE_` followed by at least one of `A-Z 0-9 _`; at most 64 characters. Default `GANTRY_MDE_CLIENT_SECRET` | **Status** → **Add sink**, or `POST /api/v4/system/sinks` | Each push. When a sink reads its secret from the environment, its `token_url` must be `https://`. |
-| AD/LDAP directory bind password | `bind_password_env` | Not validated | **Transfers** → **Folders & identity**, or `PUT /api/v4/auth/directory` | Stored only. No code in this tree reads the variable or performs directory synchronisation. |
 
 The prefixes stop a stored setting from reading unrelated secrets such as `GANTRY_ADMIN_PASSWORD`.
 
@@ -924,7 +940,6 @@ These are changed at run time from the console or API, take effect without a res
 | External shares | **Transfers** → **External shares** | `/api/v4/shares` | |
 | Connectors (watched folders, SFTP, SMB, S3, SharePoint) | **Transfers** → **Folders & identity** | `/api/v4/transfer/connectors/{id}` | Paths confined under `<data-dir>/transfers/`; secrets via `GANTRY_MFT_*` (§16). |
 | OIDC/SSO providers | **Transfers** → **Folders & identity** | `/api/v4/auth/sso/providers/{id}` | Secrets via `GANTRY_OIDC_*` (§16). Encrypted at rest when enabled. |
-| AD/LDAP directory | **Transfers** → **Folders & identity** ("Enable LDAPS / AD directory integration") | `/api/v4/auth/directory` | Protocol must be `ldaps` or `ldap_starttls`; sync interval clamped to 1 to 1440 minutes. Stored only; no synchronisation code found. |
 | TOTP MFA (own account) | **Transfers** → **Folders & identity** | `/api/v4/auth/mfa/enroll`, `/verify`, `/disable` | Admin reset: `DELETE /api/v4/user/{username}/mfa`. |
 | Services | **Services** (`/manage/services`) | `PUT /api/v4/service/{name}` | Fields: `enabled`, `timeout`, `accepts`, `rejects`, `disable_cache`, `default_result_classification`, `description`, `category`, `stage`, `config`, `submission_params`. Submitters may override only `SafelistBadlist.drop_safelisted` and `Extract.max_extracted`. |
 | Signatures, heuristics, workflows | **Signatures**, **Heuristics**, **Workflows** | `/api/v4/signature`, `/api/v4/heuristic`, `/api/v4/workflow` | |
@@ -1173,7 +1188,7 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `GANTRY_VT_API_KEY`, `GANTRY_VT_APIKEY`, `GANTRY_VT_URL` | 13 |
 | `GANTRY_VULN_DB_PATH` | 14 |
 | `GANTRY_WEBHOOK_URL`, `GANTRY_WEBHOOK_SECRET` | 15 |
-| `GANTRY_OIDC_*`, `GANTRY_MFT_*`, `GANTRY_MDE_*` (named secrets), LDAP `bind_password_env` | 16 |
+| `GANTRY_OIDC_*`, `GANTRY_MFT_*`, `GANTRY_MDE_*` (named secrets) | 16 |
 | `RUST_LOG`, `HOSTNAME`, `PATH`, `TMPDIR`/`TEMP`/`TMP` | 17 |
 | `GANTRY_BIND_HOST`, `GANTRY_PORT` | 19 |
 | Tooling variables | 22 |
