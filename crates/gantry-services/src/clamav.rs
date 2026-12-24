@@ -15,7 +15,7 @@ use crate::external_intel::{
 };
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
-    SectionBuilder, ServiceOutput, ServiceRequest,
+    ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
 };
 
 const SERVICE_NAME: &str = "ClamAV";
@@ -353,8 +353,9 @@ async fn scan_clamd_at(addrs: &[SocketAddr], bytes: &[u8]) -> anyhow::Result<Cla
 
 /// Core Antivirus service speaking pure-Rust async `zINSTREAM\0` to a `clamd` daemon.
 ///
-/// Gracefully returns an empty `ServiceOutput` with zero errors when `GANTRY_CLAMD_ADDR` /
-/// `CLAMD_ADDR` / service param `addr` is unset or the daemon is unreachable.
+/// Returns an empty `ServiceOutput` when no address is configured (`GANTRY_CLAMD_ADDR` /
+/// `CLAMD_ADDR`). Once configured, an unreachable daemon is an error: the file was not scanned,
+/// so it must not be reported or cached as clean.
 #[derive(Debug, Default, Clone)]
 pub struct ClamAvService {
     addr: Option<String>,
@@ -490,6 +491,27 @@ impl GantryService for ClamAvService {
         )
     }
 
+    fn scan_engine(
+        &self,
+        classification: &str,
+        _settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<ScanEngineAvailability> {
+        let Some(addr) = self.resolve_addr() else {
+            return Some(ScanEngineAvailability::NotConfigured);
+        };
+        // A host name is resolved when the scan runs, which reports the same problem then.
+        let is_public = normalize_tcp_addr(&addr)
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| !is_private_network_ip(a.ip()));
+        if is_public && is_tlp_red(classification) {
+            return Some(ScanEngineAvailability::Withheld(
+                "clamd outside the private network may not receive files at this classification"
+                    .to_string(),
+            ));
+        }
+        Some(ScanEngineAvailability::Ready)
+    }
+
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
         if req.file_bytes.is_empty() {
             return Ok(ServiceOutput::default());
@@ -526,6 +548,10 @@ impl GantryService for ClamAvService {
                 req.file_info.classification
             ));
             out.add_section(sec);
+            out.add_temp_data(
+                crate::SCAN_INCOMPLETE_KEY,
+                serde_json::json!("clamd outside the private network may not receive this file"),
+            );
             return Ok(out.build());
         }
 
@@ -555,8 +581,8 @@ impl GantryService for ClamAvService {
                     tracing::warn!(addr = %addr, error = %err, "clamd unreachable under fail_closed policy; blocking file");
                     return Ok(clamav_fail_closed_output(&addr, &err.to_string()));
                 }
-                tracing::debug!(addr = %addr, error = %err, "clamd unreachable or scan failed; skipping offline");
-                return Ok(ServiceOutput::default());
+                tracing::warn!(addr = %addr, error = %err, "clamd unreachable or scan failed");
+                return Err(anyhow!("clamd did not complete the scan"));
             }
         };
 

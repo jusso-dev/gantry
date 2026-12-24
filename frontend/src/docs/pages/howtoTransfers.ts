@@ -1141,7 +1141,7 @@ export const PAGES: DocPage[] = [
             { cells: ['`quarantine_subdir`', '`quarantine`', 'Same rules.'] },
             { cells: ['Directional policy', 'Default `one-way-low-to-high`', '`directional_policy_name`.'] },
             { cells: ['Gatekeeper profile', 'Default `default`', '`profile_name`.'] },
-            { cells: ['Poll interval (s)', '`30`; 5–86400', '`poll_interval_secs`. Stored only; see known issues.'] },
+            { cells: ['Poll interval (s)', '`30`; 5–86400', '`poll_interval_secs`. Enabled connectors run on this interval, at most every 10 seconds.'] },
             { cells: ['Source classification', 'Unrestricted level', '`classification`.'] },
             { cells: ['Target classification', 'Unrestricted level', '`target_classification`.'] },
             { cells: ['Enabled', 'Checked', '`enabled`.'] },

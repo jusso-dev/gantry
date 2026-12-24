@@ -481,7 +481,8 @@ async fn feature_1_and_2_dual_control_quorum_and_diode_udp_fec_recovery_e2e() {
     assert_eq!(stats.chunks_recovered_via_fec, 2);
     assert_eq!(recovered_bundle, bundle_bytes);
 
-    // 10. Ingest the FEC-reconstructed bundle on the high side -> verified & accepted!
+    // 10. Ingest the FEC-reconstructed bundle on the receiving side. It is verified and recorded, and
+    //     held for a person because this bundle moves SECRET material down to PROTECTED.
     let ingest_resp = app
         .clone()
         .oneshot(
@@ -509,7 +510,18 @@ async fn feature_1_and_2_dual_control_quorum_and_diode_udp_fec_recovery_e2e() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(ingest_json["api_response"]["accepted"], true);
+    assert_eq!(
+        ingest_json["api_response"]["accepted"], false,
+        "{ingest_json}"
+    );
+    assert_eq!(
+        ingest_json["api_response"]["pass2_policy"]["direction"],
+        "high_to_low"
+    );
+    let transfer_id = ingest_json["api_response"]["local_transfer_id"]
+        .as_str()
+        .unwrap();
+    assert!(transfer_id.starts_with("tx-"), "{ingest_json}");
     assert_eq!(
         ingest_json["api_response"]["manifest"]["sequence_number"],
         seq

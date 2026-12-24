@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -722,10 +722,14 @@ impl Dispatcher {
                             }
                         }
                         StageExecOutcome::Executed(mut exec) => {
-                            let incomplete_reason = exec
-                                .temp_data_updates
-                                .remove(gantry_services::SCAN_INCOMPLETE_KEY)
-                                .map(|v| v.as_str().unwrap_or("content was skipped").to_string());
+                            let mut note = |key: &str| {
+                                exec.temp_data_updates.remove(key).map(|v| {
+                                    v.as_str().unwrap_or("content was skipped").to_string()
+                                })
+                            };
+                            let incomplete_reason = note(gantry_services::SCAN_INCOMPLETE_KEY);
+                            let mut unavailable_reason =
+                                note(gantry_services::SCAN_UNAVAILABLE_KEY);
                             if !exec.temp_data_updates.is_empty() {
                                 let td = Arc::make_mut(&mut file_temp_data);
                                 for (k, v) in &exec.temp_data_updates {
@@ -735,13 +739,18 @@ impl Dispatcher {
 
                             // 1. Post-process sections FIRST (clearance-scoped ATT&CK enrichment,
                             //    badlist-before-safelist evaluation, score floor >= 0).
-                            self.post_process_sections(
-                                &exec.spec.name,
-                                &submission.classification,
-                                &submitter_c12n,
-                                &mut exec.sections,
-                            )
-                            .await;
+                            let lists_checked = self
+                                .post_process_sections(
+                                    &exec.spec.name,
+                                    &submission.classification,
+                                    &submitter_c12n,
+                                    &mut exec.sections,
+                                )
+                                .await;
+                            if lists_checked.is_err() && unavailable_reason.is_none() {
+                                unavailable_reason =
+                                    Some("the badlist could not be checked".to_string());
+                            }
 
                             // 2. Compute fail-closed `final_c12n` across:
                             //    submission.classification, file_info.classification,
@@ -794,7 +803,11 @@ impl Dispatcher {
                             //    to filestore/DB, or buffering native extracted artifacts.
                             let mut batch_new_extracted: u32 = 0;
                             let mut truncated = false;
-                            if let Some(reason) = incomplete_reason {
+                            for (reason, error_type) in [
+                                (incomplete_reason, ErrorType::MaxFilesReached),
+                                (unavailable_reason, ErrorType::ServiceDown),
+                            ] {
+                                let Some(reason) = reason else { continue };
                                 truncated = true;
                                 self.record_dispatch_error(
                                     backend,
@@ -802,7 +815,7 @@ impl Dispatcher {
                                     &item.sha256,
                                     &exec.spec.name,
                                     &exec.spec.version,
-                                    ErrorType::MaxFilesReached,
+                                    error_type,
                                     reason,
                                     &final_c12n,
                                     &mut error_keys,
@@ -1335,11 +1348,26 @@ impl Dispatcher {
         // race and preventing higher-classified YARA rules from running on lower-classified scans.
         let (tool_version, req_signatures): (Option<String>, Arc<dyn SignatureProvider>) =
             if spec.name.eq_ignore_ascii_case("YaraScanner") {
-                let sigs = self.signatures.deployed_signatures_for_clearance(
+                let sigs = match self.signatures.deployed_signatures_for_clearance(
                     &self.storage.markings,
                     submission_c12n,
                     submitter_c12n,
-                );
+                ) {
+                    Ok(sigs) => sigs,
+                    // Scanning with no rules would report every file as clean.
+                    Err(err) => {
+                        warn!(error = %err, "failed to load deployed signatures");
+                        return StageExecOutcome::Failed(make_analysis_error(
+                            sha256,
+                            &spec,
+                            "",
+                            ErrorType::Exception,
+                            "the deployed signatures could not be read".to_string(),
+                            true,
+                            submission_c12n,
+                        ));
+                    }
+                };
                 let tv = compute_yara_tool_version(&sigs);
                 (Some(tv), Arc::new(StaticSignatureProvider::new(sigs)))
             } else {
@@ -2097,9 +2125,7 @@ impl Dispatcher {
             let accepted = if spec.accepts.is_empty() || spec.accepts == ".*" {
                 true
             } else {
-                Regex::new(&spec.accepts)
-                    .map(|re| re.is_match(file_type))
-                    .unwrap_or(false)
+                file_type_matches(&spec.accepts, file_type)
             };
             if !accepted {
                 continue;
@@ -2109,8 +2135,7 @@ impl Dispatcher {
                 .rejects
                 .as_deref()
                 .filter(|r| !r.is_empty())
-                .and_then(|pat| Regex::new(pat).ok())
-                .is_some_and(|re| re.is_match(file_type));
+                .is_some_and(|pat| file_type_matches(pat, file_type));
             if rejected {
                 continue;
             }
@@ -2148,7 +2173,8 @@ impl Dispatcher {
         submission_c12n: &str,
         submitter_c12n: &str,
         sections: &mut Vec<ResultSection>,
-    ) {
+    ) -> anyhow::Result<()> {
+        let mut checked = Ok(());
         let scoped_lists = self.lists.scoped(
             self.storage.markings.clone(),
             submission_c12n,
@@ -2158,13 +2184,15 @@ impl Dispatcher {
         let skip_badlist_check = service_name.eq_ignore_ascii_case("SafelistBadlist");
 
         for sec in sections.iter_mut() {
-            self.post_process_section_recursive(
-                sec,
-                skip_badlist_check,
-                &scoped_lists,
-                &mut badlist_tag_hits,
-            )
-            .await;
+            let result = self
+                .post_process_section_recursive(
+                    sec,
+                    skip_badlist_check,
+                    &scoped_lists,
+                    &mut badlist_tag_hits,
+                )
+                .await;
+            checked = checked.and(result);
         }
 
         if !badlist_tag_hits.is_empty() {
@@ -2221,6 +2249,7 @@ impl Dispatcher {
                 sections.push(sec);
             }
         }
+        checked
     }
 
     fn post_process_section_recursive<'a>(
@@ -2229,8 +2258,10 @@ impl Dispatcher {
         skip_badlist_check: bool,
         scoped_lists: &'a ScopedListLookup,
         badlist_hits: &'a mut Vec<(String, String, ListMatch)>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
         Box::pin(async move {
+            // A failed lookup is reported once every tag has been looked at.
+            let mut checked = Ok(());
             // 1. Heuristic ATT&CK enrichment, score floor/cap, and signature safelist suppression.
             if let Some(ref mut heur) = sec.heuristic {
                 let allow_negative =
@@ -2304,9 +2335,13 @@ impl Dispatcher {
                         && tag_type != "file.rule.badlist"
                         && tag_type != "file.rule.safelist"
                     {
-                        if let Some(m) = scoped_lists.check_badlist_tag(&tag_type, &val).await {
-                            badlist_hits.push((tag_type.clone(), val.clone(), m));
-                            is_badlisted_tag = true;
+                        match scoped_lists.check_badlist_tag(&tag_type, &val).await {
+                            Ok(Some(m)) => {
+                                badlist_hits.push((tag_type.clone(), val.clone(), m));
+                                is_badlisted_tag = true;
+                            }
+                            Ok(None) => {}
+                            Err(err) => checked = Err(err),
                         }
                     }
 
@@ -2314,7 +2349,7 @@ impl Dispatcher {
                         && scoped_lists
                             .check_safelist_tag(&tag_type, &val)
                             .await
-                            .is_some()
+                            .is_ok_and(|found| found.is_some())
                     {
                         let sl = sec.safelisted_tags.entry(tag_type.clone()).or_default();
                         if !sl.contains(&val) {
@@ -2344,14 +2379,17 @@ impl Dispatcher {
 
             // Recurse into subsections.
             for sub in &mut sec.subsections {
-                self.post_process_section_recursive(
-                    sub,
-                    skip_badlist_check,
-                    scoped_lists,
-                    badlist_hits,
-                )
-                .await;
+                let result = self
+                    .post_process_section_recursive(
+                        sub,
+                        skip_badlist_check,
+                        scoped_lists,
+                        badlist_hits,
+                    )
+                    .await;
+                checked = checked.and(result);
             }
+            checked
         })
     }
 
@@ -3015,7 +3053,7 @@ fn is_allowed_user_service_param(service_name: &str, param_key: &str) -> bool {
     )
 }
 
-fn build_effective_service_params(
+pub(crate) fn build_effective_service_params(
     spec: &ServiceSpec,
     params: &SubmissionParams,
 ) -> BTreeMap<String, serde_json::Value> {
@@ -3071,6 +3109,27 @@ fn is_sync_cpu_bound_native_service(service_name: &str) -> bool {
 
 /// Deterministic fingerprint of a pinned YARA signature snapshot used for BOTH cache keys
 /// and execution (eliminating TOCTOU between `compute_tool_version` and `YaraScannerService`).
+/// Match a service's `accepts` or `rejects` pattern. An invalid pattern matches nothing.
+///
+/// Compiled patterns are kept, because every file of an archive is checked against every service
+/// and compiling took longer than scanning.
+fn file_type_matches(pattern: &str, file_type: &str) -> bool {
+    const MAX_CACHED_PATTERNS: usize = 256;
+    static COMPILED: LazyLock<Mutex<HashMap<String, Option<Regex>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let mut compiled = COMPILED.lock().unwrap_or_else(|e| e.into_inner());
+    if !compiled.contains_key(pattern) {
+        if compiled.len() >= MAX_CACHED_PATTERNS {
+            compiled.clear();
+        }
+        compiled.insert(pattern.to_string(), Regex::new(pattern).ok());
+    }
+    let regex = compiled[pattern].clone();
+    drop(compiled);
+    regex.is_some_and(|re| re.is_match(file_type))
+}
+
 fn compute_yara_tool_version(sigs: &[Signature]) -> String {
     let mut map = BTreeMap::new();
     for sig in sigs {

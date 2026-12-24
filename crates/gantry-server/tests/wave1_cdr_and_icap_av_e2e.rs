@@ -862,6 +862,13 @@ async fn wave1_outbound_icap_multi_av_and_http_routes_e2e() {
         .sum();
     assert_eq!(dead_score, 1000, "fail_closed outage must score 1000");
 
+    // One appliance answering does not make up for another that is down.
+    let partial_cfg = format!("sophos={sophos_uri},{dead_cfg}");
+    let partial = make_service_request("a.txt", b"Briefing".to_vec(), &partial_cfg, false, 1);
+    let partial_out = svc.execute(&partial).await.unwrap();
+    let note = &partial_out.temp_data_updates[gantry_services::SCAN_UNAVAILABLE_KEY];
+    assert_eq!(note, "no verdict from dead");
+
     // 5. Direct health probe (`OPTIONS`) verifies both engines + ISTags
     let health = check_icap_av_health(Some(&endpoints_cfg), true, 2).await;
     assert!(health.configured);

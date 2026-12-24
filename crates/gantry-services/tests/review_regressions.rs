@@ -174,7 +174,7 @@ fn mime_walker_reaches_nested_parts_and_rebuilds_only_what_changed() {
         replace_mime_leaves(&nested, &Default::default()).unwrap(),
         nested
     );
-    let rebuilt = replace_mime_leaves(&nested, &[(1, b"NEW".to_vec())].into()).unwrap();
+    let rebuilt = replace_mime_leaves(&nested, &[(1, b"NEW".to_vec().into())].into()).unwrap();
     let after = collect_mime_leaves(&rebuilt).unwrap();
     assert_eq!(after[0].bytes, leaves[0].bytes);
     assert_eq!(after[1].bytes, b"NEW");

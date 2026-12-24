@@ -10,9 +10,9 @@ fuzz_target!(|data: &[u8]| {
     for preset in ["tlp", "au_pspf_ism"] {
         if let Some(cfg) = config_from_preset(preset) {
             if let Ok(eng) = ClassificationEngine::new(cfg) {
-                let _ = eng.normalize(&s);
+                let _ = eng.normalize_classification(&s, true);
                 let _ = eng.is_accessible(&s, &s);
-                let _ = eng.dominates(&s, &s);
+                let _ = eng.document_dominates(&s, &s);
             }
         }
     }

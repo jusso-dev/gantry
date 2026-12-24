@@ -20,8 +20,8 @@ use gantry_core::{
     pack_diode_bundle, remediation_steps_for_reasons, resolve_confined_transfer_dir,
     sign_release_receipt, spawn_transfer_notification, validate_callback_url,
     verify_and_unpack_diode_bundle, verify_signed_release_receipt, ContentInspectionReport,
-    DecryptOutcome, GatekeeperEvalOutput, IngressOptions, PersistMode, ReleaseReceiptManifest,
-    SignedReleaseReceipt, TransferNotificationEvent, TransferNotificationPayload,
+    DecryptOutcome, GatekeeperEvalOutput, ReleaseReceiptManifest, ReleaseScan, ReleaseScanRequest,
+    ScanScope, SignedReleaseReceipt, TransferNotificationEvent, TransferNotificationPayload,
 };
 use gantry_models::{
     check_separation_of_duties, ApiEnvelope, ApprovalDecision, CdrOutcome, CdrPolicy,
@@ -44,6 +44,7 @@ use uuid::Uuid;
 
 use crate::auth::{extract_session_cookie, AdminUser, AuthUser, CallerAuth, SESSION_COOKIE_NAME};
 use crate::cdr_sandbox::protect_bytes_with_isolation;
+use crate::connector_pull::{pull_remote_files, TEMP_PREFIX};
 use crate::enterprise_auth;
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
@@ -62,7 +63,11 @@ const DEFAULT_INLINE_SCAN_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
 const IDEMPOTENCY_IN_PROGRESS_TTL_SECS: i64 = 120;
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
-const MAX_CONNECTOR_SWEEP_FILES: usize = 32;
+pub(crate) const MAX_CONNECTOR_SWEEP_FILES: usize = 32;
+const INLINE_SCAN_TIMEOUT_SECS: u64 = 30;
+/// A watched file must be this old before a scheduled sweep takes it, so a copy still in progress
+/// is left alone.
+const WATCHED_FILE_SETTLE_SECS: u64 = 5;
 const DEFAULT_SHARE_EXPIRY_HOURS: u32 = 72;
 const MAX_SHARE_EXPIRY_HOURS: u32 = 24 * 365;
 const MAX_ACTIVE_SHARES_PER_USER: u64 = 50;
@@ -80,7 +85,7 @@ static ACTIVE_CONNECTOR_SWEEPS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new
 // Shared Helpers
 // ============================================================================
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -476,8 +481,12 @@ fn is_external_egress_prohibited(state: &AppState, classification: &str) -> bool
 /// CDR output. The hash stays in `clean_sha256` so retention still tracks the blob.
 const RAW_PLAINTEXT_MARKER: &str = "clean_sha256_is_raw_plaintext";
 
-fn gatekeeper_summary_json(gk_eval: &GatekeeperEvalOutput, was_decrypted: bool) -> Value {
-    let mut summary = serde_json::to_value(&gk_eval.decision).unwrap_or_else(|_| json!({}));
+fn gatekeeper_summary_json(
+    gk_eval: &GatekeeperEvalOutput,
+    scan: &ReleaseScan,
+    was_decrypted: bool,
+) -> Value {
+    let mut summary = scan.attach_to(&gk_eval.decision);
     if was_decrypted && gk_eval.output_bytes.is_none() {
         if let Some(obj) = summary.as_object_mut() {
             obj.insert(RAW_PLAINTEXT_MARKER.to_string(), Value::Bool(true));
@@ -676,7 +685,7 @@ async fn inspect_and_decrypt_off_thread(
     .map_err(|e| ApiError::Internal(format!("Content inspection worker failed: {e}")))
 }
 
-fn apply_content_reasons(
+pub(crate) fn apply_content_reasons(
     reasons: &mut Vec<QuarantineReason>,
     reason_details: &mut Vec<String>,
     decrypt_failed_reason: Option<String>,
@@ -1000,11 +1009,13 @@ fn is_cdr_clean_or_sanitized(gk_eval: &GatekeeperEvalOutput) -> bool {
         .is_some_and(|rep| matches!(rep.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised))
 }
 
-/// Council H6: DLP gate fails closed when DLP did not run (`None`) or detected any matches
+/// Council H6: DLP gate fails closed when DLP did not run (`None`), did not finish, or detected any matches
 /// (even in detect-only mode) or blocked the payload.
 fn is_dlp_blocked(gk_eval: &GatekeeperEvalOutput) -> bool {
     match gk_eval.dlp_report.as_ref() {
-        Some(rep) => rep.blocked || rep.total_matches > 0 || !rep.findings.is_empty(),
+        Some(rep) => {
+            rep.blocked || rep.truncated || rep.total_matches > 0 || !rep.findings.is_empty()
+        }
         None => true,
     }
 }
@@ -1868,58 +1879,47 @@ pub async fn submit_transfer(
     );
 
     let should_scan = run_scan.unwrap_or(effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES);
-    let (threat_score, scan_skipped_reason) = if should_scan {
-        let opts = IngressOptions {
-            filename: final_filename.clone(),
-            source: Some(format!("transfer:{}", dir_policy.name)),
-            classification: Some(classification.clone()),
-            persist: PersistMode::Never,
-            timeout_secs: 30,
-            metadata: BTreeMap::new(),
-        };
-        let scan_event = state
+    let scan = if should_scan {
+        state
             .engine
-            .scan_ingress_for_user(
-                effective_bytes.clone(),
-                opts,
-                &user.username,
-                Some(&user.classification),
-            )
-            .await?;
-        (scan_event.scan.score, scan_event.scan.incomplete_reason())
+            .scan_for_release(ReleaseScanRequest {
+                bytes: effective_bytes.clone(),
+                filename: final_filename.clone(),
+                source: format!("transfer:{}", dir_policy.name),
+                classification: classification.clone(),
+                actor: user.username.clone(),
+                clearance: Some(user.classification.clone()),
+                scope: ScanScope::Full,
+                timeout_secs: INLINE_SCAN_TIMEOUT_SECS,
+            })
+            .await
     } else if effective_bytes.len() > DEFAULT_INLINE_SCAN_LIMIT_BYTES {
-        (
-            0,
-            Some(format!(
-                "Payload ({} bytes) exceeded inline malware scan limit ({} bytes); held fail-closed for manual review",
-                effective_bytes.len(),
-                DEFAULT_INLINE_SCAN_LIMIT_BYTES
-            )),
-        )
+        ReleaseScan::not_run(format!(
+            "Payload ({} bytes) exceeded inline malware scan limit ({} bytes); held fail-closed for manual review",
+            effective_bytes.len(),
+            DEFAULT_INLINE_SCAN_LIMIT_BYTES
+        ))
     } else {
-        (
-            0,
-            Some(
-                "Inline malware scan disabled by caller; held fail-closed for manual review"
-                    .to_string(),
-            ),
+        ReleaseScan::not_run(
+            "Inline malware scan disabled by caller; held fail-closed for manual review",
         )
     };
 
     let mut effective_cdr_policy = cdr_policy.clone();
     effective_cdr_policy.decryption_passwords = cdr_passwords;
 
-    let gk_eval = evaluate_gatekeeper_isolated(
+    let mut gk_eval = evaluate_gatekeeper_isolated(
         &state,
         effective_bytes.clone(),
         final_filename.clone(),
-        threat_score,
+        scan.score,
         classification.clone(),
         profile.clone(),
         effective_cdr_policy,
         dlp_policy.clone(),
     )
     .await?;
+    scan.annotate(&mut gk_eval.decision);
 
     let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval) && decrypt_failed_reason.is_none();
     let dlp_blocked = is_dlp_blocked(&gk_eval);
@@ -1952,7 +1952,7 @@ pub async fn submit_transfer(
         || dir_eval.requires_human_approval
         || !gk_eval.decision.allowed
         || urgent_flag
-        || scan_skipped_reason.is_some()
+        || scan.hold_reason.is_some()
         || decrypt_failed_reason.is_some()
         || content_hold_required;
     let released = !hold_in_quarantine;
@@ -1963,9 +1963,9 @@ pub async fn submit_transfer(
         urgent_flag,
         urgent_justification.as_deref(),
     );
-    if let Some(skip_msg) = scan_skipped_reason {
+    if let Some(ref hold) = scan.hold_reason {
         push_unique_reason(&mut reasons, QuarantineReason::ManualHold);
-        reason_details.push(skip_msg);
+        reason_details.push(hold.clone());
     }
     apply_content_reasons(
         &mut reasons,
@@ -2016,7 +2016,7 @@ pub async fn submit_transfer(
             .required_approvals
             .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
         approvals: Vec::new(),
-        gatekeeper_summary: gatekeeper_summary_json(&gk_eval, was_decrypted),
+        gatekeeper_summary: gatekeeper_summary_json(&gk_eval, &scan, was_decrypted),
         quarantine_file_rel: None,
     };
 
@@ -2054,6 +2054,7 @@ pub async fn submit_transfer(
             "profile_name": item.profile_name,
             "urgent": item.urgent,
             "reasons": item.reasons,
+            "malware_scan": scan.audit_summary(),
         }),
     );
 
@@ -3419,49 +3420,40 @@ pub async fn public_share_upload(
         content_report.highest_detected_marking.as_deref(),
     );
 
-    let (threat_score, scan_skipped_reason) = if effective_bytes.len()
-        <= DEFAULT_INLINE_SCAN_LIMIT_BYTES
-    {
-        let opts = IngressOptions {
-            filename: final_filename.clone(),
-            source: Some(format!("share:{}", share.id)),
-            classification: Some(share.classification.clone()),
-            persist: PersistMode::Never,
-            timeout_secs: 30,
-            metadata: BTreeMap::new(),
-        };
-        let scan_event = state
+    let scan = if effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES {
+        state
             .engine
-            .scan_ingress_for_user(
-                effective_bytes.clone(),
-                opts,
-                &external_actor,
-                Some(state.markings().unrestricted()),
-            )
-            .await?;
-        (scan_event.scan.score, scan_event.scan.incomplete_reason())
+            .scan_for_release(ReleaseScanRequest {
+                bytes: effective_bytes.clone(),
+                filename: final_filename.clone(),
+                source: format!("share:{}", share.id),
+                classification: share.classification.clone(),
+                actor: external_actor.clone(),
+                clearance: Some(state.markings().unrestricted().to_string()),
+                scope: ScanScope::Full,
+                timeout_secs: INLINE_SCAN_TIMEOUT_SECS,
+            })
+            .await
     } else {
-        (
-                0,
-                Some(format!(
-                    "External upload ({} bytes) exceeded inline malware scan limit ({} bytes); held fail-closed for manual review",
-                    effective_bytes.len(),
-                    DEFAULT_INLINE_SCAN_LIMIT_BYTES
-                )),
-            )
+        ReleaseScan::not_run(format!(
+            "External upload ({} bytes) exceeded inline malware scan limit ({} bytes); held fail-closed for manual review",
+            effective_bytes.len(),
+            DEFAULT_INLINE_SCAN_LIMIT_BYTES
+        ))
     };
 
-    let gk_eval = evaluate_gatekeeper_isolated(
+    let mut gk_eval = evaluate_gatekeeper_isolated(
         &state,
         effective_bytes.clone(),
         final_filename.clone(),
-        threat_score,
+        scan.score,
         share.classification.clone(),
         profile.clone(),
         cdr_policy.clone(),
         dlp_policy.clone(),
     )
     .await?;
+    scan.annotate(&mut gk_eval.decision);
 
     // F-d9a166bb3d: Enforce external-exchange directional policy, CDR cleanliness, DLP, and
     // embedded marking/MIP/RMS/dirty-word checks consistently with submit_transfer.
@@ -3493,15 +3485,15 @@ pub async fn public_share_upload(
     let hold_in_quarantine = !dir_eval.allowed
         || dir_eval.requires_human_approval
         || !gk_eval.decision.allowed
-        || scan_skipped_reason.is_some()
+        || scan.hold_reason.is_some()
         || decrypt_failed_reason.is_some()
         || content_hold_required;
     if hold_in_quarantine {
         let (mut reasons, mut reason_details) =
             collect_quarantine_reasons(&gk_eval, Some(&dir_eval), false, None);
-        if let Some(skip_msg) = scan_skipped_reason {
+        if let Some(ref hold) = scan.hold_reason {
             push_unique_reason(&mut reasons, QuarantineReason::ManualHold);
-            reason_details.push(skip_msg);
+            reason_details.push(hold.clone());
         }
         apply_content_reasons(
             &mut reasons,
@@ -3547,7 +3539,7 @@ pub async fn public_share_upload(
                 .required_approvals
                 .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
             approvals: Vec::new(),
-            gatekeeper_summary: gatekeeper_summary_json(&gk_eval, was_decrypted),
+            gatekeeper_summary: gatekeeper_summary_json(&gk_eval, &scan, was_decrypted),
             quarantine_file_rel: None,
         };
         state.db().put_quarantine_item(&q_item)?;
@@ -3587,6 +3579,7 @@ pub async fn public_share_upload(
             "size": bytes.len(),
             "gatekeeper_action": gk_eval.decision.final_action,
             "quarantine_id": quarantine_id,
+            "malware_scan": scan.audit_summary(),
         }),
     );
 
@@ -3763,6 +3756,13 @@ pub async fn put_connector(
 
     ensure_disjoint_non_nested_dirs(&watch_dir, &output_dir, &quarantine_dir)?;
 
+    // Run history and ownership belong to the server, whatever the client sent.
+    let previous = state.db().get_transfer_connector(&conn.id)?;
+    conn.last_run = previous.as_ref().and_then(|p| p.last_run);
+    conn.files_processed = previous.as_ref().map_or(0, |p| p.files_processed);
+    conn.files_quarantined = previous.as_ref().map_or(0, |p| p.files_quarantined);
+    conn.configured_by = Some(admin.username.clone());
+    conn.last_error = None;
     conn.updated_at = Utc::now();
     state.db().put_transfer_connector(&conn)?;
     let _ = state.db().append_audit_log(
@@ -3804,29 +3804,6 @@ pub async fn delete_connector(
         "deleted": deleted,
         "id": trimmed,
     }))
-}
-
-fn remote_pull_error(obj: &gantry_core::RemoteMftObject, reason: &str) -> Value {
-    json!({
-        "filename": obj.filename,
-        "remote_key": obj.remote_key,
-        "status": "error",
-        "reason": format!("Remote pull: {reason}"),
-    })
-}
-
-/// Write a pulled object into the watch folder without replacing a different file.
-async fn store_pulled_object(
-    watch_dir: &StdPath,
-    obj: &gantry_core::RemoteMftObject,
-    data: &[u8],
-) -> Result<PathBuf, String> {
-    let plain = gantry_core::local_name_for_remote(obj, false);
-    let taken = tokio::fs::symlink_metadata(watch_dir.join(&plain))
-        .await
-        .is_ok();
-    let name = gantry_core::local_name_for_remote(obj, taken);
-    write_file_atomic_in_dir(watch_dir, &name, data).await
 }
 
 /// Size and modification time of a file nobody is still writing, or `None` if it is changing.
@@ -3976,21 +3953,143 @@ async fn deliver_approved_connector_item(state: &AppState, item: &TransferQuaran
     );
 }
 
-/// `POST /api/v4/transfer/connector/{id}/run` — Execute a confined watched-folder sweep now (Admin only).
+/// `POST /api/v4/transfer/connector/{id}/run` — Run a connector now (Admin only).
 pub async fn run_connector_now(
     State(state): State<AppState>,
     AdminUser(admin): AdminUser,
     Path(id): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
-    let trimmed = id.trim();
+    let run = SweepRun {
+        actor: admin.username.clone(),
+        clearance: admin.classification.clone(),
+        sponsor: Some(admin.username.clone()),
+        scheduled: false,
+    };
+    ok(sweep_connector(&state, id.trim(), &run).await?)
+}
+
+/// Who a connector sweep runs for.
+pub(crate) struct SweepRun {
+    /// Recorded in the audit log as having run the connector.
+    pub actor: String,
+    /// Clearance used to filter scan findings.
+    pub clearance: String,
+    /// Person barred from approving anything this sweep quarantines. `None` means whoever is
+    /// responsible for the connector's configuration.
+    pub sponsor: Option<String>,
+    /// Scheduled sweeps leave alone files that are still being written or were already ingested.
+    /// A manual run takes everything.
+    pub scheduled: bool,
+}
+
+/// Pull, scan, and release or quarantine everything waiting for one connector.
+pub(crate) async fn sweep_connector(
+    state: &AppState,
+    id: &str,
+    run: &SweepRun,
+) -> ApiResult<Value> {
     // X-97e078cfb2: Serialize per-connector sweeps so concurrent runs cannot double-process
     // watch_subdir files or race counter updates.
-    let _sweep_guard = ConnectorSweepGuard::try_acquire(trimmed)?;
-
+    let _sweep_guard = ConnectorSweepGuard::try_acquire(id)?;
+    // Everything below uses this one copy, so the person barred from approving is always the one
+    // responsible for the configuration that ran.
     let conn = state
         .db()
-        .get_transfer_connector(trimmed)?
-        .ok_or_else(|| ApiError::NotFound(format!("Transfer connector '{trimmed}' not found")))?;
+        .get_transfer_connector(id)?
+        .ok_or_else(|| ApiError::NotFound(format!("Transfer connector '{id}' not found")))?;
+    let had_problem = conn.last_error.is_some();
+    let sponsor = match run.sponsor.clone() {
+        Some(sponsor) => sponsor,
+        None => connector_owner(state, &conn)?,
+    };
+
+    let result = sweep_connector_locked(state, &conn, run, &sponsor).await;
+
+    let problem = match &result {
+        Ok(report) => report["results"].as_array().and_then(|results| {
+            results.iter().find_map(|r| {
+                let reason = match r["status"].as_str() {
+                    Some("error" | "skipped" | "source_not_deleted" | "delivery_failed") => {
+                        r["reason"].as_str()
+                    }
+                    _ => r["remote_push"]
+                        .as_str()
+                        .filter(|push| push.starts_with("push_failed")),
+                }?;
+                Some(format!(
+                    "{}: {reason}",
+                    r["filename"].as_str().unwrap_or("file")
+                ))
+            })
+        }),
+        Err(err) => Some(err.to_string()),
+    };
+    state
+        .db()
+        .set_transfer_connector_error(id, problem.as_deref())?;
+
+    // Scheduled sweeps that find nothing would bury the audit log, so record those only when
+    // files moved or the connector broke or recovered.
+    let processed = result
+        .as_ref()
+        .ok()
+        .and_then(|r| r["processed"].as_u64())
+        .unwrap_or(0);
+    if !run.scheduled || processed > 0 || had_problem != problem.is_some() {
+        let files = result
+            .as_ref()
+            .map_or(Value::Null, |r| r["results"].clone());
+        let _ = state.db().append_audit_log(
+            &run.actor,
+            "connector.run",
+            id,
+            if result.is_ok() { "success" } else { "error" },
+            json!({
+                "scheduled": run.scheduled,
+                "sponsor": sponsor,
+                "processed": processed,
+                "files": files,
+                "problem": problem,
+            }),
+        );
+    }
+    result
+}
+
+/// Who is responsible for a connector's configuration.
+fn connector_owner(state: &AppState, conn: &TransferConnector) -> ApiResult<String> {
+    if let Some(ref owner) = conn.configured_by {
+        return Ok(owner.clone());
+    }
+    // Connectors saved before Gantry recorded an owner still have one in the audit log.
+    let owner = state.db().last_audit_actor("connector.save", &conn.id)?;
+    let saved_since = state
+        .db()
+        .get_transfer_connector(&conn.id)?
+        .is_none_or(|now| now.updated_at != conn.updated_at);
+    if saved_since {
+        return Err(ApiError::Conflict(
+            "The connector was changed as the sweep started".to_string(),
+        ));
+    }
+    owner.ok_or_else(|| {
+        let problem = "Save this connector again to run it on a schedule. Gantry needs to know who is responsible for it, so they cannot approve its transfers.";
+        if let Err(err) = state
+            .db()
+            .set_transfer_connector_error(&conn.id, Some(problem))
+        {
+            tracing::warn!(connector_id = %conn.id, error = %err, "could not record connector problem");
+        }
+        ApiError::Forbidden(problem.to_string())
+    })
+}
+
+async fn sweep_connector_locked(
+    state: &AppState,
+    conn: &TransferConnector,
+    run: &SweepRun,
+    sponsor: &str,
+) -> ApiResult<Value> {
     if !conn.enabled {
         return Err(ApiError::Conflict(format!(
             "Transfer connector '{}' is currently disabled",
@@ -4016,7 +4115,7 @@ pub async fn run_connector_now(
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
 
-    let data_dir = resolve_data_dir(&state);
+    let data_dir = resolve_data_dir(state);
     let watch_dir = resolve_confined_transfer_dir(&data_dir, &conn.watch_subdir)
         .map_err(|e| ApiError::BadRequest(format!("Invalid watch_subdir: {e}")))?;
     let output_dir = resolve_confined_transfer_dir(&data_dir, &conn.output_subdir)
@@ -4035,138 +4134,11 @@ pub async fn run_connector_now(
         .await
         .map_err(|e| ApiError::Internal(format!("Failed creating quarantine directory: {e}")))?;
 
-    let mut file_results = Vec::new();
-
-    // Native MFT remote pull stage (Priority 2 Item 9): pull remote S3 / SharePoint objects into
-    // the confined watch_dir so they pass through the exact same decryption, marking, AV, Deep CDR,
-    // DLP, quarantine, and audit chain controls.
-    if let Some(ref mft) = conn.mft_config {
-        match conn.kind {
-            gantry_models::ConnectorKind::S3 => {
-                let secret = gantry_core::resolve_mft_secret(mft)
-                    .map_err(|e| ApiError::BadRequest(e.to_string()))?
-                    .unwrap_or_default();
-                let objs = gantry_core::s3_list_objects(&state.oidc_http, mft, &secret)
-                    .await
-                    .map_err(|e| ApiError::Internal(format!("S3 pull list failed: {e}")))?;
-                for obj in objs.into_iter().take(MAX_CONNECTOR_SWEEP_FILES) {
-                    let stored = match gantry_core::s3_get_object(
-                        &state.oidc_http,
-                        mft,
-                        &secret,
-                        &obj.remote_key,
-                    )
-                    .await
-                    {
-                        Ok(data) => store_pulled_object(&watch_dir, &obj, &data).await,
-                        Err(err) => Err(err.to_string()),
-                    };
-                    // The remote copy may be the only one, so it is removed only once ours is
-                    // on disk.
-                    if let Err(err) = stored {
-                        file_results.push(remote_pull_error(&obj, &err));
-                        continue;
-                    }
-                    if conn.delete_source_after_ingest {
-                        if let Err(err) = gantry_core::s3_delete_object(
-                            &state.oidc_http,
-                            mft,
-                            &secret,
-                            &obj.remote_key,
-                        )
-                        .await
-                        {
-                            file_results.push(remote_pull_error(
-                                &obj,
-                                &format!("ingested, but removing the source failed: {err}"),
-                            ));
-                        }
-                    }
-                }
-            }
-            gantry_models::ConnectorKind::AzureBlob => {
-                let secret = gantry_core::resolve_mft_secret(mft)
-                    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-                let auth =
-                    gantry_core::azure_blob_resolve_auth(&state.oidc_http, mft, secret.as_deref())
-                        .await
-                        .map_err(|e| ApiError::Internal(format!("AzureBlob auth failed: {e}")))?;
-                let objs = gantry_core::azure_blob_list_objects(&state.oidc_http, mft, &auth)
-                    .await
-                    .map_err(|e| ApiError::Internal(format!("AzureBlob list failed: {e}")))?;
-                for obj in objs.into_iter().take(MAX_CONNECTOR_SWEEP_FILES) {
-                    let stored = match gantry_core::azure_blob_get_object(
-                        &state.oidc_http,
-                        mft,
-                        &auth,
-                        &obj.remote_key,
-                    )
-                    .await
-                    {
-                        Ok(data) => store_pulled_object(&watch_dir, &obj, &data).await,
-                        Err(err) => Err(err.to_string()),
-                    };
-                    // The remote copy may be the only one, so it is removed only once ours is
-                    // on disk.
-                    if let Err(err) = stored {
-                        file_results.push(remote_pull_error(&obj, &err));
-                        continue;
-                    }
-                    if conn.delete_source_after_ingest {
-                        if let Err(err) = gantry_core::azure_blob_delete_object(
-                            &state.oidc_http,
-                            mft,
-                            &auth,
-                            &obj.remote_key,
-                        )
-                        .await
-                        {
-                            file_results.push(remote_pull_error(
-                                &obj,
-                                &format!("ingested, but removing the source failed: {err}"),
-                            ));
-                        }
-                    }
-                }
-            }
-            gantry_models::ConnectorKind::Sharepoint => {
-                let secret = gantry_core::resolve_mft_secret(mft)
-                    .map_err(|e| ApiError::BadRequest(e.to_string()))?
-                    .unwrap_or_default();
-                let token = gantry_core::sharepoint_acquire_token(&state.oidc_http, mft, &secret)
-                    .await
-                    .map_err(|e| ApiError::Internal(format!("SharePoint auth failed: {e}")))?;
-                let items = gantry_core::sharepoint_list_files(&state.oidc_http, mft, &token)
-                    .await
-                    .map_err(|e| ApiError::Internal(format!("SharePoint list failed: {e}")))?;
-                for obj in items.into_iter().take(MAX_CONNECTOR_SWEEP_FILES) {
-                    let stored = match gantry_core::sharepoint_download_item(
-                        &state.oidc_http,
-                        mft,
-                        &token,
-                        &obj.remote_key,
-                    )
-                    .await
-                    {
-                        Ok(data) => store_pulled_object(&watch_dir, &obj, &data).await,
-                        Err(err) => Err(err.to_string()),
-                    };
-                    // The remote copy may be the only one, so it is removed only once ours is
-                    // on disk.
-                    if let Err(err) = stored {
-                        file_results.push(remote_pull_error(&obj, &err));
-                        continue;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let profile = resolve_gatekeeper_profile(&state, &conn.profile_name)?;
-    let cdr_policy = resolve_cdr_policy(&state, &profile.cdr_policy_name)?;
-    let dlp_policy = resolve_dlp_policy(&state, &profile.dlp_policy_name)?;
-    let dir_policy = resolve_directional_policy(&state, &conn.directional_policy_name)?;
+    // Resolve policies before pulling, so a misconfigured connector never empties its source.
+    let profile = resolve_gatekeeper_profile(state, &conn.profile_name)?;
+    let cdr_policy = resolve_cdr_policy(state, &profile.cdr_policy_name)?;
+    let dlp_policy = resolve_dlp_policy(state, &profile.dlp_policy_name)?;
+    let dir_policy = resolve_directional_policy(state, &conn.directional_policy_name)?;
 
     let src_cls_raw = conn.classification.trim();
     let classification = if src_cls_raw.is_empty() {
@@ -4189,9 +4161,18 @@ pub async fn run_connector_now(
             })?
     };
 
+    // Files pulled from a remote server go through the same decryption, marking, malware scan,
+    // CDR, DLP, quarantine, and audit controls as files dropped in a local folder.
+    let mut file_results = pull_remote_files(state, conn, &watch_dir, run.scheduled)
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("Remote pull failed: {e:#}")))?;
+
+    // The remote pull only leaves complete files behind, so `watch_dir` is then just staging.
+    let is_staging = conn.kind.is_remote();
+    let remove_source = conn.delete_source_after_ingest || is_staging;
     let max_size = state.engine.config().max_file_size;
     let mut oversized = 0usize;
-    let mut candidate_paths = Vec::new();
+    let mut candidates = Vec::new();
     let mut read_dir = tokio::fs::read_dir(&watch_dir)
         .await
         .map_err(|e| ApiError::Internal(format!("Failed reading watch directory: {e}")))?;
@@ -4201,6 +4182,10 @@ pub async fn run_connector_now(
         .map_err(|e| ApiError::Internal(format!("Failed iterating watch directory: {e}")))?
     {
         let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(TEMP_PREFIX) {
+            continue;
+        }
         let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
             continue;
         };
@@ -4224,10 +4209,26 @@ pub async fn run_connector_now(
             oversized += 1;
             continue;
         }
-        candidate_paths.push(path);
+        let version = file_version(&meta);
+        if run.scheduled && !is_staging {
+            let settled = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age.as_secs() >= WATCHED_FILE_SETTLE_SECS);
+            if !settled
+                || (!remove_source
+                    && state
+                        .db()
+                        .connector_object_seen(&conn.id, &name, &version)?)
+            {
+                continue;
+            }
+        }
+        candidates.push(path);
     }
-    candidate_paths.sort();
-    candidate_paths.truncate(MAX_CONNECTOR_SWEEP_FILES);
+    candidates.sort();
+    candidates.truncate(MAX_CONNECTOR_SWEEP_FILES);
 
     let connector_actor = format!("connector:{}", conn.id);
     let mut processed_now = 0u64;
@@ -4235,7 +4236,7 @@ pub async fn run_connector_now(
     let mut quarantined_now = 0u64;
     let mut delivery_failed_now = 0u64;
 
-    for path in candidate_paths {
+    for path in candidates {
         // X-97e078cfb2: Re-check live connector existence, enabled status, and policy bindings
         // before processing each file so concurrent deletion/disablement/hardening stops the sweep.
         let Some(live_conn) = state.db().get_transfer_connector(&conn.id)? else {
@@ -4256,7 +4257,7 @@ pub async fn run_connector_now(
             .unwrap_or("file.bin")
             .to_string();
         let safe_name = sanitize_download_name(&orig_name);
-        let Some(source_stamp) = settled_file_stamp(&path).await else {
+        if !is_staging && settled_file_stamp(&path).await.is_none() {
             file_results.push(json!({
                 "filename": orig_name,
                 "status": "skipped",
@@ -4267,6 +4268,11 @@ pub async fn run_connector_now(
 
         // Council H5: Open with O_NOFOLLOW + fstat + bounded read inside spawn_blocking so a
         // concurrent symlink swap cannot trick Gantry into reading arbitrary server files.
+        let version_on_disk = || async {
+            let meta = tokio::fs::symlink_metadata(&path).await.ok()?;
+            Some(file_version(&meta))
+        };
+        let version = version_on_disk().await;
         let read_path = path.clone();
         let bytes = match tokio::task::spawn_blocking(move || {
             read_connector_file_nofollow(&read_path, max_size)
@@ -4287,6 +4293,20 @@ pub async fn run_connector_now(
                     "filename": orig_name,
                     "status": "error",
                     "reason": format!("File read task failed: {err}"),
+                }));
+                continue;
+            }
+        };
+
+        // The version must belong to the bytes that were read, or cleanup below would keep a file
+        // that was ingested or forget one that was not.
+        let version = match (version, version_on_disk().await) {
+            (Some(before), Some(after)) if before == after => before,
+            _ => {
+                file_results.push(json!({
+                    "filename": orig_name,
+                    "status": "skipped",
+                    "reason": "File is still being written; it will be picked up by the next sweep",
                 }));
                 continue;
             }
@@ -4324,17 +4344,30 @@ pub async fn run_connector_now(
             continue;
         }
 
+        // From here on, one bad file must not stop the rest: under a schedule it would block the
+        // connector on every sweep.
+        let inspected = inspect_and_decrypt_off_thread(
+            state,
+            bytes.clone(),
+            orig_name.clone(),
+            None,
+            effective_classification.clone(),
+            target_classification.clone(),
+            dir_policy.clone(),
+        )
+        .await;
         let (decrypt_outcome, effective_bytes, decrypt_failed_reason, content_report) =
-            inspect_and_decrypt_off_thread(
-                &state,
-                bytes.clone(),
-                orig_name.clone(),
-                None,
-                effective_classification.clone(),
-                target_classification.clone(),
-                dir_policy.clone(),
-            )
-            .await?;
+            match inspected {
+                Ok(parts) => parts,
+                Err(err) => {
+                    file_results.push(json!({
+                        "filename": orig_name,
+                        "status": "error",
+                        "reason": format!("Content inspection failed: {err}"),
+                    }));
+                    continue;
+                }
+            };
         let was_decrypted = matches!(decrypt_outcome, DecryptOutcome::Decrypted { .. });
         let effective_sha = if was_decrypted {
             let sha = sha256_hex(&effective_bytes);
@@ -4344,62 +4377,56 @@ pub async fn run_connector_now(
             None
         };
         let effective_src_cls = effective_source_classification(
-            &state,
+            state,
             &effective_classification,
             content_report.highest_detected_marking.as_deref(),
         );
 
-        let (threat_score, scan_skipped_reason) = if effective_bytes.len()
-            <= DEFAULT_INLINE_SCAN_LIMIT_BYTES
-        {
-            let opts = IngressOptions {
-                filename: orig_name.clone(),
-                source: Some(connector_actor.clone()),
-                classification: Some(effective_src_cls.clone()),
-                persist: PersistMode::Never,
-                timeout_secs: 30,
-                metadata: BTreeMap::new(),
-            };
-            match state
+        let scan = if effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES {
+            state
                 .engine
-                .scan_ingress_for_user(
-                    effective_bytes.clone(),
-                    opts,
-                    &connector_actor,
-                    Some(&admin.classification),
-                )
+                .scan_for_release(ReleaseScanRequest {
+                    bytes: effective_bytes.clone(),
+                    filename: orig_name.clone(),
+                    source: connector_actor.clone(),
+                    classification: effective_src_cls.clone(),
+                    actor: connector_actor.clone(),
+                    clearance: Some(run.clearance.clone()),
+                    scope: ScanScope::Full,
+                    timeout_secs: INLINE_SCAN_TIMEOUT_SECS,
+                })
                 .await
-            {
-                Ok(ev) => (ev.scan.score, ev.scan.incomplete_reason()),
-                Err(err) => (
-                    0,
-                    Some(format!(
-                        "Inline malware scan failed ({err}); held fail-closed for manual review"
-                    )),
-                ),
-            }
         } else {
-            (
-                    0,
-                    Some(format!(
-                        "Connector file ({} bytes) exceeded inline malware scan limit ({} bytes); held fail-closed for manual review",
-                        effective_bytes.len(),
-                        DEFAULT_INLINE_SCAN_LIMIT_BYTES
-                    )),
-                )
+            ReleaseScan::not_run(format!(
+                "Connector file ({} bytes) exceeded inline malware scan limit ({} bytes); held fail-closed for manual review",
+                effective_bytes.len(),
+                DEFAULT_INLINE_SCAN_LIMIT_BYTES
+            ))
         };
 
-        let gk_eval = evaluate_gatekeeper_isolated(
-            &state,
+        let evaluated = evaluate_gatekeeper_isolated(
+            state,
             effective_bytes.clone(),
             orig_name.clone(),
-            threat_score,
+            scan.score,
             effective_src_cls.clone(),
             profile.clone(),
             cdr_policy.clone(),
             dlp_policy.clone(),
         )
-        .await?;
+        .await;
+        let mut gk_eval = match evaluated {
+            Ok(eval) => eval,
+            Err(err) => {
+                file_results.push(json!({
+                    "filename": orig_name,
+                    "status": "error",
+                    "reason": format!("Gatekeeper evaluation failed: {err}"),
+                }));
+                continue;
+            }
+        };
+        scan.annotate(&mut gk_eval.decision);
 
         let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval) && decrypt_failed_reason.is_none();
         let dlp_blocked = is_dlp_blocked(&gk_eval);
@@ -4441,7 +4468,7 @@ pub async fn run_connector_now(
         let released = dir_eval.allowed
             && !dir_eval.requires_human_approval
             && gk_eval.decision.allowed
-            && scan_skipped_reason.is_none()
+            && scan.hold_reason.is_none()
             && lift_error_reason.is_none()
             && decrypt_failed_reason.is_none()
             && !content_hold_required;
@@ -4450,7 +4477,7 @@ pub async fn run_connector_now(
             let out_bytes = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
             let out_name = format!("{}_{safe_name}", &orig_sha[..8]);
             let remote_push_status =
-                match deliver_connector_release(&state, &conn, &output_dir, &out_name, out_bytes)
+                match deliver_connector_release(state, conn, &output_dir, &out_name, out_bytes)
                     .await
                 {
                     Ok(pushed) => pushed,
@@ -4484,7 +4511,7 @@ pub async fn run_connector_now(
                 policy_name: dir_policy.name.clone(),
                 profile_name: profile.name.clone(),
                 submitter: connector_actor.clone(),
-                sponsor: Some(admin.username.clone()),
+                sponsor: Some(sponsor.to_string()),
                 status: QuarantineStatus::ApprovedReleased,
                 reasons: Vec::new(),
                 reason_details: Vec::new(),
@@ -4501,7 +4528,7 @@ pub async fn run_connector_now(
                     .required_approvals
                     .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
                 approvals: Vec::new(),
-                gatekeeper_summary: gatekeeper_summary_json(&gk_eval, was_decrypted),
+                gatekeeper_summary: gatekeeper_summary_json(&gk_eval, &scan, was_decrypted),
                 quarantine_file_rel: None,
             };
             state.db().put_quarantine_item(&rel_item)?;
@@ -4528,14 +4555,15 @@ pub async fn run_connector_now(
                 "transfer_id": rel_item.id,
                 "output_file": out_name,
                 "remote_push": remote_push_status,
+                "malware_scan": scan.audit_summary(),
             }));
         } else {
             let now = Utc::now();
             let (mut reasons, mut reason_details) =
                 collect_quarantine_reasons(&gk_eval, Some(&dir_eval), false, None);
-            if let Some(skip_msg) = scan_skipped_reason {
+            if let Some(ref hold) = scan.hold_reason {
                 push_unique_reason(&mut reasons, QuarantineReason::ManualHold);
-                reason_details.push(skip_msg);
+                reason_details.push(hold.clone());
             }
             if let Some(lift_msg) = lift_error_reason {
                 push_unique_reason(&mut reasons, QuarantineReason::DirectionalBlocked);
@@ -4586,7 +4614,7 @@ pub async fn run_connector_now(
                 policy_name: dir_policy.name.clone(),
                 profile_name: profile.name.clone(),
                 submitter: connector_actor.clone(),
-                sponsor: Some(admin.username.clone()),
+                sponsor: Some(sponsor.to_string()),
                 status: if content_report.block_recommended {
                     QuarantineStatus::Rejected
                 } else {
@@ -4605,7 +4633,7 @@ pub async fn run_connector_now(
                     .required_approvals
                     .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
                 approvals: Vec::new(),
-                gatekeeper_summary: gatekeeper_summary_json(&gk_eval, was_decrypted),
+                gatekeeper_summary: gatekeeper_summary_json(&gk_eval, &scan, was_decrypted),
                 quarantine_file_rel: Some(q_rel),
             };
             if let Err(err) = state.db().put_quarantine_item(&q_item) {
@@ -4625,12 +4653,14 @@ pub async fn run_connector_now(
                 "status": "quarantined",
                 "quarantine_id": q_item.id,
                 "quarantine_file": q_filename,
+                "malware_scan": scan.audit_summary(),
             }));
         }
 
-        if conn.delete_source_after_ingest
-            && settled_file_stamp(&path).await.as_ref() == Some(&source_stamp)
-        {
+        // Leave a file that was rewritten while it was being processed; the new content has not
+        // been ingested, and the next sweep will take it.
+        let unchanged = version_on_disk().await.as_ref() == Some(&version);
+        if remove_source && unchanged {
             if let Err(err) = tokio::fs::remove_file(&path).await {
                 tracing::warn!(
                     connector_id = %conn.id,
@@ -4639,6 +4669,10 @@ pub async fn run_connector_now(
                     "failed removing processed connector source file"
                 );
             }
+        } else if !remove_source {
+            state
+                .db()
+                .record_connector_object(&conn.id, &orig_name, &version)?;
         }
         processed_now += 1;
     }
@@ -4661,25 +4695,7 @@ pub async fn run_connector_now(
         conn.clone()
     };
 
-    let _ = state.db().append_audit_log(
-        &admin.username,
-        "connector.run",
-        &conn.id,
-        if delivery_failed_now > 0 {
-            "partial"
-        } else {
-            "success"
-        },
-        json!({
-            "processed": processed_now,
-            "released": released_now,
-            "quarantined": quarantined_now,
-            "delivery_failed": delivery_failed_now,
-            "stats_updated": updated,
-        }),
-    );
-
-    ok(json!({
+    Ok(json!({
         "connector": latest_conn,
         "processed": processed_now,
         "released": released_now,
@@ -4687,6 +4703,16 @@ pub async fn run_connector_now(
         "delivery_failed": delivery_failed_now,
         "results": file_results,
     }))
+}
+
+/// Marker that changes when a local file's content is rewritten.
+fn file_version(meta: &std::fs::Metadata) -> String {
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("{};{modified}", meta.len())
 }
 
 // ============================================================================
@@ -6730,6 +6756,54 @@ pub async fn ingest_diode_bundle(
         .put(&received_sha, &verified.payload_bytes)
         .await?;
 
+    let (dec_outcome, effective_bytes, decrypt_err, content_report) =
+        inspect_and_decrypt_off_thread(
+            &state,
+            verified.payload_bytes.clone(),
+            verified.payload_filename.clone(),
+            None,
+            verified.manifest.source_classification.clone(),
+            verified.manifest.target_classification.clone(),
+            dir_policy.clone(),
+        )
+        .await?;
+    let scan = state
+        .engine
+        .scan_for_release(ReleaseScanRequest {
+            bytes: effective_bytes.clone(),
+            filename: verified.payload_filename.clone(),
+            source: format!("diode:{channel_id}"),
+            classification: verified.manifest.target_classification.clone(),
+            actor: admin.username.clone(),
+            clearance: None,
+            scope: ScanScope::LocalOnly,
+            timeout_secs: INLINE_SCAN_TIMEOUT_SECS,
+        })
+        .await;
+    // Scan before recording the sequence number. A recorded bundle is rejected as a replay, and a
+    // one-way link has no way to ask for another copy, so an engine outage must not use it up.
+    if scan.retryable {
+        state
+            .db()
+            .defer_diode_receive_sequence(&channel_id, verified.sequence_number)?;
+        let _ = state.db().append_audit_log(
+            &admin.username,
+            "diode.ingest",
+            &channel_id,
+            "deferred_scan_unavailable",
+            json!({
+                "sequence_number": verified.sequence_number,
+                "transfer_id": verified.manifest.transfer_id,
+                "malware_scan": scan.audit_summary(),
+            }),
+        );
+        return Err(ApiError::ServiceUnavailable(format!(
+            "{}. The bundle was not accepted and its sequence number was not used; ingest it again once scanning is available",
+            scan.hold_reason.unwrap_or_default()
+        )));
+    }
+    let was_decrypted = matches!(dec_outcome, DecryptOutcome::Decrypted { .. });
+
     // Track monotonic sequence (reject duplicate replays; flag gaps).
     let seq_check = state
         .db()
@@ -6752,69 +6826,38 @@ pub async fn ingest_diode_bundle(
     }
 
     // Pass-2 content inspection & Gatekeeper verification on the receiving high side.
-    let (dec_outcome, effective_bytes, decrypt_err, content_report) =
-        inspect_and_decrypt_off_thread(
-            &state,
-            verified.payload_bytes.clone(),
-            verified.payload_filename.clone(),
-            None,
-            verified.manifest.source_classification.clone(),
-            verified.manifest.target_classification.clone(),
-            dir_policy.clone(),
-        )
-        .await?;
-
-    let was_decrypted = matches!(dec_outcome, DecryptOutcome::Decrypted { .. });
-    let (threat_score, scan_hold) = if effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES {
-        let opts = IngressOptions {
-            filename: verified.payload_filename.clone(),
-            source: Some(format!("diode:{channel_id}")),
-            classification: Some(verified.manifest.target_classification.clone()),
-            persist: PersistMode::Never,
-            timeout_secs: 30,
-            metadata: BTreeMap::new(),
-        };
-        match state
-            .engine
-            .scan_ingress_for_user(
-                effective_bytes.clone(),
-                opts,
-                &admin.username,
-                Some(&admin.classification),
-            )
-            .await
-        {
-            Ok(ev) => (ev.scan.score, ev.scan.incomplete_reason()),
-            Err(err) => (
-                0,
-                Some(format!(
-                    "Pass-2 malware scan failed ({err}); held fail-closed"
-                )),
-            ),
-        }
-    } else {
-        (
-            0,
-            Some("Payload exceeds the inline malware scan limit; held fail-closed".to_string()),
-        )
-    };
 
     let profile_name = profile.name.clone();
-    let gk_eval = evaluate_gatekeeper_isolated(
+    let mut gk_eval = evaluate_gatekeeper_isolated(
         &state,
         effective_bytes.clone(),
         verified.payload_filename.clone(),
-        threat_score,
+        scan.score,
         verified.manifest.target_classification.clone(),
         profile,
         cdr_policy,
         dlp_policy,
     )
     .await?;
+    scan.enforce(&mut gk_eval.decision);
 
+    // The receiving side enforces its own transfer policy; the sender's may differ or be wrong.
+    let dir_eval = evaluate_directional_transfer(
+        state.markings(),
+        &dir_policy,
+        &effective_source_classification(
+            &state,
+            &verified.manifest.source_classification,
+            content_report.highest_detected_marking.as_deref(),
+        ),
+        &verified.manifest.target_classification,
+        is_cdr_clean_or_sanitized(&gk_eval) && decrypt_err.is_none(),
+        is_dlp_blocked(&gk_eval),
+    );
     let pass2_clean = gk_eval.decision.allowed
+        && dir_eval.allowed
+        && !dir_eval.requires_human_approval
         && decrypt_err.is_none()
-        && scan_hold.is_none()
         && content_report.hold_reasons.is_empty()
         && !content_report.block_recommended;
 
@@ -6834,11 +6877,11 @@ pub async fn ingest_diode_bundle(
     let (mut reasons, mut reason_details) = if pass2_clean {
         (Vec::new(), Vec::new())
     } else {
-        collect_quarantine_reasons(&gk_eval, None, false, None)
+        collect_quarantine_reasons(&gk_eval, Some(&dir_eval), false, None)
     };
-    if let Some(msg) = scan_hold {
+    if let Some(ref hold) = scan.hold_reason {
         push_unique_reason(&mut reasons, QuarantineReason::ManualHold);
-        reason_details.push(msg);
+        reason_details.push(hold.clone());
     }
     apply_content_reasons(
         &mut reasons,
@@ -6851,7 +6894,7 @@ pub async fn ingest_diode_bundle(
         id: format!("tx-{}", &Uuid::new_v4().simple().to_string()[..16]),
         filename: verified.payload_filename.clone(),
         sha256: received_sha.clone(),
-        clean_sha256: clean_sha,
+        clean_sha256: clean_sha.clone(),
         size: verified.payload_bytes.len() as u64,
         file_type: gk_eval.decision.true_type.detected_type.clone(),
         source_domain: verified.manifest.source_domain.clone(),
@@ -6884,7 +6927,7 @@ pub async fn ingest_diode_bundle(
             .required_approvals
             .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS),
         approvals: Vec::new(),
-        gatekeeper_summary: gatekeeper_summary_json(&gk_eval, was_decrypted),
+        gatekeeper_summary: gatekeeper_summary_json(&gk_eval, &scan, was_decrypted),
         quarantine_file_rel: None,
     };
     state.db().put_quarantine_item(&item)?;
@@ -6904,7 +6947,10 @@ pub async fn ingest_diode_bundle(
             "transfer_id": verified.manifest.transfer_id,
             "filename": verified.payload_filename,
             "payload_sha256": stored_sha,
+            "clean_sha256": clean_sha,
             "pass2_clean": pass2_clean,
+            "policy_reasons": dir_eval.reasons,
+            "malware_scan": scan.audit_summary(),
         }),
     );
 
@@ -6915,11 +6961,14 @@ pub async fn ingest_diode_bundle(
         "manifest": verified.manifest,
         "filename": verified.payload_filename,
         "payload_sha256": stored_sha,
+        "clean_sha256": clean_sha,
         "received_sha256": received_sha,
         "local_transfer_id": item.id,
         "pass2_clean": pass2_clean,
+        "pass2_policy": dir_eval,
         "pass2_content_inspection": content_report,
         "pass2_gatekeeper": gk_eval.decision,
+        "pass2_malware_scan": scan,
     }))
 }
 

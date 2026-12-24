@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::Utc;
 use gantry_core::gatekeeper::evaluate_gatekeeper_with_cdr;
-use gantry_core::{IngressOptions, PersistMode};
+use gantry_core::{ReleaseScanRequest, ScanScope};
 use gantry_identify::identify_bytes_with_name;
 use gantry_models::{
     BadlistEntry, CdrPolicy, CveSeverityGate, DlpGateMode, EncryptedArchiveAction,
@@ -563,27 +563,20 @@ pub async fn evaluate(
         }
     };
 
-    let (threat_score, scan_incomplete) = if should_scan {
-        let opts = IngressOptions {
+    let scan = if should_scan {
+        let request = ReleaseScanRequest {
+            bytes: bytes.clone(),
             filename: final_filename.clone(),
-            source: Some(format!("gatekeeper:{}", profile.name)),
-            classification: Some(classification.clone()),
-            persist: PersistMode::Never,
+            source: format!("gatekeeper:{}", profile.name),
+            classification: classification.clone(),
+            actor: user.username.clone(),
+            clearance: Some(user.classification.clone()),
+            scope: ScanScope::Full,
             timeout_secs: 30,
-            metadata: BTreeMap::new(),
         };
-        let scan_event = state
-            .engine
-            .scan_ingress_for_user(
-                bytes.clone(),
-                opts,
-                &user.username,
-                Some(&user.classification),
-            )
-            .await?;
-        (scan_event.scan.score, scan_event.scan.incomplete_reason())
+        Some(state.engine.scan_for_release(request).await)
     } else {
-        (0, None)
+        None
     };
 
     // Route Stage 4 Deep CDR through the isolated CDR sandbox worker whenever --cdr-sandbox is
@@ -592,7 +585,7 @@ pub async fn evaluate(
     let mut eval = evaluate_gatekeeper_with_cdr(
         &bytes,
         &final_filename,
-        threat_score,
+        scan.as_ref().map_or(0, |s| s.score),
         &classification,
         &profile,
         &cdr_policy,
@@ -603,11 +596,12 @@ pub async fn evaluate(
     )
     .await;
 
-    if let Some(reason) = scan_incomplete {
-        block_incomplete_scan(&mut eval, reason);
-    }
-
-    if !should_scan {
+    if let Some(ref scan) = scan {
+        scan.enforce(&mut eval.decision);
+        if scan.hold_reason.is_some() {
+            eval.output_bytes = None;
+        }
+    } else {
         for stage in &mut eval.decision.stages {
             if stage.stage == "malware_scan" {
                 stage.status = "skipped".to_string();
@@ -631,25 +625,9 @@ pub async fn evaluate(
         "dlp": eval.dlp_report,
         "cdr": eval.cdr_report,
         "sbom": eval.sbom_report,
+        "malware_scan": scan,
         "output_base64": eval.output_bytes.map(|b| STANDARD.encode(b)),
     }))
-}
-
-/// Turn a Gatekeeper result into a block when the malware scan did not cover the whole file. A low
-/// score from a partial scan is not evidence that the file is clean.
-pub(crate) fn block_incomplete_scan(eval: &mut gantry_core::GatekeeperEvalOutput, reason: String) {
-    for stage in &mut eval.decision.stages {
-        if stage.stage == "malware_scan" {
-            stage.status = "error".to_string();
-            stage.detail.clone_from(&reason);
-        }
-    }
-    eval.decision.allowed = false;
-    if eval.decision.final_action != gantry_models::GatekeeperAction::Block {
-        eval.decision.final_action = gantry_models::GatekeeperAction::Quarantine;
-    }
-    eval.decision.blocked_reasons.push(reason);
-    eval.output_bytes = None;
 }
 
 // ============================================================================

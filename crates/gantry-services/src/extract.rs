@@ -11,6 +11,7 @@ use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::cdr::{extract_mime_parts, MimePartKind};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
@@ -250,6 +251,7 @@ fn record_extracted_member(
             sha256: String::new(),
             status: "skipped (max_extracted)".to_string(),
         });
+        state.limit_reached(params.max_extracted);
         return;
     }
 
@@ -283,6 +285,7 @@ fn record_extracted_member(
         out.add_extracted(name.clone(), data, description);
         "extracted".to_string()
     } else {
+        state.note_not_inspected("archive nesting exceeds the depth limit");
         "inspected (max_depth)".to_string()
     };
 
@@ -308,6 +311,7 @@ fn extract_zip(
             state
                 .malformed_warnings
                 .push(format!("ZIP validation rejected archive: {reason}"));
+            state.note_not_inspected("the archive could not be opened");
             return;
         }
     };
@@ -635,6 +639,69 @@ fn extract_tar(
     }
 }
 
+/// Unpack the files attached to an Outlook message or embedded in a legacy Office document.
+fn extract_ole2(
+    streams: Result<Vec<crate::Ole2Stream>, String>,
+    params: &ExtractParams,
+    state: &mut ExtractState,
+    out: &mut ResultBuilder,
+) {
+    let streams = match streams {
+        Ok(streams) => streams,
+        Err(reason) => {
+            state.note_not_inspected(reason);
+            return;
+        }
+    };
+    state.container_format = "OLE2".to_string();
+    for stream in streams {
+        // `3701` holds the content of an Outlook attachment. Other streams are parts of the document
+        // itself, unless their content is recognisably a file.
+        let is_attachment = stream.path.contains("__substg1.0_3701");
+        let file_type = identify_bytes_with_name(&stream.bytes, None).file_type;
+        let is_file = ["executable/", "archive/", "document/", "code/html"]
+            .iter()
+            .any(|kind| file_type.starts_with(kind));
+        if !is_attachment && !is_file {
+            continue;
+        }
+        if state.limit_reached(params.max_extracted) {
+            break;
+        }
+        let (name, _) = sanitize_member_name(&stream.path);
+        let description = format!("Embedded in {}", params.file_name);
+        record_extracted_member(state, out, params, name, stream.bytes, description);
+    }
+}
+
+/// Unpack an email into its decoded text, attachments, and the parts of forwarded messages.
+fn extract_email(
+    data: &[u8],
+    params: &ExtractParams,
+    state: &mut ExtractState,
+    out: &mut ResultBuilder,
+) {
+    let Ok(parts) = extract_mime_parts(data) else {
+        state.note_not_inspected("an email could not be decoded");
+        return;
+    };
+    state.container_format = "EMAIL".to_string();
+    for part in parts {
+        // A forwarded message is covered by its own parts, which follow it.
+        if part.kind == MimePartKind::Message || part.bytes.is_empty() {
+            continue;
+        }
+        if state.limit_reached(params.max_extracted) {
+            break;
+        }
+        let description = format!("Extracted from email ({})", params.file_name);
+        record_extracted_member(state, out, params, part.name, part.bytes, description);
+        if state.bomb_detected {
+            break;
+        }
+    }
+}
+
 /// Compressed single-stream formats. Each may hold several members one after another.
 #[derive(Clone, Copy)]
 enum StreamFormat {
@@ -677,16 +744,26 @@ impl StreamFormat {
         }
     }
 
-    fn decompress(self, data: &[u8]) -> std::io::Result<(Vec<u8>, bool)> {
+    /// The name a file has once unpacked: `report.csv.gz` becomes `report.csv`.
+    fn inner_name(self, name: &str) -> String {
+        self.suffixes()
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+            .filter(|inner| !inner.is_empty())
+            .map_or_else(|| format!("{name}.unpacked"), str::to_string)
+    }
+
+    /// Returns at most `max_bytes`, and whether there was more.
+    fn decompress(self, data: &[u8], max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)> {
         let src = Cursor::new(data);
         match self {
-            Self::Gzip => read_bounded(MultiGzDecoder::new(src), MAX_MEMBER_SIZE),
-            Self::Bzip2 => read_bounded(bzip2::read::MultiBzDecoder::new(src), MAX_MEMBER_SIZE),
+            Self::Gzip => read_bounded(MultiGzDecoder::new(src), max_bytes),
+            Self::Bzip2 => read_bounded(bzip2::read::MultiBzDecoder::new(src), max_bytes),
             Self::Xz => read_bounded(
                 lzma_rust2::XzReader::new_mem_limit(src, true, 128 * 1024),
-                MAX_MEMBER_SIZE,
+                max_bytes,
             ),
-            Self::Zstd => read_bounded(zstd::stream::read::Decoder::new(src)?, MAX_MEMBER_SIZE),
+            Self::Zstd => read_bounded(zstd::stream::read::Decoder::new(src)?, max_bytes),
         }
     }
 }
@@ -795,13 +872,14 @@ fn extract_stream(
 ) {
     let compressed_len = data.len().max(1);
     let label = format.label();
-    let (decompressed, exceeded) = match format.decompress(data) {
+    let (decompressed, exceeded) = match format.decompress(data, MAX_MEMBER_SIZE) {
         Ok(v) => v,
         Err(e) => {
             state.container_format = label.to_string();
             state
                 .malformed_warnings
                 .push(format!("{label} stream is corrupt: {e}"));
+            state.note_not_inspected(format!("the {label} file could not be unpacked"));
             return;
         }
     };
@@ -838,16 +916,99 @@ fn extract_stream(
     }
 
     state.container_format = label.to_string();
-    let base_name = format
-        .suffixes()
-        .iter()
-        .find_map(|suffix| params.file_name.strip_suffix(suffix))
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{}.unpacked", params.file_name));
+    let base_name = format.inner_name(&params.file_name);
 
     let desc = format!("Decompressed from {label} stream ({})", params.file_name);
     record_extracted_member(state, out, params, base_name, decompressed, desc);
+}
+
+/// The files inside a compressed file, or why they cannot be read.
+pub type Unpacked = Result<Vec<(String, Vec<u8>)>, String>;
+
+/// Open a gzip, bzip2, xz, Zstandard, 7z or tar file, unpacking at most `max_bytes`.
+///
+/// Returns `None` for anything else, including ZIP and email, which callers handle themselves. RAR
+/// and CAB are recognised but always fail, because nothing here can open them.
+pub fn unpack_compressed(data: &[u8], name: &str, max_bytes: usize) -> Option<Unpacked> {
+    if let Some(format) = StreamFormat::detect(data) {
+        return Some(match format.decompress(data, max_bytes) {
+            Ok((_, true)) => Err(format!("it unpacks to more than {max_bytes} bytes")),
+            Ok((bytes, false)) => Ok(vec![(format.inner_name(name), bytes)]),
+            Err(err) => Err(format!("the {} data is damaged: {err}", format.label())),
+        });
+    }
+    if data.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        return Some(unpack_7z(data, max_bytes));
+    }
+    if data.starts_with(b"Rar!\x1A\x07") || data.starts_with(b"MSCF\0\0\0\0") {
+        return Some(Err("RAR and CAB archives cannot be opened".to_string()));
+    }
+    is_tar_buffer(data).then(|| unpack_tar(data, max_bytes))
+}
+
+fn unpack_7z(data: &[u8], max_bytes: usize) -> Unpacked {
+    use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Password};
+    const MEM_LIMIT_KIB: usize = 128 * 1024;
+    let password = Password::empty();
+    let describe = |err: sevenz_rust2::Error| format!("the 7z data could not be read: {err}");
+    let archive = Archive::read_with_memory_limit(&mut Cursor::new(data), &password, MEM_LIMIT_KIB)
+        .map_err(describe)?;
+    if archive.files.len() > MAX_INSPECTED_ENTRIES {
+        return Err(format!("it holds more than {MAX_INSPECTED_ENTRIES} files"));
+    }
+    // Folders and empty files are not part of any block, but their names still leave with the file.
+    let mut files: Vec<(String, Vec<u8>)> = archive
+        .files
+        .iter()
+        .filter(|entry| !entry.has_stream)
+        .map(|entry| (entry.name.clone(), Vec::new()))
+        .collect();
+    let mut remaining = max_bytes;
+    let mut too_big = false;
+    let mut cursor = Cursor::new(data);
+    for block in 0..archive.blocks.len() {
+        BlockDecoder::new_with_memory_limit(
+            1,
+            MEM_LIMIT_KIB,
+            block,
+            &archive,
+            &password,
+            &mut cursor,
+        )
+        .for_each_entries(&mut |entry: &ArchiveEntry, reader: &mut dyn Read| {
+            let (bytes, exceeded) = read_bounded(reader, remaining)?;
+            too_big |= exceeded;
+            remaining -= bytes.len();
+            files.push((entry.name.clone(), bytes));
+            Ok(!too_big)
+        })
+        .map_err(describe)?;
+        if too_big {
+            return Err(format!("it unpacks to more than {max_bytes} bytes"));
+        }
+    }
+    Ok(files)
+}
+
+fn unpack_tar(data: &[u8], max_bytes: usize) -> Unpacked {
+    let describe = |err: std::io::Error| format!("the tar data could not be read: {err}");
+    let mut archive = tar::Archive::new(Cursor::new(data));
+    let mut files = Vec::new();
+    let mut remaining = max_bytes;
+    for entry in archive.entries().map_err(describe)? {
+        let entry = entry.map_err(describe)?;
+        if files.len() >= MAX_INSPECTED_ENTRIES {
+            return Err(format!("it holds more than {MAX_INSPECTED_ENTRIES} files"));
+        }
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let (bytes, exceeded) = read_bounded(entry, remaining).map_err(describe)?;
+        if exceeded {
+            return Err(format!("it unpacks to more than {max_bytes} bytes"));
+        }
+        remaining -= bytes.len();
+        files.push((name, bytes));
+    }
+    Ok(files)
 }
 
 fn b64_payload_re() -> &'static Regex {
@@ -996,7 +1157,7 @@ impl ExtractService {
             file_type: req.file_info.file_type.clone(),
             max_extracted: req
                 .param_usize("max_extracted", DEFAULT_MAX_EXTRACTED)
-                .clamp(1, 200),
+                .clamp(1, 500),
             can_extract_more: req.can_extract_more(),
             passwords: collect_passwords(req),
         };
@@ -1010,10 +1171,10 @@ impl GantryService for ExtractService {
         service_spec(
             SERVICE_NAME,
             SERVICE_VERSION,
-            "Unpacks ZIP (including password-protected malware archives), GZIP, TAR, TAR.GZ containers and decodes embedded Base64/PE payloads in scripts.",
+            "Unpacks ZIP (including password-protected malware archives), 7z, GZIP, BZIP2, XZ, ZSTD and TAR containers and emails, and decodes embedded Base64/PE payloads in scripts.",
             "Extraction",
             ServiceStage::Extract,
-            "archive/.*|document/office/.*|code/.*|text/.*",
+            "archive/.*|document/.*|code/.*|text/.*",
             Some("empty|metadata/.*"),
             60,
             false,
@@ -1081,7 +1242,7 @@ impl GantryService for ExtractService {
             file_type: req.file_info.file_type.clone(),
             max_extracted: req
                 .param_usize("max_extracted", DEFAULT_MAX_EXTRACTED)
-                .clamp(1, 200),
+                .clamp(1, 500),
             can_extract_more: req.can_extract_more(),
             passwords: collect_passwords(req),
         };
@@ -1097,7 +1258,7 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
     let mut state = ExtractState::default();
     let mut out = ResultBuilder::new();
     if !params.can_extract_more && StreamFormat::detect(data).is_some() {
-        state.note_not_inspected("maximum extraction depth reached");
+        state.note_not_inspected("archive nesting exceeds the depth limit");
     }
 
     if crate::cdr::looks_like_zip(data)
@@ -1112,8 +1273,27 @@ fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
         state.note_not_inspected("RAR and CAB archives cannot be unpacked for scanning");
     } else if is_tar_buffer(data) || ftype == "archive/tar" {
         extract_tar(data, params, &mut state, &mut out);
+    } else if let Some(streams) = crate::read_ole2(data, MAX_TOTAL_EXTRACTED) {
+        extract_ole2(streams, params, &mut state, &mut out);
+    } else if crate::cdr::looks_like_eml(data)
+        || params.file_name.to_ascii_lowercase().ends_with(".eml")
+    {
+        extract_email(data, params, &mut state, &mut out);
     } else if ftype.starts_with("code/") || ftype.starts_with("text/") {
         extract_embedded_script_payloads(data, params, &mut state, &mut out);
+        // Detection rules look for ASCII, so also scan a UTF-8 copy of UTF-16 text.
+        if let Some(text) = crate::dlp::utf16_to_utf8(data) {
+            record_extracted_member(
+                &mut state,
+                &mut out,
+                params,
+                params.file_name.clone(),
+                text.into_bytes(),
+                format!("UTF-8 copy of UTF-16 text ({})", params.file_name),
+            );
+        }
+    } else if ftype.starts_with("archive/") {
+        state.note_not_inspected("this archive format cannot be opened");
     }
 
     if let Some(ref reason) = state.not_inspected {

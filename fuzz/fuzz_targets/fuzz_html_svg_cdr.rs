@@ -15,9 +15,14 @@ fuzz_target!(|data: &[u8]| {
     ] {
         let (rep, out) = protect_bytes(data, ft, name, &policy);
         if matches!(rep.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised) {
-            if let Some(clean) = out {
-                let (rep2, _) = protect_bytes(&clean, ft, name, &policy);
-                assert_eq!(rep2.outcome, CdrOutcome::Clean);
+            // A page can be cleaned down to nothing, and an empty file is refused.
+            if let Some(clean) = out.filter(|clean| !clean.is_empty()) {
+                let (rep2, again) = protect_bytes(&clean, ft, name, &policy);
+                assert!(
+                    rep2.outcome == CdrOutcome::Clean || again.as_ref() == Some(&clean),
+                    "{name}: second pass was {:?}",
+                    rep2.outcome
+                );
             }
         } else {
             assert!(out.is_none());

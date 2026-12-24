@@ -455,20 +455,52 @@ External shares let external partners upload or collect sanitized files through 
    - **Expiry & Usage Limits**: **Expires in (hours)** / `expires_in_hours` (form default `24`h; API default `72`h; `1`–`8760`h), **Max uses** / `max_uses` (form default `1`), and `retention_days` / `retention_purpose`
 3. Copy the generated `/share/:token` link and deliver the passphrase out-of-band. Every uploaded file runs through the configured Gatekeeper profile before landing in quarantine or release.
 
-### 4. Setting Up Confined Watched Folder Connectors (**Folders & identity** tab)
+### 4. Setting Up Transfer Connectors (**Folders & identity** tab)
 
-Watched Folder connectors automate file pickup from drop directories (e.g. SFTP mounts, NFS shares, or data-diode landing zones) via `PUT /api/v4/transfer/connectors/{id}`:
+Connectors pick up files automatically and put each one through decryption, marking checks, malware scanning, CDR, DLP, and directional policy. They read from a local folder or from S3, SharePoint, SFTP, or SMB. Configure them with `PUT /api/v4/transfer/connectors/{id}`:
 
 1. Create subdirectories strictly inside `<GANTRY_DATA_DIR>/transfers/` (for example `/data/transfers/diode_in`, `/data/transfers/diode_out`, `/data/transfers/diode_quarantine`).
 2. **Path confinement rules enforced by Gantry:**
    - `watch_subdir`, `output_subdir`, and `quarantine_subdir` must be **relative POSIX paths** (no leading `/`, no `..`, no symlinks).
    - All three directories must be **disjoint and non-nested** (you cannot nest `quarantine` inside `inbox`).
-3. In **Transfers → Folders & identity → Watched folders**, create the connector (the form always creates `kind: watched_folder`; editing an API-created connector of another kind through the form rewrites it to `watched_folder` and drops fields the form does not show):
+3. In **Transfers → Folders & identity → Watched folders**, create the connector:
+   - `kind`: `watched_folder`, `s3`, `azure_blob`, `sharepoint`, `sftp`, or `smb`. Remote kinds also need `mft_config`, which is set through the API.
    - `watch_subdir`, `output_subdir`, `quarantine_subdir`
    - `profile_name` (Gatekeeper profile) & `directional_policy_name`
    - `classification` (source) & `target_classification` (destination)
-   - `poll_interval_secs` (e.g. `30`; stored, but no scheduled polling task runs in this release) and `delete_source_after_ingest` (`true` prevents re-processing)
-4. Click **Sweep now** (`POST /api/v4/transfer/connectors/{id}/run`) to run a sweep (up to 32 files per sweep) and verify files land in `output_subdir` (released) or `quarantine_subdir` (held). Sweeps currently run only when triggered this way.
+   - `poll_interval_secs` (e.g. `30`, minimum 10) and `delete_source_after_ingest`
+4. Click **Sweep now** (`POST /api/v4/transfer/connectors/{id}/run`) to run it immediately (up to 32 files per sweep) and verify files land in `output_subdir` (released) or `quarantine_subdir` (held).
+
+**How connectors run:**
+
+- **Schedule:** Every enabled connector runs on its poll interval, starting when Gantry starts. Set `enabled: false` for connectors you only want to run by hand.
+- **Failures:** The connector shows its latest problem, and the audit log records when it breaks and recovers. Failed connections are retried after 30 seconds, doubling up to 15 minutes.
+- **Approvals:** The administrator who last saved a connector cannot approve transfers it submits on a schedule.
+- **Unfinished files:** Scheduled runs skip local files changed in the last 5 seconds. SFTP and SMB files must keep the same size and time across the download, and names such as `.part`, `.filepart`, and `.tmp` are ignored. Uploaders should write to a temporary name and rename it when done.
+- **Source files:** With `delete_source_after_ingest: true`, a remote file is deleted only after it is safely stored in Gantry, and only if it has not been replaced since. On SFTP and SMB servers, Gantry first renames the file to `<name>.<12 characters>.gantry-claim`, so the account needs permission to rename. A file with such a name was left by an interrupted run; the next run picks it up. With `false`, each version of a file is ingested once by scheduled runs; a manual run ingests everything again. Gantry never deletes from SharePoint, so files there are always ingested once.
+- **SFTP and SMB:** These use the `sftp` and `smbclient` commands, which must be installed on the host. The container image does not include them. SFTP needs key authentication and a known host key. File names containing `"`, `\`, `/`, `;`, `*`, `?`, `[`, or `]` are reported and left in place.
+
+### Malware scanning before release
+
+Transfers, external shares, connectors, the email gateway, diode ingest, and ICAP all scan files before release. A file is held or blocked unless every configured engine returned a verdict and all of its contents were inspected. That includes a deployed YARA rule that cannot run, which the reason names. External antivirus workers do not scan files on their way out, so files are held while one is enabled.
+
+| Situation | Transfers, shares, connectors | Email gateway | Diode ingest | ICAP |
+| :--- | :--- | :--- | :--- | :--- |
+| ClamAV or Defender is configured but down | Held for review | `451`, so the sender retries | `503`; the bundle can be ingested again | Blocked (`ICAP-SCAN-INCOMPLETE`) |
+| Archive that is locked, damaged, in an unsupported format, or nested beyond the limits | Held for review | Quarantined, `550` | Not accepted | Blocked |
+| Malware or a high threat score | Quarantined or blocked by profile | Quarantined, `550` | Not accepted | Blocked (`ICAP-MALWARE`) |
+
+- **Tested results** for every entry path are in the [assurance matrix](ASSURANCE_MATRIX.md), including what ICAP does not check.
+- **Evidence:** Quarantine items list each engine's status under `gatekeeper_summary.malware_evidence`. Audit entries name the engines that completed, and ICAP responses carry `X-Gantry-Scan-Engines`.
+- **Engines you have not configured** do not hold files. YARA and the hash lists always run.
+- **Remote ClamAV:** Files above `TLP:AMBER` or at `PROTECTED` and higher are never sent to a ClamAV daemon at a public address, so they are held. Run `clamd` on the same host or a private network to scan them.
+- **External workers** attached through `/api/v1/service/` do not take part in these scans.
+- **Email attachments** are rebuilt wherever they sit in the message, including inside forwarded messages. Message text is scanned but not rebuilt. Everything Gantry does not rebuild is forwarded byte for byte. A message that cannot be decoded is quarantined.
+- **Email and ICAP** use local engines only. Nothing is looked up in VirusTotal or MetaDefender Cloud.
+
+### Restart behaviour
+
+Submissions interrupted by a restart resume when Gantry starts. One that is interrupted repeatedly, or whose file can no longer be read, is marked as failed rather than clean.
 
 ### 5. Idempotency & Signed Status Webhook Callbacks
 
@@ -518,6 +550,7 @@ Gantry includes a pure-Rust RFC 3507 ICAP CDR server supporting `OPTIONS`, `RESP
    - `icap://<gantry-host>:1344/reqmod?policy=default` *(uploads / outbound traffic)*
    - *Note:* the URI path is ignored; only the ICAP method and `?policy=` matter.
    - *Note:* Passing an unknown `?policy=` name fails closed rather than silently falling back.
+   - **To stop marked or sensitive files leaving,** add `--icap-upload-policy <transfer-policy>` and `--icap-upload-classification <destination>`. Without them, uploads are only scanned and rebuilt. See [Checking outbound files](ICAP_MFT_INTEROP.md#checking-outbound-files).
 3. Gantry emits these ICAP response headers on every `RESPMOD`/`REQMOD` result (not on `OPTIONS` or ICAP error replies):
    - `X-Gantry-CDR-Outcome`: `clean` | `sanitised` | `disallowed`
    - `X-Gantry-CDR-Policy`, `X-Gantry-CDR-Engine`, `X-Gantry-Result-Code`, `X-Gantry-CDR-Sanitised-Count`
@@ -657,6 +690,8 @@ curl -fsS http://127.0.0.1:8080/readyz
 | `--service-api-key` | `GANTRY_SERVICE_API_KEY` | *(admin only)* | Shared secret for external workers calling `/api/v1/service/*` |
 | `--icap-bind` | `GANTRY_ICAP_BIND` | *(disabled)* | Optional RFC 3507 ICAP TCP bind address (e.g. `0.0.0.0:1344`) |
 | `--icap-policy` | `GANTRY_ICAP_POLICY` | `default` | Default CDR policy for ICAP requests without `?policy=` |
+| `--icap-upload-policy` | `GANTRY_ICAP_UPLOAD_POLICY` | *(not checked)* | Transfer policy whose markings, caveats, dirty words, and DLP rules apply to files leaving through ICAP |
+| `--icap-upload-classification` | `GANTRY_ICAP_UPLOAD_CLASSIFICATION` | *(lowest level)* | Classification of where ICAP uploads go; files marked higher are blocked |
 | `--alert-threshold` | `GANTRY_ALERT_THRESHOLD` | `500` | Minimum submission score that auto-generates an alert |
 | `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | `600` | API requests per minute per client (TCP peer) IP (`0` disables) |
 | `--callback-secret` | `GANTRY_CALLBACK_SECRET` | *(unsigned)* | HMAC-SHA256 signing secret for transfer status webhooks |

@@ -620,6 +620,14 @@ pub struct SysPolicyLimits {
     pub max_expansion_ratio: f64,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// Malware-scan files passing through the ICAP gateway under this policy, as well as
+    /// rebuilding them. Other gateways and transfers are always scanned.
+    #[serde(default = "default_icap_malware_scan")]
+    pub icap_malware_scan: bool,
+}
+
+fn default_icap_malware_scan() -> bool {
+    true
 }
 
 impl Default for SysPolicyLimits {
@@ -630,6 +638,7 @@ impl Default for SysPolicyLimits {
             max_object_count: default_max_object_count(),
             max_expansion_ratio: default_max_expansion_ratio(),
             timeout_secs: default_timeout_secs(),
+            icap_malware_scan: default_icap_malware_scan(),
         }
     }
 }

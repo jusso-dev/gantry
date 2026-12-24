@@ -3,8 +3,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use gantry_markings::ClassificationEngine;
 use gantry_models::{BadlistEntry, ListSource, SafelistEntry, Signature};
-use gantry_services::{ListLookup, ListMatch, SignatureProvider};
-use gantry_store::{redact_list_sources, Datastore};
+use gantry_services::{ListLookup, ListLookupResult, ListMatch, SignatureProvider};
+use gantry_store::{redact_list_sources, Datastore, StoreResult};
 use tracing::warn;
 
 /// `gantry_services::ListLookup` implementation backed directly by `gantry_store::Datastore`.
@@ -146,24 +146,24 @@ impl ScopedListLookup {
 
 #[async_trait]
 impl ListLookup for ScopedListLookup {
-    async fn check_badlist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> Option<ListMatch> {
-        let m = self.inner.check_badlist_hash(sha256, sha1, md5).await?;
-        self.filter_match(m)
+    async fn check_badlist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> ListLookupResult {
+        let found = self.inner.check_badlist_hash(sha256, sha1, md5).await?;
+        Ok(found.and_then(|m| self.filter_match(m)))
     }
 
-    async fn check_safelist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> Option<ListMatch> {
-        let m = self.inner.check_safelist_hash(sha256, sha1, md5).await?;
-        self.filter_match(m)
+    async fn check_safelist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> ListLookupResult {
+        let found = self.inner.check_safelist_hash(sha256, sha1, md5).await?;
+        Ok(found.and_then(|m| self.filter_match(m)))
     }
 
-    async fn check_badlist_tag(&self, tag_type: &str, value: &str) -> Option<ListMatch> {
-        let m = self.inner.check_badlist_tag(tag_type, value).await?;
-        self.filter_match(m)
+    async fn check_badlist_tag(&self, tag_type: &str, value: &str) -> ListLookupResult {
+        let found = self.inner.check_badlist_tag(tag_type, value).await?;
+        Ok(found.and_then(|m| self.filter_match(m)))
     }
 
-    async fn check_safelist_tag(&self, tag_type: &str, value: &str) -> Option<ListMatch> {
-        let m = self.inner.check_safelist_tag(tag_type, value).await?;
-        self.filter_match(m)
+    async fn check_safelist_tag(&self, tag_type: &str, value: &str) -> ListLookupResult {
+        let found = self.inner.check_safelist_tag(tag_type, value).await?;
+        Ok(found.and_then(|m| self.filter_match(m)))
     }
 }
 
@@ -229,7 +229,7 @@ fn safelist_to_match(entry: SafelistEntry, matched_value: String) -> ListMatch {
 
 #[async_trait]
 impl ListLookup for StoreListLookup {
-    async fn check_badlist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> Option<ListMatch> {
+    async fn check_badlist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> ListLookupResult {
         match self
             .db
             .find_badlist_by_hash(non_empty(sha256), non_empty(sha1), non_empty(md5))
@@ -244,17 +244,17 @@ impl ListLookup for StoreListLookup {
                     md5,
                     &entry.id,
                 );
-                Some(badlist_to_match(entry, matched))
+                Ok(Some(badlist_to_match(entry, matched)))
             }
-            Ok(None) => None,
+            Ok(None) => Ok(None),
             Err(err) => {
                 warn!(error = %err, "failed to query badlist by hash");
-                None
+                Err(err.into())
             }
         }
     }
 
-    async fn check_safelist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> Option<ListMatch> {
+    async fn check_safelist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> ListLookupResult {
         match self
             .db
             .find_safelist_by_hash(non_empty(sha256), non_empty(sha1), non_empty(md5))
@@ -269,17 +269,17 @@ impl ListLookup for StoreListLookup {
                     md5,
                     &entry.id,
                 );
-                Some(safelist_to_match(entry, matched))
+                Ok(Some(safelist_to_match(entry, matched)))
             }
-            Ok(None) => None,
+            Ok(None) => Ok(None),
             Err(err) => {
                 warn!(error = %err, "failed to query safelist by hash");
-                None
+                Err(err.into())
             }
         }
     }
 
-    async fn check_badlist_tag(&self, tag_type: &str, value: &str) -> Option<ListMatch> {
+    async fn check_badlist_tag(&self, tag_type: &str, value: &str) -> ListLookupResult {
         match self.db.find_badlist_by_tag(tag_type, value) {
             Ok(Some(entry)) => {
                 let matched = entry
@@ -287,17 +287,17 @@ impl ListLookup for StoreListLookup {
                     .as_ref()
                     .map(|t| t.value.clone())
                     .unwrap_or_else(|| value.to_string());
-                Some(badlist_to_match(entry, matched))
+                Ok(Some(badlist_to_match(entry, matched)))
             }
-            Ok(None) => None,
+            Ok(None) => Ok(None),
             Err(err) => {
                 warn!(error = %err, tag_type, value, "failed to query badlist by tag");
-                None
+                Err(err.into())
             }
         }
     }
 
-    async fn check_safelist_tag(&self, tag_type: &str, value: &str) -> Option<ListMatch> {
+    async fn check_safelist_tag(&self, tag_type: &str, value: &str) -> ListLookupResult {
         match self.db.find_safelist_by_tag(tag_type, value) {
             Ok(Some(entry)) => {
                 let matched = entry
@@ -305,12 +305,12 @@ impl ListLookup for StoreListLookup {
                     .as_ref()
                     .map(|t| t.value.clone())
                     .unwrap_or_else(|| value.to_string());
-                Some(safelist_to_match(entry, matched))
+                Ok(Some(safelist_to_match(entry, matched)))
             }
-            Ok(None) => None,
+            Ok(None) => Ok(None),
             Err(err) => {
                 warn!(error = %err, tag_type, value, "failed to query safelist by tag");
-                None
+                Err(err.into())
             }
         }
     }
@@ -344,12 +344,13 @@ impl StoreSignatureProvider {
         markings: &ClassificationEngine,
         submission_c12n: &str,
         submitter_c12n: &str,
-    ) -> Vec<Signature> {
-        let sigs = self.deployed_signatures();
+    ) -> StoreResult<Vec<Signature>> {
+        let sigs = self.db.get_deployed_signatures(self.sig_type.as_deref())?;
         if !markings.enforce() {
-            return sigs;
+            return Ok(sigs);
         }
-        sigs.into_iter()
+        Ok(sigs
+            .into_iter()
             .filter(|sig| {
                 entry_visible_for_scope(
                     markings,
@@ -358,7 +359,7 @@ impl StoreSignatureProvider {
                     &sig.classification,
                 )
             })
-            .collect()
+            .collect())
     }
 }
 

@@ -8,11 +8,13 @@
 //! are never persisted in SQLite or leaked on command lines.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use gantry_models::{ConnectorKind, MftEndpointConfig};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -30,6 +32,11 @@ pub struct RemoteMftObject {
     pub filename: String,
     /// Optional size reported by the remote store.
     pub size: Option<u64>,
+    /// Opaque marker that changes when the remote file's content changes (ETag, or size and time).
+    #[serde(default)]
+    pub version: String,
+    /// The store's own content tag, for deleting only the version that was downloaded.
+    pub etag: Option<String>,
 }
 
 /// Validate that a secret environment variable name belongs strictly to the `GANTRY_MFT_*`
@@ -209,7 +216,8 @@ fn sanitize_leaf_filename(raw: &str) -> String {
         .next()
         .unwrap_or("object.bin")
         .trim();
-    let clean: String = leaf
+    const MAX_CHARS: usize = 128;
+    let mut clean: String = leaf
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
@@ -218,8 +226,14 @@ fn sanitize_leaf_filename(raw: &str) -> String {
                 '_'
             }
         })
-        .take(128)
         .collect();
+    if clean.len() > MAX_CHARS {
+        // The extension decides how the file is checked and opened, so shorten what comes before it.
+        let ext_at = clean.rfind('.').filter(|at| clean.len() - at <= 16);
+        let ext = ext_at.map_or(String::new(), |at| clean[at..].to_string());
+        clean.truncate(MAX_CHARS - ext.len());
+        clean.push_str(&ext);
+    }
     if clean.is_empty() || clean == "." || clean == ".." {
         "object.bin".to_string()
     } else {
@@ -338,12 +352,23 @@ fn s3_host_from_endpoint(endpoint: &str) -> Result<String> {
     Ok(host.to_string())
 }
 
-/// List objects in an S3 bucket under `remote_inbound_path` using ListObjectsV2 (`list-type=2`).
+/// List the first page of objects in an S3 bucket under `remote_inbound_path`.
 pub async fn s3_list_objects(
     http: &reqwest::Client,
     cfg: &MftEndpointConfig,
     secret_key: &str,
 ) -> Result<Vec<RemoteMftObject>> {
+    Ok(s3_list_page(http, cfg, secret_key, None).await?.0)
+}
+
+/// List one page of objects using ListObjectsV2 (`list-type=2`), returning the continuation token
+/// for the next page if there is one.
+pub async fn s3_list_page(
+    http: &reqwest::Client,
+    cfg: &MftEndpointConfig,
+    secret_key: &str,
+    continuation_token: Option<&str>,
+) -> Result<(Vec<RemoteMftObject>, Option<String>)> {
     let endpoint = cfg.endpoint.trim().trim_end_matches('/');
     let host = s3_host_from_endpoint(endpoint)?;
     let bucket = cfg
@@ -365,14 +390,15 @@ pub async fn s3_list_objects(
         .unwrap_or("");
     let prefix = cfg.remote_inbound_path.trim().trim_start_matches('/');
     let canonical_uri = format!("/{}", uri_encode_aws(bucket, true));
-    let canonical_query = if prefix.is_empty() {
-        format!("list-type=2&max-keys={MAX_MFT_SWEEP_ITEMS}")
-    } else {
-        format!(
-            "list-type=2&max-keys={MAX_MFT_SWEEP_ITEMS}&prefix={}",
-            uri_encode_aws(prefix, true)
-        )
-    };
+    // SigV4 signs query parameters in alphabetical order.
+    let mut canonical_query = String::new();
+    if let Some(token) = continuation_token {
+        canonical_query = format!("continuation-token={}&", uri_encode_aws(token, true));
+    }
+    canonical_query.push_str(&format!("list-type=2&max-keys={MAX_MFT_SWEEP_ITEMS}"));
+    if !prefix.is_empty() {
+        canonical_query.push_str(&format!("&prefix={}", uri_encode_aws(prefix, true)));
+    }
     let url = format!("{endpoint}{canonical_uri}?{canonical_query}");
     let headers = build_s3_sigv4_headers(
         "GET",
@@ -401,24 +427,33 @@ pub async fn s3_list_objects(
     parse_s3_list_xml(&xml)
 }
 
-/// Read `<item><key>..</key><size>..</size></item>` entries from an object-store listing.
+/// One page of an object-store listing, and the token for the next page if there is one.
+pub type ObjectPage = (Vec<RemoteMftObject>, Option<String>);
+
+/// Tag names that differ between S3 and Azure listings.
+struct ListingTags {
+    item: &'static str,
+    key: &'static str,
+    size: &'static str,
+    next_page: &'static str,
+}
+
+/// Read an object-store listing.
 ///
-/// Text and entity references arrive as separate events, so the key is accumulated rather than
+/// Text and entity references arrive as separate events, so values are accumulated rather than
 /// overwritten: `R&amp;D.pdf` must yield `R&D.pdf`, never `D.pdf`. A malformed listing is an
 /// error, because a partial one could name the wrong object.
-fn parse_object_listing(
-    xml: &str,
-    item_tag: &str,
-    key_tag: &str,
-    size_tag: &str,
-) -> Result<Vec<RemoteMftObject>> {
+fn parse_object_listing(xml: &str, tags: &ListingTags) -> Result<ObjectPage> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut in_item = false;
-    let mut cur_tag = String::new();
+    let mut text = String::new();
     let mut key = String::new();
     let mut key_is_encoded = false;
-    let mut size = String::new();
+    let mut size: Option<u64> = None;
+    let mut version = String::new();
+    let mut etag = None;
+    let mut next_page = None;
     let mut out = Vec::new();
     loop {
         match reader
@@ -426,45 +461,39 @@ fn parse_object_listing(
             .context("malformed object listing XML")?
         {
             Event::Start(e) => {
-                let name = e.local_name().as_ref().to_string();
-                if name == item_tag {
+                text.clear();
+                let name = e.local_name();
+                let name: &str = name.as_ref();
+                if name == tags.item {
                     in_item = true;
                     key.clear();
-                    size.clear();
                     key_is_encoded = false;
-                } else if in_item {
-                    if name == key_tag {
-                        key_is_encoded = e.attributes().flatten().any(|a| {
-                            let k: &str = a.key.as_ref();
-                            let v: &str = a.value.as_ref();
-                            k == "Encoded" && v == "true"
-                        });
-                    }
-                    cur_tag = name;
+                    size = None;
+                    version.clear();
+                    etag = None;
+                } else if in_item && name == tags.key {
+                    key_is_encoded = e.attributes().flatten().any(|a| {
+                        let k: &str = a.key.as_ref();
+                        let v: &str = a.value.as_ref();
+                        k == "Encoded" && v == "true"
+                    });
                 }
             }
-            Event::Text(e) if in_item => {
-                let t = e.xml_content(quick_xml::XmlVersion::default());
-                if cur_tag == key_tag {
-                    key.push_str(&t);
-                } else if cur_tag == size_tag {
-                    size.push_str(&t);
-                }
-            }
-            Event::GeneralRef(r) if in_item && cur_tag == key_tag => {
+            Event::Text(e) => text.push_str(&e.xml_content(quick_xml::XmlVersion::default())),
+            Event::GeneralRef(r) => {
                 let name: &str = r.as_ref();
                 match r.resolve_char_ref().context("bad character reference")? {
-                    Some(ch) => key.push(ch),
-                    None => key.push_str(
+                    Some(ch) => text.push(ch),
+                    None => text.push_str(
                         quick_xml::escape::resolve_predefined_entity(name)
                             .ok_or_else(|| anyhow::anyhow!("unknown entity '&{name};'"))?,
                     ),
                 }
             }
             Event::End(e) => {
-                let name = e.local_name().as_ref().to_string();
-                cur_tag.clear();
-                if name == item_tag {
+                let name = e.local_name();
+                let name: &str = name.as_ref();
+                if name == tags.item {
                     in_item = false;
                     let mut remote_key = std::mem::take(&mut key);
                     if key_is_encoded {
@@ -474,24 +503,37 @@ fn parse_object_listing(
                         out.push(RemoteMftObject {
                             filename: sanitize_leaf_filename(&remote_key),
                             remote_key,
-                            size: size.trim().parse::<u64>().ok(),
+                            size,
+                            version: std::mem::take(&mut version),
+                            etag: etag.take(),
                         });
-                        if out.len() >= MAX_MFT_SWEEP_ITEMS {
-                            break;
-                        }
                     }
+                } else if in_item && name == tags.key {
+                    key = std::mem::take(&mut text);
+                } else if in_item && name == tags.size {
+                    size = text.trim().parse().ok();
+                } else if in_item
+                    && matches!(name, "ETag" | "Etag" | "LastModified" | "Last-Modified")
+                {
+                    version.push_str(text.trim());
+                    version.push(';');
+                    if name.eq_ignore_ascii_case("etag") {
+                        etag = Some(text.trim().to_string()).filter(|t| !t.is_empty());
+                    }
+                } else if !in_item && name == tags.next_page {
+                    next_page = Some(std::mem::take(&mut text));
                 }
             }
             Event::Eof => {
                 if in_item {
-                    bail!("object listing XML ended inside <{item_tag}>");
+                    bail!("object listing XML ended inside <{}>", tags.item);
                 }
                 break;
             }
             _ => {}
         }
     }
-    Ok(out)
+    Ok((out, next_page.filter(|t| !t.is_empty())))
 }
 
 fn percent_decode_utf8(raw: &str) -> Result<String> {
@@ -513,8 +555,16 @@ fn percent_decode_utf8(raw: &str) -> Result<String> {
     String::from_utf8(out).context("object name is not valid UTF-8")
 }
 
-fn parse_s3_list_xml(xml: &str) -> Result<Vec<RemoteMftObject>> {
-    parse_object_listing(xml, "Contents", "Key", "Size")
+fn parse_s3_list_xml(xml: &str) -> Result<ObjectPage> {
+    parse_object_listing(
+        xml,
+        &ListingTags {
+            item: "Contents",
+            key: "Key",
+            size: "Size",
+            next_page: "NextContinuationToken",
+        },
+    )
 }
 
 /// Refuse object keys with `.` or `..` segments. URL normalisation would resolve them, so a
@@ -529,7 +579,7 @@ fn ensure_plain_object_key(key: &str) -> Result<()> {
 /// Local filename for a pulled object. Objects can share a leaf name (`a/r.pdf`, `b/r.pdf`) or
 /// differ only in characters that sanitising removes, so those get a prefix derived from the key.
 pub fn local_name_for_remote(obj: &RemoteMftObject, taken: bool) -> String {
-    let leaf = obj.remote_key.rsplit('/').next().unwrap_or_default();
+    let leaf = original_name(obj.remote_key.rsplit('/').next().unwrap_or_default());
     if !taken && leaf == obj.filename {
         obj.filename.clone()
     } else {
@@ -652,12 +702,15 @@ pub async fn s3_put_object(
 }
 
 /// Delete a processed inbound S3 object (`delete_source_after_ingest`).
+///
+/// Returns `false`, leaving the object alone, when it has been replaced since it was listed.
 pub async fn s3_delete_object(
     http: &reqwest::Client,
     cfg: &MftEndpointConfig,
     secret_key: &str,
-    key: &str,
-) -> Result<()> {
+    file: &RemoteMftObject,
+) -> Result<bool> {
+    let key = file.remote_key.as_str();
     ensure_plain_object_key(key)?;
     let endpoint = cfg.endpoint.trim().trim_end_matches('/');
     let host = s3_host_from_endpoint(endpoint)?;
@@ -695,11 +748,17 @@ pub async fn s3_delete_object(
     for (k, v) in headers {
         req = req.header(k, v);
     }
+    if let Some(ref etag) = file.etag {
+        req = req.header("if-match", etag);
+    }
     let resp = req.send().await.context("S3 DeleteObject request failed")?;
+    if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+        return Ok(false);
+    }
     if !resp.status().is_success() && resp.status().as_u16() != 404 {
         bail!("S3 DeleteObject returned HTTP {}", resp.status());
     }
-    Ok(())
+    Ok(true)
 }
 
 // ============================================================================
@@ -715,6 +774,8 @@ struct GraphTokenResp {
 struct GraphChildrenResp {
     #[serde(default)]
     value: Vec<GraphDriveItem>,
+    #[serde(default, rename = "@odata.nextLink")]
+    next_link: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -725,6 +786,10 @@ struct GraphDriveItem {
     size: Option<u64>,
     #[serde(default)]
     file: Option<serde_json::Value>,
+    #[serde(default, rename = "eTag")]
+    etag: Option<String>,
+    #[serde(default, rename = "lastModifiedDateTime")]
+    last_modified: Option<String>,
 }
 
 /// Acquire a Microsoft Graph OAuth2 client-credentials bearer token.
@@ -784,12 +849,22 @@ pub async fn sharepoint_acquire_token(
     Ok(parsed.access_token)
 }
 
-/// List files in a SharePoint Document Library folder via Microsoft Graph.
+/// List the first page of files in a SharePoint Document Library folder via Microsoft Graph.
 pub async fn sharepoint_list_files(
     http: &reqwest::Client,
     cfg: &MftEndpointConfig,
     bearer_token: &str,
 ) -> Result<Vec<RemoteMftObject>> {
+    Ok(sharepoint_list_page(http, cfg, bearer_token, None).await?.0)
+}
+
+/// List one page of files, returning the link to the next page if there is one.
+pub async fn sharepoint_list_page(
+    http: &reqwest::Client,
+    cfg: &MftEndpointConfig,
+    bearer_token: &str,
+    next_link: Option<&str>,
+) -> Result<(Vec<RemoteMftObject>, Option<String>)> {
     let base = cfg.endpoint.trim().trim_end_matches('/');
     let drive_id = cfg
         .bucket_or_drive
@@ -798,7 +873,13 @@ pub async fn sharepoint_list_files(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("SharePoint drive ID required"))?;
     let folder = cfg.remote_inbound_path.trim().trim_matches('/');
-    let url = if folder.is_empty() {
+    let url = if let Some(link) = next_link {
+        // The bearer token goes with this request, so never follow a link to another host.
+        if !link.starts_with(&format!("{base}/")) {
+            bail!("SharePoint next-page link points outside the configured endpoint");
+        }
+        link.to_string()
+    } else if folder.is_empty() {
         format!("{base}/v1.0/drives/{drive_id}/root/children?$top={MAX_MFT_SWEEP_ITEMS}")
     } else {
         format!(
@@ -820,7 +901,7 @@ pub async fn sharepoint_list_files(
         .json()
         .await
         .context("invalid SharePoint children JSON")?;
-    Ok(parsed
+    let files = parsed
         .value
         .into_iter()
         .filter(|item| item.file.is_some())
@@ -828,8 +909,11 @@ pub async fn sharepoint_list_files(
             remote_key: item.id,
             filename: sanitize_leaf_filename(&item.name),
             size: item.size,
+            version: item.etag.or(item.last_modified).unwrap_or_default(),
+            etag: None,
         })
-        .collect())
+        .collect();
+    Ok((files, parsed.next_link))
 }
 
 /// Download a SharePoint DriveItem by ID via Microsoft Graph `/content`.
@@ -936,7 +1020,16 @@ pub async fn sharepoint_upload_item(
 // 3. SFTP Batch Connector (OpenSSH `sftp`, zero shell interpolation)
 // ============================================================================
 
-async fn run_sftp_batch(cfg: &MftEndpointConfig, batch_commands: &str) -> Result<String> {
+/// Timeout for one SFTP or SMB session that only lists, deletes, or uploads a single file.
+const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for one SFTP or SMB session that downloads a batch of files.
+const REMOTE_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn run_sftp_batch(
+    cfg: &MftEndpointConfig,
+    batch_commands: &str,
+    timeout: Duration,
+) -> Result<String> {
     validate_mft_config(ConnectorKind::Sftp, cfg)?;
     let user = cfg
         .username_or_client_id
@@ -980,6 +1073,11 @@ async fn run_sftp_batch(cfg: &MftEndpointConfig, batch_commands: &str) -> Result
     cmd.arg("-b")
         .arg("-")
         .arg(format!("{user}@{}", cfg.endpoint.trim()))
+        // Fixes the month names in listings and keeps UTF-8 file names readable.
+        .env("LC_ALL", "C.UTF-8")
+        // Keeps listed times, which mark file versions, the same across daylight saving.
+        .env("TZ", "UTC")
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -991,7 +1089,7 @@ async fn run_sftp_batch(cfg: &MftEndpointConfig, batch_commands: &str) -> Result
         use tokio::io::AsyncWriteExt;
         stdin.write_all(batch_commands.as_bytes()).await?;
     }
-    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .context("SFTP operation timed out")??;
     if !output.status.success() {
@@ -1001,22 +1099,188 @@ async fn run_sftp_batch(cfg: &MftEndpointConfig, batch_commands: &str) -> Result
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Pull a file from an SFTP server into `local_dest` (no shell interpolation).
-pub async fn sftp_pull_file(
+/// Whether a remote name can be quoted safely in an `sftp` or `smbclient` command.
+///
+/// Rejects quoting, globbing, and command separators, so a file name chosen by the remote party
+/// can only ever refer to that one file.
+fn is_safe_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\' | '/' | ';' | '*' | '?' | '[' | ']'))
+}
+
+const CLAIM_SUFFIX: &str = ".gantry-claim";
+const CLAIM_TAG_LEN: usize = 12;
+
+/// The file under the private name it is given before it is downloaded and deleted, so that a
+/// replacement uploaded in the meantime keeps the original name and is never deleted unread.
+///
+/// A file that already has such a name, left by an interrupted sweep, keeps it. Returns `None`
+/// when the new name would be too long.
+pub fn claimed_file(file: &RemoteMftObject) -> Option<RemoteMftObject> {
+    if is_claimed(file) {
+        return Some(file.clone());
+    }
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let remote_key = format!(
+        "{}.{}{CLAIM_SUFFIX}",
+        file.remote_key,
+        &tag[..CLAIM_TAG_LEN]
+    );
+    is_safe_remote_name(&remote_key).then(|| RemoteMftObject {
+        remote_key,
+        ..file.clone()
+    })
+}
+
+/// Whether a file has the private name that [`claimed_file`] gives.
+pub fn is_claimed(file: &RemoteMftObject) -> bool {
+    original_name(&file.remote_key) != file.remote_key
+}
+
+/// The name a file had before [`claimed_file`] renamed it.
+fn original_name(name: &str) -> &str {
+    name.strip_suffix(CLAIM_SUFFIX)
+        .and_then(|rest| rest.rsplit_once('.'))
+        .filter(|(original, tag)| {
+            !original.is_empty()
+                && tag.len() == CLAIM_TAG_LEN
+                && tag.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map_or(name, |(original, _)| original)
+}
+
+/// Run a download, stopping it once it has written more than the listing promised.
+async fn within_listed_size<T>(
+    download: impl std::future::Future<Output = Result<T>>,
+    files: &[RemoteMftObject],
+    dest_dir: &Path,
+) -> Result<T> {
+    const SLACK: u64 = 1024 * 1024;
+    let limit = files.iter().filter_map(|f| f.size).sum::<u64>() + SLACK;
+    let mut download = std::pin::pin!(download);
+    let mut check = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            done = &mut download => return done,
+            _ = check.tick() => {
+                let mut written = 0u64;
+                let mut entries = tokio::fs::read_dir(dest_dir).await?;
+                while let Some(entry) = entries.next_entry().await? {
+                    written += entry.metadata().await.map_or(0, |m| m.len());
+                }
+                if written > limit {
+                    // Dropping the download ends its process.
+                    bail!("the server sent more data than it listed");
+                }
+            }
+        }
+    }
+}
+
+fn quoted_local_path(path: &Path) -> Result<String> {
+    let text = path.to_str().context("local path is not UTF-8")?;
+    if text.contains(['"', '\\', ';', '\n', '\r']) {
+        bail!("local path contains characters that cannot be quoted safely");
+    }
+    Ok(format!("\"{text}\""))
+}
+
+fn remote_inbound_dir(cfg: &MftEndpointConfig) -> Result<&str> {
+    let dir = cfg.remote_inbound_path.trim();
+    if dir.contains(['"', '\\', ';', '*', '?', '[', ']', '\n', '\r']) || dir.contains("..") {
+        bail!("Unsafe remote inbound path");
+    }
+    Ok(dir)
+}
+
+/// Build an SFTP batch that runs `commands` in the inbound directory and then lists it.
+fn sftp_inbound_batch(cfg: &MftEndpointConfig, commands: &str) -> Result<String> {
+    let dir = remote_inbound_dir(cfg)?;
+    let cd = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("cd -- \"{dir}\"\n")
+    };
+    Ok(format!("{cd}{commands}ls -ln\n"))
+}
+
+/// Parse `ls -ln` output from OpenSSH `sftp`, keeping regular files only.
+fn parse_sftp_listing(output: &str) -> Vec<RemoteMftObject> {
+    static LINE: OnceLock<Regex> = OnceLock::new();
+    let line_re = LINE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^-\S{9,10}\s+\S+\s+\S+\s+\S+\s+(\d+)\s+([A-Z][a-z]{2}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4}))\s([^\r\n]+)",
+        )
+        .expect("valid SFTP listing pattern")
+    });
+    line_re
+        .captures_iter(output)
+        .map(|c| RemoteMftObject {
+            remote_key: c[3].to_string(),
+            filename: sanitize_leaf_filename(original_name(&c[3])),
+            size: c[1].parse().ok(),
+            version: format!("{};{}", &c[1], &c[2]),
+            etag: None,
+        })
+        .collect()
+}
+
+/// List regular files in the SFTP inbound directory.
+pub async fn sftp_list_files(cfg: &MftEndpointConfig) -> Result<Vec<RemoteMftObject>> {
+    let batch = sftp_inbound_batch(cfg, "")?;
+    let output = run_sftp_batch(cfg, &batch, REMOTE_COMMAND_TIMEOUT).await?;
+    Ok(parse_sftp_listing(&output))
+}
+
+/// Rename files as given in `renames`, download `files` into `dest_dir`, naming each by its index,
+/// then list the inbound directory again so the caller can tell whether anything changed.
+pub async fn sftp_fetch_files(
     cfg: &MftEndpointConfig,
-    remote_path: &str,
-    local_dest: &Path,
-) -> Result<Vec<u8>> {
-    if remote_path.contains(['\n', '\r', '"']) || remote_path.contains("..") {
-        bail!("Unsafe SFTP remote path");
+    renames: &[(&str, &str)],
+    files: &[RemoteMftObject],
+    dest_dir: &Path,
+) -> Result<Vec<RemoteMftObject>> {
+    let mut commands = String::new();
+    for (from, to) in renames {
+        if !is_safe_remote_name(from) || !is_safe_remote_name(to) {
+            bail!("Unsafe SFTP file name");
+        }
+        commands.push_str(&format!("-rename -- \"{from}\" \"{to}\"\n"));
     }
-    let batch = format!("get -- \"{remote_path}\" \"{}\"\n", local_dest.display());
-    run_sftp_batch(cfg, &batch).await?;
-    let bytes = tokio::fs::read(local_dest).await?;
-    if bytes.len() > MAX_MFT_OBJECT_BYTES {
-        bail!("SFTP file exceeds {MAX_MFT_OBJECT_BYTES}-byte limit");
+    for (idx, file) in files.iter().enumerate() {
+        if !is_safe_remote_name(&file.remote_key) {
+            bail!("Unsafe SFTP file name");
+        }
+        let dest = quoted_local_path(&dest_dir.join(idx.to_string()))?;
+        // The leading '-' lets the batch continue when one file cannot be read.
+        commands.push_str(&format!("-get -- \"{}\" {dest}\n", file.remote_key));
     }
-    Ok(bytes)
+    let batch = sftp_inbound_batch(cfg, &commands)?;
+    let download = run_sftp_batch(cfg, &batch, REMOTE_FETCH_TIMEOUT);
+    let output = within_listed_size(download, files, dest_dir).await?;
+    Ok(parse_sftp_listing(&output))
+}
+
+/// Delete `files` from the SFTP inbound directory and return what is left there.
+pub async fn sftp_delete_files(
+    cfg: &MftEndpointConfig,
+    files: &[RemoteMftObject],
+) -> Result<Vec<RemoteMftObject>> {
+    let mut commands = String::new();
+    for file in files {
+        if !is_safe_remote_name(&file.remote_key) {
+            bail!("Unsafe SFTP file name");
+        }
+        commands.push_str(&format!("-rm -- \"{}\"\n", file.remote_key));
+    }
+    let batch = sftp_inbound_batch(cfg, &commands)?;
+    let output = run_sftp_batch(cfg, &batch, REMOTE_COMMAND_TIMEOUT).await?;
+    Ok(parse_sftp_listing(&output))
 }
 
 /// Push a cleaned file from `local_src` to an SFTP server.
@@ -1029,7 +1293,7 @@ pub async fn sftp_push_file(
         bail!("Unsafe SFTP destination path");
     }
     let batch = format!("put -- \"{}\" \"{remote_dest}\"\n", local_src.display());
-    run_sftp_batch(cfg, &batch).await?;
+    run_sftp_batch(cfg, &batch, REMOTE_COMMAND_TIMEOUT).await?;
     Ok(())
 }
 
@@ -1037,23 +1301,181 @@ pub async fn sftp_push_file(
 // 4. SMB/CIFS Connector (`smbclient` with 0600 auth file)
 // ============================================================================
 
-/// Push a cleaned file to an SMB/CIFS share using `smbclient` with a 0600 credentials file so
-/// passwords never appear in `/proc` argv.
-pub async fn smb_push_file(
+/// Credentials file for `smbclient`, removed when dropped.
+struct SmbAuthFile(std::path::PathBuf);
+
+impl SmbAuthFile {
+    /// Write a 0600 credentials file so passwords never appear in `/proc` argv.
+    fn create(cfg: &MftEndpointConfig, password: Option<&str>) -> Result<Self> {
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("gantry-smb-{}.auth", uuid::Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        let guard = Self(path);
+        writeln!(
+            file,
+            "username={}",
+            cfg.username_or_client_id.as_deref().unwrap_or("guest")
+        )?;
+        writeln!(file, "password={}", password.unwrap_or(""))?;
+        Ok(guard)
+    }
+}
+
+// TRUSTED: best-effort removal of a temporary SMB auth file on scope exit; never touched by verified directional/SSRF predicates.
+impl Drop for SmbAuthFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn run_smbclient(
     cfg: &MftEndpointConfig,
     password: Option<&str>,
-    local_src: &Path,
-    remote_filename: &str,
-) -> Result<()> {
+    directory: &str,
+    commands: &str,
+    timeout: Duration,
+) -> Result<String> {
     validate_mft_config(ConnectorKind::Smb, cfg)?;
-    let safe_name = sanitize_leaf_filename(remote_filename);
     let share = cfg
         .bucket_or_drive
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("SMB share name (bucket_or_drive) required"))?;
-    let service = format!("//{}/{}", cfg.endpoint.trim().trim_matches('/'), share);
+    let auth = SmbAuthFile::create(cfg, password)?;
+    let mut cmd = tokio::process::Command::new("smbclient");
+    cmd.arg(format!(
+        "//{}/{}",
+        cfg.endpoint.trim().trim_matches('/'),
+        share
+    ))
+    .arg("-A")
+    .arg(&auth.0)
+    .env("LC_ALL", "C.UTF-8")
+    .env("TZ", "UTC")
+    .kill_on_drop(true);
+    if let Some(port) = cfg.port {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    if !directory.is_empty() {
+        cmd.arg("-D").arg(directory);
+    }
+    let output = tokio::time::timeout(timeout, cmd.arg("-c").arg(commands).output())
+        .await
+        .context("SMB operation timed out")?
+        .context("failed spawning 'smbclient' binary")?;
+    if !output.status.success() {
+        // smbclient reports most failures on stdout.
+        let detail = [&output.stderr, &output.stdout]
+            .into_iter()
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .find(|t| !t.is_empty())
+            .unwrap_or_default();
+        bail!("smbclient failed: {detail}");
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Parse `ls` output from `smbclient`, keeping files and dropping directories.
+fn parse_smb_listing(output: &str) -> Vec<RemoteMftObject> {
+    static LINE: OnceLock<Regex> = OnceLock::new();
+    let line_re = LINE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^  (\S.*?)\s+([A-Za-z]*)\s+(\d+)\s+([A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})\s*$",
+        )
+        .expect("valid SMB listing pattern")
+    });
+    line_re
+        .captures_iter(output)
+        .filter(|c| !c[2].contains('D'))
+        .map(|c| RemoteMftObject {
+            remote_key: c[1].to_string(),
+            filename: sanitize_leaf_filename(original_name(&c[1])),
+            size: c[3].parse().ok(),
+            version: format!("{};{}", &c[3], &c[4]),
+            etag: None,
+        })
+        .collect()
+}
+
+async fn smb_inbound(
+    cfg: &MftEndpointConfig,
+    password: Option<&str>,
+    commands: &str,
+    timeout: Duration,
+) -> Result<Vec<RemoteMftObject>> {
+    let dir = remote_inbound_dir(cfg)?.trim_matches('/');
+    let output = run_smbclient(cfg, password, dir, &format!("{commands}ls"), timeout).await?;
+    Ok(parse_smb_listing(&output))
+}
+
+/// List files in the SMB inbound directory.
+pub async fn smb_list_files(
+    cfg: &MftEndpointConfig,
+    password: Option<&str>,
+) -> Result<Vec<RemoteMftObject>> {
+    smb_inbound(cfg, password, "", REMOTE_COMMAND_TIMEOUT).await
+}
+
+/// Rename files as given in `renames`, download `files` into `dest_dir`, naming each by its index,
+/// then list the inbound directory again so the caller can tell whether anything changed.
+pub async fn smb_fetch_files(
+    cfg: &MftEndpointConfig,
+    password: Option<&str>,
+    renames: &[(&str, &str)],
+    files: &[RemoteMftObject],
+    dest_dir: &Path,
+) -> Result<Vec<RemoteMftObject>> {
+    let mut commands = String::new();
+    for (from, to) in renames {
+        if !is_safe_remote_name(from) || !is_safe_remote_name(to) {
+            bail!("Unsafe SMB file name");
+        }
+        commands.push_str(&format!("rename \"{from}\" \"{to}\"; "));
+    }
+    for (idx, file) in files.iter().enumerate() {
+        if !is_safe_remote_name(&file.remote_key) {
+            bail!("Unsafe SMB file name");
+        }
+        let dest = quoted_local_path(&dest_dir.join(idx.to_string()))?;
+        commands.push_str(&format!("get \"{}\" {dest}; ", file.remote_key));
+    }
+    let download = smb_inbound(cfg, password, &commands, REMOTE_FETCH_TIMEOUT);
+    within_listed_size(download, files, dest_dir).await
+}
+
+/// Delete `files` from the SMB inbound directory and return what is left there.
+pub async fn smb_delete_files(
+    cfg: &MftEndpointConfig,
+    password: Option<&str>,
+    files: &[RemoteMftObject],
+) -> Result<Vec<RemoteMftObject>> {
+    let mut commands = String::new();
+    for file in files {
+        if !is_safe_remote_name(&file.remote_key) {
+            bail!("Unsafe SMB file name");
+        }
+        commands.push_str(&format!("del \"{}\"; ", file.remote_key));
+    }
+    smb_inbound(cfg, password, &commands, REMOTE_COMMAND_TIMEOUT).await
+}
+
+/// Push a cleaned file to an SMB/CIFS share.
+pub async fn smb_push_file(
+    cfg: &MftEndpointConfig,
+    password: Option<&str>,
+    local_src: &Path,
+    remote_filename: &str,
+) -> Result<()> {
+    let safe_name = sanitize_leaf_filename(remote_filename);
     let out_dir = cfg
         .remote_outbound_path
         .as_deref()
@@ -1065,66 +1487,29 @@ pub async fn smb_push_file(
     } else {
         format!("{out_dir}/{safe_name}")
     };
-
-    struct TempAuthFile(std::path::PathBuf);
-    // TRUSTED: best-effort removal of a temporary SMB auth file on scope exit; never touched by verified directional/SSRF predicates.
-    impl Drop for TempAuthFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let auth_guard = TempAuthFile(
-        std::env::temp_dir().join(format!("gantry-smb-{}.auth", uuid::Uuid::new_v4().simple())),
-    );
-    let auth_path = &auth_guard.0;
-    {
-        use std::io::Write;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(auth_path)?;
-            writeln!(
-                f,
-                "username={}",
-                cfg.username_or_client_id.as_deref().unwrap_or("guest")
-            )?;
-            writeln!(f, "password={}", password.unwrap_or(""))?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut f = std::fs::File::create(&auth_path)?;
-            writeln!(
-                f,
-                "username={}",
-                cfg.username_or_client_id.as_deref().unwrap_or("guest")
-            )?;
-            writeln!(f, "password={}", password.unwrap_or(""))?;
-        }
-    }
-
-    let smb_cmd = format!("put \"{}\" \"{remote_rel}\"", local_src.display());
-    let output = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::process::Command::new("smbclient")
-            .arg(&service)
-            .arg("-A")
-            .arg(auth_path)
-            .arg("-c")
-            .arg(&smb_cmd)
-            .output(),
-    )
-    .await
-    .context("SMB push timed out")?
-    .context("failed spawning 'smbclient' binary")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("smbclient push failed: {}", stderr.trim());
-    }
+    let commands = format!("put \"{}\" \"{remote_rel}\"", local_src.display());
+    run_smbclient(cfg, password, "", &commands, REMOTE_COMMAND_TIMEOUT).await?;
     Ok(())
+}
+
+/// Why a remote file cannot be pulled, or `None` if it can.
+pub fn remote_file_problem(file: &RemoteMftObject) -> Option<&'static str> {
+    if !is_safe_remote_name(&file.remote_key) {
+        return Some("file name contains unsupported characters");
+    }
+    if file.size.is_some_and(|s| s > MAX_MFT_OBJECT_BYTES as u64) {
+        return Some("file exceeds the connector size limit");
+    }
+    None
+}
+
+/// Whether a remote name follows a common convention for an upload still in progress.
+pub fn is_partial_upload_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.')
+        || [".part", ".partial", ".filepart", ".tmp", ".crdownload"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
 }
 
 // ============================================================================
@@ -1255,6 +1640,7 @@ pub fn build_azure_shared_key_auth(
     key: &[u8],
     canonical_path: &str,
     canonical_query: &[(&str, &str)],
+    if_match: &str,
 ) -> String {
     use base64::Engine as _;
     let cl_str = content_length
@@ -1282,15 +1668,24 @@ pub fn build_azure_shared_key_auth(
         canon_res.push_str(v);
     }
 
-    let string_to_sign =
-        format!("{method}\n\n\n{cl_str}\n\n{content_type}\n\n\n\n\n\n\n{canon_hdrs}{canon_res}");
+    let string_to_sign = format!(
+        "{method}\n\n\n{cl_str}\n\n{content_type}\n\n\n{if_match}\n\n\n\n{canon_hdrs}{canon_res}"
+    );
     let mac = hmac_sha256_raw(key, string_to_sign.as_bytes());
     let sig = base64::engine::general_purpose::STANDARD.encode(mac);
     format!("SharedKey {account}:{sig}")
 }
 
-fn parse_azure_list_blobs_xml(xml: &str) -> Result<Vec<RemoteMftObject>> {
-    parse_object_listing(xml, "Blob", "Name", "Content-Length")
+fn parse_azure_list_blobs_xml(xml: &str) -> Result<ObjectPage> {
+    parse_object_listing(
+        xml,
+        &ListingTags {
+            item: "Blob",
+            key: "Name",
+            size: "Content-Length",
+            next_page: "NextMarker",
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1303,6 +1698,7 @@ fn apply_azure_auth(
     extra_x_ms: &[(&str, &str)],
     canonical_path: &str,
     canonical_query: &[(&str, &str)],
+    if_match: Option<&str>,
 ) -> reqwest::RequestBuilder {
     let x_ms_date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     req = req
@@ -1310,6 +1706,9 @@ fn apply_azure_auth(
         .header("x-ms-date", &x_ms_date);
     for (k, v) in extra_x_ms {
         req = req.header(*k, *v);
+    }
+    if let Some(etag) = if_match {
+        req = req.header("If-Match", etag);
     }
     match auth {
         AzureBlobAuth::Bearer(tok) => req.header("Authorization", format!("Bearer {tok}")),
@@ -1329,6 +1728,7 @@ fn apply_azure_auth(
                 key,
                 canonical_path,
                 canonical_query,
+                if_match.unwrap_or_default(),
             );
             req.header("Authorization", auth_hdr)
         }
@@ -1341,6 +1741,16 @@ pub async fn azure_blob_list_objects(
     cfg: &MftEndpointConfig,
     auth: &AzureBlobAuth,
 ) -> anyhow::Result<Vec<RemoteMftObject>> {
+    Ok(azure_blob_list_page(http, cfg, auth, None).await?.0)
+}
+
+/// List one page of blobs, returning the marker for the next page if there is one.
+pub async fn azure_blob_list_page(
+    http: &reqwest::Client,
+    cfg: &MftEndpointConfig,
+    auth: &AzureBlobAuth,
+    marker: Option<&str>,
+) -> anyhow::Result<ObjectPage> {
     validate_mft_config(ConnectorKind::AzureBlob, cfg)?;
     let container = cfg
         .bucket_or_drive
@@ -1358,6 +1768,9 @@ pub async fn azure_blob_list_objects(
     ];
     if !prefix.is_empty() {
         q_pairs.push(("prefix", prefix.to_string()));
+    }
+    if let Some(marker) = marker {
+        q_pairs.push(("marker", marker.to_string()));
     }
     let mut query_str = q_pairs
         .iter()
@@ -1381,6 +1794,7 @@ pub async fn azure_blob_list_objects(
         &[],
         &canon_path,
         &canon_q,
+        None,
     );
     let resp = req
         .send()
@@ -1428,6 +1842,7 @@ pub async fn azure_blob_get_object(
         &[],
         &canon_path,
         &[],
+        None,
     );
     let mut resp = req
         .send()
@@ -1529,6 +1944,7 @@ pub async fn azure_blob_put_object(
         &[("x-ms-blob-type", "BlockBlob")],
         &canon_path,
         &[],
+        None,
     );
     let resp = req
         .send()
@@ -1541,12 +1957,15 @@ pub async fn azure_blob_put_object(
 }
 
 /// Delete a processed inbound blob from Azure Blob Storage (`DeleteBlob`).
+///
+/// Returns `false`, leaving the blob alone, when it has been replaced since it was listed.
 pub async fn azure_blob_delete_object(
     http: &reqwest::Client,
     cfg: &MftEndpointConfig,
     auth: &AzureBlobAuth,
-    blob_name: &str,
-) -> anyhow::Result<()> {
+    file: &RemoteMftObject,
+) -> anyhow::Result<bool> {
+    let blob_name = file.remote_key.as_str();
     ensure_plain_object_key(blob_name)?;
     validate_mft_config(ConnectorKind::AzureBlob, cfg)?;
     let container = cfg
@@ -1572,15 +1991,19 @@ pub async fn azure_blob_delete_object(
         &[],
         &canon_path,
         &[],
+        file.etag.as_deref(),
     );
     let resp = req
         .send()
         .await
         .context("AzureBlob DeleteBlob request failed")?;
+    if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+        return Ok(false);
+    }
     if !resp.status().is_success() {
         bail!("AzureBlob DeleteBlob returned HTTP {}", resp.status());
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1588,6 +2011,15 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn long_names_are_shortened_without_losing_their_extension() {
+        let name = format!("{}.csv", "n".repeat(240));
+        let short = sanitize_leaf_filename(&name);
+        assert_eq!((short.len(), short.ends_with("n.csv")), (128, true));
+        assert_eq!(sanitize_leaf_filename(&"n".repeat(240)).len(), 128);
+        assert_eq!(sanitize_leaf_filename("a/b c.csv"), "b_c.csv");
+    }
 
     #[test]
     fn validates_mft_secret_env_namespace_and_schedule_due() {
@@ -1612,14 +2044,56 @@ mod tests {
     }
 
     #[test]
+    fn parses_sftp_and_smb_listings_and_rejects_unsafe_names() {
+        // Captured from OpenSSH `sftp -b -`; the uid column is blank-padded and links show `?`.
+        let sftp = "sftp> cd \"/in\"\nsftp> ls -ln\n\
+            -rw-r--r--    ? 501      0               5 Dec 23 19:39 a file (1).txt\n\
+            lrwxr-xr-x    ? 501      0              10 Dec 23 19:39 link\n\
+            -rw-r--r--    1 501      0            1234 Mar  4  2025 naïve.txt\n\
+            drwxr-xr-x    ? 501      0              64 Dec 23 19:39 sub\n";
+        let files = parse_sftp_listing(sftp);
+        let names: Vec<_> = files.iter().map(|f| f.remote_key.as_str()).collect();
+        assert_eq!(names, ["a file (1).txt", "naïve.txt"]);
+        assert_eq!(files[1].size, Some(1234));
+        assert_ne!(files[0].version, files[1].version);
+
+        let smb = "  .                                   D        0  Wed Dec 23 10:11:12 2026\n\
+            \x20 ..                                  D        0  Wed Dec 23 10:11:12 2026\n\
+            \x20 Bob's report.pdf                    A     4096  Tue Dec  1 08:00:00 2026\n\
+            \x20 plain.txt                           N       12  Tue Dec  1 08:00:00 2026\n\
+            \x20 archive                            DA        0  Tue Dec  1 08:00:00 2026\n\
+            \n\t\t41152812 blocks of size 1024. 30000000 blocks available\n";
+        let files = parse_smb_listing(smb);
+        let names: Vec<_> = files.iter().map(|f| f.remote_key.as_str()).collect();
+        assert_eq!(names, ["Bob's report.pdf", "plain.txt"]);
+        assert_eq!(files[0].size, Some(4096));
+
+        for bad in [
+            "a\"b",
+            "x; del *",
+            "a*",
+            "..",
+            "",
+            "a/b",
+            "a\\b",
+            "new\nline",
+        ] {
+            assert!(!is_safe_remote_name(bad), "{bad:?}");
+        }
+        assert!(is_partial_upload_name("big.iso.filepart"));
+        assert!(is_partial_upload_name(".report.pdf.Xy12"));
+        assert!(!is_partial_upload_name("report.pdf"));
+    }
+
+    #[test]
     fn listing_keeps_entities_and_encoded_names_and_rejects_truncated_xml() {
         let s3 = "<R><Contents><Key>in/R&amp;D &#233;.pdf</Key><Size>5</Size></Contents></R>";
-        let got = parse_s3_list_xml(s3).unwrap();
+        let (got, _) = parse_s3_list_xml(s3).unwrap();
         assert_eq!(got[0].remote_key, "in/R&D é.pdf");
         assert_eq!(got[0].size, Some(5));
         let az = "<E><Blobs><Blob><Name Encoded=\"true\">a%26b.txt</Name></Blob></Blobs></E>";
         assert_eq!(
-            parse_azure_list_blobs_xml(az).unwrap()[0].remote_key,
+            parse_azure_list_blobs_xml(az).unwrap().0[0].remote_key,
             "a&b.txt"
         );
         assert!(parse_s3_list_xml("<R><Contents><Key>a").is_err());
@@ -1632,6 +2106,8 @@ mod tests {
             remote_key: k.to_string(),
             filename: sanitize_leaf_filename(k),
             size: None,
+            version: String::new(),
+            etag: None,
         };
         assert_eq!(local_name_for_remote(&obj("a/r.pdf"), false), "r.pdf");
         assert_ne!(
@@ -1664,11 +2140,16 @@ mod tests {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
           <Contents><Key>inbound/</Key><Size>0</Size></Contents>
-          <Contents><Key>inbound/report.pdf</Key><Size>1234</Size></Contents>
+          <Contents><Key>inbound/report.pdf</Key><ETag>&quot;abc&quot;</ETag><Size>1234</Size></Contents>
           <Contents><Key>inbound/sub/data.csv</Key><Size>56</Size></Contents>
+          <Contents><Key>inbound/R&amp;D plan.pdf</Key><Size>7</Size></Contents>
+          <NextContinuationToken>tok/en==</NextContinuationToken>
         </ListBucketResult>"#;
-        let items = parse_s3_list_xml(xml).unwrap();
-        assert_eq!(items.len(), 2);
+        let (items, next) = parse_s3_list_xml(xml).unwrap();
+        assert_eq!(next.as_deref(), Some("tok/en=="));
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].version, "\"abc\";");
+        assert_eq!(items[2].remote_key, "inbound/R&D plan.pdf");
         assert_eq!(items[0].remote_key, "inbound/report.pdf");
         assert_eq!(items[0].filename, "report.pdf");
         assert_eq!(items[0].size, Some(1234));
@@ -1813,7 +2294,7 @@ mod tests {
             <Blob><Name>drop/</Name><Properties><Content-Length>0</Content-Length></Properties></Blob>
           </Blobs>
         </EnumerationResults>"#;
-        let parsed = parse_azure_list_blobs_xml(xml).unwrap();
+        let (parsed, _) = parse_azure_list_blobs_xml(xml).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].remote_key, "drop/report.pdf");
         assert_eq!(parsed[0].filename, "report.pdf");
@@ -1890,7 +2371,7 @@ mod tests {
         )
         .await
         .unwrap();
-        azure_blob_delete_object(&http, &az_cfg, &auth, &blobs[0].remote_key)
+        azure_blob_delete_object(&http, &az_cfg, &auth, &blobs[0])
             .await
             .unwrap();
     }

@@ -22,7 +22,7 @@ use crate::external_intel::{
 };
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
-    SectionBuilder, ServiceOutput, ServiceRequest,
+    ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
 };
 
 const SERVICE_NAME: &str = "MetaDefenderCore";
@@ -511,6 +511,30 @@ impl GantryService for MetaDefenderCoreService {
         )
     }
 
+    fn scan_engine(
+        &self,
+        classification: &str,
+        _settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<ScanEngineAvailability> {
+        let Some(base_url) = self.resolve_base_url() else {
+            return Some(ScanEngineAvailability::NotConfigured);
+        };
+        // A host name is resolved when the scan runs, which reports the same problem then.
+        let is_public = reqwest::Url::parse(&base_url).is_ok_and(|u| {
+            u.host_str()
+                .map(|h| h.trim_matches(['[', ']']))
+                .and_then(|h| h.parse::<IpAddr>().ok())
+                .is_some_and(|ip| !is_private_or_loopback_ip(ip))
+        });
+        if is_public && is_tlp_red(classification) {
+            return Some(ScanEngineAvailability::Withheld(
+                "an appliance outside the private network may not receive files at this classification"
+                    .to_string(),
+            ));
+        }
+        Some(ScanEngineAvailability::Ready)
+    }
+
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
         if req.file_bytes.is_empty() {
             return Ok(ServiceOutput::default());
@@ -520,6 +544,15 @@ impl GantryService for MetaDefenderCoreService {
         };
         let fail_closed = self.resolve_fail_closed(req);
         let min_consensus = self.resolve_min_consensus(req);
+        // No verdict is never a pass: either a blocking result or an error.
+        let unavailable = |reason: &str| {
+            tracing::warn!(endpoint = %base_url, reason, "MetaDefender Core did not complete the scan");
+            if fail_closed {
+                Ok(fail_closed_output(&base_url, reason))
+            } else {
+                Err(anyhow!("MetaDefender Core did not complete the scan"))
+            }
+        };
 
         let (client, is_local_or_private) = match build_validated_client(&base_url).await {
             Ok(res) => res,
@@ -527,11 +560,7 @@ impl GantryService for MetaDefenderCoreService {
                 if err.to_string().contains("SSRF") {
                     return Err(err);
                 }
-                if fail_closed {
-                    return Ok(fail_closed_output(&base_url, &err.to_string()));
-                }
-                tracing::debug!(endpoint = %base_url, error = %err, "MetaDefender Core unreachable; skipping");
-                return Ok(ServiceOutput::default());
+                return unavailable(&err.to_string());
             }
         };
 
@@ -546,6 +575,12 @@ impl GantryService for MetaDefenderCoreService {
                 req.file_info.classification
             ));
             out.add_section(sec);
+            out.add_temp_data(
+                crate::SCAN_INCOMPLETE_KEY,
+                serde_json::json!(
+                    "MetaDefender Core outside the private network may not receive this file"
+                ),
+            );
             return Ok(out.build());
         }
 
@@ -591,32 +626,19 @@ impl GantryService for MetaDefenderCoreService {
         {
             Ok(r) => r,
             Err(err) => {
-                if fail_closed {
-                    return Ok(fail_closed_output(&base_url, &err.to_string()));
-                }
-                tracing::debug!(endpoint = %base_url, error = %err, "MetaDefender Core POST /file failed");
-                return Ok(ServiceOutput::default());
+                return unavailable(&err.to_string());
             }
         };
 
         if !submit_resp.status().is_success() {
             let status_code = submit_resp.status().as_u16();
-            if fail_closed {
-                return Ok(fail_closed_output(
-                    &base_url,
-                    &format!("POST /file returned HTTP {status_code}"),
-                ));
-            }
-            return Ok(ServiceOutput::default());
+            return unavailable(&format!("POST /file returned HTTP {status_code}"));
         }
 
         let submit_json = match read_json_bounded(submit_resp).await {
             Ok(v) => v,
             Err(err) => {
-                if fail_closed {
-                    return Ok(fail_closed_output(&base_url, &err.to_string()));
-                }
-                return Ok(ServiceOutput::default());
+                return unavailable(&err.to_string());
             }
         };
 
@@ -631,13 +653,7 @@ impl GantryService for MetaDefenderCoreService {
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
             })
         else {
-            if fail_closed {
-                return Ok(fail_closed_output(
-                    &base_url,
-                    "MetaDefender Core POST /file response missing valid data_id",
-                ));
-            }
-            return Ok(ServiceOutput::default());
+            return unavailable("MetaDefender Core POST /file response missing valid data_id");
         };
 
         // Step 2: Poll GET /file/{data_id} until progress_percentage == 100
@@ -651,31 +667,19 @@ impl GantryService for MetaDefenderCoreService {
             let poll_resp = match poll_req.send().await {
                 Ok(r) => r,
                 Err(err) => {
-                    if fail_closed {
-                        return Ok(fail_closed_output(&base_url, &err.to_string()));
-                    }
-                    return Ok(ServiceOutput::default());
+                    return unavailable(&err.to_string());
                 }
             };
             if !poll_resp.status().is_success() {
-                if fail_closed {
-                    return Ok(fail_closed_output(
-                        &base_url,
-                        &format!(
-                            "GET /file/{data_id} returned HTTP {}",
-                            poll_resp.status().as_u16()
-                        ),
-                    ));
-                }
-                return Ok(ServiceOutput::default());
+                return unavailable(&format!(
+                    "GET /file/{data_id} returned HTTP {}",
+                    poll_resp.status().as_u16()
+                ));
             }
             let body = match read_json_bounded(poll_resp).await {
                 Ok(v) => v,
                 Err(err) => {
-                    if fail_closed {
-                        return Ok(fail_closed_output(&base_url, &err.to_string()));
-                    }
-                    return Ok(ServiceOutput::default());
+                    return unavailable(&err.to_string());
                 }
             };
             let pct = body
@@ -693,23 +697,11 @@ impl GantryService for MetaDefenderCoreService {
         }
 
         let Some(body) = final_body else {
-            if fail_closed {
-                return Ok(fail_closed_output(
-                    &base_url,
-                    "Timed out waiting for MetaDefender Core scan completion",
-                ));
-            }
-            return Ok(ServiceOutput::default());
+            return unavailable("Timed out waiting for MetaDefender Core scan completion");
         };
 
         let Some(scan_results) = body.get("scan_results") else {
-            if fail_closed {
-                return Ok(fail_closed_output(
-                    &base_url,
-                    "MetaDefender Core response missing scan_results",
-                ));
-            }
-            return Ok(ServiceOutput::default());
+            return unavailable("MetaDefender Core response missing scan_results");
         };
 
         let total_avs = scan_results
@@ -778,10 +770,7 @@ impl GantryService for MetaDefenderCoreService {
                 .and_then(Value::as_str)
                 .unwrap_or("no engine results");
             let reason = format!("scan gave no verdict: {label} ({total_avs} engines)");
-            if fail_closed {
-                return Ok(fail_closed_output(&base_url, &reason));
-            }
-            return Err(anyhow::anyhow!("MetaDefender Core {reason}"));
+            return unavailable(&reason);
         }
 
         let mut out = ResultBuilder::new();

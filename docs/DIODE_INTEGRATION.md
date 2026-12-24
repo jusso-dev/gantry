@@ -76,6 +76,8 @@ curl -k -X POST https://gantry-high.internal:8495/api/v4/diode/ingest \
   }'
 ```
 
+The payload is malware-scanned before its sequence number is recorded. If a configured engine is down, ingest returns `503` and the same bundle can be ingested again later, because a one-way link cannot request another copy.
+
 High-side Gantry executes four fail-closed checks:
 1. **Cryptographic integrity:** Verifies Ed25519 manifest signature, `key_id`, detached file signature, and payload SHA-256 against `trusted_public_key_pem`.
 2. **Sequence & replay tracking:** Checks `sequence_number` in SQLite (`diode_channels`). Replayed/duplicate sequence numbers are rejected (`409 Conflict`). Skipped sequence numbers are recorded in `missing_sequences` and logged in the tamper-evident audit chain so operators immediately see packet/drop loss across the diode.

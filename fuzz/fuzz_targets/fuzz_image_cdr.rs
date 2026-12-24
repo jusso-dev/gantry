@@ -16,7 +16,10 @@ fuzz_target!(|data: &[u8]| {
         ("image/bmp", "fuzz.bmp"),
     ] {
         let (rep, out) = protect_bytes(data, ft, name, &policy);
-        if matches!(rep.outcome, CdrOutcome::Disallowed | CdrOutcome::Unsupported) {
+        if matches!(
+            rep.outcome,
+            CdrOutcome::Disallowed | CdrOutcome::Unsupported
+        ) {
             assert!(out.is_none());
         }
     }

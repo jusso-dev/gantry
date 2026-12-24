@@ -68,6 +68,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+lopdf = { workspace = true }
 tempfile = { workspace = true }
 rusqlite = { workspace = true }
 tar = { workspace = true }
@@ -77,4 +78,7 @@ bzip2 = { workspace = true }
 lzma-rs = { workspace = true }
 sevenz-rust2 = { workspace = true }
 zstd = { workspace = true }
-lopdf = { workspace = true }
+
+[lints.rust]
+# Set by cargo-fuzz.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

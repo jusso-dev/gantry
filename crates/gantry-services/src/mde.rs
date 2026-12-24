@@ -17,8 +17,8 @@ use tokio::sync::Mutex;
 
 use crate::external_intel::{build_pinned_http_client, is_tlp_red};
 use crate::sdk::{
-    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
-    ServiceOutput, ServiceRequest,
+    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder,
+    ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
 };
 
 const LOCAL_SERVICE_NAME: &str = "MicrosoftDefender";
@@ -596,6 +596,17 @@ impl GantryService for MicrosoftDefenderService {
         )
     }
 
+    fn scan_engine(
+        &self,
+        _classification: &str,
+        _settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<ScanEngineAvailability> {
+        Some(match self.resolve_command() {
+            Some(_) => ScanEngineAvailability::Ready,
+            None => ScanEngineAvailability::NotConfigured,
+        })
+    }
+
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
         let Some(cmd_path) = self.resolve_command() else {
             return Ok(ServiceOutput::default());
@@ -661,11 +672,10 @@ impl GantryService for MicrosoftDefenderService {
                     out.add_section(sec);
                     Ok(out.build())
                 } else {
-                    tracing::warn!(
-                        error = %err_msg,
-                        "Microsoft Defender local scan returned an error; fail_closed is false"
-                    );
-                    Ok(ServiceOutput::default())
+                    tracing::warn!(error = %err_msg, "Microsoft Defender local scan failed");
+                    Err(anyhow::anyhow!(
+                        "Microsoft Defender did not complete the scan"
+                    ))
                 }
             }
             Err(err) => {
@@ -690,8 +700,10 @@ impl GantryService for MicrosoftDefenderService {
                     out.add_section(sec);
                     Ok(out.build())
                 } else {
-                    tracing::debug!(error = %err, "Microsoft Defender local scan skipped/unavailable");
-                    Ok(ServiceOutput::default())
+                    tracing::warn!(error = %err, "Microsoft Defender local scan unavailable");
+                    Err(anyhow::anyhow!(
+                        "Microsoft Defender did not complete the scan"
+                    ))
                 }
             }
         }

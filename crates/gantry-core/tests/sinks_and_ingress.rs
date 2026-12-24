@@ -478,6 +478,7 @@ async fn strelka_scan_ingress_benign_malicious_only_does_not_persist() {
                 persist: PersistMode::MaliciousOnly,
                 timeout_secs: 30,
                 metadata,
+                ..Default::default()
             },
             "milter",
         )
@@ -519,6 +520,7 @@ async fn strelka_scan_ingress_eicar_persists_alerts_and_returns_yara_signature()
                 persist: PersistMode::MaliciousOnly,
                 timeout_secs: 30,
                 metadata,
+                ..Default::default()
             },
             "zeek",
         )
@@ -577,6 +579,7 @@ async fn strelka_scan_ingress_eicar_persists_alerts_and_returns_yara_signature()
                 persist: PersistMode::Never,
                 timeout_secs: 30,
                 metadata: BTreeMap::new(),
+                ..Default::default()
             },
             "icap",
         )

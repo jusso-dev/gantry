@@ -1408,6 +1408,16 @@ impl Datastore {
         data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
     }
 
+    /// Submissions accepted but never finished, oldest first.
+    pub fn list_unfinished_submission_ids(&self) -> StoreResult<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT sid FROM submissions WHERE state = 'submitted' ORDER BY created ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn delete_submission(&self, sid: &str) -> StoreResult<bool> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
@@ -4744,6 +4754,40 @@ impl Datastore {
         Ok(next)
     }
 
+    /// Note a bundle that arrived but could not be scanned, so it is still accepted later even if
+    /// newer bundles get through first. Does nothing for a sequence number already used.
+    pub fn defer_diode_receive_sequence(
+        &self,
+        channel_id: &str,
+        sequence_number: u64,
+    ) -> StoreResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = fmt_dt(Utc::now());
+        tx.execute(
+            "INSERT INTO diode_channels (channel_id, direction, last_sequence, duplicate_count, missing_json, seen_json, updated_at)
+             VALUES (?1, 'receive', 0, 0, '[]', '[]', ?2)
+             ON CONFLICT(channel_id) DO NOTHING",
+            params![channel_id, now],
+        )?;
+        let (last_seq, missing_json): (i64, String) = tx.query_row(
+            "SELECT last_sequence, missing_json FROM diode_channels WHERE channel_id = ?1",
+            params![channel_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut missing: Vec<u64> = serde_json::from_str(&missing_json).unwrap_or_default();
+        // Only a correctly signed bundle gets here, so the list needs no limit of its own.
+        if sequence_number > last_seq.max(0) as u64 && !missing.contains(&sequence_number) {
+            missing.push(sequence_number);
+            tx.execute(
+                "UPDATE diode_channels SET missing_json = ?1, updated_at = ?2 WHERE channel_id = ?3",
+                params![serde_json::to_string(&missing)?, now, channel_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Atomically record an incoming high-side diode bundle sequence number, detecting duplicates
     /// (replay rejection) and missing sequence gaps.
     pub fn record_diode_receive_sequence(
@@ -4792,6 +4836,8 @@ impl Datastore {
             });
         }
 
+        // It has arrived now, whether it left a gap earlier or was deferred.
+        missing.retain(|&m| m != sequence_number);
         let mut newly_missing = Vec::new();
         let new_highest = if sequence_number > last_seq {
             if last_seq > 0 && sequence_number > last_seq + 1 {
@@ -4807,7 +4853,6 @@ impl Datastore {
             sequence_number
         } else {
             // Out-of-order arrival filling a previously missing slot
-            missing.retain(|&m| m != sequence_number);
             last_seq
         };
 
@@ -5426,9 +5471,96 @@ impl Datastore {
     }
 
     pub fn delete_transfer_connector(&self, id: &str) -> StoreResult<bool> {
-        let conn = self.conn()?;
-        let deleted = conn.execute("DELETE FROM transfer_connectors WHERE id = ?1", params![id])?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM connector_objects WHERE connector_id = ?1",
+            params![id],
+        )?;
+        let deleted = tx.execute("DELETE FROM transfer_connectors WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(deleted > 0)
+    }
+
+    /// Whether a connector has already ingested this exact version of a source object.
+    pub fn connector_object_seen(
+        &self,
+        connector_id: &str,
+        object_key: &str,
+        version: &str,
+    ) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM connector_objects
+                 WHERE connector_id = ?1 AND object_key = ?2 AND version = ?3",
+                params![connector_id, object_key, version],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// The version last recorded for a source object, or `None` if it was never ingested.
+    pub fn connector_object_version(
+        &self,
+        connector_id: &str,
+        object_key: &str,
+    ) -> StoreResult<Option<String>> {
+        let conn = self.conn()?;
+        Ok(conn
+            .query_row(
+                "SELECT version FROM connector_objects WHERE connector_id = ?1 AND object_key = ?2",
+                params![connector_id, object_key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Remember that a connector has ingested this version of a source object, so an object left
+    /// at its source is not ingested again on every poll.
+    pub fn record_connector_object(
+        &self,
+        connector_id: &str,
+        object_key: &str,
+        version: &str,
+    ) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO connector_objects (connector_id, object_key, version, ingested_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(connector_id, object_key) DO UPDATE SET
+                version = excluded.version,
+                ingested_at = excluded.ingested_at",
+            params![connector_id, object_key, version, fmt_dt(Utc::now())],
+        )?;
+        Ok(())
+    }
+
+    /// Set or clear a connector's last problem without touching its configuration.
+    pub fn set_transfer_connector_error(&self, id: &str, error: Option<&str>) -> StoreResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM transfer_connectors WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(data) = raw else {
+            return Ok(());
+        };
+        let mut connector: TransferConnector = serde_json::from_str(&data)?;
+        if connector.last_error.as_deref() != error {
+            connector.last_error = error.map(str::to_string);
+            tx.execute(
+                "UPDATE transfer_connectors SET data = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&connector)?, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Atomically update runtime counters (`last_run`, `files_processed`, `files_quarantined`)
@@ -6409,6 +6541,19 @@ impl Datastore {
     }
 
     /// List security audit log entries ordered newest-first, with optional exact or prefix `action` filter.
+    /// Who most recently performed `action` on `target`, according to the audit log.
+    pub fn last_audit_actor(&self, action: &str, target: &str) -> StoreResult<Option<String>> {
+        let conn = self.conn()?;
+        Ok(conn
+            .query_row(
+                "SELECT actor FROM audit_log WHERE action = ?1 AND target = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![action, target],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn list_audit_logs(
         &self,
         limit: u64,
@@ -6653,46 +6798,6 @@ impl Datastore {
             params![last_error, fmt_dt(Utc::now()), id],
         )?;
         Ok(())
-    }
-
-    /// Startup crash recovery: transition any in-flight `submitted` submissions left stranded by
-    /// an abrupt process termination into `error` state so operators never see infinite pending
-    /// scans after restart.
-    pub fn recover_stranded_submissions(&self) -> StoreResult<u64> {
-        let mut conn = self.conn()?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let rows: Vec<(String, String)> = {
-            let mut stmt =
-                tx.prepare("SELECT sid, data FROM submissions WHERE state = 'submitted'")?;
-            let mapped =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            let mut v = Vec::new();
-            for item in mapped {
-                v.push(item?);
-            }
-            v
-        };
-        let now = Utc::now();
-        let mut recovered = 0u64;
-        for (sid, raw_json) in rows {
-            if let Ok(mut sub) = serde_json::from_str::<Submission>(&raw_json) {
-                sub.state = gantry_models::SubmissionState::Error;
-                sub.times.completed = Some(now);
-                sub.error_count = sub.error_count.saturating_add(1);
-                sub.metadata.insert(
-                    "crash_recovery".to_string(),
-                    "Interrupted by server restart; fail-closed into error state".to_string(),
-                );
-                let updated_json = serde_json::to_string(&sub)?;
-                tx.execute(
-                    "UPDATE submissions SET state = 'error', completed = ?1, data = ?2 WHERE sid = ?3",
-                    params![fmt_dt(now), updated_json, sid],
-                )?;
-                recovered += 1;
-            }
-        }
-        tx.commit()?;
-        Ok(recovered)
     }
 
     /// Delete a persisted SIEM sink row by `id`.
@@ -8649,6 +8754,14 @@ CREATE TABLE IF NOT EXISTS transfer_connectors (
     enabled INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
     data TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS connector_objects (
+    connector_id TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    version TEXT NOT NULL,
+    ingested_at TEXT NOT NULL,
+    PRIMARY KEY (connector_id, object_key)
 );
 
 CREATE TABLE IF NOT EXISTS idempotency_keys (

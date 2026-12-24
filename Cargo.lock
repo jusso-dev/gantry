@@ -1087,6 +1087,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "ed25519-dalek",
+ "flate2",
  "futures",
  "gantry-identify",
  "gantry-markings",

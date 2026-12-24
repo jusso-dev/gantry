@@ -8,7 +8,8 @@
 //!   footnotes, endnotes, comments, slideMasters, slideLayouts, notesSlides, body/sheets)
 //! - ODF (`.odt`, `.ods`, `.odp`, `.odg`: `meta.xml`, `styles.xml`, `content.xml`)
 //! - Generic ZIP archives (recursive bounded inspection of inner files)
-//! - Email (`.eml`: folded headers including `X-Protective-Marking`, `Classification`, `Subject`, body)
+//! - Email (`.eml`: headers including `X-Protective-Marking`, `Classification`, and `Subject`; message
+//!   text; and attachments and forwarded messages, all after undoing transfer and header encodings)
 //! - Plain text, CSV, HTML, JSON, XML (UTF-8 and UTF-16 BOM aware)
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,10 @@ use std::sync::OnceLock;
 
 use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
+use gantry_services::{
+    decode_encoded_words, displayed_text, extract_mime_parts, pdf_shown_text, read_ole2,
+    unpack_compressed, without_invisible_characters, MimePartKind,
+};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
@@ -24,6 +29,12 @@ use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 const MAX_EXTRACTED_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Text that needs no unpacking is already in memory, so more of it can be read.
+const MAX_PLAIN_TEXT_BYTES: usize = 32 * 1024 * 1024;
+/// Page drawing instructions, which are mostly not text.
+const MAX_PDF_CONTENT_BYTES: usize = 256 * 1024 * 1024;
+/// Most bytes unpacked from one file, however its archives are nested.
+const MAX_UNPACKED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CONTAINER_ENTRIES: usize = 512;
 const MAX_ZIP_RECURSION_DEPTH: usize = 3;
 
@@ -93,6 +104,46 @@ pub fn inspect_file_markings_and_keywords(
     policy: &DirectionalPolicy,
     markings: &ClassificationEngine,
 ) -> ContentInspectionReport {
+    inspect(
+        bytes,
+        filename,
+        declared_classification,
+        target_classification,
+        policy,
+        markings,
+        true,
+    )
+}
+
+/// Inspect only the headers and text of an email, for a caller that inspects each attachment and
+/// forwarded message itself (after decrypting it, for example).
+pub fn inspect_email_text_markings(
+    message: &[u8],
+    declared_classification: &str,
+    target_classification: &str,
+    policy: &DirectionalPolicy,
+    markings: &ClassificationEngine,
+) -> ContentInspectionReport {
+    inspect(
+        message,
+        "message.eml",
+        declared_classification,
+        target_classification,
+        policy,
+        markings,
+        false,
+    )
+}
+
+fn inspect(
+    bytes: &[u8],
+    filename: &str,
+    declared_classification: &str,
+    target_classification: &str,
+    policy: &DirectionalPolicy,
+    markings: &ClassificationEngine,
+    include_email_attachments: bool,
+) -> ContentInspectionReport {
     let mut report = ContentInspectionReport::default();
 
     // 1. Detect Microsoft Purview RMS / IRM rights-protected encrypted containers FIRST
@@ -117,24 +168,46 @@ pub fn inspect_file_markings_and_keywords(
     let mut segments: Vec<ExtractedSegment> = Vec::new();
     let mut mip_raw_props: Vec<(String, String, String)> = Vec::new();
     let mut inspection_warnings: Vec<String> = Vec::new();
+    let mut unpack_budget = MAX_UNPACKED_BYTES;
 
-    // Always include filename itself as a segment (catches SECRET_briefing.pdf etc.)
-    if !filename.trim().is_empty() {
-        segments.push(ExtractedSegment {
-            source: "filename".to_string(),
-            text: filename.to_string(),
-        });
+    push_name("filename", filename, &mut segments);
+
+    if include_email_attachments {
+        extract_any_file(
+            bytes,
+            filename,
+            0,
+            &mut report.format_inspected,
+            &mut segments,
+            &mut mip_raw_props,
+            &mut inspection_warnings,
+            &mut unpack_budget,
+        );
+    } else {
+        report.format_inspected = "eml".to_string();
+        extract_eml_segments(
+            bytes,
+            filename,
+            None,
+            &mut segments,
+            &mut mip_raw_props,
+            &mut inspection_warnings,
+            &mut unpack_budget,
+        );
     }
 
-    extract_any_file(
-        bytes,
-        filename,
-        0,
-        &mut report.format_inspected,
-        &mut segments,
-        &mut mip_raw_props,
-        &mut inspection_warnings,
-    );
+    // Read web pages, HTML email, and RTF as they look on screen, as well as in their raw form.
+    for i in 0..segments.len() {
+        if let Some(text) = without_invisible_characters(&segments[i].text) {
+            segments[i].text = text;
+        }
+        if let Some(text) = displayed_text(&segments[i].text) {
+            segments.push(ExtractedSegment {
+                source: segments[i].source.clone(),
+                text,
+            });
+        }
+    }
 
     if policy.enforce_content_marking_match {
         for warn in inspection_warnings {
@@ -346,6 +419,31 @@ pub fn inspect_file_markings_and_keywords(
     report
 }
 
+/// Inspect a file or folder name. Underscores usually stand in for spaces in names, but the
+/// matching rules treat them as letters, so `SECRET_briefing.pdf` is also read with spaces.
+fn push_name(source: &str, name: &str, segments: &mut Vec<ExtractedSegment>) {
+    let mut push = |text: String| {
+        segments.push(ExtractedSegment {
+            source: source.to_string(),
+            text,
+        });
+    };
+    push(name.to_string());
+    if name.contains('_') {
+        push(name.replace('_', " "));
+    }
+}
+
+fn holds_a_file(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"{\\rtf")
+        || read_ole2(bytes, 0).is_some()
+        || unpack_compressed(bytes, "", 0).is_some()
+        || looks_like_eml(bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_any_file(
     bytes: &[u8],
     filename: &str,
@@ -354,6 +452,7 @@ fn extract_any_file(
     segments: &mut Vec<ExtractedSegment>,
     mip_raw_props: &mut Vec<(String, String, String)>,
     warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
 ) {
     let lower_name = filename.to_ascii_lowercase();
     if bytes.starts_with(b"%PDF-") {
@@ -370,19 +469,105 @@ fn extract_any_file(
             segments,
             mip_raw_props,
             warnings,
+            unpack_budget,
         );
+    } else if let Some(streams) = read_ole2(bytes, MAX_PLAIN_TEXT_BYTES.min(*unpack_budget)) {
+        if depth == 0 {
+            *format_out = "legacy-office".to_string();
+        }
+        let streams = match streams {
+            Ok(streams) => streams,
+            Err(reason) => {
+                warnings.push(format!(
+                    "'{filename}' could not be read for marking inspection: {reason}"
+                ));
+                return;
+            }
+        };
+        for stream in streams {
+            *unpack_budget = unpack_budget.saturating_sub(stream.bytes.len());
+            // Attachments and embedded documents are whole files in a stream of their own.
+            if depth < MAX_ZIP_RECURSION_DEPTH && holds_a_file(&stream.bytes) {
+                extract_any_file(
+                    &stream.bytes,
+                    &stream.path,
+                    depth + 1,
+                    &mut String::new(),
+                    segments,
+                    mip_raw_props,
+                    warnings,
+                    unpack_budget,
+                );
+            }
+            if !stream.text.is_empty() {
+                segments.push(ExtractedSegment {
+                    source: format!("ole2:{}", stream.path),
+                    text: stream.text,
+                });
+            }
+        }
+    } else if let Some(unpacked) =
+        unpack_compressed(bytes, filename, MAX_PLAIN_TEXT_BYTES.min(*unpack_budget))
+    {
+        if depth == 0 {
+            *format_out = "archive".to_string();
+        }
+        if depth >= MAX_ZIP_RECURSION_DEPTH {
+            warnings.push(format!(
+                "Nested archive '{filename}' exceeded maximum inspection recursion depth ({MAX_ZIP_RECURSION_DEPTH})"
+            ));
+            return;
+        }
+        let files = match unpacked {
+            Ok(files) => files,
+            Err(reason) => {
+                // It may have been unpacked up to the limit before it failed.
+                *unpack_budget = unpack_budget.saturating_sub(MAX_PLAIN_TEXT_BYTES);
+                warnings.push(format!(
+                    "'{filename}' could not be opened for marking inspection: {reason}"
+                ));
+                return;
+            }
+        };
+        for (_, content) in &files {
+            *unpack_budget = unpack_budget.saturating_sub(content.len());
+        }
+        for (name, content) in files {
+            push_name("zip:entry-name", &name, segments);
+            extract_any_file(
+                &content,
+                &name,
+                depth + 1,
+                &mut String::new(),
+                segments,
+                mip_raw_props,
+                warnings,
+                unpack_budget,
+            );
+        }
     } else if lower_name.ends_with(".eml") || looks_like_eml(bytes) {
         if depth == 0 {
             *format_out = "eml".to_string();
         }
-        warn_if_text_truncated(bytes, filename, warnings);
-        extract_eml_segments(bytes, segments);
+        extract_eml_segments(
+            bytes,
+            filename,
+            Some(depth),
+            segments,
+            mip_raw_props,
+            warnings,
+            unpack_budget,
+        );
     } else {
         if depth == 0 {
             *format_out = "text".to_string();
         }
-        warn_if_text_truncated(bytes, filename, warnings);
-        let text = decode_text_utf8_or_utf16(&bytes[..bytes.len().min(MAX_EXTRACTED_TEXT_BYTES)]);
+        if bytes.len() > MAX_PLAIN_TEXT_BYTES {
+            warnings.push(format!(
+                "'{filename}' has more text than can be inspected ({MAX_PLAIN_TEXT_BYTES} bytes); held for review"
+            ));
+        }
+        let text = decode_text_utf8_or_utf16(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)]);
         if !text.trim().is_empty() {
             segments.push(ExtractedSegment {
                 source: if depth == 0 {
@@ -393,14 +578,6 @@ fn extract_any_file(
                 text,
             });
         }
-    }
-}
-
-fn warn_if_text_truncated(bytes: &[u8], filename: &str, warnings: &mut Vec<String>) {
-    if bytes.len() > MAX_EXTRACTED_TEXT_BYTES {
-        warnings.push(format!(
-            "'{filename}' exceeded text extraction cap ({MAX_EXTRACTED_TEXT_BYTES} bytes); held for review"
-        ));
     }
 }
 
@@ -517,8 +694,18 @@ fn looks_like_eml(bytes: &[u8]) -> bool {
     has_from && has_subj_or_to
 }
 
-fn extract_eml_segments(bytes: &[u8], segments: &mut Vec<ExtractedSegment>) {
-    let cap = bytes.len().min(MAX_EXTRACTED_TEXT_BYTES);
+/// Extract an email's headers and text. With `attachment_depth`, also extract its attachments and
+/// forwarded messages, which sit one level below that depth.
+fn extract_eml_segments(
+    bytes: &[u8],
+    filename: &str,
+    attachment_depth: Option<usize>,
+    segments: &mut Vec<ExtractedSegment>,
+    mip_raw_props: &mut Vec<(String, String, String)>,
+    warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
+) {
+    let cap = bytes.len().min(MAX_PLAIN_TEXT_BYTES);
     let raw = String::from_utf8_lossy(&bytes[..cap]);
     let split = raw
         .find("\r\n\r\n")
@@ -542,30 +729,87 @@ fn extract_eml_segments(bytes: &[u8], segments: &mut Vec<ExtractedSegment>) {
         }
     }
 
-    let mut special_headers = String::new();
-    for line in unfolded_headers {
-        let low = line.to_ascii_lowercase();
-        if low.starts_with("x-protective-marking:")
-            || low.starts_with("classification:")
-            || low.starts_with("sensitivity:")
-            || low.starts_with("subject:")
-            || low.starts_with("x-ms-exchange-organization-classification:")
-        {
-            special_headers.push_str(&line);
-            special_headers.push('\n');
-        }
+    // Mail software encodes the whole line as soon as one character is not ASCII. A code that is
+    // damaged is shown as it stands, so the raw line counts too.
+    let raw_headers = unfolded_headers.join("\n");
+    let headers = decode_encoded_words(&raw_headers);
+    let lower_headers = raw_headers.to_ascii_lowercase();
+    if ["=?utf-7", "=?unicode-1-1-utf-7", "=?utf-32"]
+        .iter()
+        .any(|charset| lower_headers.contains(charset))
+    {
+        warnings.push(format!(
+            "Email '{filename}' has a header that could not be read for protective marking inspection"
+        ));
     }
-    if !special_headers.is_empty() {
-        segments.push(ExtractedSegment {
+    for text in [
+        Some(&headers),
+        (headers != raw_headers).then_some(&raw_headers),
+    ] {
+        segments.extend(text.map(|text| ExtractedSegment {
             source: "eml:headers".to_string(),
-            text: special_headers,
-        });
+            text: text.clone(),
+        }));
     }
     if !body_part.trim().is_empty() {
         segments.push(ExtractedSegment {
             source: "eml:body".to_string(),
             text: body_part.to_string(),
         });
+    }
+
+    // The raw body above misses anything in base64, quoted-printable, or UTF-16.
+    let parts = match extract_mime_parts(bytes) {
+        Ok(parts) => parts,
+        Err(err) => {
+            // Text that merely resembles an email is fully covered by the raw body.
+            if filename.to_ascii_lowercase().ends_with(".eml") || bytes.len() > cap {
+                warnings.push(format!(
+                    "Email '{filename}' could not be decoded for protective marking inspection: {err}"
+                ));
+            }
+            return;
+        }
+    };
+    for part in &parts {
+        match (part.kind, attachment_depth) {
+            (MimePartKind::Text, _) => match part.text() {
+                Ok(text) if text.len() <= MAX_EXTRACTED_TEXT_BYTES => {
+                    segments.push(ExtractedSegment {
+                        source: "eml:text".to_string(),
+                        text,
+                    });
+                }
+                Ok(_) => warnings.push(format!(
+                    "Email '{filename}' has more text than can be inspected ({MAX_EXTRACTED_TEXT_BYTES} bytes); held for review"
+                )),
+                Err(err) => warnings.push(format!(
+                    "Email '{filename}' has text that could not be read for protective marking inspection: {err}"
+                )),
+            },
+            (MimePartKind::Attachment | MimePartKind::Message, Some(depth)) => {
+                push_name("eml:attachment-name", &part.name, segments);
+                if depth >= MAX_ZIP_RECURSION_DEPTH {
+                    warnings.push(format!(
+                        "'{}' in email '{filename}' exceeded maximum inspection recursion depth ({MAX_ZIP_RECURSION_DEPTH})",
+                        part.name
+                    ));
+                    continue;
+                }
+                extract_any_file(
+                    &part.bytes,
+                    &part.name,
+                    depth + 1,
+                    &mut String::new(),
+                    segments,
+                    mip_raw_props,
+                    warnings,
+                    unpack_budget,
+                );
+            }
+            // Enclosed parts are reached through the forwarded message that holds them.
+            _ => {}
+        }
     }
 }
 
@@ -612,6 +856,7 @@ fn extract_pdf_segments(
 
         let mut xmp_text = String::new();
         let mut page_text = String::new();
+        let mut unread_pages = false;
         for (&_obj_id, obj) in &doc.objects {
             if let lopdf::Object::Stream(ref stream) = obj {
                 let Ok(decoded) = stream
@@ -626,7 +871,9 @@ fn extract_pdf_segments(
                     || text.contains("rdf:RDF")
                 {
                     extract_xml_mip_and_text("pdf:xmp", &text, &mut xmp_text, mip_props);
-                } else if page_text.len() < MAX_EXTRACTED_TEXT_BYTES {
+                } else if page_text.len() >= MAX_EXTRACTED_TEXT_BYTES {
+                    unread_pages = true;
+                } else {
                     let extracted = extract_pdf_text_operators(&text);
                     if !extracted.is_empty() {
                         page_text.push_str(&extracted);
@@ -634,6 +881,38 @@ fn extract_pdf_segments(
                     }
                 }
             }
+        }
+        // Most programs store glyph numbers instead of letters, which the search above cannot read.
+        let shown = pdf_shown_text(&doc, MAX_PDF_CONTENT_BYTES);
+        for text in [
+            shown.pages.split,
+            shown.pages.joined,
+            shown.forms.split,
+            shown.forms.joined,
+        ] {
+            if !text.trim().is_empty() {
+                segments.push(ExtractedSegment {
+                    source: "pdf:content".to_string(),
+                    text,
+                });
+            }
+        }
+        if shown.incomplete {
+            warnings.push(
+                "PDF has text that could not be read for protective marking inspection; held for review"
+                    .to_string(),
+            );
+        }
+        // Anything left in a damaged object, which other readers may be able to repair.
+        segments.push(ExtractedSegment {
+            source: "pdf:raw".to_string(),
+            text: String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)])
+                .into_owned(),
+        });
+        if unread_pages {
+            warnings.push(format!(
+                "PDF text exceeds what can be inspected ({MAX_EXTRACTED_TEXT_BYTES} bytes); held for review"
+            ));
         }
         if !xmp_text.trim().is_empty() {
             segments.push(ExtractedSegment {
@@ -747,6 +1026,7 @@ fn extract_pdf_text_operators(stream_text: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_zip_or_office_container(
     bytes: &[u8],
     filename: &str,
@@ -755,6 +1035,7 @@ fn extract_zip_or_office_container(
     segments: &mut Vec<ExtractedSegment>,
     mip_props: &mut Vec<(String, String, String)>,
     warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
 ) {
     let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
         warnings.push(format!(
@@ -883,10 +1164,11 @@ fn extract_zip_or_office_container(
         }
         let mut total_read = 0usize;
         for (idx, name) in entry_names {
+            push_name("zip:entry-name", &name, segments);
             if name.ends_with('/') {
                 continue;
             }
-            if total_read >= MAX_EXTRACTED_TEXT_BYTES {
+            if total_read >= MAX_PLAIN_TEXT_BYTES || *unpack_budget == 0 {
                 warnings.push(format!(
                     "Archive '{filename}' exceeded total extraction budget; held for review"
                 ));
@@ -898,10 +1180,20 @@ fn extract_zip_or_office_container(
                 ));
                 continue;
             };
-            let remaining = MAX_EXTRACTED_TEXT_BYTES.saturating_sub(total_read);
+            let remaining = MAX_PLAIN_TEXT_BYTES
+                .saturating_sub(total_read)
+                .min(*unpack_budget);
             let mut buf = Vec::new();
-            let _ = (&mut entry).take(remaining as u64).read_to_end(&mut buf);
+            let read = (&mut entry)
+                .take(remaining as u64 + 1)
+                .read_to_end(&mut buf);
             total_read += buf.len();
+            *unpack_budget = unpack_budget.saturating_sub(buf.len());
+            if read.is_err() || buf.len() > remaining {
+                warnings.push(format!(
+                    "Archive entry '{name}' in '{filename}' could not be read to the end; held for review"
+                ));
+            }
             let mut nested_fmt = String::new();
             extract_any_file(
                 &buf,
@@ -911,6 +1203,7 @@ fn extract_zip_or_office_container(
                 segments,
                 mip_props,
                 warnings,
+                unpack_budget,
             );
         }
     }
@@ -1073,8 +1366,15 @@ fn extract_xml_mip_and_text(
     let mut reader = Reader::from_str(xml);
     let mut cur_tag = String::new();
     let mut cur_mip_buf = String::new();
+    // The same text with every element on its own line. A heading or property that is not in the
+    // list of line elements below would otherwise run into whatever follows it.
+    let mut apart = String::new();
+    let from = text_out.len();
     loop {
-        match reader.read_event() {
+        let read = text_out.len();
+        let event = reader.read_event();
+        let ends_element = matches!(event, Ok(Event::End(_)));
+        match event {
             Ok(Event::Start(e)) => {
                 cur_tag = e.name().as_ref().to_string();
                 cur_mip_buf.clear();
@@ -1089,8 +1389,13 @@ fn extract_xml_mip_and_text(
             }
             Ok(Event::Empty(e)) => {
                 let local = e.local_name();
-                if matches!(local.as_ref(), "br" | "cr" | "tab") {
+                // `text:s` is how OpenDocument stores a space at the edge of a run.
+                if matches!(local.as_ref(), "br" | "cr" | "tab" | "line-break")
+                    || e.name().as_ref() == "text:s"
+                {
                     text_out.push(' ');
+                } else if local.as_ref() == "noBreakHyphen" {
+                    text_out.push('-');
                 }
                 for attr in e.attributes().flatten() {
                     let k = attr.key.as_ref().to_string();
@@ -1140,7 +1445,8 @@ fn extract_xml_mip_and_text(
                 // Insert line breaks only at paragraph/block boundaries
                 if matches!(
                     local.as_ref(),
-                    "p" | "si"
+                    "p" | "h"
+                        | "si"
                         | "row"
                         | "tr"
                         | "tc"
@@ -1155,6 +1461,14 @@ fn extract_xml_mip_and_text(
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
+        apart.push_str(&text_out[read..]);
+        if ends_element && !apart.ends_with('\n') {
+            apart.push('\n');
+        }
+    }
+    if apart != text_out[from..] {
+        text_out.push('\n');
+        text_out.push_str(&apart);
     }
 }
 
@@ -1271,7 +1585,8 @@ fn compiled_marking_regexes() -> &'static (Regex, Vec<(Regex, &'static str)>) {
         // without triggering on lowercase English prose like "a secret recipe".
         let patterns: &[(&str, &str)] = &[
             (r"\bTOP\s+SECRET\b", "TOP SECRET"),
-            (r"\bOFFICIAL\s*:\s*(?:SENSITIVE|Sensitive)\b", "OFFICIAL: Sensitive"),
+            // The colon is often a space or hyphen, and cannot be used in Windows file names.
+            (r"\bOFFICIAL[\s:-]+(?:SENSITIVE|Sensitive)\b", "OFFICIAL: Sensitive"),
             (r"\bTLP\s*:\s*AMBER\+STRICT\b", "TLP:AMBER+STRICT"),
             (r"\bTLP\s*:\s*RED\b", "TLP:RED"),
             (r"\bTLP\s*:\s*AMBER\b", "TLP:AMBER"),
@@ -1357,6 +1672,7 @@ fn contains_word_token(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use gantry_markings::au_pspf_ism_config;
     use std::io::Write;
     use zip::write::SimpleFileOptions;
@@ -1364,6 +1680,99 @@ mod tests {
 
     fn au_engine() -> ClassificationEngine {
         ClassificationEngine::new(au_pspf_ism_config()).unwrap()
+    }
+
+    #[test]
+    fn every_email_header_is_checked_and_so_is_text_that_resembles_an_email() {
+        let markings = au_engine();
+        let policy = DirectionalPolicy::preset_external_exchange();
+        let detected = |text: &str, name: &str| {
+            inspect_file_markings_and_keywords(
+                text.as_bytes(),
+                name,
+                "OFFICIAL",
+                "OFFICIAL",
+                &policy,
+                &markings,
+            )
+            .exceeds_target_classification
+        };
+        let mail = "From: a@example.com\r\nTo: b@example.com\r\nMIME-Version: 1.0\r\n";
+        for name in ["a.eml", "notes.txt"] {
+            assert!(!detected(&format!("{mail}\r\nHello"), name));
+            for header in [
+                "Comments: PROTECTED",
+                "To: PROTECTED distribution <c@example.com>",
+                "Subject: =?u PROTECTED tf-8?B?SGVsbG8=?=",
+                "Subject: =?utf-8?B?UFJPVEVDVEVE?=",
+                "Subject: =?utf-16be?B?AFAAUgBPAFQARQBDAFQARQBE?=",
+            ] {
+                assert!(
+                    detected(&format!("{mail}{header}\r\n\r\nHello"), name),
+                    "{header}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markings_next_to_other_elements_are_found_in_office_and_rtf_files() {
+        let markings = au_engine();
+        let policy = DirectionalPolicy::preset_external_exchange();
+        let highest = |bytes: &[u8], name: &str| {
+            inspect_file_markings_and_keywords(
+                bytes, name, "OFFICIAL", "OFFICIAL", &policy, &markings,
+            )
+            .highest_detected_marking
+        };
+        let zip = |mimetype: &str, part: &str, xml: &str| {
+            let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, content) in [(mimetype, "x"), (part, xml)] {
+                zw.start_file(name, SimpleFileOptions::default()).unwrap();
+                zw.write_all(content.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap().into_inner()
+        };
+        let (odf, office) = ("mimetype", "[Content_Types].xml");
+        for (kind, part, xml, expected) in [
+            (odf, "content.xml", "<x><text:h>PROTECTED</text:h><text:p>Body</text:p></x>", "PROTECTED"),
+            (odf, "content.xml", "<x><text:p>TOP<text:s/>SECRET</text:p></x>", "TOP SECRET"),
+            (office, "word/document.xml", "<x><w:t>TOP</w:t><w:tab/><w:t>SECRET</w:t></x>", "TOP SECRET"),
+            (office, "docProps/core.xml", "<x><cp:category>PROTECTED</cp:category><cp:contentStatus>Final</cp:contentStatus></x>", "PROTECTED"),
+            (office, "xl/worksheets/sheet1.xml", "<row><c><is><t>PROTECTED</t></is></c><c><is><t>Next</t></is></c></row>", "PROTECTED"),
+        ] {
+            let bytes = zip(kind, part, xml);
+            assert_eq!(highest(&bytes, "a.bin").as_deref(), Some(expected), "{xml}");
+        }
+        let rtf = br"{\rtf1\ansi{\header\b PROT\b0 ECTED}Body\par}";
+        assert_eq!(highest(rtf, "a.rtf").as_deref(), Some("PROTECTED"));
+        assert_eq!(
+            highest(
+                &zip("a.txt", "a.rtf", std::str::from_utf8(rtf).unwrap()),
+                "a.zip"
+            )
+            .as_deref(),
+            Some("PROTECTED")
+        );
+    }
+
+    #[test]
+    fn long_text_is_checked_to_the_end_or_held() {
+        let markings = au_engine();
+        let mut policy = DirectionalPolicy::preset_external_exchange();
+        policy.enforce_content_marking_match = true;
+        let inspect = |bytes: &[u8]| {
+            inspect_file_markings_and_keywords(
+                bytes, "a.txt", "OFFICIAL", "OFFICIAL", &policy, &markings,
+            )
+        };
+        let mut text = "word ".repeat(1_200_000);
+        assert!(text.len() > MAX_EXTRACTED_TEXT_BYTES);
+        assert!(inspect(text.as_bytes()).hold_reasons.is_empty());
+        text.push_str("PROTECTED");
+        assert!(!inspect(text.as_bytes()).hold_reasons.is_empty());
+        let too_long = vec![b' '; MAX_PLAIN_TEXT_BYTES + 1];
+        assert!(inspect(&too_long).hold_reasons[0].contains("more text than can be inspected"));
     }
 
     #[test]
@@ -1472,6 +1881,231 @@ mod tests {
             Some("PROTECTED")
         );
         assert!(report.exceeds_declared_classification);
+    }
+
+    fn inspect_eml(eml: &[u8]) -> ContentInspectionReport {
+        inspect_file_markings_and_keywords(
+            eml,
+            "message.eml",
+            "OFFICIAL",
+            "OFFICIAL",
+            &DirectionalPolicy::preset_external_exchange(),
+            &au_engine(),
+        )
+    }
+
+    fn eml_with(headers: &str, body: &str) -> Vec<u8> {
+        format!("From: a@agency.gov.au\r\nTo: b@partner.example\r\n{headers}\r\n\r\n{body}")
+            .into_bytes()
+    }
+
+    #[test]
+    fn detects_markings_hidden_by_email_encodings() {
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let utf16: Vec<u8> = "PROTECTED"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let zipped = {
+            let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+            zw.start_file("brief.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"PROTECTED").unwrap();
+            zw.finish().unwrap().into_inner()
+        };
+        let base64_part = "Content-Transfer-Encoding: base64";
+        let forwarded = eml_with("Subject: =?utf-8?Q?=5BSEC=3DPROTECTED=5D?=", "Hello");
+        let mixed = |part: String| {
+            eml_with(
+                "Subject: x\r\nContent-Type: multipart/mixed; boundary=B",
+                &format!("--B\r\n\r\nHello\r\n--B\r\n{part}\r\n--B--\r\n"),
+            )
+        };
+        let cases = [
+            (
+                "base64 body",
+                eml_with(
+                    &format!("Subject: x\r\n{base64_part}"),
+                    &b64(b"PROTECTED\r\n\r\nBrief"),
+                ),
+            ),
+            (
+                "quoted-printable body with a wrapped word",
+                eml_with(
+                    "Subject: x\r\nContent-Transfer-Encoding: quoted-printable",
+                    "PROTE=\r\nCTED",
+                ),
+            ),
+            (
+                "UTF-16 body",
+                eml_with(
+                    &format!("Content-Type: text/plain; charset=utf-16le\r\n{base64_part}"),
+                    &b64(&utf16),
+                ),
+            ),
+            (
+                "encoded subject",
+                eml_with(
+                    "Subject: =?utf-8?B?W1NFQz1QUk9U?=\r\n =?utf-8?B?RUNURURd?= caf=?utf-8?Q?=C3=A9?=",
+                    "Hello",
+                ),
+            ),
+            (
+                "attached archive",
+                mixed(format!(
+                    "Content-Type: application/zip\r\n{base64_part}\r\n\r\n{}",
+                    b64(&zipped)
+                )),
+            ),
+            (
+                "attachment name",
+                mixed(
+                    "Content-Disposition: attachment; filename*=utf-8''%50ROTECTED%20brief.pdf\r\n\r\nx"
+                        .to_string(),
+                ),
+            ),
+            (
+                "forwarded message",
+                mixed(format!(
+                    "Content-Type: message/rfc822; name=\"f.eml\"\r\n{base64_part}\r\n\r\n{}",
+                    b64(&forwarded)
+                )),
+            ),
+        ];
+        let missed: Vec<_> = cases
+            .iter()
+            .filter(|(_, eml)| !inspect_eml(eml).exceeds_target_classification)
+            .map(|(case, _)| *case)
+            .collect();
+        assert!(missed.is_empty(), "markings missed in: {missed:?}");
+    }
+
+    #[test]
+    fn file_names_are_checked_whatever_separates_the_words() {
+        let mut policy = DirectionalPolicy::preset_external_exchange();
+        policy.dirty_words = vec!["Project Falcon".to_string(), "OP_KESTREL".to_string()];
+        let inspect_name = |name: &str| {
+            inspect_file_markings_and_keywords(
+                b"Hello",
+                name,
+                "OFFICIAL",
+                "OFFICIAL",
+                &policy,
+                &au_engine(),
+            )
+        };
+        for (name, level) in [
+            ("SECRET_briefing.pdf", "SECRET"),
+            ("2026_TOP_SECRET_plan.docx", "TOP SECRET"),
+            ("SECRET briefing.pdf", "SECRET"),
+            ("SECRET-briefing.pdf", "SECRET"),
+            ("OFFICIAL_Sensitive_brief.pdf", "OFFICIAL: SENSITIVE"),
+            ("OFFICIAL - Sensitive brief.pdf", "OFFICIAL: SENSITIVE"),
+        ] {
+            let report = inspect_name(name);
+            assert_eq!(
+                report.highest_detected_marking.as_deref(),
+                Some(level),
+                "{name}"
+            );
+            assert_eq!(report.detected_markings[0].source, "filename");
+        }
+        // Dirty words match with either separator, including a word that has its own underscore.
+        for name in ["project_falcon.txt", "project falcon.txt", "op_kestrel.txt"] {
+            assert_eq!(inspect_name(name).dirty_word_hits.len(), 1, "{name}");
+        }
+        assert_eq!(
+            inspect_name("brief_AUSTEO.pdf").detected_caveats,
+            ["AUSTEO"]
+        );
+        for name in [
+            "secret_santa_list.xlsx",
+            "SECRETARY_notes.txt",
+            "OFFICIAL_report.pdf",
+        ] {
+            assert_eq!(
+                inspect_name(name).hold_reasons,
+                Vec::<String>::new(),
+                "{name}"
+            );
+        }
+
+        // The names of files and folders inside an archive count as well.
+        for entry in ["SECRET_briefing.txt", "SECRET_docs/briefing.txt"] {
+            let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+            zw.start_file(entry, SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"Hello").unwrap();
+            let report = inspect_file_markings_and_keywords(
+                &zw.finish().unwrap().into_inner(),
+                "bundle.zip",
+                "OFFICIAL",
+                "OFFICIAL",
+                &policy,
+                &au_engine(),
+            );
+            assert_eq!(
+                report.highest_detected_marking.as_deref(),
+                Some("SECRET"),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn email_text_inspection_leaves_attachments_to_the_caller() {
+        let policy = DirectionalPolicy::preset_external_exchange();
+        let inspect_text = |body: &str| {
+            let eml = eml_with(
+                "Subject: x\r\nContent-Type: multipart/mixed; boundary=B",
+                &format!(
+                    "--B\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--B\r\n\
+                     Content-Type: application/zip; name=\"locked.zip\"\r\n\
+                     Content-Transfer-Encoding: base64\r\n\r\nUEsDBAAAAAA=\r\n--B--\r\n",
+                    base64::engine::general_purpose::STANDARD.encode(body)
+                ),
+            );
+            inspect_email_text_markings(&eml, "OFFICIAL", "OFFICIAL", &policy, &au_engine())
+        };
+        // The unreadable archive is not this function's concern.
+        assert_eq!(inspect_text("Hello").hold_reasons, Vec::<String>::new());
+        assert!(inspect_text("PROTECTED").exceeds_target_classification);
+    }
+
+    #[test]
+    fn undecodable_email_text_is_held() {
+        let utf7 = eml_with(
+            "Content-Type: text/plain; charset=utf-7",
+            "+AFAAUgBP-TECTED",
+        );
+        let broken = eml_with("Content-Transfer-Encoding: base64", "!!!");
+        for eml in [utf7, broken] {
+            assert!(!inspect_eml(&eml).hold_reasons.is_empty());
+        }
+        // A memo in a text file only looks like an email.
+        let memo = b"From: Alice\nTo: Bob\nplease read this\n\nHello";
+        let report = inspect_file_markings_and_keywords(
+            memo,
+            "memo.txt",
+            "OFFICIAL",
+            "OFFICIAL",
+            &DirectionalPolicy::preset_external_exchange(),
+            &au_engine(),
+        );
+        assert_eq!(report.hold_reasons, Vec::<String>::new());
+    }
+
+    #[test]
+    fn ordinary_encoded_email_is_not_held() {
+        let html = base64::engine::general_purpose::STANDARD
+            .encode("<p>Your protected account, and other secret recipes</p>");
+        let eml = eml_with(
+            "Subject: =?utf-8?Q?Caf=C3=A9?=\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Content-Transfer-Encoding: base64",
+            &html,
+        );
+        let report = inspect_eml(&eml);
+        assert_eq!(report.hold_reasons, Vec::<String>::new(), "{report:?}");
+        assert_eq!(report.format_inspected, "eml");
     }
 
     #[test]

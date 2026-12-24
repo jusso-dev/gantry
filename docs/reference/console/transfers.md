@@ -282,7 +282,7 @@ After a page reload, a pending (unverified) enrolment shows "Verification pendin
 | `quarantine_subdir` | Text | `quarantine` | Same | `quarantine_subdir` |
 | **Directional policy** | Select | Loaded policies (or the three built-in names); default `one-way-low-to-high` | — | `directional_policy_name` |
 | **Gatekeeper profile** | Select | Loaded profiles; default `default` | — | `profile_name` |
-| **Poll interval (s)** | Number, min 5, max 86400 | `30` | UI floors at 5; backend clamps 5–86400 | `poll_interval_secs` (see known issues: no automatic polling found) |
+| **Poll interval (s)** | Number, min 5, max 86400 | `30` | UI floors at 5; backend clamps 5–86400 | `poll_interval_secs`. Enabled connectors run on this interval, at most every 10 seconds |
 | **Source classification** | Select | Classification options; default unrestricted | — | `classification` |
 | **Target classification** | Select | Same | — | `target_classification` |
 | **Enabled** | Checkbox | Checked | — | `enabled`; list shows `Enabled` or `Paused` |
@@ -572,11 +572,10 @@ These are behaviours of the current code, not intended usage:
 1. **Urgent override checkbox is offered to non-admin approvers**, but any review with it ticked fails with 403.
 2. **Partial-quorum approvals show a "approved and released" toast** even though the item stays `pending_review` until enough distinct approvers have approved.
 3. **Callback URL placeholder uses a forbidden host.** `*.internal` hosts are always rejected by the backend.
-4. **Editing a connector can drop fields.** The page keeps only the fields it shows; `mft_config`, `retention_days` and `retention_purpose` are lost on save, and any kind other than `scheduled_pull` (for example `sftp`, `s3`) is rewritten to `watched_folder`.
+4. **Editing a connector can drop fields.** The page keeps `mft_config` and the connector's kind, but `retention_days` and `retention_purpose` are lost on save.
 5. **Editing an OIDC provider resets hidden settings.** The backend never returns `client_secret_env` in the list, so the page shows `$GANTRY_OIDC_CLIENT_SECRET` for every provider and saves that default on edit. `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `userinfo_endpoint`, `allowed_tenant_ids` and `allow_jit_provisioning` are also dropped on save.
-6. **No automatic connector polling found.** `poll_interval_secs` is stored, but no server task that runs connectors on a schedule was found (`is_connector_due` is only referenced by tests). Sweeps appear to run only via **Sweep now**.
-7. **No LDAP client found.** The directory configuration is stored and returned, but no code that connects to the directory or syncs users was found in the server crates.
-8. Upper-case connector or provider IDs created through the API are lower-cased by the page on save, which creates a new record instead of updating the original.
+6. **No LDAP client found.** The directory configuration is stored and returned, but no code that connects to the directory or syncs users was found in the server crates.
+7. Upper-case connector or provider IDs created through the API are lower-cased by the page on save, which creates a new record instead of updating the original.
 
 ## Related API endpoints
 

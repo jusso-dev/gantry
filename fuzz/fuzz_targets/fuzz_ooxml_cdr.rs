@@ -15,7 +15,10 @@ fuzz_target!(|data: &[u8]| {
         ("document/odt/text", "fuzz.odt"),
     ] {
         let (rep, out) = protect_bytes(data, ft, name, &policy);
-        if matches!(rep.outcome, CdrOutcome::Disallowed | CdrOutcome::Unsupported) {
+        if matches!(
+            rep.outcome,
+            CdrOutcome::Disallowed | CdrOutcome::Unsupported
+        ) {
             assert!(out.is_none());
         }
     }

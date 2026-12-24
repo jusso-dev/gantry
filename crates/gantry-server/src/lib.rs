@@ -3,10 +3,13 @@
 pub mod auth;
 pub mod cdr_sandbox;
 pub mod config;
+pub(crate) mod connector_pull;
+pub mod connector_scheduler;
 pub mod enterprise_auth;
 pub mod error;
 pub mod icap;
 mod icap_names;
+mod icap_text;
 pub mod response;
 pub mod routes;
 pub mod seccomp;
@@ -33,13 +36,13 @@ use tower_http::normalize_path::NormalizePath;
 use tower_http::trace::TraceLayer;
 
 pub use config::ServerConfig;
+pub use connector_scheduler::spawn_connector_scheduler;
 pub use icap::{
-    load_icap_tls_acceptor, serve_icap, serve_icap_with_sandbox, serve_icap_with_tls, IcapMetrics,
-    IcapStatus, IcapTlsConfig,
+    load_icap_tls_acceptor, serve_icap, serve_icap_with_options, IcapMetrics, IcapOptions,
+    IcapStatus, IcapTlsConfig, IcapUploadPolicy,
 };
 pub use smtp_gateway::{
-    serve_smtp_gateway, serve_smtp_gateway_with_engine, SmtpGatewayConfig, SmtpGatewayMetrics,
-    SmtpGatewayStatus,
+    serve_smtp_gateway, SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus,
 };
 pub use state::{AppState, IcapRuntimeConfig};
 pub use tls::{load_http_tls_acceptor, run_healthcheck, RustlsTcpListener, TlsPeerAddr};

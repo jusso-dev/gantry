@@ -14,7 +14,11 @@ mod pdf;
 pub mod watermark;
 mod xml_json;
 
-pub use email::{collect_mime_leaves, decode_encoded_words, replace_mime_leaves, MimeLeaf};
+pub(crate) use email::looks_like_eml;
+pub use email::{
+    collect_mime_leaves, decode_encoded_words, extract_mime_parts, replace_mime_leaves,
+    LeafReplacement, MimeLeaf, MimePart, MimePartKind,
+};
 pub use watermark::{apply_image_watermark, apply_pdf_watermark};
 
 use std::collections::BTreeMap;
@@ -1015,8 +1019,25 @@ pub(crate) fn protect_bytes_with_budget(
     );
     let released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
     let suits = |name: &str| file_name::engine_suits_name(&report.engine, &report.mime, name);
-    if !released || (suits(filename) && suits(&report.sanitized_filename)) {
+    // Removing part of a page or table can join up the rest into the start of a PDF.
+    let became_pdf = matches!(report.engine.as_str(), "html-svg-cdr" | "csv-cdr")
+        && out
+            .as_deref()
+            .is_some_and(|out| pdf::find_pdf_header(out).is_some());
+    if !released || (!became_pdf && suits(filename) && suits(&report.sanitized_filename)) {
         return (report, out);
+    }
+    if became_pdf {
+        return reject_polyglot(
+            bytes,
+            file_type,
+            filename,
+            &sanitize_filename_component(filename),
+            &report.original_sha256,
+            policy,
+            started,
+            "Rejected cross-format polyglot: the cleaned content could also be read as a PDF",
+        );
     }
     reject_polyglot(
         bytes,

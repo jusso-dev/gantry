@@ -7,7 +7,7 @@ use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ListMatch,
-    ResultBuilder, SectionBuilder, ServiceOutput, ServiceRequest,
+    ResultBuilder, ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
 };
 
 const SERVICE_NAME: &str = "SafelistBadlist";
@@ -123,6 +123,14 @@ impl GantryService for SafelistBadlistService {
         )
     }
 
+    fn scan_engine(
+        &self,
+        _classification: &str,
+        _settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<ScanEngineAvailability> {
+        Some(ScanEngineAvailability::Ready)
+    }
+
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
         let mut out = ResultBuilder::new();
         let sha256 = if !req.file_info.sha256.is_empty() {
@@ -141,13 +149,13 @@ impl GantryService for SafelistBadlistService {
         let bad_hash_match = req
             .lists
             .check_badlist_hash(sha256, sha1, md5)
-            .await
+            .await?
             .and_then(|m| filter_match_for_submission(m, submission_c12n, engine_ref));
 
         let bad_tag_match = if !req.file_name.is_empty() {
             req.lists
                 .check_badlist_tag("file.name.extracted", &req.file_name)
-                .await
+                .await?
                 .and_then(|m| filter_match_for_submission(m, submission_c12n, engine_ref))
         } else {
             None
@@ -226,7 +234,7 @@ impl GantryService for SafelistBadlistService {
             if let Some(m) = req
                 .lists
                 .check_safelist_hash(sha256, sha1, md5)
-                .await
+                .await?
                 .and_then(|m| filter_match_for_submission(m, submission_c12n, engine_ref))
             {
                 let allow_drop = req.param_bool("drop_safelisted", true);

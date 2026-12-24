@@ -124,14 +124,17 @@ impl ListMatch {
     }
 }
 
+/// A match, no match, or the reason the list could not be read.
+pub type ListLookupResult = anyhow::Result<Option<ListMatch>>;
+
 /// Decoupled lookup interface for badlist and safelist entries.
 /// Implemented by `gantry-core` against `gantry-store` without coupling `gantry-services` to storage.
 #[async_trait]
 pub trait ListLookup: Send + Sync {
-    async fn check_badlist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> Option<ListMatch>;
-    async fn check_safelist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> Option<ListMatch>;
-    async fn check_badlist_tag(&self, tag_type: &str, value: &str) -> Option<ListMatch>;
-    async fn check_safelist_tag(&self, tag_type: &str, value: &str) -> Option<ListMatch>;
+    async fn check_badlist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> ListLookupResult;
+    async fn check_safelist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> ListLookupResult;
+    async fn check_badlist_tag(&self, tag_type: &str, value: &str) -> ListLookupResult;
+    async fn check_safelist_tag(&self, tag_type: &str, value: &str) -> ListLookupResult;
 }
 
 /// No-op `ListLookup` implementation that never matches anything.
@@ -140,13 +143,8 @@ pub struct NoopListLookup;
 
 #[async_trait]
 impl ListLookup for NoopListLookup {
-    async fn check_badlist_hash(
-        &self,
-        _sha256: &str,
-        _sha1: &str,
-        _md5: &str,
-    ) -> Option<ListMatch> {
-        None
+    async fn check_badlist_hash(&self, _sha256: &str, _sha1: &str, _md5: &str) -> ListLookupResult {
+        Ok(None)
     }
 
     async fn check_safelist_hash(
@@ -154,16 +152,16 @@ impl ListLookup for NoopListLookup {
         _sha256: &str,
         _sha1: &str,
         _md5: &str,
-    ) -> Option<ListMatch> {
-        None
+    ) -> ListLookupResult {
+        Ok(None)
     }
 
-    async fn check_badlist_tag(&self, _tag_type: &str, _value: &str) -> Option<ListMatch> {
-        None
+    async fn check_badlist_tag(&self, _tag_type: &str, _value: &str) -> ListLookupResult {
+        Ok(None)
     }
 
-    async fn check_safelist_tag(&self, _tag_type: &str, _value: &str) -> Option<ListMatch> {
-        None
+    async fn check_safelist_tag(&self, _tag_type: &str, _value: &str) -> ListLookupResult {
+        Ok(None)
     }
 }
 
@@ -214,40 +212,42 @@ impl InMemoryListLookup {
 
 #[async_trait]
 impl ListLookup for InMemoryListLookup {
-    async fn check_badlist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> Option<ListMatch> {
+    async fn check_badlist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> ListLookupResult {
         for h in [sha256, sha1, md5] {
             let norm = h.trim().to_ascii_lowercase();
             if !norm.is_empty() {
                 if let Some(m) = self.badlist_hashes.get(&norm) {
-                    return Some(m.clone());
+                    return Ok(Some(m.clone()));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
-    async fn check_safelist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> Option<ListMatch> {
+    async fn check_safelist_hash(&self, sha256: &str, sha1: &str, md5: &str) -> ListLookupResult {
         for h in [sha256, sha1, md5] {
             let norm = h.trim().to_ascii_lowercase();
             if !norm.is_empty() {
                 if let Some(m) = self.safelist_hashes.get(&norm) {
-                    return Some(m.clone());
+                    return Ok(Some(m.clone()));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
-    async fn check_badlist_tag(&self, tag_type: &str, value: &str) -> Option<ListMatch> {
-        self.badlist_tags
+    async fn check_badlist_tag(&self, tag_type: &str, value: &str) -> ListLookupResult {
+        Ok(self
+            .badlist_tags
             .get(&(tag_type.to_string(), value.to_string()))
-            .cloned()
+            .cloned())
     }
 
-    async fn check_safelist_tag(&self, tag_type: &str, value: &str) -> Option<ListMatch> {
-        self.safelist_tags
+    async fn check_safelist_tag(&self, tag_type: &str, value: &str) -> ListLookupResult {
+        Ok(self
+            .safelist_tags
             .get(&(tag_type.to_string(), value.to_string()))
-            .cloned()
+            .cloned())
     }
 }
 
@@ -612,6 +612,17 @@ impl ResultBuilder {
     }
 }
 
+/// Whether a malware-detection engine can scan a file at a given classification right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanEngineAvailability {
+    /// No daemon or command is configured, so nobody expects this engine to run.
+    NotConfigured,
+    /// Configured and permitted. A release decision must have this engine's verdict.
+    Ready,
+    /// Configured, but policy forbids sending it a file at this classification.
+    Withheld(String),
+}
+
 /// Core trait implemented by every native Rust Gantry analysis service.
 #[async_trait]
 pub trait GantryService: Send + Sync {
@@ -620,6 +631,19 @@ pub trait GantryService: Send + Sync {
 
     /// Analyze a file and return structured sections, heuristics, tags, and extracted artifacts.
     async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput>;
+
+    /// `Some` when this service is a malware engine whose verdict gates file release.
+    ///
+    /// An engine that reports `Ready` must return `Err` from `execute` when it could not finish
+    /// a scan, or set [`crate::SCAN_INCOMPLETE_KEY`] when it scanned only part of the file. An
+    /// empty `Ok` output means "scanned and clean". `settings` are the service's own parameters.
+    fn scan_engine(
+        &self,
+        _classification: &str,
+        _settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<ScanEngineAvailability> {
+        None
+    }
 }
 
 /// Helper to construct a manifest `Heuristic` definition cleanly.

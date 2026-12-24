@@ -9,12 +9,15 @@ pub mod frankenstrings;
 pub mod icap_av;
 pub mod mde;
 pub mod metadefender_core;
+pub mod ole2_text;
+pub mod pdf_text;
 pub mod safelist_badlist;
 pub mod sbom_vuln;
 pub mod script_doc;
 pub mod sdk;
 pub mod threat_feeds;
 pub mod tip;
+pub mod visible_text;
 pub mod yara_scanner;
 
 use std::sync::Arc;
@@ -25,10 +28,15 @@ use gantry_models::Signature;
 /// it as an error, so the scan is reported as incomplete rather than clean.
 pub const SCAN_INCOMPLETE_KEY: &str = "scan_incomplete";
 
+/// The same, for a reason that has nothing to do with the file, such as an appliance that did not
+/// answer. Scanning the file again later may succeed.
+pub const SCAN_UNAVAILABLE_KEY: &str = "scan_unavailable";
+
 pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
-    apply_image_watermark, apply_pdf_watermark, disarm_bytes, protect_bytes, CdrReport,
-    CdrSanitizerService, DisarmedElement,
+    apply_image_watermark, apply_pdf_watermark, decode_encoded_words, disarm_bytes,
+    extract_mime_parts, protect_bytes, CdrReport, CdrSanitizerService, DisarmedElement, MimePart,
+    MimePartKind,
 };
 pub use characterize::CharacterizeService;
 pub use clamav::{
@@ -41,7 +49,7 @@ pub use dlp::{
     ProactiveDlpService,
 };
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
-pub use extract::ExtractService;
+pub use extract::{unpack_compressed, ExtractService};
 pub use frankenstrings::FrankenStringsService;
 pub use icap_av::{
     check_icap_av_health, extract_icap_threat, parse_icap_av_endpoints, probe_icap_av_endpoint,
@@ -58,6 +66,8 @@ pub use metadefender_core::{
     check_metadefender_core_health, MetaDefenderCoreEngineHit, MetaDefenderCoreEngineInfo,
     MetaDefenderCoreHealthSnapshot, MetaDefenderCoreService,
 };
+pub use ole2_text::{read_ole2, Ole2Stream};
+pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
 pub use safelist_badlist::SafelistBadlistService;
 pub use sbom_vuln::{
     assess_bytes_sbom_vuln, build_cyclonedx_sbom, compare_versions, extract_components,
@@ -67,8 +77,8 @@ pub use sbom_vuln::{
 pub use script_doc::ScriptDocAnalyzerService;
 pub use sdk::{
     DefaultSignatureProvider, ExtractedArtifact, GantryService, InMemoryListLookup, ListLookup,
-    ListMatch, NoopListLookup, ResultBuilder, SectionBuilder, ServiceOutput, ServiceRequest,
-    SignatureProvider, StaticSignatureProvider,
+    ListLookupResult, ListMatch, NoopListLookup, ResultBuilder, ScanEngineAvailability,
+    SectionBuilder, ServiceOutput, ServiceRequest, SignatureProvider, StaticSignatureProvider,
 };
 pub use threat_feeds::{
     check_true_file_type, fetch_metadefender_status, is_safe_for_community_upload,
@@ -83,8 +93,9 @@ pub use tip::{
     TipSyncBatch, TipSyncSummary, TipTestResult, STIX_TLP_AMBER_ID, STIX_TLP_AMBER_STRICT_ID,
     STIX_TLP_CLEAR_ID, STIX_TLP_GREEN_ID, STIX_TLP_RED_ID,
 };
+pub use visible_text::{displayed_text, without_invisible_characters};
 pub use yara_scanner::{
-    check_rule_condition, compute_signatures_fingerprint, default_signatures, evaluate_rule,
+    check_rule, compute_signatures_fingerprint, default_signatures, evaluate_rule,
     parse_yara_rules, superseded_builtin_signature_bodies, CompiledYaraRuleset, RuleMatch,
     StringMatch, YaraRule, YaraScannerService,
 };
@@ -1395,10 +1406,20 @@ endobj\n\
 
         server.await.unwrap();
 
-        // 3. Unreachable daemon returns empty output with zero errors
+        // 3. A configured but unreachable daemon is an error, never an empty "clean" result
         let offline_svc = ClamAvService::with_addr("127.0.0.1:1");
-        let out_offline = offline_svc.execute(&req_clean).await.unwrap();
-        assert!(out_offline.sections.is_empty());
+        assert_eq!(
+            offline_svc.scan_engine("TLP:CLEAR", &Default::default()),
+            Some(ScanEngineAvailability::Ready)
+        );
+        assert!(offline_svc.execute(&req_clean).await.is_err());
+
+        // 4. A remote daemon is withheld from restricted files, and that is reported
+        let remote_svc = ClamAvService::with_addr("9.9.9.9:3310");
+        assert!(matches!(
+            remote_svc.scan_engine("TLP:RED", &Default::default()),
+            Some(ScanEngineAvailability::Withheld(_))
+        ));
     }
 
     async fn spawn_mock_http_server(

@@ -46,6 +46,7 @@ const DEFAULT_SYS_LIMITS: CdrSysPolicy = {
   max_object_count: 50000,
   max_expansion_ratio: 100,
   timeout_secs: 30,
+  icap_malware_scan: true,
 };
 
 const PDF_RULES: Array<RuleDefinition<keyof PdfPolicy>> = [
@@ -310,6 +311,7 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
         max_object_count: 25000,
         max_expansion_ratio: 50,
         timeout_secs: 20,
+        icap_malware_scan: true,
       },
     };
   }
@@ -377,6 +379,7 @@ function createDefaultPolicy(name = 'default'): CdrPolicy {
         max_object_count: 100000,
         max_expansion_ratio: 150,
         timeout_secs: 45,
+        icap_malware_scan: true,
       },
     };
   }
@@ -504,6 +507,8 @@ function normalizePolicy(raw: Partial<CdrPolicy> & { name: string }): CdrPolicy 
       max_expansion_ratio:
         rawSys.max_expansion_ratio ?? base.sys?.max_expansion_ratio ?? DEFAULT_SYS_LIMITS.max_expansion_ratio,
       timeout_secs: rawSys.timeout_secs ?? base.sys?.timeout_secs ?? DEFAULT_SYS_LIMITS.timeout_secs,
+      icap_malware_scan:
+        rawSys.icap_malware_scan ?? base.sys?.icap_malware_scan ?? DEFAULT_SYS_LIMITS.icap_malware_scan,
     },
   };
 }
@@ -1712,6 +1717,25 @@ export function PoliciesPage() {
                     Hard wall-clock budget for completing reconstruction of a single file.
                   </p>
                 </div>
+              </div>
+
+              <div className="px-4 pb-4">
+                <label className="flex items-start gap-2 text-xs text-[var(--color-ink)]">
+                  <input
+                    type="checkbox"
+                    disabled={!isAdmin}
+                    checked={sysLimits.icap_malware_scan}
+                    onChange={(e) => updateSys({ icap_malware_scan: e.target.checked })}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <span className="font-semibold">Malware-scan ICAP traffic</span>
+                    <span className="block text-[11px] text-[var(--color-muted)]">
+                      Turn off only if another product scans this traffic. Files are still disarmed.
+                      Transfers, email, and connectors are always scanned.
+                    </span>
+                  </span>
+                </label>
               </div>
             </section>
           </div>

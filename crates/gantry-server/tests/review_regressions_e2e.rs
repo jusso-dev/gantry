@@ -184,7 +184,7 @@ async fn transfer_scans_archive_members_even_after_the_archive_was_cached() {
 async fn partially_scanned_archive_is_held() {
     let env = env();
     let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    for i in 0..60 {
+    for i in 0..600 {
         zw.start_file(
             format!("f{i}.txt"),
             zip::write::SimpleFileOptions::default(),

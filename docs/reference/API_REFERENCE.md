@@ -8784,8 +8784,8 @@ These were found while reading the handlers. Each item gives a file and line ref
 - The `oidc_callback` rustdoc block (`transfers.rs:4998-5005`) sits above `sanitize_oidc_audit_fragment`, so it documents the wrong item.
 - `TransferConnector` requires `id`, `name`, `watch_subdir`, `output_subdir` and `quarantine_subdir` in the body (no serde default, `transfer.rs:600-609`), even though `id` is overwritten from the path. `SsoProviderConfig` likewise requires `id`, `name`, `issuer_url` and `client_id` (`transfer.rs:750-765`).
 - `put_connector` accepts client-supplied runtime counters (`last_run`, `files_processed`, `files_quarantined`) and stores them unchanged (`transfers.rs:3620-3677`).
-- `poll_interval_secs` is clamped to a minimum of 5 (`transfers.rs:3647`), but `is_connector_due` uses a minimum of 10 (`mft_connectors.rs:159`). Nothing outside tests calls `is_connector_due`, so connectors only run through `/run`.
-- `ScheduledPull`, `Sftp` and `Smb` kinds have no pull stage. Only S3 and SharePoint pull (`transfers.rs:3780-3832`). For SharePoint, `delete_source_after_ingest` does not delete the remote item, unlike S3 (`transfers.rs:3795` vs `3817-3828`).
+- `poll_interval_secs` is clamped to a minimum of 5, but scheduled runs are at least 10 seconds apart.
+- For SharePoint, `delete_source_after_ingest` does not delete the remote item, unlike the other remote kinds.
 - SSO `kind` accepts `oauth2` and `saml` (`transfers.rs:4765`), but no handler branches on `kind`; all providers go through the OIDC flow. `userinfo_endpoint` is validated (`transfers.rs:4817`) but never used.
 - `DirectoryConfig` is stored but nothing reads it for LDAP sync. `bind_password_env` has no `GANTRY_*` namespace restriction (`transfers.rs:5553`), unlike `client_secret_env` and `secret_env`.
 - Receipt and status access uses owner-or-effective-admin with a case-sensitive username comparison (`transfers.rs:5612, 5837`). `caller_can_view_quarantine_item` uses approver/auditor roles and a case-insensitive comparison (`transfers.rs:855-858`). Approvers and auditors therefore get 404 on status and receipt for other users' transfers.

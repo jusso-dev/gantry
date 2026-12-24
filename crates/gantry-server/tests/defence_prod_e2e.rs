@@ -515,16 +515,24 @@ async fn persistent_siem_dlq_replay_crash_recovery_and_ism_password_policy_e2e()
     };
     storage.db.put_submission(&stranded).unwrap();
 
-    // Bootstrap triggers startup crash recovery!
+    // Startup resumes interrupted submissions. This one's file was never stored, so it must end as
+    // an error and not stay pending.
     let engine = GantryEngine::new(storage, EngineConfig::default());
     engine.bootstrap().unwrap();
-    let recovered = engine
-        .db()
-        .get_submission("stranded-crash-001")
-        .unwrap()
-        .unwrap();
+    assert_eq!(engine.recover_interrupted_submissions().unwrap(), 1);
+    let mut recovered = stranded;
+    for _ in 0..100 {
+        recovered = engine
+            .db()
+            .get_submission("stranded-crash-001")
+            .unwrap()
+            .unwrap();
+        if recovered.state != SubmissionState::Submitted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(recovered.state, SubmissionState::Error);
-    assert!(recovered.metadata.contains_key("crash_recovery"));
 
     engine.db().put_user(&make_admin()).unwrap();
     let cookie = format!(

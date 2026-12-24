@@ -1443,4 +1443,37 @@ mod tests {
         storage.purge_expired(Utc::now()).await.unwrap();
         assert!(!storage.filestore.exists(&sha).await.unwrap());
     }
+
+    #[test]
+    fn a_deferred_diode_bundle_is_accepted_after_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path(), ClassificationEngine::default()).unwrap();
+        let db = &storage.db;
+        db.defer_diode_receive_sequence("low", 1).unwrap();
+        db.defer_diode_receive_sequence("low", 1).unwrap();
+        assert!(db.record_diode_receive_sequence("low", 2).unwrap().accepted);
+        let first = db.record_diode_receive_sequence("low", 1).unwrap();
+        assert!(first.accepted);
+        assert!(first.outstanding_missing_sequences.is_empty());
+        // A long outage does not make it forget any.
+        for seq in 1..=4_100 {
+            db.defer_diode_receive_sequence("outage", seq).unwrap();
+        }
+        let newest = db.record_diode_receive_sequence("outage", 4_101).unwrap();
+        assert!(newest.accepted);
+        let last = db.record_diode_receive_sequence("outage", 4_100).unwrap();
+        assert!(last.accepted);
+
+        // Deferring a used number must not open it again.
+        db.defer_diode_receive_sequence("low", 1).unwrap();
+        assert!(
+            db.record_diode_receive_sequence("low", 1)
+                .unwrap()
+                .duplicate
+        );
+
+        // A channel that starts at a higher number does not call the earlier ones missing.
+        let late = db.record_diode_receive_sequence("other", 7).unwrap();
+        assert!(late.outstanding_missing_sequences.is_empty());
+    }
 }

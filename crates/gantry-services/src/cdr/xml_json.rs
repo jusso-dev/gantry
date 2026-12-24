@@ -193,7 +193,34 @@ pub(crate) fn protect_xml(
             );
             break;
         }
-        match reader.read_event() {
+        let event = reader.read_event();
+        // The parser does not mind missing end tags, a second root, or text outside the root.
+        let malformed = match &event {
+            Ok(Event::Start(_) | Event::Empty(_)) if depth == 0 && elements_seen > 0 => {
+                Some("more than one root element")
+            }
+            Ok(Event::Text(text)) if depth == 0 && !text.trim().is_empty() => {
+                Some("text outside the root element")
+            }
+            Ok(Event::CData(_) | Event::GeneralRef(_)) if depth == 0 => {
+                Some("text outside the root element")
+            }
+            Ok(Event::Eof) if depth > 0 => Some("an element is not closed"),
+            _ => None,
+        };
+        if let Some(problem) = malformed {
+            collector.record_issue(
+                6107,
+                "XML-MALFORMED",
+                "xml.structure",
+                safe_name,
+                format!("Malformed XML rejected fail-closed: {problem}"),
+                "high",
+                ProcessingResultCode::Rejected,
+            );
+            break;
+        }
+        match event {
             Ok(Event::Decl(_)) => {}
             Ok(Event::Comment(_)) => {
                 comments_stripped = comments_stripped.saturating_add(1);
@@ -693,18 +720,34 @@ fn shield_precise_numbers(text: &str, tag: &str) -> (String, Vec<String>) {
     (out, tokens)
 }
 
+/// The parser accepts any text as a name, but XML readers do not. Characters outside ASCII are left to
+/// them.
+fn is_xml_name(name: &str) -> bool {
+    let is_start = |c: char| c.is_ascii_alphabetic() || matches!(c, '_' | ':') || !c.is_ascii();
+    name.starts_with(is_start)
+        && name
+            .chars()
+            .all(|c| is_start(c) || c.is_ascii_digit() || matches!(c, '-' | '.'))
+}
+
 fn rebuild_canonical_tag(
     e: &BytesStart<'_>,
     attrs_reordered: &mut u32,
 ) -> Result<BytesStart<'static>, String> {
     let qname = e.name();
     let name: String = qname.as_ref().to_string();
+    if !is_xml_name(&name) {
+        return Err("Malformed XML: element without a valid name".to_string());
+    }
     let mut raw_order: Vec<String> = Vec::new();
     let mut sorted: BTreeMap<String, String> = BTreeMap::new();
 
     for attr_res in e.attributes() {
         let attr = attr_res.map_err(|err| format!("Malformed XML attribute: {err}"))?;
         let key: String = attr.key.as_ref().to_string();
+        if !is_xml_name(&key) {
+            return Err("Malformed XML: attribute without a valid name".to_string());
+        }
         let val = attr
             .normalized_value(XmlVersion::default())
             .map_err(|err| format!("Invalid XML attribute value for '{key}': {err}"))?
@@ -973,4 +1016,41 @@ pub(crate) fn protect_json(
         None,
     );
     (report, Some(rebuilt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elements_and_attributes_need_a_real_name() {
+        for bad in ["<>x</>", "<\n/>", "<a \"=\"1\"/>", "<1a/>", "<a'b/>"] {
+            let policy = CdrPolicy::preset_default();
+            let (report, _) = crate::cdr::protect_bytes(bad.as_bytes(), "", "a.xml", &policy);
+            assert_eq!(report.outcome, CdrOutcome::Disallowed, "{bad:?}");
+        }
+        let good = "<\u{e9}l\u{e9}ment x:a-b.c=\"1\"/>";
+        let policy = CdrPolicy::preset_default();
+        let (report, _) = crate::cdr::protect_bytes(good.as_bytes(), "", "a.xml", &policy);
+        assert_ne!(report.outcome, CdrOutcome::Disallowed);
+    }
+
+    #[test]
+    fn only_one_complete_root_element_is_accepted() {
+        let policy = CdrPolicy::preset_default();
+        for bad in [
+            "<a>",
+            "<a><b></b>",
+            "<a/><b/>",
+            "x<a/>",
+            "<a/>x",
+            "<a>1</a>&amp;",
+        ] {
+            let (report, _) = crate::cdr::protect_bytes(bad.as_bytes(), "", "a.xml", &policy);
+            assert_eq!(report.outcome, CdrOutcome::Disallowed, "{bad:?}");
+        }
+        let good = b"<?xml version=\"1.0\"?>\n<!-- note -->\n<a>1 <b/> 2</a>\n<!-- end -->\n";
+        let (report, _) = crate::cdr::protect_bytes(good, "", "a.xml", &policy);
+        assert_ne!(report.outcome, CdrOutcome::Disallowed);
+    }
 }

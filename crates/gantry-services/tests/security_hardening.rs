@@ -11,9 +11,10 @@ use gantry_models::{
 };
 use gantry_services::cdr::{disarm_bytes, protect_bytes, CdrSanitizerService};
 use gantry_services::{
-    evaluate_rule, is_tlp_red, parse_yara_rules, CapeSandboxService, ClamAvService,
-    DefaultSignatureProvider, ExtractService, GantryService, MetaDefenderService, NoopListLookup,
-    ScriptDocAnalyzerService, ServiceRequest, VirusTotalService,
+    evaluate_rule, is_tlp_red, parse_yara_rules, redact_bytes_dlp, scan_bytes_dlp,
+    CapeSandboxService, ClamAvService, DefaultSignatureProvider, DlpPolicy, ExtractService,
+    GantryService, MetaDefenderService, NoopListLookup, ScriptDocAnalyzerService, ServiceRequest,
+    VirusTotalService,
 };
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use lopdf::{dictionary, Document, Object, Stream};
@@ -1223,4 +1224,44 @@ rule Hex_Jump_Bomb {
     let deep_not_rules = parse_yara_rules(&deep_not_src).unwrap();
     let err_not = evaluate_rule(&deep_not_rules[0], b"x").unwrap_err();
     assert!(err_not.contains("recursion depth"));
+}
+
+#[test]
+fn dlp_reads_web_pages_as_displayed_and_blocks_what_it_cannot_redact() {
+    let policy = DlpPolicy::preset_redact();
+    let page = |card: &str| format!("<html><body><p>Card {card}</p></body></html>");
+    let redact = |card: &str| redact_bytes_dlp(page(card).as_bytes(), "", "a.html", &policy);
+
+    let (report, output) = redact("4111 1111 1111 1111");
+    assert!(report.redacted && !report.blocked, "{report:?}");
+    assert!(!String::from_utf8(output.unwrap()).unwrap().contains("4111"));
+
+    for card in [
+        "4111 <b>1111</b> 1111 1111",
+        "4111 11&#49;1 1111 1111",
+        "4111 1111\u{200B} 1111 1111",
+        // Once in full, which can be redacted, and once broken up, which cannot.
+        "4111 1111 1111 1111 or 4111 <b>1111</b> 1111 1111",
+        "4111 1111 1111 1111 or 4111 1111\u{200B} 1111 1111",
+    ] {
+        let (report, output) = redact(card);
+        assert!(report.blocked && output.is_none(), "{card}: {report:?}");
+        let zip = make_zip(&[("a.html", page(card).as_bytes())]);
+        let report = scan_bytes_dlp(&zip, "", "a.zip", &policy);
+        assert!(!report.findings.is_empty(), "{card} in a zip");
+    }
+
+    let rtf = r"{\rtf1\ansi Card 4111 \b 1111\b0  1111 1111\par}";
+    let (report, output) = redact_bytes_dlp(rtf.as_bytes(), "", "a.rtf", &policy);
+    assert!(report.blocked && output.is_none(), "{report:?}");
+
+    // How macOS saves a run that starts with a space.
+    let content = "<office:document-content><text:p><text:span>Card 4111 1111</text:span>\
+        <text:span><text:s/>1111 1111</text:span></text:p></office:document-content>";
+    let odt = make_zip(&[
+        ("mimetype", b"application/vnd.oasis.opendocument.text"),
+        ("content.xml", content.as_bytes()),
+    ]);
+    let (report, output) = redact_bytes_dlp(&odt, "", "a.odt", &policy);
+    assert!(report.blocked && output.is_none(), "{report:?}");
 }

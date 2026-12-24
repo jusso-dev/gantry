@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use gantry_core::GantryEngine;
 use gantry_markings::ClassificationEngine;
 use gantry_server::{serve_icap, IcapMetrics};
 use gantry_store::Storage;
@@ -11,12 +12,14 @@ use tokio::net::{TcpListener, TcpStream};
 
 async fn start() -> (String, TempDir) {
     let dir = TempDir::new().unwrap();
-    let storage = Arc::new(Storage::open(dir.path(), ClassificationEngine::default()).unwrap());
+    let storage = Storage::open(dir.path(), ClassificationEngine::default()).unwrap();
+    let engine = GantryEngine::with_defaults(storage);
+    engine.bootstrap().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(serve_icap(
         listener,
-        storage,
+        engine,
         Arc::new(IcapMetrics::new()),
         "strict".to_string(),
         std::future::pending(),
@@ -172,6 +175,26 @@ async fn ordinary_traffic_still_passes() {
         }
     }
     assert!(blocked.is_empty(), "{}", blocked.join("\n"));
+}
+
+#[tokio::test]
+async fn uploads_stored_as_programs_are_not_taken_for_typed_text() {
+    let (addr, _dir) = start().await;
+    let request = |method: &str, path: &str, extra: &str| {
+        format!("{method} {path} HTTP/1.1\r\nHost: files.example.invalid\r\nContent-Type: text/plain\r\n{extra}\r\n")
+    };
+    let named = "Content-Disposition: attachment; filename=run.bat\r\n";
+    for (req, expected) in [
+        (request("PUT", "/run.bat", ""), "blocked"),
+        (request("POST", "/upload", named), "blocked"),
+        (request("PUT", "/notes.txt", ""), "safe"),
+        // The program that receives a form is not what the form is stored as.
+        (request("POST", "/run.bat", ""), "safe"),
+        (request("POST", "/index.html", ""), "safe"),
+    ] {
+        let outcome = send(&addr, "REQMOD", &req, None, b"echo hello\r\n").await;
+        assert_eq!(outcome, expected, "{req}");
+    }
 }
 
 #[tokio::test]

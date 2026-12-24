@@ -15,6 +15,9 @@ pub(crate) struct BodyNames {
     pub file_type: Option<&'static str>,
     /// Every other name or treatment that the cleaned body must also be safe for.
     pub also: Vec<String>,
+    /// Whether `filename` is what the body will be stored under, and not just the program it was
+    /// sent to.
+    pub names_file: bool,
     /// Set when the headers contradict each other, so no reading can be trusted.
     pub conflict: Option<&'static str>,
 }
@@ -293,17 +296,19 @@ pub(crate) fn names_for_message(
     let own = if is_respmod { &res } else { &req };
     let own = own.as_deref().unwrap_or("");
 
+    let method = req.as_deref().unwrap_or("").split_whitespace().next();
+    // A form or API call sends its body to a program, whose name says nothing about the body.
+    let to_program = !is_respmod && matches!(method, Some("POST" | "PATCH"));
     let url_name = req.as_deref().and_then(name_in_url).map(|name| {
-        let method = req.as_deref().unwrap_or("").split_whitespace().next();
-        // A form or API call sends its body to a program, whose name says nothing about the body.
-        let to_program = !is_respmod && matches!(method, Some("POST" | "PATCH"));
         if to_program && file_name::runs_code(&name) {
             "payload.bin".to_string()
         } else {
             name
         }
     });
-    names_from_block(own, url_name, is_respmod.then_some(body))
+    let mut names = names_from_block(own, url_name, is_respmod.then_some(body));
+    names.names_file |= !to_program;
+    names
 }
 
 /// True when a multipart part names a file, in any of the ways a server may read.
@@ -356,6 +361,7 @@ fn names_from_block(block: &str, url_name: Option<String>, shown_body: Option<&[
         .unwrap_or_default();
     let is_download = params.first().is_some_and(|(kind, _)| kind == "attachment");
     let mut given = disposition_names(&params);
+    names.names_file = !given.is_empty();
     names.filename = if given.is_empty() {
         match (url_name, ext) {
             (Some(name), _) if is_download => name,

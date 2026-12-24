@@ -573,6 +573,150 @@ fn html_and_svg_rebuild_fidelity_and_strict_idempotency() {
 }
 
 #[test]
+fn csv_formulas_are_neutralised_whatever_separator_the_spreadsheet_uses() {
+    let policy = CdrPolicy::preset_default();
+    let clean = |csv: &str| {
+        let (report, out) = protect_bytes(csv.as_bytes(), "text/csv", "a.csv", &policy);
+        (report.outcome, String::from_utf8(out.unwrap()).unwrap())
+    };
+    for (csv, expected) in [
+        (
+            "a,b\nx;=cmd|'/c calc'!A1,1\n",
+            "a,b\nx;'=cmd|'/c calc'!A1,1\n",
+        ),
+        ("a;b\nx,=HYPERLINK(1);1\n", "a;b\nx,'=HYPERLINK(1);1\n"),
+        ("a,b\nx\t @SUM(1),1\n", "a,b\nx\t' @SUM(1),1\n"),
+        ("a,b\n1,\"x;\"\"=cmd|1\"\n", "a,b\n1,\"x;'\"\"=cmd|1\"\n"),
+        ("a,b\nx;=A1,cmd|1\n", "a,b\nx;'=A1,cmd|1\n"),
+        ("a,b\n1,\"x\n=cmd|1\"\n", "a,b\n1,\"x\n'=cmd|1\"\n"),
+    ] {
+        let (outcome, out) = clean(csv);
+        assert_eq!((outcome, out.as_str()), (CdrOutcome::Sanitised, expected));
+        assert_eq!(clean(&out), (CdrOutcome::Clean, out.clone()));
+    }
+    for csv in [
+        "name,phone\nSmith; +61 400 000 000,\"x\n- first\"\n",
+        // Not ASCII within the first four bytes, where `sep=` is looked for.
+        "a\u{e9}\u{e9},b\n",
+    ] {
+        assert_eq!(clean(csv), (CdrOutcome::Clean, csv.to_string()));
+    }
+    // Removing NUL bytes must not reveal another kind of file.
+    for hidden in [
+        &b"\0PK\x03\x04a,b"[..],
+        b"\0PK\x05\x06a,b",
+        b"a,<html><script>x()</script>\0\n",
+        b"a,b\n1,%P\0DF-1.4\n",
+    ] {
+        let (report, _) = protect_bytes(hidden, "text/csv", "a.csv", &policy);
+        assert_eq!(report.outcome, CdrOutcome::Disallowed);
+    }
+    // Rows that end in a lone carriage return.
+    let (_, once) = clean("\t\u{8}x\ra,\u{5}b\t=1\n");
+    assert_eq!(clean(&once), (CdrOutcome::Clean, once.clone()));
+}
+
+/// Each of these ran in a real browser while a cleaner that read markup differently from browsers
+/// reported the page as clean.
+#[test]
+fn html_that_browsers_read_differently_is_still_disarmed() {
+    // The outputs were loaded in Chromium to confirm that nothing in them runs.
+    for (markup, cleaned) in [
+        (
+            r#"<img src=x onerror=run() <x>"#,
+            r#"&lt;img src=x onerror=run() <x>"#,
+        ),
+        (r#"<script <x>run()</script>"#, r#"&lt;script <x>run()"#),
+        (
+            r#"<iframe srcdoc="<script>run()</script>" <x></iframe>"#,
+            r#"&lt;iframe srcdoc="" <x>"#,
+        ),
+        (r#"<!--><script>run()</script>-->"#, r#"-->"#),
+        (r#"<!---><script>run()</script>-->"#, r#"-->"#),
+        (r#"<!-- --!><script>run()</script>-->"#, r#"-->"#),
+        (r#"<![CDATA[><script>run()</script>]]>"#, r#"]]>"#),
+        (r#"<?xml version="1.0" ><script>run()</script>?>"#, r#"?>"#),
+        (
+            r#"<textarea><a href="</textarea><img src=x onerror=run()>"></textarea>"#,
+            r#"<textarea>&lt;a href="</textarea><img src=x>"></textarea>"#,
+        ),
+        (
+            r#"<noscript><a href="</noscript><img src=x onerror=run()>"></noscript>"#,
+            r#"<a href="</noscript><img src=x onerror=run()>">"#,
+        ),
+        (
+            r#"<xmp><a href="</xmp><img src=x onerror=run()>"></xmp>"#,
+            r#"<a href="</xmp><img src=x onerror=run()>">"#,
+        ),
+        (
+            r#"<noframes><a href="</noframes><img src=x onerror=run()>"></noframes>"#,
+            r#"<a href="</noframes><img src=x onerror=run()>">"#,
+        ),
+    ] {
+        let page = |body: &str| format!("<html><body><p>Hello</p>{body}</body></html>");
+        let input = page(markup);
+        let policy = CdrPolicy::preset_default();
+        let (report, out) = protect_bytes(input.as_bytes(), "code/html", "a.html", &policy);
+        assert_eq!(report.outcome, CdrOutcome::Sanitised, "{markup}");
+        assert_eq!(String::from_utf8(out.unwrap()).unwrap(), page(cleaned));
+        let strict = CdrPolicy::preset_strict();
+        let (report, _) = protect_bytes(input.as_bytes(), "code/html", "a.html", &strict);
+        assert_ne!(report.outcome, CdrOutcome::Clean, "{markup}");
+    }
+}
+
+#[test]
+fn ordinary_doctypes_are_kept_and_ones_that_define_entities_are_not() {
+    let strict = CdrPolicy::preset_strict();
+    let page = |doctype: &str| format!("{doctype}<html><body><p>Hello</p></body></html>");
+    for doctype in [
+        "<!DOCTYPE html>",
+        "<!doctype HTML >",
+        r#"<!DOCTYPE html SYSTEM "about:legacy-compat">"#,
+        r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN">"#,
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\"\n \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">",
+    ] {
+        for policy in [&strict, &CdrPolicy::preset_default()] {
+            let (report, _) = protect_bytes(page(doctype).as_bytes(), "code/html", "a.html", policy);
+            assert_eq!(report.outcome, CdrOutcome::Clean, "{doctype}");
+        }
+    }
+    for doctype in [
+        r#"<!DOCTYPE html [<!ENTITY x SYSTEM "file:///etc/passwd">]>"#,
+        r#"<!DOCTYPE html SYSTEM "http://evil.example/x.dtd">"#,
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org.evil.example/x.dtd">"#,
+        r#"<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/x.dtd" [<!ENTITY x "y">]>"#,
+        "<!DOCTYPE svg>",
+    ] {
+        let (report, _) = protect_bytes(page(doctype).as_bytes(), "code/html", "a.html", &strict);
+        assert_eq!(report.outcome, CdrOutcome::Disallowed, "{doctype}");
+    }
+    // An image reader may fetch the file that a web browser ignores.
+    let svg = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let (report, _) = protect_bytes(svg.as_bytes(), "image/svg", "a.svg", &strict);
+    assert_eq!(report.outcome, CdrOutcome::Disallowed);
+}
+
+#[test]
+fn a_blank_first_row_does_not_hide_the_separator() {
+    let policy = CdrPolicy::preset_default();
+    let table = "name;value\n\"Smith; John\";42\n";
+    for blank in [" \n", "\u{c}\n", "\0 \n"] {
+        let csv = format!("{blank}{table}");
+        let (report, _) = protect_bytes(csv.as_bytes(), "text/csv", "a.csv", &policy);
+        assert_ne!(
+            report.outcome,
+            CdrOutcome::Disallowed,
+            "{blank:?} {report:?}"
+        );
+    }
+    // Found by fuzzing: a tab among characters that cleaning removes.
+    let (_, cleaned) = protect_bytes(b"\t\x0c\0\0\0", "text/csv", "a.csv", &policy);
+    let (again, _) = protect_bytes(&cleaned.unwrap(), "text/csv", "a.csv", &policy);
+    assert_eq!(again.outcome, CdrOutcome::Clean, "{again:?}");
+}
+
+#[test]
 fn all_five_image_formats_pixel_reencode_and_strict_idempotency() {
     let policy = CdrPolicy::preset_default();
 
@@ -971,4 +1115,50 @@ fn pdf_owner_only_encrypted_decrypted_and_sanitised_while_user_password_blocked(
     );
     assert!(rep_user.issue_items.iter().any(|i| i.item_id == 1011));
     assert!(out_user_opt.is_none());
+}
+
+#[test]
+fn inputs_found_by_fuzzing_settle_after_one_pass() {
+    let policy = CdrPolicy::preset_default();
+    let split_header = b"<html><body>%PD<script>x</script>F-1.4</body></html>".as_slice();
+    for (name, bytes) in [
+        ("a.csv", b"+\t\x05,!".as_slice()),
+        ("a.csv", b";+\t\x05,!"),
+        ("a.html", split_header),
+    ] {
+        let (_, first) = protect_bytes(bytes, "", name, &policy);
+        let Some(first) = first else { continue };
+        let (_, second) = protect_bytes(&first, "", name, &policy);
+        assert_eq!(second.as_ref(), Some(&first), "{name}");
+    }
+}
+
+/// Excel reads `-5,0` as one number in regions with a decimal comma, and then splits on semicolons.
+#[test]
+fn a_number_that_carries_on_as_a_formula_in_the_next_cell_is_neutralised() {
+    let policy = CdrPolicy::preset_default();
+    for (bytes, want) in [
+        ("a,b\n-5,0*cmd|'/C calc'!A0\n", "a,b\n'-5,"),
+        ("a\tb\n-5\t*cmd|'/C calc'!A0\n", "'-5\t"),
+        ("a,b\nx;-5,5%*cmd|'/C calc'!A0\n", "x;'-5,"),
+    ] {
+        let (_, out) = protect_bytes(bytes.as_bytes(), "", "a.csv", &policy);
+        let out = String::from_utf8(out.unwrap()).unwrap();
+        assert!(out.contains(want), "{bytes:?} -> {out:?}");
+    }
+    // Ordinary statements are left alone.
+    for row in [
+        "-45.00,2024-01-05,CAFE (SYDNEY)\n",
+        "-5,-6,Smith (J)\n",
+        "-5,5% (GST)\n",
+        "+61 400 000 000,Office (main)\n",
+    ] {
+        let (report, out) = protect_bytes(row.as_bytes(), "", "a.csv", &policy);
+        assert_eq!(
+            out.unwrap(),
+            row.as_bytes(),
+            "{:?}",
+            report.sanitisation_items
+        );
+    }
 }

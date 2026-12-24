@@ -9,9 +9,10 @@ use gantry_core::{EngineConfig, GantryEngine};
 use gantry_markings::ClassificationEngine;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
 use gantry_server::{
-    build_router, cdr_sandbox, load_http_tls_acceptor, load_icap_tls_acceptor, run_healthcheck,
-    seccomp, serve_icap_with_tls, serve_smtp_gateway_with_engine, AppState, IcapMetrics,
-    IcapRuntimeConfig, RustlsTcpListener, ServerConfig, SmtpGatewayConfig, SmtpGatewayMetrics,
+    build_router, cdr_sandbox, connector_scheduler, load_http_tls_acceptor, load_icap_tls_acceptor,
+    run_healthcheck, seccomp, serve_icap_with_options, serve_smtp_gateway,
+    spawn_connector_scheduler, AppState, IcapMetrics, IcapOptions, IcapRuntimeConfig,
+    IcapUploadPolicy, RustlsTcpListener, ServerConfig, SmtpGatewayConfig, SmtpGatewayMetrics,
     TlsPeerAddr,
 };
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
@@ -243,8 +244,6 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         }
     }
 
-    let storage_for_icap = Arc::new(storage.clone());
-
     let engine_cfg = EngineConfig {
         alert_threshold: cfg.alert_threshold,
         ..EngineConfig::default()
@@ -283,6 +282,10 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         .bootstrap()
         .context("failed to bootstrap Gantry services, heuristics, and signatures")?;
     engine.start_housekeeping();
+    // Must happen before any listener opens: afterwards, unfinished submissions may be new ones.
+    engine
+        .recover_interrupted_submissions()
+        .context("failed to list submissions interrupted by a restart")?;
 
     let (shutdown_tx, mut http_shutdown_rx) = watch::channel(false);
     let icap_metrics = Arc::new(IcapMetrics::new());
@@ -295,8 +298,8 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         .map(str::to_string);
 
     let (icap_config, icap_handle) = if let Some(bind_addr) = icap_bind_trimmed {
-        let icap_policy_exists = storage_for_icap
-            .db
+        let icap_policy_exists = engine
+            .db()
             .get_cdr_policy(&cfg.icap_policy)
             .with_context(|| {
                 format!(
@@ -311,6 +314,28 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 cfg.icap_policy
             );
         }
+        let upload_policy = match cfg.icap_upload_policy.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => {
+                if engine.db().get_directional_policy(name)?.is_none() {
+                    anyhow::bail!("configured --icap-upload-policy '{name}' does not exist");
+                }
+                let target = match cfg.icap_upload_classification.as_deref().map(str::trim) {
+                    Some(raw) if !raw.is_empty() => engine
+                        .markings()
+                        .normalize_classification(raw, true)
+                        .context("invalid --icap-upload-classification")?,
+                    _ => engine.markings().unrestricted().to_string(),
+                };
+                Some(IcapUploadPolicy {
+                    policy: name.to_string(),
+                    target_classification: target,
+                })
+            }
+            _ => {
+                warn!("ICAP uploads are not checked for protective markings, caveats, dirty words, or DLP. Set --icap-upload-policy before relying on ICAP to stop files leaving");
+                None
+            }
+        };
         let icap_tls_acceptor = match (cfg.icap_tls_cert.as_ref(), cfg.icap_tls_key.as_ref()) {
             (Some(cert), Some(key)) => Some(
                 load_icap_tls_acceptor(cert, key)
@@ -328,8 +353,13 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         let mut icap_shutdown_rx = shutdown_tx.subscribe();
         let metrics_clone = icap_metrics.clone();
         metrics_clone.set_sinks(Arc::clone(engine.sinks()));
-        let default_policy = cfg.icap_policy.clone();
-        let icap_cdr_sandbox = cfg.cdr_sandbox;
+        let icap_options = IcapOptions {
+            default_policy: cfg.icap_policy.clone(),
+            cdr_sandbox: cfg.cdr_sandbox,
+            tls_acceptor: icap_tls_acceptor,
+            upload_policy: upload_policy.clone(),
+        };
+        let icap_engine = engine.clone();
 
         let handle = tokio::spawn(async move {
             let shutdown_fut = async move {
@@ -339,13 +369,11 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     }
                 }
             };
-            if let Err(err) = serve_icap_with_tls(
+            if let Err(err) = serve_icap_with_options(
                 icap_listener,
-                storage_for_icap,
+                icap_engine,
                 metrics_clone,
-                default_policy,
-                icap_cdr_sandbox,
-                icap_tls_acceptor,
+                icap_options,
                 shutdown_fut,
             )
             .await
@@ -359,6 +387,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 enabled: true,
                 bind: Some(icap_local),
                 default_policy: cfg.icap_policy.clone(),
+                upload_policy,
             },
             Some(handle),
         )
@@ -368,12 +397,12 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 enabled: false,
                 bind: None,
                 default_policy: cfg.icap_policy.clone(),
+                upload_policy: None,
             },
             None,
         )
     };
 
-    let storage_for_smtp = Arc::new(engine.storage().clone());
     let smtp_handle = if let Some(smtp_bind) = cfg
         .smtp_bind
         .as_deref()
@@ -390,7 +419,8 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 "--smtp-bind requires --smtp-upstream; without it accepted mail could not be delivered"
             );
         }
-        let smtp_policy_exists = storage_for_smtp
+        let smtp_policy_exists = engine
+            .storage()
             .db
             .get_directional_policy(&cfg.smtp_policy)?
             .is_some()
@@ -438,10 +468,9 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     }
                 }
             };
-            if let Err(err) = serve_smtp_gateway_with_engine(
+            if let Err(err) = serve_smtp_gateway(
                 smtp_listener,
-                storage_for_smtp,
-                Some(smtp_engine),
+                smtp_engine,
                 smtp_metrics,
                 smtp_cfg,
                 shutdown_fut,
@@ -497,7 +526,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     .with_runtime_flags(cfg.cdr_sandbox, cfg.metrics_public)
     .with_enterprise_controls(cfg.api_rate_limit_rpm, cfg.callback_secret.clone())
     .with_defence_auth_policy(cfg.require_mfa, cfg.ism_password_policy);
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let listener = TcpListener::bind(&cfg.bind)
         .await
@@ -548,6 +577,12 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         "Gantry server started and ready"
     );
 
+    let scheduler_handle = spawn_connector_scheduler(
+        state,
+        connector_scheduler::DEFAULT_TICK,
+        shutdown_tx.subscribe(),
+    );
+
     let signal_tx = shutdown_tx.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
@@ -590,6 +625,8 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         info!("Waiting for SMTP Email Gateway to shut down...");
         let _ = handle.await;
     }
+
+    let _ = scheduler_handle.await;
 
     info!("Shutting down background housekeeping...");
     engine.stop_housekeeping().await;

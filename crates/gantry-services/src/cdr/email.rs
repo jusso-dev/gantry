@@ -159,7 +159,90 @@ fn parse_headers(header_bytes: &[u8], strict: bool) -> Result<Vec<ParsedHeader>,
     if headers.is_empty() {
         return Err("no RFC 5322 headers found");
     }
+    if strict {
+        for header in &mut headers {
+            if header.name.eq_ignore_ascii_case("content-type") && header.value.contains("=?") {
+                let decoded = decode_encoded_words(&header.value);
+                // Decoded text must not add structure that other parsers would not see.
+                let count = |text: &str| text.matches([';', '"']).count();
+                if count(&decoded) != count(&header.value) || decoded.chars().any(char::is_control)
+                {
+                    return Err("encoded text adds parameters to Content-Type");
+                }
+                header.value = decoded;
+            }
+        }
+    }
     Ok(headers)
+}
+
+/// Decode RFC 2047 encoded words (`=?utf-8?q?...?=`), leaving anything malformed as it was.
+///
+/// They are not allowed in `Content-Type` or quoted file names, but common software puts them
+/// there and mail clients accept them.
+pub fn decode_encoded_words(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut after_word = false;
+    while let Some(start) = rest.find("=?") {
+        let (before, candidate) = rest.split_at(start);
+        // White space between two adjacent encoded words is not part of the text.
+        if !(after_word && before.trim().is_empty()) {
+            out.push_str(before);
+        }
+        match decode_encoded_word(candidate) {
+            Some((decoded, len)) => {
+                out.push_str(&decoded);
+                rest = &candidate[len..];
+                after_word = true;
+            }
+            None => {
+                out.push_str("=?");
+                rest = &candidate[2..];
+                after_word = false;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Split off the content of an encoded word at its closing `?=`. Fails if another word starts first,
+/// so an unfinished word cannot swallow the ones after it.
+fn split_encoded_payload(text: &str) -> Option<(&str, &str)> {
+    for (at, _) in text.match_indices('?') {
+        if let Some(after) = text[at + 1..].strip_prefix('=') {
+            return Some((&text[..at], after));
+        }
+        if text[..at].ends_with('=') {
+            return None;
+        }
+    }
+    None
+}
+
+/// Decode the encoded word at the start of `text`, returning it with its encoded length.
+fn decode_encoded_word(text: &str) -> Option<(String, usize)> {
+    let (charset, after_charset) = text.strip_prefix("=?")?.split_once('?')?;
+    let (encoding, after_encoding) = after_charset.split_once('?')?;
+    let (payload, after) = split_encoded_payload(after_encoding)?;
+    let bytes = match encoding {
+        "b" | "B" => base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .ok()?,
+        "q" | "Q" => decode_quoted_printable(payload.replace('_', " ").as_bytes()),
+        _ => return None,
+    };
+    // The character set may be followed by a language, as in `utf-8*en`.
+    let charset = charset.split('*').next();
+    let bytes = match transcode_mime_charset_to_utf8(bytes.clone(), charset) {
+        Ok((text, _)) => text,
+        Err(_) => bytes,
+    };
+    Some((
+        String::from_utf8_lossy(&bytes).into_owned(),
+        text.len() - after.len(),
+    ))
 }
 
 fn parse_message(bytes: &[u8]) -> Result<ParsedMessage<'_>, &'static str> {
@@ -220,35 +303,6 @@ fn percent_decode(raw: &str) -> Vec<u8> {
         out.push(bytes[i]);
         i += 1;
     }
-    out
-}
-
-/// Decode RFC 2047 encoded words (`=?utf-8?B?...?=`) inside a parameter value.
-pub fn decode_encoded_words(raw: &str) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some(start) = rest.find("=?") {
-        let mut fields = rest[start + 2..].splitn(4, '?');
-        let (Some(_cs), Some(enc), Some(text), Some(tail)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            break;
-        };
-        let Some(after) = tail.strip_prefix('=') else {
-            break;
-        };
-        let decoded = match enc {
-            "B" | "b" => base64::engine::general_purpose::STANDARD
-                .decode(text)
-                .unwrap_or_default(),
-            "Q" | "q" => decode_quoted_printable(text.replace('_', " ").as_bytes()),
-            _ => break,
-        };
-        out.push_str(&rest[..start]);
-        out.push_str(&String::from_utf8_lossy(&decoded));
-        rest = after;
-    }
-    out.push_str(rest);
     out
 }
 
@@ -347,11 +401,28 @@ pub fn collect_mime_leaves(raw: &[u8]) -> Result<Vec<MimeLeaf>, &'static str> {
     Ok(leaves)
 }
 
+/// New content for a leaf of an email.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeafReplacement {
+    pub bytes: Vec<u8>,
+    /// New file name and media type, when cleaning changed the format (`.docm` to `.docx`).
+    pub renamed: Option<(String, String)>,
+}
+
+impl From<Vec<u8>> for LeafReplacement {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            renamed: None,
+        }
+    }
+}
+
 /// Rebuild an email with some leaves replaced, indexed as in [`collect_mime_leaves`]. Parts that
 /// are not replaced keep their original bytes.
 pub fn replace_mime_leaves(
     raw: &[u8],
-    replacements: &std::collections::BTreeMap<usize, Vec<u8>>,
+    replacements: &std::collections::BTreeMap<usize, LeafReplacement>,
 ) -> Result<Vec<u8>, &'static str> {
     let mut idx = 0usize;
     let rebuilt = walk_mime(raw, true, 0, &mut |_| {
@@ -365,7 +436,7 @@ fn walk_mime(
     raw: &[u8],
     is_message: bool,
     depth: u32,
-    visit: &mut dyn FnMut(MimeLeaf) -> Option<Vec<u8>>,
+    visit: &mut dyn FnMut(MimeLeaf) -> Option<LeafReplacement>,
 ) -> Result<Option<Vec<u8>>, &'static str> {
     if depth > MAX_MIME_WALK_DEPTH {
         return Err("MIME nesting too deep");
@@ -467,6 +538,20 @@ fn walk_mime(
         let updated = format_content_type_with_param(&ct, &ct_params, "charset", "utf-8");
         set_or_replace_header(&mut headers, "Content-Type", updated);
     }
+    if let Some((name, media_type)) = &new_body.renamed {
+        let name = sanitize_filename_component(name);
+        let media_type = sanitize_header_value(media_type);
+        set_or_replace_header(
+            &mut headers,
+            "Content-Type",
+            format!("{media_type}; name=\"{name}\""),
+        );
+        set_or_replace_header(
+            &mut headers,
+            "Content-Disposition",
+            format!("attachment; filename=\"{name}\""),
+        );
+    }
     set_or_replace_header(
         &mut headers,
         "Content-Transfer-Encoding",
@@ -474,7 +559,7 @@ fn walk_mime(
     );
     Ok(Some(serialize_message(
         &headers,
-        &encode_base64_wrapped(&new_body),
+        &encode_base64_wrapped(&new_body.bytes),
     )))
 }
 
@@ -1320,6 +1405,217 @@ fn infer_extension_for_mime(mime: &str) -> &'static str {
         "message/rfc822" => "eml",
         _ => "bin",
     }
+}
+
+/// How a mail client treats a part of an email.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MimePartKind {
+    /// Message text or a delivery report, which is displayed.
+    Text,
+    /// A file the recipient can open.
+    Attachment,
+    /// A forwarded message. It is rebuilt as a whole; its own parts follow as `Enclosed`.
+    Message,
+    /// A part of the forwarded message before it.
+    Enclosed,
+}
+
+/// One decoded part of an email. Multipart containers are walked, not returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimePart {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub kind: MimePartKind,
+    charset: Option<String>,
+    is_encoded: bool,
+}
+
+impl MimePart {
+    /// Whether the part arrived in base64 or quoted-printable, so that its content cannot be read
+    /// in the raw message.
+    pub fn is_encoded(&self) -> bool {
+        self.is_encoded
+    }
+
+    /// The part's content as text in its declared character set.
+    ///
+    /// Fails only when plain ASCII words would not be recognisable without decoding it. Other
+    /// unsupported character sets keep ASCII readable, and lose just their accented characters.
+    pub fn text(&self) -> Result<String, &'static str> {
+        let charset = self.charset.as_deref();
+        match transcode_mime_charset_to_utf8(self.bytes.clone(), charset) {
+            Ok((text, _)) => Ok(String::from_utf8_lossy(&text).into_owned()),
+            Err(err) => {
+                let name = charset.unwrap_or_default().trim().to_ascii_lowercase();
+                let hides_ascii = ["utf-7", "utf-16", "utf16", "utf-32", "utf32", "unicode"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix));
+                if hides_ascii {
+                    Err(err)
+                } else {
+                    Ok(String::from_utf8_lossy(&self.bytes).into_owned())
+                }
+            }
+        }
+    }
+}
+
+/// Unnamed parts of these types are shown as message text or reports rather than as files.
+const DISPLAYED_TYPES: &[&str] = &[
+    "text/plain",
+    "text/html",
+    "text/enriched",
+    "text/calendar",
+    "text/x-amp-html",
+    "text/rfc822-headers",
+    "message/delivery-status",
+    "message/disposition-notification",
+    "message/feedback-report",
+];
+const MAX_MIME_WALK_PARTS: usize = 256;
+
+/// Decode every part of an email, however deeply multiparts and forwarded messages nest.
+///
+/// Fails when any part cannot be decoded unambiguously, because a part that cannot be read can
+/// be neither scanned nor rebuilt.
+pub fn extract_mime_parts(raw: &[u8]) -> Result<Vec<MimePart>, &'static str> {
+    let mut walker = MimeWalker {
+        enclosed: false,
+        parts: Vec::new(),
+    };
+    walker.walk(raw, 0)?;
+    Ok(walker.parts)
+}
+
+struct MimeWalker {
+    enclosed: bool,
+    parts: Vec<MimePart>,
+}
+
+impl MimeWalker {
+    fn walk(&mut self, entity: &[u8], depth: u32) -> Result<(), &'static str> {
+        if depth > MAX_MIME_WALK_DEPTH {
+            return Err("MIME nesting exceeds the depth limit");
+        }
+
+        // RFC 2046 lets a body part omit its headers entirely by starting with a blank line.
+        let headerless_body = entity
+            .strip_prefix(b"\r\n")
+            .or_else(|| entity.strip_prefix(b"\n"));
+        let (headers, body) = match headerless_body {
+            Some(body) => (Vec::new(), body),
+            None if entity.is_empty() => (Vec::new(), entity),
+            None => {
+                // No blank line means the entity is all headers with an empty body.
+                let (header_len, body_start) = find_header_body_split(entity)
+                    .unwrap_or_else(|| (entity.trim_ascii_end().len(), entity.len()));
+                // Raw 8-bit bytes are common in unstructured headers such as Subject.
+                let header_text = String::from_utf8_lossy(&entity[..header_len]);
+                (
+                    parse_headers(header_text.as_bytes(), true)?,
+                    &entity[body_start..],
+                )
+            }
+        };
+
+        let (content_type, ct_params) =
+            match find_header(&headers, "content-type").filter(|v| !v.trim().is_empty()) {
+                Some(raw_ct) => parse_mime_header_params_strict(raw_ct, true)?,
+                None => ("text/plain".to_string(), Vec::new()),
+            };
+
+        if content_type.starts_with("multipart/") {
+            let boundary = get_param(&ct_params, "boundary")
+                .filter(|b| !b.is_empty())
+                .ok_or("MIME multipart Content-Type missing boundary parameter")?;
+            let (_preamble, parts) = split_multipart_body(body, boundary)?;
+            for part in parts {
+                self.walk(part, depth + 1)?;
+            }
+            return Ok(());
+        }
+
+        let encoding = match find_header(&headers, "content-transfer-encoding") {
+            Some(raw_cte) => parse_mime_header_params_strict(raw_cte, false)?.0,
+            None => String::new(),
+        };
+        let bytes = decode_transfer_encoding(body, &encoding)?;
+        let (disposition, cd_params) = match find_header(&headers, "content-disposition") {
+            Some(raw_cd) => parse_mime_header_params_strict(raw_cd, false)?,
+            None => (String::new(), Vec::new()),
+        };
+
+        if self.parts.len() >= MAX_MIME_WALK_PARTS {
+            return Err("MIME part count exceeds safety limit");
+        }
+        let given_name = declared_part_names(&ct_params, &cd_params)
+            .iter()
+            .find_map(|name| leaf_name(name));
+        let is_message = content_type == "message/rfc822";
+        let kind = if self.enclosed {
+            MimePartKind::Enclosed
+        } else if is_message {
+            MimePartKind::Message
+        } else if given_name.is_none()
+            && disposition != "attachment"
+            && DISPLAYED_TYPES.contains(&content_type.as_str())
+        {
+            MimePartKind::Text
+        } else {
+            MimePartKind::Attachment
+        };
+        let mut name = given_name.unwrap_or_else(|| {
+            format!(
+                "part-{}.{}",
+                self.parts.len() + 1,
+                infer_extension_for_mime(&content_type)
+            )
+        });
+        // The extension is what selects the email rebuilder for a message with few headers.
+        if is_message && !name.to_ascii_lowercase().ends_with(".eml") {
+            name.push_str(".eml");
+        }
+
+        let mut enclosed_parts = Vec::new();
+        if is_message {
+            let mut inner = MimeWalker {
+                enclosed: true,
+                parts: Vec::new(),
+            };
+            inner.walk(&bytes, depth + 1)?;
+            enclosed_parts = inner.parts;
+        }
+
+        // A forwarded message inside another one is covered by the parts it contains.
+        if !(is_message && self.enclosed) {
+            self.parts.push(MimePart {
+                name,
+                kind,
+                charset: get_param(&ct_params, "charset").map(str::to_string),
+                is_encoded: matches!(encoding.as_str(), "base64" | "quoted-printable"),
+                bytes,
+            });
+        }
+        self.parts.append(&mut enclosed_parts);
+        if self.parts.len() > MAX_MIME_WALK_PARTS {
+            return Err("MIME part count exceeds safety limit");
+        }
+        Ok(())
+    }
+}
+
+/// The last part of a declared name, without control characters.
+fn leaf_name(name: &str) -> Option<String> {
+    let leaf: String = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(255)
+        .collect();
+    (!leaf.is_empty()).then_some(leaf)
 }
 
 struct MimeContext<'a> {
@@ -2319,6 +2615,106 @@ pub(crate) fn protect_eml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NESTED: &str = "From: a@example.com\r\nMIME-Version: 1.0\r\n\
+        Content-Type: multipart/mixed; boundary=\"OUT\"\r\n\r\npreamble\r\n\
+        --OUT\r\n\r\nheaderless body\r\n\
+        --OUT\r\nContent-Type: multipart/related; boundary=\"IN\"\r\n\r\n\
+        --IN\r\nContent-Type: application/octet-stream;\r\n name=\"inner.bin\"\r\n\
+        content-transfer-encoding:\r\n base64\r\nX-Keep: yes\r\n\r\naW5uZXI=\r\n--IN--\r\n\
+        --OUT\r\nContent-Type: message/rfc822\r\n\r\n\
+        Subject: forwarded\r\nContent-Type: text/html\r\n\r\n<p>fwd</p>\r\n\
+        --OUT\r\nContent-Disposition: attachment;\r\n\
+        \x20filename*0*=UTF-8''r%C3%A9; filename*1=\"sum.csv\"\r\n\
+        Content-Transfer-Encoding: quoted-printable\r\n\r\na=3Db\r\n\
+        --OUT--\r\nepilogue\r\n";
+
+    #[test]
+    fn walks_every_nested_part_and_rejects_undecodable_ones() {
+        let parts = extract_mime_parts(NESTED.as_bytes()).expect("nested message");
+        let got: Vec<(&str, &[u8], MimePartKind)> = parts
+            .iter()
+            .map(|p| (p.name.as_str(), p.bytes.as_slice(), p.kind))
+            .collect();
+        assert_eq!(got.len(), 5, "{got:?}");
+        assert_eq!(
+            (got[0].1, got[0].2),
+            (&b"headerless body"[..], MimePartKind::Text)
+        );
+        assert_eq!(
+            got[1],
+            ("inner.bin", &b"inner"[..], MimePartKind::Attachment)
+        );
+        assert_eq!((got[2].0, got[2].2), ("part-3.eml", MimePartKind::Message));
+        assert_eq!(
+            (got[3].1, got[3].2),
+            (&b"<p>fwd</p>"[..], MimePartKind::Enclosed)
+        );
+        assert_eq!(got[4], ("résum.csv", &b"a=b"[..], MimePartKind::Attachment));
+
+        // A message whose whole body is the attachment
+        let single = "Subject: x\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\naGk=\r\n";
+        let parts = extract_mime_parts(single.as_bytes()).unwrap();
+        assert_eq!(
+            (parts[0].name.as_str(), parts[0].bytes.as_slice()),
+            ("a.pdf", &b"hi"[..])
+        );
+
+        let bad_b64 = single.replace("aGk=", "!!not base64!!");
+        assert!(extract_mime_parts(bad_b64.as_bytes()).is_err());
+        let unterminated = NESTED.replace("--OUT--", "");
+        assert!(extract_mime_parts(unterminated.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn unfinished_encoded_words_are_kept_and_take_no_extra_time() {
+        for unfinished in [
+            "=?x?Q?AAAA",
+            "=?x?B?AAAA",
+            "=?x?B?A!",
+            "=?x?Z?AA",
+            "=?x",
+            "=?",
+        ] {
+            let many = unfinished.repeat(200_000);
+            let started = std::time::Instant::now();
+            assert_eq!(decode_encoded_words(&many), many);
+            let text = format!("{many} =?utf-8?B?U0VDUkVU?=");
+            assert!(
+                decode_encoded_words(&text).ends_with("SECRET"),
+                "{unfinished}"
+            );
+            assert!(started.elapsed().as_secs() < 10, "{unfinished}");
+        }
+    }
+
+    #[test]
+    fn encoded_words_in_type_and_name_are_decoded_but_cannot_add_structure() {
+        // Produced by Python's `email` library for a long media type.
+        let python = "Content-Type: application/=?utf-8?q?vnd=2Eopenxmlformats-officedocument=2Ewo?=\r\n \
+            =?utf-8?q?rdprocessingml=2Edocument?=\r\n\
+            Content-Disposition: attachment; filename=\"=?UTF-8?B?csOpc3Vtw6kuZG9jeA==?=\"\r\n\r\nx";
+        let headers =
+            parse_headers(python.split("\r\n\r\n").next().unwrap().as_bytes(), true).unwrap();
+        assert_eq!(
+            find_header(&headers, "content-type"),
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        );
+        let parts = extract_mime_parts(python.as_bytes()).unwrap();
+        assert_eq!(parts[0].name, "résumé.docx");
+
+        // A container hidden this way is still opened, and its attachment found.
+        let hidden = "Content-Type: =?utf-8?q?multipart?=/mixed; boundary=B\r\n\r\n\
+            --B\r\nContent-Type: application/pdf\r\n\r\nx\r\n--B--";
+        let parts = extract_mime_parts(hidden.as_bytes()).unwrap();
+        assert_eq!(parts[0].kind, MimePartKind::Attachment);
+
+        let smuggled = "Content-Type: text/plain=?utf-8?q?=3B_name=3Da=2Eexe?=\r\n\r\nx";
+        assert!(extract_mime_parts(smuggled.as_bytes()).is_err());
+        assert_eq!(decode_encoded_words("a =?broken b"), "a =?broken b");
+        assert_eq!(decode_encoded_words("=?utf-16be*en?B?AEgAaQ==?="), "Hi");
+    }
 
     #[test]
     fn detects_valid_eml_and_rejects_non_eml() {
