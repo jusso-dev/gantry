@@ -309,10 +309,14 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 
 ### `--ocr-models` / `GANTRY_OCR_MODELS`
 
+- Set it to nothing to turn this off in the container: `-e GANTRY_OCR_MODELS=`.
 - The folder must hold `text-detection.onnx` and `text-recognition.onnx`, which are in `models/ocr` in the source. Gantry does not start if they cannot be loaded.
 - Covers JPEG, PNG, GIF, BMP, WebP, TIFF, ICO, PNM, and QOI files, and those inside archives, email, and Office files. In PDF files it covers JPEG, fax (CCITT), and uncompressed or Flate pictures. JBIG2 and JPEG 2000 scans cannot be opened, so those files are held.
 - It reads English letters. Handwriting, very small or faint text, and pictures in legacy Office files (`.doc`, `.xls`, `.ppt`) or in EMF and WMF format are not covered.
-- A page takes about a second or two of processor time. `--ocr-seconds` limits each file, and ICAP uploads stop at 10 seconds because the proxy is waiting. A file that runs out of time is held, so raise the limit if you transfer long scanned documents.
+- A page takes about a second or two of processor time. `--ocr-seconds` limits each file, and a file with pictures left unread is held for review. Raise it if you transfer long scanned documents.
+- ICAP uploads get at most 10 seconds, whatever `--ocr-seconds` is, because the proxy is waiting. If pictures are left unread, the upload is blocked, since ICAP has no review queue.
+- Every frame of an animation is read, so a long one can run out of time.
+- The `ProactiveDlp` analysis service does not read pictures when the parser sandbox is on, and its report does not say so. The checks on transfers, email, and ICAP uploads do.
 
 ### `--require-mfa` / `GANTRY_REQUIRE_MFA`
 

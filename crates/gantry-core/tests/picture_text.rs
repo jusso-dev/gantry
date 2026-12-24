@@ -17,6 +17,13 @@ const SIDEWAYS: &[u8] = include_bytes!("fixtures/pictures/sideways.png");
 const TWO_PAGES: &[u8] = include_bytes!("fixtures/pictures/two-pages.tif");
 const CARD: &[u8] = include_bytes!("fixtures/pictures/card.png");
 const UNMARKED: &[u8] = include_bytes!("fixtures/pictures/unmarked.png");
+const TGA: &[u8] = include_bytes!("fixtures/pictures/marked.tga");
+/// Each has an empty first frame and a marking on the second.
+const ANIMATED: [(&str, &[u8]); 3] = [
+    ("a.gif", include_bytes!("fixtures/pictures/animated.gif")),
+    ("a.png", include_bytes!("fixtures/pictures/animated.png")),
+    ("a.webp", include_bytes!("fixtures/pictures/animated.webp")),
+];
 
 fn start() {
     static MODELS: Once = Once::new();
@@ -40,17 +47,22 @@ fn inspect(bytes: &[u8], name: &str) -> ContentInspectionReport {
 
 /// A PDF whose only page is a picture, as a scanner makes.
 fn scanned_pdf(picture: Dictionary, data: Vec<u8>) -> Vec<u8> {
-    let mut doc = Document::with_version("1.7");
+    pdf(
+        Document::with_version("1.7"),
+        picture,
+        data,
+        b"q 595 0 0 842 0 0 cm /Im0 Do Q",
+    )
+}
+
+fn pdf(mut doc: Document, picture: Dictionary, data: Vec<u8>, content: &[u8]) -> Vec<u8> {
     let pages = doc.new_object_id();
     let mut dict = dictionary! { "Type" => "XObject", "Subtype" => "Image" };
     for (key, value) in picture.iter() {
         dict.set(key.clone(), value.clone());
     }
     let picture = doc.add_object(Stream::new(dict, data));
-    let content = doc.add_object(Stream::new(
-        Dictionary::new(),
-        b"q 595 0 0 842 0 0 cm /Im0 Do Q".to_vec(),
-    ));
+    let content = doc.add_object(Stream::new(Dictionary::new(), content.to_vec()));
     let page = doc.add_object(dictionary! {
         "Type" => "Page", "Parent" => pages, "Contents" => content,
         "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
@@ -87,6 +99,11 @@ fn markings_in_pictures_are_found() {
         (SCAN, "scan.jpg", "PROTECTED"),
         (SIDEWAYS, "scan.png", "SECRET"),
         (TWO_PAGES, "fax.tif", "SECRET"), // on the second page
+        (TGA, "banner.tga", "PROTECTED"),
+        // The name does not matter.
+        (SCAN, "notes.txt", "PROTECTED"),
+        (SCAN, "message.eml", "PROTECTED"),
+        (TGA, "banner", "PROTECTED"),
     ] {
         let report = inspect(bytes, name);
         assert_eq!(
@@ -130,6 +147,27 @@ fn markings_in_scanned_pdfs_are_found() {
     }
     let fax = fax.finish().unwrap().finish();
 
+    let fax_dict = || {
+        dictionary! {
+            "Filter" => "CCITTFaxDecode", "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1,
+            "DecodeParms" => dictionary! { "K" => -1, "Columns" => i64::from(width), "Rows" => i64::from(height) },
+        }
+    };
+    // Most of the page is there, with the marking at the top, but the end is not.
+    let part = fax[..fax.len() * 9 / 10].to_vec();
+    let report = inspect(
+        &scanned_pdf(sized(width, height, fax_dict()), part),
+        "part.pdf",
+    );
+    assert_eq!(
+        report.highest_detected_marking.as_deref(),
+        Some("PROTECTED")
+    );
+    assert!(
+        report.hold_reasons.iter().any(|r| r.contains("cut short")),
+        "{report:?}"
+    );
+
     for (kind, dict, data) in [
         (
             "JPEG",
@@ -141,14 +179,7 @@ fn markings_in_scanned_pdfs_are_found() {
             dictionary! { "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1 },
             bits,
         ),
-        (
-            "fax",
-            dictionary! {
-                "Filter" => "CCITTFaxDecode", "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1,
-                "DecodeParms" => dictionary! { "K" => -1, "Columns" => i64::from(width), "Rows" => i64::from(height) },
-            },
-            fax,
-        ),
+        ("fax", fax_dict(), fax),
     ] {
         let report = inspect(&scanned_pdf(sized(width, height, dict), data), "scan.pdf");
         assert_eq!(
@@ -197,6 +228,20 @@ fn a_card_number_in_a_picture_is_found_and_never_released_as_redacted() {
     };
     assert!(has_card(CARD));
     assert!(!has_card(UNMARKED));
+    for name in ["receipt.txt", "receipt.xml"] {
+        let report = scan_bytes_dlp(CARD, "", name, &DlpPolicy::preset_strict());
+        assert!(!report.findings.is_empty(), "{name}");
+        let (report, output) = redact_bytes_dlp(CARD, "", name, &DlpPolicy::preset_redact());
+        assert!(report.blocked && output.is_none(), "{name}");
+
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(CARD).unwrap();
+        let zip = zip.finish().unwrap().into_inner();
+        let (report, output) = redact_bytes_dlp(&zip, "", "a.zip", &DlpPolicy::preset_redact());
+        assert!(report.blocked && output.is_none(), "{name} in a ZIP file");
+    }
     let (report, output) = redact_bytes_dlp(
         CARD,
         "image/png",
@@ -205,6 +250,58 @@ fn a_card_number_in_a_picture_is_found_and_never_released_as_redacted() {
     );
     assert!(report.blocked);
     assert!(output.is_none());
+}
+
+#[test]
+fn a_marking_on_a_later_frame_is_found() {
+    for (name, bytes) in ANIMATED {
+        let report = inspect(bytes, name);
+        assert_eq!(
+            report.highest_detected_marking.as_deref(),
+            Some("PROTECTED"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_picture_drawn_from_within_a_page_is_read() {
+    let mut page = b"q 595 0 0 842 0 0 cm BI /W 909 /H 1285 /BPC 8 /CS /G /F /DCT ID ".to_vec();
+    page.extend_from_slice(SCAN);
+    page.extend_from_slice(b" EI Q");
+    let empty = sized(
+        1,
+        1,
+        dictionary! { "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8 },
+    );
+    let report = inspect(
+        &pdf(Document::with_version("1.7"), empty, vec![255], &page),
+        "scan.pdf",
+    );
+    assert_eq!(
+        report.highest_detected_marking.as_deref(),
+        Some("PROTECTED"),
+        "{report:?}"
+    );
+}
+
+/// Two files can hold the same picture data and mean different things by it.
+#[test]
+fn what_was_read_in_one_pdf_is_not_reused_for_another() {
+    let with_side = |side: i64| {
+        let mut doc = Document::with_version("1.7");
+        let side = doc.add_object(Object::Integer(side));
+        let dict = dictionary! {
+            "Width" => side, "Height" => side,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+        };
+        inspect(&pdf(doc, dict, vec![0], b"/Im0 Do"), "a.pdf")
+    };
+    assert!(with_side(1).hold_reasons.is_empty());
+    assert!(
+        !with_side(100).hold_reasons.is_empty(),
+        "99.99% of it is missing"
+    );
 }
 
 /// A scan that could not be read is not the same as one with nothing in it.
@@ -224,8 +321,21 @@ fn a_picture_that_could_not_be_read_is_held() {
         "scan.pdf"
     ));
 
-    let mut slow = SIDEWAYS.to_vec();
-    slow.push(0); // so that it has not been read already
+    // Missing its last pixel, and a small file that unpacks to far more than its size allows.
+    let grey = || dictionary! { "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8 };
+    let pixels = |count: usize| scanned_pdf(sized(100, 100, grey()), vec![255; count]);
+    assert!(!is_held(&pixels(10_000), "whole.pdf"));
+    assert!(is_held(&pixels(9_999), "short.pdf"));
+    let mut bomb = Stream::new(sized(100, 100, grey()), vec![255; 4 << 20]);
+    bomb.compress().unwrap();
+    assert!(bomb.content.len() < 10_000);
+    assert!(is_held(&scanned_pdf(bomb.dict, bomb.content), "bomb.pdf"));
+
+    // It must not have been read already, or the answer is known.
+    let mut other = image::load_from_memory(SIDEWAYS).unwrap().into_luma8();
+    other.put_pixel(3, 3, image::Luma([7]));
+    let mut slow = Cursor::new(Vec::new());
+    other.write_to(&mut slow, image::ImageFormat::Png).unwrap();
     let _no_time = FileTimer::at_most(Duration::ZERO);
-    assert!(is_held(&slow, "slow.png"));
+    assert!(is_held(slow.get_ref(), "slow.png"));
 }

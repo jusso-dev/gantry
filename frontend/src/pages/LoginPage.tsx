@@ -17,11 +17,10 @@ function isMfaRequiredError(err: unknown): boolean {
   return false;
 }
 
-const SSO_ERRORS: Record<string, string> = {
-  no_account:
-    'Your organisation signed you in, but you do not have access to Gantry. Ask a Gantry administrator for help.',
-  failed: 'Single sign-on did not work. Try again, or ask a Gantry administrator to check the audit log.',
-};
+const SSO_FAILED =
+  'Single sign-on did not work. Try again, or ask a Gantry administrator to check the audit log.';
+const SSO_NO_ACCOUNT =
+  'Your organisation signed you in, but you do not have access to Gantry. Ask a Gantry administrator for help.';
 
 /** The reason a single sign-on attempt sent the person back here, which is then removed from the address. */
 function takeSsoError(): string | null {
@@ -31,7 +30,7 @@ function takeSsoError(): string | null {
   params.delete('sso_error');
   const rest = params.toString();
   window.history.replaceState(null, '', window.location.pathname + (rest ? `?${rest}` : ''));
-  return SSO_ERRORS[code] ?? SSO_ERRORS.failed;
+  return code === 'no_account' ? SSO_NO_ACCOUNT : SSO_FAILED;
 }
 
 export function LoginPage() {

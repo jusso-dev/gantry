@@ -161,18 +161,17 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      - name: Join the images under one tag
+      # It has no version tag until it has been signed and checked, so that a release that fails
+      # part of the way leaves nothing behind that people could pull by mistake.
+      - name: Join the images
         id: join
         env:
           TOKEN: ${{ github.token }}
-          PRERELEASE: ${{ needs.check.outputs.prerelease }}
         run: |
           set -euo pipefail
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          tags=(-t "$IMAGE:$VERSION")
-          if [ "$PRERELEASE" = false ]; then tags+=(-t "$IMAGE:latest"); fi
-          docker buildx imagetools create "${tags[@]}" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
-          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          docker buildx imagetools create -t "$IMAGE:$VERSION-unverified" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION-unverified" --format '{{json .Manifest}}' | jq -r .digest)"
           [[ "$digest" == sha256:* ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
@@ -184,6 +183,9 @@ jobs:
           output-file: dist/gantry-${{ needs.check.outputs.version }}.cdx.json
           upload-artifact: false
           upload-release-assets: false
+
+      - name: Check that the list includes the Rust packages
+        run: jq -e '[.components[].name] | index("axum") and index("tokio")' "dist/gantry-$VERSION.cdx.json"
 
       - name: Sign the image and its component list
         env:
@@ -212,7 +214,7 @@ jobs:
         with:
           subject-path: dist/gantry-*
 
-      - name: Verify what was just published
+      - name: Check the signatures
         env:
           REF: ${{ env.IMAGE }}@${{ steps.join.outputs.digest }}
           SIGNER: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
@@ -223,6 +225,21 @@ jobs:
           cd dist
           cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER" SHA256SUMS
           sha256sum -c SHA256SUMS
+
+      - name: Give the image its version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.join.outputs.digest }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tags=(-t "$IMAGE:$VERSION")
+          # Repeating an old release must not make it the latest again.
+          newest="$( (gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName'; echo "v$VERSION") | sort -V | tail -1)"
+          if [ "$PRERELEASE" = false ] && [ "$newest" = "v$VERSION" ]; then tags+=(-t "$IMAGE:latest"); fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE@$DIGEST"
+          published="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          [ "$published" = "$DIGEST" ] || { echo "::error::Published $published instead of $DIGEST"; exit 1; }
 
       - name: Create the release
         env:

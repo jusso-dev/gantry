@@ -4132,17 +4132,15 @@ impl Datastore {
         /// Saves writing to the database on every request.
         const RECORD_EVERY_SECS: i64 = 10;
 
-        let Some(session) = self.get_session(token)? else {
-            return Ok(None);
-        };
         if idle_secs <= 0 {
-            return Ok(Some(session));
+            return self.get_session(token);
         }
         let conn = self.conn()?;
         let token_hash = hash_api_key(token);
         let now = Utc::now();
-        // One statement, so that a request arriving at the same moment cannot revive the session.
-        let ended = conn.execute(
+        // End it before looking it up. The other way round, two requests at the same moment could
+        // both find it, and the one that did not delete it would be let in.
+        conn.execute(
             "DELETE FROM sessions
              WHERE token = ?1 AND COALESCE(last_active_at, created_at) <= ?2",
             params![
@@ -4150,9 +4148,6 @@ impl Datastore {
                 fmt_dt(now - ChronoDuration::seconds(idle_secs))
             ],
         )?;
-        if ended > 0 {
-            return Ok(None);
-        }
         if by_person {
             conn.execute(
                 "UPDATE sessions SET last_active_at = ?2
@@ -4164,7 +4159,8 @@ impl Datastore {
                 ],
             )?;
         }
-        Ok(Some(session))
+        drop(conn);
+        self.get_session(token)
     }
 
     pub fn delete_session(&self, token: &str) -> StoreResult<bool> {

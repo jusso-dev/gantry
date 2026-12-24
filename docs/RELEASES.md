@@ -9,7 +9,7 @@ docker pull ghcr.io/yumaitau/gantry:0.1.0
 | File | What it is |
 | :--- | :--- |
 | `gantry-<version>-linux-<arch>.tar.gz` | The program, the text recognition models, and the licences. Needs glibc 2.36 or later, as in Debian 12, Ubuntu 24.04, or RHEL 10. |
-| `gantry-<version>.cdx.json` | Every component in the image, in CycloneDX format |
+| `gantry-<version>.cdx.json` | The Debian and Rust packages in the image, in CycloneDX format. The console's JavaScript packages are in `frontend/package-lock.json`. |
 | `SHA256SUMS` and `SHA256SUMS.sigstore.json` | Checksums and their signature |
 
 The image has the text recognition models built in and turned on. For the archive, set `GANTRY_OCR_MODELS` to its `models/ocr` folder.

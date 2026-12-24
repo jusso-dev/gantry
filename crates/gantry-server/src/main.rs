@@ -246,10 +246,11 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         }
     }
 
-    if let Some(folder) = &cfg.ocr_models {
-        gantry_services::picture_text::enable(folder, Duration::from_secs(cfg.ocr_seconds))
+    if let Some(folder) = cfg.ocr_models.as_deref().filter(|f| !f.trim().is_empty()) {
+        let time_per_file = Duration::from_secs(cfg.ocr_seconds);
+        gantry_services::picture_text::enable(folder.as_ref(), time_per_file)
             .context("--ocr-models is set, but pictures cannot be read")?;
-        info!(folder = %folder.display(), "reading the text in pictures and scanned pages");
+        info!(folder, "reading the text in pictures and scanned pages");
     }
 
     let engine_cfg = EngineConfig {

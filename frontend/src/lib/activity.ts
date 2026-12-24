@@ -10,7 +10,8 @@ const INPUT_EVENTS = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchst
 const CAUSED_BY_INPUT_MS = 5_000;
 
 let lastInputAt = Date.now();
-let lastReportedAt = 0;
+/** The latest input that the server knows about. */
+let reportedInputAt = 0;
 
 function onInput() {
   lastInputAt = Date.now();
@@ -28,20 +29,27 @@ export function msSinceInput(): number {
   return Date.now() - lastInputAt;
 }
 
-/** Headers that say whether a person caused the request being sent now. */
-export function activityHeaders(): Record<string, string> {
-  if (msSinceInput() > CAUSED_BY_INPUT_MS) return { 'X-Gantry-Background': '1' };
-  lastReportedAt = Date.now();
-  return {};
-}
-
 /** Whether there has been input, such as typing in a form, that no request has told the server about. */
 export function hasUnreportedInput(): boolean {
-  return lastInputAt > lastReportedAt;
+  return lastInputAt > reportedInputAt;
 }
 
-/** Headers for a request whose only purpose is to report that input. */
-export function reportInputHeaders(): Record<string, string> {
-  lastReportedAt = Date.now();
-  return {};
+/**
+ * Describe a request that is about to be sent. `reportsInput` is for one whose only purpose is to
+ * say that there was input some seconds ago. Call `succeeded` once the server has accepted it.
+ */
+export function describeActivity(reportsInput = false): {
+  headers: Record<string, string>;
+  succeeded: () => void;
+} {
+  if (!reportsInput && msSinceInput() > CAUSED_BY_INPUT_MS) {
+    return { headers: { 'X-Gantry-Background': '1' }, succeeded: () => undefined };
+  }
+  const inputAt = lastInputAt;
+  return {
+    headers: {},
+    succeeded: () => {
+      reportedInputAt = Math.max(reportedInputAt, inputAt);
+    },
+  };
 }

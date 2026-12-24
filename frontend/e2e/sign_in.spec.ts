@@ -50,6 +50,9 @@ test.describe('Sign-in page', () => {
     await page.reload();
     await expect(page.getByRole('button', { name: 'Continue with Agency ID' })).toBeVisible();
     await expect(page.getByRole('alert')).toHaveCount(0);
+
+    await page.goto('/?sso_error=__proto__');
+    await expect(page.getByRole('alert')).toContainText('Single sign-on did not work');
   });
 });
 
@@ -86,6 +89,33 @@ test.describe('Idle sessions', () => {
     await page.getByRole('button', { name: /refresh/i }).first().click();
     expect((await request).headers()['x-gantry-background']).toBeUndefined();
   });
+});
+
+test('typing without sending anything keeps a session alive', async ({ page }) => {
+  await page.clock.install();
+  await signIn(page);
+  await page.goto('/account');
+  await expect(page.getByRole('heading', { name: /account/i }).first()).toBeVisible();
+  await page.clock.runFor(21_000);
+
+  const reports: (string | undefined)[] = [];
+  let failNext = true;
+  await page.route('**/api/v4/user/whoami/', (route) => {
+    reports.push(route.request().headers()['x-gantry-background']);
+    if (!failNext) return route.continue();
+    failNext = false;
+    return route.abort();
+  });
+  await page.keyboard.press('Shift');
+  // Long enough after the key press that an ordinary request would count as background.
+  await page.clock.runFor(21_000);
+  await expect.poll(() => reports).toEqual([undefined]);
+  // It failed, so it is sent again, and then no more.
+  await page.clock.runFor(20_000);
+  await expect.poll(() => reports).toEqual([undefined, undefined]);
+  await page.waitForLoadState('networkidle');
+  await page.clock.runFor(41_000);
+  expect(reports).toEqual([undefined, undefined]);
 });
 
 test('the console offers a working single sign-on form, and no SAML or directory settings', async ({

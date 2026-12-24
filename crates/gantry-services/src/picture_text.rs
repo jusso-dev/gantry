@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use image::{DynamicImage, GrayImage, ImageReader, Limits, Luma};
+use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
+use image::{AnimationDecoder, DynamicImage, GrayImage, ImageReader, ImageResult, Limits, Luma};
 use lopdf::{Dictionary, Document, Object};
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 use regex::Regex;
@@ -142,70 +143,168 @@ fn out_of_time() -> bool {
 
 const OUT_OF_TIME: &str = "it has more pictures than could be read in the time allowed";
 
-/// Read a picture file. Returns `None` if this is off, or if `bytes` is not a kind of picture that
-/// can be read.
-pub fn read_picture(bytes: &[u8]) -> Option<PictureText> {
-    let reader = READER.get()?;
-    let (format, _) = detect_picture_format(bytes, "")?;
-    let _timer = FileTimer::start();
-    Some(reader.cached(bytes, || {
-        if matches!(format, PictureFormat::Tiff) {
-            return reader.read_tiff(bytes);
-        }
-        match decode(bytes, format) {
-            Ok(picture) => reader.read(&picture),
-            Err(reason) => PictureText::unread(reason),
-        }
-    }))
+/// Whether `bytes` is a kind of picture that can be read, whatever its name says.
+pub fn is_picture(bytes: &[u8], name: &str) -> bool {
+    picture_format(bytes, name).is_some()
 }
 
-/// Read every picture in a PDF, which is all there is in a scanned one. Returns `None` if this is
-/// off or there are no pictures.
-pub fn read_pdf_pictures(doc: &Document) -> Option<PictureText> {
+fn picture_format(bytes: &[u8], name: &str) -> Option<PictureFormat> {
+    // Every other kind starts with something that gives it away.
+    let is_tga = bytes.ends_with(b"TRUEVISION-XFILE.\0")
+        || std::path::Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tga"));
+    let file_type = if is_tga { "image/tga" } else { "" };
+    detect_picture_format(bytes, file_type).map(|(format, _)| format)
+}
+
+/// Read a picture file. Returns `None` if this is off, or if `bytes` is not a kind of picture that
+/// can be read.
+pub fn read_picture(bytes: &[u8], name: &str) -> Option<PictureText> {
+    let reader = READER.get()?;
+    let format = picture_format(bytes, name)?;
+    let _timer = FileTimer::start();
+    let cursor = Cursor::new(bytes);
+    Some(match format {
+        PictureFormat::Tiff => reader.read_tiff(bytes),
+        PictureFormat::Gif => reader.read_animation(bytes, format, GifDecoder::new(cursor)),
+        PictureFormat::Png => match PngDecoder::with_limits(cursor, decode_limits()) {
+            Ok(png) if png.is_apng().unwrap_or(false) => {
+                reader.read_animation(bytes, format, png.apng())
+            }
+            _ => reader.read_still(bytes, format),
+        },
+        PictureFormat::WebP => match WebPDecoder::new(cursor) {
+            Ok(webp) if webp.has_animation() => reader.read_animation(bytes, format, Ok(webp)),
+            _ => reader.read_still(bytes, format),
+        },
+        _ => reader.read_still(bytes, format),
+    })
+}
+
+/// Read every picture in a PDF, which is all there is in a scanned one. `inline` holds those drawn
+/// from within a page. Returns `None` if this is off or there are no pictures.
+pub fn read_pdf_pictures(doc: &Document, inline: &InlinePictures) -> Option<PictureText> {
     let reader = READER.get()?;
     let _timer = FileTimer::start();
-    let mut all: Option<PictureText> = None;
-    for object in doc.objects.values() {
-        let Object::Stream(stream) = object else {
-            continue;
-        };
-        let is_picture = stream
-            .dict
-            .get(b"Subtype")
-            .and_then(Object::as_name)
-            .is_ok_and(|name| name == b"Image");
-        if !is_picture {
-            continue;
+    let objects = doc.objects.values().filter_map(|object| match object {
+        Object::Stream(stream)
+            if stream
+                .dict
+                .get_deref(b"Subtype", doc)
+                .and_then(Object::as_name)
+                .is_ok_and(|name| name == b"Image") =>
+        {
+            Some(stream)
         }
-        let found = reader.cached(&stream_key(stream), || match pdf_picture(doc, stream) {
-            Ok(Some(picture)) => reader.read(&picture),
-            Ok(None) => PictureText::default(),
-            Err(reason) => PictureText::unread(reason),
-        });
+        _ => None,
+    });
+    let mut all: Option<PictureText> = inline.unread.then(|| {
+        PictureText::unread("a picture drawn within a page of the PDF could not be opened")
+    });
+    for stream in objects.chain(&inline.pictures) {
+        let found = if out_of_time() {
+            PictureText::unread(OUT_OF_TIME)
+        } else {
+            match pdf_picture(doc, stream) {
+                Ok(Some((picture, unread))) => {
+                    let mut found = reader.read(&picture);
+                    found.unread = found.unread.or(unread);
+                    found
+                }
+                Ok(None) => PictureText::default(),
+                Err(reason) => PictureText::unread(reason),
+            }
+        };
         all.get_or_insert_with(PictureText::default).add(found);
     }
     all
 }
 
-/// The same bytes can be a different picture under a different description.
-fn stream_key(stream: &lopdf::Stream) -> Vec<u8> {
-    let mut key = format!("{:?}", stream.dict).into_bytes();
-    key.extend_from_slice(&stream.content);
-    key
+fn decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits
 }
 
 impl Reader {
-    fn cached(&self, key: &[u8], read: impl FnOnce() -> PictureText) -> PictureText {
-        let key: [u8; 32] = Sha256::digest(key).into();
+    fn read_still(&self, bytes: &[u8], format: PictureFormat) -> PictureText {
+        match decode(bytes, format) {
+            Ok(picture) => self.read(&picture),
+            Err(reason) => PictureText::unread(reason),
+        }
+    }
+
+    /// Read every frame. The one shown when animation is off need not be among them.
+    fn read_animation<'a>(
+        &self,
+        bytes: &[u8],
+        format: PictureFormat,
+        decoder: ImageResult<impl AnimationDecoder<'a> + 'a>,
+    ) -> PictureText {
+        let mut all = self.read_still(bytes, format);
+        // That also checks its size, which the decoders below do not.
+        if all.unread.is_some() {
+            return all;
+        }
+        let frames = match decoder {
+            Ok(decoder) => decoder.into_frames(),
+            Err(e) => {
+                all.add(PictureText::unread(format!(
+                    "an animated picture could not be opened: {e}"
+                )));
+                return all;
+            }
+        };
+        for frame in frames {
+            if out_of_time() {
+                all.add(PictureText::unread(OUT_OF_TIME));
+                break;
+            }
+            match frame {
+                Ok(frame) => all.add(self.read(&to_grey(frame.into_buffer().into()))),
+                Err(e) => {
+                    all.add(PictureText::unread(format!(
+                        "an animated picture could not be read to the end: {e}"
+                    )));
+                    break;
+                }
+            }
+        }
+        all
+    }
+
+    fn read_tiff(&self, bytes: &[u8]) -> PictureText {
+        let mut all = PictureText::default();
+        let (starts, complete) = tiff_pages(bytes);
+        if !complete {
+            all.unread = Some("its pages could not all be found".to_string());
+        }
+        // The decoder only reads the first page, so point the header at each in turn.
+        let mut file = bytes.to_vec();
+        for start in starts {
+            if out_of_time() {
+                all.add(PictureText::unread(OUT_OF_TIME));
+                break;
+            }
+            file[4..8].copy_from_slice(&start);
+            all.add(self.read_still(&file, PictureFormat::Tiff));
+        }
+        all
+    }
+
+    /// Read a picture, or repeat the result if the same pixels were read recently.
+    fn read(&self, picture: &GrayImage) -> PictureText {
+        let mut key = Sha256::new();
+        key.update(picture.width().to_le_bytes());
+        key.update(picture.as_raw());
+        let key: [u8; 32] = key.finalize().into();
         let recent = || self.recent.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(found) = recent().results.get(&key).cloned() {
             return (*found).clone();
         }
-        if out_of_time() {
-            return PictureText::unread(OUT_OF_TIME);
-        }
-        let found = read();
-        // A picture that ran out of time may be read in full when it is not behind others.
+        let found = self.read_any_way_up(picture);
+        // One that ran out of time may be read in full when it is not behind others.
         if found.unread.as_deref() != Some(OUT_OF_TIME) {
             let mut recent = recent();
             if recent
@@ -224,27 +323,8 @@ impl Reader {
         found
     }
 
-    fn read_tiff(&self, bytes: &[u8]) -> PictureText {
-        let mut all = PictureText::default();
-        let (pages, complete) = tiff_pages(bytes);
-        if !complete {
-            all.unread = Some("its pages could not all be found".to_string());
-        }
-        for page in pages {
-            if out_of_time() {
-                all.add(PictureText::unread(OUT_OF_TIME));
-                break;
-            }
-            all.add(match decode(&page, PictureFormat::Tiff) {
-                Ok(picture) => self.read(&picture),
-                Err(reason) => PictureText::unread(reason),
-            });
-        }
-        all
-    }
-
     /// Read a picture, turning it if it does not make sense the way up it is.
-    fn read(&self, picture: &GrayImage) -> PictureText {
+    fn read_any_way_up(&self, picture: &GrayImage) -> PictureText {
         let (width, height) = picture.dimensions();
         if width.max(height) < MIN_WIDTH || width.min(height) < MIN_HEIGHT {
             return PictureText::default();
@@ -378,9 +458,7 @@ fn with_likely_markings(mut text: String) -> String {
 /// Decode a picture to shades of grey, with anything see-through placed on a contrasting colour.
 fn decode(bytes: &[u8], format: PictureFormat) -> Result<GrayImage, String> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format.image_crate_format());
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
+    reader.limits(decode_limits());
     let picture = reader
         .decode()
         .map_err(|e| format!("a picture could not be opened: {e}"))?;
@@ -408,9 +486,8 @@ fn to_grey(picture: DynamicImage) -> GrayImage {
     })
 }
 
-/// Split a TIFF into files that each start at one of its pages, because the decoder only reads the
-/// first. Also returns whether the last page was reached.
-fn tiff_pages(bytes: &[u8]) -> (Vec<Vec<u8>>, bool) {
+/// Where each page of a TIFF starts, as its header would give it, and whether the last was found.
+fn tiff_pages(bytes: &[u8]) -> (Vec<[u8; 4]>, bool) {
     let big_endian = bytes.starts_with(b"MM");
     let u16_at = |at: usize| {
         let raw = bytes.get(at..at + 2)?.try_into().ok()?;
@@ -420,135 +497,132 @@ fn tiff_pages(bytes: &[u8]) -> (Vec<Vec<u8>>, bool) {
             u16::from_le_bytes(raw)
         })
     };
-    let u32_at = |at: usize| {
-        let raw = bytes.get(at..at + 4)?.try_into().ok()?;
-        Some(if big_endian {
-            u32::from_be_bytes(raw)
-        } else {
-            u32::from_le_bytes(raw)
-        })
-    };
-    let mut starts: Vec<u32> = Vec::new();
-    let mut next = u32_at(4);
-    while let Some(start) = next.filter(|start| *start != 0) {
+    let start_at = |at: usize| -> Option<[u8; 4]> { bytes.get(at..at + 4)?.try_into().ok() };
+    let mut starts: Vec<[u8; 4]> = Vec::new();
+    let mut next = start_at(4);
+    while let Some(start) = next.filter(|start| *start != [0; 4]) {
         if starts.len() >= MAX_TIFF_PAGES || starts.contains(&start) {
-            next = None;
-            break;
+            return (starts, false);
         }
         starts.push(start);
-        let at = start as usize;
-        next = u16_at(at).and_then(|entries| u32_at(at + 2 + usize::from(entries) * 12));
+        let at = if big_endian {
+            u32::from_be_bytes(start)
+        } else {
+            u32::from_le_bytes(start)
+        } as usize;
+        next = u16_at(at).and_then(|entries| start_at(at + 2 + usize::from(entries) * 12));
     }
-    let pages = starts
-        .into_iter()
-        .map(|start| {
-            let mut page = bytes.to_vec();
-            page[4..8].copy_from_slice(&if big_endian {
-                start.to_be_bytes()
-            } else {
-                start.to_le_bytes()
-            });
-            page
-        })
-        .collect();
-    (pages, next == Some(0))
+    (starts, next.is_some())
 }
 
-/// Decode a picture in a PDF. Returns `None` if it is too small to hold any writing.
-fn pdf_picture(doc: &Document, stream: &lopdf::Stream) -> Result<Option<GrayImage>, String> {
+/// Pictures that a PDF draws from within a page, rather than keeping as objects of their own.
+#[derive(Debug, Default)]
+pub struct InlinePictures {
+    pub pictures: Vec<lopdf::Stream>,
+    /// Whether there was one that could not be separated from the page.
+    pub unread: bool,
+}
+
+/// Look up a setting of a picture, which has a short name when it is drawn from within a page.
+fn setting<'a>(
+    doc: &'a Document,
+    dict: &'a Dictionary,
+    name: &[u8],
+    short: &[u8],
+) -> Option<&'a Object> {
+    [name, short]
+        .into_iter()
+        .find_map(|key| dict.get_deref(key, doc).ok())
+}
+
+/// Decode a picture in a PDF. Also returns why, if part of it is missing. Returns `None` if it is too
+/// small to hold any writing.
+fn pdf_picture(
+    doc: &Document,
+    stream: &lopdf::Stream,
+) -> Result<Option<(GrayImage, Option<String>)>, String> {
     let dict = &stream.dict;
-    let number = |dict: &Dictionary, long: &[u8], short: &[u8]| {
-        pdf_value(doc, dict, long)
-            .or_else(|| pdf_value(doc, dict, short))
-            .and_then(|value| value.as_i64().ok())
-    };
-    let side = |long, short| {
-        number(dict, long, short)
-            .and_then(|n| u32::try_from(n).ok())
+    let side = |name, short| {
+        setting(doc, dict, name, short)
+            .and_then(|n| u32::try_from(n.as_i64().ok()?).ok())
             .ok_or("a picture in the PDF does not give its size")
     };
     let (width, height) = (side(b"Width", b"W")?, side(b"Height", b"H")?);
     if width.max(height) < MIN_WIDTH || width.min(height) < MIN_HEIGHT {
         return Ok(None);
     }
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_PIXELS {
         return Err("a picture in the PDF is too large to read".to_string());
     }
 
-    let mut filters: Vec<Vec<u8>> = match pdf_value(doc, dict, b"Filter") {
-        Some(Object::Name(name)) => vec![name.clone()],
-        Some(Object::Array(names)) => names
-            .iter()
-            .filter_map(|name| name.as_name().ok().map(<[u8]>::to_vec))
-            .collect(),
-        _ => Vec::new(),
+    let list = |value: Option<&Object>| -> Vec<Object> {
+        let resolved = |value: &Object| match value {
+            Object::Reference(id) => doc.get_object(*id).cloned().unwrap_or(Object::Null),
+            other => other.clone(),
+        };
+        match value {
+            Some(Object::Array(items)) => items.iter().map(resolved).collect(),
+            Some(one) => vec![one.clone()],
+            None => Vec::new(),
+        }
+    };
+    let mut filters = list(setting(doc, dict, b"Filter", b"F"));
+    let mut params = list(setting(doc, dict, b"DecodeParms", b"DP"));
+    params.resize(filters.len(), Object::Null);
+    let is_picture_format = |filter: &Object| {
+        matches!(
+            filter.as_name(),
+            Ok(b"DCTDecode" | b"DCT" | b"CCITTFaxDecode" | b"CCF" | b"JBIG2Decode" | b"JPXDecode")
+        )
     };
     let codec = filters
-        .last()
-        .filter(|f| {
-            matches!(
-                f.as_slice(),
-                b"DCTDecode" | b"DCT" | b"CCITTFaxDecode" | b"CCF" | b"JBIG2Decode" | b"JPXDecode"
-            )
-        })
-        .cloned();
-    let params = match pdf_value(doc, dict, b"DecodeParms").or_else(|| pdf_value(doc, dict, b"DP"))
-    {
-        Some(Object::Array(all)) => all.last().and_then(|last| match last {
-            Object::Reference(id) => doc.get_dictionary(*id).ok(),
-            other => other.as_dict().ok(),
-        }),
-        Some(other) => other.as_dict().ok(),
-        None => None,
-    };
-    let data = if codec.is_some() {
-        filters.pop();
-        if filters.is_empty() {
-            stream.content.clone()
-        } else {
-            let mut inner = Dictionary::new();
-            let names = filters.into_iter().map(Object::Name).collect();
-            inner.set("Filter", Object::Array(names));
-            lopdf::Stream::new(inner, stream.content.clone())
-                .decompressed_content()
-                .map_err(|e| format!("a picture in the PDF could not be unpacked: {e}"))?
-        }
-    } else if filters.is_empty() {
-        stream.content.clone()
+        .pop_if(|filter| is_picture_format(filter))
+        .and_then(|filter| filter.as_name().ok().map(<[u8]>::to_vec));
+    let codec_params = codec.as_ref().and_then(|_| params.pop());
+
+    let data = if filters.is_empty() {
+        std::borrow::Cow::Borrowed(stream.content.as_slice())
     } else {
-        stream
-            .decompressed_content()
-            .map_err(|e| format!("a picture in the PDF could not be unpacked: {e}"))?
+        // Room for four colours of two bytes each. Anything longer is not this picture.
+        let longest = usize::try_from(pixels.saturating_mul(8).max(1 << 20)).unwrap_or(usize::MAX);
+        let mut packed = Dictionary::new();
+        packed.set("Filter", Object::Array(filters));
+        packed.set("DecodeParms", Object::Array(params));
+        std::borrow::Cow::Owned(
+            lopdf::Stream::new(packed, stream.content.clone())
+                .decompressed_content_with_limit(longest)
+                .map_err(|e| format!("a picture in the PDF could not be unpacked: {e}"))?,
+        )
     };
 
-    let picture =
-        match codec.as_deref() {
-            Some(b"DCTDecode" | b"DCT") => decode(&data, PictureFormat::Jpeg)?,
-            Some(b"CCITTFaxDecode" | b"CCF") => {
-                let k = params.and_then(|p| number(p, b"K", b"K")).unwrap_or(0);
-                let columns = params
-                    .and_then(|p| number(p, b"Columns", b"Columns"))
-                    .unwrap_or(1728);
-                fax_picture(&data, k, columns, height)?
-            }
-            Some(_) => return Err(
+    Ok(Some(match codec.as_deref() {
+        Some(b"DCTDecode" | b"DCT") => (decode(&data, PictureFormat::Jpeg)?, None),
+        Some(b"CCITTFaxDecode" | b"CCF") => {
+            let number = |key: &[u8]| {
+                let params = codec_params.as_ref()?.as_dict().ok()?;
+                params.get_deref(key, doc).ok()?.as_i64().ok()
+            };
+            let k = number(b"K").unwrap_or(0);
+            fax_picture(&data, k, number(b"Columns").unwrap_or(1728), height)?
+        }
+        Some(_) => {
+            return Err(
                 "a scan in the PDF uses a format that Gantry does not open (JBIG2 or JPEG 2000)"
                     .to_string(),
-            ),
-            None => raw_pdf_picture(doc, dict, &data, width, height)?,
-        };
-    Ok(Some(picture))
+            )
+        }
+        None => (raw_pdf_picture(doc, dict, &data, width, height)?, None),
+    }))
 }
 
-/// Look up `key`, following a reference to another object.
-fn pdf_value<'a>(doc: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
-    match dict.get(key).ok()? {
-        Object::Reference(id) => doc.get_object(*id).ok(),
-        value => Some(value),
-    }
-}
-
-fn fax_picture(data: &[u8], k: i64, columns: i64, height: u32) -> Result<GrayImage, String> {
+/// Also returns why, if the end of the page is missing.
+fn fax_picture(
+    data: &[u8],
+    k: i64,
+    columns: i64,
+    height: u32,
+) -> Result<(GrayImage, Option<String>), String> {
     let width = u16::try_from(columns)
         .ok()
         .filter(|width| *width > 0)
@@ -563,21 +637,24 @@ fn fax_picture(data: &[u8], k: i64, columns: i64, height: u32) -> Result<GrayIma
             }));
         }
     };
-    if k < 0 {
+    let ended_properly = if k < 0 {
         let lines = u16::try_from(height).ok();
-        // It returns nothing for a damaged end, but the lines before that are good.
-        let _ = fax::decoder::decode_g4(data.iter().copied(), width, lines, &mut add_line);
+        fax::decoder::decode_g4(data.iter().copied(), width, lines, &mut add_line)
     } else {
-        let _ = fax::decoder::decode_g3(data.iter().copied(), &mut add_line);
+        fax::decoder::decode_g3(data.iter().copied(), &mut add_line)
     }
+    .is_some();
     let lines = pixels.len() / usize::from(width);
-    // Allow for a few lines lost at the end of a page.
-    if lines == 0 || lines * 20 < height as usize * 19 {
-        return Err("a fax page in the PDF could not be read to the end".to_string());
+    if lines == 0 {
+        return Err("a fax page in the PDF could not be read".to_string());
     }
     pixels.truncate(lines * usize::from(width));
-    GrayImage::from_raw(u32::from(width), lines as u32, pixels)
-        .ok_or_else(|| "a fax page in the PDF could not be read".to_string())
+    let picture = GrayImage::from_raw(u32::from(width), lines as u32, pixels)
+        .ok_or("a fax page in the PDF could not be read")?;
+    // Senders may stop early when the rest of a page is blank, but they say so.
+    let is_cut_short = !ended_properly && lines < height as usize;
+    let unread = is_cut_short.then(|| "a fax page in the PDF is cut short".to_string());
+    Ok((picture, unread))
 }
 
 /// Pictures that are stored as plain pixels, in the colour spaces that scanners and Office use.
@@ -588,28 +665,23 @@ fn raw_pdf_picture(
     width: u32,
     height: u32,
 ) -> Result<GrayImage, String> {
-    let is_mask = pdf_value(doc, dict, b"ImageMask")
-        .or_else(|| pdf_value(doc, dict, b"IM"))
-        .is_some_and(|v| matches!(v, Object::Boolean(true)));
+    let is_mask = matches!(
+        setting(doc, dict, b"ImageMask", b"IM"),
+        Some(Object::Boolean(true))
+    );
     let bits = if is_mask {
         1
     } else {
-        pdf_value(doc, dict, b"BitsPerComponent")
-            .or_else(|| pdf_value(doc, dict, b"BPC"))
+        setting(doc, dict, b"BitsPerComponent", b"BPC")
             .and_then(|v| v.as_i64().ok())
             .unwrap_or(8)
     };
-    let space = pdf_value(doc, dict, b"ColorSpace").or_else(|| pdf_value(doc, dict, b"CS"));
-    let palette = space.and_then(|space| indexed_shades(doc, space));
-    let channels = if is_mask || palette.is_some() {
-        1
-    } else {
-        space
-            .and_then(|space| channels_of(doc, space, 0))
-            .unwrap_or(1)
+    let space = setting(doc, dict, b"ColorSpace", b"CS");
+    let palette = match space {
+        Some(space) if !is_mask => indexed_shades(doc, space)?,
+        _ => None,
     };
-    let inverted = pdf_value(doc, dict, b"Decode")
-        .or_else(|| pdf_value(doc, dict, b"D"))
+    let inverted = setting(doc, dict, b"Decode", b"D")
         .and_then(|v| v.as_array().ok())
         .and_then(|range| range.first())
         .and_then(|first| first.as_float().ok())
@@ -620,8 +692,16 @@ fn raw_pdf_picture(
     }
     let bits = bits as usize;
     let (columns, rows) = (width as usize, height as usize);
+    let channels = if is_mask || palette.is_some() {
+        1
+    } else {
+        // A page can give a colour space a name of its own, so go by how much data there is.
+        space
+            .and_then(|space| channels_of(doc, space, 0))
+            .unwrap_or_else(|| (data.len() / (columns * bits).div_ceil(8) / rows).clamp(1, 4))
+    };
     let row_bytes = (columns * channels * bits).div_ceil(8);
-    if data.len() < row_bytes * rows.saturating_sub(1) + 1 {
+    if data.len() < row_bytes * rows {
         return Err("a picture in the PDF is cut short".to_string());
     }
     let sample = |row: usize, index: usize| -> u32 {
@@ -670,7 +750,8 @@ fn channels_of(doc: &Document, space: &Object, depth: usize) -> Option<usize> {
         Object::Name(name) => match name.as_slice() {
             b"DeviceRGB" | b"RGB" | b"CalRGB" | b"Lab" => Some(3),
             b"DeviceCMYK" | b"CMYK" => Some(4),
-            _ => Some(1),
+            b"DeviceGray" | b"G" | b"CalGray" | b"Separation" | b"Indexed" | b"I" => Some(1),
+            _ => None,
         },
         Object::Array(parts) if depth < 4 => match parts.first()?.as_name().ok()? {
             b"ICCBased" => {
@@ -689,24 +770,34 @@ fn channels_of(doc: &Document, space: &Object, depth: usize) -> Option<usize> {
 }
 
 /// The brightness of each colour in a palette, if `space` is one.
-fn indexed_shades(doc: &Document, space: &Object) -> Option<Vec<u8>> {
-    let parts = space.as_array().ok()?;
-    if !matches!(parts.first()?.as_name().ok()?, b"Indexed" | b"I") {
-        return None;
+fn indexed_shades(doc: &Document, space: &Object) -> Result<Option<Vec<u8>>, String> {
+    /// 256 colours of up to 32 parts each.
+    const MAX_PALETTE_BYTES: usize = 256 * 32;
+    let resolved = |value: Option<&Object>| match value {
+        Some(Object::Reference(id)) => doc.get_object(*id).ok().cloned(),
+        other => other.cloned(),
+    };
+    let Ok(parts) = space.as_array() else {
+        return Ok(None);
+    };
+    if !matches!(
+        parts.first().map(Object::as_name),
+        Some(Ok(b"Indexed" | b"I"))
+    ) {
+        return Ok(None);
     }
-    let channels = channels_of(doc, parts.get(1)?, 0)?;
-    let table = match parts.get(3)? {
-        Object::Reference(id) => doc.get_object(*id).ok()?,
-        other => other,
+    let channels = parts.get(1).and_then(|base| channels_of(doc, base, 0));
+    let table = match resolved(parts.get(3)) {
+        Some(Object::String(bytes, _)) => Some(bytes),
+        Some(Object::Stream(stream)) => stream
+            .decompressed_content_with_limit(MAX_PALETTE_BYTES)
+            .ok(),
+        _ => None,
     };
-    let table = match table {
-        Object::String(bytes, _) => bytes.clone(),
-        Object::Stream(stream) => stream
-            .decompressed_content()
-            .unwrap_or_else(|_| stream.content.clone()),
-        _ => return None,
+    let (Some(channels), Some(table)) = (channels, table) else {
+        return Err("the colours of a picture in the PDF could not be read".to_string());
     };
-    Some(
+    Ok(Some(
         table
             .chunks_exact(channels.max(1))
             .map(|c| match *c {
@@ -718,5 +809,5 @@ fn indexed_shades(doc: &Document, space: &Object) -> Option<Vec<u8>> {
                 _ => 128,
             })
             .collect(),
-    )
+    ))
 }

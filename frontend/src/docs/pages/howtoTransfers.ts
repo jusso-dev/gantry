@@ -375,7 +375,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Try it',
-            body: 'Sign out and click Continue with your provider on the sign-in page. If it fails, the reason is in the audit log under `auth.oidc.callback`.',
+            body: 'Sign out and click Continue with your provider on the sign-in page. If it fails, the reason is in the audit log, under `auth.oidc.authorize` if the provider’s page never opened and `auth.oidc.callback` if it did.',
           },
         ],
       },
@@ -1246,7 +1246,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Try it',
-            body: 'Sign out and click Continue with your provider on the sign-in page. If it fails, the reason is in the audit log under `auth.oidc.callback`.',
+            body: 'Sign out and click Continue with your provider on the sign-in page. If it fails, the reason is in the audit log, under `auth.oidc.authorize` if the provider’s page never opened and `auth.oidc.callback` if it did.',
           },
         ],
       },

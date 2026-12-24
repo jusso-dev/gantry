@@ -56,11 +56,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (status !== 'authenticated') return;
 
+    // A check can finish after somebody has signed out and in again, when it no longer applies.
+    let current = true;
     const checkSession = async () => {
       try {
         await authApi.whoami();
       } catch (err) {
-        if (!(err instanceof ApiError) || err.statusCode !== 401) return;
+        if (!current || !(err instanceof ApiError) || err.statusCode !== 401) return;
         const wasIdle = idleSecs > 0 && msSinceInput() >= (idleSecs - 60) * 1000;
         setSignedOutNotice(
           wasIdle
@@ -94,6 +96,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }, 20_000);
     return () => {
+      current = false;
       stopTracking();
       window.removeEventListener(SIGN_IN_NEEDED_EVENT, onSignInNeeded);
       window.clearInterval(timer);

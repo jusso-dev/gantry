@@ -432,35 +432,32 @@ fn inspect(
     report
 }
 
-/// Words in capitals in which one or two digits stand in for letters, such as `PR0TECTED` and
-/// `5ECRET`, with the letters put back. Returns `None` if there are none.
+/// `text` with the letters put back in words in capitals where one or two digits stand in for them,
+/// such as `PR0TECTED` and `TOP 5ECRET`. Returns `None` if there are none.
 fn digits_read_as_letters(text: &str) -> Option<String> {
     static WORD: OnceLock<Regex> = OnceLock::new();
     let word = WORD.get_or_init(|| {
         Regex::new(r"\b(?:[A-Z]+[013578]|[013578][A-Z])[A-Z013578]*\b").expect("word regex")
     });
-    let words: Vec<String> = word
-        .find_iter(text)
-        .map(|found| found.as_str())
-        .filter(|w| {
-            let digits = w.bytes().filter(u8::is_ascii_digit).count();
-            w.len() >= 5 && digits <= 2
-        })
-        .map(|w| {
-            w.chars()
-                .map(|c| match c {
-                    '0' => 'O',
-                    '1' => 'I',
-                    '3' => 'E',
-                    '5' => 'S',
-                    '7' => 'T',
-                    '8' => 'B',
-                    other => other,
-                })
-                .collect()
-        })
-        .collect();
-    (!words.is_empty()).then(|| words.join("\n"))
+    let mut changed = false;
+    let spelled = word.replace_all(text, |found: &regex::Captures<'_>| {
+        let word = &found[0];
+        if word.len() < 5 || word.bytes().filter(u8::is_ascii_digit).count() > 2 {
+            return word.to_string();
+        }
+        changed = true;
+        let letter = |c| match c {
+            '0' => 'O',
+            '1' => 'I',
+            '3' => 'E',
+            '5' => 'S',
+            '7' => 'T',
+            '8' => 'B',
+            other => other,
+        };
+        word.chars().map(letter).collect()
+    });
+    changed.then(|| spelled.into_owned())
 }
 
 /// Inspect a file or folder name. Underscores usually stand in for spaces in names, but the
@@ -528,6 +525,12 @@ fn extract_any_file(
     unpack_budget: &mut usize,
 ) {
     let lower_name = filename.to_ascii_lowercase();
+    // This goes by the content first, because a picture can be given any name.
+    let picture = picture_text::read_picture(bytes, filename);
+    let is_picture = picture.is_some();
+    if let Some(picture) = picture {
+        push_picture_text(&format!("picture:{filename}"), picture, segments, warnings);
+    }
     // The rest of an RTF document is read as text below.
     match rtf_objects(bytes) {
         Some(Ok(files)) => {
@@ -651,7 +654,7 @@ fn extract_any_file(
                 unpack_budget,
             );
         }
-    } else if lower_name.ends_with(".eml") || looks_like_eml(bytes) {
+    } else if !is_picture && (lower_name.ends_with(".eml") || looks_like_eml(bytes)) {
         if depth == 0 {
             *format_out = "eml".to_string();
         }
@@ -666,13 +669,7 @@ fn extract_any_file(
         );
     } else {
         if depth == 0 {
-            *format_out = "text".to_string();
-        }
-        if let Some(picture) = picture_text::read_picture(bytes) {
-            if depth == 0 {
-                *format_out = "picture".to_string();
-            }
-            push_picture_text(&format!("picture:{filename}"), picture, segments, warnings);
+            *format_out = if is_picture { "picture" } else { "text" }.to_string();
         }
         if bytes.len() > MAX_PLAIN_TEXT_BYTES {
             warnings.push(format!(
@@ -1068,7 +1065,7 @@ fn extract_pdf_segments(
                     .to_string(),
             );
         }
-        if let Some(pictures) = picture_text::read_pdf_pictures(&doc) {
+        if let Some(pictures) = picture_text::read_pdf_pictures(&doc, &shown.inline_pictures) {
             push_picture_text("pdf:picture", pictures, segments, warnings);
         }
         // Anything left in a damaged object, which other readers may be able to repair.
@@ -1324,7 +1321,7 @@ fn extract_zip_or_office_container(
                         text: wide_runs(&buf),
                     });
                 }
-                if let Some(picture) = picture_text::read_picture(&buf) {
+                if let Some(picture) = picture_text::read_picture(&buf, &name) {
                     push_picture_text(&format!("picture:{name}"), picture, segments, warnings);
                 } else if !is_picture_or_sound(&buf) {
                     extract_inner_file(
@@ -1343,6 +1340,9 @@ fn extract_zip_or_office_container(
             let mut buf = Vec::new();
             let _ = (&mut entry).take(remaining as u64).read_to_end(&mut buf);
             total_read += buf.len();
+            if let Some(picture) = picture_text::read_picture(&buf, &name) {
+                push_picture_text(&format!("picture:{name}"), picture, segments, warnings);
+            }
             let xml = String::from_utf8_lossy(&buf);
 
             if lower == "docprops/custom.xml" {
@@ -1982,6 +1982,7 @@ mod tests {
         ] {
             assert_eq!(detected(text).as_deref(), Some("PROTECTED"), "{text}");
         }
+        assert_eq!(detected("TOP S3CRET").as_deref(), Some("TOP SECRET"));
         // Part numbers, other languages, and ordinary words.
         for text in [
             "Order 5ECRETS1 and B0X17",

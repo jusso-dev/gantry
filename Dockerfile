@@ -20,6 +20,9 @@ FROM rust:bookworm AS rust-builder
 
 ARG CARGO_FEATURES=""
 
+# Records the packages used inside the program, so that scanners can see them.
+RUN cargo install cargo-auditable --version 0.7.8 --locked
+
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock* ./
@@ -27,9 +30,9 @@ COPY crates/ ./crates/
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
 RUN if [ -n "$CARGO_FEATURES" ]; then \
-        cargo build --locked --release -p gantry-server --features "$CARGO_FEATURES" --bin gantry; \
+        cargo auditable build --locked --release -p gantry-server --features "$CARGO_FEATURES" --bin gantry; \
     else \
-        cargo build --locked --release -p gantry-server --bin gantry; \
+        cargo auditable build --locked --release -p gantry-server --bin gantry; \
     fi \
     && strip /app/target/release/gantry \
     && mkdir -p /gantry-data/filestore /gantry-data/connectors \

@@ -252,7 +252,7 @@ Configure single sign-on (Entra ID / Azure AD, Okta, Keycloak, Authentik, PingFe
    - **Role Mappings**: map IdP group names/IDs to Gantry roles (e.g. `SG-Gantry-Approvers` → `approver`, `SG-Gantry-Auditors` → `auditor`, `SG-Gantry-Admins` → `admin`). Only a mapped role of `admin` or `administrator` grants administrator rights; `administration` does not.
    - **Clearance Mappings**: map IdP groups to max classification (e.g. `SG-Clearance-NV1` → `SECRET`)
    - **Create an account when someone first signs in**: tick this unless everyone already has an account from this provider. While it is off, nobody new can sign in.
-4. Save, sign out, and use the **Continue with …** button on the sign-in page. If it fails, the reason is in **Status → Security Audit Log** under `auth.oidc.callback`.
+4. Save, sign out, and use the **Continue with …** button on the sign-in page. If it fails, the reason is in **Status → Security Audit Log** under `auth.oidc.authorize` if the provider's page never opened, and `auth.oidc.callback` if it did.
 
 ### 5. Active Directory
 

@@ -38,7 +38,7 @@ import type {
   Workflow,
 } from './types';
 
-import { activityHeaders, reportInputHeaders } from '../lib/activity';
+import { describeActivity } from '../lib/activity';
 
 /** Fired when the server says a request needs a sign-in, so the app can check whether the session ended. */
 export const SIGN_IN_NEEDED_EVENT = 'gantry:sign-in-needed';
@@ -60,6 +60,8 @@ export interface RequestOptions {
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  /** Set on a request that only tells the server somebody is at the screen. */
+  reportsInput?: boolean;
 }
 
 function getXsrfToken(): string {
@@ -82,8 +84,9 @@ export function buildQuery(params: Record<string, string | number | boolean | un
 export async function apiRequest<T>(url: string, opts: RequestOptions = {}): Promise<T> {
   const { method = 'GET', body, headers: extraHeaders, signal } = opts;
 
+  const activity = describeActivity(opts.reportsInput);
   const headers: Record<string, string> = {
-    ...activityHeaders(),
+    ...activity.headers,
     ...(extraHeaders ?? {}),
   };
 
@@ -118,6 +121,7 @@ export async function apiRequest<T>(url: string, opts: RequestOptions = {}): Pro
     throw new ApiError(0, err instanceof Error ? err.message : 'Network error — unable to reach Gantry server');
   }
 
+  if (res.ok) activity.succeeded();
   if (res.status === 401 && !url.includes('/auth/login')) {
     window.dispatchEvent(new Event(SIGN_IN_NEEDED_EVENT));
   }
@@ -173,7 +177,7 @@ export const authApi = {
   logout: () => apiRequest<unknown>('/api/v4/auth/logout/', { method: 'POST' }),
   /** Tell the server that somebody is at the screen, though nothing they did sent a request. */
   reportInput: () =>
-    apiRequest<WhoAmIResponse>('/api/v4/user/whoami/', { headers: reportInputHeaders() }),
+    apiRequest<WhoAmIResponse>('/api/v4/user/whoami/', { reportsInput: true }),
   ssoProviders: async () => {
     const res = await apiRequest<{ items: SsoProviderSummary[] }>('/api/v4/auth/sso/providers');
     return res.items ?? [];

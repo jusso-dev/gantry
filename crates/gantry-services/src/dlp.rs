@@ -2146,7 +2146,9 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
                     });
                 }
 
-                if let Some(pictures) = picture_text::read_pdf_pictures(&doc) {
+                if let Some(pictures) =
+                    picture_text::read_pdf_pictures(&doc, &shown.inline_pictures)
+                {
                     joined.push('\n');
                     joined.push_str(&pictures.text);
                     if let Some(unread) = pictures.unread {
@@ -3347,10 +3349,17 @@ fn scan_picture(
     custom_rules: &[CompiledCustomRule<'_>],
     collector: &mut FindingCollector,
 ) {
-    let Some(picture) = picture_text::read_picture(bytes) else {
+    let Some(picture) = picture_text::read_picture(bytes, name) else {
         return;
     };
-    let (spans, _) = scan_text_spans(&picture.text, "", policy, custom_rules);
+    let (spans, cap_hit) = scan_text_spans(&picture.text, "", policy, custom_rules);
+    if cap_hit {
+        collector.record_inspection_failure(
+            name,
+            "DLP span match cap exceeded in picture text",
+            policy.is_enforcing(),
+        );
+    }
     collector.record_spans(name, &spans);
     if let Some(reason) = picture.unread {
         let reason = format!("Picture could not be read for DLP inspection: {reason}");
@@ -3372,6 +3381,8 @@ fn scan_zip_member_bytes(
     if scan_nested_container(name, buf, nesting, policy, custom_rules, collector) {
         return !prev_redact && collector.has_redact_finding;
     }
+    // A picture can be given any name, so this comes before anything that goes by the name.
+    scan_picture(name, buf, policy, custom_rules, collector);
     if lower.ends_with(".xml") || lower.ends_with(".rels") {
         let (xml_str, _) = decode_text_with_encoding(buf);
         scan_xml_text_nodes(&xml_str, name, policy, custom_rules, collector);
@@ -3412,7 +3423,6 @@ fn scan_zip_member_bytes(
         collector.record_spans(name, &spans);
         scan_displayed_text(name, &text, &spans, policy, custom_rules, collector);
     } else {
-        scan_picture(name, buf, policy, custom_rules, collector);
         let mut printable = extract_printable_runs(buf, MAX_ZIP_TOTAL_BYTES);
         if xlsb::is_workbook_part(name) {
             // The records come first, because they keep each value apart from its neighbours. The
@@ -3613,6 +3623,9 @@ pub fn scan_bytes_dlp(
         );
     }
 
+    // A picture can be given any name, so this comes before anything that goes by the name.
+    scan_picture(filename, bytes, policy, &custom_rules, &mut collector);
+
     // 3. Plain text / CSV / HTML / SVG / XML / JSON / UTF-16LE/BE (with or without BOM)
     if is_text_format(bytes, file_type, filename) {
         let (text, _) = decode_text_with_encoding(bytes);
@@ -3624,8 +3637,6 @@ pub fn scan_bytes_dlp(
         scan_displayed_text("body", &text, &spans, policy, &custom_rules, &mut collector);
         return collector.into_report();
     }
-
-    scan_picture("body", bytes, policy, &custom_rules, &mut collector);
 
     // 4. Generic binary fallback: inspect printable ASCII runs (read-only)
     let printable = extract_printable_runs(bytes, MAX_ZIP_TOTAL_BYTES);
@@ -3722,7 +3733,7 @@ pub fn redact_bytes_dlp(
                         _ => CompressionMethod::Deflated,
                     };
                     let lower_name = name.to_ascii_lowercase();
-                    let is_xml = lower_name.ends_with(".xml");
+                    let named_xml = lower_name.ends_with(".xml");
 
                     let remaining_scan = MAX_ZIP_TOTAL_BYTES.saturating_sub(total_scanned_bytes);
                     let remaining_pass = MAX_ZIP_PASSTHROUGH_ENTRY_BYTES.min(
@@ -3765,6 +3776,7 @@ pub fn redact_bytes_dlp(
                     }
                     total_scanned_bytes = total_scanned_bytes.saturating_add(buf.len());
 
+                    let is_xml = named_xml && !picture_text::is_picture(&buf, &name);
                     let out_entry_bytes = if is_xml {
                         let (decoded, enc) = decode_text_with_encoding(&buf);
                         let xml_str = match enc {
@@ -4014,6 +4026,18 @@ pub fn redact_bytes_dlp(
         }
     }
 
+    scan_picture(filename, bytes, policy, &custom_rules, &mut collector);
+    if collector.has_redact_finding {
+        collector.record_inspection_failure(
+            filename,
+            "Sensitive content in a picture cannot be redacted; failing closed",
+            true,
+        );
+    }
+    if collector.blocked {
+        return (collector.into_report(), None);
+    }
+
     // 3. Plain text / CSV / HTML / SVG / XML / JSON / Markdown (inline redaction supported)
     if is_text_format(bytes, file_type, filename) {
         let (text, enc) = decode_text_with_encoding(bytes);
@@ -4073,8 +4097,6 @@ pub fn redact_bytes_dlp(
         let report = collector.into_report();
         return (report, Some(bytes.to_vec()));
     }
-
-    scan_picture("body", bytes, policy, &custom_rules, &mut collector);
 
     // 4. Generic binary fallback (inline redaction unsupported; fail closed on Redact or Block)
     let printable = extract_printable_runs(bytes, MAX_ZIP_TOTAL_BYTES);

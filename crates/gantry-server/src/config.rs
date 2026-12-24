@@ -46,11 +46,11 @@ pub struct ServerConfig {
     pub session_idle_minutes: u32,
 
     /// Folder with the text recognition models (`models/ocr`). With it, pictures and scanned pages
-    /// are read for markings, caveats, dirty words, and DLP. Without it they are not looked at.
+    /// are read for markings, caveats, dirty words, and DLP. Unset or empty, they are not looked at.
     #[arg(long, env = "GANTRY_OCR_MODELS")]
-    pub ocr_models: Option<PathBuf>,
+    pub ocr_models: Option<String>,
 
-    /// Seconds allowed for reading the pictures in one file. A file that needs longer is held.
+    /// Seconds allowed for reading the pictures in one file. If any are left unread, it is held.
     #[arg(long, env = "GANTRY_OCR_SECONDS", default_value_t = 30)]
     pub ocr_seconds: u64,
 
