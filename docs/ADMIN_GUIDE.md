@@ -502,6 +502,7 @@ For automated pipeline callers invoking `POST /api/v4/transfer/submit`:
   3. Gantry signs every callback with two headers:
      - `X-Gantry-Timestamp`: Unix epoch seconds
      - `X-Gantry-Signature-256`: `sha256=<hex>` HMAC-SHA256 over `{timestamp}.{raw_body}`
+  4. A callback has the transfer's ID, status, and direction, but not the file name, markings, or reasons. Fetch those with `GET /api/v4/transfer/status/{id}`.
 
 ---
 

@@ -207,6 +207,16 @@ async fn icap_blocks_malware_and_failed_scans_unless_the_policy_opts_out() {
         std::future::pending(),
     ));
 
+    // The body of a request that is not supported is not read as another request.
+    let mut stream = TcpStream::connect(&addr).await.unwrap();
+    let hidden = "OPTIONS icap://gantry/respmod ICAP/1.0\r\nHost: gantry\r\n\r\n";
+    let request = format!("FILEMOD icap://gantry/ ICAP/1.0\r\nHost: gantry\r\n\r\n{hidden}");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    // The rest is thrown away, so the connection may be reset after the reply.
+    let _ = stream.read_to_string(&mut reply).await;
+    assert!(!reply.contains("ICAP/1.0 200"), "{reply}");
+
     let clean = "<html><body><p>Hello</p></body></html>";
     let reply = icap_respmod(&addr, "default", clean).await;
     assert!(reply.starts_with("ICAP/1.0 204"), "{reply}");

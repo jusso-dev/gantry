@@ -204,6 +204,7 @@ fn mcp_tool_definitions() -> Vec<Value> {
                     "content": { "type": "string", "description": "Raw text/script payload to analyze" },
                     "name": { "type": "string", "description": "Filename hint (default 'snippet.txt')" },
                     "description": { "type": "string", "description": "Submission description" },
+                    "classification": { "type": "string", "description": "Protective marking of the content. Who can see it, and whether outside services may, depends on this (default: your account's default marking, or else the lowest)" },
                     "wait": { "type": "boolean", "description": "If true, wait up to 30s for analysis completion (default false)" },
                     "generate_alert": { "type": "boolean", "description": "Force alert creation regardless of score" }
                 }
@@ -610,8 +611,15 @@ async fn dispatch_tool(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
+            let classification = args
+                .get("classification")
+                .and_then(Value::as_str)
+                .unwrap_or(&user.settings.classification);
+
             let params = SubmissionParams {
-                classification: state.markings().unrestricted().to_string(),
+                classification: state
+                    .normalize_and_check_classification(user, Some(classification))
+                    .map_err(|e| e.to_string())?,
                 description,
                 generate_alert,
                 submitter: user.username.clone(),

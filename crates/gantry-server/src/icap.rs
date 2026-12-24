@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use gantry_core::{
@@ -445,10 +447,14 @@ where
                     }
                 };
 
-                tokio::time::timeout(
+                let mut answer = Answer {
+                    to: &mut write_half,
+                    has_started: false,
+                };
+                let result = tokio::time::timeout(
                     IDLE_READ_TIMEOUT,
                     handle_mod_request(
-                        &mut write_half,
+                        &mut answer,
                         &engine,
                         &metrics,
                         &parsed,
@@ -460,18 +466,62 @@ where
                     ),
                 )
                 .await
-                .map_err(|_| anyhow::anyhow!("ICAP mod response timed out"))??;
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("ICAP mod response timed out")));
+                if let Err(err) = result {
+                    metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                    answer.fail().await;
+                    return Err(err);
+                }
             }
             other => {
                 warn!(method = %other, "Unsupported ICAP method");
                 metrics.errors_count.fetch_add(1, Ordering::Relaxed);
                 write_simple_icap_error(&mut write_half, "405 Method Not Allowed").await?;
+                // What follows may be the body, which must not be read as another request.
+                return Ok(());
             }
         }
 
         if should_close {
             return Ok(());
         }
+    }
+}
+
+/// A reply that knows whether any of it was sent.
+struct Answer<'a, W> {
+    to: &'a mut W,
+    has_started: bool,
+}
+
+impl<W: AsyncWrite + Unpin> Answer<'_, W> {
+    /// Tell the client that its file was not checked. Without this it only sees the connection
+    /// close, and may take that for a passing fault and let the file through.
+    async fn fail(self) {
+        // An error cannot follow part of a reply. Closing the connection cuts that short instead.
+        if !self.has_started {
+            let error = write_simple_icap_error(self.to, "500 Internal Server Error");
+            let _ = tokio::time::timeout(Duration::from_secs(5), error).await;
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Answer<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.has_started = true;
+        Pin::new(&mut *self.to).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.to).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.to).poll_shutdown(cx)
     }
 }
 
@@ -2662,7 +2712,7 @@ pub fn fuzz_request(data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::load_icap_tls_acceptor;
+    use super::{load_icap_tls_acceptor, Answer, AsyncWriteExt};
     use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
     use ed25519_dalek::pkcs8::EncodePrivateKey;
     use ed25519_dalek::SigningKey;
@@ -2690,6 +2740,27 @@ MNGVdij9Mo+/WDPuSlPs6Aw=
         let path = dir.path().join(name);
         std::fs::write(&path, body).expect("write test pem");
         path
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_reported_unless_a_reply_has_begun() {
+        for begun in ["", "ICAP/1.0 200 OK\r\n"] {
+            let mut sent = Vec::new();
+            let mut answer = Answer {
+                to: &mut sent,
+                has_started: false,
+            };
+            if !begun.is_empty() {
+                answer.write_all(begun.as_bytes()).await.unwrap();
+            }
+            answer.fail().await;
+            let sent = String::from_utf8(sent).unwrap();
+            if begun.is_empty() {
+                assert!(sent.starts_with("ICAP/1.0 500 "), "{sent}");
+            } else {
+                assert_eq!(sent, begun);
+            }
+        }
     }
 
     #[test]

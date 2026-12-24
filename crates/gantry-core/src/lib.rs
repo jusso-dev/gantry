@@ -81,7 +81,7 @@ pub use sinks::{
     build_mde_indicator_payload, escape_cef_extension, escape_cef_header, format_cef_line,
     format_ecs_document, format_sentinel_record, format_splunk_hec_event, validate_sink_url,
     MdeIndicatorAction, SiemDlqReplaySummary, SinkConfig, SinkEvent, SinkHandle, SinkKind,
-    SinkManager, SinkStatus, SyslogProtocol,
+    SinkManager, SinkStatus, SyslogProtocol, DEFAULT_MDE_MIN_SCORE,
 };
 pub use structured_data::{
     sanitize_structured_data, validate_structured_data, CsvColumnType, StructuredSanitizeResult,

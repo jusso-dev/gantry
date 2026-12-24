@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Losing a group at the identity provider now revokes what was set up with it.** API keys, share links, workflows, and other sessions went on working, although they end when an administrator takes the same access away in Gantry.
 - A single sign-on that was already under way could enable an account that an administrator was disabling, and two people whose names come out the same could get one account by signing in for the first time together.
 - Sign-in attempts from IPv6 are counted by network. One connection has enough addresses to use a new one each time.
+- **A submitter's callback address was sent the file name, markings, and hold reasons.** It now gets only the transfer's ID, status, and direction, as documented. `GANTRY_NOTIFY_WEBHOOK_URL` still gets the rest.
+- **Content submitted through the MCP server always got the lowest marking,** so everybody could see it and outside services could be asked about it. `submit_content` now takes a `classification`, and otherwise uses the account's default.
+- **A Defender for Endpoint sink added through the API without `min_score` could block files that nothing was found in.** The default is now 500, as in the console. Sinks added that way keep a minimum of 0 until they are added again.
+- **ICAP: when a check took too long, the connection just closed.** The proxy now gets an error, so that it does not take it for a passing fault. After a method that is not supported, the connection closes, so that the rest of that request is not read as another one.
+- Addresses of webhooks that could not be reached are no longer written to the log, because they often contain a secret.
 - Somebody with many addresses could stop everybody from signing in by filling the list of recent sign-in attempts.
 - No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.
 

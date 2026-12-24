@@ -116,18 +116,18 @@ pub fn remediation_steps_for_reasons(reasons: &[QuarantineReason]) -> Vec<String
     steps
 }
 
-/// Dispatch transfer notification to configured webhook (`callback_url` and/or
-/// `GANTRY_NOTIFY_WEBHOOK_URL`) and optional SMTP mail relay (`GANTRY_NOTIFY_SMTP_ADDR`).
+/// Send a transfer notification to the operator's webhook (`GANTRY_NOTIFY_WEBHOOK_URL`) and to the
+/// submitter by email (`GANTRY_NOTIFY_SMTP_ADDR`). It names the file and its markings, so it must
+/// not go to a submitter's `callback_url`.
 pub fn spawn_transfer_notification(
     payload: TransferNotificationPayload,
-    explicit_webhook: Option<String>,
     recipient_email: Option<String>,
     hmac_secret: Option<String>,
 ) {
-    let env_webhook = std::env::var("GANTRY_NOTIFY_WEBHOOK_URL")
+    let webhook = std::env::var("GANTRY_NOTIFY_WEBHOOK_URL")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| validate_callback_url(s).is_ok());
     let smtp_addr = std::env::var("GANTRY_NOTIFY_SMTP_ADDR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -138,22 +138,16 @@ pub fn spawn_transfer_notification(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "gantry-notifications@localhost".to_string());
 
-    let webhook_targets: Vec<String> = [explicit_webhook, env_webhook]
-        .into_iter()
-        .flatten()
-        .filter(|u| validate_callback_url(u).is_ok())
-        .collect();
-
-    if webhook_targets.is_empty() && (smtp_addr.is_none() || recipient_email.is_none()) {
+    if webhook.is_none() && (smtp_addr.is_none() || recipient_email.is_none()) {
         return;
     }
 
     tokio::spawn(async move {
         let json_val = serde_json::to_value(&payload).unwrap_or_else(|_| serde_json::json!({}));
-        for url in webhook_targets {
+        if let Some(url) = webhook {
             if let Err(err) = deliver_status_callback(&url, hmac_secret.as_deref(), &json_val).await
             {
-                tracing::warn!(url = %url, error = %err, "transfer notification webhook delivery failed");
+                tracing::warn!(error = %err, "transfer notification webhook delivery failed");
             }
         }
         if let (Some(addr), Some(to_email)) = (smtp_addr, recipient_email) {

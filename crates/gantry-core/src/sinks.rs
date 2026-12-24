@@ -48,7 +48,7 @@ const DEFAULT_MDE_API_URL: &str = "https://au.api.security.microsoft.com";
 const DEFAULT_MDE_SCOPE: &str = "https://api.securitycenter.microsoft.com/.default";
 const DEFAULT_MDE_CLIENT_SECRET_ENV: &str = "GANTRY_MDE_CLIENT_SECRET";
 const DEFAULT_MDE_EXPIRATION_DAYS: u32 = 90;
-const DEFAULT_MDE_MIN_SCORE: i32 = 500;
+pub const DEFAULT_MDE_MIN_SCORE: i32 = 500;
 const ALERT_STATUS_META_KEY: &str = "gantry_alert_status";
 
 fn default_true() -> bool {

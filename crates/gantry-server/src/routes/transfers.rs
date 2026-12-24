@@ -760,28 +760,8 @@ fn redact_content_report_for_non_admin(
         for hit in &mut r.dirty_word_hits {
             hit.term = "[redacted]".to_string();
         }
-        for h in &mut r.hold_reasons {
-            if h.contains("dirty word") {
-                *h = "File matched one or more restricted policy keywords (details restricted to administrators)"
-                    .to_string();
-            }
-        }
     }
     r
-}
-
-fn redact_reason_details_for_non_admin(details: &[String]) -> Vec<String> {
-    details
-        .iter()
-        .map(|d| {
-            if d.contains("dirty word") {
-                "File matched one or more restricted policy keywords (details restricted to administrators)"
-                    .to_string()
-            } else {
-                d.clone()
-            }
-        })
-        .collect()
 }
 
 fn header_filename(req: &Request) -> Option<String> {
@@ -1172,11 +1152,8 @@ fn spawn_callback_delivery(
     };
     tokio::spawn(async move {
         if let Err(err) = deliver_status_callback(&url, signing_secret.as_deref(), &payload).await {
-            tracing::warn!(
-                callback_url = %url,
-                error = %err,
-                "transfer status callback delivery failed"
-            );
+            // The address is left out, because the rest of it can be a secret.
+            tracing::warn!(error = %err, "transfer status callback delivery failed");
         }
     });
 }
@@ -1544,10 +1521,11 @@ struct SubmitTransferJsonBody {
 /// and HMAC-signed webhook callback delivery.
 pub async fn submit_transfer(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
     Query(query): Query<SubmitTransferQuery>,
     req: Request,
 ) -> ApiResult<Response> {
+    let user = caller.user.clone();
     let idempotency_key = extract_idempotency_key(&req)?;
     let content_type = request_content_type(&req);
     let hdr_filename = header_filename(&req);
@@ -2093,9 +2071,7 @@ pub async fn submit_transfer(
 
     // Council C2: Hold callbacks on HighToLow transfers until a human reviewer makes a decision,
     // preventing pre-review exfiltration signals.
-    let allow_submit_webhook =
-        item.callback_url.is_some() && item.direction != TransferDirection::HighToLow;
-    if allow_submit_webhook {
+    if item.callback_url.is_some() && item.direction != TransferDirection::HighToLow {
         let cb_payload = build_transfer_callback_payload("transfer.submitted", &item, released);
         spawn_callback_delivery(
             item.callback_url.clone(),
@@ -2124,11 +2100,6 @@ pub async fn submit_transfer(
         QuarantineStatus::ApprovedReleased => TransferNotificationEvent::Released,
         QuarantineStatus::Rejected => TransferNotificationEvent::Rejected,
         _ => TransferNotificationEvent::Held,
-    };
-    let notif_webhook = if allow_submit_webhook {
-        item.callback_url.clone()
-    } else {
-        None
     };
     spawn_transfer_notification(
         TransferNotificationPayload {
@@ -2164,23 +2135,17 @@ pub async fn submit_transfer(
             remediation_steps: remediation_steps.clone(),
             timestamp: now,
         },
-        notif_webhook,
         user.email.clone(),
         state.callback_signing_secret.clone(),
     );
 
-    let visible_report = if user.is_admin {
+    let visible_report = if caller.is_effective_admin() {
         content_report.clone()
     } else {
         redact_content_report_for_non_admin(&content_report)
     };
-    let mut visible_item = item.clone();
-    if !user.is_admin {
-        visible_item.reason_details = redact_reason_details_for_non_admin(&item.reason_details);
-    }
-
     let cached_response_data = json!({
-        "transfer": visible_item,
+        "transfer": item,
         "directional": dir_eval,
         "gatekeeper": gk_eval.decision,
         "content_inspection": visible_report,
@@ -2766,7 +2731,6 @@ pub async fn review_quarantine(
             remediation_steps: remediation_steps_for_reasons(&item.reasons),
             timestamp: now,
         },
-        None,
         submitter_email,
         state.callback_signing_secret.clone(),
     );
@@ -6334,11 +6298,6 @@ pub async fn get_transfer_status(
         state.ensure_accessible(&caller.user, detected_cls)?;
     }
 
-    let reason_details = if caller.is_effective_admin() {
-        item.reason_details.clone()
-    } else {
-        redact_reason_details_for_non_admin(&item.reason_details)
-    };
     let remediation_steps = remediation_steps_for_reasons(&item.reasons);
     ok(json!({
         "transfer_id": item.id,
@@ -6354,7 +6313,7 @@ pub async fn get_transfer_status(
         "policy_name": item.policy_name,
         "profile_name": item.profile_name,
         "reasons": item.reasons,
-        "reason_details": reason_details,
+        "reason_details": item.reason_details,
         "remediation_steps": remediation_steps,
         "required_approvals": item.effective_required_approvals(),
         "approvals_collected": item.approvals_collected(),

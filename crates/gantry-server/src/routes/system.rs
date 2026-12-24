@@ -841,7 +841,7 @@ pub struct AddSinkRequest {
     #[serde(default)]
     pub target: Option<String>,
     #[serde(default)]
-    pub min_score: i32,
+    pub min_score: Option<i32>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     // CEF Syslog fields
@@ -1059,7 +1059,7 @@ pub async fn add_sink(
                 host,
                 port,
                 protocol,
-                min_score: req.min_score,
+                min_score: req.min_score.unwrap_or(0),
                 ca_cert_pem,
                 tls_server_name: non_empty_trimmed(req.tls_server_name),
             }
@@ -1076,7 +1076,7 @@ pub async fn add_sink(
                 index: non_empty_trimmed(req.index),
                 sourcetype: non_empty_trimmed(req.sourcetype),
                 source: non_empty_trimmed(req.source),
-                min_score: req.min_score,
+                min_score: req.min_score.unwrap_or(0),
             }
         }
         "sentinel_webhook" => {
@@ -1087,7 +1087,7 @@ pub async fn add_sink(
             SinkKind::SentinelWebhook {
                 url,
                 bearer_token: non_empty_trimmed(req.bearer_token),
-                min_score: req.min_score,
+                min_score: req.min_score.unwrap_or(0),
             }
         }
         "elastic_ecs" => {
@@ -1122,7 +1122,7 @@ pub async fn add_sink(
                 index,
                 ndjson_path,
                 api_key: non_empty_trimmed(req.api_key),
-                min_score: req.min_score,
+                min_score: req.min_score.unwrap_or(0),
             }
         }
         "generic_webhook" => {
@@ -1133,7 +1133,7 @@ pub async fn add_sink(
             SinkKind::GenericWebhook {
                 url,
                 secret_header: non_empty_trimmed(req.secret_header),
-                min_score: req.min_score,
+                min_score: req.min_score.unwrap_or(0),
             }
         }
         "mde_indicators" => {
@@ -1181,7 +1181,7 @@ pub async fn add_sink(
                 token_url,
                 action,
                 expiration_days,
-                min_score: req.min_score,
+                min_score: req.min_score.unwrap_or(gantry_core::DEFAULT_MDE_MIN_SCORE),
             }
         }
         other => {
@@ -1287,7 +1287,11 @@ pub async fn replay_sink_dlq(
         &admin.username,
         "siem.dlq.replay",
         &id,
-        "success",
+        match (summary.succeeded, summary.failed) {
+            (_, 0) => "success",
+            (0, _) => "failure",
+            _ => "partial",
+        },
         json!({
             "attempted": summary.attempted,
             "succeeded": summary.succeeded,

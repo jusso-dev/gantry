@@ -5314,7 +5314,6 @@ The item is held when any of these is true:
   - Payload: `{event:"transfer.submitted", transfer_id, status, released, direction, updated_at}`.
   - Headers: `X-Gantry-Event: transfer.status`, `X-Gantry-Timestamp`, and `X-Gantry-Signature-256: sha256=<HMAC-SHA256 hex of "<timestamp>.<body>">` when a callback signing secret is configured.
 - **Notification.** A notification is also spawned with event `transfer.released`, `transfer.held` or `transfer.rejected`. Its payload is `{event, transfer_id, filename, status, submitter, source_domain, target_domain, classification, target_classification, summary, reasons, remediation_steps, timestamp}`. It goes to:
-  - `callback_url`, under the same direction rule
   - `GANTRY_NOTIFY_WEBHOOK_URL`, if set
   - the submitter's email through `GANTRY_NOTIFY_SMTP_ADDR`, if set
 
@@ -6985,7 +6984,7 @@ In every case URLs have their userinfo, fragment and query removed. A removed qu
 | `name` | string | **Yes** | — | Trimmed and must not be empty |
 | `kind` | string | **Yes** | — | Trimmed and case-insensitive. One of the six kinds below. |
 | `target` | string | No | — | Shorthand for host or URL, depending on kind |
-| `min_score` | i32 | No | `0` | Events with a score below this are not delivered. Also applies to `mde_indicators`; see [Appendix B](#appendix-b-discrepancies-found-in-the-code-and-existing-docs). |
+| `min_score` | i32 | No | `0`, or `500` for `mde_indicators` | Events with a score below this are not delivered. |
 | `enabled` | bool | No | `true` | |
 
 **Kind `cef_syslog`** — RFC 5424 syslog carrying ArcSight CEF.
@@ -7591,12 +7590,12 @@ Takes `hash` (string, required). **Returns:** `HashSearchResult` as `{hash, sha2
 | `content` | string | Yes | none | Submitted as UTF-8 bytes. Limited only by the 1 MiB request body. |
 | `name` | string | No | `"snippet.txt"` | Filename hint |
 | `description` | string | No | `""` | |
+| `classification` | string | No | The caller's default marking, or else the lowest | Must be one that the caller is cleared for |
 | `wait` | boolean | No | false | If true, waits up to 30 s for completion |
 | `generate_alert` | boolean | No | false | |
 
 **Returns:** a `Submission` object.
 - With `wait: true`, it is the completed submission. If the wait times out or errors, the original just-created submission is returned instead (mcp.rs:628-636).
-- The classification is always forced to the unrestricted marking (`markings().unrestricted()`, mcp.rs:615). There is no `classification` argument.
 - The submitter is the caller's username.
 
 ##### 8. `triage_alert`
@@ -8775,11 +8774,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 - **`GANTRY_REQUIRE_MFA` scope.**
   - `config.rs:35` says it covers "sensitive transfer approvals and admin policy mutations", but `put_directional_policy` and `delete_directional_policy` (`transfers.rs:1285–1361`) do not check it.
   - `review_quarantine` (`2249–2267`) only checks that MFA is enabled. It does not verify a TOTP code, so this is an enrolment gate, not a step-up check.
-- **Callback minimisation bypassed.** The comment at `transfers.rs:1090–1091` says callback payloads are kept minimal (no filename, classification or reasons). At submit, however, `spawn_transfer_notification` is also sent to `callback_url` (`2032–2074`), and its payload includes `filename`, `submitter`, the classifications, the domains and `reasons`. The callback URL therefore receives two POSTs.
-- **Dirty-word redaction is inconsistent.**
-  - Submit uses `user.is_admin` rather than `is_effective_admin()` (`2076`, `2082`).
-  - `GET /transfer/quarantine` and `GET /transfer/quarantine/{id}` return `reason_details` unredacted (`2204`, `2232`), so a submitter can read the dirty-word detail that submit hid from them.
-- **Clearance check gap in the list.** `list_quarantine` does not check clearance against `highest_detected_marking` (`2195–2200`). `get_quarantine` and `review_quarantine` do (`2224–2226`, `2283–2285`).
 - **Body-limit overflow returns 400, not 413.** On the 100 MiB routes, a body that exceeds the route limit surfaces as 400 because read errors are mapped to `BadRequest` (`1474–1491`, `1558–1560`, `1606–1608`, `3228–3246`, `3264–3276`).
 - **Default policy differs.** `resolve_directional_policy` defaults an empty name to `bidirectional-controlled` (`155–156`), while submit defaults to `one-way-low-to-high` (`1618–1619`). There is no practical effect, because submit never passes an empty name.
 - **Role matching differs.** `caller_has_explicit_role` (`843–845`) does not trim role strings. `gantry_models::user_has_role` (`transfer.rs:29–40`) does.
@@ -8833,12 +8827,9 @@ These were found while reading the handlers. Each item gives a file and line ref
 
 **Code-level issues:**
 - **`user.rs:337-342` vs `user.rs:318-319` and `359-360`.** Shares and workflows are revoked whenever credentials are revoked, including on a password change alone. The audit detail still records `shares_and_workflows_revoked: false` in that case.
-- **`system.rs:783` vs `crates/gantry-core/src/sinks.rs:51, 269`.** API-created `mde_indicators` sinks default to `min_score` 0, while the serde/env default is 500. An MDE sink created without `min_score` can push Block indicators for low-score events.
-- **`system.rs:356, 376, 427`.** All three audit endpoints use `AdminUser`. The `auditor` role helper (`routes/transfers.rs:851-853`) is not used, so auditors cannot read the audit log.
 - **`worker.rs:146`.** An upload without `X-Task-Id` is charged to whichever lease `HashMap` iteration returns first, which is non-deterministic.
 - **`worker.rs:208-212, 220-225`.** A missing `service` parameter is rejected by Axum with a plain-text 400 before the enveloped `Query parameter 'service' is required` check runs. `POST /task/poll` (`mod.rs:428`) reads only the query string.
 - **`system.rs:1197`.** `GET /dlq` requires the sink to be registered in memory, so dead-letter rows for deleted sinks cannot be inspected. Replay (`sinks.rs:2549-2600`) bypasses the `enabled` and `min_score` checks.
-- **`system.rs:1225-1236`.** `siem.dlq.replay` is always audited with outcome `success`, even when `failed > 0`.
 - **`system.rs:225-229` vs `crates/gantry-core/src/registry.rs:410-414`.** The help text for `gantry_external_queue_depth` says "Pending tasks", but the value counts in-flight tasks too.
 - **`system.rs:518-528`.** The export signature covers the CSV after formula neutralisation (`system.rs:411-421`). For fields starting with `=`, `+`, `-` or `@`, entry hashes therefore cannot be recomputed directly from CSV values. The JSON export uses the raw `ts_raw` and `detail_json_raw` and is suitable for hash verification.
 - **`datastore.rs:6287-6320`.** Export date and action filtering reads the whole `audit_log` table in Rust on every call, and `verify_audit_chain` is also run on every export.
@@ -8855,13 +8846,11 @@ These were found while reading the handlers. Each item gives a file and line ref
 - **docs/api-contract.md:154-155:** only `list_sinks` is marked *(Admin)*. The code also requires effective admin for `add_badlist` and `add_safelist` (mcp.rs:400, 1082).
 - **docs/api-contract.md:151:** the doc lists `initialize`, `tools/list` and `tools/call`. The handler also answers `ping` and `notifications/initialized` (mcp.rs:105).
 - **MCP is unusable with an R-only key.** `CallerAuth` on a POST requires `W` (auth.rs:101-105), so an API key with only `R` gets 403 before any tool runs. A key with only `W` passes that check but then fails every read tool with "lacks required 'R' ACL" (mcp.rs:434). In practice, API-key callers need `R`+`W`, or `E` or `C`, and the per-tool `R` gate does not deliver the read-only access it implies.
-- **`list_directional_policies` (mcp.rs:1033)** redacts on `user.is_admin`, not `caller.is_effective_admin()`. An admin user using an API key without `E` therefore receives `decryption_passwords`, `dirty_words` and `blocked_caveats` unredacted. This is inconsistent with `list_services` (mcp.rs:719) and the admin tools.
 - **Undocumented tool arguments the handler accepts:**
   - `add_badlist` accepts `signature_name` and `classification` (mcp.rs:1120, 1182), and `add_safelist` accepts `classification`. Neither appears in its `inputSchema`.
   - `disarm_file` and `protect_file` accept `name` as an alias for `filename` (mcp.rs:762, 801).
 - **`scan_dlp` schema (mcp.rs:346)** offers `custom` as a policy, but there is no special handling. An unknown name with no stored policy silently becomes the default preset (dlp.rs:222-227). The schema also does not express that one of `sha256` or `content` is required.
-- **`list_quarantine` (mcp.rs:1049-1069)** applies the clearance, role and submitter filters after the database `LIMIT`, so it can return fewer than `limit` items even when more visible items exist. Its `status` enum is not validated server-side.
-- **`submit_content` (mcp.rs:615)** always uses the unrestricted classification, and there is no argument to set one. Its `wait` timeout silently returns the in-progress submission (mcp.rs:628-633).
+- **`submit_content`:** its `wait` timeout silently returns the in-progress submission.
 - **`triage_alert` (mcp.rs:653-711)** appends an `AlertEvent` even when no field changed, and writes no audit-log entry. By contrast, the MCP badlist and safelist upserts do write one (mcp.rs:1250, 1313).
 - **Spec and code disagree on `McpJsonRpcRequest` (openapi.rs:1366-1374):**
   - The spec marks `jsonrpc` required, but the code accepts it missing (mcp.rs:34-35).
@@ -8885,14 +8874,11 @@ These were found while reading the handlers. Each item gives a file and line ref
   - RESPMOD 206/`Content-Range` responses are blocked before the lookup (`icap.rs:485-511`), so a request naming a policy that does not exist gets a 403 block, not a 404.
 - **206 status wording.** `docs/ICAP_MFT_INTEROP.md:40` says 206 responses "fail closed (`403 Forbidden`)". The ICAP status is actually `200 OK` with an **encapsulated** HTTP 403 (`icap.rs:1127-1158`).
 - **503 in TLS mode.** The 503 at the connection limit is only written in plain mode; ICAPS connections are closed with no reply (`icap.rs:258-263`). No doc mentions this.
-- **Processing timeout.** Expiry of the 60 s processing timeout (`icap.rs:418-433`) drops the connection with no ICAP response and without counting it in `errors_count`. This is a gap against the fail-closed signalling the docs describe.
-- **405 leaves body unread.** After `405`, the connection stays open but any encapsulated body is not consumed (`icap.rs:435-439`). Leftover body bytes would then be parsed as the next request.
 - **Policy name case.** Policy lookup is case-sensitive in SQL (`gantry-store/src/datastore.rs:4190`), while the `default`/`named` source label is chosen without regard to case (`icap.rs:584-588`).
 - **Unread Squid option.** `docs/ICAP_MFT_INTEROP.md:86` sets `icap_send_client_ip on`, but the server never reads `X-Client-IP`.
 - **"curl" with no curl example.** `docs/ICAP_MFT_INTEROP.md:104` says to probe "with `curl` or `openssl s_client`" but gives only an `openssl` example.
 - **`/metrics` access.** `docs/ICAP_MFT_INTEROP.md:112` does not say that `/metrics` is admin-only by default (`routes/system.rs:177-183`).
 - **Implied default port 1344.** `README.md:59,67,87,104,225` and `docs/ARCHITECTURE.md:34` describe the ICAP server as running on `:1344`. ICAP is actually off unless `GANTRY_ICAP_BIND` is set, and there is no default port (`config.rs:79-81`, `main.rs:281-288`). `README.md:184` states this correctly.
-- **SMTP upstream unset.** The module doc (`smtp_gateway.rs:6-8`) says clean messages are forwarded to `--smtp-upstream`. If it is not set, messages get `250` and are discarded without being stored, while still counted as `messages_forwarded` and audited as forwarded (`smtp_gateway.rs:741-757`, `:317`).
 - **SMTP attachment coverage.** The module doc (`smtp_gateway.rs:3-5`) says "every … MIME attachment" is inspected. Two gaps:
   - Only top-level parts with `filename=` or `name=` are inspected; nested multiparts are not descended into (`:539-565`).
   - Quoted-printable bodies are not decoded before inspection (`:424-429, 569-579`).
