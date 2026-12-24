@@ -929,6 +929,23 @@ fn inspect_ole2(data: &[u8]) -> TypeMatch {
     )
 }
 
+/// A PDF or ZIP that follows something else. Programs open those all the same: PDF readers look for
+/// the start in the first kilobyte, and ZIP programs look for the end.
+pub(crate) fn identify_after_other_bytes(data: &[u8]) -> Option<TypeMatch> {
+    /// The size of the record at the end, with the longest comment it can have.
+    const MAX_ZIP_END: usize = 65_557;
+    if contains_bytes(&data[..data.len().min(1024)], b"%PDF-") {
+        return Some(TypeMatch::new(
+            "document/pdf",
+            "application/pdf",
+            "PDF document after other data",
+        ));
+    }
+    let end = &data[data.len().saturating_sub(MAX_ZIP_END)..];
+    (contains_bytes(end, b"PK\x05\x06") && open_zip_validated(data).is_ok())
+        .then(|| inspect_zip(data))
+}
+
 fn starts_with_pdf(data: &[u8]) -> bool {
     let mut slice = &data[..data.len().min(1024)];
     if let Some(rest) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {

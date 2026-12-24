@@ -1007,11 +1007,42 @@ fn unreadable_container(data: &[u8]) -> Option<&'static str> {
         (0, b"age-encryption.org/", "encrypted files"),
         (0, b"-----BEGIN PGP MESSAGE-----", "encrypted files"),
         (0, b"\x03\xD9\xA2\x9A", "password databases"),
+        (0, b"\x78\x9F\x3E\x22", "Outlook winmail.dat files"),
+        (4, b"Standard ACE DB", "Access databases"),
+        (4, b"Standard Jet DB", "Access databases"),
+        (32769, b"BEA01", "disk images"),
+        (32769, b"NSR0", "disk images"),
+        (1024, b"H+\0\x04", "disk images"),
+        (1024, b"HX\0\x05", "disk images"),
+        (0, b"\xED\xAB\xEE\xDB", "RPM packages"),
+        (0, b"\x60\xEA", "ARJ archives"),
+        (0, b"\x04\x22\x4D\x18", "LZ4 files"),
+        (0, b"\x02\x21\x4C\x18", "LZ4 files"),
+        (0, b"\xFF\x06\0\0sNaPpY", "Snappy files"),
+        (0, b"PACK\0\0\0", "Git packs"),
+        (0, b"# v2 git bundle", "Git bundles"),
+        (0, b"PAR1", "Parquet files"),
     ];
     let starts = |at: usize, with: &[u8]| data.get(at..).is_some_and(|d| d.starts_with(with));
     let found = STARTS.iter().find(|(at, with, _)| starts(*at, with));
     if let Some((_, _, kind)) = found {
         return Some(kind);
+    }
+    // S/MIME messages say what they are in an object identifier near the start.
+    const ENCRYPTED: &[&[u8]] = &[
+        b"\x2A\x86\x48\x86\xF7\x0D\x01\x07\x03",
+        b"\x2A\x86\x48\x86\xF7\x0D\x01\x07\x06",
+        b"\x2A\x86\x48\x86\xF7\x0D\x01\x09\x10\x01\x17",
+    ];
+    if data.starts_with(b"\x30") {
+        let head = &data[..data.len().min(32)];
+        let holds = |id: &[u8]| head.windows(id.len()).any(|bytes| bytes == id);
+        if ENCRYPTED.iter().any(|id| holds(id)) {
+            return Some("encrypted files");
+        }
+        if holds(b"\x2A\x86\x48\x86\xF7\x0D\x01\x09\x10\x01\x09") {
+            return Some("compressed messages");
+        }
     }
     // These two say what they are at the end.
     let end = data.len().checked_sub(512).map(|at| &data[at..]);

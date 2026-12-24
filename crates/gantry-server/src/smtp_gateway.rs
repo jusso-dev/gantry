@@ -19,8 +19,8 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use gantry_core::{
     attempt_controlled_decryption, evaluate_gatekeeper_with_cdr, inspect_email_text_markings,
-    inspect_file_markings_and_keywords, DecryptOutcome, GantryEngine, ReleaseScan,
-    ReleaseScanRequest, ScanScope,
+    inspect_file_markings_and_keywords, inspect_rebuilt_file, DecryptOutcome, GantryEngine,
+    ReleaseScan, ReleaseScanRequest, ScanScope,
 };
 use gantry_models::{
     DirectionalPolicy, GatekeeperAction, GatekeeperProfile, QuarantineReason, QuarantineStatus,
@@ -679,7 +679,7 @@ async fn process_and_relay_message(
             } => (plaintext_bytes, None),
             DecryptOutcome::FailedClosed { reason, .. } => (att_bytes.clone(), Some(reason)),
         };
-        let att_report = {
+        let mut att_report = {
             let (bytes, name) = (eff_bytes.clone(), att_name.clone());
             let (declared, target) = (declared_cls.clone(), target_cls.clone());
             let (policy, markings) = (dir_policy.clone(), storage.markings.clone());
@@ -754,6 +754,29 @@ async fn process_and_relay_message(
         };
 
         scan.enforce(&mut gk_eval.decision);
+        if let Some(rebuilt) = gk_eval
+            .output_bytes
+            .clone()
+            .filter(|rebuilt| *rebuilt != eff_bytes)
+        {
+            let name = att_name.clone();
+            let (declared, target) = (declared_cls.clone(), target_cls.clone());
+            let (policy, markings) = (dir_policy.clone(), storage.markings.clone());
+            att_report = tokio::task::spawn_blocking(move || {
+                inspect_rebuilt_file(
+                    &mut att_report,
+                    &rebuilt,
+                    &name,
+                    &declared,
+                    &target,
+                    &policy,
+                    &markings,
+                );
+                att_report
+            })
+            .await
+            .context("SMTP attachment marking inspection task failed")?;
+        }
 
         let blocked = dec_err.is_some()
             || leaf.conflicting_names

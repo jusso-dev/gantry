@@ -24,8 +24,8 @@ use gantry_services::office_text::{excel_page_headers, is_shown_attribute, whole
 use gantry_services::pdf_extras::{pdf_attachments, pdf_notes};
 use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, pdf_shown_text, picture_text,
-    read_ole2, rtf_objects, unpack_compressed, wide_runs, with_plain_letters,
-    without_invisible_characters, MimePartKind,
+    preceded_document, read_ole2, rtf_objects, unpack_compressed, wide_runs, with_plain_letters,
+    without_invisible_characters, MimePartKind, Preceded,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -93,6 +93,35 @@ pub struct ContentInspectionReport {
     pub block_recommended: bool,
 }
 
+impl ContentInspectionReport {
+    /// Add what was found in another reading of the same file.
+    fn add(&mut self, other: Self) {
+        fn join<T: PartialEq>(all: &mut Vec<T>, more: Vec<T>) {
+            for item in more {
+                if all.len() < MAX_LISTED && !all.contains(&item) {
+                    all.push(item);
+                }
+            }
+        }
+        if other.highest_detected_rank > self.highest_detected_rank {
+            self.highest_detected_rank = other.highest_detected_rank;
+            self.highest_detected_marking = other.highest_detected_marking;
+        }
+        join(&mut self.detected_markings, other.detected_markings);
+        join(&mut self.mip_labels, other.mip_labels);
+        join(&mut self.detected_caveats, other.detected_caveats);
+        join(&mut self.dirty_word_hits, other.dirty_word_hits);
+        join(&mut self.blocked_caveat_hits, other.blocked_caveat_hits);
+        join(&mut self.hold_reasons, other.hold_reasons);
+        self.rms_protected |= other.rms_protected;
+        self.rms_reason = self.rms_reason.take().or(other.rms_reason);
+        self.exceeds_declared_classification |= other.exceeds_declared_classification;
+        self.exceeds_target_classification |= other.exceeds_target_classification;
+        self.mip_exceeds_target_classification |= other.mip_exceeds_target_classification;
+        self.block_recommended |= other.block_recommended;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ExtractedSegment {
     source: String,
@@ -118,6 +147,37 @@ pub fn inspect_file_markings_and_keywords(
         markings,
         true,
     )
+}
+
+/// Inspect the file that rebuilding `original` produced, and add what is found to the report about
+/// `original`. The rebuilt file is the one that leaves, and the two steps could read the original
+/// in different ways.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_rebuilt_file(
+    report: &mut ContentInspectionReport,
+    rebuilt: &[u8],
+    filename: &str,
+    declared_classification: &str,
+    target_classification: &str,
+    policy: &DirectionalPolicy,
+    markings: &ClassificationEngine,
+) {
+    let inspect = || {
+        inspect_file_markings_and_keywords(
+            rebuilt,
+            filename,
+            declared_classification,
+            target_classification,
+            policy,
+            markings,
+        )
+    };
+    // Reading pictures takes long, and they were read in the original if that was the same format.
+    let mut found = picture_text::passing_over_pictures(inspect);
+    if found.format_inspected != report.format_inspected {
+        found = inspect();
+    }
+    report.add(found);
 }
 
 /// Inspect only the headers and text of an email, for a caller that inspects each attachment and
@@ -534,6 +594,7 @@ fn holds_a_file(bytes: &[u8]) -> bool {
         || read_ole2(bytes, 0).is_some()
         || unpack_compressed(bytes, "", 0).is_some()
         || looks_like_eml(bytes)
+        || preceded_document(bytes) != Preceded::default()
 }
 
 /// Read a file found inside another one, which is `depth` levels down itself.
@@ -622,6 +683,30 @@ fn extract_any_file(
             "'{filename}' could not be read for marking inspection: {reason}"
         )),
         None => {}
+    }
+    let preceded = preceded_document(bytes);
+    if let Some(pdf) = preceded.pdf {
+        extract_pdf_segments(
+            pdf,
+            filename,
+            depth,
+            segments,
+            mip_raw_props,
+            warnings,
+            unpack_budget,
+        );
+    }
+    if preceded.is_zip {
+        extract_zip_or_office_container(
+            bytes,
+            filename,
+            depth,
+            &mut String::new(),
+            segments,
+            mip_raw_props,
+            warnings,
+            unpack_budget,
+        );
     }
     if bytes.starts_with(b"%PDF-") {
         if depth == 0 {
@@ -952,6 +1037,7 @@ fn detect_rms_or_irm_encryption(bytes: &[u8], filename: &str) -> Option<String> 
     }
 
     // PDF protected by Microsoft Purview / AIP: check via lopdf trailer AND full-buffer scan
+    let bytes = preceded_document(bytes).pdf.unwrap_or(bytes);
     if bytes.starts_with(b"%PDF-") {
         let has_encrypt = lopdf::Document::load_mem(bytes)
             .map(|d| d.is_encrypted())
@@ -2678,6 +2764,33 @@ mod tests {
             .detected_caveats
             .iter()
             .any(|c| c == "NATIONAL CABINET"));
+    }
+
+    #[test]
+    fn what_is_found_in_the_rebuilt_file_counts_too() {
+        let policy = DirectionalPolicy::preset_external_exchange();
+        for (original, rebuilt) in [("Lunch", "SECRET\n\nPlan"), ("SECRET\n\nPlan", "Lunch")] {
+            let mut report = inspect_file_markings_and_keywords(
+                original.as_bytes(),
+                "a.txt",
+                "OFFICIAL",
+                "OFFICIAL",
+                &policy,
+                &au_engine(),
+            );
+            inspect_rebuilt_file(
+                &mut report,
+                rebuilt.as_bytes(),
+                "a.txt",
+                "OFFICIAL",
+                "OFFICIAL",
+                &policy,
+                &au_engine(),
+            );
+            assert_eq!(report.highest_detected_marking.as_deref(), Some("SECRET"));
+            assert!(report.exceeds_declared_classification);
+            assert_eq!(report.hold_reasons.len(), 2, "{:?}", report.hold_reasons);
+        }
     }
 
     #[test]

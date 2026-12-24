@@ -46,8 +46,8 @@ pub const SCAN_UNAVAILABLE_KEY: &str = "scan_unavailable";
 pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
     apply_image_watermark, apply_pdf_watermark, decode_encoded_words, disarm_bytes,
-    extract_mime_parts, protect_bytes, CdrReport, CdrSanitizerService, DisarmedElement, MimePart,
-    MimePartKind,
+    extract_mime_parts, preceded_document, protect_bytes, CdrReport, CdrSanitizerService,
+    DisarmedElement, MimePart, MimePartKind, Preceded,
 };
 pub use characterize::CharacterizeService;
 pub use clamav::{

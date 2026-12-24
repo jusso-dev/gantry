@@ -50,8 +50,8 @@ pub use ingress::{
     IngressOptions, PersistMode, StrelkaFileInfo, StrelkaScanEvent, StrelkaScanSummary,
 };
 pub use marking_detector::{
-    inspect_email_text_markings, inspect_file_markings_and_keywords, ContentInspectionReport,
-    DetectedMarkingHit, KeywordHit, MipSensitivityLabel,
+    inspect_email_text_markings, inspect_file_markings_and_keywords, inspect_rebuilt_file,
+    ContentInspectionReport, DetectedMarkingHit, KeywordHit, MipSensitivityLabel,
 };
 pub use mft_connectors::{
     azure_blob_delete_object, azure_blob_get_object, azure_blob_list_objects, azure_blob_list_page,

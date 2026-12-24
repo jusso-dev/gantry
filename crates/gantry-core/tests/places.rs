@@ -232,6 +232,7 @@ const TEXT: &[(&str, &str, &str)] = &[
     ("cell", "a.csv", "a,b\n@,1\n"),
     ("cut line", "a.ics", "BEGIN:VCALENDAR\r\nSUMMARY:@1\r\n @2\r\nEND:VCALENDAR\r\n"),
     ("cut line", "a.mht", "MIME-Version: 1.0\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<b>@1=\r\n@2</b>\r\n"),
+    ("cut line, with spaces", "a.eml", "Subject: x\r\nFrom: a@example.test\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n@1= \t\r\n@2\r\n"),
     ("subject", "a.eml", "Subject: @\r\nFrom: a@example.test\r\nTo: b@example.test\r\n\r\nx\r\n"),
 ];
 
@@ -262,6 +263,14 @@ fn pdf(edit: impl FnOnce(&mut Document, &mut Dictionary, &mut Dictionary)) -> Ve
     let mut out = Vec::new();
     doc.save_to(&mut out).unwrap();
     out
+}
+
+fn folded(text: &str, between: &str) -> String {
+    let lines = text.as_bytes().chunks(60);
+    let lines: Vec<_> = lines
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect();
+    lines.join(between)
 }
 
 fn wide(text: &str) -> Object {
@@ -317,6 +326,26 @@ fn places(word: &str) -> Vec<(String, Vec<u8>)> {
         (
             "a.html: picture in an address",
             format!("<img src=\"data:image/svg+xml;base64,{svg}\">").into_bytes(),
+        ),
+        (
+            "a.ics: attached document",
+            format!(
+                "BEGIN:VCALENDAR\r\nATTACH;ENCODING=BASE64;VALUE=BINARY:{}\r\nEND:VCALENDAR\r\n",
+                folded(&STANDARD.encode(&docx), "\r\n ")
+            )
+            .into_bytes(),
+        ),
+        (
+            "a.vcf: picture",
+            format!("BEGIN:VCARD\r\nPHOTO;ENCODING=b;TYPE=SVG:{svg}\r\nEND:VCARD\r\n").into_bytes(),
+        ),
+        (
+            "a.vcf: picture in an old contact",
+            format!(
+                "BEGIN:VCARD\r\nPHOTO;BASE64;TYPE=SVG:\r\n{}\r\n\r\nEND:VCARD\r\n",
+                folded(&svg, "\r\n")
+            )
+            .into_bytes(),
         ),
         (
             "a.html: letters by number",
@@ -426,6 +455,27 @@ fn places(word: &str) -> Vec<(String, Vec<u8>)> {
             catalog.set("Names", dictionary! { "EmbeddedFiles" => names });
         }),
     );
+    let zipped = zip("", &[("a.txt", fill("@").as_bytes())]);
+    let page = pdf(|doc, page, _| {
+        let note = dictionary! { "Subtype" => "Text", "Contents" => wide(word) };
+        page.set("Annots", vec![doc.add_object(note).into()]);
+    });
+    // PDF readers look for the start of the file, and ZIP programs for the end. So does the rebuild
+    // step, and it leaves out whatever comes first.
+    for (what, before) in [
+        ("one letter", &b"x"[..]),
+        ("blank line", b"\r\n"),
+        ("a sentence", b"See the attached file.\n"),
+        ("the start of a picture", b"\xFF\xD8\xFF\xE0\0\x10JFIF\0"),
+        ("the start of a program", b"MZ\x90\0\x03\0\0\0"),
+    ] {
+        for (kind, file) in [("a.docx", &docx), ("a.zip", &zipped), ("a.pdf", &page)] {
+            for name in [kind, "a.dat"] {
+                let bytes = [before, file.as_slice()].concat();
+                all.push((format!("{name}: {kind} after {what}"), bytes));
+            }
+        }
+    }
     all
 }
 
@@ -561,6 +611,21 @@ fn a_file_that_cannot_be_opened_is_held() {
         ("disk image", dmg),
         ("OneNote", at(0, b"\xE4\x52\x5C\x7B\x8C\xD8\xA7\x4D")),
         ("encrypted", at(0, b"-----BEGIN PGP MESSAGE-----\n")),
+        (
+            "encrypted",
+            at(
+                0,
+                b"\x30\x82\x04\0\x06\x09\x2A\x86\x48\x86\xF7\x0D\x01\x07\x03\xA0",
+            ),
+        ),
+        ("winmail.dat", at(0, b"\x78\x9F\x3E\x22\x01\0")),
+        ("Access", at(0, b"\0\x01\0\0Standard ACE DB\0")),
+        ("disk image", at(32769, b"BEA01")),
+        ("RPM", at(0, b"\xED\xAB\xEE\xDB\x03\0")),
+        ("LZ4", at(0, b"\x04\x22\x4D\x18")),
+        ("ARJ", at(0, b"\x60\xEA\x2C\0")),
+        ("Git", at(0, b"PACK\0\0\0\x02")),
+        ("Parquet", at(0, b"PAR1")),
     ] {
         let found = reasons(&bytes);
         assert!(

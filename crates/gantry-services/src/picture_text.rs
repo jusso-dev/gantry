@@ -201,6 +201,23 @@ fn out_of_time() -> bool {
     DEADLINE.get().is_some_and(|at| Instant::now() >= at)
 }
 
+thread_local! {
+    static PASS_OVER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `inspect` without reading the words in any picture, for a file whose pictures have been read
+/// already.
+pub fn passing_over_pictures<T>(inspect: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PASS_OVER.set(self.0);
+        }
+    }
+    let _restore = Restore(PASS_OVER.replace(true));
+    inspect()
+}
+
 const OUT_OF_TIME: &str = "it has more pictures than could be read in the time allowed";
 
 /// Whether `bytes` is a kind of picture that can be read, whatever its name says.
@@ -223,6 +240,9 @@ fn picture_format(bytes: &[u8], name: &str) -> Option<PictureFormat> {
 pub fn read_picture(bytes: &[u8], name: &str) -> Option<PictureText> {
     let reader = READER.get()?;
     let format = picture_format(bytes, name)?;
+    if PASS_OVER.get() {
+        return Some(PictureText::default());
+    }
     let _timer = FileTimer::start();
     let Some(_turn) = reader.turns.wait() else {
         return Some(PictureText::unread(OUT_OF_TIME));
@@ -248,7 +268,7 @@ pub fn read_picture(bytes: &[u8], name: &str) -> Option<PictureText> {
 /// Read every picture in a PDF, which is all there is in a scanned one. `inline` holds those drawn
 /// from within a page. Returns `None` if this is off or there are no pictures.
 pub fn read_pdf_pictures(doc: &Document, inline: &InlinePictures) -> Option<PictureText> {
-    let reader = READER.get()?;
+    let reader = READER.get().filter(|_| !PASS_OVER.get())?;
     let _timer = FileTimer::start();
     let mut all: Option<PictureText> = inline.unread.then(|| {
         PictureText::unread("a picture drawn within a page of the PDF could not be opened")

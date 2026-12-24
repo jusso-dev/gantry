@@ -758,12 +758,20 @@ fn decode_quoted_printable(input: &[u8]) -> Vec<u8> {
     let mut i = 0usize;
     while i < input.len() {
         if input[i] == b'=' {
-            if i + 2 < input.len() && input[i + 1] == b'\r' && input[i + 2] == b'\n' {
-                i += 3;
-                continue;
-            }
-            if i + 1 < input.len() && input[i + 1] == b'\n' {
-                i += 2;
+            // At the end of a line, this joins it to the next one. Servers can add spaces after it.
+            let after = &input[i + 1..];
+            let spaces = after
+                .iter()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            let line_end = match &after[spaces..] {
+                [] => Some(0),
+                [b'\r', b'\n', ..] => Some(2),
+                [b'\n', ..] => Some(1),
+                _ => None,
+            };
+            if let Some(line_end) = line_end {
+                i += 1 + spaces + line_end;
                 continue;
             }
             if i + 2 < input.len() {

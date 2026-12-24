@@ -1,5 +1,6 @@
 //! Files written as text: into a web page or a drawing as `data:` addresses, or as the whole of a
-//! text file, which is how they were once sent by email.
+//! text file, which is how they were once sent by email. Calendar entries and contacts can have them
+//! too.
 
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
@@ -18,6 +19,7 @@ const DECODER: GeneralPurpose = GeneralPurpose::new(&base64::alphabet::STANDARD,
 pub fn data_uris(text: &str, max_bytes: usize) -> Result<Vec<Vec<u8>>, String> {
     // Decoding makes it shorter.
     let mut files: Vec<_> = whole_file(text).into_iter().collect();
+    files.extend(attached_to_card(text).take(MAX_FILES));
     let mut total = files.iter().map(Vec::len).sum::<usize>();
     let bytes = text.as_bytes();
     let mut at = 0;
@@ -95,6 +97,44 @@ fn whole_file(text: &str) -> Option<Vec<u8>> {
     let is_text = std::str::from_utf8(&file)
         .is_ok_and(|text| !text.chars().any(|c| c.is_control() && !c.is_whitespace()));
     (is_text || gantry_identify::identify_binary(&file).is_some()).then_some(file)
+}
+
+/// The files in the properties of a calendar (`ATTACH`) or a contact (`PHOTO`).
+fn attached_to_card(text: &str) -> impl Iterator<Item = Vec<u8>> + '_ {
+    let start = text.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    let is_card = ["BEGIN:VCALENDAR", "BEGIN:VCARD"].iter().any(|begin| {
+        let first = start.get(..begin.len());
+        first.is_some_and(|first| first.eq_ignore_ascii_case(begin))
+    });
+    let mut lines = if is_card { text } else { "" }.lines().peekable();
+    std::iter::from_fn(move || loop {
+        let line = lines.next()?;
+        let Some((settings, value)) = line.split_once(':') else {
+            continue;
+        };
+        let settings = settings.to_ascii_uppercase();
+        let is_base64 = settings
+            .split(';')
+            .any(|s| matches!(s, "ENCODING=B" | "ENCODING=BASE64" | "BASE64"));
+        if !is_base64 {
+            continue;
+        }
+        // It goes on for as long as there is nothing else.
+        let mut digits = value.trim().to_string();
+        let is_digits = |line: &&str| {
+            let line = line.trim();
+            !line.is_empty()
+                && line
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        };
+        while let Some(more) = lines.next_if(is_digits) {
+            digits.push_str(more.trim());
+        }
+        if let Some(file) = decoded(&digits) {
+            return Some(file);
+        }
+    })
 }
 
 fn decoded(text: &str) -> Option<Vec<u8>> {

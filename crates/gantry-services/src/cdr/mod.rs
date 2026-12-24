@@ -747,6 +747,30 @@ pub(crate) fn looks_like_zip(bytes: &[u8]) -> bool {
     false
 }
 
+/// A PDF or ZIP that starts with something else.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Preceded<'a> {
+    /// The PDF, without what comes before it.
+    pub pdf: Option<&'a [u8]>,
+    /// Whether the whole can be opened as a ZIP.
+    pub is_zip: bool,
+}
+
+/// Look for a PDF or ZIP behind other bytes. PDF readers find the start of a PDF anywhere in the
+/// first kilobyte and ZIP programs find an archive from its end. Rebuilding does as they do and
+/// drops what comes first, so anything that inspects a file has to look here too.
+pub fn preceded_document(bytes: &[u8]) -> Preceded<'_> {
+    let starts_as_zip = bytes.starts_with(b"PK\x03\x04");
+    Preceded {
+        pdf: pdf::find_pdf_header(bytes)
+            .filter(|&at| at > 0 && !starts_as_zip)
+            .map(|at| &bytes[at..]),
+        is_zip: !starts_as_zip
+            && looks_like_zip(bytes)
+            && zip::ZipArchive::new(std::io::Cursor::new(bytes)).is_ok(),
+    }
+}
+
 /// Check whether a validated ZIP buffer has trailing bytes after the EOCD comment end.
 pub(crate) fn zip_has_trailing_after_eocd(bytes: &[u8]) -> bool {
     if bytes.len() < 22 {

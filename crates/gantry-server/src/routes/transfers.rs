@@ -17,12 +17,12 @@ use chrono::{Duration, Utc};
 use gantry_core::{
     attempt_controlled_decryption, deliver_status_callback, evaluate_directional_transfer,
     evaluate_gatekeeper, evaluate_gatekeeper_with_cdr, inspect_file_markings_and_keywords,
-    pack_diode_bundle, remediation_steps_for_reasons, resolve_confined_transfer_dir,
-    sign_release_receipt, spawn_transfer_notification, validate_callback_url,
-    verify_and_unpack_diode_bundle, verify_signed_release_receipt, ContentInspectionReport,
-    DecryptOutcome, GatekeeperEvalOutput, ReleaseReceiptManifest, ReleaseScan, ReleaseScanRequest,
-    ScanScope, SignedReleaseReceipt, TransferNotificationEvent, TransferNotificationPayload,
-    MAX_DIODE_PAYLOAD_BYTES,
+    inspect_rebuilt_file, pack_diode_bundle, remediation_steps_for_reasons,
+    resolve_confined_transfer_dir, sign_release_receipt, spawn_transfer_notification,
+    validate_callback_url, verify_and_unpack_diode_bundle, verify_signed_release_receipt,
+    ContentInspectionReport, DecryptOutcome, GatekeeperEvalOutput, ReleaseReceiptManifest,
+    ReleaseScan, ReleaseScanRequest, ScanScope, SignedReleaseReceipt, TransferNotificationEvent,
+    TransferNotificationPayload, MAX_DIODE_PAYLOAD_BYTES,
 };
 use gantry_models::{
     check_separation_of_duties, ApiEnvelope, ApprovalDecision, CdrOutcome, CdrPolicy,
@@ -577,6 +577,45 @@ async fn inspect_and_decrypt_off_thread(
             decrypt_failed_reason,
             content_report,
         )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Content inspection worker failed: {e}")))
+}
+
+/// Inspect what the rebuild step produced, if it changed anything, and return the report about both
+/// files. What is released is the rebuilt one.
+#[allow(clippy::too_many_arguments)]
+async fn inspect_rebuilt(
+    state: &AppState,
+    mut report: ContentInspectionReport,
+    evaluated: &GatekeeperEvalOutput,
+    original: &[u8],
+    filename: &str,
+    declared_classification: &str,
+    target_classification: &str,
+    dir_policy: &DirectionalPolicy,
+) -> ApiResult<ContentInspectionReport> {
+    let Some(rebuilt) = evaluated.output_bytes.clone() else {
+        return Ok(report);
+    };
+    if rebuilt == original {
+        return Ok(report);
+    }
+    let (filename, policy) = (filename.to_string(), dir_policy.clone());
+    let declared = declared_classification.to_string();
+    let target = target_classification.to_string();
+    let markings = state.markings().clone();
+    tokio::task::spawn_blocking(move || {
+        inspect_rebuilt_file(
+            &mut report,
+            &rebuilt,
+            &filename,
+            &declared,
+            &target,
+            &policy,
+            &markings,
+        );
+        report
     })
     .await
     .map_err(|e| ApiError::Internal(format!("Content inspection worker failed: {e}")))
@@ -1776,12 +1815,6 @@ pub async fn submit_transfer(
         None
     };
 
-    let effective_src_cls = effective_source_classification(
-        &state,
-        &classification,
-        content_report.highest_detected_marking.as_deref(),
-    );
-
     let should_scan = run_scan.unwrap_or(effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES);
     let scan = if should_scan {
         state
@@ -1824,6 +1857,22 @@ pub async fn submit_transfer(
     )
     .await?;
     scan.annotate(&mut gk_eval.decision);
+    let content_report = inspect_rebuilt(
+        &state,
+        content_report,
+        &gk_eval,
+        &effective_bytes,
+        &final_filename,
+        &classification,
+        &target_classification,
+        &dir_policy,
+    )
+    .await?;
+    let effective_src_cls = effective_source_classification(
+        &state,
+        &classification,
+        content_report.highest_detected_marking.as_deref(),
+    );
 
     let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval) && decrypt_failed_reason.is_none();
     let dlp_blocked = is_dlp_blocked(&gk_eval);
@@ -3394,12 +3443,6 @@ async fn receive_share_upload(
     } else {
         None
     };
-    let effective_src_cls = effective_source_classification(
-        &state,
-        state.markings().unrestricted(),
-        content_report.highest_detected_marking.as_deref(),
-    );
-
     let scan = if effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES {
         state
             .engine
@@ -3434,6 +3477,22 @@ async fn receive_share_upload(
     )
     .await?;
     scan.annotate(&mut gk_eval.decision);
+    let content_report = inspect_rebuilt(
+        &state,
+        content_report,
+        &gk_eval,
+        &effective_bytes,
+        &final_filename,
+        state.markings().unrestricted(),
+        &share.classification,
+        &dir_policy,
+    )
+    .await?;
+    let effective_src_cls = effective_source_classification(
+        &state,
+        state.markings().unrestricted(),
+        content_report.highest_detected_marking.as_deref(),
+    );
 
     // F-d9a166bb3d: Enforce external-exchange directional policy, CDR cleanliness, DLP, and
     // embedded marking/MIP/RMS/dirty-word checks consistently with submit_transfer.
@@ -4414,6 +4473,33 @@ async fn sweep_connector_locked(
             }
         };
         scan.annotate(&mut gk_eval.decision);
+        let inspected = inspect_rebuilt(
+            state,
+            content_report,
+            &gk_eval,
+            &effective_bytes,
+            &orig_name,
+            &effective_classification,
+            &target_classification,
+            &dir_policy,
+        )
+        .await;
+        let content_report = match inspected {
+            Ok(report) => report,
+            Err(err) => {
+                file_results.push(json!({
+                    "filename": orig_name,
+                    "status": "error",
+                    "reason": format!("Content inspection failed: {err}"),
+                }));
+                continue;
+            }
+        };
+        let effective_src_cls = effective_source_classification(
+            state,
+            &effective_classification,
+            content_report.highest_detected_marking.as_deref(),
+        );
 
         let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval) && decrypt_failed_reason.is_none();
         let dlp_blocked = is_dlp_blocked(&gk_eval);
@@ -6851,6 +6937,17 @@ pub async fn ingest_diode_bundle(
     )
     .await?;
     scan.enforce(&mut gk_eval.decision);
+    let content_report = inspect_rebuilt(
+        &state,
+        content_report,
+        &gk_eval,
+        &effective_bytes,
+        &verified.payload_filename,
+        &source_classification,
+        &target_classification,
+        &dir_policy,
+    )
+    .await?;
 
     // The receiving side enforces its own transfer policy; the sender's may differ or be wrong.
     let dir_eval = evaluate_directional_transfer(

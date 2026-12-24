@@ -55,9 +55,11 @@ pub fn attempt_controlled_decryption(
         }
     }
 
-    if bytes.starts_with(b"PK\x03\x04") {
+    let preceded = gantry_services::preceded_document(bytes);
+    if bytes.starts_with(b"PK\x03\x04") || preceded.is_zip {
         return try_decrypt_zip(bytes, &candidates);
     }
+    let bytes = preceded.pdf.unwrap_or(bytes);
     if bytes.starts_with(b"%PDF-") {
         return try_decrypt_pdf(bytes, &candidates);
     }

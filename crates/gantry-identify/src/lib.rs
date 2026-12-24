@@ -50,7 +50,12 @@ pub fn identify_bytes(data: &[u8]) -> IdentifyResult {
 /// Identify raw bytes with an optional filename hint for ambiguous script tiebreaking.
 pub fn identify_bytes_with_name(data: &[u8], filename: Option<&str>) -> IdentifyResult {
     let digests = compute_digests(data);
-    let type_match = identify_binary(data).unwrap_or_else(|| identify_text(data, filename));
+    let mut type_match = identify_binary(data).unwrap_or_else(|| identify_text(data, filename));
+    if type_match.file_type == "unknown" {
+        if let Some(found) = magic::identify_after_other_bytes(data) {
+            type_match = found;
+        }
+    }
 
     IdentifyResult {
         sha256: digests.sha256,
