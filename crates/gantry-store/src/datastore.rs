@@ -32,6 +32,13 @@ use crate::query::{
     compile_ast, compile_sort, parse_query, FieldDef, FieldType, QueryAst, SqlValue, TableSchema,
 };
 
+/// Where a page of quarantined transfers ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantinePosition {
+    created_at: String,
+    id: String,
+}
+
 /// What became of a first sign-in through an identity provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SsoAccount {
@@ -4755,6 +4762,72 @@ impl Datastore {
         Ok(out)
     }
 
+    /// Every transfer of a file, before or after cleaning, newest first. Decisions about a file must
+    /// use this, because a list with a limit can leave out the transfer that matters.
+    pub fn quarantine_items_for_file(
+        &self,
+        sha256: &str,
+    ) -> StoreResult<Vec<TransferQuarantineItem>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT data FROM transfer_quarantine
+             WHERE json_extract(data, '$.sha256') = ?1
+                OR json_extract(data, '$.clean_sha256') = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![sha256.trim().to_ascii_lowercase()], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.map(|data| Ok(serde_json::from_str(&data?)?)).collect()
+    }
+
+    /// One page of transfers, newest first, starting after `position`. Also returns the position of
+    /// the next page, or `None` at the end.
+    pub fn quarantine_page(
+        &self,
+        status: Option<&str>,
+        submitter: Option<&str>,
+        position: Option<&QuarantinePosition>,
+        limit: usize,
+    ) -> StoreResult<(Vec<TransferQuarantineItem>, Option<QuarantinePosition>)> {
+        let status = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT created_at, id, data FROM transfer_quarantine
+             WHERE (?1 IS NULL OR status = ?1)
+               AND (?2 IS NULL OR LOWER(submitter) = LOWER(?2))
+               AND (?3 IS NULL OR (created_at, id) < (?3, ?4))
+             ORDER BY created_at DESC, id DESC LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                status,
+                submitter,
+                position.map(|p| &p.created_at),
+                position.map(|p| &p.id),
+                limit as i64
+            ],
+            |r| {
+                let position = QuarantinePosition {
+                    created_at: r.get(0)?,
+                    id: r.get(1)?,
+                };
+                Ok((position, r.get::<_, String>(2)?))
+            },
+        )?;
+        let mut items = Vec::new();
+        let mut last = None;
+        for row in rows {
+            let (position, data) = row?;
+            items.push(serde_json::from_str(&data)?);
+            last = Some(position);
+        }
+        let next = last.filter(|_| items.len() == limit);
+        Ok((items, next))
+    }
+
     /// Return all transfer records whose `created_at` falls within the optional RFC 3339
     /// inclusive range (`from_ts`..=`to_ts`) in chronological order, without the UI 500-row cap
     /// (used by the ISM-1586 monthly verification report).
@@ -8889,6 +8962,8 @@ CREATE TABLE IF NOT EXISTS transfer_quarantine (
 );
 CREATE INDEX IF NOT EXISTS idx_quarantine_status ON transfer_quarantine(status);
 CREATE INDEX IF NOT EXISTS idx_quarantine_created ON transfer_quarantine(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_quarantine_sha256 ON transfer_quarantine(json_extract(data, '$.sha256'));
+CREATE INDEX IF NOT EXISTS idx_quarantine_clean_sha256 ON transfer_quarantine(json_extract(data, '$.clean_sha256'));
 
 CREATE TABLE IF NOT EXISTS external_shares (
     id TEXT PRIMARY KEY,

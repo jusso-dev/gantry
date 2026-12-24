@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Sign-ins are recorded in the audit log with the address they came from.
 
 ### Security
+- **A file that was rejected in review could be shared externally** if more than 500 newer transfers existed, because only those were checked. A file whose approval was older than that could not be shared, although it should have been. The check now looks up every transfer of the file.
+- **The list of quarantined transfers showed items to people who are not cleared for the marking found inside the file.** Opening one was already refused.
 - **Losing a group at the identity provider now revokes what was set up with it.** API keys, share links, workflows, and other sessions went on working, although they end when an administrator takes the same access away in Gantry.
 - A single sign-on that was already under way could enable an account that an administrator was disabling, and two people whose names come out the same could get one account by signing in for the first time together.
 - Sign-in attempts from IPv6 are counted by network. One connection has enough addresses to use a new one each time.
@@ -22,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Connectors stopped for good after 32 files that could not be taken,** such as empty marker files in a watched folder, or objects that are too large or not readable on a server. They now wait behind the others.
 - A connector whose sweep crashed did not run again until a restart.
+- People could not see their own transfers, and reviewers missed older ones still waiting, if there were 100 newer ones. The console now shows everything waiting, and can load older transfers.
 - **Copies of rejected and expired quarantined files could stay on disk, and their share links stay valid,** if more than 500 newer items had been rejected or had expired. Every item is now cleaned up, including those missed before.
 - **Email gateway: one recipient that the mail server refused stopped the message for all of them.** Each recipient is now checked with the mail server as the sender names them, so the sender hears about that one and the rest get the message.
 - Email gateway: a message could be delivered several times if the mail server took more than 15 seconds to accept it. Gantry now waits up to 7 minutes, and no longer waits without limit for a server that stops reading.

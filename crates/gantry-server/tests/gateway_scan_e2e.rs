@@ -27,7 +27,7 @@ use gantry_server::{
     IcapMetrics, IcapOptions, IcapUploadPolicy,
 };
 use gantry_services::ClamAvService;
-use gantry_store::Storage;
+use gantry_store::{BlobStore, Storage};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -971,4 +971,87 @@ async fn objects_that_cannot_be_downloaded_do_not_block_the_ones_after_them() {
     let tried: std::collections::BTreeSet<_> =
         s3.downloads.lock().unwrap().iter().cloned().collect();
     assert_eq!(tried.len(), 41, "every one gets another turn");
+}
+
+/// Lists have a limit. Decisions, and what people can see, must not depend on it.
+#[tokio::test]
+async fn a_long_history_hides_nothing() {
+    let h = Harness::new();
+    let body = b"a harmless file";
+    let sha = hex::encode(Sha256::digest(body));
+    h.state.filestore().put(&sha, body).await.unwrap();
+    let info: gantry_models::FileInfo = serde_json::from_value(json!({
+        "sha256": sha, "md5": "", "sha1": "", "size": body.len(), "type": "text/plain",
+        "classification": "TLP:CLEAR",
+        "seen_first": Utc::now(), "seen_last": Utc::now(),
+    }))
+    .unwrap();
+    h.state.db().put_file(&info).unwrap();
+
+    let mut user = h.state.db().get_user("admin").unwrap().unwrap();
+    user.username = "jo".to_string();
+    user.is_admin = false;
+    user.roles = vec!["user".to_string()];
+    user.classification = "TLP:GREEN".to_string();
+    h.state.db().put_user(&user).unwrap();
+    let transfer = |n: usize, extra: Value| {
+        let mut item = json!({
+            "id": format!("tx-{n:04}"), "filename": "a.txt", "sha256": format!("{n:064x}"),
+            "submitter": "someone", "status": "pending_review",
+            "classification": "TLP:CLEAR", "target_classification": "TLP:CLEAR",
+            "created_at": Utc::now() - chrono::Duration::minutes(n as i64),
+        });
+        item.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let item: TransferQuarantineItem = serde_json::from_value(item).unwrap();
+        h.state.db().put_quarantine_item(&item).unwrap();
+    };
+    for n in 0..600 {
+        transfer(n, json!({}));
+    }
+    // The oldest ones, behind 600 others.
+    transfer(700, json!({ "sha256": sha, "status": "rejected" }));
+    transfer(701, json!({ "submitter": "jo" }));
+    transfer(
+        702,
+        json!({ "submitter": "jo", "highest_detected_marking": "TLP:RED" }),
+    );
+
+    let share = json!({ "entity_name": "Partner", "mode": "read_only", "file_sha256": sha });
+    let (status, reply) = h.call(Method::POST, "/api/v4/shares", Some(share)).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "it was rejected in review: {reply}"
+    );
+    let problem = reply["api_error_message"].as_str().unwrap();
+    assert!(problem.contains("rejected in transfer review"), "{problem}");
+
+    let session = h.state.db().create_session("jo", 3600).unwrap();
+    let request = Request::builder()
+        .uri("/api/v4/transfer/quarantine")
+        .header(header::COOKIE, format!("gantry_session={}", session.token))
+        .body(Body::empty())
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 16 << 20).await.unwrap();
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    let ids: Vec<_> = reply["api_response"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["tx-0701"],
+        "their own, but not one marked above their clearance"
+    );
+
+    let path = "/api/v4/transfer/quarantine?limit=500&offset=500";
+    let (_, reply) = h.call(Method::GET, path, None).await;
+    let page = &reply["api_response"];
+    assert_eq!(page["items"].as_array().unwrap().len(), 103);
+    assert_eq!(page["has_more"], false);
 }

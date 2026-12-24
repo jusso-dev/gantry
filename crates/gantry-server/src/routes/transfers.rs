@@ -2263,6 +2263,9 @@ pub struct QuarantineListQuery {
     pub status: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// How many of the items the caller may see to skip.
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 /// Request payload for `POST /api/v4/transfer/quarantine/{id}/review`.
@@ -2281,25 +2284,67 @@ pub async fn list_quarantine(
     caller: CallerAuth,
     Query(q): Query<QuarantineListQuery>,
 ) -> ApiResult<ApiJson<Value>> {
-    let user = &caller.user;
-    let all = state
-        .db()
-        .list_quarantine_items(q.status.as_deref(), q.limit.unwrap_or(100))?;
-    let items: Vec<TransferQuarantineItem> = all
-        .into_iter()
-        .filter(|item| {
-            state.ensure_accessible(user, &item.classification).is_ok()
-                && state
-                    .ensure_accessible(user, &item.target_classification)
-                    .is_ok()
-                && caller_can_view_quarantine_item(&caller, item)
-        })
-        .collect();
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let (items, has_more) =
+        visible_quarantine_items(&state, &caller, q.status.as_deref(), offset, limit)?;
     let total = items.len();
     ok(json!({
         "items": items,
         "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
     }))
+}
+
+/// Transfers that `caller` may see, newest first, and whether there are more after them.
+///
+/// Items the caller may not see are passed over rather than counted. Otherwise a busy system would
+/// hide people's own transfers from them, and older ones still waiting from reviewers.
+pub(crate) fn visible_quarantine_items(
+    state: &AppState,
+    caller: &CallerAuth,
+    status: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> ApiResult<(Vec<TransferQuarantineItem>, bool)> {
+    let user = &caller.user;
+    let sees_all = caller_can_approve(caller) || caller_can_audit(caller);
+    let submitter = (!sees_all).then_some(user.username.as_str());
+    let is_visible = |item: &TransferQuarantineItem| {
+        [
+            Some(item.classification.as_str()),
+            Some(item.target_classification.as_str()).filter(|c| !c.trim().is_empty()),
+            item.highest_detected_marking.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|marking| state.ensure_accessible(user, marking).is_ok())
+            && caller_can_view_quarantine_item(caller, item)
+    };
+
+    let mut visible = Vec::new();
+    let mut to_skip = offset;
+    let mut position = None;
+    loop {
+        let (page, next) = state
+            .db()
+            .quarantine_page(status, submitter, position.as_ref(), 500)?;
+        for item in page.into_iter().filter(is_visible) {
+            if to_skip > 0 {
+                to_skip -= 1;
+            } else if visible.len() == limit {
+                return Ok((visible, true));
+            } else {
+                visible.push(item);
+            }
+        }
+        if next.is_none() {
+            return Ok((visible, false));
+        }
+        position = next;
+    }
 }
 
 /// `GET /api/v4/transfer/quarantine/{id}` — Fetch a single quarantined transfer item.
@@ -3043,14 +3088,11 @@ pub async fn create_share(
             if is_unrestricted {
                 // Unrestricted files need no release approval, but a reviewer's rejection or an
                 // open hold still stands.
-                let covers = |it: &TransferQuarantineItem| {
-                    it.sha256 == sha_lower || it.clean_sha256.as_deref() == Some(sha_lower.as_str())
-                };
-                let items = state.db().list_quarantine_items(None, 1000)?;
-                let released = items
+                let transfers = state.db().quarantine_items_for_file(&sha_lower)?;
+                let released = transfers
                     .iter()
-                    .any(|it| it.status == QuarantineStatus::ApprovedReleased && covers(it));
-                if !released && items.iter().any(covers) {
+                    .any(|it| it.status == QuarantineStatus::ApprovedReleased);
+                if !released && !transfers.is_empty() {
                     return Err(ApiError::Forbidden(
                         "This file is held or was rejected in transfer review and cannot be shared"
                             .to_string(),
@@ -3058,14 +3100,9 @@ pub async fn create_share(
                 }
             }
             if !is_unrestricted {
-                let approved_items = state.db().list_quarantine_items(
-                    Some(QuarantineStatus::ApprovedReleased.as_str()),
-                    500,
-                )?;
-                let released_match = approved_items.into_iter().find(|it| {
-                    let hash_match = it.sha256 == sha_lower
-                        || it.clean_sha256.as_deref() == Some(sha_lower.as_str());
-                    if !hash_match {
+                let transfers = state.db().quarantine_items_for_file(&sha_lower)?;
+                let released_match = transfers.into_iter().find(|it| {
+                    if it.status != QuarantineStatus::ApprovedReleased {
                         return false;
                     }
                     if it.expires_at.is_some_and(|exp| exp <= now) {

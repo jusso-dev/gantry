@@ -663,6 +663,20 @@ function normalizeClearanceMappings(raw: unknown): Record<string, string> {
   return out;
 }
 
+/** Combine lists of transfers, newest first, with each only once. */
+function mergeQuarantineItems(
+  lists: unknown[],
+  shown: TransferQuarantineItem[] = []
+): TransferQuarantineItem[] {
+  const byId = new Map(shown.map((item) => [item.id, item]));
+  for (const raw of lists) {
+    for (const item of extractRawList(raw).map(normalizeQuarantineItem)) byId.set(item.id, item);
+  }
+  return [...byId.values()].sort((a, b) =>
+    (b.created_at ?? '').localeCompare(a.created_at ?? '')
+  );
+}
+
 function normalizeOidcProvider(raw: unknown): OidcProviderConfig {
   const o = asRecord(raw);
   const scopes = asStringArray(o.scopes);
@@ -961,12 +975,15 @@ function QuarantineQueueTab({
   selectedId,
   onSelectId,
   onRefresh,
+  onLoadOlder,
 }: {
   items: TransferQuarantineItem[];
   loading: boolean;
   selectedId: string | null;
   onSelectId: (id: string | null) => void;
   onRefresh: () => Promise<void>;
+  /** Missing when there is nothing older. */
+  onLoadOlder?: () => Promise<void>;
 }) {
   const { user } = useAuth();
   const toast = useToast();
@@ -1333,6 +1350,19 @@ function QuarantineQueueTab({
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {onLoadOlder && (
+            <div className="p-3 border-t border-[var(--color-rule)] text-center">
+              <button
+                type="button"
+                onClick={() => void onLoadOlder()}
+                disabled={loading}
+                className="g-btn-secondary h-8 px-3 text-xs"
+              >
+                Load older transfers
+              </button>
             </div>
           )}
         </section>
@@ -4527,6 +4557,8 @@ export function TransfersPage() {
 
   const [quarantineItems, setQuarantineItems] = useState<TransferQuarantineItem[]>([]);
   const [loadingQuarantine, setLoadingQuarantine] = useState(false);
+  /** Where the next older page starts, or null when everything is shown. */
+  const [olderFrom, setOlderFrom] = useState<number | null>(null);
 
   const [policies, setPolicies] = useState<DirectionalPolicy[]>([]);
   const [loadingPolicies, setLoadingPolicies] = useState(false);
@@ -4542,8 +4574,13 @@ export function TransfersPage() {
   const loadQuarantine = useCallback(async () => {
     setLoadingQuarantine(true);
     try {
-      const raw = await apiRequest<unknown>('/api/v4/transfer/quarantine');
-      setQuarantineItems(extractRawList(raw).map(normalizeQuarantineItem));
+      // Everything still waiting comes first, however long ago it arrived.
+      const [waiting, recent] = await Promise.all([
+        apiRequest<unknown>('/api/v4/transfer/quarantine?status=pending_review&limit=500'),
+        apiRequest<unknown>('/api/v4/transfer/quarantine'),
+      ]);
+      setQuarantineItems(mergeQuarantineItems([waiting, recent]));
+      setOlderFrom(asBoolean(asRecord(recent).has_more, false) ? extractRawList(recent).length : null);
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed loading quarantine queue');
@@ -4551,6 +4588,21 @@ export function TransfersPage() {
       setLoadingQuarantine(false);
     }
   }, []);
+
+  const loadOlderQuarantine = useCallback(async () => {
+    if (olderFrom === null) return;
+    setLoadingQuarantine(true);
+    try {
+      const raw = await apiRequest<unknown>(`/api/v4/transfer/quarantine?offset=${olderFrom}`);
+      const older = extractRawList(raw);
+      setQuarantineItems((shown) => mergeQuarantineItems([older], shown));
+      setOlderFrom(asBoolean(asRecord(raw).has_more, false) ? olderFrom + older.length : null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed loading older transfers');
+    } finally {
+      setLoadingQuarantine(false);
+    }
+  }, [olderFrom]);
 
   const loadPolicies = useCallback(async () => {
     setLoadingPolicies(true);
@@ -4714,6 +4766,7 @@ export function TransfersPage() {
             selectedId={selectedQuarantineId}
             onSelectId={setSelectedQuarantineId}
             onRefresh={loadQuarantine}
+          onLoadOlder={olderFrom === null ? undefined : loadOlderQuarantine}
           />
         )}
         {activeTab === 'directional' && (

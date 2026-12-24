@@ -5339,7 +5339,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 
 #### `GET /api/v4/transfer/quarantine`
 **Auth:** `CallerAuth` (an API key needs `R`). Each item is returned only if:
-- the caller is cleared for both `classification` and `target_classification`, **and**
+- the caller is cleared for `classification`, `target_classification` and `highest_detected_marking` (if set), **and**
 - the caller is an effective admin, holds role `"approver"` or `"auditor"`, or is the item's `submitter`.
 
 **Purpose:** Lists transfer records (released and held), newest first.
@@ -5349,13 +5349,14 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 | Name | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `status` | string | no | all | Exact match on `pending_review`, `approved_released`, `rejected`, `remediated` or `expired`. Empty or `all` means no filter. |
-| `limit` | integer | no | `100` | Clamped to 1..500 in the store, applied **before** visibility filtering. |
+| `limit` | integer | no | `100` | Clamped to 1..500. Counts only items the caller may see. |
+| `offset` | integer | no | `0` | How many of the items the caller may see to skip. |
 
-**Response:** `api_response` = `{ "items": TransferQuarantineItem[], "total": number }`. `total` is the count after filtering. Items are returned unredacted.
+**Response:** `api_response` = `{ "items": TransferQuarantineItem[], "total": number, "offset": number, "limit": number, "has_more": boolean }`. `total` is the number of items in this page. Items are returned unredacted.
 
 **Errors:** authentication errors only.
 
-**Behaviour notes:** No audit entry. `highest_detected_marking` is not clearance-checked here, although it is checked in the single-item GET.
+**Behaviour notes:** No audit entry.
 
 #### `GET /api/v4/transfer/quarantine/{id}`
 **Auth:** `CallerAuth` (`R`). In order:

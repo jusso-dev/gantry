@@ -1039,28 +1039,10 @@ async fn dispatch_tool(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
-                .min(200) as usize;
-            let items = state
-                .db()
-                .list_quarantine_items(status, limit)
-                .map_err(|e| format!("Failed listing quarantine items: {e}"))?;
-            let can_see_all = crate::routes::transfers::caller_can_approve(caller)
-                || crate::routes::transfers::caller_can_audit(caller);
-            let visible: Vec<_> = items
-                .into_iter()
-                .filter(|item| {
-                    state.ensure_accessible(user, &item.classification).is_ok()
-                        && (item.target_classification.trim().is_empty()
-                            || state
-                                .ensure_accessible(user, &item.target_classification)
-                                .is_ok())
-                        && item
-                            .highest_detected_marking
-                            .as_deref()
-                            .is_none_or(|m| state.ensure_accessible(user, m).is_ok())
-                        && (can_see_all || item.submitter.eq_ignore_ascii_case(&user.username))
-                })
-                .collect();
+                .clamp(1, 200) as usize;
+            let (visible, _) =
+                crate::routes::transfers::visible_quarantine_items(state, caller, status, 0, limit)
+                    .map_err(|e| format!("Failed listing quarantine items: {e}"))?;
             serde_json::to_value(visible).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown MCP tool: '{other}'")),
