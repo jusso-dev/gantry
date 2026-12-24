@@ -164,7 +164,7 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_CLASSIFICATION_PRESET", default_value = "tlp")]
     pub classification_preset: String,
 
-    /// Per-principal API rate limit in requests per minute (`0` disables API rate limiting).
+    /// API requests per minute for each client address (`0` disables API rate limiting).
     #[arg(long, env = "GANTRY_API_RATE_LIMIT_RPM", default_value_t = 600)]
     pub api_rate_limit_rpm: u32,
 

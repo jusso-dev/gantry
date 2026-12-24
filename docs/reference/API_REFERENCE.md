@@ -240,7 +240,7 @@ A timeout returns HTTP 408 with the envelope and the message `Request timed out`
 
 ### 3.5 Rate limiting
 
-- **API rate limit.** `GANTRY_API_RATE_LIMIT_RPM` requests per 60-second window for each client address (default `600`; `0` disables it). Behind a proxy, set `GANTRY_TRUSTED_PROXIES`. It applies to `/api/*` except `/api/v4/ws/*`, and to `/metrics` and `/readyz`. It does not apply to `/healthz` or static files. The key is the TCP peer IP only; `X-Forwarded-For` is ignored, so behind a reverse proxy all clients share one bucket. Up to 10,000 keys are tracked.
+- **API rate limit.** `GANTRY_API_RATE_LIMIT_RPM` requests per 60-second window for each client address (default `600`; `0` disables it). Behind a proxy, set `GANTRY_TRUSTED_PROXIES`. It applies to `/api/*` except `/api/v4/ws/*`, and to `/metrics` and `/readyz`. It does not apply to `/healthz` or static files. Up to 10,000 addresses are tracked.
 - Every rate-limited response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`. When the limit is exceeded the response is 429 `API rate limit exceeded (<n> req/min); retry after <s>s` with `X-RateLimit-Remaining: 0` and `Retry-After`.
 - **Login throttling** is separate; see [5.2](#post-apiv4authlogin).
 - Other per-feature limits (share passphrase attempts, WebSocket connection caps, worker leases) are described in their sections.

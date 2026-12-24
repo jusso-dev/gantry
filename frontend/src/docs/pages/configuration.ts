@@ -172,8 +172,8 @@ gantry`,
         ],
         callout: {
           tone: 'warn',
-          title: 'Rate limiting is keyed on the TCP peer IP only',
-          body: 'Credentials and `X-Forwarded-For` are not used. Behind a reverse proxy every client shares the proxy’s IP and one budget. The flag help text ("per-principal") and the admin guide describe this differently from the code. Consider `GANTRY_API_RATE_LIMIT_RPM=0` and rate limiting at the proxy.',
+          title: 'Requests are counted for each client address',
+          body: 'It does not matter who is signed in. Behind a reverse proxy that is the proxy’s address, so every client shares one budget, unless `GANTRY_TRUSTED_PROXIES` names the proxy.',
         },
       },
       {
