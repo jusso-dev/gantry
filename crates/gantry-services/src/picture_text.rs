@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -63,8 +63,54 @@ impl PictureText {
     }
 }
 
+/// Limits how many files are read at once. A large picture takes hundreds of megabytes to open, and
+/// reading one keeps every processor busy, so doing more at a time only runs out of memory.
+struct Turns {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn new(at_once: usize) -> Self {
+        Self {
+            free: Mutex::new(at_once),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Wait for a turn until the current file runs out of time.
+    fn wait(&self) -> Option<Turn<'_>> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            let left = DEADLINE.get().map_or(Duration::MAX, |at| {
+                at.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return None;
+            }
+            free = self
+                .freed
+                .wait_timeout(free, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *free -= 1;
+        Some(Turn(self))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
 struct Reader {
     engine: OcrEngine,
+    turns: Turns,
     time_per_file: Duration,
     recent: Mutex<Recent>,
 }
@@ -91,8 +137,10 @@ pub fn enable(folder: &Path, time_per_file: Duration) -> Result<()> {
         ..OcrEngineParams::default()
     })
     .map_err(|e| anyhow!("could not start text recognition: {e}"))?;
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let _ = READER.set(Reader {
         engine,
+        turns: Turns::new((cores / 4).clamp(1, 4)),
         time_per_file,
         recent: Mutex::default(),
     });
@@ -164,6 +212,9 @@ pub fn read_picture(bytes: &[u8], name: &str) -> Option<PictureText> {
     let reader = READER.get()?;
     let format = picture_format(bytes, name)?;
     let _timer = FileTimer::start();
+    let Some(_turn) = reader.turns.wait() else {
+        return Some(PictureText::unread(OUT_OF_TIME));
+    };
     let cursor = Cursor::new(bytes);
     Some(match format {
         PictureFormat::Tiff => reader.read_tiff(bytes),
@@ -202,8 +253,14 @@ pub fn read_pdf_pictures(doc: &Document, inline: &InlinePictures) -> Option<Pict
     let mut all: Option<PictureText> = inline.unread.then(|| {
         PictureText::unread("a picture drawn within a page of the PDF could not be opened")
     });
-    for stream in objects.chain(&inline.pictures) {
-        let found = if out_of_time() {
+    let mut pictures = objects.chain(&inline.pictures).peekable();
+    // Most PDFs have none, and need not wait for the ones that do.
+    if pictures.peek().is_none() {
+        return all;
+    }
+    let turn = reader.turns.wait();
+    for stream in pictures {
+        let found = if turn.is_none() || out_of_time() {
             PictureText::unread(OUT_OF_TIME)
         } else {
             match pdf_picture(doc, stream) {
@@ -810,4 +867,28 @@ fn indexed_shades(doc: &Document, space: &Object) -> Result<Option<Vec<u8>>, Str
             })
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_waits_for_its_turn_and_gives_up_when_its_time_is_up() {
+        let turns = Arc::new(Turns::new(1));
+        let first = turns.wait().unwrap();
+
+        DEADLINE.set(Some(Instant::now() + Duration::from_millis(30)));
+        assert!(turns.wait().is_none());
+        DEADLINE.set(None);
+
+        let waiting = std::thread::spawn({
+            let turns = turns.clone();
+            move || turns.wait().is_some()
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        drop(first);
+        assert!(waiting.join().unwrap());
+        assert_eq!(*turns.free.lock().unwrap(), 1);
+    }
 }
