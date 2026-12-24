@@ -33,7 +33,7 @@
 - [**Product Positioning & Buyer Assurance Guide**](docs/PRODUCT_POSITIONING.md) — Crystal-clear explanation of what Gantry solves natively vs. where it orchestrates third-party tools (MetaDefender, MDE, ClamAV, CAPEv2, SIEMs), deployment profiles, and verifiable malicious-file containment assurances.
 - [**User & Analyst Guide**](docs/USER_GUIDE.md) — Step-by-step walkthrough for cleaning files, triaging alerts, running Gatekeeper/DLP/SBOM checks, reviewing quarantined transfers, and using external dropboxes.
 - [**Administrator & Deployment Guide**](docs/ADMIN_GUIDE.md) — Production security checklist, Docker & binary deployment, RBAC/SoD, MFA/SSO, CDR policies, ICAP, SIEM sinks, backups, and troubleshooting.
-- [**Enterprise & Government Readiness Audit**](docs/ENTERPRISE_READINESS_AUDIT.md) — Evidence-based PSPF / ISM / IRAP / Essential Eight gap analysis and 3-sprint production roadmap.
+- [**Enterprise & Government Readiness Audit**](docs/ENTERPRISE_READINESS_AUDIT.md) — What is missing and what is in place for government and enterprise use, checked against the code.
 
 ---
 
@@ -110,7 +110,7 @@ Gantry is an independent Rust + React re-architecture inspired by [Assemblyline 
 - **SIEM / Microsoft Sentinel / Elastic Output Sinks:** Event-driven `SinkManager` forwarding alerts and completions to **CEF v0 over RFC 5424 Syslog** (UDP/TCP/TLS, mapped to Sentinel `CommonSecurityLog`), **Microsoft Sentinel DCE/DCR webhooks**, **Elastic ECS 8.11** (NDJSON file and/or Elasticsearch/OpenSearch `_bulk`), and **Generic webhooks**—configurable via env vars or `/api/v4/system/sinks/` and the Status UI.
 - **Pure-Rust YARA Engine + 12 Default Rules:** Zero-FFI YARA parser & evaluator supporting text (`nocase`, `ascii`, `wide`, `fullword`), hex patterns with wildcards/jumps, regex, and full condition expressions—preloaded with 12 ready-to-run detection rules (EICAR, PowerShell cradles, reverse shells, PE injection, Office macros, webshells, Mimikatz/LSASS, ransomware notes, PDF JavaScript, encoded bash droppers, HTML smuggling, and AMSI/ETW bypasses).
 - **Hierarchical TLP 2.0 & Australian PSPF/ISM Classification Engine:** Ships with `TLP:CLEAR` → `TLP:RED` (default) and a built-in `--classification-preset au-pspf-ism` (`OFFICIAL` → `OFFICIAL: Sensitive` → `PROTECTED` → `SECRET` → `TOP SECRET`, plus `CABINET`/`NATIONAL CABINET`/`LEGAL PRIVILEGE`/`PERSONAL PRIVACY` and `AUSTEO`/`AGAO`/`REL FVEY`), enforced across search, point lookups, redaction, external shares, directional transfer policies, and outbound egress blocks.
-- **Cross-Domain Transfers, Quarantine Approval (SoD), External Dropboxes & Enterprise Identity:** Directional policies (`one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`), human-in-the-loop quarantine queue with strict Separation of Duties (`approver`/`auditor`/`submitter` RBAC), `Idempotency-Key` + API rate limiting + HMAC-SHA256 signed status callbacks, time-limited/one-time/passphrase-protected external entity dropboxes, confined watched-folder connectors, pure-Rust RFC 6238 TOTP MFA with single-use recovery codes, and OIDC PKCE / LDAPS configuration (`/transfers`).
+- **Cross-Domain Transfers, Quarantine Approval (SoD), External Dropboxes & Enterprise Identity:** Directional policies (`one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`), human-in-the-loop quarantine queue with strict Separation of Duties (`approver`/`auditor`/`submitter` RBAC), `Idempotency-Key` + API rate limiting + HMAC-SHA256 signed status callbacks, time-limited/one-time/passphrase-protected external entity dropboxes, confined watched-folder connectors, pure-Rust RFC 6238 TOTP MFA with single-use recovery codes, and single sign-on with OpenID Connect providers such as Entra ID, Okta, and Keycloak (`/transfers`).
 - **Lucene-Style Search & Sharded Filestore:** Queries across `submission`, `file`, `result`, `alert`, `signature`, `heuristic`, `badlist`, `safelist`, `workflow`, `error`, and `all` over SQLite WAL with boolean operators, wildcards, ranges, and facets, backed by a 4-level hex-sharded blob store (`a/b/c/d/<sha256>`).
 - **Live WebSocket Streaming:** Real-time per-submission analysis progress (`/api/v4/ws/submission/{sid}`) and global dashboard/alert event streams (`/api/v4/ws/events`) powered by in-process `tokio::sync::broadcast` hubs.
 - **Alert Triage & Automated Workflows:** Automatic alert generation at or above the threshold (default score `>= 500`) or whenever the submission requests one (`generate_alert`), IOC & MITRE ATT&CK aggregation, verdict/status/priority/label/batch triage, and event-driven + retroactive workflow automation.
@@ -148,7 +148,15 @@ GANTRY_ADMIN_PASSWORD="change-this-password" \
 
 ### Option 2: Docker Compose
 
-Build and launch the multi-stage container image (single non-root Debian runtime image with persistent volume):
+Released images are at `ghcr.io/yumaitau/gantry`, [signed so that you can check them](docs/RELEASES.md):
+
+```bash
+docker run -d --name gantry -p 127.0.0.1:8080:8080 -v gantry_data:/data \
+  --cap-drop=ALL --security-opt=no-new-privileges:true \
+  -e GANTRY_ADMIN_PASSWORD='a-long-random-password' ghcr.io/yumaitau/gantry:latest
+```
+
+Or build it from source, with the settings in `docker-compose.yml`:
 
 ```bash
 # Authenticated mode (username: admin). A strong password is required: the shipped
@@ -239,7 +247,7 @@ Gantry is organized as a **7-crate Cargo workspace** plus a **Vite 8 + React 19 
 
 - [**User & Analyst Guide**](docs/USER_GUIDE.md) — Plain-English step-by-step operator guide covering Clean File, Submit, Alerts, Gatekeeper, Cross-Domain Transfers, External Dropboxes, and Search.
 - [**Administrator & Deployment Guide**](docs/ADMIN_GUIDE.md) — Production security checklist, deployment, RBAC/SoD, MFA/SSO, policies, ICAP, SIEM sinks, backups, and troubleshooting.
-- [**Enterprise & Government Readiness Audit**](docs/ENTERPRISE_READINESS_AUDIT.md) — Evidence-based PSPF / ISM / IRAP / Essential Eight gap audit and 3-sprint hardening roadmap.
+- [**Enterprise & Government Readiness Audit**](docs/ENTERPRISE_READINESS_AUDIT.md) — What is missing and what is in place for government and enterprise use, checked against the code.
 - [**Security Policy**](SECURITY.md) — Supported versions, private vulnerability reporting, PoC sample handling, and response timelines.
 - [**Assurance Matrix**](docs/ASSURANCE_MATRIX.md) — Test results for each kind of prohibited content through each way into Gantry, including what is not checked.
 - [**Living Threat Model**](THREAT_MODEL.md) — Concise assets, actors, trust boundaries, data flows, top 10 abuse cases, and STRIDE posture maintained on every major PR (and full remediation ledger in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)).

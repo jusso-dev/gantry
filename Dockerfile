@@ -20,6 +20,9 @@ FROM rust:bookworm AS rust-builder
 
 ARG CARGO_FEATURES=""
 
+# Records the packages used inside the program, so that scanners can see them.
+RUN cargo install cargo-auditable --version 0.7.8 --locked
+
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock* ./
@@ -27,9 +30,9 @@ COPY crates/ ./crates/
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
 RUN if [ -n "$CARGO_FEATURES" ]; then \
-        cargo build --locked --release -p gantry-server --features "$CARGO_FEATURES" --bin gantry; \
+        cargo auditable build --locked --release -p gantry-server --features "$CARGO_FEATURES" --bin gantry; \
     else \
-        cargo build --locked --release -p gantry-server --bin gantry; \
+        cargo auditable build --locked --release -p gantry-server --bin gantry; \
     fi \
     && strip /app/target/release/gantry \
     && mkdir -p /gantry-data/filestore /gantry-data/connectors \
@@ -42,17 +45,20 @@ FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 
 LABEL org.opencontainers.image.title="Gantry" \
       org.opencontainers.image.description="Automated file triage, Zero-Trust CDR sanitization, and malware analysis pipeline in a single Rust binary" \
-      org.opencontainers.image.url="https://github.com/jusso-dev/gantry" \
-      org.opencontainers.image.source="https://github.com/jusso-dev/gantry" \
-      org.opencontainers.image.documentation="https://github.com/jusso-dev/gantry#readme" \
+      org.opencontainers.image.url="https://github.com/yumaitau/gantry" \
+      org.opencontainers.image.source="https://github.com/yumaitau/gantry" \
+      org.opencontainers.image.documentation="https://github.com/yumaitau/gantry#readme" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=rust-builder --chown=65532:65532 /gantry-data /data
 COPY --from=rust-builder /app/target/release/gantry /usr/local/bin/gantry
+COPY models/ocr /usr/share/gantry/ocr
+COPY LICENSE NOTICE /usr/share/gantry/
 
 ENV GANTRY_BIND=0.0.0.0:8080 \
     GANTRY_DATA_DIR=/data \
     GANTRY_CDR_SANDBOX=true \
+    GANTRY_OCR_MODELS=/usr/share/gantry/ocr \
     RUST_LOG=info,gantry=info
 
 USER 65532:65532

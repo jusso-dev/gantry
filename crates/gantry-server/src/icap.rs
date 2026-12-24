@@ -12,6 +12,7 @@ use gantry_core::{
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem, DirectionalPolicy};
 use gantry_services::cdr::file_name;
 use gantry_services::dlp::{scan_bytes_dlp, DlpPolicy};
+use gantry_services::picture_text::FileTimer;
 use rustls_pki_types::pem::{Error as PemError, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,8 @@ const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Leaves room for two scans and a rebuild inside `IDLE_READ_TIMEOUT`.
 const ICAP_SCAN_TIMEOUT_SECS: u64 = 20;
+/// For reading the text in pictures, out of the same time.
+const ICAP_PICTURE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MULTIPART_PARTS: usize = 64;
 const MAX_MULTIPART_PART_HEADER_BYTES: usize = 16 * 1024;
 /// Files inside the text of one request, such as a Base64 value in JSON.
@@ -1151,6 +1154,7 @@ impl UploadRules {
             bytes.to_vec(),
         );
         let reasons = tokio::task::spawn_blocking(move || {
+            let _timer = FileTimer::at_most(ICAP_PICTURE_TIMEOUT);
             // An upload carries no declared classification to compare with, only a destination.
             let undeclared = markings.restricted();
             let report = inspect_file_markings_and_keywords(

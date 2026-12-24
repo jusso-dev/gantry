@@ -40,6 +40,20 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_ISM_PASSWORD_POLICY", default_value_t = false)]
     pub ism_password_policy: bool,
 
+    /// Minutes without activity before a person is signed out of the console (ISM-0428). A page
+    /// refreshing itself does not count as activity. `0` sets no limit.
+    #[arg(long, env = "GANTRY_SESSION_IDLE_MINUTES", default_value_t = crate::state::DEFAULT_SESSION_IDLE_MINUTES)]
+    pub session_idle_minutes: u32,
+
+    /// Folder with the text recognition models (`models/ocr`). With it, pictures and scanned pages
+    /// are read for markings, caveats, dirty words, and DLP. Unset or empty, they are not looked at.
+    #[arg(long, env = "GANTRY_OCR_MODELS")]
+    pub ocr_models: Option<String>,
+
+    /// Seconds allowed for reading the pictures in one file. If any are left unread, it is held.
+    #[arg(long, env = "GANTRY_OCR_SECONDS", default_value_t = 30)]
+    pub ocr_seconds: u64,
+
     /// Run a zero-dependency HTTP readiness probe (for container HEALTHCHECK without `curl`)
     /// and exit `0` if healthy or `1` otherwise.
     #[arg(long, num_args = 0..=1, default_missing_value = "http://127.0.0.1:8080/readyz")]

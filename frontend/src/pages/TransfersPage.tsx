@@ -9,7 +9,6 @@ import {
   Edit3,
   Eye,
   EyeOff,
-  Info,
   KeyRound,
   Link2,
   Loader2,
@@ -242,29 +241,21 @@ interface ConnectorRunResult {
 interface OidcProviderConfig {
   id: string;
   name: string;
-  kind: 'oidc' | 'oauth2' | 'saml';
+  kind: string;
   enabled: boolean;
   issuer_url: string;
   client_id: string;
+  /** Not returned by the server. Left empty, the saved name is kept. */
   client_secret_env: string;
   redirect_uri: string;
   scopes: string[];
   group_claim: string;
-  role_mappings: Record<string, string[]>;
-  clearance_mappings: Record<string, string>;
-}
-
-interface DirectoryConfig {
-  enabled: boolean;
-  protocol: 'ldaps' | 'ldap_starttls';
-  host: string;
-  port: number;
-  base_dn: string;
-  bind_dn: string;
-  bind_password_env: string;
-  user_filter: string;
-  group_filter: string;
-  sync_interval_mins: number;
+  allow_jit_provisioning: boolean;
+  allowed_tenant_ids: string[];
+  authorization_endpoint: string | null;
+  token_endpoint: string | null;
+  jwks_uri: string | null;
+  userinfo_endpoint: string | null;
   role_mappings: Record<string, string[]>;
   clearance_mappings: Record<string, string>;
 }
@@ -336,6 +327,9 @@ function makeEmptyConnectorDraft(defaultCls: string): WatchedFolderConnector {
   };
 }
 
+/** Entra ID rejects a sign-in that asks for `groups`, which other providers may need. */
+const DEFAULT_OIDC_SCOPES = ['openid', 'profile', 'email'];
+
 function makeEmptyOidcDraft(): OidcProviderConfig {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://gantry.local';
   return {
@@ -345,29 +339,20 @@ function makeEmptyOidcDraft(): OidcProviderConfig {
     enabled: true,
     issuer_url: '',
     client_id: '',
-    client_secret_env: 'GANTRY_OIDC_CLIENT_SECRET',
+    client_secret_env: '',
     redirect_uri: `${origin}/api/v4/auth/oidc/callback`,
-    scopes: ['openid', 'profile', 'email', 'groups'],
+    scopes: DEFAULT_OIDC_SCOPES,
     group_claim: 'groups',
+    allow_jit_provisioning: false,
+    allowed_tenant_ids: [],
+    authorization_endpoint: null,
+    token_endpoint: null,
+    jwks_uri: null,
+    userinfo_endpoint: null,
     role_mappings: {},
     clearance_mappings: {},
   };
 }
-
-const EMPTY_DIRECTORY_CONFIG: DirectoryConfig = {
-  enabled: false,
-  protocol: 'ldaps',
-  host: '',
-  port: 636,
-  base_dn: 'DC=agency,DC=internal',
-  bind_dn: 'CN=svc-gantry,OU=ServiceAccounts,DC=agency,DC=internal',
-  bind_password_env: 'GANTRY_LDAP_BIND_PASSWORD',
-  user_filter: '(&(objectClass=user)(sAMAccountName={username}))',
-  group_filter: '(objectClass=group)',
-  sync_interval_mins: 15,
-  role_mappings: {},
-  clearance_mappings: {},
-};
 
 // ============================================================================
 // Pure Helpers & Resilient Response Normalizers
@@ -681,40 +666,24 @@ function normalizeClearanceMappings(raw: unknown): Record<string, string> {
 function normalizeOidcProvider(raw: unknown): OidcProviderConfig {
   const o = asRecord(raw);
   const scopes = asStringArray(o.scopes);
-  const rawKind = asString(o.kind, 'oidc').toLowerCase();
-  const kind: OidcProviderConfig['kind'] =
-    rawKind === 'oauth2' || rawKind === 'saml' ? rawKind : 'oidc';
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://gantry.local';
   return {
     id: asString(o.id, ''),
     name: asString(o.name, asString(o.id, 'OIDC Provider')),
-    kind,
+    kind: asString(o.kind, 'oidc').toLowerCase(),
     enabled: asBoolean(o.enabled, true),
     issuer_url: asString(o.issuer_url, ''),
     client_id: asString(o.client_id, ''),
-    client_secret_env: asString(o.client_secret_env, 'GANTRY_OIDC_CLIENT_SECRET'),
+    client_secret_env: asString(o.client_secret_env, ''),
     redirect_uri: asString(o.redirect_uri, `${origin}/api/v4/auth/oidc/callback`),
-    scopes: scopes.length > 0 ? scopes : ['openid', 'profile', 'email', 'groups'],
+    scopes: scopes.length > 0 ? scopes : DEFAULT_OIDC_SCOPES,
     group_claim: asString(o.group_claim, 'groups'),
-    role_mappings: normalizeRoleMappings(o.role_mappings),
-    clearance_mappings: normalizeClearanceMappings(o.clearance_mappings),
-  };
-}
-
-function normalizeDirectoryConfig(raw: unknown): DirectoryConfig {
-  const o = asRecord(raw);
-  const proto = asString(o.protocol, 'ldaps').toLowerCase();
-  return {
-    enabled: asBoolean(o.enabled, false),
-    protocol: proto === 'ldap_starttls' ? 'ldap_starttls' : 'ldaps',
-    host: asString(o.host, ''),
-    port: asNumber(o.port, proto === 'ldap_starttls' ? 389 : 636),
-    base_dn: asString(o.base_dn, EMPTY_DIRECTORY_CONFIG.base_dn),
-    bind_dn: asString(o.bind_dn, EMPTY_DIRECTORY_CONFIG.bind_dn),
-    bind_password_env: asString(o.bind_password_env, EMPTY_DIRECTORY_CONFIG.bind_password_env),
-    user_filter: asString(o.user_filter, EMPTY_DIRECTORY_CONFIG.user_filter),
-    group_filter: asString(o.group_filter, EMPTY_DIRECTORY_CONFIG.group_filter),
-    sync_interval_mins: asNumber(o.sync_interval_mins, 15),
+    allow_jit_provisioning: asBoolean(o.allow_jit_provisioning, false),
+    allowed_tenant_ids: asStringArray(o.allowed_tenant_ids),
+    authorization_endpoint: asNullableString(o.authorization_endpoint),
+    token_endpoint: asNullableString(o.token_endpoint),
+    jwks_uri: asNullableString(o.jwks_uri),
+    userinfo_endpoint: asNullableString(o.userinfo_endpoint),
     role_mappings: normalizeRoleMappings(o.role_mappings),
     clearance_mappings: normalizeClearanceMappings(o.clearance_mappings),
   };
@@ -3014,7 +2983,7 @@ function ExternalSharesTab({
 }
 
 // ============================================================================
-// Tab 4: Watched Folders, TOTP MFA & Enterprise Identity (OIDC/SSO & AD/LDAP)
+// Tab 4: Watched Folders, TOTP MFA & Single Sign-On
 // ============================================================================
 
 function IdentityAndConnectorsTab({
@@ -3060,23 +3029,17 @@ function IdentityAndConnectorsTab({
   const [deletingConnectorId, setDeletingConnectorId] = useState<string | null>(null);
   const [lastSweepResult, setLastSweepResult] = useState<ConnectorRunResult | null>(null);
 
-  // ---- Section C: OIDC / SSO Providers & AD/LDAP Directory (Admin) ----
+  // ---- Section C: Single Sign-On Providers (Admin) ----
   const [ssoProviders, setSsoProviders] = useState<OidcProviderConfig[]>([]);
   const [loadingSso, setLoadingSso] = useState(false);
   const [ssoDraft, setSsoDraft] = useState<OidcProviderConfig>(() => makeEmptyOidcDraft());
-  const [ssoScopesText, setSsoScopesText] = useState('openid, profile, email, groups');
+  const [ssoScopesText, setSsoScopesText] = useState(DEFAULT_OIDC_SCOPES.join(', '))
+  const [ssoTenantsText, setSsoTenantsText] = useState('');
   const [ssoRoleRows, setSsoRoleRows] = useState<KeyValueMappingRow[]>([]);
   const [ssoClearanceRows, setSsoClearanceRows] = useState<KeyValueMappingRow[]>([]);
   const [savingSso, setSavingSso] = useState(false);
   const [deletingSsoId, setDeletingSsoId] = useState<string | null>(null);
 
-  const [directoryConfig, setDirectoryConfig] = useState<DirectoryConfig>({
-    ...EMPTY_DIRECTORY_CONFIG,
-  });
-  const [dirRoleRows, setDirRoleRows] = useState<KeyValueMappingRow[]>([]);
-  const [dirClearanceRows, setDirClearanceRows] = useState<KeyValueMappingRow[]>([]);
-  const [loadingDirectory, setLoadingDirectory] = useState(false);
-  const [savingDirectory, setSavingDirectory] = useState(false);
   const [sectionError, setSectionError] = useState<string | null>(null);
 
   // Loaders
@@ -3123,31 +3086,13 @@ function IdentityAndConnectorsTab({
     }
   }, [isAdmin]);
 
-  const loadDirectoryConfig = useCallback(async () => {
-    if (!isAdmin) return;
-    setLoadingDirectory(true);
-    try {
-      const raw = await apiRequest<unknown>('/api/v4/auth/directory');
-      const normalized = normalizeDirectoryConfig(raw);
-      setDirectoryConfig(normalized);
-      setDirRoleRows(roleMappingsToRows(normalized.role_mappings));
-      setDirClearanceRows(clearanceMappingsToRows(normalized.clearance_mappings));
-      setSectionError(null);
-    } catch (err) {
-      setSectionError(err instanceof Error ? err.message : 'Failed loading directory config');
-    } finally {
-      setLoadingDirectory(false);
-    }
-  }, [isAdmin]);
-
   useEffect(() => {
     void loadMfaStatus();
     if (isAdmin) {
       void loadConnectors();
       void loadSsoProviders();
-      void loadDirectoryConfig();
     }
-  }, [isAdmin, loadMfaStatus, loadConnectors, loadSsoProviders, loadDirectoryConfig]);
+  }, [isAdmin, loadMfaStatus, loadConnectors, loadSsoProviders]);
 
   // ---- Section A Handlers ----
   const handleEnrollMfa = async (e?: React.FormEvent) => {
@@ -3346,15 +3291,17 @@ function IdentityAndConnectorsTab({
 
   // ---- Section C Handlers ----
   const populateSsoDraft = (provider: OidcProviderConfig) => {
-    setSsoDraft({ ...provider });
+    setSsoDraft({ ...provider, kind: provider.kind === 'oauth2' ? 'oauth2' : 'oidc' });
     setSsoScopesText(provider.scopes.join(', '));
+    setSsoTenantsText(provider.allowed_tenant_ids.join(', '));
     setSsoRoleRows(roleMappingsToRows(provider.role_mappings));
     setSsoClearanceRows(clearanceMappingsToRows(provider.clearance_mappings));
   };
 
   const resetSsoDraft = () => {
     setSsoDraft(makeEmptyOidcDraft());
-    setSsoScopesText('openid, profile, email, groups');
+    setSsoScopesText(DEFAULT_OIDC_SCOPES.join(', '));
+    setSsoTenantsText('');
     setSsoRoleRows([]);
     setSsoClearanceRows([]);
   };
@@ -3378,12 +3325,14 @@ function IdentityAndConnectorsTab({
         .map((s) => s.trim())
         .filter(Boolean);
 
-      const payload: OidcProviderConfig = {
-        ...ssoDraft,
+      const { client_secret_env: secretEnv, ...draft } = ssoDraft;
+      const payload = {
+        ...draft,
+        ...(secretEnv.trim() ? { client_secret_env: secretEnv.trim() } : {}),
         id: cleanId,
         name: ssoDraft.name.trim() || cleanId,
-        kind: ssoDraft.kind || 'oidc',
-        scopes: scopes.length > 0 ? scopes : ['openid', 'profile', 'email'],
+        scopes: scopes.length > 0 ? scopes : DEFAULT_OIDC_SCOPES,
+        allowed_tenant_ids: ssoTenantsText.split(/[,\s]+/).filter(Boolean),
         role_mappings: rowsToRoleMappings(ssoRoleRows),
         clearance_mappings: rowsToClearanceMappings(ssoClearanceRows),
       };
@@ -3418,28 +3367,6 @@ function IdentityAndConnectorsTab({
     }
   };
 
-  const handleSaveDirectory = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingDirectory(true);
-    try {
-      const payload: DirectoryConfig = {
-        ...directoryConfig,
-        role_mappings: rowsToRoleMappings(dirRoleRows),
-        clearance_mappings: rowsToClearanceMappings(dirClearanceRows),
-      };
-      await apiRequest<unknown>('/api/v4/auth/directory', {
-        method: 'PUT',
-        body: payload,
-      });
-      toast.success('Saved AD/LDAP directory sync configuration.');
-      await loadDirectoryConfig();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to save directory configuration');
-    } finally {
-      setSavingDirectory(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       {sectionError && (
@@ -3455,7 +3382,6 @@ function IdentityAndConnectorsTab({
               if (isAdmin) {
                 void loadConnectors();
                 void loadSsoProviders();
-                void loadDirectoryConfig();
               }
             }}
             className="g-btn-secondary h-7 px-2 text-[11px]"
@@ -4211,16 +4137,16 @@ function IdentityAndConnectorsTab({
       </section>
 
       {/* ================================================================== */}
-      {/* OIDC & LDAPS (Admin-Only)                                          */}
+      {/* Single sign-on (Admin-Only)                                       */}
       {/* ================================================================== */}
       <section className="g-surface overflow-hidden">
         <div className="g-panel-header">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              OIDC &amp; LDAPS
+              Single sign-on
             </h2>
             <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
-              Map SSO claims and directory groups to roles and clearances. Secrets reference environment variables only.
+              Let people sign in with your organisation's identity provider, using OpenID Connect. Enabled providers appear on the sign-in page.
             </p>
           </div>
         </div>
@@ -4229,16 +4155,14 @@ function IdentityAndConnectorsTab({
           <div className="p-5 flex items-center gap-2.5 text-xs text-[var(--color-muted)]">
             <Lock className="w-4 h-4 shrink-0" strokeWidth={1.75} />
             <span>
-              Administrator privileges are required to configure OIDC and LDAPS identity providers.
+              Only administrators can set up single sign-on.
             </span>
           </div>
         ) : (
-          <div className="grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:divide-x divide-[var(--color-rule)] items-start">
-            {/* OIDC / SSO Providers Panel */}
-            <div className="p-4 space-y-4">
+          <div className="p-4 space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-[var(--color-ink)]">
-                  OIDC / SSO providers ({ssoProviders.length})
+                  Providers ({ssoProviders.length})
                 </h3>
                 <button
                   type="button"
@@ -4268,14 +4192,20 @@ function IdentityAndConnectorsTab({
                               {prov.id}
                             </span>
                             <StatusDot
-                              label={prov.enabled ? 'Enabled' : 'Disabled'}
+                              label={
+                                prov.kind === 'saml'
+                                  ? 'SAML is not available'
+                                  : prov.enabled
+                                    ? 'Enabled'
+                                    : 'Disabled'
+                              }
                               dotClass={
-                                prov.enabled
+                                prov.enabled && prov.kind !== 'saml'
                                   ? 'bg-[var(--verdict-safe)]'
                                   : 'bg-[var(--color-muted)]'
                               }
                               textClass={
-                                prov.enabled
+                                prov.enabled && prov.kind !== 'saml'
                                   ? 'text-[var(--verdict-safe)]'
                                   : 'text-[var(--color-muted)]'
                               }
@@ -4312,9 +4242,12 @@ function IdentityAndConnectorsTab({
                       <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] font-mono text-[var(--color-muted)]">
                         <span>Client: {prov.client_id}</span>
                         <span className="text-[var(--color-rule-strong)]">·</span>
-                        <span>Secret env: ${prov.client_secret_env}</span>
-                        <span className="text-[var(--color-rule-strong)]">·</span>
                         <span>Claim: {prov.group_claim}</span>
+                        <span className="text-[var(--color-rule-strong)]">·</span>
+                        <span>
+                          New accounts:{' '}
+                          {prov.allow_jit_provisioning ? 'created at first sign-in' : 'not created'}
+                        </span>
                       </div>
                     </div>
                   ))}
@@ -4324,7 +4257,7 @@ function IdentityAndConnectorsTab({
               {/* OIDC Provider Form */}
               <form
                 onSubmit={(e) => void handleSaveSsoProvider(e)}
-                className="space-y-3"
+                className="space-y-3 max-w-3xl"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-medium text-[var(--color-ink-2)]">
@@ -4375,10 +4308,31 @@ function IdentityAndConnectorsTab({
                     type="text"
                     value={ssoDraft.issuer_url}
                     onChange={(e) => setSsoDraft({ ...ssoDraft, issuer_url: e.target.value })}
-                    placeholder="https://idp.agency.internal/realms/gantry"
+                    placeholder="https://login.microsoftonline.com/<tenant ID>/v2.0"
                     className="g-input h-8 font-mono text-xs"
                     required
                   />
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="sso-tenants"
+                    className="block text-[11px] font-medium text-[var(--color-ink-2)]"
+                  >
+                    Allowed Entra tenant IDs
+                  </label>
+                  <input
+                    id="sso-tenants"
+                    type="text"
+                    value={ssoTenantsText}
+                    onChange={(e) => setSsoTenantsText(e.target.value)}
+                    aria-describedby="sso-tenants-help"
+                    className="g-input h-8 font-mono text-xs"
+                  />
+                  <p id="sso-tenants-help" className="text-[11px] text-[var(--color-muted)]">
+                    Required if the issuer URL contains “common”, “organizations” or “{'{tenantid}'}”;
+                    otherwise every sign-in fails. Separate IDs with commas.
+                  </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -4397,7 +4351,7 @@ function IdentityAndConnectorsTab({
                   </div>
                   <div className="space-y-1">
                     <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Client secret env var
+                      Client secret variable (blank keeps the saved one)
                     </label>
                     <input
                       type="text"
@@ -4432,7 +4386,7 @@ function IdentityAndConnectorsTab({
                       type="text"
                       value={ssoScopesText}
                       onChange={(e) => setSsoScopesText(e.target.value)}
-                      placeholder="openid, profile, email, groups"
+                      placeholder="openid, profile, email"
                       className="g-input h-8 font-mono text-xs"
                     />
                   </div>
@@ -4444,6 +4398,7 @@ function IdentityAndConnectorsTab({
                       Provider protocol
                     </label>
                     <select
+                      aria-label="Provider protocol"
                       value={ssoDraft.kind}
                       onChange={(e) =>
                         setSsoDraft({
@@ -4455,7 +4410,6 @@ function IdentityAndConnectorsTab({
                     >
                       <option value="oidc">OIDC (PKCE S256)</option>
                       <option value="oauth2">OAuth 2.0</option>
-                      <option value="saml">SAML 2.0</option>
                     </select>
                   </div>
                   <div className="space-y-1">
@@ -4486,6 +4440,26 @@ function IdentityAndConnectorsTab({
                   onChange={setSsoClearanceRows}
                 />
 
+                <div className="space-y-0.5">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={ssoDraft.allow_jit_provisioning}
+                      onChange={(e) =>
+                        setSsoDraft({ ...ssoDraft, allow_jit_provisioning: e.target.checked })
+                      }
+                      aria-describedby="sso-jit-help"
+                      className="accent-[var(--color-accent)]"
+                    />
+                    <span>Create an account when someone first signs in</span>
+                  </label>
+                  <p id="sso-jit-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
+                    New accounts get the lowest clearance unless a group mapping raises it. While this
+                    is off, only people who have signed in through this provider before can use it, so
+                    nobody can use a new provider. Accounts made in Gantry are not linked to it.
+                  </p>
+                </div>
+
                 <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
                   <input
                     type="checkbox"
@@ -4505,247 +4479,6 @@ function IdentityAndConnectorsTab({
                   Save OIDC provider
                 </button>
               </form>
-            </div>
-
-            {/* AD / LDAPS Directory Sync Panel */}
-            <form onSubmit={(e) => void handleSaveDirectory(e)} className="p-4 space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-[var(--color-ink)]">
-                  Active Directory / LDAPS
-                </h3>
-                <button
-                  type="button"
-                  onClick={() => void loadDirectoryConfig()}
-                  disabled={loadingDirectory}
-                  className="g-btn-ghost h-7 px-2 text-[11px]"
-                >
-                  <RefreshCw
-                    className={`w-3 h-3 ${loadingDirectory ? 'animate-spin' : ''}`}
-                    strokeWidth={1.75}
-                  />
-                  Reload
-                </button>
-              </div>
-
-              <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--color-rule)]">
-                  <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--color-ink)] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={directoryConfig.enabled}
-                      onChange={(e) =>
-                        setDirectoryConfig({ ...directoryConfig, enabled: e.target.checked })
-                      }
-                      className="accent-[var(--color-accent)]"
-                    />
-                    <span>Enable LDAPS / AD directory integration</span>
-                  </label>
-                  <StatusDot
-                    label={directoryConfig.enabled ? 'Active' : 'Disabled'}
-                    dotClass={
-                      directoryConfig.enabled
-                        ? 'bg-[var(--verdict-safe)]'
-                        : 'bg-[var(--color-muted)]'
-                    }
-                    textClass={
-                      directoryConfig.enabled
-                        ? 'text-[var(--verdict-safe)]'
-                        : 'text-[var(--color-muted)]'
-                    }
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Transport
-                    </label>
-                    <select
-                      value={directoryConfig.protocol}
-                      onChange={(e) =>
-                        setDirectoryConfig({
-                          ...directoryConfig,
-                          protocol: e.target.value as 'ldaps' | 'ldap_starttls',
-                        })
-                      }
-                      className="g-input h-8 font-mono text-xs"
-                    >
-                      <option value="ldaps">LDAPS (TLS 636)</option>
-                      <option value="ldap_starttls">LDAP + StartTLS</option>
-                    </select>
-                  </div>
-
-                  <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <div className="sm:col-span-2 space-y-1">
-                      <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                        Directory host
-                      </label>
-                      <input
-                        type="text"
-                        value={directoryConfig.host}
-                        onChange={(e) =>
-                          setDirectoryConfig({ ...directoryConfig, host: e.target.value })
-                        }
-                        placeholder="ad.agency.internal"
-                        className="g-input h-8 font-mono text-xs"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                        Port
-                      </label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={65535}
-                        value={directoryConfig.port}
-                        onChange={(e) =>
-                          setDirectoryConfig({
-                            ...directoryConfig,
-                            port: Number.parseInt(e.target.value, 10) || 636,
-                          })
-                        }
-                        className="g-input h-8 font-mono text-xs tabular-nums"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                    Base DN
-                  </label>
-                  <input
-                    type="text"
-                    value={directoryConfig.base_dn}
-                    onChange={(e) =>
-                      setDirectoryConfig({ ...directoryConfig, base_dn: e.target.value })
-                    }
-                    className="g-input h-8 font-mono text-xs"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Bind DN
-                    </label>
-                    <input
-                      type="text"
-                      value={directoryConfig.bind_dn}
-                      onChange={(e) =>
-                        setDirectoryConfig({ ...directoryConfig, bind_dn: e.target.value })
-                      }
-                      className="g-input h-8 font-mono text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Bind password env var
-                    </label>
-                    <input
-                      type="text"
-                      value={directoryConfig.bind_password_env}
-                      onChange={(e) =>
-                        setDirectoryConfig({
-                          ...directoryConfig,
-                          bind_password_env: e.target.value,
-                        })
-                      }
-                      className="g-input h-8 font-mono text-xs"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      User search filter
-                    </label>
-                    <input
-                      type="text"
-                      value={directoryConfig.user_filter}
-                      onChange={(e) =>
-                        setDirectoryConfig({ ...directoryConfig, user_filter: e.target.value })
-                      }
-                      className="g-input h-8 font-mono text-xs"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Group search filter
-                    </label>
-                    <input
-                      type="text"
-                      value={directoryConfig.group_filter}
-                      onChange={(e) =>
-                        setDirectoryConfig({ ...directoryConfig, group_filter: e.target.value })
-                      }
-                      className="g-input h-8 font-mono text-xs"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[var(--color-ink-2)]">
-                      Sync interval (min)
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={1440}
-                      value={directoryConfig.sync_interval_mins}
-                      onChange={(e) =>
-                        setDirectoryConfig({
-                          ...directoryConfig,
-                          sync_interval_mins: Number.parseInt(e.target.value, 10) || 15,
-                        })
-                      }
-                      className="g-input h-8 font-mono text-xs tabular-nums"
-                    />
-                  </div>
-                  <div className="text-[11px] text-[var(--color-muted)] pt-4">
-                    TLS required (<span className="font-mono">ldaps</span> or{' '}
-                    <span className="font-mono">ldap_starttls</span>); plaintext LDAP is rejected.
-                  </div>
-                </div>
-
-                <MappingRowsEditor
-                  title="AD group DN → role mappings"
-                  valuePlaceholder="approver, user"
-                  rows={dirRoleRows}
-                  onChange={setDirRoleRows}
-                />
-
-                <MappingRowsEditor
-                  title="AD group DN → clearance mappings"
-                  valuePlaceholder="PROTECTED"
-                  rows={dirClearanceRows}
-                  onChange={setDirClearanceRows}
-                />
-
-                <div className="flex items-start gap-1.5 text-[11px] text-[var(--color-muted)]">
-                  <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.75} />
-                  <span>
-                    Bind passwords are read from the host environment variable at runtime and never stored in SQLite.
-                  </span>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={savingDirectory}
-                  className="g-btn-primary w-full h-8 text-xs"
-                >
-                  {savingDirectory ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                  ) : (
-                    <Save className="w-3.5 h-3.5" strokeWidth={1.75} />
-                  )}
-                  Save directory configuration
-                </button>
-              </div>
-            </form>
           </div>
         )}
       </section>

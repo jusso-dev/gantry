@@ -73,6 +73,7 @@ pub async fn whoami(
         "classification_definition": classification_definition,
         "system_config": system_config,
         "no_auth": state.no_auth,
+        "session_idle_secs": state.session_idle_secs,
     }))
 }
 

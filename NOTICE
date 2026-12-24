@@ -25,3 +25,10 @@ pixel-rendering CDR concepts are inspired by DocBleach and Dangerzone;
 fast-path ingress concepts are inspired by Strelka. Third-party Rust crate
 and npm package dependencies retain their respective licenses as declared in
 Cargo.toml, Cargo.lock, frontend/package.json, and frontend/package-lock.json.
+
+Text recognition models (models/ocr/*.onnx, and /usr/share/gantry/ocr in the
+container image) are the Ocrs models by Robert Knight
+(https://github.com/robertknight/ocrs-models), trained on the HierText dataset
+by Google Research (https://github.com/google-research-datasets/hiertext). They
+are unmodified and licensed under CC BY-SA 4.0
+(https://creativecommons.org/licenses/by-sa/4.0/), not under the Apache License.

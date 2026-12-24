@@ -10,12 +10,14 @@ use gantry_store::{Datastore, EventHub, LocalFileStore, Storage};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
-use crate::enterprise_auth::ApiRateLimiter;
+use crate::enterprise_auth::{ApiRateLimiter, OidcDiscoveryCache};
 use crate::error::ApiError;
 use crate::icap::{IcapMetrics, IcapStatus, IcapUploadPolicy};
 
 /// Default session cookie duration in seconds (24 hours).
 pub const DEFAULT_SESSION_DURATION_SECS: i64 = 86_400;
+/// Default minutes without activity before a session ends (ISM-0428 sets 15 as the most).
+pub const DEFAULT_SESSION_IDLE_MINUTES: u32 = 15;
 /// Maximum number of distinct hashed keys tracked in `login_failures` at once.
 pub const MAX_LOGIN_FAILURE_ENTRIES: usize = 10_000;
 /// Maximum concurrent Argon2id password verification / hashing jobs.
@@ -57,6 +59,8 @@ pub struct AppState {
     pub static_dir: Option<PathBuf>,
     pub alert_threshold: i32,
     pub session_duration_secs: i64,
+    /// Seconds without activity before a browser session ends. 0 sets no limit.
+    pub session_idle_secs: i64,
     pub icap_metrics: Arc<IcapMetrics>,
     pub icap_config: IcapRuntimeConfig,
     pub cors_origins: Vec<String>,
@@ -71,6 +75,7 @@ pub struct AppState {
     pub callback_signing_secret: Option<String>,
     pub signing_key: Arc<AgencySigningKey>,
     pub oidc_http: reqwest::Client,
+    pub oidc_discovery: Arc<OidcDiscoveryCache>,
     pub login_failures: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
     pub argon2_semaphore: Arc<Semaphore>,
     pub ws_semaphore: Arc<Semaphore>,
@@ -109,6 +114,7 @@ impl AppState {
             static_dir,
             alert_threshold,
             session_duration_secs: DEFAULT_SESSION_DURATION_SECS,
+            session_idle_secs: i64::from(DEFAULT_SESSION_IDLE_MINUTES) * 60,
             icap_metrics: Arc::new(IcapMetrics::new()),
             icap_config: IcapRuntimeConfig::default(),
             cors_origins: Vec::new(),
@@ -123,6 +129,7 @@ impl AppState {
             callback_signing_secret: None,
             signing_key,
             oidc_http,
+            oidc_discovery: Arc::default(),
             login_failures: Arc::new(Mutex::new(HashMap::new())),
             argon2_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2_JOBS)),
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CONNECTIONS)),
@@ -147,6 +154,11 @@ impl AppState {
     ) -> Self {
         self.require_mfa = self.require_mfa || require_mfa;
         self.ism_password_policy = self.ism_password_policy || ism_password_policy;
+        self
+    }
+
+    pub fn with_session_idle_minutes(mut self, minutes: u32) -> Self {
+        self.session_idle_secs = i64::from(minutes) * 60;
         self
     }
 

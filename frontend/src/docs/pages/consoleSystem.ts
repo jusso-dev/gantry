@@ -564,16 +564,30 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'flow-sso',
-        heading: 'Single sign-on (OIDC)',
-        paragraphs: [
-          'The server supports OIDC Authorization Code with PKCE. An administrator configures and enables a provider under Transfers → Folders & identity. A client then calls `GET /api/v4/auth/oidc/{provider_id}/authorize`, which returns JSON `{ authorize_url, state }` and sets a short-lived browser-binding cookie. The browser goes to `authorize_url`, the user signs in at the identity provider, and the provider redirects to `/api/v4/auth/oidc/callback` (or `/api/v4/auth/sso/callback`). The server checks the state, cookie and ID token, creates or updates the user with mapped roles and clearance, sets `gantry_session`, and redirects to `/`.',
-          'Failures at the callback return raw JSON, for example `401 OIDC authentication failed`, or `404 SSO provider \'<id>\' not found` for an unknown or disabled provider.',
+        heading: 'Single sign-on',
+        steps: [
+          {
+            title: 'Click Continue with your provider',
+            body: 'There is one button for each provider that an administrator has enabled under Transfers → Folders & identity. Gantry opens the provider’s own sign-in page.',
+          },
+          {
+            title: 'Sign in there',
+            body: 'The provider sends you back, and the console opens with the roles and clearance that your groups give you.',
+          },
         ],
         callout: {
-          tone: 'warn',
-          title: 'SSO cannot be started from the browser',
-          body: 'The sign-in page has no SSO button, and the authorise endpoint returns JSON instead of redirecting. Opening it in a browser shows the JSON; the user must open `authorize_url` by hand, or the operator must put a link or portal in front of it.',
+          tone: 'info',
+          title: 'If it does not work',
+          body: '"You do not have access to Gantry" means you have no usable account here, so ask an administrator. "Single sign-on did not work" covers everything else, and the reason is in the audit log under `auth.oidc.callback`.',
         },
+      },
+      {
+        id: 'signed-out',
+        heading: 'Being signed out',
+        paragraphs: [
+          'You are signed out after 15 minutes without activity, or 24 hours after signing in, and the sign-in page says so. An administrator can change the first with `GANTRY_SESSION_IDLE_MINUTES`.',
+          'Moving the mouse or typing counts as activity, and so does another Gantry tab you are using. A page refreshing itself does not. Anything typed but not saved is lost.',
+        ],
       },
       {
         id: 'flow-unreachable',

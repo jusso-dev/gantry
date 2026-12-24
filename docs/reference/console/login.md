@@ -8,7 +8,7 @@
 
 The sign-in page appears when `GET /api/v4/user/whoami/` returns `401` or `403`. It has no route of its own: it replaces the page at whatever URL you opened, and after you sign in that URL's page loads. It handles password sign-in and the second step for TOTP or a recovery code.
 
-The page has no SSO button. OIDC sign-in exists on the server (see [SSO sign-in](#sso-sign-in-oidc)) but the console does not link to it.
+It also lists the identity providers an administrator has enabled, so people can use [single sign-on](#single-sign-on-oidc).
 
 In `--no-auth` lab mode, `whoami` always succeeds as `admin`, so this page never appears.
 
@@ -19,11 +19,12 @@ From top to bottom:
 1. **Theme toggle** (fixed, top right; sun or moon icon).
 2. Gantry logo and the word **Gantry**.
 3. Card headed **Sign in** with the subtitle "Use your operator credentials to continue."
-4. An error box, shown only when there is an error.
+4. A notice, if your session ended by itself, and an error box, if there is an error.
 5. **Username** and **Password** fields.
 6. After the server asks for MFA: a divider, then the **Authenticator code** (or **Recovery code**) field with a switch link and help text.
 7. Submit button: **Sign in**, **Verify and sign in**, or **Signing in…**.
-8. Footer: "Bootstrap password: `GANTRY_ADMIN_PASSWORD`" and a **Documentation →** link to `/docs`.
+8. **Continue with `<provider>`**, one button for each enabled identity provider.
+9. Footer: "Bootstrap password: `GANTRY_ADMIN_PASSWORD`" and a **Documentation →** link to `/docs`.
 
 ## Controls reference
 
@@ -35,6 +36,7 @@ From top to bottom:
 | **Recovery code** | text | Placeholder `XXXX-XXXX-XXXX` | Blank: "Enter one of your single-use recovery codes." | Trimmed and sent as `recovery_code`. The server ignores spaces, hyphens and letter case. Each code works once. |
 | **Use recovery code** / **Use 6-digit code** | link button | Starts on the 6-digit code | — | Switches the MFA field type and clears the code and any error. |
 | **Sign in** / **Verify and sign in** | submit | Shows **Signing in…** and is disabled while the request runs | See flows | `POST /api/v4/auth/login/` with `{ user, password, totp_code? , recovery_code? }`, then `GET /api/v4/user/whoami/`. |
+| **Continue with `<provider>`** | button | One for each enabled provider | `The identity provider could not be reached…` if its issuer URL does not answer | `GET /api/v4/auth/oidc/{id}/authorize`, then opens the provider's sign-in page. |
 | Theme toggle | button | — | — | Switches light/dark theme (stored in `localStorage` `gantry.theme`). |
 | **Documentation →** | link | — | — | Opens `/docs` without signing in. |
 
@@ -92,17 +94,19 @@ These appear in the red error box exactly as the server returns them (`crates/ga
    - No codes left and no authenticator: an administrator must reset your MFA with `DELETE /api/v4/user/{username}/mfa`. The Users page has no button for this ([users.md](users.md)).
 5. To go back to the authenticator code, click **Use 6-digit code**.
 
-### SSO sign-in (OIDC)
+### Single sign-on (OIDC)
 
-The sign-in page has no SSO control. The server supports OIDC Authorization Code with PKCE:
+An administrator first sets up a provider under **Transfers → Folders & identity** (see [transfers.md](transfers.md)).
 
-1. An administrator configures and enables a provider under **Transfers → Folders & identity** (see [transfers.md](transfers.md)).
-2. A client calls `GET /api/v4/auth/oidc/{provider_id}/authorize`. The server returns JSON `{ authorize_url, state }` and sets a short-lived browser-binding cookie.
-3. The browser goes to `authorize_url` at the identity provider and signs in there.
-4. The provider redirects to `/api/v4/auth/oidc/callback` (or `/api/v4/auth/sso/callback`). The server checks the state, binding cookie and ID token, creates or updates the user with mapped roles and clearance, sets `gantry_session`, and redirects with `302` to `/`.
-   - Failure: `401 OIDC authentication failed` (shown as raw JSON in the browser, since this is not a console page). An unknown or disabled provider returns `404 SSO provider '<id>' not found`.
+1. Click **Continue with `<provider>`**. Gantry looks up the provider's sign-in address and opens it.
+2. Sign in there.
+3. The provider sends you back to Gantry, which checks its reply, sets your roles and clearance from your groups, and opens the console.
+   - `Your organisation signed you in, but you do not have access to Gantry…`: you have no Gantry account and the provider is not set to create one, your account is disabled, or a local account already has your name.
+   - `Single sign-on did not work…`: anything else, including cancelling at the provider. The reason is in the audit log under `auth.oidc.callback`.
 
-Because `authorize` returns JSON rather than a redirect, opening that URL directly in a browser shows the JSON. A user then has to open `authorize_url` by hand, or the operator must put an external link or portal in front of it. Behaviour unclear from source: no console page starts this flow.
+### Being signed out
+
+You are signed out after 15 minutes without activity, or 24 hours after signing in. The page then says so. An administrator can change the first with `GANTRY_SESSION_IDLE_MINUTES`. Moving the mouse or typing counts as activity, and so does another Gantry tab you are using. A page refreshing itself does not. Anything you had typed but not saved is lost.
 
 ### Recover from "Gantry API unreachable"
 

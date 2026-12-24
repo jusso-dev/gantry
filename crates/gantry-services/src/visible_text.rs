@@ -3,6 +3,13 @@
 //! `PROT<b>ECTED</b>` and `&#80;ROTECTED` both read as `PROTECTED` in a browser or mail program,
 //! but searching the file itself finds neither.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use unicode_normalization::char::is_combining_mark;
+use unicode_normalization::UnicodeNormalization;
+use unicode_security::confusable_detection::skeleton;
+
 /// Elements that start a new line. The rest run on, so text either side of them forms one word.
 const LINE_ELEMENTS: &[&str] = &[
     "address",
@@ -65,6 +72,65 @@ pub fn without_invisible_characters(text: &str) -> Option<String> {
 fn is_invisible(c: char) -> bool {
     matches!(c, '\0' | '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
         | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
+}
+
+/// Write letters that look like English ones as the English ones. Cyrillic and Greek have capitals
+/// drawn just like P, O, T, and E, and there are wide, bold, and accented versions of every letter.
+/// The result is only good for searching, because it garbles text that really is in another
+/// alphabet. Returns `None` if there is nothing to change.
+pub fn with_plain_letters(text: &str) -> Option<String> {
+    if text.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        // This splits accents from letters, and turns styled letters into plain ones.
+        for part in c.nfkd().filter(|part| !is_combining_mark(*part)) {
+            out.push(match english_lookalike(part) {
+                // A capital I and a small l look the same. The letter before says which it is.
+                Some('l')
+                    if part.is_uppercase() || out.ends_with(|p: char| p.is_ascii_uppercase()) =>
+                {
+                    'I'
+                }
+                Some(plain) => plain,
+                None => part,
+            });
+        }
+        changed |= !out.ends_with(c);
+    }
+    changed.then_some(out)
+}
+
+/// The English letter or digit that `c` can be mistaken for, from the Unicode list of confusables.
+fn english_lookalike(c: char) -> Option<char> {
+    static LOOKALIKES: OnceLock<HashMap<char, char>> = OnceLock::new();
+    if c.is_ascii() {
+        return Some(c);
+    }
+    LOOKALIKES
+        .get_or_init(|| {
+            // Characters that look alike share a skeleton. Letters go last to win over digits.
+            let plain: HashMap<String, char> = ('0'..='9')
+                .chain('A'..='Z')
+                .chain('a'..='z')
+                .map(|letter| (skeleton(letter.encode_utf8(&mut [0; 4])).collect(), letter))
+                .collect();
+            ('\u{80}'..='\u{1FFFF}')
+                .filter(|c| c.is_alphanumeric())
+                .filter_map(|c| {
+                    let looks: String = skeleton(c.encode_utf8(&mut [0; 4])).collect();
+                    plain.get(&looks).map(|letter| (c, *letter))
+                })
+                .collect()
+        })
+        .get(&c)
+        .copied()
 }
 
 /// The text a reader sees in a web page, HTML email, RTF document, or JSON file, or `None` if
@@ -593,6 +659,34 @@ mod tests {
         ] {
             let _ = displayed_text(source);
         }
+    }
+
+    #[test]
+    fn lookalike_letters_are_read_as_english() {
+        for (disguised, plain) in [
+            ("\u{420}ROT\u{415}CTED", "PROTECTED"),             // Cyrillic
+            ("\u{405}\u{415}\u{421}R\u{415}\u{422}", "SECRET"), // Cyrillic
+            ("S\u{395}CR\u{395}\u{3A4}", "SECRET"),             // Greek
+            ("OFF\u{406}C\u{406}AL", "OFFICIAL"), // Cyrillic I, which is drawn like a small l
+            ("OFF\u{399}C\u{399}AL", "OFFICIAL"), // Greek iota
+            ("\u{FF33}\u{FF25}\u{FF23}\u{FF32}\u{FF25}\u{FF34}", "SECRET"), // full width
+            (
+                "\u{1D412}\u{1D404}\u{1D402}\u{1D411}\u{1D404}\u{1D413}",
+                "SECRET",
+            ), // mathematical bold
+            ("S\u{C9}CR\u{118}T", "SECRET"),      // accents
+            ("SE\u{301}CRET", "SECRET"),          // an accent as a character of its own
+            ("4111 \u{FF11}\u{FF11}\u{FF11}\u{FF11}", "4111 1111"),
+            ("s\u{435}cret pr\u{43E}j\u{435}ct", "secret project"),
+        ] {
+            assert_eq!(with_plain_letters(disguised).as_deref(), Some(plain));
+        }
+        assert_eq!(with_plain_letters("PROTECTED"), None);
+        assert_eq!(
+            with_plain_letters("\u{4FDD}\u{8B77}"),
+            None,
+            "nothing looks English"
+        );
     }
 
     #[test]

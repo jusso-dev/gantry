@@ -918,6 +918,41 @@ pub async fn discover_oidc_metadata(
     Ok(doc)
 }
 
+/// Discovery documents fetched recently, by issuer. Starting a sign-in needs no login, so without
+/// this anyone could make Gantry call the identity provider as often as they liked.
+#[derive(Debug, Default)]
+pub struct OidcDiscoveryCache(Mutex<HashMap<String, (Instant, OidcDiscoveryDocument)>>);
+
+impl OidcDiscoveryCache {
+    const KEEP_FOR: Duration = Duration::from_secs(10 * 60);
+
+    /// The discovery document for `issuer_url`, checked to belong to that issuer.
+    pub async fn get(
+        &self,
+        http: &reqwest::Client,
+        issuer_url: &str,
+        allow_loopback_for_tests: bool,
+    ) -> Result<OidcDiscoveryDocument> {
+        let key = normalize_issuer(issuer_url);
+        let recent = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .filter(|(fetched, _)| fetched.elapsed() < Self::KEEP_FOR)
+            .map(|(_, doc)| doc.clone());
+        if let Some(doc) = recent {
+            return Ok(doc);
+        }
+        let doc = discover_oidc_metadata(http, issuer_url, allow_loopback_for_tests).await?;
+        verify_discovered_issuer(issuer_url, &doc.issuer)?;
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|_, (fetched, _)| fetched.elapsed() < Self::KEEP_FOR);
+        kept.insert(key, (Instant::now(), doc.clone()));
+        Ok(doc)
+    }
+}
+
 /// Fetch a provider's JSON Web Key Set from `jwks_uri`.
 pub async fn fetch_oidc_jwks(
     http: &reqwest::Client,

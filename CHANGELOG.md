@@ -9,7 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-24
+
+The first published version. The upgrade notes are for people who built Gantry from source before this.
+
 ### Upgrade notes
+- **People are signed out after 15 minutes without activity.** Set `GANTRY_SESSION_IDLE_MINUTES` to change this, or to `0` to turn it off. Scripts that use a session cookie are affected if they pause for longer; API keys are not.
+- **SAML providers and directory synchronization can no longer be turned on.** Neither ever worked. A SAML provider saved earlier is ignored.
+- **In the container, pictures and scanned pages are now read,** so more files will be held for markings and sensitive data, and scanned documents take longer to check: about a second or two a page. A file with more than 30 seconds of pictures is held (`GANTRY_OCR_SECONDS`). Leave `GANTRY_OCR_MODELS` empty to turn it off.
 - **Enabled connectors now run on their poll interval.** Previously they ran only when an administrator pressed the button. Disable any that should stay manual before upgrading.
 - **Files are held or blocked when a configured antivirus engine is unavailable.** Email is deferred with `451`, and ICAP blocks. Files above `TLP:AMBER` or at `PROTECTED` and higher are held if ClamAV is at a public address, because Gantry does not send them there.
 - **The email gateway now rebuilds attachments anywhere in a message.** Unsupported file types that used to pass because they were nested or unnamed are now quarantined, as they already were at the top level.
@@ -24,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **More PDFs, RTF files, and email will be held for markings and sensitive data,** because text that was missed before is now read (see Fixed). A PDF is also held if its fonts do not say which letters they draw.
 - **Files over 32 MB of plain text, and PDFs with over 4 MB of text, are held for a marking check.** Previously only the first 4 MB was checked, without saying so.
 - **ICAP traffic is malware-scanned by default.** Set `sys.icap_malware_scan: false` on a CDR policy to opt out.
+
+### Added
+- **Single sign-on from the sign-in page,** with a button for each OpenID Connect provider. Setting one up in the console now works: it can allow accounts to be created at first sign-in, without which nobody new could sign in.
+- **Sessions end when nobody is using them** (ISM-0428). A page that refreshes itself does not keep one open.
+- **Markings, caveats, dirty words, and DLP matches are found in pictures and scanned pages,** in image files, PDFs, Office files, email, and archives, whichever way up the page is. A file with a picture that cannot be read is held. The models are included (`models/ocr`, CC BY-SA 4.0) and nothing is sent anywhere.
+- **Words written with look-alike letters are recognised,** such as `PROTECTED` with a Cyrillic `P`, wide or accented letters, or `PR0TECTED` with a zero.
 
 ### Security
 - **CDR now cleans a file as what its name opens as.** The content and declared type of a file used to choose the CDR engine, while the recipient's computer goes by the name. A file could be cleaned as the wrong format and released as "Clean" with working content. Tests: `file_name_match.rs`, `icap_file_names_e2e.rs`.
@@ -46,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Accounts and server:** the last active administrator cannot be removed, a deleted `admin` is not recreated while another administrator exists, and one silent TLS client no longer blocks new HTTPS connections.
 
 ### Fixed
+- **Single sign-on failed with Entra ID, Okta, and Keycloak** unless `authorization_endpoint` was set through the API. Gantry guessed the address from the issuer URL; it now asks the provider.
+- Editing an identity provider in the console reset its client secret variable, allowed tenants, and endpoints.
+- A failed single sign-on left people looking at raw JSON.
 - The email gateway and diode ingest never ran a malware scan; both passed files on with a threat score of 0. ICAP only rebuilt files.
 - An unreachable ClamAV or Defender was recorded, and cached, as a clean result.
 - Archive contents beyond the depth or file-count limits were skipped without any sign that they had not been scanned.
@@ -147,7 +163,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.1.0] - 2026-12-18
+## Before the first release (18 December 2026)
 
 ### Added
 - **Single-Binary 7-Crate Rust Workspace + Embedded React 19 Console:** `gantry-markings`, `gantry-models`, `gantry-identify`, `gantry-store`, `gantry-services`, `gantry-core`, and `gantry-server`, with embedded Vite 6 + React 19 + TypeScript + Tailwind CSS v4 SPA via `rust-embed`.

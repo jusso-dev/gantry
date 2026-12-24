@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { ApiError, authApi } from '../api/client';
+import { ApiError, SIGN_IN_NEEDED_EVENT, authApi } from '../api/client';
 import type { WhoAmIResponse } from '../api/types';
+import { hasUnreportedInput, msSinceInput, trackInput } from '../lib/activity';
 
 export type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated' | 'error';
 
@@ -8,6 +9,8 @@ interface AuthContextValue {
   status: AuthStatus;
   user: WhoAmIResponse | null;
   errorMessage: string | null;
+  /** Why the person is back at the sign-in page, if they did not sign out themselves. */
+  signedOutNotice: string | null;
   refresh: () => Promise<void>;
   login: (
     username: string,
@@ -23,12 +26,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>('loading');
   const [user, setUser] = useState<WhoAmIResponse | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [signedOutNotice, setSignedOutNotice] = useState<string | null>(null);
+  const idleSecs = user && !user.no_auth ? user.session_idle_secs ?? 0 : 0;
 
   const refresh = useCallback(async () => {
     try {
       const me = await authApi.whoami();
       setUser(me);
       setErrorMessage(null);
+      setSignedOutNotice(null);
       setStatus('authenticated');
     } catch (err) {
       if (err instanceof ApiError && (err.statusCode === 401 || err.statusCode === 403)) {
@@ -45,6 +51,57 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Leaving the page up after the session ends would keep showing files to whoever is there.
+  useEffect(() => {
+    if (status !== 'authenticated') return;
+
+    // A check can finish after somebody has signed out and in again, when it no longer applies.
+    let current = true;
+    const checkSession = async () => {
+      try {
+        await authApi.whoami();
+      } catch (err) {
+        if (!current || !(err instanceof ApiError) || err.statusCode !== 401) return;
+        const wasIdle = idleSecs > 0 && msSinceInput() >= (idleSecs - 60) * 1000;
+        setSignedOutNotice(
+          wasIdle
+            ? `You were signed out after ${Math.round(idleSecs / 60)} minutes without activity.`
+            : 'Your session has ended. Sign in again to continue.'
+        );
+        setUser(null);
+        setStatus('unauthenticated');
+      }
+    };
+
+    let checking = false;
+    const onSignInNeeded = () => {
+      // The check itself fires this event when the session has ended.
+      if (checking) return;
+      checking = true;
+      void checkSession().finally(() => {
+        checking = false;
+      });
+    };
+
+    const stopTracking = trackInput();
+    window.addEventListener(SIGN_IN_NEEDED_EVENT, onSignInNeeded);
+    const timer = window.setInterval(() => {
+      if (idleSecs <= 0) return;
+      if (hasUnreportedInput()) {
+        authApi.reportInput().catch(() => undefined);
+      } else if (msSinceInput() >= idleSecs * 1000) {
+        // Somebody may be active in another tab, so ask the server.
+        onSignInNeeded();
+      }
+    }, 20_000);
+    return () => {
+      current = false;
+      stopTracking();
+      window.removeEventListener(SIGN_IN_NEEDED_EVENT, onSignInNeeded);
+      window.clearInterval(timer);
+    };
+  }, [status, idleSecs]);
 
   const login = useCallback(
     async (
@@ -69,7 +126,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ status, user, errorMessage, refresh, login, logout }}>
+    <AuthContext.Provider
+      value={{ status, user, errorMessage, signedOutNotice, refresh, login, logout }}
+    >
       {children}
     </AuthContext.Provider>
   );

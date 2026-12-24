@@ -659,14 +659,18 @@ async fn process_and_relay_message(
             } => (plaintext_bytes, None),
             DecryptOutcome::FailedClosed { reason, .. } => (att_bytes.clone(), Some(reason)),
         };
-        let att_report = inspect_file_markings_and_keywords(
-            &eff_bytes,
-            &att_name,
-            &declared_cls,
-            &target_cls,
-            &dir_policy,
-            &storage.markings,
-        );
+        let att_report = {
+            let (bytes, name) = (eff_bytes.clone(), att_name.clone());
+            let (declared, target) = (declared_cls.clone(), target_cls.clone());
+            let (policy, markings) = (dir_policy.clone(), storage.markings.clone());
+            tokio::task::spawn_blocking(move || {
+                inspect_file_markings_and_keywords(
+                    &bytes, &name, &declared, &target, &policy, &markings,
+                )
+            })
+            .await
+            .context("SMTP attachment marking inspection task failed")?
+        };
 
         // Mail clients open every part, so message text is scanned too. A locked attachment holds the
         // message below, and scanning it would find nothing.

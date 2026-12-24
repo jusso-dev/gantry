@@ -1,0 +1,262 @@
+name: Release
+
+# Publishes a version when its tag is pushed:
+#   git tag -a v0.1.0 -m "Gantry 0.1.0" && git push origin v0.1.0
+# A tag with a suffix, such as v0.1.0-rc.1, is published as a pre-release.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/yumaitau/gantry
+
+jobs:
+  check:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check that the tag matches the code
+        id: version
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::Not a version: $version"; exit 1; }
+          in_code="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "${version%%-*}" != "$in_code" ]; then
+            echo "::error::The tag says ${version%%-*} but Cargo.toml says $in_code"; exit 1
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::The tag is not on main"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [[ "$version" == *-* ]] && echo "prerelease=true" >> "$GITHUB_OUTPUT" || echo "prerelease=false" >> "$GITHUB_OUTPUT"
+
+      - name: Check that CI passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" --jq .total_count)"
+          [ "$passed" -gt 0 ] || { echo "::error::CI has not passed on main for $GITHUB_SHA"; exit 1; }
+
+  image:
+    name: Build and scan (${{ matrix.arch }})
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ needs.check.outputs.version }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Check that it starts and that its sandbox works
+        env:
+          TAG: ${{ env.IMAGE }}:${{ needs.check.outputs.version }}-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker run -d --name gantry -p 18080:8080 -e GANTRY_ADMIN_PASSWORD=release-check-password \
+            --cap-drop=ALL --security-opt=no-new-privileges:true "$TAG"
+          trap 'docker logs gantry' ERR
+          for _ in $(seq 1 30); do curl -fs http://127.0.0.1:18080/readyz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:18080/readyz | grep -q '"status":"ready"'
+          docker exec gantry /usr/local/bin/gantry --sandbox-selftest | grep -q '"seccomp_supported":true'
+          docker logs gantry 2>&1 | grep -q 'reading the text in pictures'
+
+      - name: Scan with Trivy (HIGH/CRITICAL gate)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ needs.check.outputs.version }}-${{ matrix.arch }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Take the program out of the image
+        env:
+          TAG: ${{ env.IMAGE }}:${{ needs.check.outputs.version }}-${{ matrix.arch }}
+          NAME: gantry-${{ needs.check.outputs.version }}-linux-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$NAME/models"
+          docker cp gantry:/usr/local/bin/gantry "$NAME/gantry"
+          docker cp gantry:/usr/share/gantry/ocr "$NAME/models/ocr"
+          cp LICENSE NOTICE README.md CHANGELOG.md "$NAME/"
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" -czf "$NAME.tar.gz" "$NAME"
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: archive-${{ matrix.arch }}
+          path: gantry-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Push the image
+        env:
+          TAG: ${{ env.IMAGE }}:${{ needs.check.outputs.version }}-${{ matrix.arch }}
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$TAG"
+
+  publish:
+    name: Sign and publish
+    needs: [check, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # It has no version tag until it has been signed and checked, so that a release that fails
+      # part of the way leaves nothing behind that people could pull by mistake.
+      - name: Join the images
+        id: join
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:$VERSION-unverified" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION-unverified" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$digest" == sha256:* ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: List the components (CycloneDX)
+        uses: anchore/sbom-action@9f7302141466aa6482940f15371237e9d9f4c34a # v0.19.0
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.join.outputs.digest }}
+          format: cyclonedx-json
+          output-file: dist/gantry-${{ needs.check.outputs.version }}.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Check that the list includes the Rust packages
+        run: jq -e '[.components[].name] | index("axum") and index("tokio")' "dist/gantry-$VERSION.cdx.json"
+
+      - name: Sign the image and its component list
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.join.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes --recursive "$REF"
+          cosign attest --yes --type cyclonedx --predicate "dist/gantry-$VERSION.cdx.json" "$REF"
+
+      - name: Sign the checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum gantry-* > SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+
+      - name: Attest how the image was built
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.join.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest how the archives were built
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/gantry-*
+
+      - name: Check the signatures
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.join.outputs.digest }}
+          SIGNER: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+          ISSUER: https://token.actions.githubusercontent.com
+        run: |
+          set -euo pipefail
+          cosign verify --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER" "$REF" > /dev/null
+          cd dist
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity "$SIGNER" --certificate-oidc-issuer "$ISSUER" SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Give the image its version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.join.outputs.digest }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tags=(-t "$IMAGE:$VERSION")
+          # Repeating an old release must not make it the latest again.
+          newest="$( (gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName'; echo "v$VERSION") | sort -V | tail -1)"
+          if [ "$PRERELEASE" = false ] && [ "$newest" = "v$VERSION" ]; then tags+=(-t "$IMAGE:latest"); fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE@$DIGEST"
+          published="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          [ "$published" = "$DIGEST" ] || { echo "::error::Published $published instead of $DIGEST"; exit 1; }
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.join.outputs.digest }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          {
+            echo '```bash'
+            echo "docker pull $IMAGE:$VERSION"
+            echo '```'
+            echo
+            echo "Image digest: \`$DIGEST\`. [How to check the signatures](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/RELEASES.md)."
+            echo
+            awk -v v="${VERSION%%-*}" '$0 ~ "^## \\[" v "\\]" {on=1; next} on && /^## / {exit} on' CHANGELOG.md
+          } > notes.md
+          flags=(--title "Gantry $VERSION" --notes-file notes.md --verify-tag)
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}"

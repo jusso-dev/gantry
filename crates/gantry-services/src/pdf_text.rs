@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Encoding, Object};
 
+use crate::picture_text::InlinePictures;
+
 /// Glyphs that cannot be read before the text as a whole counts as unread. Bullets and other
 /// symbols often come from fonts that do not say what they are.
 const MAX_UNREAD_GLYPHS: usize = 16;
@@ -32,6 +34,7 @@ pub struct PdfText {
     pub forms: ShownText,
     /// Whether some of the text could not be read.
     pub incomplete: bool,
+    pub inline_pictures: InlinePictures,
 }
 
 /// Read the text of every page and form, unpacking at most `max_bytes` of drawing instructions.
@@ -45,6 +48,7 @@ pub fn pdf_shown_text(doc: &Document, max_bytes: usize) -> PdfText {
         unread_word: Vec::new(),
         incomplete: doc.is_encrypted(),
         no_fonts: !doc.objects.values().any(declares_font),
+        inline_pictures: InlinePictures::default(),
     };
     let (mut pages, mut forms) = (ShownText::default(), ShownText::default());
     let mut every_font = BTreeMap::new();
@@ -81,6 +85,7 @@ pub fn pdf_shown_text(doc: &Document, max_bytes: usize) -> PdfText {
         pages,
         forms,
         incomplete: reader.incomplete || too_many || nothing_read,
+        inline_pictures: reader.inline_pictures,
     }
 }
 
@@ -112,6 +117,7 @@ struct Reader<'a> {
     incomplete: bool,
     /// The file declares no font at all, so a viewer can only show its text as plain letters.
     no_fonts: bool,
+    inline_pictures: InlinePictures,
 }
 
 /// True when `object` declares a font or could select one.
@@ -182,6 +188,12 @@ impl<'a> Reader<'a> {
                     pen.line.1 -= pen.size * pen.scale;
                     pen.moved = true;
                 }
+                "BI" => match operation.operands.first() {
+                    Some(Object::Stream(picture)) => {
+                        self.inline_pictures.pictures.push(picture.clone());
+                    }
+                    _ => self.inline_pictures.unread = true,
+                },
                 // The page itself moved, by an amount that is not tracked.
                 "cm" | "Do" => {
                     self.unread_word.clear();

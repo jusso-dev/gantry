@@ -4414,6 +4414,7 @@ async fn government_tender_pillars_cross_domain_sod_mfa_shares_idempotency_and_c
                 "kind": "oidc",
                 "enabled": true,
                 "issuer_url": "https://login.microsoftonline.com/tenant/v2.0",
+                "authorization_endpoint": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
                 "client_id": "gantry-client-id",
                 "redirect_uri": "https://gantry.gov.au/api/v4/auth/oidc/entra-gov/callback",
                 "scopes": ["openid", "profile", "email"],
@@ -4439,6 +4440,10 @@ async fn government_tender_pillars_cross_domain_sod_mfa_shares_idempotency_and_c
         .as_str()
         .unwrap()
         .contains("code_challenge_method=S256"));
+    assert!(oidc_auth["api_response"]["authorize_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize?"));
 }
 
 #[tokio::test]

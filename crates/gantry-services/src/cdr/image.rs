@@ -43,7 +43,7 @@ impl SupportedImageFormat {
         }
     }
 
-    const fn image_crate_format(self) -> ImageFormat {
+    pub(crate) const fn image_crate_format(self) -> ImageFormat {
         match self {
             Self::Jpeg => ImageFormat::Jpeg,
             Self::Png => ImageFormat::Png,

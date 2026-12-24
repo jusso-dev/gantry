@@ -1205,7 +1205,7 @@ pub struct MfaStatusResponse {
     pub pending: bool,
 }
 
-/// Enterprise SSO (OIDC / OAuth2 / SAML) identity provider configuration.
+/// Enterprise SSO (OpenID Connect) identity provider configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SsoProviderConfig {
     pub id: String,
@@ -1247,7 +1247,7 @@ pub struct SsoProviderConfig {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Enterprise LDAP / Active Directory synchronization configuration.
+/// Settings for LDAP / Active Directory synchronization, which is not available yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryConfig {
     #[serde(default)]

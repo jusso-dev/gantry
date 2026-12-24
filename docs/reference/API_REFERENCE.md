@@ -524,6 +524,7 @@ Source: `crates/gantry-server/src/routes/auth.rs`. All four mutating routes and 
 | `classification_definition` | object | Same payload as `GET /api/v4/system/classification`: `enforce`, `unrestricted`, `restricted`, `dynamic_groups`, `levels[]` (`lvl`, `name`, `short_name`, `aliases`, `description`, `is_hidden`, `css`, `styles{color,banner,text}`), `levels_map` (name, short name and alias to level number), `required`, `groups`, `subgroups`. |
 | `system_config` | object | `version`, `no_auth`, `alert_threshold`, `max_file_size`, `default_ttl`, `default_max_depth`, `default_max_extracted`, `stages` (service stage names), `verdict_thresholds` (`{safe:-1, info:0, suspicious:100, malicious:500, highly_malicious:1000}`). |
 | `no_auth` | bool | `true` when the server runs in no-auth mode. |
+| `session_idle_secs` | int | Seconds without activity before the session ends. `0` means no limit. |
 
 **Errors:** the [authentication errors](#22-resolution-order-authuser).
 
@@ -6376,15 +6377,15 @@ Source: `crates/gantry-server/src/routes/transfers.rs:4710-5580` and `crates/gan
 |---|---|---|---|---|
 | `id` | string | yes (serde) | — | Overwritten by the path parameter. |
 | `name` | string | yes (serde) | — | Trimmed. Empty becomes `id`. |
-| `kind` | string | no | `"oidc"` | Trimmed and lowercased. Must be `oidc`, `oauth2` or `saml`. All are handled by the OIDC flow; no SAML flow exists in this code. |
+| `kind` | string | no | `"oidc"` | Trimmed and lowercased. Must be `oidc` or `oauth2`. Both use the OIDC flow. `saml` is refused. |
 | `enabled` | bool | no | `false` | |
 | `issuer_url` | string | yes (serde) | — | Trimmed. May be `""` only if `authorization_endpoint` is set. Must pass OIDC URL validation if non-empty. |
-| `authorization_endpoint` | string \| null | no | null | If absent, `<issuer_url>/authorize` is used. |
+| `authorization_endpoint` | string \| null | no | null | If absent, found through discovery when a sign-in starts. |
 | `token_endpoint` | string \| null | no | null | If absent, found through discovery at callback time. |
 | `jwks_uri` | string \| null | no | null | Same. |
 | `userinfo_endpoint` | string \| null | no | null | Validated and stored. Not used by the callback. |
 | `client_id` | string | yes | — | Must not be empty. |
-| `client_secret_env` | string \| null | no | null | Environment variable name. Must start with `GANTRY_OIDC_`, be longer than the prefix, be at most 128 characters, and use only `A-Z0-9_`. Never returned by the API. |
+| `client_secret_env` | string \| null | no | null | Environment variable name. Must start with `GANTRY_OIDC_`, be longer than the prefix, be at most 128 characters, and use only `A-Z0-9_`. Never returned by the API. If a `PUT` leaves it out, the saved value is kept; send `""` to clear it. |
 | `redirect_uri` | string | no | `""` | If empty, the placeholder `https://gantry.invalid/api/v4/auth/oidc/callback` is used. |
 | `scopes` | string[] | no | `[]` | If empty, `openid profile email` is used. |
 | `group_claim` | string | no | `"groups"` | Extra claim read for groups. |
@@ -6440,7 +6441,8 @@ Source: `crates/gantry-server/src/routes/transfers.rs:4710-5580` and `crates/gan
 
 **Errors (400)**
 - `"SSO provider name must be 1-64 characters …"`
-- `"SSO provider kind must be one of: oidc, oauth2, saml"`
+- `"SSO provider kind must be one of: oidc, oauth2"`
+- `"SAML sign-in is not available. Connect the identity provider with OpenID Connect (kind 'oidc')"`
 - `"client_secret_env must start with 'GANTRY_OIDC_' and contain only uppercase ASCII letters, digits, and underscores"`
 - `"OIDC client_id must not be empty"`
 - `"OIDC issuer_url or auth_endpoint must be provided"`
@@ -6478,7 +6480,7 @@ The API key needs ACL `E` or `C`.
 
 #### `GET /api/v4/auth/oidc/{id}/authorize`
 **Auth:** **Unauthenticated.**
-**Purpose:** Starts an OIDC Authorisation Code + PKCE (`S256`) flow. It returns the IdP URL as JSON; it does not redirect. The browser must call this endpoint on the Gantry origin, so the binding cookie is set, and then navigate to `authorize_url`.
+**Purpose:** Starts an OIDC Authorisation Code + PKCE (`S256`) flow. It returns the IdP URL as JSON, which the sign-in page then opens; it does not redirect. The browser must call this endpoint on the Gantry origin, so the binding cookie is set, and then navigate to `authorize_url`.
 
 **Path parameters**
 
@@ -6488,7 +6490,7 @@ The API key needs ACL `E` or `C`.
 
 **Response** (no-store): `api_response` = `{authorize_url, state, provider_id}`, plus `Set-Cookie: gantry_oidc_binding=<64 hex>; Path=/; HttpOnly; SameSite=Lax; Max-Age=600[; Secure]`.
 
-`authorize_url` is `<authorization_endpoint or issuer_url/authorize>?response_type=code&client_id=…&redirect_uri=…&scope=…&state=<64 hex>&code_challenge=<b64url>&code_challenge_method=S256&nonce=<64 hex>`.
+`authorize_url` is `<authorization_endpoint, from the provider's settings or its discovery document>?response_type=code&client_id=…&redirect_uri=…&scope=…&state=<64 hex>&code_challenge=<b64url>&code_challenge_method=S256&nonce=<64 hex>`.
 
 **Errors**
 
@@ -6496,12 +6498,14 @@ The API key needs ACL `E` or `C`.
 |---|---|
 | 404 | `"SSO provider '<id>' not found"` (missing and disabled providers get the same response) |
 | 429 | `"Too many pending OIDC authorization requests; please retry shortly"` (10 000 pending states or more) |
+| 503 | `"The identity provider could not be reached. Try again, or ask an administrator to check its issuer URL"` |
 | 400 | URL build or validation error |
 
 **Behaviour notes:**
 - Expired states are purged on each call.
 - Stored state: state token, provider ID, PKCE verifier (43-character base64url of 32 random bytes), expiry now + 10 min, provider `updated_at`, SHA-256 hex of the binding cookie value, nonce, and the redirect URI used.
-- No audit entry.
+- The discovery document is kept for 10 minutes, so that starting many sign-ins does not flood the provider.
+- A failed lookup is recorded as `auth.oidc.authorize`. Otherwise there is no audit entry.
 
 ```bash
 curl -sS -c cookies.txt https://gantry.example/api/v4/auth/oidc/entra/authorize
@@ -6529,7 +6533,8 @@ Both routes use the same handler, `oidc_callback`.
 **Response**
 - If `Accept` contains `application/json`: 200 no-store, `api_response` = `{authenticated:true, provider_id, username, name, email, is_admin, roles, classification}`.
 - Otherwise: 302 with `Location: /` and `Cache-Control: no-store`, empty body.
-- Both forms set two cookies:
+- If it fails and `Accept` contains `text/html`, as a browser sends: 302 to `/?sso_error=no_account` instead of a 403, or `/?sso_error=failed` instead of any other error.
+- Both successful forms set two cookies:
   - `Set-Cookie: gantry_session=<token>; Path=/; HttpOnly; SameSite=Lax; Max-Age=<session_duration_secs>[; Secure]`
   - `Set-Cookie: gantry_oidc_binding=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0[; Secure]`
 
@@ -6606,7 +6611,7 @@ There is a single row with ID `default`. No LDAP sync implementation in `gantry-
 
 **Errors (400)**
 - `"Directory protocol must be 'ldaps' or 'ldap_starttls' (plaintext LDAP is not permitted)"`
-- `"Directory host is required when directory synchronization is enabled"`
+- `"Directory synchronization is not available. Use an OpenID Connect provider, which can map directory groups to roles and clearances"` when `enabled` is `true`
 
 **Behaviour notes:** Audit action `directory.save`, target `default`, detail `{enabled, protocol, host, port, base_dn, sync_interval_mins}`.
 
@@ -8786,7 +8791,7 @@ These were found while reading the handlers. Each item gives a file and line ref
 - `put_connector` accepts client-supplied runtime counters (`last_run`, `files_processed`, `files_quarantined`) and stores them unchanged (`transfers.rs:3620-3677`).
 - `poll_interval_secs` is clamped to a minimum of 5, but scheduled runs are at least 10 seconds apart.
 - For SharePoint, `delete_source_after_ingest` does not delete the remote item, unlike the other remote kinds.
-- SSO `kind` accepts `oauth2` and `saml` (`transfers.rs:4765`), but no handler branches on `kind`; all providers go through the OIDC flow. `userinfo_endpoint` is validated (`transfers.rs:4817`) but never used.
+- `userinfo_endpoint` is validated (`transfers.rs:4817`) but never used.
 - `DirectoryConfig` is stored but nothing reads it for LDAP sync. `bind_password_env` has no `GANTRY_*` namespace restriction (`transfers.rs:5553`), unlike `client_secret_env` and `secret_env`.
 - Receipt and status access uses owner-or-effective-admin with a case-sensitive username comparison (`transfers.rs:5612, 5837`). `caller_can_view_quarantine_item` uses approver/auditor roles and a case-insensitive comparison (`transfers.rs:855-858`). Approvers and auditors therefore get 404 on status and receipt for other users' transfers.
 - `package_diode_transfer` checks clearance only for `classification`, not `highest_detected_marking` (`transfers.rs:6191`). The receipt and status endpoints check both.

@@ -300,6 +300,9 @@ jobs:
           format: cyclonedx-json
           output-file: gantry-sbom.cdx.json
 
+      - name: Check that the SBOM includes the Rust packages
+        run: jq -e '[.components[].name] | index("axum") and index("tokio")' gantry-sbom.cdx.json
+
       - name: Upload CycloneDX SBOM artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

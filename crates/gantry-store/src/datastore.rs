@@ -1211,6 +1211,7 @@ impl Datastore {
         conn.execute_batch(SCHEMA_SQL)?;
         migrate_access_lvl_columns(&mut conn)?;
         migrate_oidc_states_columns(&mut conn)?;
+        migrate_sessions_last_active(&mut conn)?;
         migrate_audit_log_hash_chain(&mut conn)?;
         // Invalidate any legacy unhashed session tokens that are not 64-char SHA-256 hex digests.
         conn.execute("DELETE FROM sessions WHERE length(token) != 64", [])?;
@@ -4067,12 +4068,13 @@ impl Datastore {
         let conn = self.conn()?;
         let token_hash = hash_api_key(&session.token);
         conn.execute(
-            "INSERT INTO sessions (token, username, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO sessions (token, username, created_at, expires_at, last_active_at)
+             VALUES (?1, ?2, ?3, ?4, ?3)
              ON CONFLICT(token) DO UPDATE SET
                 username = excluded.username,
                 created_at = excluded.created_at,
-                expires_at = excluded.expires_at",
+                expires_at = excluded.expires_at,
+                last_active_at = excluded.last_active_at",
             params![
                 token_hash,
                 session.username,
@@ -4114,6 +4116,51 @@ impl Datastore {
             created_at,
             expires_at,
         }))
+    }
+
+    /// Like [`Self::get_session`], but a session nobody has used for `idle_secs` is deleted and
+    /// `None` is returned. An `idle_secs` of 0 or less sets no limit.
+    ///
+    /// `by_person` says that somebody is at the screen, which restarts the clock. A page that
+    /// refreshes itself must pass `false`, or an unattended one would never be signed out.
+    pub fn get_active_session(
+        &self,
+        token: &str,
+        idle_secs: i64,
+        by_person: bool,
+    ) -> StoreResult<Option<Session>> {
+        /// Saves writing to the database on every request.
+        const RECORD_EVERY_SECS: i64 = 10;
+
+        if idle_secs <= 0 {
+            return self.get_session(token);
+        }
+        let conn = self.conn()?;
+        let token_hash = hash_api_key(token);
+        let now = Utc::now();
+        // End it before looking it up. The other way round, two requests at the same moment could
+        // both find it, and the one that did not delete it would be let in.
+        conn.execute(
+            "DELETE FROM sessions
+             WHERE token = ?1 AND COALESCE(last_active_at, created_at) <= ?2",
+            params![
+                &token_hash,
+                fmt_dt(now - ChronoDuration::seconds(idle_secs))
+            ],
+        )?;
+        if by_person {
+            conn.execute(
+                "UPDATE sessions SET last_active_at = ?2
+                 WHERE token = ?1 AND COALESCE(last_active_at, created_at) <= ?3",
+                params![
+                    &token_hash,
+                    fmt_dt(now),
+                    fmt_dt(now - ChronoDuration::seconds(RECORD_EVERY_SECS.min(idle_secs / 4)))
+                ],
+            )?;
+        }
+        drop(conn);
+        self.get_session(token)
     }
 
     pub fn delete_session(&self, token: &str) -> StoreResult<bool> {
@@ -7980,6 +8027,24 @@ fn migrate_oidc_states_columns(conn: &mut rusqlite::Connection) -> StoreResult<(
     Ok(())
 }
 
+fn migrate_sessions_last_active(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+    let present = conn
+        .prepare("PRAGMA table_info(sessions)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|col| col == "last_active_at");
+    if !present {
+        conn.execute("ALTER TABLE sessions ADD COLUMN last_active_at TEXT", [])?;
+        // Count from the upgrade, so that people who are signed in are not all signed out by it.
+        conn.execute(
+            "UPDATE sessions SET last_active_at = ?1",
+            params![fmt_dt(Utc::now())],
+        )?;
+    }
+    Ok(())
+}
+
 const CLASSIFIED_TABLES: &[&str] = &[
     "submissions",
     "files",
@@ -8613,7 +8678,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
     username TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
+    expires_at TEXT NOT NULL,
+    last_active_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);

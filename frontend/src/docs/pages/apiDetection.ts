@@ -1013,7 +1013,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
       },
       {
         id: 'ep-sso',
-        heading: 'Endpoints: SSO, OIDC and LDAP directory',
+        heading: 'Endpoints: single sign-on',
         table: {
           headers: ['Method', 'Path', 'What it does', 'Access'],
           rows: [
@@ -1037,7 +1037,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
               cells: [
                 'GET',
                 '`/api/v4/auth/oidc/{id}/authorize`',
-                'Starts an OIDC Authorisation Code + PKCE flow. Returns `authorize_url` as JSON and sets a binding cookie; it does not redirect.',
+                'Starts an OIDC Authorisation Code + PKCE flow. Returns `authorize_url` as JSON and sets a binding cookie. The sign-in page then opens that address.',
                 'None',
               ],
             },
@@ -1045,7 +1045,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
               cells: [
                 'GET',
                 '`/api/v4/auth/oidc/callback`, `/auth/sso/callback`',
-                'Completes the OIDC login, maps groups to roles and clearance, provisions the user and issues a session.',
+                'Completes the OIDC login, maps groups to roles and clearance, provisions the user and issues a session. If it fails in a browser, it returns to the sign-in page.',
                 'None (OIDC state and binding cookie)',
               ],
             },
@@ -1053,16 +1053,11 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
               cells: [
                 'GET / PUT',
                 '`/api/v4/auth/directory`',
-                'Read or save the LDAP directory configuration. Plaintext LDAP is rejected.',
+                'Read or save LDAP directory settings for a later release. Synchronisation cannot be turned on.',
                 'Admin',
               ],
             },
           ],
-        },
-        callout: {
-          tone: 'warn',
-          title: 'SSO cannot be started from the sign-in page yet',
-          body: 'The console sign-in page has no SSO button, and the authorise endpoint returns JSON instead of redirecting. To sign in with OIDC, a client must call the authorise endpoint on the Gantry origin and then open `authorize_url` in the same browser.',
         },
       },
       {

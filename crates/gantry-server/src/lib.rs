@@ -286,6 +286,7 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
                 HeaderName::from_static("x-apikey"),
                 HeaderName::from_static("x-service-key"),
                 HeaderName::from_static("x-xsrf-token"),
+                HeaderName::from_static(auth::BACKGROUND_HEADER),
                 HeaderName::from_static("x-filename"),
                 HeaderName::from_static("x-file-name"),
                 HeaderName::from_static("x-gantry-policy-json"),

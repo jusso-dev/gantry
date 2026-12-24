@@ -179,7 +179,7 @@ Open your browser to Gantry (`https://<your-host>` or `http://127.0.0.1:8080`) a
 
 Gantry splits identity administration across three screens:
 - **System → Users** (`/admin/users`) — Create, inspect, and delete local operator accounts.
-- **Sanitize & transfer → Transfers → Folders & identity** (`/transfers`) — Configure TOTP MFA, OIDC PKCE SSO providers, and AD/LDAP directory settings (stored only; see below).
+- **Sanitize & transfer → Transfers → Folders & identity** (`/transfers`) — Configure TOTP MFA, watched folders, and single sign-on.
 - **System → Account** (`/account`) — Rotate your own password and create/revoke personal API keys.
 
 ### 1. Creating Operator Accounts & Clearance Levels
@@ -238,39 +238,25 @@ To reset a user's MFA (for example a lost device), an administrator calls `DELET
 Configure single sign-on (Entra ID / Azure AD, Okta, Keycloak, Authentik, PingFederate) with OIDC Authorization Code + PKCE (`S256`):
 
 1. Export the client secret in Gantry's environment (never store raw secrets in SQLite), e.g. `GANTRY_OIDC_CLIENT_SECRET=...`.
-2. Open **Transfers → Folders & identity** (`/transfers`) → **OIDC / SSO Providers** (or `PUT /api/v4/auth/sso/providers/{id}`).
+2. Open **Transfers → Folders & identity** (`/transfers`) → **Single sign-on** (or `PUT /api/v4/auth/sso/providers/{id}`).
 3. Fill in:
    - **Provider ID**: URL-safe identifier (e.g. `entra-prod` or `keycloak`)
    - **Display Name**: e.g. `Corporate Entra ID`
-   - **Protocol / Kind**: `oidc` (`oauth2` and `saml` are accepted but every provider uses the OIDC flow)
+   - **Protocol / Kind**: `oidc`. SAML is not available.
    - **Issuer URL**: e.g. `https://login.microsoftonline.com/<tenant-id>/v2.0`
    - **Client ID**: Application client ID from your IdP
    - **Client Secret Env Var**: `GANTRY_OIDC_CLIENT_SECRET` *(environment variable name, not the secret value)*
    - **Redirect URI**: `https://<your-gantry-host>/api/v4/auth/oidc/callback`
-   - **Scopes**: `openid`, `profile`, `email`, `groups`
+   - **Scopes**: `openid`, `profile`, `email`. Some providers, such as Okta, also need `groups`. Entra ID rejects it; add a groups claim to the app registration instead.
    - **Group Claim**: `groups`
    - **Role Mappings**: map IdP group names/IDs to Gantry roles (e.g. `SG-Gantry-Approvers` → `approver`, `SG-Gantry-Auditors` → `auditor`, `SG-Gantry-Admins` → `admin`). Only a mapped role of `admin` or `administrator` grants administrator rights; `administration` does not.
    - **Clearance Mappings**: map IdP groups to max classification (e.g. `SG-Clearance-NV1` → `SECRET`)
-4. Save and verify PKCE initiation via `GET /api/v4/auth/oidc/{id}/authorize` (returns `authorize_url` + 10-minute `state` token).
+   - **Create an account when someone first signs in**: tick this unless everyone already has an account from this provider. While it is off, nobody new can sign in.
+4. Save, sign out, and use the **Continue with …** button on the sign-in page. If it fails, the reason is in **Status → Security Audit Log** under `auth.oidc.authorize` if the provider's page never opened, and `auth.oidc.callback` if it did.
 
-### 5. Configuring AD / LDAP Directory Settings (TLS Required)
+### 5. Active Directory
 
-> **Stored configuration only.** Gantry saves and returns these settings, but no code in this release connects to the directory or synchronises users or groups. Configuring this section has no effect on sign-in or role assignment yet.
-
-1. Export the service account bind password as an environment variable (e.g. `GANTRY_LDAP_BIND_PASSWORD=...`).
-2. Open **Transfers → Folders & identity** (`/transfers`) → **Active Directory / LDAPS** (or `PUT /api/v4/auth/directory`).
-3. Configure:
-   - **Enabled**: `true`
-   - **Protocol**: `ldaps` (port `636`) or `ldap_starttls` (port `389`). *Plaintext `ldap://` is rejected by the backend.*
-   - **Host & Port**: e.g. `dc01.agency.internal`, port `636`
-   - **Base DN**: e.g. `DC=agency,DC=internal`
-   - **Bind DN**: e.g. `CN=svc-gantry,OU=ServiceAccounts,DC=agency,DC=internal`
-   - **Bind Password Env Var**: `GANTRY_LDAP_BIND_PASSWORD`
-   - **User Filter**: `(&(objectClass=user)(sAMAccountName={username}))`
-   - **Group Filter**: `(objectClass=group)`
-   - **Sync Interval (mins)**: `15` (`1`–`1440`)
-   - **Role & Clearance Mappings**: Map AD security groups to roles (`admin`, `approver`, `auditor`) and classification ceilings.
-4. Click **Save directory configuration** and check **Status → Security Audit Log** for `directory.save`.
+Gantry does not connect to Active Directory or LDAP itself. Use an OpenID Connect provider that does, such as Entra ID, AD FS, or Keycloak, and map its groups to roles and clearances as above. `PUT /api/v4/auth/directory` stores settings for a later release and refuses `enabled: true`.
 
 ### 6. Managing API Keys & External Worker Secrets
 
@@ -702,6 +688,9 @@ curl -fsS http://127.0.0.1:8080/readyz
 | `--static-dir` | `GANTRY_STATIC_DIR` | *(embedded)* | Override embedded React SPA with a local directory |
 | *(env only)* | `GANTRY_OSV_BUNDLE_PATH` / `GANTRY_OSV_ONLINE` | *(unset / `false`)* | Offline OSV JSON advisory bundle path / opt-in online OSV.dev lookup |
 | *(env only)* | `GANTRY_SIEM_ALLOW_RESTRICTED` | `false` | Permit SIEM export of `TLP:AMBER+STRICT`/`TLP:RED` or AU PSPF `PROTECTED`+ events |
+| `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | `15` | Minutes without activity before a person is signed out (`0` disables) |
+| `--ocr-models` | `GANTRY_OCR_MODELS` | *(off; on in the container)* | Folder with the text recognition models, which turns on reading of pictures and scanned pages |
+| `--ocr-seconds` | `GANTRY_OCR_SECONDS` | `30` | Seconds allowed for reading the pictures in one file; a file that needs longer is held |
 | `--require-mfa` | `GANTRY_REQUIRE_MFA` | `false` | Require TOTP enrolment before a reviewer can review quarantined transfers (the only place it is enforced) |
 
 This table is a selection. For every flag and environment variable, see the [Configuration Reference](reference/CONFIGURATION.md).

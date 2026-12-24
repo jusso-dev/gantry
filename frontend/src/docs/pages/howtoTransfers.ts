@@ -40,7 +40,7 @@ export const PAGES: DocPage[] = [
             { cells: ['Create a download (`read_only`) or `read_write` share', 'Approvers and admins'] },
             { cells: ['Revoke a share', 'The share’s creator or an admin'] },
             { cells: ['Enrol or disable TOTP', 'Each user for their own account, from an interactive session (not an API key)'] },
-            { cells: ['Watched folders, OIDC/SSO providers, AD/LDAPS', 'Administrators only'] },
+            { cells: ['Watched folders and single sign-on', 'Administrators only'] },
           ],
         },
       },
@@ -359,24 +359,23 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'identity-providers',
-        heading: '8. OIDC/SSO and AD/LDAPS (administrators)',
-        callout: {
-          tone: 'warn',
-          title: 'Stored configuration only',
-          body: 'SSO cannot be started from the browser: the sign-in page has no SSO button and the authorise endpoint returns JSON instead of redirecting. No code that connects to an LDAP directory or syncs users was found; the AD/LDAPS settings are stored and returned only.',
-        },
+        heading: '8. Single sign-on (administrators)',
         steps: [
           {
-            title: 'Export secrets on the Gantry host',
-            body: 'Put the OIDC client secret in an environment variable whose name starts with `GANTRY_OIDC_`, and the directory bind password in a variable such as `GANTRY_LDAP_BIND_PASSWORD`. Gantry stores only the variable names, never the secrets.',
+            title: 'Register Gantry with the provider',
+            body: 'Add it as a web application with the redirect URI `https://<your-gantry-host>/api/v4/auth/oidc/callback`. For Entra ID, also add a groups claim if you want to map groups.',
           },
           {
-            title: 'Save an OIDC provider',
-            body: 'In Configure OIDC provider fill Provider ID, Issuer URL and Client ID (required), plus secret variable, Group claim (`groups`), Scopes, Provider protocol (`OIDC (PKCE S256)`, `OAuth 2.0`, `SAML 2.0`), Redirect URI and group → role and group → clearance mappings, then Save OIDC provider.',
+            title: 'Put the client secret on the Gantry host',
+            body: 'Use an environment variable whose name starts with `GANTRY_OIDC_`, then restart Gantry. Gantry stores the name of the variable, not the secret.',
           },
           {
-            title: 'Save the directory configuration',
-            body: 'In Active Directory / LDAPS tick Enable, choose Transport (`LDAPS (TLS 636)` or `LDAP + StartTLS`; plaintext LDAP is rejected), set Port to match (it does not change automatically), fill host, DNs, filters, Sync interval (min) and mappings, then Save directory configuration.',
+            title: 'Save the provider',
+            body: 'Fill in Provider ID, Issuer URL, Client ID and the client secret variable, and map groups to roles and clearances. Tick "Create an account when someone first signs in" unless everyone already has an account from this provider.',
+          },
+          {
+            title: 'Try it',
+            body: 'Sign out and click Continue with your provider on the sign-in page. If it fails, the reason is in the audit log, under `auth.oidc.authorize` if the provider’s page never opened and `auth.oidc.callback` if it did.',
           },
         ],
       },
@@ -434,7 +433,7 @@ export const PAGES: DocPage[] = [
             { cells: ['List shares', 'Admins and auditors see all within clearance; others their own', 'Server'] },
             { cells: ['Revoke a share', 'Share creator or admin', 'Server only'] },
             { cells: ['TOTP enrol, verify, disable', 'Each user for their own account, interactive session only', 'Server'] },
-            { cells: ['Watched folders, OIDC/SSO, AD/LDAPS', 'Admin', 'UI hides panels; server'] },
+            { cells: ['Watched folders, single sign-on', 'Admin', 'UI hides panels; server'] },
           ],
         },
       },
@@ -989,15 +988,15 @@ export const PAGES: DocPage[] = [
     group: 'Console reference',
     title: 'Transfers: folders & identity',
     summary:
-      'Every control on the Folders & identity tab of Transfers: TOTP two-factor authentication, watched-folder connectors, OIDC/SSO providers and AD/LDAPS directory settings, with flows, states and known issues.',
+      'Every control on the Folders & identity tab of Transfers: TOTP two-factor authentication, watched-folder connectors, and single sign-on, with flows, states and known issues.',
     primaryAction: { label: 'Open Transfers', to: '/transfers' },
     sections: [
       {
         id: 'overview',
         heading: 'Layout and access',
         paragraphs: [
-          'The tab has three sections: Two-factor authentication (TOTP), available to every user; Watched folders (admin only); and OIDC & LDAPS (admin only). Non-admins see "Administrator privileges are required to manage watched folders." and "Administrator privileges are required to configure OIDC and LDAPS identity providers." and no admin calls are made.',
-          'A red section error banner with Retry appears when any load on this tab fails ("Failed loading MFA status", "Failed loading connectors", "Failed loading SSO providers", "Failed loading directory config"). Retry reloads TOTP status and, for admins, connectors, providers and directory settings. As with the page banner, a later successful load can hide an earlier failure.',
+          'The tab has three sections: Two-factor authentication (TOTP), available to every user; Watched folders (admin only); and Single sign-on (admin only). Non-admins see "Administrator privileges are required to manage watched folders." and "Only administrators can set up single sign-on." and no admin calls are made.',
+          'A red section error banner with Retry appears when any load on this tab fails ("Failed loading MFA status", "Failed loading connectors", "Failed loading SSO providers"). Retry reloads TOTP status and, for admins, connectors and providers. As with the page banner, a later successful load can hide an earlier failure.',
         ],
       },
       {
@@ -1177,7 +1176,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Provider row',
                 '—',
-                'Name, ID, `Enabled`/`Disabled`, issuer, `Client: <id>`, `Secret env: $<name>`, `Claim: <claim>`; pencil to edit, bin to delete (no confirmation).',
+                'Name, ID, `Enabled`/`Disabled`, issuer, `Client: <id>`, `Claim: <claim>`, and whether new people get an account; pencil to edit, bin to delete (no confirmation).',
               ],
             },
             { cells: ['Reset', '—', 'Clears the form.'] },
@@ -1199,18 +1198,18 @@ export const PAGES: DocPage[] = [
             { cells: ['Client ID (required)', 'Empty; placeholder "gantry-web"', '`client_id`.'] },
             {
               cells: [
-                'Client secret env var',
-                '`GANTRY_OIDC_CLIENT_SECRET`',
-                '`client_secret_env`; must start with `GANTRY_OIDC_`, upper-case letters, digits and `_`, up to 128 characters.',
+                'Client secret variable',
+                'Empty; never shown for a saved provider',
+                '`client_secret_env`; must start with `GANTRY_OIDC_`, upper-case letters, digits and `_`, up to 128 characters. Leave it blank to keep the saved one.',
               ],
             },
             { cells: ['Group claim', '`groups`', '`group_claim`.'] },
-            { cells: ['Scopes', '`openid, profile, email, groups`', 'Split on commas and spaces; empty becomes `openid`, `profile`, `email`.'] },
+            { cells: ['Scopes', '`openid, profile, email`', 'Split on commas and spaces. Add `groups` only if the provider needs it; Entra ID rejects it.'] },
             {
               cells: [
                 'Provider protocol',
-                '`OIDC (PKCE S256)` (default), `OAuth 2.0`, `SAML 2.0`',
-                '`kind` = `oidc`, `oauth2` or `saml`. Whether `oauth2` and `saml` have a working login flow is unclear.',
+                '`OIDC (PKCE S256)` (default), `OAuth 2.0`',
+                '`kind` = `oidc` or `oauth2`. Both use OpenID Connect. SAML is not available.',
               ],
             },
             { cells: ['Redirect URI (absolute)', '`<browser origin>/api/v4/auth/oidc/callback`', '`redirect_uri`.'] },
@@ -1222,68 +1221,34 @@ export const PAGES: DocPage[] = [
               ],
             },
             { cells: ['Group → clearance mappings', 'None', 'Group to clearance (e.g. `SECRET`). Blank rows are dropped.'] },
-            { cells: ['Enable OIDC provider', 'Checked', '`enabled`; only enabled providers can be used at login.'] },
+            { cells: ['Allowed Entra tenant IDs', 'Empty', 'Only needed when the issuer URL covers several tenants.'] },
+            { cells: ['Create an account when someone first signs in', 'Off', '`allow_jit_provisioning`. While it is off, nobody new can sign in with this provider.'] },
+            { cells: ['Enable OIDC provider', 'Checked', '`enabled`; enabled providers appear on the sign-in page.'] },
             { cells: ['Save OIDC provider', '—', '`PUT /api/v4/auth/sso/providers/{id}`. Toast `Saved OIDC/SSO provider "<id>".`'] },
           ],
         },
       },
       {
-        id: 'ldaps-controls',
-        heading: 'Active Directory / LDAPS: controls',
-        paragraphs: [
-          'Static notes: "TLS required (`ldaps` or `ldap_starttls`); plaintext LDAP is rejected." and "Bind passwords are read from the host environment variable at runtime and never stored in SQLite."',
-        ],
-        table: {
-          headers: ['Control', 'Values / default', 'What it does'],
-          rows: [
-            { cells: ['Reload', '—', '`GET /api/v4/auth/directory`.'] },
-            {
-              cells: [
-                'Enable LDAPS / AD directory integration',
-                'Server value (default off); status `Active`/`Disabled`',
-                '`enabled`. Enabled with no host: `400 "Directory host is required when directory synchronization is enabled"`.',
-              ],
-            },
-            {
-              cells: [
-                'Transport',
-                '`LDAPS (TLS 636)` (default), `LDAP + StartTLS`',
-                '`protocol` = `ldaps` or `ldap_starttls`. Does not change the port.',
-              ],
-            },
-            { cells: ['Directory host', 'Server value; placeholder "ad.agency.internal"', '`host`.'] },
-            { cells: ['Port', 'Server value (default 636); 1–65535', '`port`; non-numeric becomes 636.'] },
-            { cells: ['Base DN', 'Server value; fallback `DC=agency,DC=internal`', '`base_dn`.'] },
-            { cells: ['Bind DN', 'Server value; fallback `CN=svc-gantry,OU=ServiceAccounts,DC=agency,DC=internal`', '`bind_dn`.'] },
-            { cells: ['Bind password env var', 'Server value; fallback `GANTRY_LDAP_BIND_PASSWORD`', '`bind_password_env`; blank is stored as unset.'] },
-            { cells: ['User search filter', 'Server value (default `(objectClass=person)`)', '`user_filter`.'] },
-            { cells: ['Group search filter', 'Server value', '`group_filter`.'] },
-            { cells: ['Sync interval (min)', 'Server value (default 15); 1–1440', '`sync_interval_mins`.'] },
-            { cells: ['AD group DN → role mappings', 'Server mappings', '`role_mappings`.'] },
-            { cells: ['AD group DN → clearance mappings', 'Server mappings', '`clearance_mappings`.'] },
-            {
-              cells: [
-                'Save directory configuration',
-                '—',
-                '`PUT /api/v4/auth/directory`. Toast "Saved AD/LDAP directory sync configuration."',
-              ],
-            },
-          ],
-        },
-      },
-      {
         id: 'identity-flow',
-        heading: 'Flow: configure OIDC and AD/LDAPS',
+        heading: 'Flow: set up single sign-on',
         steps: [
-          { title: 'Export the secrets on the host', body: 'OIDC client secret in a `GANTRY_OIDC_…` variable; bind password in, for example, `GANTRY_LDAP_BIND_PASSWORD`.' },
-          { title: 'Save the OIDC provider', body: 'Fill the form, add mappings, keep Enable OIDC provider ticked and click Save OIDC provider. To remove it, click the bin: `Deleted OIDC provider "<id>".`' },
-          { title: 'Save the directory settings', body: 'Tick Enable, choose Transport and set Port to match (636 for LDAPS, typically 389 for StartTLS), fill the rest and click Save directory configuration. The form reloads from the server.' },
+          {
+            title: 'Register Gantry with the provider',
+            body: 'Add it as a web application with the redirect URI `https://<your-gantry-host>/api/v4/auth/oidc/callback`. For Entra ID, also add a groups claim if you want to map groups.',
+          },
+          {
+            title: 'Put the client secret on the Gantry host',
+            body: 'Use an environment variable whose name starts with `GANTRY_OIDC_`, then restart Gantry. Gantry stores the name of the variable, not the secret.',
+          },
+          {
+            title: 'Save the provider',
+            body: 'Fill in Provider ID, Issuer URL, Client ID and the client secret variable, and map groups to roles and clearances. Tick "Create an account when someone first signs in" unless everyone already has an account from this provider.',
+          },
+          {
+            title: 'Try it',
+            body: 'Sign out and click Continue with your provider on the sign-in page. If it fails, the reason is in the audit log, under `auth.oidc.authorize` if the provider’s page never opened and `auth.oidc.callback` if it did.',
+          },
         ],
-        callout: {
-          tone: 'warn',
-          title: 'Saved but not used for sign-in',
-          body: 'SSO cannot be started from the browser (the sign-in page has no SSO button and `GET /api/v4/auth/oidc/{id}/authorize` returns JSON instead of redirecting). No LDAP client that connects to the directory or syncs users was found.',
-        },
       },
       {
         id: 'known-issues',
@@ -1296,8 +1261,6 @@ export const PAGES: DocPage[] = [
         bullets: [
           'Editing a connector drops fields the form does not show (`mft_config`, `retention_days`, `retention_purpose`) and rewrites any kind other than `scheduled_pull` (for example `sftp`, `s3`) to `watched_folder`.',
           'No automatic connector polling was found; sweeps run only via Sweep now or the API.',
-          'Editing an OIDC provider resets hidden settings: `client_secret_env` is never returned, so `$GANTRY_OIDC_CLIENT_SECRET` is shown and saved; `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `userinfo_endpoint`, `allowed_tenant_ids` and `allow_jit_provisioning` are dropped.',
-          'No LDAP client was found; directory settings are stored only.',
           'Upper-case connector or provider IDs created through the API are lower-cased on save, creating a new record instead of updating the original.',
         ],
       },
