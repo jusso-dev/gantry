@@ -817,6 +817,7 @@ Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) 
 | `SYS-ZIP-LIMIT` | 9004 | CDR-1 (fallback) |
 | `TXT-ANSI-ESCAPE` | 6033 | CDR-1 (fallback) |
 | `TXT-BIDI-TROJAN` | 6031 | CDR-1 (fallback) |
+| `TXT-ENCODING` | 6036 | None; the text was converted to UTF-8 |
 | `TXT-INVALID-UTF8` | 6030 | CDR-1 (fallback) |
 | `TXT-INVISIBLE-STEGO` | 6032 | CDR-1 (fallback) |
 | `TXT-REBUILT` | 6035 | CDR-1 (fallback) |
@@ -946,7 +947,7 @@ A releasability caveat that was not declared holds the file. So does a codeword,
 
 **Where Gantry looks:** file names, text, headers and footers, comments, notes, properties, bullets, hidden and deleted text, attachments, embedded files, and archives up to three levels deep. Pictures and scanned pages are read if the text recognition models are installed. The rebuilt file is inspected as well, because that is the one that is released.
 
-**What is held because it cannot be read:** encrypted files, damaged files, files over the limits (512 entries in an archive, 128 MiB unpacked, 32 MiB of text in a document), Office files that are not in UTF-8 or UTF-16, and these formats: RAR, CAB, ARJ, LHA, ACE, cpio, RPM, LZ4, `winmail.dat`, OneNote, Outlook data files, Access databases, compiled help, disk images, Git packs, and Parquet.
+**What is held because it cannot be read:** encrypted files, encrypted messages in the text of an email or a file, damaged files, files over the limits (512 entries in an archive, 128 MiB unpacked, 32 MiB of text in a document), Office files that are not in UTF-8 or UTF-16, and these formats: RAR, CAB, ARJ, LHA, ACE, cpio, RPM, LZ4, `winmail.dat`, OneNote, Outlook data files, Access databases, compiled help, disk images, Git packs, and Parquet.
 
 **What it does not do:** Gantry looks for the words of a marking. It does not judge whether unmarked content is sensitive, and it does not calculate formulas or run scripts to see what they would show. Somebody who sets out to hide a marking may find a way, so use review by a second person for transfers from high to low.
 

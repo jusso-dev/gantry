@@ -26,9 +26,9 @@ use gantry_services::office_text::{
 use gantry_services::pdf_extras::{pdf_attachments, pdf_notes};
 use gantry_services::xml_text::decode_xml_part;
 use gantry_services::{
-    decode_encoded_words, displayed_text, extract_mime_parts, pdf_shown_text, picture_text,
-    preceded_document, read_ole2, rtf_objects, unpack_compressed, wide_runs, with_plain_letters,
-    without_invisible_characters, MimePartKind, Preceded,
+    decode_encoded_words, displayed_text, extract_mime_parts, holds_encrypted_text, pdf_shown_text,
+    picture_text, preceded_document, read_ole2, rtf_objects, unpack_compressed, wide_runs,
+    with_plain_letters, without_invisible_characters, MimePartKind, Preceded,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -909,6 +909,11 @@ fn extract_any_file(
             warnings,
             unpack_budget,
         );
+        if holds_encrypted_text(&text) {
+            warnings.push(format!(
+                "'{filename}' could not be read for marking inspection: it holds an encrypted message"
+            ));
+        }
         if !text.trim().is_empty() {
             let source = if depth == 0 {
                 "body".to_string()
@@ -1220,6 +1225,11 @@ fn extract_eml_segments(
         match (part.kind, attachment_depth) {
             (MimePartKind::Text, _) => match part.text() {
                 Ok(text) if text.len() <= MAX_EXTRACTED_TEXT_BYTES => {
+                    if holds_encrypted_text(&text) {
+                        warnings.push(format!(
+                            "Email '{filename}' could not be read for marking inspection: it holds an encrypted message"
+                        ));
+                    }
                     extract_data_uris(
                         &text,
                         filename,

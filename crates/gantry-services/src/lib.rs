@@ -62,7 +62,7 @@ pub use dlp::{
 };
 pub use embedded::{rtf_objects, EmbeddedFile};
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
-pub use extract::{unpack_compressed, ExtractService};
+pub use extract::{holds_encrypted_text, unpack_compressed, ExtractService};
 pub use frankenstrings::FrankenStringsService;
 pub use icap_av::{
     check_icap_av_health, extract_icap_threat, parse_icap_av_endpoints, probe_icap_av_endpoint,

@@ -968,6 +968,34 @@ pub fn unpack_compressed(data: &[u8], name: &str, max_bytes: usize) -> Option<Un
     is_tar_buffer(data).then(|| unpack_tar(data, max_bytes))
 }
 
+/// Whether text holds an encrypted message, as mail programs write one into the body of an email.
+/// Text that only mentions one, such as a guide, does not count.
+pub fn holds_encrypted_text(text: &str) -> bool {
+    use base64::Engine as _;
+
+    static MESSAGE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // The first line of the message itself, after any that describe it.
+    let message = MESSAGE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"-----BEGIN (?:PGP MESSAGE|AGE ENCRYPTED FILE|(PKCS7|CMS))-----",
+            r"(?s:.{0,1000}?)([A-Za-z0-9+/]{40,})",
+            r"|\$ANSIBLE_VAULT;[0-9.]+;",
+            r"|(?m:^|>)\s*U2FsdGVkX1[A-Za-z0-9+/]{20}",
+        ))
+        .expect("static regex")
+    });
+    message.captures_iter(text).any(|found| {
+        // This kind can also hold a certificate, which anyone can read.
+        let (Some(_), Some(data)) = (found.get(1), found.get(2)) else {
+            return true;
+        };
+        let data = data.as_str();
+        base64::engine::general_purpose::STANDARD
+            .decode(&data[..data.len() / 4 * 4])
+            .is_ok_and(|data| unreadable_container(&data).is_some())
+    })
+}
+
 /// What kind of file holds other files, or hides what it holds, in a way that cannot be read here.
 fn unreadable_container(data: &[u8]) -> Option<&'static str> {
     const STARTS: &[(usize, &[u8], &str)] = &[

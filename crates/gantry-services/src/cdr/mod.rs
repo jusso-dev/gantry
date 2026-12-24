@@ -12,6 +12,7 @@ mod ole2;
 mod ooxml;
 pub(crate) use ooxml::decode_xml_bytes;
 mod pdf;
+mod text_encoding;
 pub mod watermark;
 mod xml_json;
 
@@ -774,6 +775,7 @@ const ROUTINE_REMOVALS: &[&str] = &[
     "PDF-PRUNE",
     "PDF-SIG",
     "RTF-META",
+    "TXT-ENCODING",
 ];
 
 /// A PDF or ZIP that starts with something else.
@@ -1005,8 +1007,7 @@ fn probe_zip_container_kind(bytes: &[u8], max_entries: usize) -> ZipKindProbe {
 /// 4. `image-cdr` (JPEG, PNG, GIF, BMP, WebP pixel decode + clean re-encode)
 /// 5. `archive-cdr` (Recursive ZIP unpacking, Zip Slip handling, placeholders, `manifest.json`)
 ///
-/// Returns `(CdrAnalysisReport, Option<Vec<u8>>)` where the byte payload is `None` when
-/// `report.outcome == CdrOutcome::Disallowed`.
+/// Returns the report, and the rebuilt file only when the outcome is `Clean` or `Sanitised`.
 pub fn protect_bytes(
     bytes: &[u8],
     file_type: &str,
@@ -1015,7 +1016,7 @@ pub fn protect_bytes(
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
     let mut nested_archives = 0usize;
     let mut shared_uncompressed = 0u64;
-    protect_bytes_with_budget(
+    let (report, out) = protect_bytes_with_budget(
         bytes,
         file_type,
         filename,
@@ -1024,7 +1025,9 @@ pub fn protect_bytes(
         &mut nested_archives,
         &mut shared_uncompressed,
         Instant::now(),
-    )
+    );
+    let is_released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
+    (report, out.filter(|_| is_released))
 }
 
 pub(crate) fn protect_bytes_with_depth(
@@ -1109,6 +1112,46 @@ pub(crate) fn protect_bytes_with_budget(
             report.engine
         ),
     )
+}
+
+/// The report on a text file whose text was converted to UTF-8 before it was cleaned.
+fn as_converted(
+    mut report: CdrAnalysisReport,
+    out: Option<Vec<u8>>,
+    original_size: usize,
+    original_sha256: String,
+    character_set: &str,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    report.original_size = original_size;
+    report.original_sha256 = original_sha256;
+    let is_released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
+    let Some(mut out) = out.filter(|_| is_released) else {
+        return (report, None);
+    };
+    // Without this mark, Excel and browsers read accented letters as if the text were still in
+    // Windows-1252.
+    const MARK: &[u8] = b"\xEF\xBB\xBF";
+    let takes_mark =
+        matches!(report.mime.as_str(), "text/plain" | "text/html") || report.engine == "csv-cdr";
+    if takes_mark && !out.is_ascii() && !out.starts_with(MARK) {
+        out.splice(..0, MARK.iter().copied());
+    }
+    report.sanitized_size = out.len();
+    report.sanitized_sha256 = sha256_hex(&out);
+    report.outcome = CdrOutcome::Sanitised;
+    report.result_code = ProcessingResultCode::Sanitised.code();
+    report.result_label = ProcessingResultCode::Sanitised.label().to_string();
+    report.remedy_items.push(make_item(
+        6036,
+        "TXT-ENCODING",
+        "text.structure",
+        &report.sanitized_filename,
+        format!("Text saved as {character_set} was converted to UTF-8"),
+        "low",
+        "remedied",
+        1,
+    ));
+    (report, Some(out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1678,6 +1721,27 @@ fn clean_with_matching_engine(
     let suits_name =
         |engine: &str, mime: &str| file_name::engine_suits_name(engine, mime, filename);
 
+    // Email and RTF say which character set each piece of text is in, and are read byte by byte.
+    let is_email = suits_name("email-cdr", "")
+        && (email::looks_like_eml(bytes)
+            || file_type == "document/email"
+            || lower_name.ends_with(".eml"));
+    if !is_email && !csv_rtf::looks_like_rtf(bytes) {
+        if let Some((text, character_set)) = text_encoding::to_utf8(bytes) {
+            let (report, out) = clean_with_matching_engine(
+                text.as_bytes(),
+                file_type,
+                filename,
+                policy,
+                depth,
+                nested_archives,
+                shared_uncompressed,
+                started,
+            );
+            return as_converted(report, out, bytes.len(), original_sha256, character_set);
+        }
+    }
+
     if suits_name("rtf-cdr", "")
         && (csv_rtf::looks_like_rtf(bytes)
             || matches!(file_type, "document/rtf" | "document/office/rtf")
@@ -1724,12 +1788,7 @@ fn clean_with_matching_engine(
         );
     }
 
-    if !is_csv_by_name
-        && suits_name("email-cdr", "")
-        && (email::looks_like_eml(bytes)
-            || file_type == "document/email"
-            || lower_name.ends_with(".eml"))
-    {
+    if !is_csv_by_name && is_email {
         return email::protect_eml(
             bytes,
             file_type,

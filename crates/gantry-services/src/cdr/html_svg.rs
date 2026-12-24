@@ -5,6 +5,7 @@ use std::time::Instant;
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 use regex::Regex;
 
+use super::text_encoding::{decode_utf16_strict, detect_bomless_utf16};
 use super::{is_timed_out, sha256_hex, ReportCollector};
 
 const MAX_SANITISE_PASSES: usize = 16;
@@ -26,66 +27,6 @@ fn inline_patterns() -> &'static InlinePatterns {
         ))
         .unwrap(),
     })
-}
-
-/// Detect BOM-less UTF-16LE or UTF-16BE HTML/XML/SVG text (XML 1.0 Appendix F.1 and NUL-parity heuristic).
-/// Returns `Some(true)` for UTF-16LE, `Some(false)` for UTF-16BE, or `None`.
-fn detect_bomless_utf16(bytes: &[u8]) -> Option<bool> {
-    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    // Explicit XML 1.0 Appendix F.1 UTF-16 signatures without BOM (`<?xml` or `<...`)
-    if bytes.starts_with(&[0x3C, 0x00, 0x3F, 0x00]) || bytes.starts_with(&[0x3C, 0x00, 0x21, 0x00])
-    {
-        return Some(true);
-    }
-    if bytes.starts_with(&[0x00, 0x3C, 0x00, 0x3F]) || bytes.starts_with(&[0x00, 0x3C, 0x00, 0x21])
-    {
-        return Some(false);
-    }
-    if !bytes.contains(&0) {
-        return None;
-    }
-    let sample_len = bytes.len().min(512) & !1;
-    let pairs = sample_len / 2;
-    let mut even_nul = 0usize;
-    let mut odd_nul = 0usize;
-    for chunk in bytes[..sample_len].as_chunks::<2>().0 {
-        if chunk[0] == 0 {
-            even_nul += 1;
-        }
-        if chunk[1] == 0 {
-            odd_nul += 1;
-        }
-    }
-    if odd_nul * 4 >= pairs * 3 && even_nul * 4 < pairs {
-        Some(true)
-    } else if even_nul * 4 >= pairs * 3 && odd_nul * 4 < pairs {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn decode_utf16_strict(bytes: &[u8], little_endian: bool) -> Result<String, &'static str> {
-    if !bytes.len().is_multiple_of(2) {
-        return Err("odd byte length in UTF-16 HTML/SVG input");
-    }
-    let units = bytes.as_chunks::<2>().0.iter().map(|c| {
-        if little_endian {
-            u16::from_le_bytes([c[0], c[1]])
-        } else {
-            u16::from_be_bytes([c[0], c[1]])
-        }
-    });
-    let mut out = String::with_capacity(bytes.len() / 2);
-    for ch in char::decode_utf16(units) {
-        match ch {
-            Ok(c) => out.push(c),
-            Err(_) => return Err("invalid UTF-16 surrogate sequence in HTML/SVG input"),
-        }
-    }
-    Ok(out)
 }
 
 /// Strict decoder for `protect_html_svg`: supports UTF-8 (with/without BOM) and UTF-16LE/BE
@@ -2085,6 +2026,11 @@ pub(crate) fn protect_html_svg(
     }
 
     let (outcome, out_bytes, sanitized_sha256) = if collector.modified || was_utf16 {
+        // The mark tells browsers that a page is UTF-8 when it does not say so itself.
+        const MARK: &str = "\u{feff}";
+        if !is_svg && bytes.starts_with(MARK.as_bytes()) && !cur.is_ascii() {
+            cur.insert_str(0, MARK);
+        }
         let b = cur.into_bytes();
         let sha = sha256_hex(&b);
         (

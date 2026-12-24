@@ -17,7 +17,7 @@ use crate::data_uri::data_uris;
 use crate::drawings::read_drawing;
 use crate::embedded::rtf_objects;
 use crate::embedded::EmbeddedFile;
-use crate::extract::unpack_compressed;
+use crate::extract::{holds_encrypted_text, unpack_compressed};
 use crate::office_text::{
     letter_by_number, sheet_page_headers, whole_card_lines, without_hidden_runs,
 };
@@ -3355,6 +3355,13 @@ fn scan_displayed_text(
     custom_rules: &[CompiledCustomRule<'_>],
     collector: &mut FindingCollector,
 ) -> bool {
+    if holds_encrypted_text(source) {
+        collector.record_inspection_failure(
+            name,
+            "The text holds an encrypted message, which cannot be read",
+            policy.is_enforcing(),
+        );
+    }
     let mut redact = false;
     for shown in other_readings(source) {
         redact |= scan_again(name, source, found, &shown, policy, custom_rules, collector);

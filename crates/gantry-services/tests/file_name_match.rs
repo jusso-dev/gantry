@@ -325,3 +325,154 @@ fn a_message_that_hides_a_part_after_its_end_marker_is_refused() {
         assert!(out.is_some(), "{body:?}");
     }
 }
+
+/// Many files hold plain text under another name, and most mail systems send some of them.
+#[test]
+fn plain_text_is_released_under_names_that_only_show_it() {
+    let policy = CdrPolicy::preset_default();
+    let text = b"key: value\n";
+    for name in [
+        "a.txt",
+        "a.LOG",
+        "a.yaml",
+        "a.yml",
+        "a.toml",
+        "a.conf",
+        "a.cfg",
+        "a.srt",
+        "a.vtt",
+        "a.rst",
+        "a.patch",
+        "a.asc",
+        "README",
+        "Notes v1.2",
+    ] {
+        let engine = released(text, "text/plain", name, &policy);
+        assert_eq!(engine.as_deref(), Some("text-cdr"), "{name}");
+    }
+    // Windows acts on these, or there is no telling what opens them.
+    for name in [
+        "a.ini",
+        "a.inf",
+        "a.reg",
+        "a.url",
+        "a.scf",
+        "a.nfo",
+        "a.tex",
+        "a.xyz",
+        "a.yaml.bat",
+        "a.bat:a.txt",
+        "desktop.ini",
+    ] {
+        assert_eq!(released(text, "text/plain", name, &policy), None, "{name}");
+    }
+    for file_type in [
+        "code/shell",
+        "executable/windows",
+        "application/octet-stream",
+    ] {
+        assert_eq!(
+            released(text, file_type, "README", &policy),
+            None,
+            "{file_type}"
+        );
+    }
+
+    let email = |kind: &str, body: &str| {
+        format!("From: a@example.com\r\nTo: b@example.com\r\nSubject: hello\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\n\r\nHello\r\n--X\r\nContent-Type: {kind}\r\n\r\n{body}\r\n--X--\r\n")
+    };
+    let status = "Reporting-MTA: dns; mail.example.com\r\n\r\nAction: failed\r\nStatus: 5.1.1";
+    let signature = "-----BEGIN PGP SIGNATURE-----\r\n\r\niQEz\r\n-----END PGP SIGNATURE-----";
+    for (kind, body, is_released) in [
+        ("message/delivery-status", status, true),
+        ("message/disposition-notification", status, true),
+        ("text/rfc822-headers", "Subject: hello", true),
+        ("application/pgp-signature", signature, true),
+        (
+            "application/pgp-signature; name=\"signature.asc\"",
+            signature,
+            true,
+        ),
+        ("text/markdown", "# Hello", true),
+        ("text/scriptlet", "hello", false),
+        ("text/x-python", "print(1)", false),
+        (
+            "message/external-body; access-type=URL; URL=\"http://example.com/a\"",
+            "Content-Type: text/plain",
+            false,
+        ),
+    ] {
+        let message = email(kind, body).into_bytes();
+        let engine = released(&message, "document/email", "a.eml", &policy);
+        assert_eq!(engine.is_some(), is_released, "{kind}");
+    }
+}
+
+/// Excel, Notepad and many reporting systems save text in UTF-16 or Windows-1252.
+#[test]
+fn text_from_windows_programs_is_released_as_utf_8() {
+    let policy = CdrPolicy::preset_default();
+    let western = |text: &str| -> Vec<u8> { text.chars().map(|c| c as u8).collect() };
+    let wide = |text: &str| -> Vec<u8> {
+        let text = format!("\u{feff}{text}");
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    };
+    // The mark at the start is what makes Excel and browsers read what follows as UTF-8.
+    for (name, from, to) in [
+        (
+            "a.txt",
+            "Zo\u{eb} at the caf\u{e9}",
+            "\u{feff}Zo\u{eb} at the caf\u{e9}",
+        ),
+        (
+            "a.csv",
+            "Name,City\nZo\u{eb},Bonn\nAnna,=1+1\n",
+            "\u{feff}Name,City\nZo\u{eb},Bonn\nAnna,'=1+1\n",
+        ),
+        (
+            "a.html",
+            "<html><body><p onclick=\"a()\">Zo\u{eb}</p></body></html>",
+            "\u{feff}<html><body><p>Zo\u{eb}</p></body></html>",
+        ),
+        (
+            "a.xml",
+            "<?xml version=\"1.0\" encoding=\"iso-8859-1\"?><a>Zo\u{eb}</a>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a>Zo\u{eb}</a>",
+        ),
+        (
+            "a.json",
+            "{\"name\":\"Zo\u{eb}\"}",
+            "{\"name\":\"Zo\u{eb}\"}",
+        ),
+        (
+            "a.svg",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><text onclick=\"a()\">Zo\u{eb}</text></svg>",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>Zo\u{eb}</text></svg>",
+        ),
+    ] {
+        for bytes in [western(from), wide(from)] {
+            let (report, out) = protect_bytes(&bytes, "text/plain", name, &policy);
+            let out = String::from_utf8(out.unwrap_or_default()).unwrap();
+            assert_eq!(out, to, "{name}: {report:?}");
+            assert_eq!(report.outcome, CdrOutcome::Sanitised, "{name}");
+            assert_eq!(report.original_size, bytes.len(), "{name}");
+            assert!(
+                report.remedy_items.iter().any(|i| i.code == "TXT-ENCODING"),
+                "{name}"
+            );
+            let (again, second) = protect_bytes(out.as_bytes(), "text/plain", name, &policy);
+            assert_eq!(second.as_deref(), Some(out.as_bytes()), "{name}: {again:?}");
+        }
+    }
+    // Cyrillic in Windows-1251 would come out as other letters.
+    let (report, out) = protect_bytes(
+        b"\xCF\xF0\xE8\xE2\xE5\xF2 hello",
+        "text/plain",
+        "a.txt",
+        &policy,
+    );
+    assert!(
+        out.is_none() && report.outcome == CdrOutcome::Disallowed,
+        "{report:?}"
+    );
+}

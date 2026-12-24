@@ -749,6 +749,41 @@ fn a_file_that_cannot_be_opened_is_held() {
     assert!(reasons(&odd).contains("character set"), "{}", reasons(&odd));
     let report = scan_bytes_dlp(&odd, "", "a.docx", &DlpPolicy::preset_strict());
     assert!(report.blocked, "{report:?}");
+    let line = "hQEMA5vJ0m1kQm8OAQf/Zk3m2VnqWcJ0b1Yd8sX4rT7uP9eLgH5iK2oN6aQ".repeat(2);
+    let enveloped = "MIIBHAYJKoZIhvcNAQcDoIIBDTCCAQkCAQAxgcUwgcICAQAwKzAmMRIwEAYD";
+    let certificates = "MIIBHAYJKoZIhvcNAQcCoIIBDTCCAQkCAQExADALBgkqhkiG9w0BBwGgggEA";
+    let email = |kind: &str, text: &str| {
+        format!("From: a@example.com\r\nTo: b@example.com\r\nSubject: hello\r\nMIME-Version: 1.0\r\nContent-Type: {kind}\r\n\r\n{text}\r\n")
+    };
+    let pgp = format!(
+        "-----BEGIN PGP MESSAGE-----\r\nVersion: 1\r\n\r\n{line}\r\n-----END PGP MESSAGE-----"
+    );
+    let quoted = pgp.replace("\r\n", "\r\n> ");
+    let page = pgp.replace("\r\n", "<br>\r\n");
+    for text in [
+        email("text/plain", &pgp),
+        email("text/plain", &format!("Hello,\r\n\r\n> {quoted}")),
+        email("text/html", &format!("<p>Hello</p><pre>{page}</pre>")),
+        format!("\n\nSee below.\n{pgp}"),
+        format!("-----BEGIN AGE ENCRYPTED FILE-----\n{line}\n"),
+        format!("Attached:\n-----BEGIN PKCS7-----\n{enveloped}\n-----END PKCS7-----\n"),
+        "# secrets\n$ANSIBLE_VAULT;1.1;AES256\n6338\n".to_string(),
+        "Hello\nU2FsdGVkX1+vupppZksvRf5pq5g5XjFRIipRkwB0K1Y=\n".to_string(),
+    ] {
+        let found = reasons(text.as_bytes());
+        assert!(found.contains("encrypted message"), "{text}: {found}");
+        let report = scan_bytes_dlp(text.as_bytes(), "", "a.txt", &DlpPolicy::preset_strict());
+        assert!(report.blocked, "{text}: {report:?}");
+    }
+    for text in [
+        "A message starts with -----BEGIN PGP MESSAGE----- and ends with -----END PGP MESSAGE-----."
+            .to_string(),
+        format!("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{line}\n"),
+        format!("-----BEGIN PGP SIGNED MESSAGE-----\n\nHello\n-----BEGIN PGP SIGNATURE-----\n\n{line}\n"),
+        format!("-----BEGIN PKCS7-----\n{certificates}\n-----END PKCS7-----\n"),
+    ] {
+        assert_eq!(reasons(text.as_bytes()), "", "{text}");
+    }
     for ordinary in [
         &b"Minutes of the meeting\n"[..],
         b"MZ\0\0 a program",

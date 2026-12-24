@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 
+use super::text_encoding::{decode_utf16_strict, detect_bomless_utf16};
 use super::{is_timed_out, make_item, protect_bytes_with_depth, sha256_hex, ReportCollector};
 
 const MAX_RTF_DEPTH: usize = 64;
@@ -237,61 +238,11 @@ fn is_risky(cell: &str) -> bool {
     cell.contains(['(', '|', '!'])
 }
 
-/// Decode UTF-16LE or UTF-16BE bytes into a UTF-8 `String`, failing closed on odd byte lengths
-/// or unpaired UTF-16 surrogates.
-fn decode_utf16_bytes(bytes: &[u8], little_endian: bool) -> Result<String, &'static str> {
-    if !bytes.len().is_multiple_of(2) {
-        return Err("odd byte length in UTF-16 CSV input");
-    }
-    let units = bytes.as_chunks::<2>().0.iter().map(|c| {
-        if little_endian {
-            u16::from_le_bytes([c[0], c[1]])
-        } else {
-            u16::from_be_bytes([c[0], c[1]])
-        }
-    });
-    let mut out = String::with_capacity(bytes.len() / 2);
-    for ch in char::decode_utf16(units) {
-        match ch {
-            Ok(c) => out.push(c),
-            Err(_) => return Err("invalid UTF-16 surrogate sequence in CSV input"),
-        }
-    }
-    Ok(out)
-}
-
-/// Detect BOM-less UTF-16LE/BE text by checking whether NUL bytes dominate one byte parity
-/// while the opposite parity contains ASCII characters.
-fn detect_bomless_utf16(bytes: &[u8]) -> Option<bool> {
-    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) || !bytes.contains(&0) {
-        return None;
-    }
-    let sample_len = bytes.len().min(512) & !1;
-    let pairs = sample_len / 2;
-    let mut even_nul = 0usize;
-    let mut odd_nul = 0usize;
-    for chunk in bytes[..sample_len].as_chunks::<2>().0 {
-        if chunk[0] == 0 {
-            even_nul += 1;
-        }
-        if chunk[1] == 0 {
-            odd_nul += 1;
-        }
-    }
-    if odd_nul * 4 >= pairs * 3 && even_nul * 4 < pairs {
-        Some(true) // UTF-16LE
-    } else if even_nul * 4 >= pairs * 3 && odd_nul * 4 < pairs {
-        Some(false) // UTF-16BE
-    } else {
-        None
-    }
-}
-
 /// Decode CSV bytes supporting UTF-8 (with/without BOM), UTF-16LE/BE (with/without BOM),
 /// and stripping embedded NUL bytes. Returns `(decoded_text, had_utf8_bom, encoding_normalized, nul_stripped)`.
 fn decode_csv_input(bytes: &[u8]) -> Result<(String, bool, bool, usize), &'static str> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
-        let mut s = decode_utf16_bytes(&bytes[2..], true)?;
+        let mut s = decode_utf16_strict(&bytes[2..], true)?;
         let nul_count = s.matches('\0').count();
         if nul_count > 0 {
             s = s.replace('\0', "");
@@ -299,7 +250,7 @@ fn decode_csv_input(bytes: &[u8]) -> Result<(String, bool, bool, usize), &'stati
         return Ok((s, false, true, nul_count));
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
-        let mut s = decode_utf16_bytes(&bytes[2..], false)?;
+        let mut s = decode_utf16_strict(&bytes[2..], false)?;
         let nul_count = s.matches('\0').count();
         if nul_count > 0 {
             s = s.replace('\0', "");
@@ -307,7 +258,7 @@ fn decode_csv_input(bytes: &[u8]) -> Result<(String, bool, bool, usize), &'stati
         return Ok((s, false, true, nul_count));
     }
     if let Some(little_endian) = detect_bomless_utf16(bytes) {
-        let mut s = decode_utf16_bytes(bytes, little_endian)?;
+        let mut s = decode_utf16_strict(bytes, little_endian)?;
         let nul_count = s.matches('\0').count();
         if nul_count > 0 {
             s = s.replace('\0', "");

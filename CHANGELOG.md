@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **An encrypted message in the body of an email was let through without being read.** Encrypted files were held already. PGP, age, S/MIME, OpenSSL, and Ansible Vault text is now held wherever it is in an email or a text file, and DLP reports it.
 - **Words that are broken up with hidden letters are found,** in web pages, email, RTF, and Word files, by the marking checks and by DLP. This is a common way to get past mail filters.
 - Markings are also found when their letters are spaced out (`S E C R E T`), when text is turned around with a direction mark, and in fields and list numbers of OpenDocument files.
 - Words in a PDF are found when their letters are not drawn in the order in which they are read.
@@ -56,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Text from Windows programs is no longer refused.** Text, CSV, HTML, XML, JSON, calendar, and contact files in UTF-16 or Windows-1252 are converted to UTF-8. Excel and browsers now show the accents in them correctly. Other character sets are still refused, because a wrong guess would change the text.
+- **Delivery failure notices, read receipts, and signed PGP mail are no longer refused,** and nor are plain text files named `.yaml`, `.yml`, `.toml`, `.conf`, `.cfg`, `.srt`, `.vtt`, `.rst`, `.patch`, `.diff`, `.properties`, `.lst`, or `.asc`, or without an extension, such as `README`. Text files that Windows acts on, such as `.ini`, `.reg`, and `.url`, still are.
 - **Ordinary Office files are no longer called malicious.** Any link to a web page or an email address scored 500, which holds a file. So did the word "VBA" in the text, and the letters `vba` by chance in the data of a large picture. The check now looks for macros where macros are kept, for DDE field codes, and for links that load something, start a program, or lead to a network share.
 - **One large photograph out of eight was called malicious,** because four bytes in it looked like a hidden program. A program now has to have both its headers.
 - Office files no longer score 150 for the names of their own XML formats.

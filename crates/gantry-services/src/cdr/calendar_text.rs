@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 
-use super::{make_item, sha256_hex, ReportCollector};
+use super::{file_name, make_item, sha256_hex, ReportCollector};
 
 pub(crate) fn looks_like_ics(bytes: &[u8], file_type: &str, lower_name: &str) -> bool {
     if file_type == "text/calendar" || lower_name.ends_with(".ics") || lower_name.ends_with(".ical")
@@ -39,11 +39,7 @@ pub(crate) fn is_plain_text_or_markdown(file_type: &str, lower_name: &str) -> bo
     if file_type.starts_with("code/") || file_type.starts_with("executable/") {
         return false;
     }
-    file_type == "text/markdown"
-        || lower_name.ends_with(".txt")
-        || lower_name.ends_with(".md")
-        || lower_name.ends_with(".markdown")
-        || lower_name.ends_with(".log")
+    file_type == "text/markdown" || file_name::is_plain_text(lower_name, file_type == "text/plain")
 }
 
 /// True for Unicode Bidirectional override/isolate characters (Trojan Source, CVE-2021-42574).
@@ -806,7 +802,10 @@ pub(crate) fn protect_plain_text(
         || safe_name.to_ascii_lowercase().ends_with(".markdown");
     let mime = if is_md { "text/markdown" } else { "text/plain" };
 
-    let Ok(raw_text) = std::str::from_utf8(bytes) else {
+    // Kept, because it tells older programs that the text is UTF-8.
+    const MARK: &[u8] = b"\xEF\xBB\xBF";
+    let unmarked = bytes.strip_prefix(MARK).unwrap_or(bytes);
+    let Ok(raw_text) = std::str::from_utf8(unmarked) else {
         collector.record_issue(
             6030,
             "TXT-INVALID-UTF8",
@@ -964,7 +963,10 @@ pub(crate) fn protect_plain_text(
         }
     }
 
-    let out_bytes = cleaned.into_bytes();
+    let mut out_bytes = cleaned.into_bytes();
+    if unmarked.len() != bytes.len() {
+        out_bytes.splice(..0, MARK.iter().copied());
+    }
     let outcome = if collector.modified {
         collector.push_remedy_item(make_item(
             6035,
