@@ -1511,7 +1511,7 @@ export const PAGES: DocPage[] = [
         id: 'layout',
         heading: 'Layout',
         paragraphs: [
-          'Heading Users, subheading "Manage operator accounts, roles, and TLP clearance levels.", a Refresh button and a Create user button. Rows are in username order. There is no search, filter, sort or paging.',
+          'Heading Users, subheading "Manage operator accounts, roles, and clearance levels.", a Refresh button and a Create user button. Rows are in username order. There is no search, filter, sort or paging.',
         ],
         table: {
           headers: ['Column', 'Content'],
@@ -1575,8 +1575,8 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Max Classification',
-                '`TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, `TLP:RED`; default is the deployment’s unrestricted marking if listed, otherwise `TLP:CLEAR`',
-                'The user’s clearance ceiling; items above it are hidden or refused. Under the AU PSPF/ISM preset these map to `OFFICIAL`, `OFFICIAL: Sensitive`, `PROTECTED`, `SECRET` (`TLP:AMBER+STRICT` and `TLP:RED`). `TOP SECRET` cannot be selected here.',
+                'Your deployment’s markings, lowest first; the unrestricted one is the default',
+                'The user’s clearance ceiling; items above it are hidden or refused. Caveats and groups cannot be chosen here.',
               ],
             },
             {

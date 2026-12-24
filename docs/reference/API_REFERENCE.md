@@ -522,7 +522,7 @@ Source: `crates/gantry-server/src/routes/auth.rs`. All four mutating routes and 
 | `is_admin` | bool | The user flag; not adjusted for API-key ACLs. |
 | `is_active` | bool | |
 | `settings` | `UserSettings` | See [section 6](#6-users-and-mfa). |
-| `classification_definition` | object | Same payload as `GET /api/v4/system/classification`: `enforce`, `unrestricted`, `restricted`, `dynamic_groups`, `levels[]` (`lvl`, `name`, `short_name`, `aliases`, `description`, `is_hidden`, `css`, `styles{color,banner,text}`), `levels_map` (name, short name and alias to level number), `required`, `groups`, `subgroups`. |
+| `classification_definition` | object | Same payload as `GET /api/v4/system/classification`: `enforce`, `unrestricted`, `restricted`, `dynamic_groups`, `levels[]` (`lvl`, `name`, `short_name`, `aliases`, `description`, `is_hidden`, `outbound_blocked`, `css`, `styles{color,banner,text}`), `levels_map` (name, short name and alias to level number), `required`, `groups`, `subgroups`. |
 | `system_config` | object | `version`, `no_auth`, `alert_threshold`, `max_file_size`, `default_ttl`, `default_max_depth`, `default_max_extracted`, `stages` (service stage names), `verdict_thresholds` (`{safe:-1, info:0, suspicious:100, malicious:500, highly_malicious:1000}`). |
 | `no_auth` | bool | `true` when the server runs in no-auth mode. |
 | `session_idle_secs` | int | Seconds without activity before the session ends. `0` means no limit. |
@@ -4439,11 +4439,11 @@ Boolean variables accept `1|true|yes|on`.
 | `raw_summary` | object | Provider-specific |
 
 **Lookup order:**
-1. **Caller guardrail.** If the request classification is restricted for egress or `is_tlp_red`, the endpoint returns `provider: "tlp_guardrail"`, `verdict: "blocked_tlp"`, `raw_summary: { blocked: true, classification, reason }`. No network call is made.
-2. **Local badlist.**
+1. **Local badlist.**
    - Hashes match enabled, unexpired `File` entries.
    - IPs, domains and URLs match enabled, unexpired tag entries (`network.static.ip` / `.domain` / `.uri`).
    - If the caller is cleared for the entry, the endpoint returns `verdict: "malicious"`, `provider: "local_badlist"`, `raw_summary: { badlist_id, sources, classification }`. Sources above the caller's clearance are redacted.
+2. **Caller guardrail.** If the request classification is restricted for egress or `is_tlp_red`, the endpoint returns `provider: "tlp_guardrail"`, `verdict: "blocked_tlp"`, `raw_summary: { blocked: true, classification, reason }`. Nothing has been sent anywhere by then.
 3. **Egress lift.** The egress classification is raised to the highest marking among:
    - any matched badlist entry, even one the caller cannot see;
    - for hashes, any stored file record with that hash.
@@ -6805,7 +6805,7 @@ curl -fsS https://gantry.example/metrics
 | `unrestricted` | string | e.g. `TLP:CLEAR` under the `tlp` preset |
 | `restricted` | string | |
 | `dynamic_groups` | bool | |
-| `levels` | array | Each entry: `lvl` (int), `name`, `short_name`, `aliases` (string[]), `description`, `is_hidden`, `css` (`{ color, banner?, text? }`, where `color` is one of `default`, `primary`, `secondary`, `success`, `info`, `warning`, `error`), `styles` (`{ color: <hex>, banner, text }`) |
+| `levels` | array | Each entry: `lvl` (int), `name`, `short_name`, `aliases` (string[]), `description`, `is_hidden`, `outbound_blocked` (Gantry looks nothing with this marking up with outside services), `css` (`{ color, banner?, text? }`, where `color` is one of `default`, `primary`, `secondary`, `success`, `info`, `warning`, `error`), `styles` (`{ color: <hex>, banner, text }`) |
 | `levels_map` | object | Maps every level `name`, `short_name` and alias to its `lvl` |
 | `required` | array | `RequiredDef`: `name`, `short_name`, `aliases`, `description`, `require_lvl`, `is_required_group`, `is_hidden` |
 | `groups` | array | `GroupDef`: `name`, `short_name`, `aliases`, `auto_select`, `solitary_display_name`, `description`, `is_hidden` |

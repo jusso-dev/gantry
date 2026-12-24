@@ -45,6 +45,9 @@ export interface ClassificationDefinition {
     short_name: string;
     name: string;
     aliases?: string[];
+    is_hidden?: boolean;
+    /** Whether Gantry refuses to look anything so marked up with outside services. */
+    outbound_blocked?: boolean;
     styles?: { color?: string; banner?: string };
   }>;
   levels_map?: Record<string, number>;
@@ -88,11 +91,11 @@ export interface WhoAmIResponse {
   no_auth?: boolean;
   /** Seconds without activity before the server ends the session. 0 means no limit. */
   session_idle_secs?: number;
+  /** Nothing else works until the password has been changed. */
+  password_change_due?: boolean;
 }
 
 export interface SsoProviderSummary {
-  /** Nothing else works until the password has been changed. */
-  password_change_due?: boolean;
   id: string;
   name: string;
   kind: string;

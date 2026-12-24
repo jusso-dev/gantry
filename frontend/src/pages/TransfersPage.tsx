@@ -27,6 +27,7 @@ import {
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { classificationChoices } from '../lib/classification';
 import { bytesToSize, formatRelativeTime, formatTimestamp, truncateHash } from '../lib/format';
 
 // ============================================================================
@@ -271,14 +272,6 @@ interface KeyValueMappingRow {
 // ============================================================================
 // Constants & Fallback Presets
 // ============================================================================
-
-const DEFAULT_TLP_CLASSIFICATIONS: string[] = [
-  'TLP:CLEAR',
-  'TLP:GREEN',
-  'TLP:AMBER',
-  'TLP:AMBER+STRICT',
-  'TLP:RED',
-];
 
 const FALLBACK_GATEKEEPER_PROFILES: GatekeeperProfileOption[] = [
   { name: 'default', description: 'Balanced 5-stage Gatekeeper pipeline' },
@@ -4665,33 +4658,10 @@ export function TransfersPage() {
   const { user } = useAuth();
   const isAdmin = Boolean(user?.is_admin);
 
-  // Council H2: Build classification options dynamically from the server's active marking engine.
-  const { classificationOptions, defaultClassification } = useMemo(() => {
-    const def = user?.classification_definition;
-    const rawLevels = def?.levels;
-    if (Array.isArray(rawLevels) && rawLevels.length > 0) {
-      const sorted = [...rawLevels]
-        .sort((a, b) => a.lvl - b.lvl)
-        .map((l) => l.name || l.short_name)
-        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
-      if (sorted.length > 0) {
-        const unrestricted =
-          (typeof def?.unrestricted === 'string' && def.unrestricted.trim()) || sorted[0];
-        const unique = Array.from(new Set(sorted));
-        return {
-          classificationOptions: unique,
-          defaultClassification: unique.includes(unrestricted) ? unrestricted : unique[0],
-        };
-      }
-    }
-    const fallbackUnrestricted =
-      (typeof def?.unrestricted === 'string' && def.unrestricted.trim()) ||
-      DEFAULT_TLP_CLASSIFICATIONS[0];
-    return {
-      classificationOptions: DEFAULT_TLP_CLASSIFICATIONS,
-      defaultClassification: fallbackUnrestricted,
-    };
-  }, [user?.classification_definition]);
+  const { options: classificationOptions, unrestricted: defaultClassification } = useMemo(
+    () => classificationChoices(user?.classification_definition),
+    [user?.classification_definition],
+  );
 
   const [activeTab, setActiveTab] = useState<TransfersWorkbenchTab>('quarantine');
   const [selectedQuarantineId, setSelectedQuarantineId] = useState<string | null>(null);

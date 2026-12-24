@@ -198,6 +198,14 @@ async fn auth_login_cookie_apikey_rbac_and_no_auth_flow() {
     assert_eq!(me["api_response"]["username"], "admin");
     assert_eq!(me["api_response"]["is_admin"], true);
     assert!(me["api_response"]["classification_definition"]["levels_map"].is_object());
+    let blocked: Vec<&str> = me["api_response"]["classification_definition"]["levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|level| level["outbound_blocked"] == true)
+        .map(|level| level["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(blocked, ["TLP:AMBER+STRICT", "TLP:RED"]);
 
     // 4. Create API key and authenticate via BOTH X-User/X-Apikey and Authorization: Bearer
     let (status, _, key_resp) = h
@@ -4031,6 +4039,25 @@ async fn gatekeeper_dlp_sbom_feeds_and_intel_e2e() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ioc_tlp_red["api_response"]["verdict"], "blocked_tlp");
+
+    // The local badlist is still checked, because that sends nothing anywhere.
+    let (st, _, known_and_restricted) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/intel/ioc",
+            Some(&admin_cookie),
+            Some(json!({
+                "ioc_type": "hash",
+                "value": bad_hash,
+                "classification": "TLP:RED",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        known_and_restricted["api_response"]["provider"],
+        "local_badlist"
+    );
 
     // 6. New MCP tools (`list_gatekeeper_profiles`)
     let (st, _, mcp_gk) = h

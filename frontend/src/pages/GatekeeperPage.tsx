@@ -21,6 +21,7 @@ import {
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { classificationChoices, getTlpStyle } from '../lib/classification';
 import { bytesToSize, downloadJsonFile, formatRelativeTime } from '../lib/format';
 
 // ============================================================================
@@ -208,7 +209,6 @@ interface MetaDefenderStatusSnapshot {
 }
 
 type IocType = 'ip' | 'domain' | 'url' | 'hash';
-type TlpClassification = 'TLP:CLEAR' | 'TLP:GREEN' | 'TLP:AMBER' | 'TLP:RED';
 
 interface IocReputationResult {
   ioc_type: string;
@@ -588,19 +588,6 @@ function getGatekeeperVerdictMeta(action: GatekeeperAction) {
         text: 'text-[var(--verdict-critical)]',
         Icon: Ban,
       };
-  }
-}
-
-function getTlpDotStyle(tlp: TlpClassification): React.CSSProperties {
-  switch (tlp) {
-    case 'TLP:CLEAR':
-      return { backgroundColor: 'var(--tlp-clear)' };
-    case 'TLP:GREEN':
-      return { backgroundColor: 'var(--tlp-green)' };
-    case 'TLP:AMBER':
-      return { backgroundColor: 'var(--tlp-amber)' };
-    case 'TLP:RED':
-      return { backgroundColor: 'var(--tlp-red)' };
   }
 }
 
@@ -2621,7 +2608,12 @@ function QuotaBar({
 }
 
 function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
+  const { user } = useAuth();
   const toast = useToast();
+  const markings = useMemo(
+    () => classificationChoices(user?.classification_definition),
+    [user?.classification_definition],
+  );
   const feedFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // MetaDefender live quota state
@@ -2640,7 +2632,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
   // IOC reputation lookup state
   const [iocType, setIocType] = useState<IocType>('hash');
   const [iocValue, setIocValue] = useState('');
-  const [iocTlp, setIocTlp] = useState<TlpClassification>('TLP:CLEAR');
+  const [iocTlp, setIocTlp] = useState(markings.unrestricted);
   const [lookingUpIoc, setLookingUpIoc] = useState(false);
   const [iocResult, setIocResult] = useState<IocReputationResult | null>(null);
   const [iocError, setIocError] = useState<string | null>(null);
@@ -2742,7 +2734,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
       });
       setIocResult(result);
       if (result.verdict === 'blocked_tlp') {
-        toast.info('Outbound lookup blocked by TLP:RED guardrail — local intelligence only');
+        toast.info(`Nothing marked ${iocTlp} is sent to outside services. The local badlist has no match.`);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'IOC reputation lookup failed';
@@ -3067,7 +3059,7 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                 IOC reputation lookup
               </h2>
               <p className="text-xs text-[var(--color-muted)] mt-0.5">
-                Queries local badlist and cache first, then cloud enrichment if configured. TLP:RED stays local.
+                Queries local badlist and cache first, then outside services if they are set up.
               </p>
             </div>
           </div>
@@ -3102,34 +3094,36 @@ function ThreatFeedsIntelTab({ isAdmin }: { isAdmin: boolean }) {
                     htmlFor="ioc-tlp"
                     className="block text-[11px] font-medium text-[var(--color-muted)] mb-1"
                   >
-                    TLP classification
+                    Classification
                   </label>
                   <div className="relative flex items-center">
                     <span
                       className="w-2.5 h-2.5 rounded-full absolute left-2.5 pointer-events-none"
-                      style={getTlpDotStyle(iocTlp)}
+                      style={{ backgroundColor: getTlpStyle(iocTlp).tokenVar }}
                       aria-hidden="true"
                     />
                     <select
                       id="ioc-tlp"
                       value={iocTlp}
-                      onChange={(e) => setIocTlp(e.target.value as TlpClassification)}
+                      onChange={(e) => setIocTlp(e.target.value)}
                       className="g-input pl-7 font-mono text-xs"
                     >
-                      <option value="TLP:CLEAR">TLP:CLEAR</option>
-                      <option value="TLP:GREEN">TLP:GREEN</option>
-                      <option value="TLP:AMBER">TLP:AMBER</option>
-                      <option value="TLP:RED">TLP:RED</option>
+                      {markings.options.map((marking) => (
+                        <option key={marking} value={marking}>
+                          {marking}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>
               </div>
 
-              {iocTlp === 'TLP:RED' && (
+              {markings.staysInside(iocTlp) && (
                 <div className="rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] px-3 py-2 text-xs text-[var(--verdict-critical)] flex items-center gap-2">
                   <Lock className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
                   <span>
-                    TLP:RED active — external queries are disabled; local badlist and cache only.
+                    Nothing marked {iocTlp} is sent to outside services. Only the local badlist is
+                    checked.
                   </span>
                 </div>
               )}

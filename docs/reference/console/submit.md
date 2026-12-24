@@ -39,7 +39,7 @@ Title **Submit**, subtitle "Upload files or submit a URL, SHA-256 hash, or snipp
 
 ### Submission parameters
 
-Fields, in display order: **Description**, **File / archive password (optional)** (file mode only) with a **Show**/**Hide** button, **Classification (TLP)**, **Priority**, **TTL (days)**, **Max extraction depth**. Below them are three checkboxes: **Deep scan**, **Ignore cache**, **Generate alert**.
+Fields, in display order: **Description**, **File / archive password (optional)** (file mode only) with a **Show**/**Hide** button, **Classification**, **Priority**, **TTL (days)**, **Max extraction depth**. Below them are three checkboxes: **Deep scan**, **Ignore cache**, **Generate alert**.
 
 ### Service selection
 
@@ -73,7 +73,7 @@ A 64-character hex string is always treated as a hash. To analyse it as text ins
 | --- | --- | --- | --- | --- |
 | **Description** | text | Empty. Placeholder `Optional case number, ticket ID, or triage context` | Over 4096 bytes: `params.description exceeds maximum length (4096 bytes)` | `description`. If blank: `Inspection of <file names>` in file mode, or `Inspection of <name or first 60 characters>` in payload mode. |
 | **File / archive password (optional)** | password with **Show**/**Hide** | Empty. Placeholder `Password for encrypted PDF, ZIP, or 7z files (used in memory only, never saved)` | Passwords over 256 characters are silently dropped by the server. | Sent as a separate multipart `password` part (trimmed), only in file mode. Added to `file_passwords` and used to decrypt the files. |
-| **Classification (TLP)** | select | `TLP:CLEAR` (default), `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, `TLP:RED` | Not cleared: `Insufficient classification clearance` (403). Unknown marking: `Invalid classification: …` (400). | `classification`. The options are fixed in the page (`lib/classification.ts`) and do not follow the server's marking preset (see note). |
+| **Classification** | select | The deployment's markings, lowest first. The unrestricted one is the default. | Not cleared: `Insufficient classification clearance` (403). Unknown marking: `Invalid classification: …` (400). | `classification`. The page cannot pick caveats or groups. |
 | **Priority** | select | `Low (500)`, `Medium (1000)` (default), `High (1500)`, `Critical (2000)` | — | `priority` (number). |
 | **TTL (days)** | number, min 1, max 365 | `30` | Typing `0` or clearing the field resets it to `30`. Values outside 1–365 can be typed (the browser's min/max is not enforced because the page submits through JavaScript); the server clamps them to 1–365. | `ttl` |
 | **Max extraction depth** | number, min 0, max 10 | `5` | Negative values become `0`. The server clamps to **1–10**, so `0` becomes `1`. | `max_depth` |
@@ -82,8 +82,6 @@ A 64-character hex string is always treated as a hash. To analyse it as text ins
 | **Generate alert** | checkbox | **on** | — | `generate_alert`. When true, an alert is created for the submission **whatever its score**. When false, an alert is still created if the score reaches the alert threshold (default 500) (`gantry-core/src/dispatcher.rs:1236`). |
 
 The page always sends every field above. User-profile defaults (`settings.priority`, `settings.ttl`, `settings.deep_scan`, `settings.ignore_cache`, `settings.classification`) therefore have no effect here. They apply only to submissions that leave the fields out, such as **Quick scan** on Overview.
-
-Classification note: under the `au_pspf_ism` preset (`GANTRY_CLASSIFICATION_PRESET`), the TLP labels are accepted as aliases. For example `TLP:CLEAR` maps to `OFFICIAL`, `TLP:GREEN` to `OFFICIAL: Sensitive`, `TLP:AMBER` to `PROTECTED`, and `TLP:AMBER+STRICT` and `TLP:RED` to `SECRET` (`gantry-markings/src/pspf.rs`). The page cannot pick PSPF caveats.
 
 ### Service selection
 
@@ -116,7 +114,7 @@ If the service list fails to load, the panel stays on "Loading pipeline services
 2. Drop files onto the drop zone, or click **Choose files**. Check the **Queued files** list and remove any you do not want.
 3. Optional: enter a **Description**.
 4. If a file is an encrypted PDF, ZIP or 7z, enter its password in **File / archive password (optional)**. Use **Show** to check what you typed.
-5. Set **Classification (TLP)**, **Priority**, **TTL (days)** and **Max extraction depth**.
+5. Set **Classification**, **Priority**, **TTL (days)** and **Max extraction depth**.
 6. Tick or untick **Deep scan**, **Ignore cache** and **Generate alert**.
 7. Adjust **Service selection** if needed.
 8. Click **Start analysis**.

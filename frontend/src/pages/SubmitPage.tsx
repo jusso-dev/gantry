@@ -11,7 +11,8 @@ import {
 } from 'lucide-react';
 import { serviceApi, submissionApi } from '../api/client';
 import type { ServiceSpec } from '../api/types';
-import { TLP_OPTIONS } from '../lib/classification';
+import { useAuth } from '../context/AuthContext';
+import { classificationChoices } from '../lib/classification';
 import { bytesToSize } from '../lib/format';
 import { useToast } from '../context/ToastContext';
 
@@ -26,6 +27,7 @@ const PRIORITY_OPTIONS = [
 
 export function SubmitPage() {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const toast = useToast();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -39,7 +41,11 @@ export function SubmitPage() {
 
   // Submission parameters
   const [description, setDescription] = useState('');
-  const [classification, setClassification] = useState<string>('TLP:CLEAR');
+  const { options: classificationOptions, unrestricted } = useMemo(
+    () => classificationChoices(user?.classification_definition),
+    [user?.classification_definition],
+  );
+  const [classification, setClassification] = useState<string>(unrestricted);
   const [priority, setPriority] = useState<number>(1000);
   const [ttl, setTtl] = useState<number>(30);
   const [maxDepth, setMaxDepth] = useState<number>(5);
@@ -391,14 +397,14 @@ export function SubmitPage() {
 
                 <div>
                   <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1.5">
-                    Classification (TLP)
+                    Classification
                   </label>
                   <select
                     value={classification}
                     onChange={(e) => setClassification(e.target.value)}
                     className="g-input"
                   >
-                    {TLP_OPTIONS.map((opt) => (
+                    {classificationOptions.map((opt) => (
                       <option key={opt} value={opt}>
                         {opt}
                       </option>

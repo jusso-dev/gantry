@@ -292,9 +292,9 @@ The DLP tab has **no controls to create, edit or delete DLP policies**. The page
 | `Feed payload` (`#feed-content`) | Textarea, 6 rows, with a format-specific placeholder | Empty | Must not be blank, otherwise toast `Paste feed content or upload a feed file before importing.` | Sent as `data`. |
 | `Import feed` | Submit button. Reads `Importing...` while running. | — | — | `POST /api/v4/feeds/import` (`AdminUser`), JSON body `{ kind, source, data }`. Success: toast `Imported {n} indicator(s) from "{source}" ({skipped} skipped)` and the import summary. Failure: red error box and error toast with the server message. The server also accepts `content` as an alias for `data`. |
 | `Indicator type` | Segmented buttons, shown in upper case | `IP` (`ip`), `DOMAIN` (`domain`), `URL` (`url`), `HASH` (`hash`, default) | — | `ioc_type`. Changes the placeholder: `198.51.100.42`, `malicious.example.invalid`, `https://example.invalid/payload.bin`, or `44d88612fea8a8f36de82e1278abb02f (MD5 / SHA-1 / SHA-256)`. |
-| `TLP classification` (`#ioc-tlp`) | Select with a colour dot | `TLP:CLEAR` (default), `TLP:GREEN`, `TLP:AMBER`, `TLP:RED` | — | `classification`. `TLP:RED` shows the red guardrail banner. |
+| `Classification` (`#ioc-tlp`) | Select with a colour dot | The deployment's markings; the unrestricted one is the default | — | `classification`. A marking that Gantry keeps away from outside services shows a red banner. |
 | `Indicator value` (`#ioc-value`) | Text (monospace) | Empty | Blank: toast `Enter an IP, domain, URL, or file hash to look up.` Server rules are listed below the table. | `value`, trimmed. |
-| `Check reputation` | Submit button, disabled while running | — | — | `POST /api/v4/intel/ioc` (`AuthUser`), JSON `{ ioc_type, value, classification }`. A verdict of `blocked_tlp` shows the info toast `Outbound lookup blocked by TLP:RED guardrail — local intelligence only`. Failure toast: the server message, or `IOC reputation lookup failed`. |
+| `Check reputation` | Submit button, disabled while running | — | — | `POST /api/v4/intel/ioc` (`AuthUser`), JSON `{ ioc_type, value, classification }`. A verdict of `blocked_tlp` shows the info toast `Nothing marked {marking} is sent to outside services. The local badlist has no match.`. Failure toast: the server message, or `IOC reputation lookup failed`. |
 
 Server-side IOC validation, in `validate_and_normalize_ioc`:
 
@@ -447,11 +447,11 @@ Server-side IOC validation, in `validate_and_normalize_ioc`:
 
 1. Open the `Threat feeds` tab.
 2. Choose an `Indicator type`: `IP`, `DOMAIN`, `URL` or `HASH`.
-3. Choose a `TLP classification`. Selecting `TLP:RED` shows the guardrail banner.
+3. Choose a `Classification`. One that Gantry keeps away from outside services shows a banner.
 4. Enter the `Indicator value` and click `Check reputation`.
 5. The server resolves the lookup in this order:
-   1. **Guardrail.** If the classification is restricted for egress (TLP:RED, TLP:AMBER+STRICT, or a marking with caveats or groups), the server returns at once with verdict `blocked_tlp`, provider `tlp_guardrail` and reason "Outbound IOC lookup blocked by TLP:RED / TLP:AMBER+STRICT guardrail". It makes no network call and does not check the local badlist either. The UI shows `Blocked Tlp` and the info toast.
-   2. **Local badlist.** A match the user can access returns verdict `malicious`, provider `local_badlist`, the number of sources as detections, and the source reasons as categories.
+   1. **Local badlist.** A match the user can access returns verdict `malicious`, provider `local_badlist`, the number of sources as detections, and the source reasons as categories.
+   2. **Guardrail.** If the classification is restricted for egress (TLP:RED, TLP:AMBER+STRICT, `PROTECTED` and above, or a marking with caveats or groups), the server stops here with verdict `blocked_tlp` and provider `tlp_guardrail`. Nothing has been sent anywhere. The UI shows `Blocked Tlp` and the info toast.
    3. If a matching local badlist entry, or a stored file with the same hash, carries a restricted classification, the server returns `unknown` / `local_badlist` and makes no outbound call.
    4. **Local intel cache.**
    5. **Enabled OpenCTI/MISP TIP connectors** with live lookup turned on.

@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.
 
 ### Fixed
+- **The console offers the deployment's own markings everywhere.** Submitting a file, creating a user, and looking up an indicator only offered TLP markings, so with the Australian preset the real names were not shown and `TOP SECRET` could not be chosen.
+- **Looking up an indicator with a restricted marking checks the local badlist.** The page said so, but the lookup was refused before that, so a known bad file was not reported. Nothing is sent to outside services, as before.
 - **The monthly transfer report left out approvals of transfers submitted in an earlier month,** so they were in no report once that month's had been made. A transfer is now in the report of each month in which it was submitted or reviewed. The CSV also says who approved and who rejected, and the highest marking found.
 - **An audit log export left out the newest entries without saying so** once there were more than its limit (10,000 unless asked for more). It now says that it was cut short, in the signed part too when it is JSON, and how to get the rest.
 - **Connectors stopped for good after 32 files that could not be taken,** such as empty marker files in a watched folder, or objects that are too large or not readable on a server. They now wait behind the others.

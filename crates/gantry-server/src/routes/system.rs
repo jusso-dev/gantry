@@ -628,6 +628,7 @@ pub fn build_classification_payload(state: &AppState) -> Value {
                 "aliases": lvl.aliases,
                 "description": lvl.description,
                 "is_hidden": lvl.is_hidden,
+                "outbound_blocked": state.is_restricted_classification(&lvl.name),
                 "css": lvl.css,
                 "styles": {
                     "color": lvl.css.color.hex_color(),

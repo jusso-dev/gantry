@@ -1529,26 +1529,6 @@ pub(crate) async fn lookup_ioc_inner(
         .normalize_classification(raw_classification, true)
         .unwrap_or_else(|_| state.markings().restricted().to_string());
 
-    // Enforce caller-supplied TLP:RED / TLP:AMBER+STRICT / PSPF restricted guardrail immediately
-    // with zero network traffic.
-    if state.is_restricted_classification(&classification) || is_tlp_red(&classification) {
-        return Ok(IocReputationResult {
-            ioc_type,
-            value,
-            provider: "tlp_guardrail".to_string(),
-            detected_by: 0,
-            total_sources: 0,
-            verdict: "blocked_tlp".to_string(),
-            categories: Vec::new(),
-            cached: false,
-            raw_summary: json!({
-                "blocked": true,
-                "classification": classification,
-                "reason": "Outbound IOC lookup blocked by TLP:RED / TLP:AMBER+STRICT guardrail",
-            }),
-        });
-    }
-
     // 1. Check authoritative local Badlist FIRST (before intel_cache so stale cache entries
     //    cannot mask newly added local badlist indicators — F-8a2938397a), while lifting an
     //    internal outbound egress classification across any matched local badlist row (even if
@@ -1599,6 +1579,26 @@ pub(crate) async fn lookup_ioc_inner(
                 }),
             });
         }
+    }
+
+    // Nothing the caller marked as restricted leaves Gantry. The local badlist has been checked by
+    // now, which sends nothing anywhere.
+    if state.is_restricted_classification(&classification) || is_tlp_red(&classification) {
+        return Ok(IocReputationResult {
+            ioc_type,
+            value,
+            provider: "tlp_guardrail".to_string(),
+            detected_by: 0,
+            total_sources: 0,
+            verdict: "blocked_tlp".to_string(),
+            categories: Vec::new(),
+            cached: false,
+            raw_summary: json!({
+                "blocked": true,
+                "classification": classification,
+                "reason": "Outbound IOC lookup blocked by TLP:RED / TLP:AMBER+STRICT guardrail",
+            }),
+        });
     }
 
     // If any matched local badlist or stored file record lifts the effective outbound egress

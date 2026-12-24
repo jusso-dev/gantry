@@ -17,7 +17,7 @@ What the page does **not** do: edit an existing user, change another user's pass
 ### Header
 
 - Heading: **Users**
-- Subheading: `Manage operator accounts, roles, and TLP clearance levels.`
+- Subheading: `Manage operator accounts, roles, and clearance levels.`
 - **Refresh** button (icon spins while loading).
 - **Create user** button.
 
@@ -61,7 +61,8 @@ Title **Delete Operator Account**. Message: `Permanently delete operator account
 | **Full Name** | Text | Empty; placeholder `Jane Doe` | None. Blank uses the username. | `name` |
 | **Email** | Email input | Empty; placeholder `analyst@example.org` | The dialog is not a form, so the browser does not validate the email format; the server stores any string. Blank is stored as no email. | `email` |
 | **Initial Password** | Password | Empty | Required: toast `Username and password are required.` Server: max 1024 bytes. When the server runs with `GANTRY_ISM_PASSWORD_POLICY=true`, passwords must be at least 14 characters, or at least 10 characters with 3 of 4 character classes; errors: `ISM-0421 password policy requires either a passphrase of at least 14 characters or a password of at least 10 characters with 3 of 4 character classes (uppercase, lowercase, digit, symbol)` or `ISM-0421 password policy requires passwords shorter than 14 characters to include at least 3 of 4 character classes (uppercase, lowercase, digit, symbol)`. Without that setting there is no minimum length. | `password` (hashed with Argon2id on the server) |
-| **Max Classification** | Select | `TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, `TLP:RED`. Default is the deployment's unrestricted marking if it is one of these, otherwise `TLP:CLEAR`. | Server normalises the value against the active classification preset; invalid values return the markings error as a 400. Under the `au_pspf_ism` preset the TLP options are aliases: `TLP:CLEAR` → `OFFICIAL`, `TLP:GREEN` → `OFFICIAL: Sensitive`, `TLP:AMBER` → `PROTECTED`, `TLP:RED` and `TLP:AMBER+STRICT` → `SECRET` (`crates/gantry-markings/src/pspf.rs`). `TOP SECRET` cannot be selected in the UI. | `classification` — the user's clearance ceiling; items above it are hidden or refused. |
+| **Ask for a new password at first sign-in** | Checkbox | Checked | — | `must_change_password`. The account can do nothing but choose a new password until it has. |
+| **Max Classification** | Select | The deployment's markings, lowest first. Default is the unrestricted one. | Server normalises the value against the active classification preset; invalid values return the markings error as a 400. Caveats and groups cannot be chosen here; set those through the API. | `classification` — the user's clearance ceiling; items above it are hidden or refused. |
 | **Grant Administrator privileges** | Checkbox | Unchecked | — | `is_admin`. Also sets `roles` to `["administration", "submission_create", "submission_view"]` when checked, `["submission_create", "submission_view"]` when not (`UsersPage.tsx`). |
 | **Cancel** | Button | — | — | Closes and clears the dialog. |
 | **Create user** | Button | Disabled while saving | Failure: toast with server message or `Failed to create user`; dialog stays open. | `POST /api/v4/user/{username}/` with `{ username, name, email, password, classification, is_admin, is_active: true, roles, create_only: true }`. Success toast `Created user {username}`; dialog closes; table reloads. Audit action `user.create`. |
