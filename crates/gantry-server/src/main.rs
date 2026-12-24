@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -243,6 +244,12 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 );
             }
         }
+    }
+
+    if let Some(folder) = &cfg.ocr_models {
+        gantry_services::picture_text::enable(folder, Duration::from_secs(cfg.ocr_seconds))
+            .context("--ocr-models is set, but pictures cannot be read")?;
+        info!(folder = %folder.display(), "reading the text in pictures and scanned pages");
     }
 
     let engine_cfg = EngineConfig {

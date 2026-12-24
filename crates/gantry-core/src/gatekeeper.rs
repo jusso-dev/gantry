@@ -89,7 +89,16 @@ where
     F: FnOnce(Vec<u8>, String, String, CdrPolicy) -> Fut,
     Fut: Future<Output = anyhow::Result<(CdrAnalysisReport, Option<Vec<u8>>)>>,
 {
-    let mut state = evaluate_stages_1_to_3(bytes, filename, threat_score, profile, dlp_policy);
+    // Reading a scanned document can take many seconds, which must not hold up other requests.
+    let mut state = {
+        let (bytes, filename) = (bytes.to_vec(), filename.to_string());
+        let (profile, dlp_policy) = (profile.clone(), dlp_policy.clone());
+        tokio::task::spawn_blocking(move || {
+            evaluate_stages_1_to_3(&bytes, &filename, threat_score, &profile, &dlp_policy)
+        })
+        .await
+        .unwrap_or_else(|failed| std::panic::resume_unwind(failed.into_panic()))
+    };
 
     let cdr_result = if profile.cdr_enabled {
         let input_owned = state.working_bytes.as_deref().unwrap_or(bytes).to_vec();

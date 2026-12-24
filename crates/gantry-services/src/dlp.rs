@@ -17,11 +17,12 @@ use crate::embedded::rtf_objects;
 use crate::extract::unpack_compressed;
 use crate::ole2_text::{read_ole2, wide_runs};
 use crate::pdf_text::pdf_shown_text;
+use crate::picture_text;
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
 };
-use crate::visible_text::{displayed_text, without_invisible_characters};
+use crate::visible_text::{displayed_text, with_plain_letters, without_invisible_characters};
 use crate::xlsb;
 
 const SERVICE_NAME: &str = "ProactiveDlp";
@@ -2145,6 +2146,15 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
                     });
                 }
 
+                if let Some(pictures) = picture_text::read_pdf_pictures(&doc) {
+                    joined.push('\n');
+                    joined.push_str(&pictures.text);
+                    if let Some(unread) = pictures.unread {
+                        truncated = true;
+                        reason.get_or_insert_with(|| format!("PDF could not be read: {unread}"));
+                    }
+                }
+
                 // Always inspect PDF metadata/annotations/form strings AND bounded decompressed
                 // streams (even when page text is non-empty) under strict decompression budgets.
                 let mut text_budget = MAX_PDF_TEXT_BYTES.saturating_sub(extracted.len());
@@ -3268,11 +3278,20 @@ fn scan_displayed_text(
     custom_rules: &[CompiledCustomRule<'_>],
     collector: &mut FindingCollector,
 ) -> bool {
-    let cleaned = without_invisible_characters(source);
-    match displayed_text(cleaned.as_deref().unwrap_or(source)).or(cleaned) {
-        Some(shown) => scan_again(name, source, found, &shown, policy, custom_rules, collector),
-        None => false,
+    let mut redact = false;
+    for shown in other_readings(source) {
+        redact |= scan_again(name, source, found, &shown, policy, custom_rules, collector);
     }
+    redact
+}
+
+/// `source` as a reader sees it, and with letters and digits that look like English ones replaced by
+/// them, if either differs.
+fn other_readings(source: &str) -> Vec<String> {
+    let cleaned = without_invisible_characters(source);
+    let shown = displayed_text(cleaned.as_deref().unwrap_or(source)).or(cleaned);
+    let plain = with_plain_letters(shown.as_deref().unwrap_or(source));
+    shown.into_iter().chain(plain).collect()
 }
 
 /// Whether `text` has anything to redact, as it stands or as a reader sees it. Run on redacted
@@ -3287,9 +3306,7 @@ fn needs_redaction(
         let (spans, _) = scan_text_spans(text, "", policy, custom_rules);
         spans.iter().any(|span| span.action == DlpAction::Redact)
     };
-    let cleaned = without_invisible_characters(text);
-    let shown = displayed_text(cleaned.as_deref().unwrap_or(text)).or(cleaned);
-    found(text) || shown.is_some_and(|shown| found(&shown))
+    found(text) || other_readings(text).iter().any(|shown| found(shown))
 }
 
 /// Scan `shown`, another reading of `source`, and report what is not already in `found`. Returns
@@ -3321,6 +3338,26 @@ fn scan_again(
     spans.iter().any(|span| span.action == DlpAction::Redact)
 }
 
+/// Scan the text in a picture, if reading pictures is on and `bytes` is one. Nothing in a picture can
+/// be redacted.
+fn scan_picture(
+    name: &str,
+    bytes: &[u8],
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) {
+    let Some(picture) = picture_text::read_picture(bytes) else {
+        return;
+    };
+    let (spans, _) = scan_text_spans(&picture.text, "", policy, custom_rules);
+    collector.record_spans(name, &spans);
+    if let Some(reason) = picture.unread {
+        let reason = format!("Picture could not be read for DLP inspection: {reason}");
+        collector.record_inspection_failure(name, &reason, policy.is_enforcing());
+    }
+}
+
 fn scan_zip_member_bytes(
     name: &str,
     buf: &[u8],
@@ -3340,7 +3377,7 @@ fn scan_zip_member_bytes(
         scan_xml_text_nodes(&xml_str, name, policy, custom_rules, collector);
     } else if looks_like_pdf(buf, "", name) {
         let pdf = extract_pdf_text(buf);
-        if !pdf.text.is_empty() {
+        if !(pdf.text.is_empty() && pdf.joined.is_empty()) {
             let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, custom_rules);
             if cap_hit {
                 collector.record_inspection_failure(
@@ -3375,6 +3412,7 @@ fn scan_zip_member_bytes(
         collector.record_spans(name, &spans);
         scan_displayed_text(name, &text, &spans, policy, custom_rules, collector);
     } else {
+        scan_picture(name, buf, policy, custom_rules, collector);
         let mut printable = extract_printable_runs(buf, MAX_ZIP_TOTAL_BYTES);
         if xlsb::is_workbook_part(name) {
             // The records come first, because they keep each value apart from its neighbours. The
@@ -3420,6 +3458,7 @@ pub fn scan_bytes_dlp(
         return DlpReport::empty(&policy.name);
     }
 
+    let _timer = picture_text::FileTimer::start();
     let custom_rules = compile_custom_rules(policy);
     let mut collector = FindingCollector::new(&policy.name);
     let enforcing = policy.is_enforcing();
@@ -3520,7 +3559,7 @@ pub fn scan_bytes_dlp(
     // 2. PDF documents
     if looks_like_pdf(bytes, file_type, filename) {
         let pdf = extract_pdf_text(bytes);
-        if !pdf.text.is_empty() {
+        if !(pdf.text.is_empty() && pdf.joined.is_empty()) {
             let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, &custom_rules);
             if cap_hit {
                 collector.record_inspection_failure(
@@ -3586,6 +3625,8 @@ pub fn scan_bytes_dlp(
         return collector.into_report();
     }
 
+    scan_picture("body", bytes, policy, &custom_rules, &mut collector);
+
     // 4. Generic binary fallback: inspect printable ASCII runs (read-only)
     let printable = extract_printable_runs(bytes, MAX_ZIP_TOTAL_BYTES);
     if !printable.is_empty() {
@@ -3624,6 +3665,7 @@ pub fn redact_bytes_dlp(
         return (DlpReport::empty(&policy.name), Some(bytes.to_vec()));
     }
 
+    let _timer = picture_text::FileTimer::start();
     let custom_rules = compile_custom_rules(policy);
     let mut collector = FindingCollector::new(&policy.name);
     let enforcing = policy.is_enforcing();
@@ -3879,7 +3921,7 @@ pub fn redact_bytes_dlp(
     // 2. PDF documents (inline PDF stream rewriting is not supported; fail closed on Redact findings)
     if looks_like_pdf(bytes, file_type, filename) {
         let pdf = extract_pdf_text(bytes);
-        if !pdf.text.is_empty() {
+        if !(pdf.text.is_empty() && pdf.joined.is_empty()) {
             let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, &custom_rules);
             if cap_hit {
                 collector.record_inspection_failure(
@@ -4031,6 +4073,8 @@ pub fn redact_bytes_dlp(
         let report = collector.into_report();
         return (report, Some(bytes.to_vec()));
     }
+
+    scan_picture("body", bytes, policy, &custom_rules, &mut collector);
 
     // 4. Generic binary fallback (inline redaction unsupported; fail closed on Redact or Block)
     let printable = extract_printable_runs(bytes, MAX_ZIP_TOTAL_BYTES);

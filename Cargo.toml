@@ -83,6 +83,12 @@ zstd = "0.14"
 cfb = "0.17"
 lopdf = { version = "0.48", default-features = false, features = ["chrono-clock"] }
 quick-xml = { version = "0.42", features = ["escape-html"] }
+unicode-normalization = "0.1.26"
+unicode-security = "0.1.3"
+# Reads text in pictures and scanned pages. The fax decoder is for scans in PDF files.
+ocrs = { version = "0.14", default-features = false, features = ["onnx"] }
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+fax = "0.2.7"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp", "tiff", "ico", "pnm", "tga", "qoi"] }
 
 # Static embedding & HTTP
@@ -96,3 +102,21 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tempfile = "3"
+
+# Reading one page takes minutes when these are not optimised, even in a debug build.
+[profile.dev.package.rten]
+opt-level = 3
+[profile.dev.package.rten-simd]
+opt-level = 3
+[profile.dev.package.rten-vecmath]
+opt-level = 3
+[profile.dev.package.rten-gemm]
+opt-level = 3
+[profile.dev.package.rten-tensor]
+opt-level = 3
+[profile.dev.package.rten-imageproc]
+opt-level = 3
+[profile.dev.package.ocrs]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3

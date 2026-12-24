@@ -14,6 +14,10 @@ mod pdf;
 pub mod watermark;
 mod xml_json;
 
+pub(crate) use image::{
+    detect_image_format as detect_picture_format, SupportedImageFormat as PictureFormat,
+};
+
 pub(crate) use email::looks_like_eml;
 pub use email::{
     collect_mime_leaves, decode_encoded_words, extract_mime_parts, replace_mime_leaves,
