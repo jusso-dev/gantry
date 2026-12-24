@@ -7,6 +7,7 @@
 use std::io::{Cursor, Read};
 
 use crate::embedded::{ole10_native_file, powerpoint_objects};
+use crate::xls::workbook_text;
 
 const MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 /// Shorter runs are nearly always binary data that happens to look like letters.
@@ -25,6 +26,8 @@ pub struct Ole2Stream {
     pub path: String,
     pub bytes: Vec<u8>,
     pub text: String,
+    /// Why some of the text could not be read, if so.
+    pub unread: Option<String>,
     /// The name of an embedded file. Its text is not searched here, because it can have any format.
     pub embedded: Option<String>,
 }
@@ -72,8 +75,17 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
         } else {
             Vec::new()
         };
+        let (mut text, mut unread) = (readable_runs(&content), None);
+        // Excel 95 calls it `Book`.
+        if name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book") {
+            match workbook_text(&content) {
+                Ok(more) => text.push_str(&more),
+                Err(reason) => unread = Some(reason),
+            }
+        }
         streams.push(Ole2Stream {
-            text: readable_runs(&content),
+            text,
+            unread,
             path: path.clone(),
             bytes: content,
             embedded: None,
@@ -83,6 +95,7 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
                 path: format!("{path}/{}", file.name),
                 bytes: file.bytes,
                 text: String::new(),
+                unread: None,
                 embedded: Some(file.name),
             });
         }
@@ -102,7 +115,7 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
 }
 
 /// Every run of printable characters, read as 8-bit text and as UTF-16.
-fn readable_runs(bytes: &[u8]) -> String {
+pub(crate) fn readable_runs(bytes: &[u8]) -> String {
     let mut out = String::new();
     collect_runs(bytes.iter().map(|&b| Some(char::from(b))), &mut out);
     out + &wide_runs(bytes)

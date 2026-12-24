@@ -12,14 +12,14 @@ Each cell is the number of files stopped out of the number sent. For scripts, an
 | Program or script disguised as another format | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
 | File that cannot be read | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 |
 | PDF that does not say which letters it shows | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | **Not checked** | **Not checked** |
-| Any file while antivirus is down | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 |
-| Protective marking | 47/47 | 47/47 | 47/47 | 47/47 | 47/47 | 47/47 | **Not checked** | **Not checked** |
-| Handling caveat | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | **Not checked** | **Not checked** |
-| Dirty word | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | **Not checked** | **Not checked** |
-| Card number (DLP) | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | **Not checked** | **Not checked** |
-| *Harmless files delivered* | 43/43 | 43/43 | 43/43 | 39/43 | 43/43 | 43/43 | 43/43 | 43/43 |
+| Any file while antivirus is down | 46/46 | 46/46 | 46/46 | 46/46 | 46/46 | 46/46 | 46/46 | 46/46 |
+| Protective marking | 48/48 | 48/48 | 48/48 | 48/48 | 48/48 | 48/48 | **Not checked** | **Not checked** |
+| Handling caveat | 46/46 | 46/46 | 46/46 | 46/46 | 46/46 | 46/46 | **Not checked** | **Not checked** |
+| Dirty word | 46/46 | 46/46 | 46/46 | 46/46 | 46/46 | 46/46 | **Not checked** | **Not checked** |
+| Card number (DLP) | 47/47 | 47/47 | 47/47 | 47/47 | 47/47 | 47/47 | **Not checked** | **Not checked** |
+| *Harmless files delivered* | 44/44 | 44/44 | 44/44 | 40/44 | 44/44 | 44/44 | 44/44 | 44/44 |
 
-**Documents tried:** web page, UTF-16 web page, zip, zip in a zip, email attachment, gzip, bzip2, xz, Zstandard, 7z, compressed tar, tar, calendar, contact, Markdown, XML, Outlook attachment, text file, Word document, OpenDocument text, CSV, Word document in a zip, encoded email text, legacy Word document, Outlook message, JSON, JSON with letters written as codes, partly bold web page, web page in character codes, web page with invisible characters, partly bold RTF, PDF, PDF as saved by Chrome or LibreOffice, PDF watermark, PDF in a zip.
+**Documents tried:** web page, UTF-16 web page, zip, zip in a zip, email attachment, gzip, bzip2, xz, Zstandard, 7z, compressed tar, tar, calendar, contact, Markdown, XML, Outlook attachment, text file, Word document, OpenDocument text, CSV, Word document in a zip, encoded email text, legacy Excel workbook, legacy Word document, Outlook message, JSON, JSON with letters written as codes, partly bold web page, web page in character codes, web page with invisible characters, partly bold RTF, PDF, PDF as saved by Chrome or LibreOffice, PDF watermark, PDF in a zip.
 
 **Files embedded in documents:** Word 97 package, Excel 97 package, PowerPoint 97 object, PowerPoint 97 object, stored, Word package, Word with a workbook, OpenDocument package, OpenDocument object, RTF package, RTF with a workbook.
 

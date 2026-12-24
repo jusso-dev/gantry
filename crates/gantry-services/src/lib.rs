@@ -19,6 +19,7 @@ pub mod sdk;
 pub mod threat_feeds;
 pub mod tip;
 pub mod visible_text;
+mod xls;
 mod xlsb;
 pub mod yara_scanner;
 

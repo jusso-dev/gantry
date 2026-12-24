@@ -199,3 +199,33 @@ pub fn xlsb(text: &str, number: f64) -> Vec<u8> {
         ("xl/sharedStrings.bin", &record(19, &string)),
     ])
 }
+
+/// An Excel 97 workbook with `text` in the shared table, cut in two as Excel does when the table is
+/// long, and `number` typed into a cell.
+pub fn xls(text: &str, number: f64) -> Vec<u8> {
+    let record = |kind: u16, data: &[u8]| {
+        let head = [kind.to_le_bytes(), (data.len() as u16).to_le_bytes()].concat();
+        [&head, data].concat()
+    };
+    let start = |kind: u8| record(0x0809, &[&[0, 6, kind, 0][..], &[0; 12]].concat());
+    let end = record(0x000A, &[]);
+    let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let (first, rest) = units.split_at(units.len().min(4));
+    let length = (units.len() as u16 / 2).to_le_bytes();
+    let table = [&[1, 0, 0, 0, 1, 0, 0, 0][..], &length, &[1], first].concat();
+    let strings = [
+        record(0x00FC, &table),
+        record(0x003C, &[&[1], rest].concat()),
+    ]
+    .concat();
+    let sheet = |at: u32| {
+        record(
+            0x0085,
+            &[&at.to_le_bytes()[..], &[0, 0, 1, 0, b'A']].concat(),
+        )
+    };
+    let position = start(5).len() + sheet(0).len() + strings.len() + end.len();
+    let cell = record(0x0203, &[&[0; 6][..], &number.to_le_bytes()].concat());
+    let globals = [start(5), sheet(position as u32), strings, end.clone()].concat();
+    ole2(&[("/Workbook", &[globals, start(0x10), cell, end].concat())])
+}
