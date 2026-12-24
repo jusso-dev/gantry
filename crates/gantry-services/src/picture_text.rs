@@ -6,7 +6,7 @@
 //! there. What could not be read at all is reported in [`PictureText::unread`].
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -15,12 +15,13 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
 use image::{AnimationDecoder, DynamicImage, GrayImage, ImageReader, ImageResult, Limits, Luma};
-use lopdf::{Dictionary, Document, Object};
+use lopdf::{Dictionary, Document, Object, ObjectId};
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use crate::cdr::{detect_picture_format, PictureFormat};
+use crate::pdf_strips::strips;
 
 pub const DETECTION_MODEL: &str = "text-detection.onnx";
 pub const RECOGNITION_MODEL: &str = "text-recognition.onnx";
@@ -249,32 +250,34 @@ pub fn read_picture(bytes: &[u8], name: &str) -> Option<PictureText> {
 pub fn read_pdf_pictures(doc: &Document, inline: &InlinePictures) -> Option<PictureText> {
     let reader = READER.get()?;
     let _timer = FileTimer::start();
-    let objects = doc.objects.values().filter_map(|object| match object {
-        Object::Stream(stream)
-            if stream
-                .dict
-                .get_deref(b"Subtype", doc)
-                .and_then(Object::as_name)
-                .is_ok_and(|name| name == b"Image") =>
-        {
-            Some(stream)
-        }
-        _ => None,
-    });
     let mut all: Option<PictureText> = inline.unread.then(|| {
         PictureText::unread("a picture drawn within a page of the PDF could not be opened")
     });
-    let mut pictures = objects.chain(&inline.pictures).peekable();
     // Most PDFs have none, and need not wait for the ones that do.
-    if pictures.peek().is_none() {
+    if inline.pictures.is_empty() && stored_pictures(doc).next().is_none() {
         return all;
     }
     let turn = reader.turns.wait();
+    // Those that were read as part of a whole page, and need not be read again.
+    let mut joined = HashSet::new();
+    for strips in strips(doc) {
+        // What is left is reported below.
+        if turn.is_none() || out_of_time() {
+            break;
+        }
+        if let Some(page) = joined_strips(doc, &strips) {
+            all.get_or_insert_with(PictureText::default)
+                .add(reader.read(&page));
+            joined.extend(strips);
+        }
+    }
+    let stored = stored_pictures(doc).filter(|(id, _)| !joined.contains(id));
+    let pictures = stored.map(|(_, stream)| stream).chain(&inline.pictures);
     for stream in pictures {
         let found = if turn.is_none() || out_of_time() {
             PictureText::unread(OUT_OF_TIME)
         } else {
-            match pdf_picture(doc, stream) {
+            match pdf_picture(doc, stream, false) {
                 Ok(Some((picture, unread))) => {
                     let mut found = reader.read(&picture);
                     found.unread = found.unread.or(unread);
@@ -605,11 +608,45 @@ fn setting<'a>(
         .find_map(|key| dict.get_deref(key, doc).ok())
 }
 
+fn stored_pictures(doc: &Document) -> impl Iterator<Item = (ObjectId, &lopdf::Stream)> {
+    doc.objects.iter().filter_map(|(id, object)| {
+        let stream = object.as_stream().ok()?;
+        let kind = stream.dict.get_deref(b"Subtype", doc);
+        let is_picture = kind.and_then(Object::as_name).is_ok_and(|k| k == b"Image");
+        is_picture.then_some((*id, stream))
+    })
+}
+
+/// The page that `strips` are cut from, or `None` if they do not go together or one of them cannot
+/// be opened in full.
+fn joined_strips(doc: &Document, strips: &[ObjectId]) -> Option<GrayImage> {
+    let mut width = 0;
+    let mut rows = Vec::new();
+    for id in strips {
+        if out_of_time() {
+            return None;
+        }
+        let stream = doc.get_object(*id).and_then(Object::as_stream).ok()?;
+        let (strip, unread) = pdf_picture(doc, stream, true).ok()??;
+        if width == 0 {
+            width = strip.width();
+        }
+        let is_too_large = rows.len() as u64 + strip.as_raw().len() as u64 > MAX_PIXELS;
+        if strip.width() != width || unread.is_some() || is_too_large {
+            return None;
+        }
+        rows.extend_from_slice(strip.as_raw());
+    }
+    let height = u32::try_from(rows.len() / width.max(1) as usize).ok()?;
+    GrayImage::from_raw(width, height, rows)
+}
+
 /// Decode a picture in a PDF. Also returns why, if part of it is missing. Returns `None` if it is too
-/// small to hold any writing.
+/// small to hold any writing, unless it is a strip of something larger.
 fn pdf_picture(
     doc: &Document,
     stream: &lopdf::Stream,
+    is_strip: bool,
 ) -> Result<Option<(GrayImage, Option<String>)>, String> {
     let dict = &stream.dict;
     let side = |name, short| {
@@ -618,7 +655,7 @@ fn pdf_picture(
             .ok_or("a picture in the PDF does not give its size")
     };
     let (width, height) = (side(b"Width", b"W")?, side(b"Height", b"H")?);
-    if width.max(height) < MIN_WIDTH || width.min(height) < MIN_HEIGHT {
+    if !is_strip && (width.max(height) < MIN_WIDTH || width.min(height) < MIN_HEIGHT) {
         return Ok(None);
     }
     let pixels = u64::from(width) * u64::from(height);

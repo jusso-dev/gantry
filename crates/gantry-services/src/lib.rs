@@ -12,6 +12,7 @@ pub mod mde;
 pub mod metadefender_core;
 mod office_pictures;
 pub mod ole2_text;
+mod pdf_strips;
 pub mod pdf_text;
 pub mod picture_text;
 pub mod safelist_badlist;

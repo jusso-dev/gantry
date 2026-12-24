@@ -342,6 +342,64 @@ fn a_marking_on_a_later_frame_is_found() {
     }
 }
 
+/// Some scanners cut a page into strips, and the cuts go through the letters.
+#[test]
+fn a_page_stored_as_strips_is_put_together() {
+    let scan = upright_scan();
+    let (width, height) = scan.dimensions();
+    for rows in [6u32, 40] {
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let mut names = Dictionary::new();
+        let mut content = String::new();
+        let scale = 842.0 / f64::from(height);
+        for (n, top) in (0..height).step_by(rows as usize).enumerate() {
+            let rows = rows.min(height - top);
+            let from = (top * width) as usize;
+            let dots = scan.as_raw()[from..from + (rows * width) as usize].to_vec();
+            let mut dict = sized(
+                width,
+                rows,
+                dictionary! { "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8 },
+            );
+            dict.set("Type", "XObject");
+            dict.set("Subtype", "Image");
+            let strip = doc.add_object(Stream::new(dict, dots));
+            names.set(format!("Im{n}"), strip);
+            let (tall, bottom) = (
+                f64::from(rows) * scale,
+                842.0 - f64::from(top + rows) * scale,
+            );
+            content += &format!("q 595 0 0 {tall:.3} 0 {bottom:.3} cm /Im{n} Do Q\n");
+        }
+        let content = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "Resources" => dictionary! { "XObject" => names },
+        });
+        doc.objects.insert(
+            pages,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        let report = inspect(&out, "scan.pdf");
+        assert_eq!(
+            report.highest_detected_marking.as_deref(),
+            Some("PROTECTED"),
+            "{rows} rows each: {report:?}"
+        );
+        assert!(
+            report.hold_reasons.iter().all(|r| !r.contains("read")),
+            "{report:?}"
+        );
+    }
+}
+
 #[test]
 fn a_picture_drawn_from_within_a_page_is_read() {
     let mut page = b"q 595 0 0 842 0 0 cm BI /W 909 /H 1285 /BPC 8 /CS /G /F /DCT ID ".to_vec();
