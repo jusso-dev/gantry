@@ -1088,3 +1088,40 @@ async fn a_long_history_hides_nothing() {
     assert_eq!(page["items"].as_array().unwrap().len(), 103);
     assert_eq!(page["has_more"], false);
 }
+
+#[tokio::test]
+async fn a_one_time_upload_link_is_not_used_up_by_a_failure_or_a_lost_connection() {
+    let h = Harness::new();
+    let mut profile = gantry_models::GatekeeperProfile::preset_default();
+    profile.name = "partners".to_string();
+    profile.is_builtin = false;
+    h.state.db().put_gatekeeper_profile(&profile).unwrap();
+    let share = json!({
+        "entity_name": "Partner", "mode": "write_only", "profile_name": "partners", "max_uses": 1,
+    });
+    let (status, reply) = h.call(Method::POST, "/api/v4/shares", Some(share)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let token = reply["api_response"]["token"].as_str().unwrap();
+    let path = format!("/api/v4/public/share/{token}/upload");
+    let file = json!({ "filename": "a.html", "content": "<html><body>Hello</body></html>" });
+
+    h.state.db().delete_gatekeeper_profile("partners").unwrap();
+    let (status, _) = h.call(Method::POST, &path, Some(file.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    h.state.db().put_gatekeeper_profile(&profile).unwrap();
+
+    // The sender goes away as soon as the use is taken.
+    let share = || {
+        let shares = h.state.db();
+        let shares = shares.list_external_shares_page(None, false, |_| true, 0, 1);
+        shares.unwrap().0.remove(0)
+    };
+    tokio::select! {
+        biased;
+        () = eventually("the use to be taken", || share().use_count == 1) => {}
+        _ = h.call(Method::POST, &path, Some(file.clone())) => panic!("nothing was interrupted"),
+    }
+    eventually("the file to arrive", || !share().uploaded_files.is_empty()).await;
+    let (status, reply) = h.call(Method::POST, &path, Some(file)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+}

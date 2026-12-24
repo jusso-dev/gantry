@@ -5519,6 +5519,18 @@ impl Datastore {
         Ok(Some(share))
     }
 
+    /// Undo one [`Self::reserve_external_share_use`].
+    pub fn return_external_share_use(&self, share_id: &str) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE external_shares
+             SET data = json_set(data, '$.use_count', max(0, (data ->> '$.use_count') - 1))
+             WHERE id = ?1",
+            params![share_id],
+        )?;
+        Ok(())
+    }
+
     /// Atomically append an uploaded file record to an external share without overwriting
     /// concurrent revocation or `use_count` changes. Retains at most the 200 most recent
     /// upload entries so the share JSON never grows unbounded.

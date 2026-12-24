@@ -3422,7 +3422,51 @@ pub async fn public_share_upload(
                 "Share link is revoked, expired, or usage limit has been reached".to_string(),
             )
         })?;
+    let share_use = ShareUse {
+        db: Arc::clone(state.db()),
+        share_id: Some(share.id.clone()),
+    };
 
+    // In a task of its own, so that a sender who stops waiting for a slow scan still gets the file
+    // across.
+    tokio::spawn(async move {
+        let reply = receive_share_upload(state, share, filename, bytes).await?;
+        share_use.spend();
+        Ok(reply)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Share upload task failed: {e}")))?
+}
+
+/// One use of a share link, given back if the upload it was for fails. A link often has only one,
+/// and the sender could not try again.
+struct ShareUse {
+    db: Arc<gantry_store::Datastore>,
+    share_id: Option<String>,
+}
+
+impl ShareUse {
+    fn spend(mut self) {
+        self.share_id = None;
+    }
+}
+
+impl Drop for ShareUse {
+    fn drop(&mut self) {
+        if let Some(share_id) = self.share_id.take() {
+            if let Err(err) = self.db.return_external_share_use(&share_id) {
+                tracing::warn!(%share_id, error = %err, "failed giving back the use of a share link");
+            }
+        }
+    }
+}
+
+async fn receive_share_upload(
+    state: AppState,
+    share: ExternalShare,
+    filename: Option<String>,
+    bytes: Vec<u8>,
+) -> ApiResult<Response> {
     // X-70289359b9: Bound and sanitize external filename before persistence in share, quarantine,
     // and audit_log records.
     let final_filename = sanitize_metadata_filename(
