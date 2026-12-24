@@ -990,6 +990,7 @@ impl ConnectorKind {
             ConnectorKind::Sftp
                 | ConnectorKind::Smb
                 | ConnectorKind::S3
+                | ConnectorKind::AzureBlob
                 | ConnectorKind::Sharepoint
         )
     }

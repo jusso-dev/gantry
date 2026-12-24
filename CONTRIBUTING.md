@@ -153,6 +153,7 @@ cargo build --release --bin gantry
 rustup toolchain install nightly
 cargo install cargo-fuzz
 python3 fuzz/make_seeds.py
+mkdir -p fuzz/corpus/markings
 cargo +nightly fuzz run markings fuzz/corpus/markings fuzz/seeds/markings -- -max_total_time=300
 ```
 

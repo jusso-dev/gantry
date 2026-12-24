@@ -35,6 +35,8 @@ pub struct RemoteMftObject {
     /// Opaque marker that changes when the remote file's content changes (ETag, or size and time).
     #[serde(default)]
     pub version: String,
+    /// The store's own content tag, for deleting only the version that was downloaded.
+    pub etag: Option<String>,
 }
 
 /// Validate that a secret environment variable name belongs strictly to the `GANTRY_MFT_*`
@@ -443,6 +445,7 @@ fn parse_object_listing(xml: &str, tags: &ListingTags) -> Result<ObjectPage> {
     let mut key_is_encoded = false;
     let mut size: Option<u64> = None;
     let mut version = String::new();
+    let mut etag = None;
     let mut next_page = None;
     let mut out = Vec::new();
     loop {
@@ -460,6 +463,7 @@ fn parse_object_listing(xml: &str, tags: &ListingTags) -> Result<ObjectPage> {
                     key_is_encoded = false;
                     size = None;
                     version.clear();
+                    etag = None;
                 } else if in_item && name == tags.key {
                     key_is_encoded = e.attributes().flatten().any(|a| {
                         let k: &str = a.key.as_ref();
@@ -494,6 +498,7 @@ fn parse_object_listing(xml: &str, tags: &ListingTags) -> Result<ObjectPage> {
                             remote_key,
                             size,
                             version: std::mem::take(&mut version),
+                            etag: etag.take(),
                         });
                     }
                 } else if in_item && name == tags.key {
@@ -505,6 +510,9 @@ fn parse_object_listing(xml: &str, tags: &ListingTags) -> Result<ObjectPage> {
                 {
                     version.push_str(text.trim());
                     version.push(';');
+                    if name.eq_ignore_ascii_case("etag") {
+                        etag = Some(text.trim().to_string()).filter(|t| !t.is_empty());
+                    }
                 } else if !in_item && name == tags.next_page {
                     next_page = Some(std::mem::take(&mut text));
                 }
@@ -564,7 +572,7 @@ fn ensure_plain_object_key(key: &str) -> Result<()> {
 /// Local filename for a pulled object. Objects can share a leaf name (`a/r.pdf`, `b/r.pdf`) or
 /// differ only in characters that sanitising removes, so those get a prefix derived from the key.
 pub fn local_name_for_remote(obj: &RemoteMftObject, taken: bool) -> String {
-    let leaf = obj.remote_key.rsplit('/').next().unwrap_or_default();
+    let leaf = original_name(obj.remote_key.rsplit('/').next().unwrap_or_default());
     if !taken && leaf == obj.filename {
         obj.filename.clone()
     } else {
@@ -687,12 +695,15 @@ pub async fn s3_put_object(
 }
 
 /// Delete a processed inbound S3 object (`delete_source_after_ingest`).
+///
+/// Returns `false`, leaving the object alone, when it has been replaced since it was listed.
 pub async fn s3_delete_object(
     http: &reqwest::Client,
     cfg: &MftEndpointConfig,
     secret_key: &str,
-    key: &str,
-) -> Result<()> {
+    file: &RemoteMftObject,
+) -> Result<bool> {
+    let key = file.remote_key.as_str();
     ensure_plain_object_key(key)?;
     let endpoint = cfg.endpoint.trim().trim_end_matches('/');
     let host = s3_host_from_endpoint(endpoint)?;
@@ -730,11 +741,17 @@ pub async fn s3_delete_object(
     for (k, v) in headers {
         req = req.header(k, v);
     }
+    if let Some(ref etag) = file.etag {
+        req = req.header("if-match", etag);
+    }
     let resp = req.send().await.context("S3 DeleteObject request failed")?;
+    if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+        return Ok(false);
+    }
     if !resp.status().is_success() && resp.status().as_u16() != 404 {
         bail!("S3 DeleteObject returned HTTP {}", resp.status());
     }
-    Ok(())
+    Ok(true)
 }
 
 // ============================================================================
@@ -886,6 +903,7 @@ pub async fn sharepoint_list_page(
             filename: sanitize_leaf_filename(&item.name),
             size: item.size,
             version: item.etag.or(item.last_modified).unwrap_or_default(),
+            etag: None,
         })
         .collect();
     Ok((files, parsed.next_link))
@@ -1050,6 +1068,8 @@ async fn run_sftp_batch(
         .arg(format!("{user}@{}", cfg.endpoint.trim()))
         // Fixes the month names in listings and keeps UTF-8 file names readable.
         .env("LC_ALL", "C.UTF-8")
+        // Keeps listed times, which mark file versions, the same across daylight saving.
+        .env("TZ", "UTC")
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1084,6 +1104,70 @@ fn is_safe_remote_name(name: &str) -> bool {
         && !name
             .chars()
             .any(|c| c.is_control() || matches!(c, '"' | '\\' | '/' | ';' | '*' | '?' | '[' | ']'))
+}
+
+const CLAIM_SUFFIX: &str = ".gantry-claim";
+const CLAIM_TAG_LEN: usize = 12;
+
+/// The file under the private name it is given before it is downloaded and deleted, so that a
+/// replacement uploaded in the meantime keeps the original name and is never deleted unread.
+///
+/// A file that already has such a name, left by an interrupted sweep, keeps it. Returns `None`
+/// when the new name would be too long.
+pub fn claimed_file(file: &RemoteMftObject) -> Option<RemoteMftObject> {
+    if original_name(&file.remote_key) != file.remote_key {
+        return Some(file.clone());
+    }
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let remote_key = format!(
+        "{}.{}{CLAIM_SUFFIX}",
+        file.remote_key,
+        &tag[..CLAIM_TAG_LEN]
+    );
+    is_safe_remote_name(&remote_key).then(|| RemoteMftObject {
+        remote_key,
+        ..file.clone()
+    })
+}
+
+/// The name a file had before [`claimed_file`] renamed it.
+fn original_name(name: &str) -> &str {
+    name.strip_suffix(CLAIM_SUFFIX)
+        .and_then(|rest| rest.rsplit_once('.'))
+        .filter(|(original, tag)| {
+            !original.is_empty()
+                && tag.len() == CLAIM_TAG_LEN
+                && tag.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map_or(name, |(original, _)| original)
+}
+
+/// Run a download, stopping it once it has written more than the listing promised.
+async fn within_listed_size<T>(
+    download: impl std::future::Future<Output = Result<T>>,
+    files: &[RemoteMftObject],
+    dest_dir: &Path,
+) -> Result<T> {
+    const SLACK: u64 = 1024 * 1024;
+    let limit = files.iter().filter_map(|f| f.size).sum::<u64>() + SLACK;
+    let mut download = std::pin::pin!(download);
+    let mut check = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            done = &mut download => return done,
+            _ = check.tick() => {
+                let mut written = 0u64;
+                let mut entries = tokio::fs::read_dir(dest_dir).await?;
+                while let Some(entry) = entries.next_entry().await? {
+                    written += entry.metadata().await.map_or(0, |m| m.len());
+                }
+                if written > limit {
+                    // Dropping the download ends its process.
+                    bail!("the server sent more data than it listed");
+                }
+            }
+        }
+    }
 }
 
 fn quoted_local_path(path: &Path) -> Result<String> {
@@ -1126,9 +1210,10 @@ fn parse_sftp_listing(output: &str) -> Vec<RemoteMftObject> {
         .captures_iter(output)
         .map(|c| RemoteMftObject {
             remote_key: c[3].to_string(),
-            filename: sanitize_leaf_filename(&c[3]),
+            filename: sanitize_leaf_filename(original_name(&c[3])),
             size: c[1].parse().ok(),
             version: format!("{};{}", &c[1], &c[2]),
+            etag: None,
         })
         .collect()
 }
@@ -1140,14 +1225,21 @@ pub async fn sftp_list_files(cfg: &MftEndpointConfig) -> Result<Vec<RemoteMftObj
     Ok(parse_sftp_listing(&output))
 }
 
-/// Download `files` into `dest_dir`, naming each by its index, then list the inbound directory
-/// again so the caller can tell whether anything changed during the download.
+/// Rename files as given in `renames`, download `files` into `dest_dir`, naming each by its index,
+/// then list the inbound directory again so the caller can tell whether anything changed.
 pub async fn sftp_fetch_files(
     cfg: &MftEndpointConfig,
+    renames: &[(&str, &str)],
     files: &[RemoteMftObject],
     dest_dir: &Path,
 ) -> Result<Vec<RemoteMftObject>> {
     let mut commands = String::new();
+    for (from, to) in renames {
+        if !is_safe_remote_name(from) || !is_safe_remote_name(to) {
+            bail!("Unsafe SFTP file name");
+        }
+        commands.push_str(&format!("-rename -- \"{from}\" \"{to}\"\n"));
+    }
     for (idx, file) in files.iter().enumerate() {
         if !is_safe_remote_name(&file.remote_key) {
             bail!("Unsafe SFTP file name");
@@ -1157,7 +1249,8 @@ pub async fn sftp_fetch_files(
         commands.push_str(&format!("-get -- \"{}\" {dest}\n", file.remote_key));
     }
     let batch = sftp_inbound_batch(cfg, &commands)?;
-    let output = run_sftp_batch(cfg, &batch, REMOTE_FETCH_TIMEOUT).await?;
+    let download = run_sftp_batch(cfg, &batch, REMOTE_FETCH_TIMEOUT);
+    let output = within_listed_size(download, files, dest_dir).await?;
     Ok(parse_sftp_listing(&output))
 }
 
@@ -1255,6 +1348,7 @@ async fn run_smbclient(
     .arg("-A")
     .arg(&auth.0)
     .env("LC_ALL", "C.UTF-8")
+    .env("TZ", "UTC")
     .kill_on_drop(true);
     if let Some(port) = cfg.port {
         cmd.arg("-p").arg(port.to_string());
@@ -1292,9 +1386,10 @@ fn parse_smb_listing(output: &str) -> Vec<RemoteMftObject> {
         .filter(|c| !c[2].contains('D'))
         .map(|c| RemoteMftObject {
             remote_key: c[1].to_string(),
-            filename: sanitize_leaf_filename(&c[1]),
+            filename: sanitize_leaf_filename(original_name(&c[1])),
             size: c[3].parse().ok(),
             version: format!("{};{}", &c[3], &c[4]),
+            etag: None,
         })
         .collect()
 }
@@ -1318,15 +1413,22 @@ pub async fn smb_list_files(
     smb_inbound(cfg, password, "", REMOTE_COMMAND_TIMEOUT).await
 }
 
-/// Download `files` into `dest_dir`, naming each by its index, then list the inbound directory
-/// again so the caller can tell whether anything changed during the download.
+/// Rename files as given in `renames`, download `files` into `dest_dir`, naming each by its index,
+/// then list the inbound directory again so the caller can tell whether anything changed.
 pub async fn smb_fetch_files(
     cfg: &MftEndpointConfig,
     password: Option<&str>,
+    renames: &[(&str, &str)],
     files: &[RemoteMftObject],
     dest_dir: &Path,
 ) -> Result<Vec<RemoteMftObject>> {
     let mut commands = String::new();
+    for (from, to) in renames {
+        if !is_safe_remote_name(from) || !is_safe_remote_name(to) {
+            bail!("Unsafe SMB file name");
+        }
+        commands.push_str(&format!("rename \"{from}\" \"{to}\"; "));
+    }
     for (idx, file) in files.iter().enumerate() {
         if !is_safe_remote_name(&file.remote_key) {
             bail!("Unsafe SMB file name");
@@ -1334,7 +1436,8 @@ pub async fn smb_fetch_files(
         let dest = quoted_local_path(&dest_dir.join(idx.to_string()))?;
         commands.push_str(&format!("get \"{}\" {dest}; ", file.remote_key));
     }
-    smb_inbound(cfg, password, &commands, REMOTE_FETCH_TIMEOUT).await
+    let download = smb_inbound(cfg, password, &commands, REMOTE_FETCH_TIMEOUT);
+    within_listed_size(download, files, dest_dir).await
 }
 
 /// Delete `files` from the SMB inbound directory and return what is left there.
@@ -1525,6 +1628,7 @@ pub fn build_azure_shared_key_auth(
     key: &[u8],
     canonical_path: &str,
     canonical_query: &[(&str, &str)],
+    if_match: &str,
 ) -> String {
     use base64::Engine as _;
     let cl_str = content_length
@@ -1552,8 +1656,9 @@ pub fn build_azure_shared_key_auth(
         canon_res.push_str(v);
     }
 
-    let string_to_sign =
-        format!("{method}\n\n\n{cl_str}\n\n{content_type}\n\n\n\n\n\n\n{canon_hdrs}{canon_res}");
+    let string_to_sign = format!(
+        "{method}\n\n\n{cl_str}\n\n{content_type}\n\n\n{if_match}\n\n\n\n{canon_hdrs}{canon_res}"
+    );
     let mac = hmac_sha256_raw(key, string_to_sign.as_bytes());
     let sig = base64::engine::general_purpose::STANDARD.encode(mac);
     format!("SharedKey {account}:{sig}")
@@ -1581,6 +1686,7 @@ fn apply_azure_auth(
     extra_x_ms: &[(&str, &str)],
     canonical_path: &str,
     canonical_query: &[(&str, &str)],
+    if_match: Option<&str>,
 ) -> reqwest::RequestBuilder {
     let x_ms_date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     req = req
@@ -1588,6 +1694,9 @@ fn apply_azure_auth(
         .header("x-ms-date", &x_ms_date);
     for (k, v) in extra_x_ms {
         req = req.header(*k, *v);
+    }
+    if let Some(etag) = if_match {
+        req = req.header("If-Match", etag);
     }
     match auth {
         AzureBlobAuth::Bearer(tok) => req.header("Authorization", format!("Bearer {tok}")),
@@ -1607,6 +1716,7 @@ fn apply_azure_auth(
                 key,
                 canonical_path,
                 canonical_query,
+                if_match.unwrap_or_default(),
             );
             req.header("Authorization", auth_hdr)
         }
@@ -1672,6 +1782,7 @@ pub async fn azure_blob_list_page(
         &[],
         &canon_path,
         &canon_q,
+        None,
     );
     let resp = req
         .send()
@@ -1719,6 +1830,7 @@ pub async fn azure_blob_get_object(
         &[],
         &canon_path,
         &[],
+        None,
     );
     let mut resp = req
         .send()
@@ -1820,6 +1932,7 @@ pub async fn azure_blob_put_object(
         &[("x-ms-blob-type", "BlockBlob")],
         &canon_path,
         &[],
+        None,
     );
     let resp = req
         .send()
@@ -1832,12 +1945,15 @@ pub async fn azure_blob_put_object(
 }
 
 /// Delete a processed inbound blob from Azure Blob Storage (`DeleteBlob`).
+///
+/// Returns `false`, leaving the blob alone, when it has been replaced since it was listed.
 pub async fn azure_blob_delete_object(
     http: &reqwest::Client,
     cfg: &MftEndpointConfig,
     auth: &AzureBlobAuth,
-    blob_name: &str,
-) -> anyhow::Result<()> {
+    file: &RemoteMftObject,
+) -> anyhow::Result<bool> {
+    let blob_name = file.remote_key.as_str();
     ensure_plain_object_key(blob_name)?;
     validate_mft_config(ConnectorKind::AzureBlob, cfg)?;
     let container = cfg
@@ -1863,15 +1979,19 @@ pub async fn azure_blob_delete_object(
         &[],
         &canon_path,
         &[],
+        file.etag.as_deref(),
     );
     let resp = req
         .send()
         .await
         .context("AzureBlob DeleteBlob request failed")?;
+    if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+        return Ok(false);
+    }
     if !resp.status().is_success() {
         bail!("AzureBlob DeleteBlob returned HTTP {}", resp.status());
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1966,6 +2086,7 @@ mod tests {
             filename: sanitize_leaf_filename(k),
             size: None,
             version: String::new(),
+            etag: None,
         };
         assert_eq!(local_name_for_remote(&obj("a/r.pdf"), false), "r.pdf");
         assert_ne!(
@@ -2229,7 +2350,7 @@ mod tests {
         )
         .await
         .unwrap();
-        azure_blob_delete_object(&http, &az_cfg, &auth, &blobs[0].remote_key)
+        azure_blob_delete_object(&http, &az_cfg, &auth, &blobs[0])
             .await
             .unwrap();
     }

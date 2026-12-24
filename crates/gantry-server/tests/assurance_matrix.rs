@@ -448,6 +448,17 @@ fn displayed_samples(text: &str) -> Vec<Sample> {
             format!("{{\"note\":\"{escaped}\"}}").into_bytes(),
         ),
         (
+            "JSON with letters written as codes",
+            "figures.json",
+            format!(
+                "{{\"note\":\"{}\"}}",
+                text.bytes()
+                    .map(|b| format!("\\u{b:04x}"))
+                    .collect::<String>()
+            )
+            .into_bytes(),
+        ),
+        (
             "partly bold web page",
             "figures.html",
             html(&format!("<b>{start}</b>{end}")),

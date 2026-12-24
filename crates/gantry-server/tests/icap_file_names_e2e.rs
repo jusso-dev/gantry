@@ -178,6 +178,26 @@ async fn ordinary_traffic_still_passes() {
 }
 
 #[tokio::test]
+async fn uploads_stored_as_programs_are_not_taken_for_typed_text() {
+    let (addr, _dir) = start().await;
+    let request = |method: &str, path: &str, extra: &str| {
+        format!("{method} {path} HTTP/1.1\r\nHost: files.example.invalid\r\nContent-Type: text/plain\r\n{extra}\r\n")
+    };
+    let named = "Content-Disposition: attachment; filename=run.bat\r\n";
+    for (req, expected) in [
+        (request("PUT", "/run.bat", ""), "blocked"),
+        (request("POST", "/upload", named), "blocked"),
+        (request("PUT", "/notes.txt", ""), "safe"),
+        // The program that receives a form is not what the form is stored as.
+        (request("POST", "/run.bat", ""), "safe"),
+        (request("POST", "/index.html", ""), "safe"),
+    ] {
+        let outcome = send(&addr, "REQMOD", &req, None, b"echo hello\r\n").await;
+        assert_eq!(outcome, expected, "{req}");
+    }
+}
+
+#[tokio::test]
 async fn disguised_uploads_are_blocked() {
     let (addr, _dir) = start().await;
     let email =

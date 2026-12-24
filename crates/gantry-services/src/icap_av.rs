@@ -6,6 +6,7 @@
 //! `RESPMOD` (file scan), with configurable multi-engine consensus quorum (`min_consensus`),
 //! SSRF & TLP:RED egress guardrails, and strict fail-closed enforcement (`fail_closed`).
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use crate::external_intel::{
 };
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
-    SectionBuilder, ServiceOutput, ServiceRequest,
+    ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
 };
 
 const SERVICE_NAME: &str = "IcapMultiAv";
@@ -582,6 +583,29 @@ pub async fn scan_icap_av_endpoint(
     }
 }
 
+/// The dispatcher passes this service's settings as a flat map; other callers nest them.
+fn service_setting<'a>(
+    settings: &'a BTreeMap<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    settings
+        .get(SERVICE_NAME)
+        .and_then(|m| m.get(key))
+        .or_else(|| settings.get(key))
+}
+
+fn configured_endpoints(settings: &BTreeMap<String, serde_json::Value>) -> Option<String> {
+    let non_empty = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    service_setting(settings, "endpoints")
+        .and_then(|v| v.as_str())
+        .and_then(non_empty)
+        .or_else(|| {
+            std::env::var("GANTRY_ICAP_AV_ENDPOINTS")
+                .ok()
+                .and_then(|s| non_empty(&s))
+        })
+}
+
 /// Built-in Gantry analysis service fanning files out to configured RFC 3507 ICAP AV appliances.
 pub struct IcapMultiAvService;
 
@@ -658,35 +682,39 @@ impl GantryService for IcapMultiAvService {
         )
     }
 
-    async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
-        use std::collections::BTreeMap;
+    fn scan_engine(
+        &self,
+        classification: &str,
+        settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<ScanEngineAvailability> {
+        let Some(raw) = configured_endpoints(settings) else {
+            return Some(ScanEngineAvailability::NotConfigured);
+        };
+        // Bad settings and host names are looked at when the scan runs, which reports them then.
+        let is_public = parse_icap_av_endpoints(&raw).is_ok_and(|eps| {
+            eps.iter().any(|ep| {
+                ep.host
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| !is_private_or_loopback_ip(ip))
+            })
+        });
+        if is_public && is_tlp_red(classification) {
+            return Some(ScanEngineAvailability::Withheld(
+                "an appliance outside the private network may not receive files at this classification"
+                    .to_string(),
+            ));
+        }
+        Some(ScanEngineAvailability::Ready)
+    }
 
+    async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
         if req.file_bytes.is_empty() {
             return Ok(ServiceOutput::default());
         }
 
         let mut rb = ResultBuilder::new();
-        // The dispatcher passes this service's settings as a flat map.
-        let nested = req.service_params.get(SERVICE_NAME);
-        let setting = |key: &str| {
-            nested
-                .and_then(|m| m.get(key))
-                .or_else(|| req.service_params.get(key))
-        };
-
-        let endpoints_raw = setting("endpoints")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("GANTRY_ICAP_AV_ENDPOINTS")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
-
-        let Some(raw) = endpoints_raw else {
+        let setting = |key: &str| service_setting(&req.service_params, key);
+        let Some(raw) = configured_endpoints(&req.service_params) else {
             return Ok(ServiceOutput::default());
         };
 
@@ -728,8 +756,9 @@ impl GantryService for IcapMultiAvService {
                                 err.to_string(),
                             )),
                     );
+                    return Ok(rb.build());
                 }
-                return Ok(rb.build());
+                return Err(err);
             }
         };
 
@@ -788,6 +817,23 @@ impl GantryService for IcapMultiAvService {
                     }));
                 }
             }
+        }
+
+        if !errors.is_empty() {
+            // An appliance that gave no verdict has not passed the file.
+            let silent = errors
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !fail_closed && infected.is_empty() && clean_count == 0 {
+                tracing::warn!(engines = %silent, "no ICAP antivirus appliance completed the scan");
+                bail!("no ICAP antivirus appliance completed the scan ({silent})");
+            }
+            rb.add_temp_data(
+                crate::SCAN_INCOMPLETE_KEY,
+                serde_json::json!(format!("no verdict from {silent}")),
+            );
         }
 
         let infected_count = infected.len() as u32;

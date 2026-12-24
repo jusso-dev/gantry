@@ -1034,8 +1034,9 @@ fn sanitize_pass(
                 || head_upper.starts_with("NOTATION")
             {
                 let end = find_doctype_end(src, lt);
-                // Nearly every web page starts with one of these. They define nothing.
-                if inline_patterns().plain_html_doctype.is_match(&src[lt..end]) {
+                // Nearly every web page starts with one of these. They define nothing, but an XML
+                // reader may still fetch the file they name.
+                if html && inline_patterns().plain_html_doctype.is_match(&src[lt..end]) {
                     out.push_str(&src[lt..end]);
                     i = end;
                     continue;

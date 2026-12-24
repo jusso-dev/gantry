@@ -67,13 +67,61 @@ fn is_invisible(c: char) -> bool {
         | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
 }
 
-/// The text a reader sees in a web page, HTML email, or RTF document, or `None` if `source` is
-/// plain text already. Some of `source` is left out, so search that as well.
+/// The text a reader sees in a web page, HTML email, RTF document, or JSON file, or `None` if
+/// `source` is plain text already. Some of `source` is left out, so search that as well.
 pub fn displayed_text(source: &str) -> Option<String> {
     if source.trim_start().starts_with("{\\rtf") {
-        Some(rtf_text(source))
-    } else {
-        visible_html_text(source)
+        return Some(rtf_text(source));
+    }
+    let unescaped = without_unicode_escapes(source);
+    visible_html_text(unescaped.as_deref().unwrap_or(source)).or(unescaped)
+}
+
+/// Replace `\u0050` escapes, which JSON may use for any letter, with what they stand for. JSON can
+/// hold more JSON as text, so this is repeated a few times. Returns `None` if there are none.
+fn without_unicode_escapes(source: &str) -> Option<String> {
+    const MAX_NESTING: usize = 4;
+    let mut decoded: Option<String> = None;
+    for _ in 0..MAX_NESTING {
+        let text = decoded.as_deref().unwrap_or(source);
+        if !text.contains("\\u") {
+            break;
+        }
+        decoded = Some(decode_unicode_escapes(text));
+    }
+    decoded
+}
+
+fn decode_unicode_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut units: Vec<u16> = Vec::new();
+    let mut rest = text;
+    loop {
+        let unit = rest
+            .strip_prefix("\\u")
+            .and_then(|r| r.get(..4))
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|digits| u16::from_str_radix(digits, 16).ok());
+        if let Some(unit) = unit {
+            units.push(unit);
+            rest = &rest[6..];
+            continue;
+        }
+        // Two escapes in a row can form one character, so decode a whole run at once.
+        out.extend(char::decode_utf16(units.drain(..)).map(|c| c.unwrap_or('\u{FFFD}')));
+        if let Some(after) = rest.strip_prefix("\\\\") {
+            out.push('\\');
+            rest = after;
+            continue;
+        }
+        let Some(first) = rest.chars().next() else {
+            return out;
+        };
+        let end = rest[first.len_utf8()..]
+            .find('\\')
+            .map_or(rest.len(), |at| at + first.len_utf8());
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
     }
 }
 
@@ -358,8 +406,22 @@ fn find_closing(source: &str, from: usize, name: &str) -> usize {
 
 /// Decode the character reference at the start of `text`, returning it and its length.
 fn character_reference(text: &str) -> Option<(impl Iterator<Item = char>, usize)> {
+    /// Names a browser also accepts without the closing semicolon, even in the middle of a word.
+    const WITHOUT_SEMICOLON: [(&str, char); 10] = [
+        ("shy", '\u{200B}'),
+        ("nbsp", ' '),
+        ("amp", '&'),
+        ("AMP", '&'),
+        ("lt", '<'),
+        ("LT", '<'),
+        ("gt", '>'),
+        ("GT", '>'),
+        ("quot", '"'),
+        ("QUOT", '"'),
+    ];
     let body = &text[1..];
-    let decoded = |c: char, len: usize| Some((std::iter::once(c), len));
+    // Some names stand for two characters.
+    let decoded = |c: char, len: usize| Some((vec![c].into_iter(), len));
     if let Some(number) = body.strip_prefix('#') {
         let (digits, radix, prefix) = match number.strip_prefix(['x', 'X']) {
             Some(hex) => (hex, 16, 3),
@@ -372,9 +434,14 @@ fn character_reference(text: &str) -> Option<(impl Iterator<Item = char>, usize)
         let semicolon = usize::from(digits[len..].starts_with(';'));
         return decoded(char::from_u32(code)?, prefix + len + semicolon);
     }
-    let len = body.find(|c: char| !c.is_ascii_alphanumeric())?;
+    let len = body
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(body.len());
     if !body[len..].starts_with(';') {
-        return None;
+        let (name, c) = WITHOUT_SEMICOLON
+            .iter()
+            .find(|(name, _)| body.starts_with(name))?;
+        return decoded(*c, name.len() + 1);
     }
     let c = match &body[..len] {
         "amp" | "AMP" => '&',
@@ -401,7 +468,10 @@ fn character_reference(text: &str) -> Option<(impl Iterator<Item = char>, usize)
         "rsqb" | "rbrack" => ']',
         "commat" => '@',
         "num" => '#',
-        _ => return None,
+        name => {
+            let text = quick_xml::escape::resolve_html5_entity(name)?;
+            return Some((text.chars().collect::<Vec<_>>().into_iter(), len + 2));
+        }
     };
     decoded(c, len + 2)
 }
@@ -430,6 +500,10 @@ mod tests {
             "&#x50ROTECTED",
             "PRO&#8203;TECTED",
             "PRO&shy;TECTED",
+            "PRO&shyTECTED",
+            "PRO&NegativeThinSpace;TECTED",
+            "PRO&NegativeMediumSpace;TECTED",
+            "PRO&InvisibleComma;TECTED",
             "PRO<a title='&'>TECTED</a>",
             "PRO<b don't>TECTED",
         ] {
@@ -447,6 +521,24 @@ mod tests {
             "<", "&", "&#", "&#x", "<!--", "</", "<a", "<a b='", "<script>", "é<é&é",
         ] {
             let _ = visible_html_text(source);
+        }
+    }
+
+    #[test]
+    fn json_escapes_read_as_the_letters_they_stand_for() {
+        for source in [
+            r#"{"a":"\u0050ROTECTED"}"#,
+            r#"{"a":"\u0050\u0052OTECTED \ud83d\ude00"}"#,
+            r#"{"a":"{\"b\":\"\\u0050ROTECTED\"}"}"#,
+            r#"{"a":"\u003cb\u003ePRO\u003c/b\u003eTECTED"}"#,
+            "{\"a\":1}\n{\"a\":\"\\u0050ROTECTED",
+        ] {
+            let text = displayed_text(source).expect(source);
+            assert!(text.contains("PROTECTED"), "{source}: {text}");
+        }
+        assert_eq!(displayed_text(r#"{"a":"C:\\temp\n"}"#), None);
+        for source in ["\\u", "\\u00", "\\u00é9", "\\ud83d", "\\", "\\\\u0050"] {
+            let _ = displayed_text(source);
         }
     }
 

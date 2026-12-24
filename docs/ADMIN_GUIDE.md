@@ -477,12 +477,12 @@ Connectors pick up files automatically and put each one through decryption, mark
 - **Failures:** The connector shows its latest problem, and the audit log records when it breaks and recovers. Failed connections are retried after 30 seconds, doubling up to 15 minutes.
 - **Approvals:** The administrator who last saved a connector cannot approve transfers it submits on a schedule.
 - **Unfinished files:** Scheduled runs skip local files changed in the last 5 seconds. SFTP and SMB files must keep the same size and time across the download, and names such as `.part`, `.filepart`, and `.tmp` are ignored. Uploaders should write to a temporary name and rename it when done.
-- **Source files:** With `delete_source_after_ingest: true`, a remote file is deleted only after it is safely stored in Gantry. With `false`, each version of a file is ingested once by scheduled runs; a manual run ingests everything again. Gantry never deletes from SharePoint, so files there are always ingested once.
+- **Source files:** With `delete_source_after_ingest: true`, a remote file is deleted only after it is safely stored in Gantry, and only if it has not been replaced since. On SFTP and SMB servers, Gantry first renames the file to `<name>.<12 characters>.gantry-claim`, so the account needs permission to rename. A file with such a name was left by an interrupted run; the next run picks it up. With `false`, each version of a file is ingested once by scheduled runs; a manual run ingests everything again. Gantry never deletes from SharePoint, so files there are always ingested once.
 - **SFTP and SMB:** These use the `sftp` and `smbclient` commands, which must be installed on the host. The container image does not include them. SFTP needs key authentication and a known host key. File names containing `"`, `\`, `/`, `;`, `*`, `?`, `[`, or `]` are reported and left in place.
 
 ### Malware scanning before release
 
-Transfers, external shares, connectors, the email gateway, diode ingest, and ICAP all scan files before release. A file is held or blocked unless every configured engine returned a verdict and all of its contents were inspected.
+Transfers, external shares, connectors, the email gateway, diode ingest, and ICAP all scan files before release. A file is held or blocked unless every configured engine returned a verdict and all of its contents were inspected. That includes a deployed YARA rule that cannot run, which the reason names. External antivirus workers do not scan files on their way out, so files are held while one is enabled.
 
 | Situation | Transfers, shares, connectors | Email gateway | Diode ingest | ICAP |
 | :--- | :--- | :--- | :--- | :--- |

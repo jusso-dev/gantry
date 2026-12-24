@@ -207,11 +207,25 @@ pub fn decode_encoded_words(text: &str) -> String {
     out
 }
 
+/// Split off the content of an encoded word at its closing `?=`. Fails if another word starts first,
+/// so an unfinished word cannot swallow the ones after it.
+fn split_encoded_payload(text: &str) -> Option<(&str, &str)> {
+    for (at, _) in text.match_indices('?') {
+        if let Some(after) = text[at + 1..].strip_prefix('=') {
+            return Some((&text[..at], after));
+        }
+        if text[..at].ends_with('=') {
+            return None;
+        }
+    }
+    None
+}
+
 /// Decode the encoded word at the start of `text`, returning it with its encoded length.
 fn decode_encoded_word(text: &str) -> Option<(String, usize)> {
     let (charset, after_charset) = text.strip_prefix("=?")?.split_once('?')?;
     let (encoding, after_encoding) = after_charset.split_once('?')?;
-    let (payload, after) = after_encoding.split_once("?=")?;
+    let (payload, after) = split_encoded_payload(after_encoding)?;
     let bytes = match encoding {
         "b" | "B" => base64::engine::general_purpose::STANDARD
             .decode(payload)
@@ -2651,6 +2665,28 @@ mod tests {
         assert!(extract_mime_parts(bad_b64.as_bytes()).is_err());
         let unterminated = NESTED.replace("--OUT--", "");
         assert!(extract_mime_parts(unterminated.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn unfinished_encoded_words_are_kept_and_take_no_extra_time() {
+        for unfinished in [
+            "=?x?Q?AAAA",
+            "=?x?B?AAAA",
+            "=?x?B?A!",
+            "=?x?Z?AA",
+            "=?x",
+            "=?",
+        ] {
+            let many = unfinished.repeat(200_000);
+            let started = std::time::Instant::now();
+            assert_eq!(decode_encoded_words(&many), many);
+            let text = format!("{many} =?utf-8?B?U0VDUkVU?=");
+            assert!(
+                decode_encoded_words(&text).ends_with("SECRET"),
+                "{unfinished}"
+            );
+            assert!(started.elapsed().as_secs() < 10, "{unfinished}");
+        }
     }
 
     #[test]

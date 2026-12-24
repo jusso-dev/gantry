@@ -350,6 +350,8 @@ pub struct CompiledYaraRuleset {
     targets_by_pattern: Vec<Vec<LiteralTarget>>,
     num_slots: usize,
     regex_count: usize,
+    /// Deployed rules or patterns that will never match, so a scan does not cover them.
+    unusable: Vec<String>,
 }
 
 impl CompiledYaraRuleset {
@@ -359,12 +361,13 @@ impl CompiledYaraRuleset {
             .into_iter()
             .map(|r| (r, CompiledSignatureMeta::default()))
             .collect();
-        Self::compile_entries(entries)
+        Self::compile_entries(entries, Vec::new())
     }
 
     /// Parse and compile all deployed YARA [`Signature`]s into a reusable ruleset.
     pub fn compile_signatures(signatures: &[Signature]) -> Self {
         let mut entries = Vec::new();
+        let mut unusable = Vec::new();
         for sig in signatures {
             if !is_deployed_yara_signature(sig) {
                 continue;
@@ -377,6 +380,7 @@ impl CompiledYaraRuleset {
                         error = %e,
                         "skipping malformed YARA signature"
                     );
+                    unusable.push(format!("signature '{}' could not be read", sig.name));
                     continue;
                 }
             };
@@ -389,10 +393,13 @@ impl CompiledYaraRuleset {
                 entries.push((rule, meta.clone()));
             }
         }
-        Self::compile_entries(entries)
+        Self::compile_entries(entries, unusable)
     }
 
-    fn compile_entries(entries: Vec<(YaraRule, CompiledSignatureMeta)>) -> Self {
+    fn compile_entries(
+        entries: Vec<(YaraRule, CompiledSignatureMeta)>,
+        mut unusable: Vec<String>,
+    ) -> Self {
         let mut pattern_to_id: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut patterns: Vec<Vec<u8>> = Vec::new();
         let mut targets_by_pattern: Vec<Vec<LiteralTarget>> = Vec::new();
@@ -430,6 +437,9 @@ impl CompiledYaraRuleset {
                     limit = MAX_RULES_PER_RULESET,
                     "YARA ruleset exceeded maximum rule cap; skipping remaining rules"
                 );
+                unusable.push(format!(
+                    "rules after the first {MAX_RULES_PER_RULESET} were left out"
+                ));
                 break;
             }
             if total_strings.saturating_add(rule.strings.len()) > MAX_TOTAL_STRINGS_PER_RULESET {
@@ -438,6 +448,10 @@ impl CompiledYaraRuleset {
                     limit = MAX_TOTAL_STRINGS_PER_RULESET,
                     "YARA ruleset exceeded aggregate string budget; skipping rule"
                 );
+                unusable.push(format!(
+                    "rule '{}' is over the limit of {MAX_TOTAL_STRINGS_PER_RULESET} strings",
+                    rule.name
+                ));
                 continue;
             }
             total_strings = total_strings.saturating_add(rule.strings.len());
@@ -527,6 +541,10 @@ impl CompiledYaraRuleset {
                                 limit = MAX_TOTAL_REGEXES_PER_RULESET,
                                 "skipping YARA regex because aggregate ruleset regex budget is exhausted"
                             );
+                            unusable.push(format!(
+                                "rule '{}' is over the limit of {MAX_TOTAL_REGEXES_PER_RULESET} regular expressions",
+                                rule.name
+                            ));
                             None
                         } else {
                             match compile_yara_regex(pattern, *nocase) {
@@ -541,6 +559,10 @@ impl CompiledYaraRuleset {
                                         error = %e,
                                         "skipping invalid or oversized YARA regex"
                                     );
+                                    unusable.push(format!(
+                                        "rule '{}' has a pattern that cannot be used ({})",
+                                        rule.name, def.id
+                                    ));
                                     None
                                 }
                             }
@@ -588,6 +610,7 @@ impl CompiledYaraRuleset {
             targets_by_pattern,
             num_slots,
             regex_count,
+            unusable,
         }
     }
 
@@ -620,8 +643,8 @@ impl CompiledYaraRuleset {
         F: Fn(&CompiledSignatureMeta) -> bool,
     {
         let original_file_len = data.len();
-        let mut truncated = false;
-        let mut truncation_reasons = Vec::new();
+        let mut truncated = !self.unusable.is_empty();
+        let mut truncation_reasons: Vec<String> = self.unusable.iter().take(8).cloned().collect();
         let scan_data = if data.len() > MAX_YARA_SCAN_BYTES {
             truncated = true;
             truncation_reasons.push(format!(
@@ -716,6 +739,11 @@ impl CompiledYaraRuleset {
                         error = %e,
                         "YARA rule evaluation failed"
                     );
+                    truncated = true;
+                    truncation_reasons.push(format!(
+                        "rule '{}' could not be evaluated",
+                        compiled.rule.name
+                    ));
                     continue;
                 }
             };
@@ -819,6 +847,11 @@ impl CompiledYaraRuleset {
                         error = %e,
                         "YARA rule evaluation failed"
                     );
+                    truncated = true;
+                    truncation_reasons.push(format!(
+                        "rule '{}' could not be evaluated",
+                        compiled.rule.name
+                    ));
                 }
             }
         }
@@ -2483,7 +2516,20 @@ impl<'a> CondEval<'a> {
 
 /// Check that this engine can evaluate the rule's condition, so an unsupported rule is refused when
 /// it is added rather than failing quietly on every scan.
-pub fn check_rule_condition(rule: &YaraRule) -> Result<(), String> {
+pub fn check_rule(rule: &YaraRule) -> Result<(), String> {
+    for def in &rule.strings {
+        if let StringPatternKind::Regex {
+            pattern, nocase, ..
+        } = &def.kind
+        {
+            compile_yara_regex(pattern, *nocase).map_err(|e| {
+                format!(
+                    "rule '{}': pattern {} cannot be used: {e}",
+                    rule.name, def.id
+                )
+            })?;
+        }
+    }
     let toks = tokenize_condition(&rule.condition)?;
     let order: Vec<String> = rule.strings.iter().map(|d| d.id.clone()).collect();
     let no_matches = BTreeMap::new();
@@ -2626,7 +2672,11 @@ impl GantryService for YaraScannerService {
         )
     }
 
-    fn scan_engine(&self, _classification: &str) -> Option<ScanEngineAvailability> {
+    fn scan_engine(
+        &self,
+        _classification: &str,
+        _settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<ScanEngineAvailability> {
         Some(ScanEngineAvailability::Ready)
     }
 
@@ -2706,6 +2756,14 @@ impl GantryService for YaraScannerService {
             sigs.insert(
                 "yara_scan_truncated".to_string(),
                 scan_outcome.truncation_reasons.len().max(1) as u32,
+            );
+            // Whatever was left out may be where the malware is, so this is not a finished scan.
+            out.add_temp_data(
+                crate::SCAN_INCOMPLETE_KEY,
+                serde_json::json!(scan_outcome
+                    .truncation_reasons
+                    .first()
+                    .map_or("a safety limit was reached", String::as_str)),
             );
             let body = if scan_outcome.truncation_reasons.is_empty() {
                 "YARA scan hit a safety budget limit; results may be incomplete.".to_string()
@@ -3523,8 +3581,13 @@ rule Huge_Regex {
         let prov = Arc::new(StaticSignatureProvider::new(vec![sig]));
         let req = make_test_request("sample.txt", b"hello FINDME world".to_vec(), prov);
         let out = svc.execute(&req).await.unwrap();
-        assert_eq!(out.sections.len(), 1);
+        assert!(out.sections[0].title_text.contains("Huge_Regex"));
+        // The rest of the rule still works, but the scan must not pass for a complete one.
+        let left_out = &out.temp_data_updates[crate::SCAN_INCOMPLETE_KEY];
+        assert!(left_out.as_str().unwrap().contains("Huge_Regex"));
         assert_eq!(svc.compile_count(), 1);
+        let rule = parse_yara_rules("rule r { strings: $x = /[/ condition: $x }").unwrap();
+        assert!(check_rule(&rule[0]).is_err());
     }
 
     #[tokio::test]
@@ -3693,13 +3756,13 @@ rule Wide_Odd_Offset {
         assert!(!hit("$mz at 0", b"xxMZ"));
         assert!(hit("$evil in (2..10)", b"MZ evil"));
         assert!(!hit("($evil in (0..2))", b"MZ evil"));
-        assert!(check_rule_condition(&rule("$mz at 0 and #evil > 1")).is_ok());
+        assert!(check_rule(&rule("$mz at 0 and #evil > 1")).is_ok());
         for bad in [
             "$mz and pe.is_pe",
             "for any i in (1..2) : ( $mz )",
             "$mz $evil",
         ] {
-            assert!(check_rule_condition(&rule(bad)).is_err(), "{bad}");
+            assert!(check_rule(&rule(bad)).is_err(), "{bad}");
         }
     }
 

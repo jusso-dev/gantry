@@ -37,6 +37,7 @@ IFS=';' read -ra parts <<< "$commands"
 for part in "${parts[@]}"; do
   eval "set -- $part"
   case "$1" in
+    rename) mv -- "$2" "$3" ;;
     get) cp -- "$2" "$3" ;;
     del) rm -- "$2" ;;
     ls)
@@ -143,14 +144,39 @@ async fn pull_from_both(dir: &Path) {
         )
         .await;
 
-        let report = call(
-            Method::POST,
-            format!("/api/v4/transfer/connectors/{kind}/run"),
-            Value::Null,
-        )
-        .await;
-        assert_eq!(report["processed"], 2, "{kind}: {report}");
-        assert_eq!(report["released"], 2, "{kind}: {report}");
+        // Left behind by a sweep that was interrupted after renaming the file.
+        std::fs::write(remote.join("late.csv.0123456789ab.gantry-claim"), "id\n3\n").unwrap();
+        // The sender replaces a file as soon as Gantry starts on it.
+        let folder = remote.clone();
+        let sender = std::thread::spawn(move || {
+            let original = folder.join("-dash.csv");
+            for _ in 0..4000 {
+                if !original.exists() {
+                    std::fs::write(&original, "id\n2\n22\n").unwrap();
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        });
+        let run = || {
+            call(
+                Method::POST,
+                format!("/api/v4/transfer/connectors/{kind}/run"),
+                Value::Null,
+            )
+        };
+        let report = run().await;
+        assert_eq!(report["processed"], 3, "{kind}: {report}");
+        assert_eq!(report["released"], 3, "{kind}: {report}");
+        assert!(sender.join().unwrap(), "{kind}");
+        assert_eq!(
+            std::fs::read_to_string(remote.join("-dash.csv")).unwrap(),
+            "id\n2\n22\n",
+            "{kind}: the replacement was never read, so it must not be deleted"
+        );
+        let report = run().await;
+        assert_eq!(report["released"], 1, "{kind}: {report}");
 
         let mut left: Vec<_> = std::fs::read_dir(&remote)
             .unwrap()

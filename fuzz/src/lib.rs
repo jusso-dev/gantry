@@ -58,24 +58,10 @@ pub fn active_content(name: &str, bytes: &[u8], depth: u32) -> Option<String> {
     }
     if bytes.starts_with(b"%PDF-") {
         let doc = lopdf::Document::load_mem(bytes).ok()?;
-        return doc.objects.values().find_map(|object| {
-            let dict = match object {
-                lopdf::Object::Dictionary(dict) => dict,
-                lopdf::Object::Stream(stream) => &stream.dict,
-                _ => return None,
-            };
-            let bad = [
-                &b"JavaScript"[..],
-                b"JS",
-                b"Launch",
-                b"OpenAction",
-                b"AA",
-                b"EmbeddedFile",
-            ];
-            bad.iter()
-                .find(|key| dict.has(key))
-                .map(|key| format!("PDF /{}", String::from_utf8_lossy(key)))
-        });
+        return doc
+            .objects
+            .values()
+            .find_map(|object| active_pdf(object, 0));
     }
     let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
     if name.ends_with(".csv") {
@@ -84,11 +70,6 @@ pub fn active_content(name: &str, bytes: &[u8], depth: u32) -> Option<String> {
             cells(&text, *separator)
                 .into_iter()
                 .map(|cell| cell.trim_start_matches(|c: char| c == '"' || c.is_whitespace()))
-                // `-5,"(x)"` is a number and some text.
-                .filter(|cell| {
-                    !cell.starts_with(['+', '-'])
-                        || !cell[1..].starts_with(|c: char| c.is_ascii_digit() || c == '.')
-                })
                 .filter(|cell| cell.starts_with(['=', '+', '-', '@']) && cell.contains(['(', '|']))
                 // Digits and brackets alone cannot call anything.
                 .filter(|cell| cell.contains(|c: char| c.is_alphabetic()))
@@ -121,6 +102,41 @@ pub fn active_content(name: &str, bytes: &[u8], depth: u32) -> Option<String> {
         return active_html(&String::from_utf8_lossy(bytes));
     }
     None
+}
+
+/// Anything in a PDF object, or in the objects written inside it, that runs or opens something.
+fn active_pdf(object: &lopdf::Object, depth: u32) -> Option<String> {
+    const KEYS: [&[u8]; 6] = [
+        b"JavaScript",
+        b"JS",
+        b"Launch",
+        b"OpenAction",
+        b"AA",
+        b"EmbeddedFile",
+    ];
+    // An action names its kind in `/S`.
+    const ACTIONS: [&[u8]; 4] = [b"JavaScript", b"Launch", b"SubmitForm", b"ImportData"];
+    if depth > 32 {
+        return None;
+    }
+    let dict = match object {
+        lopdf::Object::Dictionary(dict) => dict,
+        lopdf::Object::Stream(stream) => &stream.dict,
+        lopdf::Object::Array(items) => {
+            return items.iter().find_map(|item| active_pdf(item, depth + 1))
+        }
+        _ => return None,
+    };
+    let named = |name: &[u8]| format!("PDF /{}", String::from_utf8_lossy(name));
+    if let Some(key) = KEYS.iter().find(|key| dict.has(key)) {
+        return Some(named(key));
+    }
+    let action = dict.get(b"S").and_then(lopdf::Object::as_name).ok();
+    if let Some(action) = action.filter(|action| ACTIONS.contains(action)) {
+        return Some(named(action));
+    }
+    dict.iter()
+        .find_map(|(_, value)| active_pdf(value, depth + 1))
 }
 
 /// Split a table the way a spreadsheet does: a cell that starts with a quote runs to the closing one.

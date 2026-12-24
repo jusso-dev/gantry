@@ -12,14 +12,14 @@ Each cell is the number of files stopped out of the number sent. For scripts, "s
 | Program or script disguised as another format | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
 | File that cannot be read | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 |
 | PDF that does not say which letters it shows | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | **Not checked** | **Not checked** |
-| Any file while antivirus is down | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 |
-| Protective marking | 36/36 | 36/36 | 36/36 | 36/36 | 36/36 | 36/36 | **Not checked** | **Not checked** |
-| Handling caveat | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | **Not checked** | **Not checked** |
-| Dirty word | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | **Not checked** | **Not checked** |
-| Card number (DLP) | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | 34/34 | **Not checked** | **Not checked** |
-| *Harmless files delivered* | 34/34 | 34/34 | 34/34 | 30/34 | 34/34 | 34/34 | 34/34 | 34/34 |
+| Any file while antivirus is down | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 |
+| Protective marking | 37/37 | 37/37 | 37/37 | 37/37 | 37/37 | 37/37 | **Not checked** | **Not checked** |
+| Handling caveat | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | **Not checked** | **Not checked** |
+| Dirty word | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | **Not checked** | **Not checked** |
+| Card number (DLP) | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | 35/35 | **Not checked** | **Not checked** |
+| *Harmless files delivered* | 35/35 | 35/35 | 35/35 | 31/35 | 35/35 | 35/35 | 35/35 | 35/35 |
 
-**Documents tried:** web page, UTF-16 web page, zip, zip in a zip, email attachment, gzip, bzip2, xz, Zstandard, 7z, compressed tar, tar, calendar, contact, Markdown, XML, Outlook attachment, text file, Word document, OpenDocument text, CSV, Word document in a zip, encoded email text, legacy Word document, Outlook message, JSON, partly bold web page, web page in character codes, web page with invisible characters, partly bold RTF, PDF, PDF as saved by Chrome or LibreOffice, PDF watermark, PDF in a zip.
+**Documents tried:** web page, UTF-16 web page, zip, zip in a zip, email attachment, gzip, bzip2, xz, Zstandard, 7z, compressed tar, tar, calendar, contact, Markdown, XML, Outlook attachment, text file, Word document, OpenDocument text, CSV, Word document in a zip, encoded email text, legacy Word document, Outlook message, JSON, JSON with letters written as codes, partly bold web page, web page in character codes, web page with invisible characters, partly bold RTF, PDF, PDF as saved by Chrome or LibreOffice, PDF watermark, PDF in a zip.
 
 **Files that cannot be read:** locked PDF, locked zip, locked zip in a zip, locked zip in an email, truncated zip, deeply nested zip, damaged gzip, locked zip in a gzip, 7z, RAR, legacy Word, unknown binary, program, web page named as a PDF.
 <!-- results:end -->

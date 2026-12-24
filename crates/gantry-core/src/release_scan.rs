@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::warn;
 
+use crate::dispatcher::build_effective_service_params;
 use crate::error::{CoreError, CoreResult};
 use crate::ingester::GantryEngine;
 use crate::ingress::{IngressOptions, PersistMode, StrelkaScanEvent};
@@ -33,9 +34,9 @@ const NON_GATING_SERVICES: &[&str] = &[
 /// Heuristics raised only by an exact match against known malware.
 const KNOWN_MALWARE_HEURISTICS: &[&str] = &["SB-1", "CLAMAV-1", "MDE-1"];
 
-/// Heuristics an engine raises to say it could not scan. Defender's fail-closed mode reports an
-/// outage this way instead of returning an error.
-const SCAN_FAILED_HEURISTICS: &[&str] = &["MDE-2"];
+/// Heuristics an engine raises to say it could not scan. Fail-closed modes report an outage this
+/// way instead of returning an error.
+const SCAN_FAILED_HEURISTICS: &[&str] = &["CLAMAV-2", "ICAPAV-3", "MDCORE-3", "MDE-2"];
 
 const ANTIVIRUS_CATEGORY: &str = "Antivirus";
 const MAX_REPORTED_REASONS: usize = 8;
@@ -56,6 +57,8 @@ pub enum EngineRunStatus {
     Withheld,
     /// Returned an error or timed out.
     Failed,
+    /// Ran, but did not check everything, for example because the file is over a limit.
+    Incomplete,
     /// Expected to run but produced neither a result nor an error.
     NotRun,
 }
@@ -75,8 +78,9 @@ pub struct EngineRun {
 pub enum ScanScope {
     /// Every enabled service, including external reputation lookups.
     Full,
-    /// Only engines that run on this host. Nothing about the file leaves it, and stages the
-    /// caller runs separately (CDR, DLP, SBOM) are not repeated.
+    /// Only the malware engines the operator runs: the built-in ones and any configured antivirus
+    /// daemon or appliance. Cloud lookups are left out, and stages the caller runs separately
+    /// (CDR, DLP, SBOM) are not repeated.
     LocalOnly,
 }
 
@@ -139,7 +143,7 @@ impl ReleaseScan {
         let engine_unavailable = scan
             .engines
             .iter()
-            .any(|e| matches!(e.status, EngineRunStatus::Failed | EngineRunStatus::NotRun));
+            .any(|e| e.status == EngineRunStatus::Failed);
         Self {
             complete: scan.complete,
             score: scan.score,
@@ -283,10 +287,11 @@ impl GantryEngine {
                 }
                 None
             } else {
+                let settings = build_effective_service_params(&spec, &submission.params);
                 let engine = self
                     .registry()
                     .get_native(&spec.name)
-                    .and_then(|svc| svc.scan_engine(&submission.params.classification));
+                    .and_then(|svc| svc.scan_engine(&submission.params.classification, &settings));
                 match engine {
                     Some(availability) => Some(availability),
                     None => continue,
@@ -296,7 +301,11 @@ impl GantryEngine {
                 .values()
                 .filter(on_root)
                 .find(|r| r.service_name == spec.name);
-            let failed = errors.iter().any(|e| e.service_name == spec.name)
+            let (skipped, faults): (Vec<_>, Vec<_>) = errors
+                .iter()
+                .filter(|e| e.service_name == spec.name)
+                .partition(|e| e.error_type == ErrorType::MaxFilesReached);
+            let failed = !faults.is_empty()
                 || result.is_some_and(|r| {
                     r.sections
                         .iter()
@@ -320,13 +329,24 @@ impl GantryEngine {
                         Some("returned an error or timed out".to_string()),
                     )
                 }
+                _ if !skipped.is_empty() => {
+                    let why = skipped[0].message.clone();
+                    reasons.insert(format!("{} did not check everything: {why}", spec.name));
+                    (EngineRunStatus::Incomplete, Some(why))
+                }
                 _ if result.is_some() => (EngineRunStatus::Completed, None),
                 _ if safelisted || empty_file => (EngineRunStatus::Skipped, None),
                 // Inline scans run in memory and do not dispatch to external workers.
-                None => (
-                    EngineRunStatus::NotRun,
-                    Some("external workers do not take part in inline scans".to_string()),
-                ),
+                None => {
+                    reasons.insert(format!(
+                        "{} is an external worker, which cannot scan files on their way out",
+                        spec.name
+                    ));
+                    (
+                        EngineRunStatus::NotRun,
+                        Some("external workers do not take part in inline scans".to_string()),
+                    )
+                }
                 Some(ScanEngineAvailability::Ready) => {
                     reasons.insert(format!("{} did not run", spec.name));
                     (EngineRunStatus::NotRun, None)

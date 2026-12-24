@@ -70,10 +70,13 @@ pub fn pdf_shown_text(doc: &Document, max_bytes: usize) -> PdfText {
         }
     }
     let unread = reader.unread_glyphs;
+    // A few unread symbols among readable text are normal. Nothing readable at all is not.
+    let too_many = unread > MAX_UNREAD_GLYPHS && unread * 5 > reader.glyphs;
+    let nothing_read = unread > 0 && unread == reader.glyphs;
     PdfText {
         pages,
         forms,
-        incomplete: reader.incomplete || (unread > MAX_UNREAD_GLYPHS && unread * 5 > reader.glyphs),
+        incomplete: reader.incomplete || too_many || nothing_read,
     }
 }
 
@@ -369,6 +372,8 @@ mod tests {
         assert_eq!(text.forms.joined.trim(), "DRAFT");
         assert!(!text.incomplete);
 
+        // Too short to be many glyphs, but none of them could be read.
+        assert!(pdf_shown_text(&document(&line("SECRET"), "", false), 1 << 20).incomplete);
         let long = line("Nothing says which letters these are");
         assert!(pdf_shown_text(&document(&long, "", false), 1 << 20).incomplete);
         assert!(pdf_shown_text(&document(&long, "", true), 10).incomplete);

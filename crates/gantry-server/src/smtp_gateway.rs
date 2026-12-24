@@ -625,7 +625,7 @@ async fn process_and_relay_message(
     let mut any_sanitised = false;
     let mut replacements: std::collections::BTreeMap<usize, LeafReplacement> =
         std::collections::BTreeMap::new();
-    let mut scanned: Vec<(String, ReleaseScan)> = Vec::new();
+    let mut scanned: Vec<(String, String, ReleaseScan)> = Vec::new();
     for (idx, leaf) in leaves.into_iter().enumerate() {
         if leaf.bytes.is_empty() {
             continue;
@@ -671,15 +671,18 @@ async fn process_and_relay_message(
         // Mail clients open every part, so message text is scanned too. A locked attachment holds the
         // message below, and scanning it would find nothing.
         let sha = hex::encode(Sha256::digest(&eff_bytes));
-        let known = scanned.iter().find(|(seen, _)| *seen == sha);
+        // The name matters too, because the badlist can hold file names.
+        let known = scanned
+            .iter()
+            .find(|(hash, name, _)| *hash == sha && *name == att_name);
         let scan = match known {
-            Some((_, scan)) => scan.clone(),
+            Some((_, _, scan)) => scan.clone(),
             None if dec_err.is_some() => {
                 ReleaseScan::not_run(format!("'{att_name}' is locked and was not scanned"))
             }
             None => {
                 let scan = scan_part(engine, &att_name, eff_bytes.clone(), &declared_cls).await;
-                scanned.push((sha, scan.clone()));
+                scanned.push((sha, att_name.clone(), scan.clone()));
                 scan
             }
         };
@@ -830,7 +833,9 @@ async fn process_and_relay_message(
             "upstream": config.upstream,
             "malware_scan": scanned
                 .iter()
-                .map(|(sha, scan)| json!({ "sha256": sha, "scan": scan.audit_summary() }))
+                .map(|(sha, name, scan)| {
+                    json!({ "sha256": sha, "filename": name, "scan": scan.audit_summary() })
+                })
                 .collect::<Vec<_>>(),
         }),
     );
@@ -1369,6 +1374,25 @@ mod tests {
             .register_native(Arc::new(ClamAvService::new()));
         assert!(send(clean).await.starts_with("250 "));
         assert_eq!(delivered.lock().await.len(), 2);
+
+        // The second of two identical attachments has a name that is on the badlist.
+        let now = Utc::now();
+        let entry = serde_json::from_value(json!({
+            "id": "bad-name", "type": "tag",
+            "tag": { "type": "file.name.extracted", "value": "bad.html" },
+            "classification": engine.markings().unrestricted(), "added": now, "updated": now,
+        }))
+        .unwrap();
+        engine.db().put_badlist(&entry).unwrap();
+        let attachment = |name: &str| {
+            format!(
+                "--OUT\r\nContent-Type: text/html; name=\"{name}\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{page}"
+            )
+        };
+        let twins = format!("{}\r\n{}", attachment("good.html"), attachment("bad.html"));
+        let reply = send(mixed_email(&twins)).await;
+        assert!(reply.starts_with("550 5.7.1"), "{reply}");
     }
 
     #[tokio::test]

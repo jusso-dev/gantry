@@ -11,7 +11,7 @@ use gantry_core::{
 };
 use gantry_markings::ClassificationEngine;
 use gantry_models::{Submission, SubmissionParams, SubmissionState};
-use gantry_services::{ClamAvService, MicrosoftDefenderService};
+use gantry_services::{ClamAvService, MetaDefenderCoreService, MicrosoftDefenderService};
 use gantry_store::{BlobStore, Storage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -140,7 +140,7 @@ async fn unreachable_antivirus_holds_the_file_and_is_never_reused_as_clean() {
 }
 
 #[tokio::test]
-async fn defender_outage_is_a_failed_scan_in_both_of_its_modes() {
+async fn antivirus_outage_is_a_failed_scan_in_both_modes() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open_engine(dir.path());
     for fail_closed in [false, true] {
@@ -159,6 +159,84 @@ async fn defender_outage_is_a_failed_scan_in_both_of_its_modes() {
         );
         assert!(down.retryable && down.hold_reason.is_some());
     }
+    engine
+        .registry()
+        .register_native(Arc::new(MicrosoftDefenderService::new()));
+
+    for fail_closed in [false, true] {
+        let clam = ClamAvService::with_addr_fail_closed("127.0.0.1:1", fail_closed);
+        engine.registry().register_native(Arc::new(clam));
+        let down = scan(&engine, "q3.txt", b"figures", "TLP:CLEAR").await;
+        assert_eq!(status_of(&down, "ClamAV"), EngineRunStatus::Failed);
+        assert!(down.retryable && down.hold_reason.is_some());
+    }
+    engine
+        .registry()
+        .register_native(Arc::new(ClamAvService::new()));
+
+    let up = scan(&engine, "q3.txt", b"figures", "TLP:CLEAR").await;
+    assert_eq!(up.hold_reason, None, "{up:?}");
+    for name in ["MetaDefenderCore", "IcapMultiAv"] {
+        assert_eq!(status_of(&up, name), EngineRunStatus::NotConfigured);
+    }
+    for fail_closed in [false, true] {
+        let url = "http://127.0.0.1:1";
+        let core = MetaDefenderCoreService::with_config(url, None, None, 1, fail_closed);
+        engine.registry().register_native(Arc::new(core));
+        let mut icap = engine.db().get_service("IcapMultiAv").unwrap().unwrap();
+        icap.config.insert(
+            "endpoints".to_string(),
+            "a=icap://127.0.0.1:1/avscan".into(),
+        );
+        icap.config
+            .insert("fail_closed".to_string(), fail_closed.into());
+        engine.db().put_service(&icap).unwrap();
+        let down = scan(&engine, "q3.txt", b"figures", "TLP:CLEAR").await;
+        for name in ["MetaDefenderCore", "IcapMultiAv"] {
+            assert_eq!(
+                status_of(&down, name),
+                EngineRunStatus::Failed,
+                "{name} fail_closed={fail_closed}"
+            );
+        }
+        assert!(down.retryable && down.hold_reason.is_some());
+    }
+}
+
+/// Everything here once let a file through with part of the checking left out.
+#[tokio::test]
+async fn a_check_that_did_not_happen_holds_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open_engine(dir.path());
+    let clean = scan(&engine, "q3.txt", b"figures", "TLP:CLEAR").await;
+    assert_eq!(clean.hold_reason, None, "{clean:?}");
+
+    // A deployed rule that can never match, stored before Gantry refused those.
+    let mut rule = engine.db().get_deployed_signatures(None).unwrap().remove(0);
+    rule.id = "broken".to_string();
+    rule.name = "broken".to_string();
+    rule.data = "rule broken { strings: $x = /[/ condition: $x }".to_string();
+    engine.db().put_signature(&rule).unwrap();
+    let held = scan(&engine, "q3.txt", b"figures", "TLP:CLEAR").await;
+    assert_eq!(status_of(&held, "YaraScanner"), EngineRunStatus::Incomplete);
+    assert!(!held.retryable, "trying again cannot repair the rule");
+    let reason = held.hold_reason.unwrap();
+    assert!(reason.contains("rule 'broken'"), "{reason}");
+    engine.db().delete_signature("broken").unwrap();
+
+    // Files on their way out are not sent to external workers.
+    let mut worker = engine.db().get_service("ClamAV").unwrap().unwrap();
+    worker.name = "PartnerAv".to_string();
+    worker.is_external = true;
+    engine.db().put_service(&worker).unwrap();
+    let held = scan(&engine, "q3.txt", b"figures", "TLP:CLEAR").await;
+    assert_eq!(status_of(&held, "PartnerAv"), EngineRunStatus::NotRun);
+    assert!(!held.retryable);
+    assert!(held.hold_reason.unwrap().contains("PartnerAv"));
+    worker.enabled = false;
+    engine.db().put_service(&worker).unwrap();
+    let clean = scan(&engine, "q3.txt", b"figures", "TLP:CLEAR").await;
+    assert_eq!(clean.hold_reason, None, "{clean:?}");
 }
 
 #[tokio::test]
@@ -297,7 +375,11 @@ async fn restart_resumes_interrupted_submissions_and_fails_unrecoverable_ones() 
     let engine = open_engine(dir.path());
     assert_eq!(engine.recover_interrupted_submissions().unwrap(), 3);
 
-    let done = wait_until_finished(&engine, &resumable).await;
+    // Someone may start waiting before the submission has been picked up again.
+    let done = engine
+        .wait_for_submission(&resumable, Duration::from_secs(30))
+        .await
+        .unwrap();
     assert_eq!(done.state, SubmissionState::Completed);
     assert!(done.max_score >= 500, "resumed work must be analysed again");
 

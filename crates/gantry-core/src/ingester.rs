@@ -408,7 +408,14 @@ impl GantryEngine {
             RECOVERY_ATTEMPTS_KEY.to_string(),
             (attempts + 1).to_string(),
         );
-        let slot = self.try_reserve_submission_slot()?;
+        // New work may have filled the queue meanwhile. Giving up here would strand the submission
+        // until the next restart.
+        let slot = loop {
+            match self.try_reserve_submission_slot() {
+                Ok(slot) => break slot,
+                Err(_) => tokio::time::sleep(SLOT_POLL_INTERVAL).await,
+            }
+        };
         if self.storage.db.update_submission_if_exists(&submission)? {
             self.spawn_dispatch(submission, HashMap::new(), slot);
         }
@@ -937,29 +944,29 @@ impl GantryEngine {
     ) -> CoreResult<Submission> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let notify = self.inflight_waiters.get(sid).map(|e| e.value().clone());
+            // Listen before reading the row, or a completion in between would go unnoticed.
+            let waiter = self.inflight_waiters.get(sid).map(|e| e.value().clone());
+            let finished = waiter.as_ref().map(|w| w.notified());
 
-            if let Some(sub) = self.storage.db.get_submission(sid)? {
-                if sub.state != SubmissionState::Submitted {
-                    return Ok(sub);
+            match self.storage.db.get_submission(sid)? {
+                Some(sub) if sub.state != SubmissionState::Submitted => return Ok(sub),
+                None if waiter.is_none() => {
+                    return Err(CoreError::NotFound(format!("submission '{sid}' not found")))
                 }
-            } else if notify.is_none() {
-                return Err(CoreError::NotFound(format!("submission '{sid}' not found")));
+                _ => {}
             }
-
-            let Some(notify) = notify else {
-                // Race window where waiter was removed right after completion; re-read DB once.
-                if let Some(sub) = self.storage.db.get_submission(sid)? {
-                    return Ok(sub);
-                }
-                return Err(CoreError::NotFound(format!("submission '{sid}' not found")));
-            };
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(CoreError::Timeout);
             }
-            let _ = tokio::time::timeout(remaining, notify.notified()).await;
+            match finished {
+                Some(finished) => {
+                    let _ = tokio::time::timeout(remaining, finished).await;
+                }
+                // Queued for recovery after a restart, so nothing announces its completion yet.
+                None => tokio::time::sleep(SLOT_POLL_INTERVAL.min(remaining)).await,
+            }
         }
     }
 

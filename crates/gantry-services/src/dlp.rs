@@ -3,7 +3,7 @@ use std::io::{Cursor, Read, Write};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use gantry_identify::open_zip_validated;
+use gantry_identify::{identify_bytes_with_name, open_zip_validated};
 use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 use quick_xml::events::{BytesCData, BytesRef, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
@@ -2999,9 +2999,9 @@ fn scan_nested_container(
         .then(|| unpack_compressed(buf, name, MAX_ZIP_TOTAL_BYTES))
         .flatten();
     let is_email = !is_zip && unpacked.is_none() && is_email(buf, name);
-    if !is_zip && unpacked.is_none() && !is_email {
-        return nesting < MAX_NESTING
-            && scan_ole2(name, buf, nesting, policy, custom_rules, collector);
+    let is_ole2 = read_ole2(buf, 0).is_some();
+    if !is_zip && unpacked.is_none() && !is_email && !is_ole2 {
+        return false;
     }
     let incomplete = |collector: &mut FindingCollector, reason: &str| {
         collector.record_inspection_failure(name, reason, policy.is_enforcing());
@@ -3009,6 +3009,9 @@ fn scan_nested_container(
     if nesting >= MAX_NESTING {
         incomplete(collector, "Nesting exceeds the DLP inspection depth");
         return true;
+    }
+    if is_ole2 {
+        return scan_ole2(name, buf, nesting, policy, custom_rules, collector);
     }
     if is_email {
         scan_email_parts(name, buf, nesting, true, policy, custom_rules, collector);
@@ -3117,8 +3120,15 @@ fn scan_ole2(
             );
         }
         collector.record_spans(&path, &spans);
-        // Attachments and embedded documents are whole files in a stream of their own.
-        scan_nested_container(
+        // Attachments and embedded documents are whole files in a stream of their own. The rest are
+        // parts of this document, whose text was scanned above.
+        let kind = identify_bytes_with_name(&stream.bytes, None).file_type;
+        let scan = if kind.starts_with("document/") || kind == "code/html" {
+            scan_zip_member_bytes
+        } else {
+            scan_nested_container
+        };
+        scan(
             &path,
             &stream.bytes,
             nesting + 1,
@@ -4259,6 +4269,40 @@ mod tests {
 
     use super::*;
     use crate::sdk::{DefaultSignatureProvider, NoopListLookup};
+
+    fn legacy_file(content: &[u8]) -> Vec<u8> {
+        let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        file.create_stream("/Package")
+            .unwrap()
+            .write_all(content)
+            .unwrap();
+        file.flush().unwrap();
+        file.into_inner().into_inner()
+    }
+
+    #[test]
+    fn documents_inside_legacy_files_are_read_as_displayed() {
+        let policy = DlpPolicy::preset_redact();
+        for embedded in [
+            &br"{\rtf1 Card 4111 {\b 1111} 1111 1111}"[..],
+            b"<html><body>Card 4111 <b>1111</b> 1111 1111</body></html>",
+        ] {
+            let report = scan_bytes_dlp(&legacy_file(embedded), "", "a.doc", &policy);
+            assert!(report.total_matches > 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_files_nested_out_of_reach_are_reported() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        gz.write_all(b"Card 4111 1111 1111 1111").unwrap();
+        let mut nested = gz.finish().unwrap();
+        for _ in 0..=MAX_NESTING {
+            nested = legacy_file(&nested);
+        }
+        let report = scan_bytes_dlp(&nested, "", "a.doc", &DlpPolicy::preset_redact());
+        assert!(report.truncated || report.blocked, "{report:?}");
+    }
 
     #[test]
     fn redaction_fails_closed_on_content_nested_out_of_reach() {

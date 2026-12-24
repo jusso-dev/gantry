@@ -9,6 +9,8 @@ use std::io::{Cursor, Read};
 const MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 /// Shorter runs are nearly always binary data that happens to look like letters.
 const MIN_RUN: usize = 4;
+/// The same for text with letters beyond Latin ones. Chinese and Japanese words are often this short.
+const MIN_WIDE_RUN: usize = 2;
 const MAX_STREAMS: usize = 4096;
 /// Outlook's plain-text body, in both encodings, and its compressed RTF body.
 const PLAIN_BODY: &str = "__substg1.0_1000";
@@ -72,11 +74,8 @@ fn readable_runs(bytes: &[u8]) -> String {
     collect_runs(bytes.iter().map(|&b| Some(char::from(b))), &mut out);
     for offset in 0..2 {
         let (units, _) = bytes.get(offset..).unwrap_or_default().as_chunks::<2>();
-        let chars = units.iter().map(|unit| {
-            char::from_u32(u32::from(u16::from_le_bytes(*unit)))
-                .filter(|&c| c < '\u{0250}' || matches!(c, '\u{2010}'..='\u{2027}'))
-        });
-        collect_runs(chars, &mut out);
+        let units = units.iter().map(|unit| u16::from_le_bytes(*unit));
+        collect_runs(char::decode_utf16(units).map(Result::ok), &mut out);
     }
     out
 }
@@ -84,19 +83,22 @@ fn readable_runs(bytes: &[u8]) -> String {
 fn collect_runs(chars: impl Iterator<Item = Option<char>>, out: &mut String) {
     let mut run = String::new();
     let mut length = 0;
+    let mut wide = false;
     for c in chars.chain([None]) {
         match c.filter(|c| !c.is_control() || matches!(c, '\t' | '\r' | '\n')) {
             Some(c) => {
                 run.push(c);
                 length += 1;
+                wide |= c >= '\u{0250}' && c.is_alphabetic();
             }
             None => {
-                if length >= MIN_RUN {
+                if length >= MIN_RUN || (wide && length >= MIN_WIDE_RUN) {
                     out.push_str(&run);
                     out.push('\n');
                 }
                 run.clear();
                 length = 0;
+                wide = false;
             }
         }
     }
@@ -134,6 +136,19 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(streams[0].text.contains("SECRET plan"), "{streams:?}");
+        }
+    }
+
+    #[test]
+    fn finds_text_in_other_scripts() {
+        for word in ["СЕКРЕТ", "ΑΠΟΡΡΗΤΟ", "机密", "سري للغاية", "𠮷野家"]
+        {
+            let utf16: Vec<u8> = word.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let content = [&[0x02, 0x00], utf16.as_slice(), &[0x01, 0x00]].concat();
+            let streams = read_ole2(&file(&[("/WordDocument", &content)]), 1 << 20)
+                .unwrap()
+                .unwrap();
+            assert!(streams[0].text.contains(word), "{word}: {streams:?}");
         }
     }
 

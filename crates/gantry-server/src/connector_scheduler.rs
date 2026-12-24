@@ -152,22 +152,10 @@ fn backoff_secs(consecutive: u32) -> i64 {
 }
 
 async fn run_scheduled(state: &AppState, conn: &TransferConnector) -> Result<(), ApiError> {
-    // Connectors saved before Gantry recorded an owner still have one in the audit log.
-    let owner = match conn.configured_by.clone() {
-        Some(owner) => Some(owner),
-        None => state.db().last_audit_actor("connector.save", &conn.id)?,
-    };
-    let Some(owner) = owner else {
-        let problem = "Save this connector again to run it on a schedule. Gantry needs to know who is responsible for it, so they cannot approve its transfers.";
-        state
-            .db()
-            .set_transfer_connector_error(&conn.id, Some(problem))?;
-        return Err(ApiError::Forbidden(problem.to_string()));
-    };
     let run = SweepRun {
         actor: format!("connector:{}", conn.id),
         clearance: state.markings().restricted().to_string(),
-        sponsor: owner,
+        sponsor: None,
         scheduled: true,
     };
     sweep_connector(state, &conn.id, &run).await.map(|_| ())

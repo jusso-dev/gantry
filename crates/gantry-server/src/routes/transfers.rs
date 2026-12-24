@@ -85,7 +85,7 @@ static ACTIVE_CONNECTOR_SWEEPS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new
 // Shared Helpers
 // ============================================================================
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
@@ -3962,7 +3962,7 @@ pub async fn run_connector_now(
     let run = SweepRun {
         actor: admin.username.clone(),
         clearance: admin.classification.clone(),
-        sponsor: admin.username.clone(),
+        sponsor: Some(admin.username.clone()),
         scheduled: false,
     };
     ok(sweep_connector(&state, id.trim(), &run).await?)
@@ -3974,8 +3974,9 @@ pub(crate) struct SweepRun {
     pub actor: String,
     /// Clearance used to filter scan findings.
     pub clearance: String,
-    /// Person barred from approving anything this sweep quarantines.
-    pub sponsor: String,
+    /// Person barred from approving anything this sweep quarantines. `None` means whoever is
+    /// responsible for the connector's configuration.
+    pub sponsor: Option<String>,
     /// Scheduled sweeps leave alone files that are still being written or were already ingested.
     /// A manual run takes everything.
     pub scheduled: bool,
@@ -3990,12 +3991,19 @@ pub(crate) async fn sweep_connector(
     // X-97e078cfb2: Serialize per-connector sweeps so concurrent runs cannot double-process
     // watch_subdir files or race counter updates.
     let _sweep_guard = ConnectorSweepGuard::try_acquire(id)?;
-    let had_problem = state
+    // Everything below uses this one copy, so the person barred from approving is always the one
+    // responsible for the configuration that ran.
+    let conn = state
         .db()
         .get_transfer_connector(id)?
-        .is_some_and(|c| c.last_error.is_some());
+        .ok_or_else(|| ApiError::NotFound(format!("Transfer connector '{id}' not found")))?;
+    let had_problem = conn.last_error.is_some();
+    let sponsor = match run.sponsor.clone() {
+        Some(sponsor) => sponsor,
+        None => connector_owner(state, &conn)?,
+    };
 
-    let result = sweep_connector_locked(state, id, run).await;
+    let result = sweep_connector_locked(state, &conn, run, &sponsor).await;
 
     let problem = match &result {
         Ok(report) => report["results"].as_array().and_then(|results| {
@@ -4038,7 +4046,7 @@ pub(crate) async fn sweep_connector(
             if result.is_ok() { "success" } else { "error" },
             json!({
                 "scheduled": run.scheduled,
-                "sponsor": run.sponsor,
+                "sponsor": sponsor,
                 "processed": processed,
                 "files": files,
                 "problem": problem,
@@ -4048,15 +4056,40 @@ pub(crate) async fn sweep_connector(
     result
 }
 
+/// Who is responsible for a connector's configuration.
+fn connector_owner(state: &AppState, conn: &TransferConnector) -> ApiResult<String> {
+    if let Some(ref owner) = conn.configured_by {
+        return Ok(owner.clone());
+    }
+    // Connectors saved before Gantry recorded an owner still have one in the audit log.
+    let owner = state.db().last_audit_actor("connector.save", &conn.id)?;
+    let saved_since = state
+        .db()
+        .get_transfer_connector(&conn.id)?
+        .is_none_or(|now| now.updated_at != conn.updated_at);
+    if saved_since {
+        return Err(ApiError::Conflict(
+            "The connector was changed as the sweep started".to_string(),
+        ));
+    }
+    owner.ok_or_else(|| {
+        let problem = "Save this connector again to run it on a schedule. Gantry needs to know who is responsible for it, so they cannot approve its transfers.";
+        if let Err(err) = state
+            .db()
+            .set_transfer_connector_error(&conn.id, Some(problem))
+        {
+            tracing::warn!(connector_id = %conn.id, error = %err, "could not record connector problem");
+        }
+        ApiError::Forbidden(problem.to_string())
+    })
+}
+
 async fn sweep_connector_locked(
     state: &AppState,
-    trimmed: &str,
+    conn: &TransferConnector,
     run: &SweepRun,
+    sponsor: &str,
 ) -> ApiResult<Value> {
-    let conn = state
-        .db()
-        .get_transfer_connector(trimmed)?
-        .ok_or_else(|| ApiError::NotFound(format!("Transfer connector '{trimmed}' not found")))?;
     if !conn.enabled {
         return Err(ApiError::Conflict(format!(
             "Transfer connector '{}' is currently disabled",
@@ -4130,7 +4163,7 @@ async fn sweep_connector_locked(
 
     // Files pulled from a remote server go through the same decryption, marking, malware scan,
     // CDR, DLP, quarantine, and audit controls as files dropped in a local folder.
-    let mut file_results = pull_remote_files(state, &conn, &watch_dir, run.scheduled)
+    let mut file_results = pull_remote_files(state, conn, &watch_dir, run.scheduled)
         .await
         .map_err(|e| ApiError::ServiceUnavailable(format!("Remote pull failed: {e:#}")))?;
 
@@ -4192,7 +4225,7 @@ async fn sweep_connector_locked(
                 continue;
             }
         }
-        candidates.push((path, version));
+        candidates.push(path);
     }
     candidates.sort();
     candidates.truncate(MAX_CONNECTOR_SWEEP_FILES);
@@ -4203,7 +4236,7 @@ async fn sweep_connector_locked(
     let mut quarantined_now = 0u64;
     let mut delivery_failed_now = 0u64;
 
-    for (path, version) in candidates {
+    for path in candidates {
         // X-97e078cfb2: Re-check live connector existence, enabled status, and policy bindings
         // before processing each file so concurrent deletion/disablement/hardening stops the sweep.
         let Some(live_conn) = state.db().get_transfer_connector(&conn.id)? else {
@@ -4235,6 +4268,11 @@ async fn sweep_connector_locked(
 
         // Council H5: Open with O_NOFOLLOW + fstat + bounded read inside spawn_blocking so a
         // concurrent symlink swap cannot trick Gantry into reading arbitrary server files.
+        let version_on_disk = || async {
+            let meta = tokio::fs::symlink_metadata(&path).await.ok()?;
+            Some(file_version(&meta))
+        };
+        let version = version_on_disk().await;
         let read_path = path.clone();
         let bytes = match tokio::task::spawn_blocking(move || {
             read_connector_file_nofollow(&read_path, max_size)
@@ -4255,6 +4293,20 @@ async fn sweep_connector_locked(
                     "filename": orig_name,
                     "status": "error",
                     "reason": format!("File read task failed: {err}"),
+                }));
+                continue;
+            }
+        };
+
+        // The version must belong to the bytes that were read, or cleanup below would keep a file
+        // that was ingested or forget one that was not.
+        let version = match (version, version_on_disk().await) {
+            (Some(before), Some(after)) if before == after => before,
+            _ => {
+                file_results.push(json!({
+                    "filename": orig_name,
+                    "status": "skipped",
+                    "reason": "File is still being written; it will be picked up by the next sweep",
                 }));
                 continue;
             }
@@ -4425,7 +4477,7 @@ async fn sweep_connector_locked(
             let out_bytes = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
             let out_name = format!("{}_{safe_name}", &orig_sha[..8]);
             let remote_push_status =
-                match deliver_connector_release(state, &conn, &output_dir, &out_name, out_bytes)
+                match deliver_connector_release(state, conn, &output_dir, &out_name, out_bytes)
                     .await
                 {
                     Ok(pushed) => pushed,
@@ -4459,7 +4511,7 @@ async fn sweep_connector_locked(
                 policy_name: dir_policy.name.clone(),
                 profile_name: profile.name.clone(),
                 submitter: connector_actor.clone(),
-                sponsor: Some(run.sponsor.clone()),
+                sponsor: Some(sponsor.to_string()),
                 status: QuarantineStatus::ApprovedReleased,
                 reasons: Vec::new(),
                 reason_details: Vec::new(),
@@ -4562,7 +4614,7 @@ async fn sweep_connector_locked(
                 policy_name: dir_policy.name.clone(),
                 profile_name: profile.name.clone(),
                 submitter: connector_actor.clone(),
-                sponsor: Some(run.sponsor.clone()),
+                sponsor: Some(sponsor.to_string()),
                 status: if content_report.block_recommended {
                     QuarantineStatus::Rejected
                 } else {
@@ -4607,9 +4659,7 @@ async fn sweep_connector_locked(
 
         // Leave a file that was rewritten while it was being processed; the new content has not
         // been ingested, and the next sweep will take it.
-        let unchanged = tokio::fs::symlink_metadata(&path)
-            .await
-            .is_ok_and(|meta| file_version(&meta) == version);
+        let unchanged = version_on_disk().await.as_ref() == Some(&version);
         if remove_source && unchanged {
             if let Err(err) = tokio::fs::remove_file(&path).await {
                 tracing::warn!(
@@ -6733,6 +6783,9 @@ pub async fn ingest_diode_bundle(
     // Scan before recording the sequence number. A recorded bundle is rejected as a replay, and a
     // one-way link has no way to ask for another copy, so an engine outage must not use it up.
     if scan.retryable {
+        state
+            .db()
+            .defer_diode_receive_sequence(&channel_id, verified.sequence_number)?;
         let _ = state.db().append_audit_log(
             &admin.username,
             "diode.ingest",

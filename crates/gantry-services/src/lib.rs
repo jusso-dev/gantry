@@ -73,8 +73,8 @@ pub use sbom_vuln::{
 pub use script_doc::ScriptDocAnalyzerService;
 pub use sdk::{
     DefaultSignatureProvider, ExtractedArtifact, GantryService, InMemoryListLookup, ListLookup,
-    ListMatch, NoopListLookup, ResultBuilder, ScanEngineAvailability, SectionBuilder,
-    ServiceOutput, ServiceRequest, SignatureProvider, StaticSignatureProvider,
+    ListLookupResult, ListMatch, NoopListLookup, ResultBuilder, ScanEngineAvailability,
+    SectionBuilder, ServiceOutput, ServiceRequest, SignatureProvider, StaticSignatureProvider,
 };
 pub use threat_feeds::{
     check_true_file_type, fetch_metadefender_status, is_safe_for_community_upload,
@@ -91,7 +91,7 @@ pub use tip::{
 };
 pub use visible_text::{displayed_text, without_invisible_characters};
 pub use yara_scanner::{
-    check_rule_condition, compute_signatures_fingerprint, default_signatures, evaluate_rule,
+    check_rule, compute_signatures_fingerprint, default_signatures, evaluate_rule,
     parse_yara_rules, superseded_builtin_signature_bodies, CompiledYaraRuleset, RuleMatch,
     StringMatch, YaraRule, YaraScannerService,
 };
@@ -1405,7 +1405,7 @@ endobj\n\
         // 3. A configured but unreachable daemon is an error, never an empty "clean" result
         let offline_svc = ClamAvService::with_addr("127.0.0.1:1");
         assert_eq!(
-            offline_svc.scan_engine("TLP:CLEAR"),
+            offline_svc.scan_engine("TLP:CLEAR", &Default::default()),
             Some(ScanEngineAvailability::Ready)
         );
         assert!(offline_svc.execute(&req_clean).await.is_err());
@@ -1413,7 +1413,7 @@ endobj\n\
         // 4. A remote daemon is withheld from restricted files, and that is reported
         let remote_svc = ClamAvService::with_addr("9.9.9.9:3310");
         assert!(matches!(
-            remote_svc.scan_engine("TLP:RED"),
+            remote_svc.scan_engine("TLP:RED", &Default::default()),
             Some(ScanEngineAvailability::Withheld(_))
         ));
     }

@@ -10,6 +10,7 @@ use gantry_core::{
     ReleaseScanRequest, ScanScope,
 };
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem, DirectionalPolicy};
+use gantry_services::cdr::file_name;
 use gantry_services::dlp::{scan_bytes_dlp, DlpPolicy};
 use rustls_pki_types::pem::{Error as PemError, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -753,8 +754,11 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
     let filename = names.filename.clone();
     let file_type_arg = names.file_type.unwrap_or("").to_string();
 
-    // Forms and JSON sent to a web site are text, with nothing to rebuild.
-    let request_text = if is_respmod {
+    // Forms and JSON sent to a web site are text, with nothing to rebuild. Text stored under a name
+    // that runs or opens as a page, as in `PUT /run.bat`, is a file.
+    let stored_as_unsafe_file = names.names_file
+        && !file_name::engine_suits_name("text-check", "text/plain", &names.filename);
+    let request_text = if is_respmod || stored_as_unsafe_file {
         None
     } else {
         target_hdr_bytes

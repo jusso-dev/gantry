@@ -4754,6 +4754,42 @@ impl Datastore {
         Ok(next)
     }
 
+    /// Note a bundle that arrived but could not be scanned, so it is still accepted later even if
+    /// newer bundles get through first. Does nothing for a sequence number already used.
+    pub fn defer_diode_receive_sequence(
+        &self,
+        channel_id: &str,
+        sequence_number: u64,
+    ) -> StoreResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = fmt_dt(Utc::now());
+        tx.execute(
+            "INSERT INTO diode_channels (channel_id, direction, last_sequence, duplicate_count, missing_json, seen_json, updated_at)
+             VALUES (?1, 'receive', 0, 0, '[]', '[]', ?2)
+             ON CONFLICT(channel_id) DO NOTHING",
+            params![channel_id, now],
+        )?;
+        let (last_seq, missing_json): (i64, String) = tx.query_row(
+            "SELECT last_sequence, missing_json FROM diode_channels WHERE channel_id = ?1",
+            params![channel_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut missing: Vec<u64> = serde_json::from_str(&missing_json).unwrap_or_default();
+        if sequence_number > last_seq.max(0) as u64
+            && missing.len() < 4096
+            && !missing.contains(&sequence_number)
+        {
+            missing.push(sequence_number);
+            tx.execute(
+                "UPDATE diode_channels SET missing_json = ?1, updated_at = ?2 WHERE channel_id = ?3",
+                params![serde_json::to_string(&missing)?, now, channel_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Atomically record an incoming high-side diode bundle sequence number, detecting duplicates
     /// (replay rejection) and missing sequence gaps.
     pub fn record_diode_receive_sequence(
@@ -4802,6 +4838,8 @@ impl Datastore {
             });
         }
 
+        // It has arrived now, whether it left a gap earlier or was deferred.
+        missing.retain(|&m| m != sequence_number);
         let mut newly_missing = Vec::new();
         let new_highest = if sequence_number > last_seq {
             if last_seq > 0 && sequence_number > last_seq + 1 {
@@ -4817,7 +4855,6 @@ impl Datastore {
             sequence_number
         } else {
             // Out-of-order arrival filling a previously missing slot
-            missing.retain(|&m| m != sequence_number);
             last_seq
         };
 
@@ -5464,6 +5501,22 @@ impl Datastore {
             )
             .optional()?
             .is_some())
+    }
+
+    /// The version last recorded for a source object, or `None` if it was never ingested.
+    pub fn connector_object_version(
+        &self,
+        connector_id: &str,
+        object_key: &str,
+    ) -> StoreResult<Option<String>> {
+        let conn = self.conn()?;
+        Ok(conn
+            .query_row(
+                "SELECT version FROM connector_objects WHERE connector_id = ?1 AND object_key = ?2",
+                params![connector_id, object_key],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Remember that a connector has ingested this version of a source object, so an object left

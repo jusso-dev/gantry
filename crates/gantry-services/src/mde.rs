@@ -596,7 +596,11 @@ impl GantryService for MicrosoftDefenderService {
         )
     }
 
-    fn scan_engine(&self, _classification: &str) -> Option<ScanEngineAvailability> {
+    fn scan_engine(
+        &self,
+        _classification: &str,
+        _settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<ScanEngineAvailability> {
         Some(match self.resolve_command() {
             Some(_) => ScanEngineAvailability::Ready,
             None => ScanEngineAvailability::NotConfigured,

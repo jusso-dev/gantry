@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The email gateway now rebuilds attachments anywhere in a message.** Unsupported file types that used to pass because they were nested or unnamed are now quarantined, as they already were at the top level.
 - **More email will be held for protective markings,** because markings in encoded text and subject lines are now seen. Uploaded `.eml` files are also held if an attachment cannot be read.
 - **Files containing a password-protected archive are always held** unless a policy password opens it, even where a Gatekeeper profile sets `encrypted_archive_action` to `allow`. Their contents cannot be scanned.
+- **The same applies to MetaDefender Core and ICAP antivirus appliances,** which used to be skipped without a word when they did not answer, unless set to fail closed.
+- **Files are held if a deployed YARA rule cannot run,** for example because of an invalid pattern or because there are more than 256 regular expressions in total. The reason names the rule; repair or disable it. Such rules are now refused when they are added or imported.
+- **Files are held while an external antivirus worker is enabled,** because external workers do not scan files on their way out. Disable the worker if you do not rely on it for releases.
+- **SFTP and SMB connectors that delete the source now rename each file first,** to `<name>.<12 characters>.gantry-claim`. The account needs permission to rename files.
 - **Diode ingest now enforces the receiving side's transfer policy,** including its DLP, CDR, and approval rules. Bundles that were accepted before may be held.
 - **A transfer is held if the DLP check could not finish,** for example on a very large document.
 - **More PDFs, RTF files, and email will be held for markings and sensitive data,** because text that was missed before is now read (see Fixed). A PDF is also held if its fonts do not say which letters they draw.
@@ -48,6 +52,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Email body parts that were unnamed, nested, or the whole message were never inspected for malware.
 - The email gateway forwarded attachments without rebuilding them when they were nested, unnamed, named only with `filename*=`, quoted-printable, inside a forwarded message, or the whole message. It also rewrote message text as UTF-8, corrupting other character sets, and kept the old file name when rebuilding changed the format.
 - Protective markings, caveats, and dirty words were missed in email text sent as base64, quoted-printable, or UTF-16, in encoded `Subject` lines, and in the attachments and forwarded messages of uploaded `.eml` files. Email held for a caveat or dirty word is now recorded with that reason instead of as a marking mismatch.
+- **Protective markings, caveats, dirty words, and DLP matches were missed in JSON files that write letters as codes** (`\u0050ROTECTED`), and cleaning the file then turned them into plain text. Some web page codes for invisible characters were missed as well.
+- Legacy Office files and Outlook messages were searched only for words in Latin letters, and documents embedded in them were not read as displayed.
+- An encoded word left unfinished in an email header could hide the ones after it, and thousands of them could tie up the gateway.
+- Identical email attachments were scanned once, so a badlisted file name was missed on the second.
+- Plain text uploaded through ICAP under a program's name, such as `PUT /run.bat`, was treated as typed text and let through.
+- A file was reported as fully scanned when YARA stopped at a safety limit, or when the badlist or the rules could not be read from the database.
+- **Connectors could delete a file that had just been replaced on the server, without reading the new one.** They now delete only the version they stored.
+- Connectors skipped a changed file if an SFTP server gave it the same size and minute, if the connector had been pointed at another folder, or if it came after several thousand files already ingested. Azure Blob files left at the source were ingested again on every poll.
+- A download from an SFTP or SMB server could write more to disk than the server had announced.
+- Changing a connector while it started could record the wrong person as responsible for its transfers.
+- The first bundle on a diode channel was refused as a duplicate if it could not be scanned at first and a newer one got through.
+- Submissions interrupted by a restart could be left unfinished if the queue filled up.
+- Scanning an archive with many files spent most of its time preparing the same file-type filters again for each one.
 - Protective markings in file names were missed when words were joined by underscores (`SECRET_briefing.pdf`) and in the names of files and folders inside archives. `OFFICIAL Sensitive`, written without a colon, was treated as `OFFICIAL`.
 - Malware attached to an uploaded email file, or in UTF-16 text, was not seen by YARA or the hash lists. Contents of OpenDocument files were not unpacked for scanning.
 - Archives that Gantry accepts but cannot open, such as RAR, and password-protected archives inside other files counted as fully scanned.

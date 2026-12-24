@@ -691,6 +691,18 @@ fn ordinary_doctypes_are_kept_and_ones_that_define_entities_are_not() {
         let (report, _) = protect_bytes(page(doctype).as_bytes(), "code/html", "a.html", &strict);
         assert_eq!(report.outcome, CdrOutcome::Disallowed, "{doctype}");
     }
+    // An image reader may fetch the file that a web browser ignores.
+    let svg = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd"><svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let (report, _) = protect_bytes(svg.as_bytes(), "image/svg", "a.svg", &strict);
+    assert_eq!(report.outcome, CdrOutcome::Disallowed);
+}
+
+#[test]
+fn a_blank_first_row_does_not_hide_the_separator() {
+    let csv = " \nname;value\n\"Smith; John\";42\n";
+    let policy = CdrPolicy::preset_strict();
+    let (report, _) = protect_bytes(csv.as_bytes(), "text/csv", "a.csv", &policy);
+    assert_ne!(report.outcome, CdrOutcome::Disallowed, "{report:?}");
 }
 
 #[test]

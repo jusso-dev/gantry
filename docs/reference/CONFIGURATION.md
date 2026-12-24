@@ -563,6 +563,8 @@ Source: `crates/gantry-core/src/directional.rs` (`validate_callback_url`, `deliv
 
 Each engine is a Gantry service. Service-level settings (enabled, timeout, `fail_closed` and other parameters) can also be set under **Services** (`/manage/services`) or `PUT /api/v4/service/{name}`. Unless noted, environment variables are read each time a file is scanned. `GET /api/v4/av/health` reports ClamAV, MetaDefender Core and ICAP multi-AV status from the same variables; `GET /api/v4/system/mde` reports Microsoft Defender.
 
+The fail-closed settings below decide how an outage is scored. They do not decide whether a file is released: transfers, shares, connectors, the email gateway, diode ingest and ICAP hold or block a file whenever a configured engine gives no verdict.
+
 Restricted classifications: when a file's classification is restricted for egress (TLP: `TLP:AMBER+STRICT` and above or any caveat; PSPF: `PROTECTED` and above or any caveat or group; empty or unparseable markings count as restricted), these engines skip scanning on non-local endpoints, as noted per engine.
 
 ### ClamAV (`ClamAV`)

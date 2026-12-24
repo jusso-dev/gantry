@@ -354,6 +354,13 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
             download,
             page("TLP:AMBER"),
         ),
+        (
+            "outbound JSON with letters written as codes",
+            "RESPMOD",
+            "?outbound=true",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
+            r#"{"note":"Project\u0020Falcon"}"#.to_string(),
+        ),
     ] {
         let reply = send(&addr, method, query, http, &body).await;
         assert!(refused(&reply), "{what}: {reply}");
@@ -378,7 +385,7 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
         assert!(reply.starts_with("ICAP/1.0 204"), "{what}: {reply}");
     }
     let status = metrics.snapshot(true, None, String::new());
-    assert_eq!(status.upload_blocked_count, 5);
+    assert_eq!(status.upload_blocked_count, 6);
 
     // Requests that a web site's own pages send.
     let typed = |content_type: &str| {
@@ -530,16 +537,20 @@ async fn diode_scans_payloads_and_an_engine_outage_does_not_use_up_the_bundle() 
     let (status, reply) = ingest(first.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
 
+    // A newer bundle getting through first does not use it up either.
     h.remove_antivirus();
-    let (status, reply) = ingest(first.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{reply}");
-    assert_eq!(reply["api_response"]["accepted"], true, "{reply}");
+    let second = diode_bundle(&key, 2, "telemetry.html", page);
+    for bundle in [second, first.clone()] {
+        let (status, reply) = ingest(bundle).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["api_response"]["accepted"], true, "{reply}");
+    }
     assert_eq!(ingest(first).await.0, StatusCode::CONFLICT);
 
     // A correctly signed bundle can still carry malware.
     let infected = format!("<html><body><p>{EICAR}</p></body></html>");
-    let second = diode_bundle(&key, 2, "telemetry.html", infected.as_bytes());
-    let (status, reply) = ingest(second).await;
+    let third = diode_bundle(&key, 3, "telemetry.html", infected.as_bytes());
+    let (status, reply) = ingest(third).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["api_response"]["accepted"], false, "{reply}");
 }
@@ -595,6 +606,34 @@ async fn transfers_and_ingest_withhold_files_while_antivirus_is_down() {
 }
 
 #[tokio::test]
+async fn files_are_held_when_the_badlist_or_the_rules_cannot_be_read() {
+    for (table, engine) in [
+        ("badlist", "SafelistBadlist"),
+        ("signatures", "YaraScanner"),
+    ] {
+        let h = Harness::new();
+        let db = rusqlite::Connection::open(h.dir.path().join("gantry.db")).unwrap();
+        db.execute_batch(&format!("ALTER TABLE {table} RENAME TO moved_away"))
+            .unwrap();
+        let (status, reply) = h
+            .call(
+                Method::POST,
+                "/api/v4/transfer/submit",
+                Some(json!({
+                    "filename": "a.csv", "content": "id\n1\n",
+                    "policy": "one-way-low-to-high", "target_classification": "TLP:AMBER",
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["api_response"]["released"], false, "{reply}");
+        let details = &h.quarantine()[0].reason_details;
+        let wanted = format!("{engine} did not complete");
+        assert!(details.iter().any(|d| d.contains(&wanted)), "{details:?}");
+    }
+}
+
+#[tokio::test]
 async fn an_uploaded_email_is_checked_for_markings_inside_its_encoded_parts() {
     let h = Harness::new();
     let attachment = STANDARD.encode("<html><body><p>TLP:RED</p></body></html>");
@@ -629,6 +668,8 @@ async fn an_uploaded_email_is_checked_for_markings_inside_its_encoded_parts() {
 struct FakeS3 {
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     downloads: Arc<Mutex<Vec<String>>>,
+    /// Content to put in place of an object as soon as it has been downloaded.
+    replacements: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
 }
 
 impl FakeS3 {
@@ -663,15 +704,26 @@ impl FakeS3 {
         async fn object(
             State(s3): State<FakeS3>,
             method: Method,
+            headers: axum::http::HeaderMap,
             Path(key): Path<String>,
         ) -> impl IntoResponse {
+            let mut objects = s3.objects.lock().unwrap();
             if method == Method::DELETE {
-                s3.objects.lock().unwrap().remove(&key);
+                let current = objects.get(&key).map(|body| format!("\"{}\"", body.len()));
+                let wanted = headers.get("if-match").and_then(|v| v.to_str().ok());
+                if wanted.is_some() && wanted != current.as_deref() {
+                    return (StatusCode::PRECONDITION_FAILED, Vec::new());
+                }
+                objects.remove(&key);
                 return (StatusCode::NO_CONTENT, Vec::new());
             }
             s3.downloads.lock().unwrap().push(key.clone());
-            match s3.objects.lock().unwrap().get(&key) {
-                Some(body) => (StatusCode::OK, body.clone()),
+            let found = objects.get(&key).cloned();
+            if let Some(newer) = s3.replacements.lock().unwrap().remove(&key) {
+                objects.insert(key, newer);
+            }
+            match found {
+                Some(body) => (StatusCode::OK, body),
                 None => (StatusCode::NOT_FOUND, Vec::new()),
             }
         }
@@ -732,6 +784,20 @@ async fn s3_objects_are_deleted_only_once_stored_and_same_named_objects_both_arr
     assert_eq!(file_names(&h.transfer_dir("s3_out")).len(), 3);
     assert!(file_names(&staging).is_empty());
     assert_eq!(h.connector("s3").last_error, None);
+
+    // An object replaced while it was being ingested is kept, and comes in on the next run.
+    s3.put("a/report.csv", "id\n4\n");
+    let newer = b"id\n4\n5\n".to_vec();
+    s3.replacements
+        .lock()
+        .unwrap()
+        .insert("a/report.csv".to_string(), newer);
+    let report = h.run_connector("s3").await;
+    assert_eq!(report["released"], 1, "{report}");
+    assert_eq!(s3.keys(), ["a/report.csv"]);
+    let report = h.run_connector("s3").await;
+    assert_eq!(report["released"], 1, "{report}");
+    assert!(s3.keys().is_empty());
 }
 
 #[tokio::test]

@@ -370,7 +370,7 @@ fn detect_csv_delimiter(text: &str, is_tsv: bool) -> u8 {
     // Rows can also end in a lone carriage return, as `parse_csv_records` allows.
     let first_line = text
         .split(['\n', '\r'])
-        .find(|l| !l.is_empty())
+        .find(|l| !l.trim().is_empty())
         .unwrap_or("");
     let mut in_quotes = false;
     let mut comma_count = 0usize;

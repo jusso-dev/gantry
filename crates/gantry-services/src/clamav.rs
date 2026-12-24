@@ -491,7 +491,11 @@ impl GantryService for ClamAvService {
         )
     }
 
-    fn scan_engine(&self, classification: &str) -> Option<ScanEngineAvailability> {
+    fn scan_engine(
+        &self,
+        classification: &str,
+        _settings: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<ScanEngineAvailability> {
         let Some(addr) = self.resolve_addr() else {
             return Some(ScanEngineAvailability::NotConfigured);
         };
