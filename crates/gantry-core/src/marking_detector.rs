@@ -20,7 +20,7 @@ use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
 use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, pdf_shown_text, read_ole2,
-    rtf_objects, unpack_compressed, without_invisible_characters, MimePartKind,
+    rtf_objects, unpack_compressed, wide_runs, without_invisible_characters, MimePartKind,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -1231,6 +1231,13 @@ fn extract_zip_or_office_container(
                     warnings.push(format!(
                         "'{name}' in '{filename}' could not be read to the end; held for review"
                     ));
+                }
+                if lower.ends_with(".bin") {
+                    // Binary workbooks and settings keep their text as UTF-16.
+                    segments.push(ExtractedSegment {
+                        source: name.clone(),
+                        text: wide_runs(&buf),
+                    });
                 }
                 if !is_picture_or_sound(&buf) {
                     extract_inner_file(

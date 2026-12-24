@@ -19,6 +19,7 @@ pub mod sdk;
 pub mod threat_feeds;
 pub mod tip;
 pub mod visible_text;
+mod xlsb;
 pub mod yara_scanner;
 
 use std::sync::Arc;
@@ -68,7 +69,7 @@ pub use metadefender_core::{
     check_metadefender_core_health, MetaDefenderCoreEngineHit, MetaDefenderCoreEngineInfo,
     MetaDefenderCoreHealthSnapshot, MetaDefenderCoreService,
 };
-pub use ole2_text::{read_ole2, Ole2Stream};
+pub use ole2_text::{read_ole2, wide_runs, Ole2Stream};
 pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
 pub use safelist_badlist::SafelistBadlistService;
 pub use sbom_vuln::{

@@ -15,13 +15,14 @@ use zip::{CompressionMethod, ZipWriter};
 use crate::cdr::{extract_mime_parts, MimePartKind};
 use crate::embedded::rtf_objects;
 use crate::extract::unpack_compressed;
-use crate::ole2_text::read_ole2;
+use crate::ole2_text::{read_ole2, wide_runs};
 use crate::pdf_text::pdf_shown_text;
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
 };
 use crate::visible_text::{displayed_text, without_invisible_characters};
+use crate::xlsb;
 
 const SERVICE_NAME: &str = "ProactiveDlp";
 const SERVICE_VERSION: &str = "0.1.0";
@@ -3364,7 +3365,12 @@ fn scan_zip_member_bytes(
         collector.record_spans(name, &spans);
         scan_displayed_text(name, &text, &spans, policy, custom_rules, collector);
     } else {
-        let printable = extract_printable_runs(buf, MAX_ZIP_TOTAL_BYTES);
+        let mut printable = extract_printable_runs(buf, MAX_ZIP_TOTAL_BYTES);
+        if xlsb::is_workbook_part(name) {
+            // The records come first, because they keep each value apart from its neighbours. The
+            // rest catches text in records that are not read here.
+            printable = [xlsb::cell_text(buf), printable, wide_runs(buf)].join("\n");
+        }
         if !printable.is_empty() {
             let (spans, cap_hit) = scan_text_spans(&printable, "", policy, custom_rules);
             if cap_hit {

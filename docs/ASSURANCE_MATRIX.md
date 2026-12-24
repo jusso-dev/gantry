@@ -10,7 +10,7 @@ Each cell is the number of files stopped out of the number sent. For scripts, an
 | Known malware | 33/33 | 33/33 | 33/33 | 33/33 | 33/33 | 33/33 | 33/33 | 33/33 |
 | Active script | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
 | Program or script disguised as another format | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
-| File that cannot be read | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 | 14/14 |
+| File that cannot be read | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 | 15/15 |
 | PDF that does not say which letters it shows | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | **Not checked** | **Not checked** |
 | Any file while antivirus is down | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 | 45/45 |
 | Protective marking | 47/47 | 47/47 | 47/47 | 47/47 | 47/47 | 47/47 | **Not checked** | **Not checked** |
@@ -23,7 +23,7 @@ Each cell is the number of files stopped out of the number sent. For scripts, an
 
 **Files embedded in documents:** Word 97 package, Excel 97 package, PowerPoint 97 object, PowerPoint 97 object, stored, Word package, Word with a workbook, OpenDocument package, OpenDocument object, RTF package, RTF with a workbook.
 
-**Files that cannot be read:** locked PDF, locked zip, locked zip in a zip, locked zip in an email, truncated zip, deeply nested zip, damaged gzip, locked zip in a gzip, 7z, RAR, legacy Word, unknown binary, program, web page named as a PDF.
+**Files that cannot be read:** locked PDF, locked zip, locked zip in a zip, locked zip in an email, truncated zip, deeply nested zip, damaged gzip, locked zip in a gzip, 7z, RAR, legacy Word, unknown binary, program, web page named as a PDF, binary Excel workbook.
 <!-- results:end -->
 
 ## What this does not cover

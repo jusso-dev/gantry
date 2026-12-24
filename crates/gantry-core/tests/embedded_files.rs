@@ -134,3 +134,25 @@ fn a_file_is_checked_wherever_it_hides_in_a_document() {
     let named = embedded_samples::ole2(&[("/\u{1}Ole10Native", &native)]);
     assert_eq!(marking("a.doc", &named).0.as_deref(), Some("PROTECTED"));
 }
+
+#[test]
+fn binary_workbooks_are_read_and_never_delivered_empty() {
+    let found = |text: &str, number: f64| {
+        let workbook = embedded_samples::xlsb(text, number);
+        let (marking, _) = marking("a.xlsb", &workbook);
+        let dlp = scan_bytes_dlp(&workbook, "", "a.xlsb", &DlpPolicy::preset_strict());
+        (marking, dlp.findings.len())
+    };
+    assert_eq!(found("PROTECTED", 1.0), (Some("PROTECTED".to_string()), 0));
+    assert_eq!(found("Card 4111 1111 1111 1111", 1.0).1, 1);
+    assert_eq!(found("Card", 4_111_111_111_111_111.0).1, 1);
+    assert_eq!(found("Quarterly figures", 1250.5), (None, 0));
+
+    // Rebuilding would drop every sheet.
+    let workbook = embedded_samples::xlsb("Quarterly figures", 1250.5);
+    let policy = gantry_models::CdrPolicy::preset_default();
+    let (report, output) = gantry_services::protect_bytes(&workbook, "", "a.xlsb", &policy);
+    assert_eq!(report.outcome, gantry_models::CdrOutcome::Disallowed);
+    assert!(output.is_none());
+    assert!(report.issue_items[0].description.contains(".xlsx"));
+}

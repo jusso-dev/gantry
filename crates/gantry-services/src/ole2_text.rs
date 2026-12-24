@@ -100,10 +100,16 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
     Ok(streams)
 }
 
-/// Every run of printable characters, read as 8-bit text and as UTF-16 from either byte offset.
+/// Every run of printable characters, read as 8-bit text and as UTF-16.
 fn readable_runs(bytes: &[u8]) -> String {
     let mut out = String::new();
     collect_runs(bytes.iter().map(|&b| Some(char::from(b))), &mut out);
+    out + &wide_runs(bytes)
+}
+
+/// Every run of printable UTF-16 characters, starting at an even or an odd byte.
+pub fn wide_runs(bytes: &[u8]) -> String {
+    let mut out = String::new();
     for offset in 0..2 {
         let (units, _) = bytes.get(offset..).unwrap_or_default().as_chunks::<2>();
         let units = units.iter().map(|unit| u16::from_le_bytes(*unit));

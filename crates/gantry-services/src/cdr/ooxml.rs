@@ -3241,6 +3241,39 @@ pub(crate) fn protect_ooxml_with_budget(
             continue;
         }
 
+        // Only XML parts can be rebuilt. Without this, what is left would be an empty workbook.
+        if name_lower == "xl/workbook.bin" {
+            collector.record_issue(
+                2015,
+                "OOXML-BINARY",
+                "ooxml.structure",
+                &name,
+                "Binary Excel workbooks (.xlsb) cannot be rebuilt. Save the file as .xlsx and send that",
+                "medium",
+                ProcessingResultCode::UnsupportedFileType,
+            );
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "ooxml-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    default_mime_for_type(file_type, safe_name),
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    "signature match",
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
+        }
+
         // Enforce ECMA-376 part allow-list
         if !is_ecma376_allowlisted_part(&name_lower) {
             collector.record_remedy(

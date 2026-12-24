@@ -182,3 +182,20 @@ pub fn samples(text: &str) -> Vec<(&'static str, &'static str, Vec<u8>)> {
         ),
     ]
 }
+
+/// A binary Excel workbook with `text` as a shared string and `number` typed into a cell.
+pub fn xlsb(text: &str, number: f64) -> Vec<u8> {
+    let types = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="bin" ContentType="application/vnd.ms-excel.sheet.binary.macroEnabled.main"/></Types>"#;
+    let record = |kind: u8, data: &[u8]| [&[kind, data.len() as u8][..], data].concat();
+    let units: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut string = vec![0];
+    string.extend((units.len() as u32 / 2).to_le_bytes());
+    string.extend(units);
+    let cell = [&[0; 8][..], &number.to_le_bytes()].concat();
+    zip(&[
+        ("[Content_Types].xml", types.as_bytes()),
+        ("xl/workbook.bin", &[0x83, 0x01, 0, 0x84, 0x01, 0]),
+        ("xl/worksheets/sheet1.bin", &record(5, &cell)),
+        ("xl/sharedStrings.bin", &record(19, &string)),
+    ])
+}

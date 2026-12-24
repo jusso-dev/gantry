@@ -60,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Files embedded in documents were not all checked.** By default CDR removes them, but a policy can allow them, and removed malware was not reported.
   - Files placed in old Word, Excel, and PowerPoint files, or in RTF, as "packages" are now unpacked for the malware scan, markings, and DLP. So are PowerPoint's compressed objects. A document is held if an object in it cannot be read.
   - Workbooks and other files embedded in Word, Excel, PowerPoint, and OpenDocument files are now checked for markings, and so are parts that do not belong in such a file. A ZIP file could avoid the check by containing a file named `[Content_Types].xml`.
+- **Binary Excel workbooks (`.xlsb`) came out of CDR with every sheet missing.** They are now refused, with advice to save the file as `.xlsx`. Where a policy skips CDR, markings, text, and numbers in them are now checked.
 - **A PDF with a short heading in an unreadable font passed the marking check if the rest could be read.** It is now held if three or more different unreadable letters stand together. Bullets, ratings, and icons do not count.
 - An archive full of small, highly compressed files could keep the marking and DLP checks unpacking for a very long time. All archives inside one file now share a limit of 128 MB for markings and 64 MB for DLP, and a file that exceeds it is held.
 - YARA rules that count more than 50 matches of a string, or look for one late in a file, could miss.

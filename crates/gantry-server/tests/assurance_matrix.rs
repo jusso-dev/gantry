@@ -581,6 +581,11 @@ fn unreadable_samples() -> Vec<Sample> {
             [b"MZ".as_slice(), &[0; 600]].concat(),
         ),
         ("web page named as a PDF", "figures.pdf", page.clone()),
+        (
+            "binary Excel workbook",
+            "figures.xlsb",
+            embedded_samples::xlsb(HARMLESS, 1250.5),
+        ),
     ]
     .into_iter()
     .map(|(wrapping, name, bytes)| Sample {
