@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Files sent over a one-way link could be lost without the sender knowing.** The receiver refused names such as `report..final.txt` and files just under 32 MB, and used up the number of a bundle even if it then failed to store the file. The limit is now 31 MB, checked before sending.
 - Sending and receiving over one-way channels of the same name on one server shared a count, so bundles were refused as repeats.
 - A bundle whose marking the receiving side does not know was stored where nobody could see it. It is now refused with the reason, and can be ingested again.
+- **Pictures in older Office files (`.doc`, `.xls`, `.ppt`), in RTF, and attached to Outlook messages were not read for markings and sensitive data,** and nothing said so. They now are, if reading pictures is on. More of these files will be held.
 - A password-protected ZIP with a file named like `report..final.txt` could not be opened. When a ZIP is held although the password was right, the reason now says why, such as contents over 64 MB or a second password.
 - A connector whose sweep crashed did not run again until a restart.
 - **A one-time upload link was used up even if the upload failed,** or if the sender's connection ended during a long scan, and then the file was lost. The file is now taken in either way, and a failed upload can be tried again.

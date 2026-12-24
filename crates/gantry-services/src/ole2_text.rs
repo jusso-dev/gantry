@@ -6,7 +6,9 @@
 
 use std::io::{Cursor, Read};
 
-use crate::embedded::{ole10_native_file, powerpoint_objects};
+use crate::embedded::{ole10_native_file, powerpoint_objects, EmbeddedFile};
+use crate::office_pictures::{stored_pictures, workbook_pictures};
+use crate::picture_text;
 use crate::xls::workbook_text;
 
 const MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
@@ -18,6 +20,8 @@ const MAX_STREAMS: usize = 4096;
 /// Outlook's plain-text body, in both encodings, and its compressed RTF body.
 const PLAIN_BODY: &str = "__substg1.0_1000";
 const COMPRESSED_BODY: &str = "__substg1.0_1009";
+/// A file attached to an Outlook message.
+const ATTACHMENT: &str = "__substg1.0_3701";
 
 /// One stream: its path in the file, its bytes, and the text found in it. Or a file that was
 /// embedded in the document, unpacked from the stream that holds it.
@@ -65,7 +69,7 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
         remaining -= content.len() as u64;
         let path = path.to_string_lossy().into_owned();
         let name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
-        let files = if name.eq_ignore_ascii_case("\u{1}Ole10Native") {
+        let mut files = if name.eq_ignore_ascii_case("\u{1}Ole10Native") {
             // A copy of part of the stream, which is already counted.
             ole10_native_file(&content)?.into_iter().collect()
         } else if name.eq_ignore_ascii_case("PowerPoint Document") {
@@ -77,7 +81,30 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
         };
         let (mut text, mut unread) = (readable_runs(&content), None);
         // Excel 95 calls it `Book`.
-        if name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book") {
+        let is_workbook =
+            name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book");
+        let mut embedded = None;
+        if picture_text::is_enabled() {
+            // Copies of parts of the stream, which are already counted.
+            let pictures = if is_workbook {
+                workbook_pictures(&content)
+            } else {
+                stored_pictures(&content)
+            };
+            files.extend(
+                pictures
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, bytes)| EmbeddedFile {
+                        name: format!("picture {}", n + 1),
+                        bytes,
+                    }),
+            );
+            if name.starts_with(ATTACHMENT) && picture_text::is_picture(&content, "") {
+                embedded = Some(name.to_string());
+            }
+        }
+        if is_workbook {
             match workbook_text(&content) {
                 Ok(more) => text.push_str(&more),
                 Err(reason) => unread = Some(reason),
@@ -88,7 +115,7 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
             unread,
             path: path.clone(),
             bytes: content,
-            embedded: None,
+            embedded,
         });
         for file in files {
             streams.push(Ole2Stream {

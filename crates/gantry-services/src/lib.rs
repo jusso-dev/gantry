@@ -10,6 +10,7 @@ pub mod frankenstrings;
 pub mod icap_av;
 pub mod mde;
 pub mod metadefender_core;
+mod office_pictures;
 pub mod ole2_text;
 pub mod pdf_text;
 pub mod picture_text;

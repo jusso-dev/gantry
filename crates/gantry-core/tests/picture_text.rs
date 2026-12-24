@@ -212,6 +212,84 @@ fn markings_in_a_picture_in_a_word_document_are_found() {
     );
 }
 
+/// A legacy Office or Outlook file with one stream.
+fn legacy_file(stream: &str, content: &[u8]) -> Vec<u8> {
+    let mut file = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    if let Some(folder) = Path::new(stream).parent() {
+        file.create_storage_all(folder).unwrap();
+    }
+    let mut written = file.create_stream(stream).unwrap();
+    written.write_all(content).unwrap();
+    drop(written);
+    file.into_inner().into_inner()
+}
+
+/// `picture` as Office stores it, with the number for its type.
+fn stored(kind: u16, picture: &[u8]) -> Vec<u8> {
+    let mut out = [0u16.to_le_bytes(), kind.to_le_bytes()].concat();
+    out.extend((picture.len() as u32 + 17).to_le_bytes());
+    out.extend([0; 17]);
+    out.extend(picture);
+    out
+}
+
+fn rtf_with(picture: &[u8], kind: &str) -> Vec<u8> {
+    let digits: String = picture.iter().map(|b| format!("{b:02x}")).collect();
+    format!(r"{{\rtf1 See below. {{\pict\{kind}\picw909 {digits}}}}}").into_bytes()
+}
+
+#[test]
+fn pictures_in_older_office_files_are_read() {
+    const JPEG: u16 = 0xF01D;
+    const PNG: u16 = 0xF01E;
+    let mut workbook = vec![0x09, 0x08, 0, 0];
+    for part in stored(JPEG, SCAN).chunks(8224) {
+        workbook.extend([0xEB, 0]);
+        workbook.extend((part.len() as u16).to_le_bytes());
+        workbook.extend(part);
+    }
+    workbook.extend([0x0A, 0, 0, 0]);
+    let attachment = "/__attach_version1.0_#00000000/__substg1.0_37010102";
+    for (name, bytes, marking) in [
+        (
+            "a.ppt",
+            legacy_file("/Pictures", &stored(JPEG, SCAN)),
+            "PROTECTED",
+        ),
+        (
+            "a.doc",
+            legacy_file("/Data", &stored(PNG, SIDEWAYS)),
+            "SECRET",
+        ),
+        ("a.xls", legacy_file("/Workbook", &workbook), "PROTECTED"),
+        ("a.msg", legacy_file(attachment, SCAN), "PROTECTED"),
+        ("a.rtf", rtf_with(SCAN, "jpegblip"), "PROTECTED"),
+    ] {
+        let report = inspect(&bytes, name);
+        let found = report.highest_detected_marking.as_deref();
+        assert_eq!(found, Some(marking), "{name}: {report:?}");
+    }
+    let clean = legacy_file("/Pictures", &stored(PNG, UNMARKED));
+    let report = inspect(&clean, "a.ppt");
+    assert!(report.hold_reasons.is_empty(), "{report:?}");
+    let damaged = legacy_file("/Pictures", &stored(PNG, &SIDEWAYS[..SIDEWAYS.len() / 2]));
+    let report = inspect(&damaged, "a.ppt");
+    let is_held = |r: &String| r.contains("could not be read");
+    assert!(report.hold_reasons.iter().any(is_held), "{report:?}");
+
+    for (name, bytes) in [
+        ("a.ppt", legacy_file("/Pictures", &stored(PNG, CARD))),
+        ("a.msg", legacy_file(attachment, CARD)),
+        ("a.rtf", rtf_with(CARD, "pngblip")),
+    ] {
+        let report = scan_bytes_dlp(&bytes, "", name, &DlpPolicy::preset_strict());
+        let has_card = report.findings.iter().any(|f| f.rule_id == "DLP-CC-LUHN");
+        assert!(has_card, "{name}: {:?}", report.findings);
+        let (report, output) = redact_bytes_dlp(&bytes, "", name, &DlpPolicy::preset_redact());
+        assert!(report.blocked && output.is_none(), "{name}");
+    }
+}
+
 #[test]
 fn a_card_number_in_a_picture_is_found_and_never_released_as_redacted() {
     start();
