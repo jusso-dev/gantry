@@ -370,7 +370,12 @@ fn detect_csv_delimiter(text: &str, is_tsv: bool) -> u8 {
     // Rows can also end in a lone carriage return, as `parse_csv_records` allows.
     let first_line = text
         .split(['\n', '\r'])
-        .find(|l| !l.trim().is_empty())
+        // Cleaning removes control characters, so a row must count as blank with or without them. A
+        // row of tabs is not blank: it says what the separator is.
+        .find(|l| {
+            l.chars()
+                .any(|c| c == '\t' || !(c == ' ' || c.is_control()))
+        })
         .unwrap_or("");
     let mut in_quotes = false;
     let mut comma_count = 0usize;

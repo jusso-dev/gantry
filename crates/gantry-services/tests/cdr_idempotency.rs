@@ -699,10 +699,21 @@ fn ordinary_doctypes_are_kept_and_ones_that_define_entities_are_not() {
 
 #[test]
 fn a_blank_first_row_does_not_hide_the_separator() {
-    let csv = " \nname;value\n\"Smith; John\";42\n";
-    let policy = CdrPolicy::preset_strict();
-    let (report, _) = protect_bytes(csv.as_bytes(), "text/csv", "a.csv", &policy);
-    assert_ne!(report.outcome, CdrOutcome::Disallowed, "{report:?}");
+    let policy = CdrPolicy::preset_default();
+    let table = "name;value\n\"Smith; John\";42\n";
+    for blank in [" \n", "\u{c}\n", "\0 \n"] {
+        let csv = format!("{blank}{table}");
+        let (report, _) = protect_bytes(csv.as_bytes(), "text/csv", "a.csv", &policy);
+        assert_ne!(
+            report.outcome,
+            CdrOutcome::Disallowed,
+            "{blank:?} {report:?}"
+        );
+    }
+    // Found by fuzzing: a tab among characters that cleaning removes.
+    let (_, cleaned) = protect_bytes(b"\t\x0c\0\0\0", "text/csv", "a.csv", &policy);
+    let (again, _) = protect_bytes(&cleaned.unwrap(), "text/csv", "a.csv", &policy);
+    assert_eq!(again.outcome, CdrOutcome::Clean, "{again:?}");
 }
 
 #[test]
