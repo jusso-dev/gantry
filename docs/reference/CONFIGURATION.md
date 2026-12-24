@@ -193,7 +193,8 @@ Notes:
 
 - The account is created with the `administration` role and a full set of view/manage roles, `is_admin = true`, group `ADMINS`, email `admin@gantry.local`, and clearance set to the highest marking of the active classification preset.
 - The check is "no `admin` user exists", not "the database is empty". If the `admin` user is later deleted by another administrator, the next start creates it again with the current `GANTRY_ADMIN_PASSWORD` (or a generated one). Behaviour of the deleted-username tombstone table in this case is not specified in code.
-- Gantry does not delete `bootstrap-admin-password.txt`. Read it, sign in, change the password, then delete the file.
+- **A generated password has to be changed at the first sign-in,** and so does `gantry-admin`. One that you chose with `GANTRY_ADMIN_PASSWORD` does not, because scripts may sign in with it. Until it is changed, the account can do nothing else.
+- Gantry does not delete `bootstrap-admin-password.txt`. Delete it after the first sign-in.
 - Built-in CDR policies (`default`, `strict`, `permissive`), Gatekeeper profiles (`default`, `zero-trust`, `email-gateway`, `kiosk`) and directional transfer policies (`one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`) are inserted on every start if missing. Existing rows with the same name are not overwritten.
 - The classification preset is recorded on first start (see §2).
 - The agency signing key and (if enabled) the master key are generated on first start if not supplied (see §6).
@@ -345,6 +346,7 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 - The final value is the flag value OR the environment value.
 - Applies when creating a user and when changing a password through the user API. Rule (`validate_ism_passphrase`): at least 14 characters of any kind, or at least 10 characters with at least 3 of 4 classes (ASCII lower case, ASCII upper case, ASCII digit, symbol).
 - Does not apply to `GANTRY_ADMIN_PASSWORD` or the generated bootstrap password.
+- ISM-1595 also asks for passwords to be changed on first use. The console asks for that when you create a user, and API requests can with `must_change_password: true`. Change the one in `GANTRY_ADMIN_PASSWORD` yourself after the first sign-in; Gantry does not force that.
 - Example: `GANTRY_ISM_PASSWORD_POLICY=true`
 
 ### Headers always sent

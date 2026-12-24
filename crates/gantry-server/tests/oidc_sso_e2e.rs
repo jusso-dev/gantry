@@ -869,6 +869,7 @@ async fn an_open_page_does_not_keep_a_session_alive() {
             created_at: Utc::now() - chrono::Duration::minutes(minutes),
             expires_at: Utc::now() + chrono::Duration::hours(8),
             second_factor: false,
+            password_change_due: false,
         };
         engine.db().put_session(&session).unwrap();
         session.token

@@ -1588,6 +1588,13 @@ export const PAGES: DocPage[] = [
             },
             {
               cells: [
+                'Ask for a new password at first sign-in',
+                'Checked',
+                'The user has to choose a new password before anything else. Sent as `must_change_password`.',
+              ],
+            },
+            {
+              cells: [
                 'Create user',
                 'Disabled while saving',
                 'Calls `POST /api/v4/user/{username}/` with `create_only: true`. Success: toast `Created user {username}`, the dialog closes and the table reloads (audit `user.create`). Failure: toast with the server message or `Failed to create user`; the dialog stays open.',

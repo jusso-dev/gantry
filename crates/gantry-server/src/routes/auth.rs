@@ -11,7 +11,7 @@ use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{extract_session_cookie, AuthUser, CallerAuth, SESSION_COOKIE_NAME};
+use crate::auth::{extract_session_cookie, CallerAuth, SESSION_COOKIE_NAME};
 use crate::client_ip::ClientIp;
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
@@ -42,8 +42,9 @@ fn attach_no_store_headers(resp: &mut Response) {
 /// `GET /api/v4/user/whoami`
 pub async fn whoami(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<Value>> {
+    let user = caller.user;
     let classification_definition = build_classification_payload(&state);
     let system_config = build_system_config(&state);
 
@@ -60,6 +61,7 @@ pub async fn whoami(
         "system_config": system_config,
         "no_auth": state.no_auth,
         "session_idle_secs": state.session_idle_secs,
+        "password_change_due": caller.password_change_due,
     }))
 }
 
@@ -294,6 +296,7 @@ pub async fn login(
         "username": fresh_user.username,
         "privileges": privileges,
         "session_duration": state.session_duration_secs,
+        "password_change_due": session.password_change_due,
     }));
 
     let mut resp = body.into_response();

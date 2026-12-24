@@ -31,6 +31,7 @@ export function UsersPage() {
   const [username, setUsername] = useState('');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [mustChange, setMustChange] = useState(true);
   const [password, setPassword] = useState('');
   const [classification, setClassification] = useState<string>(defaultClassification);
   const [isAdmin, setIsAdmin] = useState(false);
@@ -42,6 +43,7 @@ export function UsersPage() {
     setUsername('');
     setName('');
     setEmail('');
+    setMustChange(true);
     setPassword('');
     setClassification(defaultClassification);
     setIsAdmin(false);
@@ -90,6 +92,7 @@ export function UsersPage() {
         is_active: true,
         roles: isAdmin ? [ADMIN_ROLE, ...BASE_USER_ROLES] : [...BASE_USER_ROLES],
         // Never overwrite an existing account from the create form; the server returns 409.
+        must_change_password: mustChange,
         create_only: true,
       });
       toast.success(`Created user ${username.trim()}`);
@@ -340,6 +343,15 @@ export function UsersPage() {
               className="accent-[var(--color-accent)] cursor-pointer"
             />
             <span>Grant Administrator privileges</span>
+          <label className="flex items-center gap-2 cursor-pointer text-[var(--color-ink-2)]">
+            <input
+              type="checkbox"
+              checked={mustChange}
+              onChange={(e) => setMustChange(e.target.checked)}
+              className="accent-[var(--color-accent)] cursor-pointer"
+            />
+            <span>Ask for a new password at first sign-in</span>
+          </label>
           </label>
         </div>
       </Modal>

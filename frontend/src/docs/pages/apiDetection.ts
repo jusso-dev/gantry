@@ -459,7 +459,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
               cells: [
                 'POST',
                 '`/api/v4/user/{username}`',
-                'Create a user (admin only) or update an existing user. With `create_only: true`, an existing name returns 409 instead of updating.',
+                'Create a user (admin only) or update an existing user. With `create_only: true`, an existing name returns 409 instead of updating. With `must_change_password: true`, the user has to choose a new password before anything else.',
                 'Self or admin',
               ],
             },

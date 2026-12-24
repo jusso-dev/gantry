@@ -125,6 +125,10 @@ pub struct SaveUserRequest {
     /// username already exists (the console's "Create user" form sets this).
     #[serde(default)]
     pub create_only: bool,
+    /// Whether the user must choose a new password at the next sign-in. For administrators, about
+    /// other people.
+    #[serde(default)]
+    pub must_change_password: Option<bool>,
 }
 
 /// `POST /api/v4/user/{username}`
@@ -237,6 +241,17 @@ pub async fn save_user(
                 state.clear_login_failures(&pw_rate_key);
             }
 
+            if caller.password_change_due && caller.user.username == uname {
+                let (given, new) = (existing_snapshot.password_hash.clone(), pw.to_string());
+                let is_same = tokio::task::spawn_blocking(move || verify_password(&new, &given));
+                if is_same.await.unwrap_or(false) {
+                    return Err(ApiError::BadRequest(
+                        "Choose a password that is different from the one you were given"
+                            .to_string(),
+                    ));
+                }
+            }
+
             let pw_owned = pw.to_string();
             let hashed = {
                 let _argon_permit = state.argon2_semaphore.try_acquire().map_err(|_| {
@@ -275,6 +290,7 @@ pub async fn save_user(
         let req_is_admin = if is_admin { req.is_admin } else { None };
         let req_is_active = if is_admin { req.is_active } else { None };
         let req_groups = if is_admin { req.groups } else { None };
+        let req_must_change = req.must_change_password;
         let markings = state.markings().clone();
 
         let mut password_changed = false;
@@ -379,6 +395,17 @@ pub async fn save_user(
             return Err(ApiError::NotFound(format!("User '{uname}' not found")));
         };
 
+        let is_own = caller.user.username == updated_user.username;
+        if is_own && password_changed {
+            state
+                .db()
+                .set_password_change_due(&updated_user.username, false)?;
+        } else if let (true, false, Some(must_change)) = (is_admin, is_own, req_must_change) {
+            state
+                .db()
+                .set_password_change_due(&updated_user.username, must_change)?;
+        }
+
         // A user changing their own password from the console keeps the browser session that
         // made the change; every other session and all API keys are still revoked.
         let keep_session = if caller.is_session_cookie
@@ -414,6 +441,7 @@ pub async fn save_user(
                 "current_session_kept": revoked_credentials && keep_session.is_some(),
                 "api_keys_revoked": revoked_credentials,
                 "shares_and_workflows_revoked": revoked_shares_and_workflows,
+                "must_change_password": state.db().is_password_change_due(&updated_user.username)?,
             }),
         );
         return ok(json!({ "success": true }));
@@ -490,6 +518,10 @@ pub async fn save_user(
 
     // Insert-only so a concurrent create of the same username cannot overwrite the account.
     state.db().create_user(&user)?;
+    let must_change = req.must_change_password.unwrap_or(false);
+    state
+        .db()
+        .set_password_change_due(&user.username, must_change)?;
     let _ = state.db().append_audit_log(
         &caller.user.username,
         "user.create",
@@ -500,6 +532,7 @@ pub async fn save_user(
             "is_active": user.is_active,
             "classification": user.classification,
             "sessions_revoked": false,
+            "must_change_password": must_change,
         }),
     );
     ok(json!({ "success": true }))

@@ -215,6 +215,15 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             .seed_default_admin(&bootstrap_pw, storage.markings.restricted())
             .context("failed to seed default admin account")?;
 
+        // Whoever can read the disk knows this password. One that was chosen for this server is kept,
+        // because scripts may sign in with it.
+        if seeded_admin && (was_generated || bootstrap_pw == "gantry-admin") {
+            storage
+                .db
+                .set_password_change_due("admin", true)
+                .context("failed to require a new administrator password")?;
+        }
+
         if seeded_admin {
             if was_generated {
                 let pw_file = cfg.data_dir.join("bootstrap-admin-password.txt");
@@ -242,6 +251,9 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     clearance = %storage.markings.restricted(),
                     "seeded administrator account from GANTRY_ADMIN_PASSWORD"
                 );
+                if cfg.ism_password_policy {
+                    warn!("the administrator password is in this server's settings; ISM-1595 asks for it to be changed after the first sign-in");
+                }
             }
         }
     }

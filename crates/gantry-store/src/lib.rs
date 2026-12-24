@@ -981,6 +981,7 @@ mod tests {
                 created_at: past - Duration::hours(1),
                 expires_at: past,
                 second_factor: false,
+                password_change_due: false,
             })
             .unwrap();
 
@@ -1449,6 +1450,7 @@ mod tests {
                 created_at: Utc::now() - Duration::minutes(minutes_ago),
                 expires_at: Utc::now() + Duration::hours(8),
                 second_factor: false,
+                password_change_due: false,
             };
             db.put_session(&session).unwrap();
             session.token

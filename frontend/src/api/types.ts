@@ -91,6 +91,8 @@ export interface WhoAmIResponse {
 }
 
 export interface SsoProviderSummary {
+  /** Nothing else works until the password has been changed. */
+  password_change_due?: boolean;
   id: string;
   name: string;
   kind: string;

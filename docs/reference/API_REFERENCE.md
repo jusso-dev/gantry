@@ -148,6 +148,7 @@ On a new datastore the server seeds a user called `admin` with the restricted cl
 
 - If `GANTRY_ADMIN_PASSWORD` is set, it is used. On a non-loopback bind the value `gantry-admin` is refused and the server will not start.
 - If it is unset and the bind is loopback (or `--no-auth` is on), a random password is generated and written once to `{data_dir}/bootstrap-admin-password.txt` (mode 0600).
+- A generated password has to be changed at the first sign-in. `POST /api/v4/auth/login` and `GET /api/v4/user/whoami` then have `password_change_due: true`, and every other request gets 403 `Choose a new password first, with POST /api/v4/user/{username}`.
 - If it is unset on a non-loopback bind without `--no-auth`, the server refuses to start.
 
 ### 2.8 Examples
@@ -766,6 +767,7 @@ The password hash is never serialised.
 | `groups` | string[] | No | `["USERS"]` | Administrator only |
 | `settings` | `UserSettings` | No | Defaults, with `classification` set to the user's clearance | Replaces the whole settings object. `ttl` is clamped. |
 | `create_only` | bool | No | `false` | When `true`, the request only creates: if the username already exists it fails with 409 `User '{u}' already exists` and nothing is changed. The console's Create user form sets it. |
+| `must_change_password` | bool | No | unchanged, or `false` for a new user | Administrators only, about other people. While it is `true`, the user can do nothing but choose a new password, in open sessions too. |
 
 On update, administrator-only fields sent by a non-administrator are silently ignored.
 

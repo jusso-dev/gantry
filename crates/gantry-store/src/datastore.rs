@@ -58,6 +58,9 @@ pub struct Session {
     pub expires_at: DateTime<Utc>,
     /// Whether a second factor was used to sign in, here or at the identity provider.
     pub second_factor: bool,
+    /// The password was chosen by somebody else, and must be changed before anything else is done.
+    /// Set when a session is read.
+    pub password_change_due: bool,
 }
 
 /// Parent-child file relationship edge within a submission.
@@ -1100,6 +1103,11 @@ pub struct Datastore {
 }
 
 type AuditListener = Box<dyn Fn(&AuditLogEntry) + Send + Sync>;
+
+/// People who use single sign-on have no password of their own to change.
+const PASSWORD_CHANGE_DUE: &str =
+    "(EXISTS (SELECT 1 FROM password_changes_due due WHERE due.username = account.username)
+      AND NOT EXISTS (SELECT 1 FROM oidc_identities sso WHERE sso.username = account.username))";
 
 impl Datastore {
     /// Open (or create) a file-backed SQLite database in WAL mode with `busy_timeout = 5000ms`
@@ -3610,6 +3618,10 @@ impl Datastore {
             "DELETE FROM user_mfa WHERE username = ?1",
             params![username],
         )?;
+        tx.execute(
+            "DELETE FROM password_changes_due WHERE username = ?1",
+            params![username],
+        )?;
         let transfer_prefix = format!("transfer:{username}:");
         let direct_prefix = format!("{username}:");
         tx.execute(
@@ -4167,9 +4179,32 @@ impl Datastore {
             created_at: now,
             expires_at: now + ChronoDuration::seconds(ttl_secs.max(1)),
             second_factor,
+            password_change_due: self.is_password_change_due(username)?,
         };
         self.put_session(&session)?;
         Ok(session)
+    }
+
+    /// Set or clear that `username` must choose a new password at the next sign-in, and before doing
+    /// anything else in the sessions that are open.
+    pub fn set_password_change_due(&self, username: &str, is_due: bool) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let change = if is_due {
+            "INSERT OR IGNORE INTO password_changes_due (username) VALUES (?1)"
+        } else {
+            "DELETE FROM password_changes_due WHERE username = ?1"
+        };
+        conn.execute(change, params![username])?;
+        Ok(())
+    }
+
+    pub fn is_password_change_due(&self, username: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(
+            &format!("SELECT {PASSWORD_CHANGE_DUE} FROM (SELECT ?1 AS username) account"),
+            params![username],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn put_session(&self, session: &Session) -> StoreResult<()> {
@@ -4200,15 +4235,28 @@ impl Datastore {
     pub fn get_session(&self, token: &str) -> StoreResult<Option<Session>> {
         let conn = self.conn()?;
         let token_hash = hash_api_key(token);
-        let row: Option<(String, String, String, String, bool)> = conn
+        let row: Option<(String, String, String, String, bool, bool)> = conn
             .query_row(
-                "SELECT token, username, created_at, expires_at, second_factor
-                 FROM sessions WHERE token = ?1",
+                &format!(
+                    "SELECT token, username, created_at, expires_at, second_factor, {PASSWORD_CHANGE_DUE}
+                     FROM sessions account WHERE token = ?1"
+                ),
                 params![&token_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((stored_tok, username, created_s, expires_s, second_factor)) = row else {
+        let Some((stored_tok, username, created_s, expires_s, second_factor, password_change_due)) =
+            row
+        else {
             return Ok(None);
         };
         let created_at = parse_dt(&created_s)?;
@@ -4226,6 +4274,7 @@ impl Datastore {
             created_at,
             expires_at,
             second_factor,
+            password_change_due,
         }))
     }
 
@@ -8937,6 +8986,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     second_factor INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
+
+CREATE TABLE IF NOT EXISTS password_changes_due (
+    username TEXT PRIMARY KEY
+);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
 CREATE TABLE IF NOT EXISTS ontologies (

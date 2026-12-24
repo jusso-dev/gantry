@@ -310,3 +310,102 @@ async fn deleting_a_submission_or_dismissing_an_alert_leaves_a_trace() {
     assert!(deleted.detail["max_score"].as_i64().unwrap() >= 1000);
     assert_eq!(deleted.detail["sha256"].as_array().unwrap().len(), 1);
 }
+
+/// A password that somebody else chose opens nothing but the way to replace it.
+#[tokio::test]
+async fn a_password_from_somebody_else_must_be_replaced_first() {
+    let server = Server::new();
+    let boss = server.person("boss", true);
+    let account = "/api/v4/user/sam@example.test";
+    let new_user =
+        json!({ "password": "from-the-boss", "is_admin": true, "must_change_password": true });
+    let (status, reply) = server.call(&boss, "post", account, &new_user).await;
+    assert_eq!(status, 200, "{reply}");
+
+    let sign_in = async |password: &str| {
+        let body = json!({ "user": "sam@example.test", "password": password });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v4/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = server.app.clone().oneshot(request).await.unwrap();
+        let cookie = response.headers().get(header::SET_COOKIE).cloned();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let cookie = cookie.map(|c| c.to_str().unwrap().split(';').next().unwrap().to_string());
+        (cookie, body["api_response"]["password_change_due"].clone())
+    };
+    let (cookie, is_due) = sign_in("from-the-boss").await;
+    assert_eq!(is_due, true);
+    let sam = cookie.unwrap();
+    for (path, method) in routes() {
+        let is_open = path == "/api/v4/user/whoami" && method == "get"
+            || path.starts_with("/api/v4/public/")
+            || path.starts_with("/api/v4/auth/")
+            || !path.starts_with("/api/v4/")
+            || path.ends_with("openapi.json");
+        if !is_open {
+            let (status, reply) = server
+                .call(&sam, method, &path.replace(['{', '}'], ""), &json!({}))
+                .await;
+            assert_eq!(status, 403, "{method} {path}: {reply}");
+            assert!(reply.contains("new password"), "{method} {path}: {reply}");
+        }
+    }
+    for (method, path) in [
+        ("post", "/api/v4/auth/apikey"),
+        ("post", "/api/v4/auth/mfa/enroll"),
+    ] {
+        let (status, _) = server
+            .call(&sam, method, path, &json!({ "name": "x" }))
+            .await;
+        assert_eq!(status, 403, "{path}");
+    }
+    let (_, me) = server
+        .call(&sam, "get", "/api/v4/user/whoami", &Value::Null)
+        .await;
+    assert!(me.contains("\"password_change_due\":true"), "{me}");
+
+    let change = |new: &str| json!({ "current_password": "from-the-boss", "password": new });
+    let (status, reply) = server
+        .call(&sam, "post", account, &change("from-the-boss"))
+        .await;
+    assert_eq!(status, 400, "{reply}");
+    let encoded = account.replace('@', "%40");
+    let (status, reply) = server
+        .call(&sam, "post", &encoded, &change("chosen-by-sam"))
+        .await;
+    assert_eq!(status, 200, "{reply}");
+    // The same session goes on, and the next one starts as usual.
+    let (status, _) = server
+        .call(&sam, "get", "/api/v4/user/list", &Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    let (cookie, is_due) = sign_in("chosen-by-sam").await;
+    assert!(cookie.is_some());
+    assert_eq!(is_due, false);
+
+    // An administrator can ask for it later, which counts at once.
+    let (status, _) = server
+        .call(
+            &boss,
+            "post",
+            account,
+            &json!({ "must_change_password": true }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, _) = server
+        .call(&sam, "get", "/api/v4/user/list", &Value::Null)
+        .await;
+    assert_eq!(status, 403);
+    // Nobody can lift it from themselves.
+    let lift = json!({ "must_change_password": false });
+    server.call(&sam, "post", account, &lift).await;
+    let (status, _) = server
+        .call(&sam, "get", "/api/v4/user/list", &Value::Null)
+        .await;
+    assert_eq!(status, 403);
+}
