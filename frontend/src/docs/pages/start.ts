@@ -380,7 +380,7 @@ export const PAGES: DocPage[] = [
           'Every document, image, archive and binary parser is written in memory-safe Rust and no uploaded file is ever executed. With the sandbox on (`GANTRY_CDR_SANDBOX=true`, the default), CDR (`--cdr-worker`) and the five untrusted parsers `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `ProactiveDlp` and `VulnSbom` (`--parser-worker`) run in short-lived child processes:',
         ],
         bullets: [
-          'Cleared environment: workers receive only `PATH`, temporary-directory variables and `RUST_LOG` (plus `GANTRY_VULN_DB_PATH` for `VulnSbom`). No server secrets, API keys or tokens are inherited.',
+          'Cleared environment: workers receive only `PATH`, temporary-directory variables and `RUST_LOG`. No server secrets, API keys or tokens are inherited.',
           'Resource limits (`setrlimit`): `RLIMIT_CORE=0`, a bounded `RLIMIT_CPU`, `RLIMIT_NOFILE=64` and, on Linux, `RLIMIT_AS` of 512 MiB. At most 8 CDR workers run at once; if none frees up in time the file fails closed with `SYS-SANDBOX-BUSY`.',
           'Linux seccomp-bpf (`x86_64` and `aarch64`): `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1` and a filter that kills the process (`SIGSYS`) on file open, socket creation, process spawning or executable memory (`PROT_EXEC`). Other platforms get the resource limits only.',
           'Fail-closed outputs and safe downloads: corrupt, polyglot or unsupported files are `Disallowed` or `Unsupported`, never passed through as clean. Raw downloads are served as `application/octet-stream`; malware exports use a ZIP with password `infected` or CaRT v1.',

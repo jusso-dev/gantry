@@ -458,9 +458,7 @@ Environment of child processes:
 | Worker | Variables passed from the server | Everything else |
 | :--- | :--- | :--- |
 | CDR worker | `PATH`, `TMPDIR`, `TEMP`, `TMP`, `RUST_LOG` | Cleared |
-| Parser worker | `PATH`, `RUST_LOG`; plus `GANTRY_VULN_DB_PATH` for `VulnSbom` | Cleared |
-
-Because the parser worker environment is cleared, **`GANTRY_OSV_BUNDLE_PATH` is not visible to the `VulnSbom` service when the sandbox is on** (see §14).
+| Parser worker | `PATH`, `RUST_LOG` | Cleared |
 
 Example: `GANTRY_CDR_SANDBOX=false` (development only)
 
@@ -740,21 +738,21 @@ Source: `crates/gantry-services/src/sbom_vuln.rs`, `crates/gantry-services/src/c
 | Environment variable | Type / values | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `GANTRY_OSV_BUNDLE_PATH` | Path to an OSV JSON file (object or array) | Unset | Offline vulnerability advisories. |
-| `GANTRY_OSV_ONLINE` | `true` (case-insensitive) only | Unset (`false`) | Allow online lookups to `https://api.osv.dev/v1/querybatch`. |
-| `GANTRY_VULN_DB_PATH` | Path | Unset | Passed into the `VulnSbom` parser worker. No code reads it. No effect. |
+| `GANTRY_OSV_ONLINE` | `true` (case-insensitive) only | Unset (`false`) | Allow online lookups at `https://api.osv.dev` (`/v1/querybatch` and `/v1/vulns/<id>`). |
 | `GANTRY_DANGERZONE_CMD` | Path or command name | Unset | Dangerzone pixel-CDR hook. See note: no effect in the running server. |
 
 ### `GANTRY_OSV_BUNDLE_PATH`
 
 - Files over 32 MiB are ignored with a warning. The parsed bundle is cached by path, modification time and size.
+- If it cannot be read, the result of `VulnSbom` says so.
 - Used by the Gatekeeper SBOM stage, Gatekeeper API routes, and the MCP server, all in the server process.
-- **With `--cdr-sandbox` on (the default), the `VulnSbom` triage service runs in a parser worker whose environment is cleared, so this variable is not visible there and the bundle is not used by that service.** With the sandbox off, the service loads it in-process.
+- Also used by the `VulnSbom` service. With the sandbox on, the worker lists the components and the server looks them up, so the worker needs no access to the file.
 - Example: `GANTRY_OSV_BUNDLE_PATH=/data/osv-bundle.json`
 
 ### `GANTRY_OSV_ONLINE`
 
 - Only the exact value `true` (any case) enables it. `1` or `yes` do not.
-- Up to 100 components per lookup, ecosystems `cargo`, `npm`, `pypi`, `golang`, `maven`, `composer`. Skipped for restricted classifications. Runs in the server process, outside the sandbox.
+- Up to 100 components per lookup, and up to 200 advisories. Everything but Windows programs is asked about. Skipped for restricted classifications. Runs in the server process, outside the sandbox.
 - Do not set in air-gapped deployments.
 
 ### `GANTRY_DANGERZONE_CMD`
@@ -1212,7 +1210,6 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `GANTRY_SPLUNK_HEC_URL`, `_TOKEN`, `_INDEX`, `_SOURCETYPE` | 15 |
 | `GANTRY_SYSLOG_ADDR`, `GANTRY_SYSLOG_CA_PEM`, `GANTRY_SYSLOG_TLS_SERVER_NAME` | 15 |
 | `GANTRY_VT_API_KEY`, `GANTRY_VT_APIKEY`, `GANTRY_VT_URL` | 13 |
-| `GANTRY_VULN_DB_PATH` | 14 |
 | `GANTRY_WEBHOOK_URL`, `GANTRY_WEBHOOK_SECRET` | 15 |
 | `GANTRY_OIDC_*`, `GANTRY_MFT_*`, `GANTRY_MDE_*` (named secrets) | 16 |
 | `RUST_LOG`, `HOSTNAME`, `PATH`, `TMPDIR`/`TEMP`/`TMP` | 17 |

@@ -255,7 +255,7 @@ GANTRY_MASTER_KEY_FILE=/run/secrets/gantry_master_key`,
           'Off: parsing runs inside the server process (`sandbox_mode="disabled (in-process)"`). Use `GANTRY_CDR_SANDBOX=false`, for development only.',
           'The setting also covers CDR in the ICAP server, the SMTP gateway, Gatekeeper evaluation, the `/api/v4/file/disarm` routes and MCP tools.',
           'Up to 8 CDR workers run at once. If none frees up within `min(timeout, 10)` seconds, the file fails closed with item `SYS-SANDBOX-BUSY`.',
-          'CDR workers receive only `PATH`, `TMPDIR`, `TEMP`, `TMP` and `RUST_LOG`. Parser workers receive only `PATH` and `RUST_LOG`, plus `GANTRY_VULN_DB_PATH` for `VulnSbom`. Everything else is cleared.',
+          'CDR workers receive only `PATH`, `TMPDIR`, `TEMP`, `TMP` and `RUST_LOG`. Parser workers receive only `PATH` and `RUST_LOG`. Everything else is cleared.',
         ],
         callout: {
           tone: 'warn',
@@ -792,7 +792,6 @@ GANTRY_NOTIFY_SMTP_FROM=gantry@agency.gov.au`,
         table: t(ENV_HEADERS, [
           ['`GANTRY_OSV_BUNDLE_PATH`', 'Path to an OSV JSON file (object or array)', 'Unset', 'Offline vulnerability advisories.'],
           ['`GANTRY_OSV_ONLINE`', '`true` (case-insensitive) only', 'Unset (`false`)', 'Allow online lookups to `https://api.osv.dev/v1/querybatch`.'],
-          ['`GANTRY_VULN_DB_PATH`', 'Path', 'Unset', 'Passed into the `VulnSbom` parser worker. No code reads it. No effect.'],
           ['`GANTRY_DANGERZONE_CMD`', 'Path or command name', 'Unset', 'Dangerzone pixel-CDR hook. No effect in the running server (see below).'],
         ]),
         bullets: [

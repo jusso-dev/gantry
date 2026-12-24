@@ -10,6 +10,7 @@ pub mod external_intel;
 pub mod extract;
 pub mod frankenstrings;
 pub mod icap_av;
+mod lockfiles;
 pub mod mde;
 pub mod metadefender_core;
 pub mod net_guard;
@@ -26,6 +27,7 @@ pub mod script_doc;
 pub mod sdk;
 pub mod threat_feeds;
 pub mod tip;
+mod versions;
 pub mod visible_text;
 mod xls;
 mod xlsb;
@@ -85,8 +87,8 @@ pub use ole2_text::{read_ole2, wide_runs, Ole2Stream};
 pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
 pub use safelist_badlist::SafelistBadlistService;
 pub use sbom_vuln::{
-    assess_bytes_sbom_vuln, build_cyclonedx_sbom, compare_versions, extract_components,
-    query_osv_online, CveSeverity, OfflineVulnDb, SbomComponent, SbomVulnReport, VulnAdvisory,
+    add_configured_advisories, assess_bytes_sbom_vuln, build_cyclonedx_sbom, compare_versions,
+    extract_components, CveSeverity, OfflineVulnDb, SbomComponent, SbomVulnReport, VulnAdvisory,
     VulnFinding, VulnSbomService,
 };
 pub use script_doc::ScriptDocAnalyzerService;

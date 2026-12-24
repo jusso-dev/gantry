@@ -18,10 +18,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::external_intel::is_tlp_red;
+use crate::lockfiles::Lockfile;
 use crate::sdk::{
     heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
     ServiceOutput, ServiceRequest,
 };
+use crate::versions;
 
 const SERVICE_NAME: &str = "VulnSbom";
 const SERVICE_VERSION: &str = "0.1.0";
@@ -57,7 +59,10 @@ const MAX_OSV_HTTP_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum components queried per OSV.dev online batch call.
 const MAX_OSV_ONLINE_BATCH: usize = 100;
 
-const OSV_QUERYBATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
+const OSV_URL: &str = "https://api.osv.dev";
+/// How many advisories are asked about for one file, and how many at the same time.
+const MAX_OSV_DETAILS: usize = 200;
+const MAX_OSV_REQUESTS: usize = 10;
 
 // ============================================================================
 // 1. Public Data Models
@@ -213,6 +218,8 @@ pub fn build_purl(ecosystem: &str, name: &str, version: &str) -> String {
         "golang" => "golang",
         "maven" => "maven",
         "composer" => "composer",
+        "nuget" => "nuget",
+        "rubygems" => "gem",
         "pe-binary" | "generic" => "generic",
         _ => "generic",
     };
@@ -290,6 +297,7 @@ enum ManifestKind {
     PomProperties,
     ManifestMf,
     ComposerLock,
+    Other(Lockfile),
 }
 
 fn normalize_path_basename(path: &str) -> String {
@@ -316,7 +324,9 @@ fn classify_manifest_path(path: &str) -> Option<ManifestKind> {
         "manifest.mf" => Some(ManifestKind::ManifestMf),
         "composer.lock" => Some(ManifestKind::ComposerLock),
         _ => {
-            if (base.starts_with("requirements-") || base.ends_with("-requirements.txt"))
+            if let Some(file) = Lockfile::from_path(&lower) {
+                Some(ManifestKind::Other(file))
+            } else if (base.starts_with("requirements-") || base.ends_with("-requirements.txt"))
                 && base.ends_with(".txt")
             {
                 Some(ManifestKind::RequirementsTxt)
@@ -359,6 +369,13 @@ fn parse_manifest(
         ManifestKind::ComposerLock => {
             parse_composer_lock(&text, source_path, limit.saturating_add(1))
         }
+        ManifestKind::Other(file) => file
+            .packages(&text, limit.saturating_add(1))
+            .into_iter()
+            .map(|(ecosystem, name, version)| {
+                make_component(ecosystem, name, version, source_path, None)
+            })
+            .collect(),
     };
     if parsed.len() > limit {
         *truncated = true;
@@ -1967,7 +1984,7 @@ struct CachedEnvBundle {
     path: String,
     modified: Option<SystemTime>,
     len: u64,
-    db: Option<OfflineVulnDb>,
+    db: Result<OfflineVulnDb, String>,
 }
 
 /// Offline vulnerability advisory database with built-in high-impact CVEs and OSV JSON bundle support.
@@ -2008,7 +2025,9 @@ fn adv(
 }
 
 fn normalize_osv_ecosystem(eco: &str) -> String {
-    match eco.trim().to_ascii_lowercase().as_str() {
+    let eco = eco.trim().to_ascii_lowercase();
+    // `Maven:https://repo.example.com` names a repository.
+    match eco.split(':').next().unwrap_or_default() {
         "crates.io" | "cargo" => "cargo".to_string(),
         "npm" => "npm".to_string(),
         "pypi" => "pypi".to_string(),
@@ -2017,7 +2036,7 @@ fn normalize_osv_ecosystem(eco: &str) -> String {
         "packagist" | "composer" => "composer".to_string(),
         "pe-binary" => "pe-binary".to_string(),
         "" => "generic".to_string(),
-        other => other.to_string(),
+        _ => eco,
     }
 }
 
@@ -2025,52 +2044,99 @@ fn normalize_package_name(ecosystem: &str, name: &str) -> String {
     let lower = name.trim().to_ascii_lowercase();
     match ecosystem {
         "maven" => lower.replace(':', "/"),
-        "pypi" => lower.replace('_', "-"),
+        // PEP 503: runs of these characters are all the same.
+        "pypi" => lower
+            .split(['-', '_', '.'])
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-"),
         _ => lower,
     }
 }
 
+/// The severity in an OSV record, or in one of its `affected` entries.
 fn parse_osv_severity(obj: &serde_json::Map<String, Value>) -> (CveSeverity, Option<f32>) {
-    if let Some(sev_str) = obj
-        .get("database_specific")
-        .and_then(|v| v.get("severity"))
-        .and_then(Value::as_str)
-    {
-        let sev = CveSeverity::from_label(sev_str);
-        if sev != CveSeverity::Unknown {
-            return (sev, None);
-        }
+    let label = |key: &str| {
+        let label = obj.get(key)?.get("severity")?.as_str()?;
+        Some(CveSeverity::from_label(label)).filter(|s| *s != CveSeverity::Unknown)
+    };
+    if let Some(severity) = label("database_specific").or_else(|| label("ecosystem_specific")) {
+        return (severity, None);
     }
-    if let Some(sev_str) = obj
-        .get("ecosystem_specific")
-        .and_then(|v| v.get("severity"))
-        .and_then(Value::as_str)
-    {
-        let sev = CveSeverity::from_label(sev_str);
-        if sev != CveSeverity::Unknown {
-            return (sev, None);
+    let entries = obj.get("severity").and_then(Value::as_array);
+    for entry in entries.into_iter().flatten() {
+        let Some(score) = entry.get("score") else {
+            continue;
+        };
+        let number = match score {
+            Value::Number(number) => number.as_f64().map(|n| n as f32),
+            Value::String(text) => text.trim().parse().ok().or_else(|| cvss_score(text)),
+            _ => None,
+        };
+        if let Some(number) = number {
+            return (CveSeverity::from_cvss(number), Some(number));
         }
-    }
-    if let Some(sev_arr) = obj.get("severity").and_then(Value::as_array) {
-        for entry in sev_arr {
-            if let Some(score_val) = entry.get("score") {
-                if let Some(num) = score_val.as_f64() {
-                    let s = num as f32;
-                    return (CveSeverity::from_cvss(s), Some(s));
-                }
-                if let Some(s) = score_val.as_str() {
-                    if let Ok(num) = s.trim().parse::<f32>() {
-                        return (CveSeverity::from_cvss(num), Some(num));
-                    }
-                    let label_sev = CveSeverity::from_label(s);
-                    if label_sev != CveSeverity::Unknown {
-                        return (label_sev, None);
-                    }
-                }
-            }
+        let severity = CveSeverity::from_label(score.as_str().unwrap_or_default());
+        if severity != CveSeverity::Unknown {
+            return (severity, None);
         }
     }
     (CveSeverity::Unknown, None)
+}
+
+/// The base score of a CVSS 2 or 3 vector, such as `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H`.
+/// Version 4 needs a table that is not here.
+fn cvss_score(vector: &str) -> Option<f32> {
+    let vector = vector.trim();
+    let metrics: HashMap<&str, &str> = vector
+        .split('/')
+        .filter_map(|metric| metric.split_once(':'))
+        .collect();
+    let value = |metric: &str, weights: &[(&str, f64)]| {
+        let value = metrics.get(metric)?;
+        let weight = weights.iter().find(|(name, _)| name == value)?;
+        Some(weight.1)
+    };
+    let score = if metrics.get("CVSS").is_some_and(|v| v.starts_with("3.")) {
+        let is_changed = value("S", &[("U", 0.0), ("C", 1.0)])? > 0.0;
+        let privileges = if is_changed {
+            [("N", 0.85), ("L", 0.68), ("H", 0.5)]
+        } else {
+            [("N", 0.85), ("L", 0.62), ("H", 0.27)]
+        };
+        let exploitability = 8.22
+            * value("AV", &[("N", 0.85), ("A", 0.62), ("L", 0.55), ("P", 0.2)])?
+            * value("AC", &[("L", 0.77), ("H", 0.44)])?
+            * value("PR", &privileges)?
+            * value("UI", &[("N", 0.85), ("R", 0.62)])?;
+        let harm = |metric| value(metric, &[("H", 0.56), ("L", 0.22), ("N", 0.0)]);
+        let base = 1.0 - (1.0 - harm("C")?) * (1.0 - harm("I")?) * (1.0 - harm("A")?);
+        let impact = if is_changed {
+            7.52 * (base - 0.029) - 3.25 * (base - 0.02).powi(15)
+        } else {
+            6.42 * base
+        };
+        if impact <= 0.0 {
+            return Some(0.0);
+        }
+        let scope = if is_changed { 1.08 } else { 1.0 };
+        // Rounded up to one decimal place, in the way that version 3.1 defines.
+        let score = (scope * (impact + exploitability)).min(10.0);
+        let hundred_thousandths = (score * 100_000.0).round() as i64;
+        (hundred_thousandths as f64 / 10_000.0).ceil() / 10.0
+    } else if metrics.contains_key("Au") {
+        let harm = |metric| value(metric, &[("N", 0.0), ("P", 0.275), ("C", 0.66)]);
+        let impact = 10.41 * (1.0 - (1.0 - harm("C")?) * (1.0 - harm("I")?) * (1.0 - harm("A")?));
+        let exploitability = 20.0
+            * value("AV", &[("L", 0.395), ("A", 0.646), ("N", 1.0)])?
+            * value("AC", &[("H", 0.35), ("M", 0.61), ("L", 0.71)])?
+            * value("Au", &[("M", 0.45), ("S", 0.56), ("N", 0.704)])?;
+        let factor = if impact == 0.0 { 0.0 } else { 1.176 };
+        (((0.6 * impact + 0.4 * exploitability - 1.5) * factor) * 10.0).round() / 10.0
+    } else {
+        return None;
+    };
+    Some(score as f32)
 }
 
 fn parse_osv_object(val: &Value) -> Vec<VulnAdvisory> {
@@ -2118,6 +2184,11 @@ fn parse_osv_object(val: &Value) -> Vec<VulnAdvisory> {
     for aff in affected {
         let Some(pkg) = aff.get("package").and_then(Value::as_object) else {
             continue;
+        };
+        // The severity can also be given for each package.
+        let (severity, cvss) = match aff.as_object().map(parse_osv_severity) {
+            Some(own) if severity == CveSeverity::Unknown => own,
+            _ => (severity, cvss),
         };
         let raw_eco = pkg.get("ecosystem").and_then(Value::as_str).unwrap_or("");
         let ecosystem = normalize_osv_ecosystem(raw_eco);
@@ -2583,53 +2654,55 @@ impl OfflineVulnDb {
     /// Cached across calls by `(path, mtime, size)` so repeated file assessments do not re-read
     /// or re-parse a multi-megabyte JSON bundle from disk.
     pub fn load_from_env_bundle() -> Option<Self> {
+        Self::try_load_from_env_bundle().unwrap_or_else(|problem| {
+            tracing::warn!(%problem, "no advisories are used from GANTRY_OSV_BUNDLE_PATH");
+            None
+        })
+    }
+
+    /// Like `load_from_env_bundle`, and says what is wrong if the file cannot be used.
+    fn try_load_from_env_bundle() -> Result<Option<Self>, String> {
         static CACHE: OnceLock<RwLock<Option<CachedEnvBundle>>> = OnceLock::new();
 
-        let path = std::env::var("GANTRY_OSV_BUNDLE_PATH").ok()?;
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return None;
+        let path = std::env::var("GANTRY_OSV_BUNDLE_PATH").unwrap_or_default();
+        let path = path.trim();
+        if path.is_empty() {
+            return Ok(None);
         }
-        let meta = std::fs::metadata(trimmed).ok()?;
-        let len = meta.len();
-        let modified = meta.modified().ok();
-        if len > MAX_OSV_BUNDLE_BYTES {
-            tracing::warn!(
-                path = trimmed,
-                size = len,
-                limit = MAX_OSV_BUNDLE_BYTES,
-                "GANTRY_OSV_BUNDLE_PATH exceeds maximum allowed bundle size"
-            );
-            return None;
-        }
+        let unreadable = |e: std::io::Error| format!("it cannot be read: {e}");
+        let meta = std::fs::metadata(path).map_err(unreadable)?;
+        let (len, modified) = (meta.len(), meta.modified().ok());
 
         let lock = CACHE.get_or_init(|| RwLock::new(None));
         {
             let guard = lock.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref cached) = *guard {
-                if cached.path == trimmed && cached.len == len && cached.modified == modified {
-                    return cached.db.clone();
+            if let Some(cached) = guard.as_ref() {
+                if cached.path == path && cached.len == len && cached.modified == modified {
+                    return cached.db.clone().map(Some);
                 }
             }
         }
 
-        let content = std::fs::read_to_string(trimmed).ok()?;
-        let loaded = match Self::load_osv_json_str(&content) {
-            Ok(advisories) => Some(Self::new(advisories)),
-            Err(err) => {
-                tracing::warn!(path = trimmed, error = %err, "Failed to parse GANTRY_OSV_BUNDLE_PATH");
-                None
+        let load = || {
+            if len > MAX_OSV_BUNDLE_BYTES {
+                return Err(format!(
+                    "it has {len} bytes, and at most {MAX_OSV_BUNDLE_BYTES} are possible"
+                ));
             }
+            let content = std::fs::read_to_string(path).map_err(unreadable)?;
+            Self::load_osv_json_str(&content)
+                .map(Self::new)
+                .map_err(|e| format!("it is not valid: {e}"))
         };
-
+        let db = load();
         let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
         *guard = Some(CachedEnvBundle {
-            path: trimmed.to_string(),
+            path: path.to_string(),
             modified,
             len,
-            db: loaded.clone(),
+            db: db.clone(),
         });
-        loaded
+        db.map(Some)
     }
 
     fn eval_advisory(
@@ -2642,25 +2715,28 @@ impl OfflineVulnDb {
         if findings.len() >= MAX_VULN_FINDINGS {
             return;
         }
+        let compare = |other: &str| versions::compare(&advisory.ecosystem, ver, other);
         let version_matches = if !advisory.exact_versions.is_empty() {
-            advisory.exact_versions.iter().any(|ev| {
-                ev.eq_ignore_ascii_case(ver) || compare_versions(ver, ev) == Ordering::Equal
-            })
+            advisory
+                .exact_versions
+                .iter()
+                .any(|ev| ev.eq_ignore_ascii_case(ver) || compare(ev) == Ordering::Equal)
         } else if advisory.affected_lt.is_some() || advisory.affected_gte.is_some() {
             let gte_ok = advisory
                 .affected_gte
                 .as_deref()
-                .map(|lo| compare_versions(ver, lo) != Ordering::Less)
+                // "0" stands for every version, even one that comes before 0.
+                .map(|lo| lo == "0" || compare(lo) != Ordering::Less)
                 .unwrap_or(true);
             let lt_ok = advisory
                 .affected_lt
                 .as_deref()
-                .map(|hi| compare_versions(ver, hi) == Ordering::Less)
+                .map(|hi| compare(hi) == Ordering::Less)
                 .unwrap_or(true);
             let lte_ok = advisory
                 .affected_lte
                 .as_deref()
-                .is_none_or(|hi| compare_versions(ver, hi) != Ordering::Greater);
+                .is_none_or(|hi| compare(hi) != Ordering::Greater);
             gte_ok && lt_ok && lte_ok
         } else {
             false
@@ -2816,144 +2892,159 @@ pub fn assess_bytes_sbom_vuln(
     }
 }
 
-/// Optional online OSV.dev batch lookup.
-/// ONLY executes when `GANTRY_OSV_ONLINE=true` AND `!is_tlp_red(classification)`.
-pub async fn query_osv_online(
-    components: &[SbomComponent],
-    classification: &str,
-) -> Vec<VulnFinding> {
-    let enabled = std::env::var("GANTRY_OSV_ONLINE")
-        .map(|v| v.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if !enabled {
-        return Vec::new();
-    }
-    if is_tlp_red(classification) {
-        tracing::info!(
-            classification = classification,
-            "Skipping online OSV.dev lookup due to TLP:RED / TLP:AMBER+STRICT guardrail"
-        );
-        return Vec::new();
+/// Look the components of a report up in the advisories that this server is set up to use: the file
+/// at `GANTRY_OSV_BUNDLE_PATH`, and OSV.dev if `GANTRY_OSV_ONLINE` allows it and the marking does.
+/// The sandboxed worker that found the components can reach neither.
+pub async fn add_configured_advisories(report: &mut SbomVulnReport, classification: &str) {
+    match tokio::task::spawn_blocking(OfflineVulnDb::try_load_from_env_bundle).await {
+        Ok(Ok(None)) => {}
+        Ok(Ok(Some(db))) => {
+            let found = db.match_components(&report.components);
+            VulnSbomService::merge_online_findings(report, found);
+        }
+        Ok(Err(problem)) => report.warnings.push(format!(
+            "The advisories at GANTRY_OSV_BUNDLE_PATH were not used: {problem}"
+        )),
+        Err(error) => report.warnings.push(error.to_string()),
     }
 
-    let queryable: Vec<&SbomComponent> = components
+    let is_allowed =
+        std::env::var("GANTRY_OSV_ONLINE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    if is_allowed {
+        add_online_advisories(OSV_URL, report, classification).await;
+    }
+}
+
+async fn add_online_advisories(url: &str, report: &mut SbomVulnReport, classification: &str) {
+    if is_tlp_red(classification) {
+        tracing::info!(
+            classification,
+            "Skipping online OSV.dev lookup due to TLP:RED / TLP:AMBER+STRICT guardrail"
+        );
+        return;
+    }
+    match query_osv(url, &report.components).await {
+        Ok(found) => VulnSbomService::merge_online_findings(report, found),
+        Err(error) => {
+            tracing::warn!(%error, "OSV.dev could not be asked");
+            report
+                .warnings
+                .push(format!("OSV.dev could not be asked: {error}"));
+        }
+    }
+}
+
+/// Ask OSV.dev which advisories there are for these components, and then what they say.
+async fn query_osv(
+    base_url: &str,
+    components: &[SbomComponent],
+) -> anyhow::Result<Vec<VulnFinding>> {
+    let asked: Vec<&SbomComponent> = components
         .iter()
         .filter(|c| {
-            !c.version.trim().is_empty()
-                && !c.version.eq_ignore_ascii_case("unknown")
-                && matches!(
-                    c.ecosystem.as_str(),
-                    "cargo" | "npm" | "pypi" | "golang" | "maven" | "composer"
-                )
+            let is_known = !c.version.trim().is_empty() && c.version != "unknown";
+            is_known && c.ecosystem != "pe-binary" && c.ecosystem != "generic"
         })
         .take(MAX_OSV_ONLINE_BATCH)
         .collect();
-
-    if queryable.is_empty() {
-        return Vec::new();
+    if asked.is_empty() {
+        return Ok(Vec::new());
     }
-
-    let client = match reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(error = %err, "Failed to build HTTP client for OSV.dev");
-            return Vec::new();
-        }
-    };
+        .build()?;
 
-    let queries: Vec<Value> = queryable
+    let queries: Vec<Value> = asked
         .iter()
         .map(|c| json!({ "package": { "purl": c.purl } }))
         .collect();
+    let request = client
+        .post(format!("{base_url}/v1/querybatch"))
+        .json(&json!({ "queries": queries }));
+    let answer = read_json(request).await?;
+    let results = answer
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("the answer has no results"))?;
 
-    let mut resp = match client
-        .post(OSV_QUERYBATCH_URL)
-        .json(&json!({ "queries": queries }))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            tracing::warn!(status = %r.status(), "OSV.dev querybatch returned non-success status");
-            return Vec::new();
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "OSV.dev querybatch network error");
-            return Vec::new();
-        }
-    };
-
-    if let Some(cl) = resp.content_length() {
-        if cl > MAX_OSV_HTTP_RESPONSE_BYTES as u64 {
-            tracing::warn!(content_length = cl, "OSV.dev response exceeded size cap");
-            return Vec::new();
+    let mut found: Vec<(&SbomComponent, String)> = Vec::new();
+    for (component, result) in asked.iter().zip(results) {
+        let advisories = result.get("vulns").and_then(Value::as_array);
+        for advisory in advisories.into_iter().flatten() {
+            let id = advisory.get("id").and_then(Value::as_str).unwrap_or("");
+            let is_id = |c: char| c.is_ascii_alphanumeric() || "-_.:".contains(c);
+            if !id.is_empty() && id.chars().all(is_id) && !id.starts_with('.') {
+                found.push((component, id.to_string()));
+            }
         }
     }
 
-    let mut body = Vec::new();
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if body.len().saturating_add(chunk.len()) > MAX_OSV_HTTP_RESPONSE_BYTES {
-                    tracing::warn!("OSV.dev streaming response exceeded size cap");
-                    return Vec::new();
+    // That answer only has the names of the advisories.
+    let mut details: HashMap<String, Value> = HashMap::new();
+    let ids: BTreeSet<&String> = found
+        .iter()
+        .map(|(_, id)| id)
+        .take(MAX_OSV_DETAILS)
+        .collect();
+    let ids: Vec<&String> = ids.into_iter().collect();
+    for some in ids.chunks(MAX_OSV_REQUESTS) {
+        let answers = some.iter().map(|id| {
+            let request = client.get(format!("{base_url}/v1/vulns/{id}"));
+            async move { (id.to_string(), read_json(request).await) }
+        });
+        for (id, answer) in futures::future::join_all(answers).await {
+            match answer {
+                Ok(advisory) => {
+                    details.insert(id, advisory);
                 }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed reading OSV.dev response chunk");
-                return Vec::new();
+                Err(error) => tracing::warn!(%id, %error, "OSV.dev did not describe an advisory"),
             }
         }
     }
 
-    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
-        return Vec::new();
-    };
-    let Some(results) = payload.get("results").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-
-    let mut findings = Vec::new();
-    for (comp, res) in queryable.iter().zip(results.iter()) {
-        let Some(vulns) = res.get("vulns").and_then(Value::as_array) else {
-            continue;
-        };
-        for vuln in vulns {
-            let Some(obj) = vuln.as_object() else {
-                continue;
-            };
-            let Some(id) = obj.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let (severity, _) = parse_osv_severity(obj);
-            let summary = obj
-                .get("summary")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("OSV advisory {id} affecting {}", comp.name));
-
-            findings.push(VulnFinding {
-                advisory_id: id.to_string(),
-                package: comp.name.clone(),
-                ecosystem: comp.ecosystem.clone(),
-                installed_version: comp.version.clone(),
-                fixed_version: None,
-                severity,
-                summary,
-                source_path: comp.source_path.clone(),
-                purl: comp.purl.clone(),
-            });
+    let findings = found.into_iter().map(|(component, id)| {
+        let advisory = details.get(&id);
+        let severity = advisory
+            .and_then(Value::as_object)
+            .map_or(CveSeverity::Unknown, |obj| parse_osv_severity(obj).0);
+        // The entry for this package says which version has the fix, and perhaps how severe it is.
+        let entries = advisory.map(parse_osv_object).unwrap_or_default();
+        let only_this =
+            OfflineVulnDb::new(entries).match_components(std::slice::from_ref(component));
+        let own = only_this.into_iter().next();
+        let summary = advisory
+            .and_then(|a| a.get("summary"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        VulnFinding {
+            summary: summary
+                .unwrap_or_else(|| format!("OSV advisory {id} affecting {}", component.name)),
+            severity: own.as_ref().map_or(severity, |f| f.severity.max(severity)),
+            fixed_version: own.and_then(|f| f.fixed_version),
+            advisory_id: id,
+            package: component.name.clone(),
+            ecosystem: component.ecosystem.clone(),
+            installed_version: component.version.clone(),
+            source_path: component.source_path.clone(),
+            purl: component.purl.clone(),
         }
-    }
-
+    });
+    let mut findings: Vec<_> = findings.collect();
     sort_findings(&mut findings);
-    findings
+    Ok(findings)
+}
+
+async fn read_json(request: reqwest::RequestBuilder) -> anyhow::Result<Value> {
+    let mut response = request.send().await?.error_for_status()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_OSV_HTTP_RESPONSE_BYTES {
+            return Err(anyhow!("the answer is too long"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
 }
 
 // ============================================================================
@@ -3018,7 +3109,7 @@ impl VulnSbomService {
         build_sbom_service_output(report)
     }
 
-    /// Merge online OSV vulnerability findings into an offline `SbomVulnReport` (respecting
+    /// Merge more vulnerability findings into an offline `SbomVulnReport` (respecting
     /// `MAX_VULN_FINDINGS` and updating `highest_severity`).
     pub fn merge_online_findings(report: &mut SbomVulnReport, online_hits: Vec<VulnFinding>) {
         if online_hits.is_empty() {
@@ -3072,8 +3163,8 @@ fn build_sbom_service_output(report: &SbomVulnReport) -> ServiceOutput {
             }
             match v.severity {
                 CveSeverity::Critical | CveSeverity::High => has_crit_high = true,
-                CveSeverity::Medium | CveSeverity::Low => has_med_low = true,
-                CveSeverity::Unknown => {}
+                // It is known to be vulnerable, and nothing says that this is harmless.
+                CveSeverity::Medium | CveSeverity::Low | CveSeverity::Unknown => has_med_low = true,
             }
         }
 
@@ -3108,7 +3199,7 @@ fn build_sbom_service_output(report: &SbomVulnReport) -> ServiceOutput {
                 &["T1190"],
                 sig_counts,
                 format!(
-                    "{} medium/low vulnerability match(es)",
+                    "{} vulnerability match(es) of medium, low, or unknown severity",
                     report.vulnerabilities.len()
                 ),
             ));
@@ -3226,7 +3317,7 @@ impl GantryService for VulnSbomService {
                     SERVICE_NAME,
                     "VULN-2",
                     "File-Based Vulnerability: Medium/Low CVE Detected",
-                    "Extracted software component matches a Medium or Low severity CVE/advisory",
+                    "Extracted software component matches a CVE/advisory of Medium, Low, or unknown severity",
                     ".*",
                     250,
                     Some(250),
@@ -3253,21 +3344,11 @@ impl GantryService for VulnSbomService {
         let sha256 = req.sha256.clone();
 
         let mut report = tokio::task::spawn_blocking(move || {
-            let extra_db = OfflineVulnDb::load_from_env_bundle();
-            assess_bytes_sbom_vuln(
-                &file_bytes,
-                &file_type,
-                &file_name,
-                &sha256,
-                extra_db.as_ref(),
-            )
+            assess_bytes_sbom_vuln(&file_bytes, &file_type, &file_name, &sha256, None)
         })
         .await
         .map_err(|e| anyhow!("VulnSbom worker task failed: {e}"))?;
-
-        // Optional online OSV enrichment (strictly opt-in & TLP:RED blocked)
-        let online_hits = query_osv_online(&report.components, &req.file_info.classification).await;
-        Self::merge_online_findings(&mut report, online_hits);
+        add_configured_advisories(&mut report, &req.file_info.classification).await;
 
         Ok(build_sbom_service_output(&report))
     }
@@ -3876,18 +3957,182 @@ require (
         );
     }
 
+    /// Answers like OSV.dev, and says what it was asked.
+    fn mock_osv(
+        answers: Vec<(&'static str, Value)>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (asked, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    let is_whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let head = head.to_lowercase();
+                        let length = head.split("content-length: ").nth(1);
+                        let length = length.and_then(|l| l.lines().next()?.parse().ok());
+                        body.len() >= length.unwrap_or(0)
+                    });
+                    if is_whole || read == 0 {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                let answer = answers.iter().find(|(wanted, _)| *wanted == path);
+                let (status, body) = match answer {
+                    Some((_, body)) => ("200 OK", body.to_string()),
+                    None => ("404 Not Found", "{}".to_string()),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all((head + &body).as_bytes());
+                let _ = asked.send(request);
+            }
+        });
+        (url, requests)
+    }
+
     #[tokio::test]
-    async fn test_query_osv_online_respects_tlp_red_guardrail() {
-        let comps = vec![make_component(
-            "cargo",
-            "regex",
-            "1.5.4",
-            "Cargo.lock",
-            None,
-        )];
-        // Even if env var were set, TLP:RED must return empty immediately without network calls
-        let hits = query_osv_online(&comps, "TLP:RED").await;
-        assert!(hits.is_empty());
+    async fn online_advisories_come_with_their_severity_and_fix() {
+        let (url, requests) = mock_osv(vec![
+            (
+                "/v1/querybatch",
+                json!({ "results": [
+                    { "vulns": [{ "id": "PYSEC-1" }, { "id": "PYSEC-2" }, { "id": "../../x" }] },
+                    {},
+                ] }),
+            ),
+            (
+                "/v1/vulns/PYSEC-1",
+                json!({
+                    "id": "PYSEC-1", "summary": "Runs code",
+                    "severity": [{
+                        "type": "CVSS_V3",
+                        "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                    }],
+                    "affected": [{
+                        "package": { "ecosystem": "PyPI", "name": "Zope.Interface" },
+                        "ranges": [{
+                            "type": "ECOSYSTEM",
+                            "events": [{ "introduced": "0" }, { "fixed": "5.1" }],
+                        }],
+                    }],
+                }),
+            ),
+        ]);
+        let mut report = SbomVulnReport {
+            components: vec![
+                make_component("pypi", "zope-interface", "5.0rc1", "requirements.txt", None),
+                make_component("npm", "left-pad", "1.0.0", "package-lock.json", None),
+                make_component("pe-binary", "secret.dll", "1.0", "secret.dll", None),
+            ],
+            vulnerabilities: Vec::new(),
+            highest_severity: None,
+            cyclonedx_json: Value::Null,
+            truncated: false,
+            warnings: Vec::new(),
+        };
+
+        // Nobody learns about a restricted file.
+        add_online_advisories(&url, &mut report, "TLP:RED").await;
+        assert!(requests.try_recv().is_err());
+        assert!(report.vulnerabilities.is_empty() && report.warnings.is_empty());
+
+        add_online_advisories(&url, &mut report, "TLP:CLEAR").await;
+        let first = requests.recv().unwrap();
+        assert!(first.contains("pkg:pypi/zope-interface@5.0rc1"), "{first}");
+        assert!(!first.contains("secret.dll"), "{first}");
+        let [known, unknown] = &report.vulnerabilities[..] else {
+            panic!("{:?}", report.vulnerabilities)
+        };
+        assert_eq!(known.advisory_id, "PYSEC-1");
+        assert_eq!(known.severity, CveSeverity::Critical);
+        assert_eq!(known.fixed_version.as_deref(), Some("5.1"));
+        assert_eq!(known.summary, "Runs code");
+        // One that could not be read is still reported, and counts.
+        assert_eq!(unknown.advisory_id, "PYSEC-2");
+        assert_eq!(unknown.severity, CveSeverity::Unknown);
+        report.vulnerabilities.remove(0);
+        assert_eq!(build_sbom_service_output(&report).total_score(), 250);
+
+        add_online_advisories("http://127.0.0.1:1", &mut report, "TLP:CLEAR").await;
+        assert!(report.warnings[0].contains("could not be asked"));
+    }
+
+    #[test]
+    fn cvss_vectors_have_the_scores_of_the_standard() {
+        for (vector, score) in [
+            ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10.0),
+            ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8),
+            ("CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H", 7.5),
+            ("CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N", 6.1),
+            ("CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H/E:P/RL:O", 7.8),
+            ("CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N", 5.9),
+            ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N", 0.0),
+            ("AV:N/AC:L/Au:N/C:P/I:P/A:P", 7.5),
+            ("AV:N/AC:M/Au:N/C:N/I:P/A:N", 4.3),
+            ("AV:N/AC:L/Au:N/C:C/I:C/A:C", 10.0),
+        ] {
+            assert_eq!(cvss_score(vector), Some(score), "{vector}");
+        }
+        for vector in [
+            "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+            "CVSS:3.1/AV:N",
+            "CVSS:3.1/AV:X/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            "high",
+            "",
+        ] {
+            assert_eq!(cvss_score(vector), None, "{vector}");
+        }
+    }
+
+    #[test]
+    fn advisories_are_matched_by_the_rules_of_their_ecosystem() {
+        // What an advisory says, and a component: the ecosystem, its name, and its version.
+        for (advisory, component) in [
+            (
+                ["Packagist", "magento/core", "2.4.6", "2.4.6-p4"],
+                ["composer", "magento/core", "2.4.6-p3"],
+            ),
+            (
+                ["Maven", "org.eclipse.jetty:jetty-http", "9.4.0", "9.4.51"],
+                ["maven", "org.eclipse.jetty/jetty-http", "9.4.0.v20161208"],
+            ),
+            (
+                ["Maven:https://repo.example.com", "a:b", "1.0", "1.1"],
+                ["maven", "a/b", "1.0.Final"],
+            ),
+            (
+                ["PyPI", "zope.interface", "0", "5.1"],
+                ["pypi", "Zope_Interface", "5.1rc1"],
+            ),
+            (["npm", "p", "0", "1.0.0"], ["npm", "p", "0.0.0-beta"]),
+        ] {
+            let [ecosystem, name, introduced, fixed] = advisory;
+            let events = json!([{ "introduced": introduced }, { "fixed": fixed }]);
+            let advisory = json!({ "id": "X-1", "affected": [{
+                "package": { "ecosystem": ecosystem, "name": name },
+                "ranges": [{ "type": "ECOSYSTEM", "events": events }],
+            }] });
+            let db = OfflineVulnDb::new(parse_osv_object(&advisory));
+            let [ecosystem, name, installed] = component;
+            let is_affected = |version: &str| {
+                let component = make_component(ecosystem, name, version, "x", None);
+                !db.match_components(&[component]).is_empty()
+            };
+            assert!(is_affected(installed), "{ecosystem} {installed}");
+            assert!(!is_affected(fixed), "{ecosystem} {fixed}");
+        }
     }
 
     #[test]

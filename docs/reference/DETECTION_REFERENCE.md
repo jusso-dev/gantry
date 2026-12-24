@@ -413,9 +413,11 @@ Findings with action `allow` are discarded and never score. Severity and the act
 
 Source: `crates/gantry-services/src/sbom_vuln.rs`.
 
-- Components come from `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `package.json`, `requirements.txt` (and `requirements-*.txt`, `*-requirements.txt`), `go.mod`, `pom.xml`, `pom.properties`, `META-INF/MANIFEST.MF`, `composer.lock`, the same inside ZIP/JAR/GZIP/TAR containers, PE `VS_VERSION_INFO`, and XML files that look like POMs.
+- Components come from `Cargo.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `package.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `pdm.lock`, `Pipfile.lock`, the metadata of Python packages, `Gemfile.lock`, `packages.lock.json`, `packages.config`, `*.deps.json`, `gradle.lockfile`, `requirements.txt` (and `requirements-*.txt`, `*-requirements.txt`), `go.mod`, `pom.xml`, `pom.properties`, `META-INF/MANIFEST.MF`, `composer.lock`, the same inside ZIP/JAR/GZIP/TAR containers, PE `VS_VERSION_INFO`, and XML files that look like POMs.
 - Advisories come from a built-in offline database (21 advisories), an optional offline OSV bundle (`GANTRY_OSV_BUNDLE_PATH`, up to 32 MiB) and, only when `GANTRY_OSV_ONLINE=true` and the classification is not restricted, OSV.dev.
-- `VULN-1` (700) if any matched advisory is critical or high. Otherwise `VULN-2` (250) if any is medium or low. Advisories of unknown severity do not score.
+- `VULN-1` (700) if any matched advisory is critical or high. Otherwise `VULN-2` (250), also if the severity is not known.
+- The severity comes from the advisory, or from its CVSS 2 or 3 vector. Versions are compared by the rules of each ecosystem (`versions.rs`, which is checked against the tools of each).
+- With the sandbox on, the worker lists the components, and the server looks them up. If the bundle cannot be read or OSV.dev cannot be asked, the result says so.
 - `VULN-3` (0) marks the SBOM section.
 
 ### 6.11 External engines

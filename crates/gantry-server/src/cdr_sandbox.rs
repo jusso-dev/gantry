@@ -23,10 +23,9 @@ use gantry_models::{
     CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem, FileInfo, ServiceSpec,
 };
 use gantry_services::{
-    assess_bytes_sbom_vuln, query_osv_online, BinaryInspectorService, ExtractService,
-    GantryService, NoopListLookup, OfflineVulnDb, ProactiveDlpService, SbomVulnReport,
-    ScriptDocAnalyzerService, ServiceOutput, ServiceRequest, StaticSignatureProvider,
-    VulnSbomService,
+    add_configured_advisories, assess_bytes_sbom_vuln, BinaryInspectorService, ExtractService,
+    GantryService, NoopListLookup, ProactiveDlpService, SbomVulnReport, ScriptDocAnalyzerService,
+    ServiceOutput, ServiceRequest, StaticSignatureProvider, VulnSbomService,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -681,13 +680,6 @@ pub fn run_parser_worker_stdio() -> anyhow::Result<()> {
     stdin.read_exact(&mut raw_bytes)?;
     drop(stdin);
 
-    // Preload optional offline vulnerability DB BEFORE installing zero-filesystem seccomp.
-    let offline_vuln_db = if meta.service_name == "VulnSbom" {
-        OfflineVulnDb::load_from_env_bundle()
-    } else {
-        None
-    };
-
     apply_worker_rlimits(meta.timeout_secs.clamp(5, 300))?;
     crate::seccomp::apply_worker_seccomp()?;
 
@@ -723,7 +715,7 @@ pub fn run_parser_worker_stdio() -> anyhow::Result<()> {
                 &req.file_info.file_type,
                 &req.file_name,
                 &req.sha256,
-                offline_vuln_db.as_ref(),
+                None,
             );
             ParserWorkerResponse::SbomReport(report)
         }
@@ -810,11 +802,7 @@ async fn run_parser_in_sandbox(
 
     let mut cmd = tokio::process::Command::new(exe);
     cmd.arg("--parser-worker").env_clear();
-    let mut allowed_env: Vec<&str> = vec!["PATH", "RUST_LOG"];
-    if service_name == "VulnSbom" {
-        allowed_env.push("GANTRY_OSV_BUNDLE_PATH");
-    }
-    for var in allowed_env {
+    for var in ["PATH", "RUST_LOG"] {
         if let Ok(val) = std::env::var(var) {
             cmd.env(var, val);
         }
@@ -975,11 +963,7 @@ impl<S: GantryService> GantryService for SandboxedParserService<S> {
         match run_parser_in_sandbox(&spec.name, spec.timeout, req).await? {
             ParserWorkerResponse::ServiceOutput(out) => Ok(out),
             ParserWorkerResponse::SbomReport(mut report) => {
-                // Optional online OSV enrichment runs in the parent process (outside seccomp)
-                // while respecting the strict TLP:RED / PROTECTED+ outbound guardrail.
-                let online_hits =
-                    query_osv_online(&report.components, &req.file_info.classification).await;
-                VulnSbomService::merge_online_findings(&mut report, online_hits);
+                add_configured_advisories(&mut report, &req.file_info.classification).await;
                 Ok(VulnSbomService::build_output_from_report(&report))
             }
         }

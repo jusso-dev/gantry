@@ -262,7 +262,7 @@ Use the **DLP** tab to catch and scrub secrets, payment card numbers, government
 Use the **SBOM & CVEs** tab to inspect third-party software packages, archives, or Windows binaries for known security vulnerabilities — completely offline using Gantry's local OSV advisory database.
 
 1. Choose **Upload file** (drag & drop or click **Select file**) or **Paste manifest** (includes sample buttons for `package-lock.json`, `requirements.txt`, and `Cargo.lock`).
-   - **Supported inputs:** `Cargo.lock`, `package-lock.json`, `requirements.txt`, `pom.xml`, `go.mod`, `composer.lock`, archives (`.zip`, `.jar`, `.tar.gz`), and Windows PE binaries (`.exe`, `.dll`).
+   - **Supported inputs:** `Cargo.lock`, `package-lock.json`, `requirements.txt`, `pom.xml`, `go.mod`, `composer.lock`, and the lock files of Yarn, pnpm, Poetry, uv, Pipenv, Bundler, NuGet, and Gradle; archives (`.zip`, `.jar`, `.tar.gz`), and Windows PE binaries (`.exe`, `.dll`).
 2. Click **Assess SBOM & CVEs**.
 3. Review the summary strip (**Components**, **Matched CVEs**, **Highest severity**, **Ecosystems**) and two tables:
    - **Vulnerabilities**: Shows each Advisory ID (CVE/GHSA), severity, package & ecosystem, **Installed** version (red) vs **Fixed** version (green), and a plain summary.
