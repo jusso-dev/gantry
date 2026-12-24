@@ -7,6 +7,7 @@ mod epub;
 pub mod file_name;
 mod html_svg;
 mod image;
+mod markdown;
 mod odf;
 mod ole2;
 mod ooxml;
@@ -1067,7 +1068,7 @@ pub(crate) fn protect_bytes_with_budget(
     shared_uncompressed: &mut u64,
     started: Instant,
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
-    let (report, out) = clean_with_matching_engine(
+    let (mut report, mut out) = clean_with_matching_engine(
         bytes,
         file_type,
         filename,
@@ -1077,6 +1078,40 @@ pub(crate) fn protect_bytes_with_budget(
         shared_uncompressed,
         started,
     );
+    // Without its control characters, `<scr\0ipt>` is a tag, and text can start like an email. So
+    // what comes out gets the checks that a new file does, unless the name settles what it is.
+    let is_page = file_name::opens_as_web_page(filename) || file_name::opens_as_svg(filename);
+    for _ in 0..3 {
+        let is_text = matches!(report.engine.as_str(), "text-cdr" | "html-svg-cdr");
+        let text = out
+            .as_ref()
+            .filter(|_| report.outcome == CdrOutcome::Sanitised);
+        let Some(text) = text.filter(|_| is_text && !is_page) else {
+            break;
+        };
+        let kind = gantry_identify::identify_bytes_with_name(text, Some(filename)).file_type;
+        let (mut next, next_out) = clean_with_matching_engine(
+            text,
+            &kind,
+            filename,
+            policy,
+            depth,
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+        // A page without its markup can leave a few words, under a name that is not for text.
+        let is_settled = next.outcome == CdrOutcome::Clean
+            || (next.outcome == CdrOutcome::Unsupported && kind == "text/plain");
+        if is_settled {
+            break;
+        }
+        next.original_size = report.original_size;
+        next.original_sha256 = report.original_sha256;
+        next.sanitisation_items.extend(report.sanitisation_items);
+        next.remedy_items.extend(report.remedy_items);
+        (report, out) = (next, next_out);
+    }
     let released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
     let suits = |name: &str| file_name::engine_suits_name(&report.engine, &report.mime, name);
     // Removing part of a page or table can join up the rest into the start of a PDF.
@@ -1945,7 +1980,7 @@ fn clean_with_matching_engine(
     }
 
     if calendar_text::is_plain_text_or_markdown(file_type, &lower_name) {
-        let (report, out) = calendar_text::protect_plain_text(
+        return calendar_text::protect_plain_text(
             bytes,
             file_type,
             filename,
@@ -1954,37 +1989,6 @@ fn clean_with_matching_engine(
             policy,
             started,
         );
-        // Without its control characters, `<scr\0ipt>` is a tag, and the text a web page. So what
-        // comes out gets the checks that a new file does.
-        let new_type = |text: &Vec<u8>| {
-            let found = gantry_identify::identify_bytes_with_name(text, Some(filename)).file_type;
-            let is_page = html_svg::looks_like_html(text) || html_svg::looks_like_svg(text);
-            (is_page || !(found == file_type || found.starts_with("text/"))).then_some(found)
-        };
-        let changed = out.as_ref().filter(|text| text.as_slice() != bytes);
-        let Some((text, new_type)) = changed.and_then(|text| Some((text, new_type(text)?))) else {
-            return (report, out);
-        };
-        let (mut page, out) = clean_with_matching_engine(
-            text,
-            &new_type,
-            filename,
-            policy,
-            depth,
-            nested_archives,
-            shared_uncompressed,
-            started,
-        );
-        page.original_size = report.original_size;
-        page.original_sha256 = report.original_sha256;
-        page.sanitisation_items.extend(report.sanitisation_items);
-        page.remedy_items.extend(report.remedy_items);
-        if page.outcome == CdrOutcome::Clean {
-            page.outcome = CdrOutcome::Sanitised;
-            page.result_code = report.result_code;
-            page.result_label = report.result_label;
-        }
-        return (page, out);
     }
 
     let collector = ReportCollector::new();

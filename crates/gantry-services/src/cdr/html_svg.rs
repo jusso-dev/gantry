@@ -328,7 +328,7 @@ fn is_dangerous_srcset(raw: &str) -> bool {
     false
 }
 
-fn is_dangerous_style(raw: &str) -> bool {
+pub(super) fn is_dangerous_style(raw: &str) -> bool {
     let decoded = decode_html_entities(raw);
     // Strip CSS `/* ... */` comments and decode CSS hex escapes like `\75 rl(`
     let mut cleaned = String::with_capacity(decoded.len());
