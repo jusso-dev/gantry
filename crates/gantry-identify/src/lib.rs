@@ -15,7 +15,7 @@ pub use magic::{
     identify_binary, open_zip_validated, validate_zip_bytes, TypeMatch,
     MAX_ZIP64_EXTENSIBLE_DATA_SIZE, MAX_ZIP_CENTRAL_DIRECTORY_SIZE,
 };
-pub use ssdeep::{compute_ssdeep, ssdeep_compare};
+pub use ssdeep::compute_ssdeep;
 pub use text::{identify_text, is_likely_text};
 
 /// Errors produced during file identification.

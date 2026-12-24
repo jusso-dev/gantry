@@ -1836,6 +1836,20 @@ impl Datastore {
                 (Some(a), Some(b)) => Some(a.max(b)),
             };
             existing.is_supplementary = existing.is_supplementary && incoming.is_supplementary;
+            // The type can depend on the name, and newer versions know more types. One that says
+            // more is kept.
+            let says_nothing = matches!(
+                incoming.file_type.as_str(),
+                "" | "unknown" | "text/plain" | "empty"
+            );
+            if !says_nothing || existing.file_type.is_empty() {
+                existing.file_type.clone_from(&incoming.file_type);
+                existing.mime.clone_from(&incoming.mime);
+                existing.magic.clone_from(&incoming.magic);
+            }
+            if !incoming.ssdeep.is_empty() {
+                existing.ssdeep.clone_from(&incoming.ssdeep);
+            }
             if let Some(engine) = markings {
                 if engine.enforce() {
                     existing.classification = engine

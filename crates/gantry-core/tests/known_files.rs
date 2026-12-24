@@ -113,3 +113,41 @@ async fn somebody_who_is_cleared_for_the_higher_marking_gets_it() {
         assert_eq!(again.verdict, Verdict::HighlyMalicious, "{name}");
     }
 }
+
+#[tokio::test]
+async fn a_file_is_analysed_as_what_it_is_called_now() {
+    // Only the name says that this is a batch file.
+    let script = b"start calc\r\ndel *.log\r\n";
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let fresh = engine(fresh_dir.path());
+    let expected = submit(&fresh, "jo", "TLP:CLEAR", "invoice.bat", script).await;
+    let services = |engine: &GantryEngine, submission: &Submission| {
+        let view = engine
+            .build_submission_full(&submission.sid, None)
+            .unwrap()
+            .unwrap();
+        let mut names: Vec<String> = view
+            .results
+            .values()
+            .map(|r| r.service_name.clone())
+            .collect();
+        names.sort();
+        (
+            names,
+            view.files[&submission.files[0].sha256].file_type.clone(),
+        )
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(dir.path());
+    submit(&engine, "jo", "TLP:CLEAR", "invoice.txt", script).await;
+    submit(&engine, "jo", "TLP:CLEAR", "invoice", script).await;
+    let again = submit(&engine, "jo", "TLP:CLEAR", "invoice.bat", script).await;
+    assert_eq!(services(&engine, &again), services(&fresh, &expected));
+    assert_eq!(again.max_score, expected.max_score);
+    assert_eq!(services(&engine, &again).1, "code/batch");
+
+    // A name that says less does not take that back.
+    let later = submit(&engine, "jo", "TLP:CLEAR", "invoice", script).await;
+    assert_eq!(services(&engine, &later).1, "code/batch");
+}
