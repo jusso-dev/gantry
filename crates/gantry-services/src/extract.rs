@@ -86,6 +86,21 @@ impl ExtractState {
         }
     }
 
+    /// Pass over a member that is too large to inspect. That is no sign of an attack in itself.
+    fn pass_over_large(&mut self, name: String, size: usize) {
+        self.note_not_inspected(format!(
+            "'{name}' is larger than the {} MiB that can be inspected",
+            MAX_MEMBER_SIZE / (1024 * 1024)
+        ));
+        self.push_row(MemberRow {
+            name,
+            size,
+            file_type: "unknown".to_string(),
+            sha256: String::new(),
+            status: "skipped (size limit)".to_string(),
+        });
+    }
+
     /// True once a limit stops extraction, recording that members remain.
     fn limit_reached(&mut self, max_extracted: usize) -> bool {
         if self.extracted_count >= max_extracted {
@@ -256,17 +271,13 @@ fn record_extracted_member(
     }
 
     if state.total_extracted_bytes.saturating_add(data.len()) > MAX_TOTAL_EXTRACTED {
-        state.bomb_detected = true;
-        state.bomb_details.push(format!(
-            "{name}: aggregate extracted size exceeds {} MiB safety limit",
-            MAX_TOTAL_EXTRACTED / (1024 * 1024)
-        ));
+        state.note_not_inspected("archive exceeded the decompression budget");
         state.push_row(MemberRow {
             name,
             size: data.len(),
             file_type: "unknown".to_string(),
             sha256: String::new(),
-            status: "blocked (total size limit)".to_string(),
+            status: "skipped (total size limit)".to_string(),
         });
         return;
     }
@@ -319,8 +330,8 @@ fn extract_zip(
     let total_entries = archive.len();
     let count = total_entries.min(MAX_INSPECTED_ENTRIES);
     if total_entries > MAX_INSPECTED_ENTRIES {
-        state.malformed_warnings.push(format!(
-            "ZIP contains {total_entries} entries, exceeding inspection cap of {MAX_INSPECTED_ENTRIES}"
+        state.note_not_inspected(format!(
+            "archive holds {total_entries} files, and only {MAX_INSPECTED_ENTRIES} can be inspected"
         ));
     }
     let mut decrypt_attempts: usize = 0;
@@ -393,9 +404,7 @@ fn extract_zip(
 
         // Zip-bomb pre-check on declared header sizes
         let declared_ratio = declared_size as f64 / compressed_size as f64;
-        if declared_size > MAX_MEMBER_SIZE
-            || (declared_size >= BOMB_MIN_EXPANDED_BYTES && declared_ratio > MAX_COMPRESSION_RATIO)
-        {
+        if declared_size >= BOMB_MIN_EXPANDED_BYTES && declared_ratio > MAX_COMPRESSION_RATIO {
             state.bomb_detected = true;
             state.bomb_details.push(format!(
                 "{safe_name}: declared {declared_size} bytes from {compressed_size} compressed ({declared_ratio:.1}x)"
@@ -410,13 +419,14 @@ fn extract_zip(
             break;
         }
 
+        if declared_size > MAX_MEMBER_SIZE {
+            state.pass_over_large(safe_name, declared_size);
+            continue;
+        }
+
         let remaining_budget = state.remaining_decompression_budget();
         if remaining_budget == 0 {
-            state.bomb_detected = true;
-            state.bomb_details.push(format!(
-                "{safe_name}: cumulative decompression budget ({} MiB) exhausted",
-                MAX_TOTAL_EXTRACTED / (1024 * 1024)
-            ));
+            state.note_not_inspected("archive exceeded the decompression budget");
             break;
         }
         let read_limit = MAX_MEMBER_SIZE.min(remaining_budget);
@@ -477,6 +487,12 @@ fn extract_zip(
         match read_result {
             Some(Ok((member_bytes, exceeded))) => {
                 let actual_ratio = member_bytes.len() as f64 / compressed_size as f64;
+                // The header gives a size that would have fitted in what is left.
+                let is_honest = declared_size > read_limit;
+                if exceeded && is_honest && actual_ratio <= MAX_COMPRESSION_RATIO {
+                    state.note_not_inspected("archive exceeded the decompression budget");
+                    break;
+                }
                 if exceeded
                     || (member_bytes.len() >= BOMB_MIN_EXPANDED_BYTES
                         && actual_ratio > MAX_COMPRESSION_RATIO)
@@ -539,8 +555,8 @@ fn extract_tar(
             || state.limit_reached(params.max_extracted)
         {
             if inspected >= MAX_INSPECTED_ENTRIES {
-                state.malformed_warnings.push(format!(
-                    "TAR archive exceeded inspection cap of {MAX_INSPECTED_ENTRIES} entries"
+                state.note_not_inspected(format!(
+                    "archive holds more than the {MAX_INSPECTED_ENTRIES} files that can be inspected"
                 ));
             }
             break;
@@ -585,27 +601,13 @@ fn extract_tar(
 
         let declared_size = entry.header().size().unwrap_or(0) as usize;
         if declared_size > MAX_MEMBER_SIZE {
-            state.bomb_detected = true;
-            state.bomb_details.push(format!(
-                "{safe_name}: TAR member size {declared_size} exceeds 25 MiB limit"
-            ));
-            state.push_row(MemberRow {
-                name: safe_name,
-                size: declared_size,
-                file_type: "unknown".to_string(),
-                sha256: String::new(),
-                status: "blocked (size limit)".to_string(),
-            });
-            break;
+            state.pass_over_large(safe_name, declared_size);
+            continue;
         }
 
         let remaining_budget = state.remaining_decompression_budget();
         if remaining_budget == 0 {
-            state.bomb_detected = true;
-            state.bomb_details.push(format!(
-                "{safe_name}: cumulative TAR extraction budget ({} MiB) exhausted",
-                MAX_TOTAL_EXTRACTED / (1024 * 1024)
-            ));
+            state.note_not_inspected("archive exceeded the decompression budget");
             break;
         }
         let read_limit = MAX_MEMBER_SIZE.min(remaining_budget);
@@ -614,10 +616,7 @@ fn extract_tar(
             Ok((member_bytes, exceeded)) => {
                 state.charge_decompressed(member_bytes.len());
                 if exceeded {
-                    state.bomb_detected = true;
-                    state
-                        .bomb_details
-                        .push(format!("{safe_name}: exceeded 25 MiB or cumulative limit"));
+                    state.note_not_inspected("archive exceeded the decompression budget");
                     break;
                 }
                 let desc = format!("Extracted from TAR archive ({})", params.file_name);
@@ -949,8 +948,9 @@ pub type Unpacked = Result<Vec<(String, Vec<u8>)>, String>;
 
 /// Open a gzip, bzip2, xz, Zstandard, 7z or tar file, unpacking at most `max_bytes`.
 ///
-/// Returns `None` for anything else, including ZIP and email, which callers handle themselves. RAR
-/// and CAB are recognised but always fail, because nothing here can open them.
+/// Returns `None` for anything else, including ZIP and email, which callers handle themselves. Other
+/// archives, disk images, and encrypted files are recognised but always fail, because nothing here
+/// can open them.
 pub fn unpack_compressed(data: &[u8], name: &str, max_bytes: usize) -> Option<Unpacked> {
     if let Some(format) = StreamFormat::detect(data) {
         return Some(match format.decompress(data, max_bytes) {
@@ -962,10 +962,125 @@ pub fn unpack_compressed(data: &[u8], name: &str, max_bytes: usize) -> Option<Un
     if data.starts_with(b"7z\xBC\xAF\x27\x1C") {
         return Some(unpack_7z(data, max_bytes));
     }
-    if data.starts_with(b"Rar!\x1A\x07") || data.starts_with(b"MSCF\0\0\0\0") {
-        return Some(Err("RAR and CAB archives cannot be opened".to_string()));
+    if let Some(kind) = unreadable_container(data) {
+        return Some(Err(format!("{kind} cannot be opened")));
     }
     is_tar_buffer(data).then(|| unpack_tar(data, max_bytes))
+}
+
+/// Whether text holds an encrypted message, as mail programs write one into the body of an email.
+/// Text that only mentions one, such as a guide, does not count.
+pub fn holds_encrypted_text(text: &str) -> bool {
+    use base64::Engine as _;
+
+    static MESSAGE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    // The first line of the message itself, after any that describe it.
+    let message = MESSAGE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"-----BEGIN (?:PGP MESSAGE|AGE ENCRYPTED FILE|(PKCS7|CMS))-----",
+            r"(?s:.{0,1000}?)([A-Za-z0-9+/]{40,})",
+            r"|\$ANSIBLE_VAULT;[0-9.]+;",
+            r"|(?m:^|>)\s*U2FsdGVkX1[A-Za-z0-9+/]{20}",
+        ))
+        .expect("static regex")
+    });
+    message.captures_iter(text).any(|found| {
+        // This kind can also hold a certificate, which anyone can read.
+        let (Some(_), Some(data)) = (found.get(1), found.get(2)) else {
+            return true;
+        };
+        let data = data.as_str();
+        base64::engine::general_purpose::STANDARD
+            .decode(&data[..data.len() / 4 * 4])
+            .is_ok_and(|data| unreadable_container(&data).is_some())
+    })
+}
+
+/// What kind of file holds other files, or hides what it holds, in a way that cannot be read here.
+fn unreadable_container(data: &[u8]) -> Option<&'static str> {
+    const STARTS: &[(usize, &[u8], &str)] = &[
+        (0, b"Rar!\x1A\x07", "RAR archives"),
+        (0, b"MSCF\0\0\0\0", "CAB archives"),
+        (0, b"\x1F\x9D", "compress (.Z) files"),
+        (0, b"\x1F\xA0", "compress (.Z) files"),
+        (0, b"LZIP", "lzip files"),
+        (0, b"\x89LZO\0\r\n\x1A\n", "lzop files"),
+        (0, b"LRZI", "lrzip files"),
+        (0, b"xar!", "XAR archives"),
+        (0, b"!<arch>\n", "ar archives"),
+        (0, b"070701", "cpio archives"),
+        (0, b"070702", "cpio archives"),
+        (0, b"070707", "cpio archives"),
+        (0, b"\xC7\x71", "cpio archives"),
+        (2, b"-lh", "LHA archives"),
+        (7, b"**ACE**", "ACE archives"),
+        (0, b"EGGA", "EGG archives"),
+        (0, b"ALZ\x01", "ALZ archives"),
+        (0, b"SIT!", "StuffIt archives"),
+        (0, b"StuffIt (c)", "StuffIt archives"),
+        (0, b"ITSF\x03\0\0\0", "compiled help files"),
+        (0, b"!BDN", "Outlook data files"),
+        (0, b"\xE4\x52\x5C\x7B\x8C\xD8\xA7\x4D", "OneNote files"),
+        (0, b"MSWIM\0\0\0", "disk images"),
+        (0, b"vhdxfile", "disk images"),
+        (0, b"conectix", "disk images"),
+        (0, b"KDMV", "disk images"),
+        (0, b"QFI\xFB", "disk images"),
+        (0, b"hsqs", "disk images"),
+        (32769, b"CD001", "disk images"),
+        (3, b"-FVE-FS-", "encrypted disk images"),
+        (0, b"LUKS\xBA\xBE", "encrypted disk images"),
+        (0, b"Salted__", "encrypted files"),
+        (0, b"age-encryption.org/", "encrypted files"),
+        (0, b"-----BEGIN PGP MESSAGE-----", "encrypted files"),
+        (0, b"\x03\xD9\xA2\x9A", "password databases"),
+        (0, b"\x78\x9F\x3E\x22", "Outlook winmail.dat files"),
+        (4, b"Standard ACE DB", "Access databases"),
+        (4, b"Standard Jet DB", "Access databases"),
+        (32769, b"BEA01", "disk images"),
+        (32769, b"NSR0", "disk images"),
+        (1024, b"H+\0\x04", "disk images"),
+        (1024, b"HX\0\x05", "disk images"),
+        (0, b"\xED\xAB\xEE\xDB", "RPM packages"),
+        (0, b"\x60\xEA", "ARJ archives"),
+        (0, b"\x04\x22\x4D\x18", "LZ4 files"),
+        (0, b"\x02\x21\x4C\x18", "LZ4 files"),
+        (0, b"\xFF\x06\0\0sNaPpY", "Snappy files"),
+        (0, b"PACK\0\0\0", "Git packs"),
+        (0, b"# v2 git bundle", "Git bundles"),
+        (0, b"PAR1", "Parquet files"),
+    ];
+    let starts = |at: usize, with: &[u8]| data.get(at..).is_some_and(|d| d.starts_with(with));
+    let found = STARTS.iter().find(|(at, with, _)| starts(*at, with));
+    if let Some((_, _, kind)) = found {
+        return Some(kind);
+    }
+    // S/MIME messages say what they are in an object identifier near the start.
+    const ENCRYPTED: &[&[u8]] = &[
+        b"\x2A\x86\x48\x86\xF7\x0D\x01\x07\x03",
+        b"\x2A\x86\x48\x86\xF7\x0D\x01\x07\x06",
+        b"\x2A\x86\x48\x86\xF7\x0D\x01\x09\x10\x01\x17",
+    ];
+    if data.starts_with(b"\x30") {
+        let head = &data[..data.len().min(32)];
+        let holds = |id: &[u8]| head.windows(id.len()).any(|bytes| bytes == id);
+        if ENCRYPTED.iter().any(|id| holds(id)) {
+            return Some("encrypted files");
+        }
+        if holds(b"\x2A\x86\x48\x86\xF7\x0D\x01\x09\x10\x01\x09") {
+            return Some("compressed messages");
+        }
+    }
+    // These two say what they are at the end.
+    let end = data.len().checked_sub(512).map(|at| &data[at..]);
+    if end.is_some_and(|end| end.starts_with(b"koly") || end.starts_with(b"conectix")) {
+        return Some("disk images");
+    }
+    // The settings that nearly every program uses, and then a size or the lack of one.
+    let size: Option<[u8; 8]> = data.get(5..13).and_then(|size| size.try_into().ok());
+    let is_lzma = data.starts_with(b"\x5D\0\0")
+        && size.is_some_and(|size| u64::from_le_bytes(size) == u64::MAX || size[5..] == [0; 3]);
+    is_lzma.then_some("LZMA files")
 }
 
 fn unpack_7z(data: &[u8], max_bytes: usize) -> Unpacked {
@@ -1223,7 +1338,7 @@ impl GantryService for ExtractService {
                     SERVICE_NAME,
                     "EXT-2",
                     "Archive Bomb / Excessive Compression Ratio",
-                    "Archive expansion exceeded compression ratio or safe member size ceiling.",
+                    "Archive unpacks to more than 100 times its size, or to more than it declares.",
                     "archive/.*",
                     500,
                     Some(500),

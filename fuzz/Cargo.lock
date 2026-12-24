@@ -1171,6 +1171,7 @@ name = "gantry-fuzz"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
+ "cfb",
  "chrono",
  "gantry-core",
  "gantry-identify",

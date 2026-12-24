@@ -10,6 +10,7 @@ use gantry_models::{
 
 use sha2::{Digest, Sha256};
 
+use super::text_encoding::{cp1252_char, decode_utf16_strict};
 use super::{
     file_name, is_timed_out, make_item, protect_bytes_with_depth, sanitize_filename_component,
     sha256_hex, ReportCollector,
@@ -696,7 +697,7 @@ fn parse_mime_header_params_strict(
             let Some((maj, min)) = main.split_once('/') else {
                 return Err("malformed Content-Type missing '/' subtype separator");
             };
-            if maj.is_empty() || min.is_empty() || min.contains('/') {
+            if !is_mime_token(maj) || !is_mime_token(min) {
                 return Err("malformed Content-Type media type token");
             }
         }
@@ -713,7 +714,7 @@ fn parse_mime_header_params_strict(
             return Err("malformed MIME header parameter missing '='");
         };
         let key = k.trim().to_ascii_lowercase();
-        if key.is_empty() || key.chars().any(char::is_whitespace) {
+        if !is_mime_token(&key) {
             return Err("invalid MIME header parameter name");
         }
         if !seen_keys.insert(key.clone()) {
@@ -723,6 +724,13 @@ fn parse_mime_header_params_strict(
         params.push((key, v.trim().to_string()));
     }
     Ok((main, params))
+}
+
+/// Whether a type or a parameter name uses only the characters that RFC 2045 allows. Others would
+/// have been in quotes, which are gone by now, and would mean something else when written back.
+fn is_mime_token(token: &str) -> bool {
+    let is_allowed = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`{|}~".contains(&b);
+    !token.is_empty() && token.bytes().all(is_allowed)
 }
 
 fn get_param<'a>(params: &'a [(String, String)], key_lower: &str) -> Option<&'a str> {
@@ -758,12 +766,20 @@ fn decode_quoted_printable(input: &[u8]) -> Vec<u8> {
     let mut i = 0usize;
     while i < input.len() {
         if input[i] == b'=' {
-            if i + 2 < input.len() && input[i + 1] == b'\r' && input[i + 2] == b'\n' {
-                i += 3;
-                continue;
-            }
-            if i + 1 < input.len() && input[i + 1] == b'\n' {
-                i += 2;
+            // At the end of a line, this joins it to the next one. Servers can add spaces after it.
+            let after = &input[i + 1..];
+            let spaces = after
+                .iter()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            let line_end = match &after[spaces..] {
+                [] => Some(0),
+                [b'\r', b'\n', ..] => Some(2),
+                [b'\n', ..] => Some(1),
+                _ => None,
+            };
+            if let Some(line_end) = line_end {
+                i += 1 + spaces + line_end;
                 continue;
             }
             if i + 2 < input.len() {
@@ -1100,40 +1116,6 @@ fn format_content_type_with_param(
     out
 }
 
-/// Windows-1252 byte to character. Mail labelled ISO-8859-1 is read the same way, as clients do.
-fn cp1252_char(b: u8) -> char {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
-        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
-        'ž', 'Ÿ',
-    ];
-    match b {
-        0x80..=0x9F => HIGH[(b - 0x80) as usize],
-        _ => b as char,
-    }
-}
-
-fn decode_utf16_for_email(bytes: &[u8], little_endian: bool) -> Result<Vec<u8>, &'static str> {
-    if !bytes.len().is_multiple_of(2) {
-        return Err("odd byte length in UTF-16 MIME body");
-    }
-    let units = bytes.as_chunks::<2>().0.iter().map(|c| {
-        if little_endian {
-            u16::from_le_bytes([c[0], c[1]])
-        } else {
-            u16::from_be_bytes([c[0], c[1]])
-        }
-    });
-    let mut out = String::with_capacity(bytes.len() / 2);
-    for ch in char::decode_utf16(units) {
-        match ch {
-            Ok(c) => out.push(c),
-            Err(_) => return Err("invalid UTF-16 surrogate in MIME body"),
-        }
-    }
-    Ok(out.into_bytes())
-}
-
 /// Honor and normalize MIME `charset` parameters for HTML/SVG parts into canonical UTF-8,
 /// failing closed on unsupported or ambiguous charsets (e.g. UTF-7, ISO-2022-*, Shift_JIS).
 fn transcode_mime_charset_to_utf8(
@@ -1156,17 +1138,17 @@ fn transcode_mime_charset_to_utf8(
         }
         "utf-16le" | "utf16le" => {
             let slice = decoded.strip_prefix(&[0xFF, 0xFE]).unwrap_or(&decoded);
-            Ok((decode_utf16_for_email(slice, true)?, true))
+            Ok((decode_utf16_strict(slice, true)?.into_bytes(), true))
         }
         "utf-16be" | "utf16be" => {
             let slice = decoded.strip_prefix(&[0xFE, 0xFF]).unwrap_or(&decoded);
-            Ok((decode_utf16_for_email(slice, false)?, true))
+            Ok((decode_utf16_strict(slice, false)?.into_bytes(), true))
         }
         "utf-16" | "utf16" => {
             if let Some(rest) = decoded.strip_prefix(&[0xFF, 0xFE]) {
-                Ok((decode_utf16_for_email(rest, true)?, true))
+                Ok((decode_utf16_strict(rest, true)?.into_bytes(), true))
             } else if let Some(rest) = decoded.strip_prefix(&[0xFE, 0xFF]) {
-                Ok((decode_utf16_for_email(rest, false)?, true))
+                Ok((decode_utf16_strict(rest, false)?.into_bytes(), true))
             } else {
                 // Default BOM-less UTF-16 as little-endian if odd bytes are NUL, else big-endian
                 let odd_nuls = decoded
@@ -1182,7 +1164,7 @@ fn transcode_mime_charset_to_utf8(
                     .filter(|c| c[0] == 0)
                     .count();
                 Ok((
-                    decode_utf16_for_email(&decoded, odd_nuls >= even_nuls)?,
+                    decode_utf16_strict(&decoded, odd_nuls >= even_nuls)?.into_bytes(),
                     true,
                 ))
             }
@@ -1403,6 +1385,17 @@ fn infer_extension_for_mime(mime: &str) -> &'static str {
         "text/csv" => "csv",
         "application/rtf" | "text/rtf" => "rtf",
         "message/rfc822" => "eml",
+        "text/calendar" => "ics",
+        "text/markdown" => "md",
+        // Mail programs show these as text.
+        "text/plain"
+        | "text/enriched"
+        | "text/rfc822-headers"
+        | "message/delivery-status"
+        | "message/disposition-notification"
+        | "message/feedback-report" => "txt",
+        // The usual name for one. Its content still has to be text.
+        "application/pgp-signature" | "application/pgp-keys" => "asc",
         _ => "bin",
     }
 }
@@ -2615,6 +2608,30 @@ pub(crate) fn protect_eml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Quotes are gone once a header is read, so what they hid would change it when written back.
+    #[test]
+    fn names_that_need_quotes_are_refused() {
+        for bad in [
+            "text/html; nam\"a(e=.tml\"",
+            "text/html; \"a;name\"=b",
+            "text/\"html;x\"",
+            "text/ht(ml",
+            "te<xt/html",
+            "text/html; na:me=a.bat",
+        ] {
+            let headers = format!("Subject: a\r\nContent-Type: {bad}\r\n\r\nx\r\n");
+            assert!(collect_mime_leaves(headers.as_bytes()).is_err(), "{bad}");
+        }
+        for good in [
+            "text/html; charset=utf-8",
+            "application/vnd.ms-excel.sheet.macroEnabled.12; name=\"a (1).xlsm\"",
+            "text/plain; format=flowed; delsp=yes; x-mac-type=\"54455854\"; name*0*=UTF-8''a",
+        ] {
+            let headers = format!("Subject: a\r\nContent-Type: {good}\r\n\r\nx\r\n");
+            assert!(collect_mime_leaves(headers.as_bytes()).is_ok(), "{good}");
+        }
+    }
 
     const NESTED: &str = "From: a@example.com\r\nMIME-Version: 1.0\r\n\
         Content-Type: multipart/mixed; boundary=\"OUT\"\r\n\r\npreamble\r\n\

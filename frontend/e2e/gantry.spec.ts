@@ -49,6 +49,16 @@ test.describe('Gantry E2E Workbench', () => {
     const toggle = page.getByRole('button', { name: 'Toggle theme' });
     await toggle.click();
     await expect(page.locator('html')).toHaveClass(/dark/);
+    // The page must be dark as soon as it is drawn, and no script may be refused.
+    const refused: string[] = [];
+    page.on('console', (message) => {
+      if (message.text().includes('Content Security Policy')) refused.push(message.text());
+    });
+    await page.reload({ waitUntil: 'commit' });
+    await page.waitForFunction(() => document.body !== null);
+    await expect(page.locator('html')).toHaveClass(/dark/);
+    await expect(toggle).toBeVisible();
+    expect(refused).toEqual([]);
     await toggle.click();
     await expect(page.locator('html')).not.toHaveClass(/dark/);
 

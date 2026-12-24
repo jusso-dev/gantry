@@ -120,7 +120,7 @@ fn push(out: &mut String, value: Option<f64>) -> Result<(), String> {
 }
 
 /// The type and data of the record at `at`.
-fn record(stream: &[u8], at: usize) -> Option<(u16, &[u8])> {
+pub(crate) fn record(stream: &[u8], at: usize) -> Option<(u16, &[u8])> {
     let head = stream.get(at..at + 4)?;
     let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
     let data = stream.get(at + 4..at + 4 + len)?;

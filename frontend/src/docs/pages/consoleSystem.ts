@@ -866,8 +866,8 @@ export const PAGES: DocPage[] = [
         id: 'purpose',
         heading: 'Purpose and access',
         paragraphs: [
-          'Open it from System → Status in the rail, or from the Live / Syncing / Offline · Stream indicator at the bottom of the rail. Any signed-in user can open the page. SIEM sink management, MDE status, full telemetry and the audit log are for administrators.',
-          'The page refreshes itself every 10 seconds, re-requesting status, sinks, ICAP, MDE and (for administrators) the audit log.',
+          'Open it from System → Status in the rail, or from the Live / Syncing / Offline · Stream indicator at the bottom of the rail. Any signed-in user can open the page. SIEM sink management, MDE status and full telemetry are for administrators. The audit log is for administrators, and for auditors with the highest clearance.',
+          'The page refreshes itself every 10 seconds, re-requesting status, sinks, ICAP, MDE and (for those who may read it) the audit log.',
         ],
         table: {
           headers: ['Section', 'Non-administrator', 'Administrator'],
@@ -903,7 +903,7 @@ export const PAGES: DocPage[] = [
             },
             { cells: ['Fast-path ingress & MCP endpoints', 'Visible.', 'Visible.'] },
             { cells: ['Service health', 'Name, stage and status; Runs and Errors show `0`.', 'Full.'] },
-            { cells: ['Security audit log', 'Not shown.', 'Visible.'] },
+            { cells: ['Security audit log', 'Shown to auditors only.', 'Visible.'] },
           ],
         },
       },
@@ -1021,7 +1021,7 @@ export const PAGES: DocPage[] = [
         id: 'sinks',
         heading: 'SIEM / Sentinel output sinks',
         paragraphs: [
-          'Description: "Forward verdicts and alerts to Sentinel, Syslog, Elastic, or webhooks." Administrators see Add sink; others see `Read-only · Admin required to manage sinks`. There is no sort, filter or paging, and no edit or enable/disable control: to change a sink, delete it and add it again.',
+          'Description: "Forward verdicts, alerts, and, if chosen, the audit log to Sentinel, Syslog, Elastic, or webhooks." Administrators see Add sink; others see `Read-only · Admin required to manage sinks`. There is no sort, filter or paging, and no edit or enable/disable control: to change a sink, delete it and add it again.',
           'Sinks created from environment variables appear with IDs such as `env-cef-syslog`, `env-sentinel-webhook`, `env-elastic-ecs`, `env-generic-webhook`, `env-splunk-hec` and `env-mde-indicators`.',
           'Empty state: "No SIEM output sinks configured yet. Click Add sink above or configure via `GANTRY_SYSLOG_ADDR`, `GANTRY_SENTINEL_WEBHOOK_URL`, `GANTRY_ELASTIC_URL`, or `GANTRY_WEBHOOK_URL`."',
         ],
@@ -1046,7 +1046,7 @@ export const PAGES: DocPage[] = [
                 'Display target from the server (for syslog `udp://host:port`; Elastic URL with ` (index=…)`). Secrets are redacted. Full value in the tooltip.',
               ],
             },
-            { cells: ['Min score', '`≥ {min_score}`'] },
+            { cells: ['Sends', '`Scans ≥ {min_score}`, and `Audit log` if the sink gets that too'] },
             {
               cells: [
                 'Sent / errors',
@@ -1080,9 +1080,9 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'audit-log',
-        heading: 'Security audit log (administrators)',
+        heading: 'Security audit log (administrators and auditors)',
         paragraphs: [
-          'The header shows `({total})`, an action filter field (placeholder `Filter action (e.g. auth.login)`) and a Refresh button. The table shows the 50 most recent matching entries, newest first. There is no paging, even when the total is over 50.',
+          'The header shows `({total})`, or `Newest 50 of {total}` when there are more, an action filter field (placeholder `Filter action (e.g. auth.login)`) and a Refresh button. The table shows the 50 most recent matching entries, newest first. There is no paging, even when the total is over 50.',
         ],
         table: {
           headers: ['Column', 'Content'],
@@ -1392,6 +1392,7 @@ export const PAGES: DocPage[] = [
             body: 'CEF Syslog: Protocol, Syslog Host / IP and Port. Sentinel: Target Webhook URL and optional Bearer Token. Elastic: URL or NDJSON file name, Index / Data Stream Name and optional API key. Generic Webhook: URL and optional Secret Header Value. MDE: Geo Endpoint, Tenant ID, Client ID, either the secret env var name (set that variable on the server) or an inline secret, Indicator Action and Expiration (days).',
           },
           { title: 'Set the Minimum Score Threshold', body: 'Default `500`.' },
+          { title: 'Tick Also send the audit log if you want it', body: 'Sends who signed in, changed a setting or reviewed a transfer, whatever the minimum score. File names and other details stay in Gantry. Not available for Defender.' },
           {
             title: 'Click Create sink',
             body: 'Success: toast `Added SIEM sink "{name}"`, the dialog closes and resets, the sink appears in the table, and `siem.sink.add` is written to the audit log. Failure: a toast with the client or server message, and the dialog stays open.',
@@ -1414,9 +1415,9 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'flow-audit',
-        heading: 'Flow: read and filter the audit log (administrator)',
+        heading: 'Flow: read and filter the audit log (administrator or auditor)',
         steps: [
-          { title: 'Scroll to Security audit log', body: 'Only administrators see this section.' },
+          { title: 'Scroll to Security audit log', body: 'Only administrators and auditors see this section. An auditor also needs the highest clearance, because entries can name files of any classification.' },
           {
             title: 'Enter an action filter',
             body: 'For example `auth.login`, or a prefix with a trailing `*` such as `user.*`.',
@@ -1433,7 +1434,7 @@ export const PAGES: DocPage[] = [
         heading: 'Tasks without console controls',
         bullets: [
           'Dead-letter queue: `GET /api/v4/system/sinks/{id}/dlq` lists up to 200 failed events and `POST /api/v4/system/sinks/{id}/dlq/replay` replays up to 200 (administrators; writes `siem.dlq.replay`).',
-          'Audit integrity and export: `GET /api/v4/system/audit/verify` checks the hash chain; `GET /api/v4/system/audit/export?format=json|csv` exports, with optional RFC 3339 `from` and `to` (administrators).',
+          'Audit integrity and export: `GET /api/v4/system/audit/verify` checks the hash chain; `GET /api/v4/system/audit/export?format=json|csv` exports up to 50,000 entries, with optional RFC 3339 `from` and `to`. If `truncated` is true there are more: ask again with `after_id` set to `next_after_id` (administrators and auditors).',
         ],
       },
       {
@@ -1463,7 +1464,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Permission denied',
-                'No `403` page. Non-administrators see read-only labels, no audit section and fallback values where data is withheld.',
+                'No `403` page. Non-administrators see read-only labels, no audit section (unless they are auditors) and fallback values where data is withheld.',
               ],
             },
           ],
@@ -1478,7 +1479,7 @@ export const PAGES: DocPage[] = [
           '`GET /api/v4/system/mde/`: MDE three-layer status (administrator session, or administrator API key with `E` or `C`).',
           '`GET /api/v4/system/sinks/`, `POST /api/v4/system/sinks/`: list and add sinks (administrators).',
           '`DELETE /api/v4/system/sinks/{id}/`, `POST /api/v4/system/sinks/{id}/test/`: remove and test a sink (administrators).',
-          '`GET /api/v4/system/audit/?limit=&offset=&action=`: audit log, `limit` clamped to 1–500 (administrators).',
+          '`GET /api/v4/system/audit/?limit=&offset=&action=`: audit log, `limit` clamped to 1–500 (administrators and auditors).',
           '`GET /metrics`: Prometheus metrics (administrators unless `GANTRY_METRICS_PUBLIC=true`).',
           '`GET /readyz`, `GET /healthz`, `GET /api/v4/openapi.json`: no authentication.',
           '`WS /api/v4/ws/events`: the event stream behind the rail’s Stream indicator.',
@@ -1510,7 +1511,7 @@ export const PAGES: DocPage[] = [
         id: 'layout',
         heading: 'Layout',
         paragraphs: [
-          'Heading Users, subheading "Manage operator accounts, roles, and TLP clearance levels.", a Refresh button and a Create user button. Rows are in username order. There is no search, filter, sort or paging.',
+          'Heading Users, subheading "Manage operator accounts, roles, and clearance levels.", a Refresh button and a Create user button. Rows are in username order. There is no search, filter, sort or paging.',
         ],
         table: {
           headers: ['Column', 'Content'],
@@ -1574,8 +1575,8 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Max Classification',
-                '`TLP:CLEAR`, `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, `TLP:RED`; default is the deployment’s unrestricted marking if listed, otherwise `TLP:CLEAR`',
-                'The user’s clearance ceiling; items above it are hidden or refused. Under the AU PSPF/ISM preset these map to `OFFICIAL`, `OFFICIAL: Sensitive`, `PROTECTED`, `SECRET` (`TLP:AMBER+STRICT` and `TLP:RED`). `TOP SECRET` cannot be selected here.',
+                'Your deployment’s markings, lowest first; the unrestricted one is the default',
+                'The user’s clearance ceiling; items above it are hidden or refused. Caveats and groups cannot be chosen here.',
               ],
             },
             {
@@ -1583,6 +1584,13 @@ export const PAGES: DocPage[] = [
                 'Grant Administrator privileges',
                 'Unchecked',
                 'Sets administrator rights. Roles become `administration`, `submission_create`, `submission_view` when checked, or `submission_create`, `submission_view` when not.',
+              ],
+            },
+            {
+              cells: [
+                'Ask for a new password at first sign-in',
+                'Checked',
+                'The user has to choose a new password before anything else. Sent as `must_change_password`.',
               ],
             },
             {

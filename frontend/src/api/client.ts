@@ -431,7 +431,7 @@ export const userApi = {
   get: (username: string) => apiRequest<User>(`/api/v4/user/${encodeURIComponent(username)}/`),
   save: (
     username: string,
-    data: Partial<User> & { password?: string; current_password?: string; create_only?: boolean }
+    data: Partial<User> & { password?: string; current_password?: string; create_only?: boolean; must_change_password?: boolean }
   ) =>
     apiRequest<{ success: boolean }>(`/api/v4/user/${encodeURIComponent(username)}/`, {
       method: 'POST',

@@ -249,7 +249,7 @@ If the clipboard write fails: "Clipboard write blocked by browser permissions."
 | Control | Type | Options/default | Validation | Action/API |
 | --- | --- | --- | --- | --- |
 | **Refresh** | Button | — | — | `GET /api/v4/auth/mfa/status` |
-| Status line | Display | "TOTP enabled" + `Protected`, "Verification pending" + `Not enabled` (status response has `pending: true`), or "TOTP not enrolled" + `Not enabled`; `Remaining recovery codes: <n>`; `Enrolled <timestamp>` when known | — | — |
+| Status line | Display | "TOTP enabled" + `Protected`, "Verification pending" + `Not enabled` (status response has `pending: true`), or "TOTP not enrolled" + `Not enabled`; `Remaining recovery codes: <n>`; `Enrolled <timestamp>` when known. People who use single sign-on see "Handled by your identity provider" + `Accepted at this sign-in` or `Not confirmed at this sign-in`, and no buttons | — | — |
 | **Enroll TOTP MFA** / **Re-enroll TOTP secret** | Primary button, shown when MFA is not enabled; reads **Re-enroll TOTP secret** while verification is pending | — | — | With authentication on, toggles the password form below. With `--no-auth`, calls `POST /api/v4/auth/mfa/enroll` with body `{}` directly. |
 | **Confirm your current password** + **Generate secret** | Password field and submit button, shown only with authentication on | Empty | UI: blank → "Enter your current password to start MFA enrollment." Backend: API keys rejected; `409` if MFA already enabled; `401 "Invalid current password"`; rate-limited (5 attempts) | `POST /api/v4/auth/mfa/enroll` body `{"current_password":"…"}`. **Cancel** hides the form and clears the password. |
 | Base32 secret + **Copy** | Display + button | — | — | Copies the secret; toast "Copied Base32 TOTP secret" |
@@ -312,6 +312,7 @@ The form always sends `kind: "watched_folder"` for new connectors. There is no k
 | **Group → clearance mappings** | Row editor | No rows | Rows with blank group or value are dropped | `clearance_mappings` |
 | **Allowed Entra tenant IDs** | Text | Empty | — | `allowed_tenant_ids`. Only needed when the issuer URL covers several tenants. |
 | **Create an account when someone first signs in** | Checkbox | Off | — | `allow_jit_provisioning`. While it is off, nobody new can sign in with this provider. |
+| **This provider always asks for a second factor** | Checkbox | Off | — | `enforces_mfa`. Lets people from this provider review transfers under `GANTRY_REQUIRE_MFA`. Not needed if its tokens say so (`mfa` in `amr`). |
 | **Enable OIDC provider** | Checkbox | Checked | — | `enabled`. Enabled providers appear on the sign-in page. |
 | **Save OIDC provider** | Submit | — | As above | `PUT /api/v4/auth/sso/providers/{id}` |
 
@@ -358,7 +359,7 @@ After a successful submit the queue is reloaded in the background.
 
 ### 5. Approve a transfer (single approver)
 
-Requirements: you are an admin or have the `approver` role; you are not the transfer's submitter or sponsor; you have the clearance for its source, target and any detected marking; and, if the server sets `GANTRY_REQUIRE_MFA`, you have active TOTP MFA.
+Requirements: you are an admin or have the `approver` role; you are not the transfer's submitter or sponsor; you have the clearance for its source, target and any detected marking; and, if the server sets `GANTRY_REQUIRE_MFA`, you signed in with a second factor.
 
 1. Select a `Pending review` item.
 2. Read the details and **Hold reasons**.
@@ -374,7 +375,7 @@ The backend refuses approval (403) when:
 - The transfer fails the live policy evaluation or was held as `directional_blocked`, and there is no permitted admin urgent override: "Transfer violates current directional policy and cannot be approved without an administrator urgent_override permitted by policy".
 - There is no CDR-clean artefact while hazards are present or the policy requires CDR, or there are content-policy hazards, and there is no permitted admin urgent override: "Cannot approve transfer with unresolved security or content-policy hazards without a permitted administrator urgent_override".
 
-Other review failures: `409 "Transfer '<id>' is in status '<status>' and cannot be reviewed"`; `409 "Transfer '<id>' has expired and cannot be reviewed"`; `409 "Transfer '<id>' was already reviewed, updated, or expired concurrently"`; `403 "Organization policy (GANTRY_REQUIRE_MFA) requires active TOTP MFA enrollment before approving or reviewing cross-domain transfers"`.
+Other review failures: `409 "Transfer '<id>' is in status '<status>' and cannot be reviewed"`; `409 "Transfer '<id>' has expired and cannot be reviewed"`; `409 "Transfer '<id>' was already reviewed, updated, or expired concurrently"`; `403 "Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA)…"`, which goes on to say what to do.
 
 ### 6. Approve as a second (or further) approver
 

@@ -18,7 +18,7 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
 use serde_json::{Map, Value};
 
-use super::{is_timed_out, sha256_hex, ReportCollector};
+use super::{file_name, is_timed_out, sha256_hex, ReportCollector};
 
 const MAX_XML_DEPTH: usize = 128;
 const MAX_JSON_DEPTH: usize = 64;
@@ -33,8 +33,11 @@ pub(crate) fn looks_like_xml(bytes: &[u8]) -> bool {
     trimmed.starts_with(b"<?xml")
 }
 
-pub(crate) fn looks_like_json(_bytes: &[u8], file_type: &str, lower_name: &str) -> bool {
-    matches!(file_type, "text/json" | "application/json") || lower_name.ends_with(".json")
+pub(crate) fn looks_like_json(file_type: &str, name: &str) -> bool {
+    matches!(file_type, "text/json" | "application/json")
+        || file_name::opens_as_json(name)
+        // In a file that opens as text, JSON is text.
+        || (file_type == "code/json" && !file_name::is_plain_text(name, false))
 }
 
 /// Pure-Rust XML Deep CDR rebuilder (`xml-cdr`).
@@ -294,7 +297,7 @@ pub(crate) fn protect_xml(
                 browser_active |= active;
                 depth += 1;
                 elements_seen += 1;
-                if depth > MAX_XML_DEPTH || elements_seen > policy.sys.max_object_count {
+                if depth > MAX_XML_DEPTH || elements_seen > policy.sys.max_element_count() {
                     collector.record_issue(
                         6106,
                         "XML-LIMIT",
@@ -352,7 +355,7 @@ pub(crate) fn protect_xml(
                 browser_ns |= ns;
                 browser_active |= active;
                 elements_seen += 1;
-                if depth + 1 > MAX_XML_DEPTH || elements_seen > policy.sys.max_object_count {
+                if depth + 1 > MAX_XML_DEPTH || elements_seen > policy.sys.max_element_count() {
                     collector.record_issue(
                         6106,
                         "XML-LIMIT",
@@ -720,6 +723,33 @@ fn shield_precise_numbers(text: &str, tag: &str) -> (String, Vec<String>) {
     (out, tokens)
 }
 
+/// Put the numbers back that [`shield_precise_numbers`] took out.
+fn unshield_precise_numbers(json: &str, tag: &str, tokens: &[String]) -> String {
+    let start = format!("\"{tag}");
+    let mut out = String::with_capacity(json.len());
+    let mut rest = json;
+    while let Some((before, after)) = rest.split_once(&start) {
+        out.push_str(before);
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let token = after[..digits]
+            .parse()
+            .ok()
+            .and_then(|n: usize| tokens.get(n));
+        match token {
+            Some(token) if after[digits..].starts_with('"') => {
+                out.push_str(token);
+                rest = &after[digits + 1..];
+            }
+            _ => {
+                out.push_str(&start);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The parser accepts any text as a name, but XML readers do not. Characters outside ASCII are left to
 /// them.
 fn is_xml_name(name: &str) -> bool {
@@ -902,7 +932,7 @@ pub(crate) fn protect_json(
     };
 
     let mut nodes_seen = 0usize;
-    let max_nodes = policy.sys.max_object_count.max(1024);
+    let max_nodes = policy.sys.max_element_count().max(1024);
     let canonical = match canonicalize_json_value(parsed, 1, max_nodes, &mut nodes_seen) {
         Ok(v) => v,
         Err(err) => {
@@ -940,12 +970,7 @@ pub(crate) fn protect_json(
 
     collector.object_count = nodes_seen.max(1);
     let rebuilt = match serde_json::to_string(&canonical) {
-        Ok(mut json) => {
-            for (n, token) in precise_numbers.iter().enumerate() {
-                json = json.replacen(&format!("\"{shield_tag}{n}\""), token, 1);
-            }
-            json.into_bytes()
-        }
+        Ok(json) => unshield_precise_numbers(&json, &shield_tag, &precise_numbers).into_bytes(),
         Err(err) => {
             collector.record_issue(
                 6204,
@@ -1021,6 +1046,35 @@ pub(crate) fn protect_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Map files hold hundreds of thousands of these. Putting each back with a search of the whole
+    /// file took hours.
+    #[test]
+    fn long_numbers_are_kept_and_do_not_slow_the_file_down() {
+        let numbers: Vec<String> = (0..200_000)
+            .map(|n| format!("151.2092999999999{n:06}"))
+            .collect();
+        let json = format!("{{\"b\":[{}],\"a\":\"1\"}}", numbers.join(","));
+        let policy = CdrPolicy::preset_default();
+        let started = Instant::now();
+        let (report, out) = crate::cdr::protect_bytes(json.as_bytes(), "", "a.geojson", &policy);
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+        let expected = format!("{{\"a\":\"1\",\"b\":[{}]}}", numbers.join(","));
+        assert!(
+            out == Some(expected.into_bytes()),
+            "{:?}",
+            report.issue_items
+        );
+
+        let tokens = ["1".to_string(), "2".to_string()];
+        for (json, expected) in [
+            (r#"["n-1","n-0"]"#, "[2,1]"),
+            (r#"["n-2","n-","n-0x","n-1"]"#, r#"["n-2","n-","n-0x",2]"#),
+            (r#"{"a":"n-0"}"#, r#"{"a":1}"#),
+        ] {
+            assert_eq!(unshield_precise_numbers(json, "n-", &tokens), expected);
+        }
+    }
 
     #[test]
     fn elements_and_attributes_need_a_real_name() {

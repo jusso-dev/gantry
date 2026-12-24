@@ -499,3 +499,63 @@ async fn imported_intel_is_stored_at_the_senders_level_or_higher() {
         assert_eq!(entry.sources[0].classification, want, "{name}");
     }
 }
+
+/// Behind a load balancer every request comes from the same address. Without help, one person
+/// guessing passwords would lock everybody out.
+#[tokio::test]
+async fn password_guessing_through_a_proxy_only_locks_out_the_one_guessing() {
+    use std::net::SocketAddr;
+
+    use axum::extract::ConnectInfo;
+    use gantry_server::TrustedProxies;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage =
+        gantry_store::Storage::open(dir.path(), gantry_markings::ClassificationEngine::default())
+            .unwrap();
+    let engine = gantry_core::GantryEngine::with_defaults(storage);
+    engine.bootstrap().unwrap();
+    engine
+        .db()
+        .seed_default_admin("right-password", "TLP:RED")
+        .unwrap();
+    let state = gantry_server::AppState::new(engine.clone(), false, None, 500)
+        .with_trusted_proxies(TrustedProxies::parse("10.0.0.0/8").unwrap());
+    let app = gantry_server::build_router(state);
+    let log_in = |from: &'static str, user: String, password: &'static str| {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v4/auth/login")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", from)
+            .body(axum::body::Body::from(
+                serde_json::json!({ "user": user, "password": password }).to_string(),
+            ))
+            .unwrap();
+        let proxy: SocketAddr = "10.0.0.7:5000".parse().unwrap();
+        request.extensions_mut().insert(ConnectInfo(proxy));
+        let app = app.clone();
+        async move {
+            tower::ServiceExt::oneshot(app, request)
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    for n in 0..61 {
+        // It claims to be somewhere else each time, but the proxy adds where it really is.
+        let status = log_in("198.51.100.99, 203.0.113.5", format!("guess{n}"), "wrong").await;
+        assert_eq!(status, 401);
+    }
+    let blocked = log_in("203.0.113.5", "admin".to_string(), "right-password").await;
+    assert_eq!(blocked, 401, "the address has used up its attempts");
+    let other = log_in("203.0.113.6", "admin".to_string(), "right-password").await;
+    assert_eq!(other, 200, "nobody else is affected");
+
+    let (log, _) = engine
+        .db()
+        .list_audit_logs(1, 0, Some("auth.login"))
+        .unwrap();
+    assert_eq!(log[0].detail["client_ip"], "203.0.113.6");
+}

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use regex::Regex;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 use unicode_security::confusable_detection::skeleton;
@@ -137,15 +138,21 @@ fn english_lookalike(c: char) -> Option<char> {
 /// `source` is plain text already. Some of `source` is left out, so search that as well.
 pub fn displayed_text(source: &str) -> Option<String> {
     if source.trim_start().starts_with("{\\rtf") {
-        return Some(rtf_text(source));
+        let mut all = rtf_text(source, false);
+        let shown = rtf_text(source, true);
+        if shown != all {
+            all.push('\n');
+            all.push_str(&shown);
+        }
+        return Some(all);
     }
     // A web page shows `\u0050` as it stands, and a program reading JSON does not. The file does not
     // say which it is for, so give both readings.
-    let shown = visible_html_text(source);
+    let shown = html_readings(source);
     let Some(unescaped) = without_unicode_escapes(source) else {
         return shown;
     };
-    let shown_unescaped = visible_html_text(&unescaped);
+    let shown_unescaped = html_readings(&unescaped);
     let readings = [shown, Some(unescaped), shown_unescaped];
     Some(
         readings
@@ -256,10 +263,11 @@ const RTF_SEPARATE: &[&str] = &[
 
 /// The text of an RTF document. Formatting codes may appear anywhere, even inside a word:
 /// `\b PROT\b0 ECTED`.
-fn rtf_text(source: &str) -> String {
+fn rtf_text(source: &str, leave_out_hidden: bool) -> String {
     #[derive(Clone, Copy)]
     struct Group {
         is_data: bool,
+        is_hidden: bool,
         is_separate: bool,
         /// How many characters after `\u` repeat it for programs that do not know Unicode.
         repeats: usize,
@@ -267,6 +275,7 @@ fn rtf_text(source: &str) -> String {
     let mut out = String::with_capacity(source.len() / 2);
     let mut group = Group {
         is_data: false,
+        is_hidden: false,
         is_separate: false,
         repeats: 1,
     };
@@ -308,13 +317,21 @@ fn rtf_text(source: &str) -> String {
                         "u" => {
                             to_skip = group.repeats;
                             let code = number.unwrap_or(0).rem_euclid(0x10000) as u32;
-                            if !group.is_data {
+                            if !(group.is_data || leave_out_hidden && group.is_hidden) {
                                 out.extend(char::from_u32(code).filter(|&c| !is_invisible(c)));
                             }
                             continue;
                         }
                         "uc" => {
                             group.repeats = number.unwrap_or(1).clamp(0, 16) as usize;
+                            continue;
+                        }
+                        "v" => {
+                            group.is_hidden = number != Some(0);
+                            continue;
+                        }
+                        "plain" => {
+                            group.is_hidden = false;
                             continue;
                         }
                         "bin" => {
@@ -356,7 +373,7 @@ fn rtf_text(source: &str) -> String {
         };
         if to_skip > 0 {
             to_skip -= 1;
-        } else if !group.is_data && !is_invisible(shown) {
+        } else if !(group.is_data || leave_out_hidden && group.is_hidden) && !is_invisible(shown) {
             out.push(shown);
         }
     }
@@ -390,7 +407,7 @@ fn rtf_control_word(source: &str, start: usize) -> (&str, Option<i32>, usize) {
 /// Returns `None` if `source` has neither.
 ///
 /// Attributes and comments are left out, so search `source` as well.
-fn visible_html_text(source: &str) -> Option<String> {
+fn visible_html_text(source: &str, leave_out_hidden: bool) -> Option<String> {
     let bytes = source.as_bytes();
     let is_tag = |i: usize| {
         bytes
@@ -433,15 +450,73 @@ fn visible_html_text(source: &str) -> Option<String> {
             .unwrap_or(source.len() - name_start);
         let name = source[name_start..name_start + name_len].to_ascii_lowercase();
         let closing = name_start == i + 2;
-        i = tag_end(bytes, name_start + name_len);
+        let settings = name_start + name_len;
+        i = tag_end(bytes, settings);
         if !closing && matches!(name.as_str(), "script" | "style") {
             i = find_closing(source, i, &name);
+        } else if leave_out_hidden && !closing && is_hidden(&source[settings..i]) {
+            i = find_end_of_element(source, i, &name);
         } else if LINE_ELEMENTS.binary_search(&name.as_str()).is_ok() {
             out.push('\n');
         }
     }
     out.push_str(&source[i..]);
     changed.then_some(out)
+}
+
+/// The text of a web page, and a second time without what its own settings hide if there is any. A
+/// word can be broken up with letters that nobody sees.
+fn html_readings(source: &str) -> Option<String> {
+    let mut all = visible_html_text(source, false)?;
+    if let Some(shown) = visible_html_text(source, true).filter(|shown| *shown != all) {
+        all.push('\n');
+        all.push_str(&shown);
+    }
+    Some(all)
+}
+
+/// Whether the settings of an element hide it.
+fn is_hidden(settings: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    settings.len() > 6
+        && RE
+            .get_or_init(|| {
+                Regex::new(concat!(
+                    r"(?i)display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|mso-hide\s*:\s*all",
+                    r"|(?:font-size|opacity)\s*:\s*0*\.?0+\s*(?:[a-z%;!}'\x22]|$)",
+                    r"|^(?:[^'\x22]|'[^']*'|\x22[^\x22]*\x22)*\shidden(?:[\s=/>]|$)",
+                ))
+                .expect("hidden element regex")
+            })
+            .is_match(settings)
+}
+
+/// The position after the element that starts before `from`, counting others of the same name inside
+/// it. An element that is not closed goes on to the end.
+fn find_end_of_element(source: &str, from: usize, name: &str) -> usize {
+    let bytes = source.as_bytes();
+    let mut open = 1usize;
+    let mut i = from;
+    while let Some(next) = source[i..].find('<') {
+        i += next + 1;
+        let closing = bytes.get(i) == Some(&b'/');
+        i += usize::from(closing);
+        let is_same = bytes
+            .get(i..i + name.len())
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(name.as_bytes()))
+            && !bytes
+                .get(i + name.len())
+                .is_some_and(u8::is_ascii_alphanumeric);
+        if !is_same {
+            continue;
+        }
+        i = tag_end(bytes, i + name.len());
+        open = if closing { open - 1 } else { open + 1 };
+        if open == 0 {
+            return i;
+        }
+    }
+    source.len()
 }
 
 /// Where a tag ends, given a position after its name. `>` inside a quoted value does not end it.
@@ -586,20 +661,51 @@ mod tests {
             "PRO<a title='&'>TECTED</a>",
             "PRO<b don't>TECTED",
         ] {
-            let text = visible_html_text(source).expect(source);
+            let text = visible_html_text(source, false).expect(source);
             assert_eq!(text.trim(), "PROTECTED", "{source}");
         }
         assert_eq!(
-            visible_html_text("<td>12</td><td>34</td>a&nbsp;b").unwrap(),
+            visible_html_text("<td>12</td><td>34</td>a&nbsp;b", false).unwrap(),
             "\n12\n\n34\na b"
         );
         for source in ["a < b & c", "AT&T", "I <3 you", ""] {
-            assert_eq!(visible_html_text(source), None, "{source}");
+            assert_eq!(visible_html_text(source, false), None, "{source}");
         }
         for source in [
             "<", "&", "&#", "&#x", "<!--", "</", "<a", "<a b='", "<script>", "é<é&é",
         ] {
-            let _ = visible_html_text(source);
+            let _ = visible_html_text(source, false);
+        }
+    }
+
+    #[test]
+    fn letters_that_a_document_hides_do_not_break_up_a_word() {
+        for source in [
+            "PRO<span style='font-size:0'>x</span>TECTED",
+            "PRO<SPAN STYLE=\"color:red; Font-Size: 0px\">x<span>y</span>z</SPAN>TECTED",
+            "PRO<i style=\"display : none\">x</i>TECTED",
+            "PRO<b style='mso-hide:all'>x</b>TECTED",
+            "PRO<b hidden>x</b>TECTED",
+            "PRO<b class=\"a\" hidden=\"\">x</b>TECTED",
+            "<i>PROTECTED</i><div style='visibility:hidden'>x",
+            r"{\rtf1 PRO{\v x}TECTED}",
+            r"{\rtf1 PRO\v x\v0 TECTED}",
+        ] {
+            let text = displayed_text(source).expect(source);
+            assert!(text.contains("PROTECTED"), "{source}: {text}");
+            assert!(text.contains('x'), "{source}: {text}");
+        }
+        for source in [
+            "PRO<b style='font-size:0.9em'>x</b>TECTED",
+            "PRO<b style='opacity:0.5'>x</b>TECTED",
+            "PRO<b title='a hidden b'>x</b>TECTED",
+            "PRO<b data-hidden=1>x</b>TECTED",
+        ] {
+            let text = displayed_text(source).expect(source);
+            assert_eq!(text, "PROxTECTED", "{source}");
+        }
+        for source in ["<b hidden", "<b hidden><b hidden></b", "<b hidden></"] {
+            let _ = displayed_text(source);
         }
     }
 

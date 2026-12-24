@@ -2,7 +2,9 @@ pub mod binary_inspector;
 pub mod cdr;
 pub mod characterize;
 pub mod clamav;
+pub mod data_uri;
 pub mod dlp;
+pub mod drawings;
 pub mod embedded;
 pub mod external_intel;
 pub mod extract;
@@ -10,7 +12,12 @@ pub mod frankenstrings;
 pub mod icap_av;
 pub mod mde;
 pub mod metadefender_core;
+pub mod net_guard;
+mod office_pictures;
+pub mod office_text;
 pub mod ole2_text;
+pub mod pdf_extras;
+mod pdf_strips;
 pub mod pdf_text;
 pub mod picture_text;
 pub mod safelist_badlist;
@@ -22,6 +29,7 @@ pub mod tip;
 pub mod visible_text;
 mod xls;
 mod xlsb;
+pub mod xml_text;
 pub mod yara_scanner;
 
 use std::sync::Arc;
@@ -39,8 +47,8 @@ pub const SCAN_UNAVAILABLE_KEY: &str = "scan_unavailable";
 pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
     apply_image_watermark, apply_pdf_watermark, decode_encoded_words, disarm_bytes,
-    extract_mime_parts, protect_bytes, CdrReport, CdrSanitizerService, DisarmedElement, MimePart,
-    MimePartKind,
+    extract_mime_parts, preceded_document, protect_bytes, CdrReport, CdrSanitizerService,
+    DisarmedElement, MimePart, MimePartKind, Preceded,
 };
 pub use characterize::CharacterizeService;
 pub use clamav::{
@@ -54,7 +62,7 @@ pub use dlp::{
 };
 pub use embedded::{rtf_objects, EmbeddedFile};
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
-pub use extract::{unpack_compressed, ExtractService};
+pub use extract::{holds_encrypted_text, unpack_compressed, ExtractService};
 pub use frankenstrings::FrankenStringsService;
 pub use icap_av::{
     check_icap_av_health, extract_icap_threat, parse_icap_av_endpoints, probe_icap_av_endpoint,
@@ -489,6 +497,35 @@ mod tests {
         let out_deep = svc.execute(&req_deep).await.unwrap();
         assert_eq!(out_deep.total_score(), -1000);
         assert!(!out_deep.drop_file);
+    }
+
+    #[tokio::test]
+    async fn a_large_file_in_an_archive_is_passed_over_and_the_rest_is_scanned() {
+        // It repeats too far apart for the compression to notice.
+        let video: Vec<u8> = (0..26u32 << 18)
+            .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
+            .collect();
+        let mut program = vec![0u8; 0x200];
+        program[..2].copy_from_slice(b"MZ");
+        program[0x3C] = 0x80;
+        program[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let zip = make_zip(&[("video.mp4", &video), ("setup.exe", &program)]);
+        let request = make_request(
+            "holiday.zip",
+            zip,
+            Arc::new(NoopListLookup),
+            Arc::new(DefaultSignatureProvider),
+            false,
+        );
+        let out = ExtractService::new().execute(&request).await.unwrap();
+        let rules: Vec<&str> = out
+            .sections
+            .iter()
+            .filter_map(|s| s.heuristic.as_ref().map(|h| h.heur_id.as_str()))
+            .collect();
+        assert_eq!(rules, ["EXT-3"], "only the program counts");
+        let reason = out.temp_data_updates[SCAN_INCOMPLETE_KEY].to_string();
+        assert!(reason.contains("'video.mp4' is larger than"), "{reason}");
     }
 
     #[tokio::test]

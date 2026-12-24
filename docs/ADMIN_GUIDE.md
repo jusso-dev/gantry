@@ -196,7 +196,7 @@ Gantry enforces role-based access control and **Separation of Duties** across cr
 | :--- | :--- | :--- |
 | `is_admin: true` *(the `administration` role is a label only)* | Platform administrator | Full configuration, user management, SIEM sinks, threat feed imports, connectors, urgent overrides |
 | `approver` | Cross-domain release officer | View quarantine queue and `approve` / `remediate` / `reject` quarantined transfers |
-| `auditor` | Compliance & security auditor | Inspect compliance/quarantine records and audit trails without release authority |
+| `auditor` | Compliance & security auditor | Inspect compliance/quarantine records without release authority. With the highest clearance, also read, verify, and export the audit log |
 | `submitter` | Transfer / file submitter | Label only; no handler checks it. Any signed-in user can submit files and initiate cross-domain transfers |
 | `user` | Standard analyst | Triage submissions, alerts, Clean File CDR, and own items within clearance |
 
@@ -229,7 +229,9 @@ Each operator (especially `admin` and `approver` accounts) should enroll RFC 623
 4. Enter the 6-digit code and click **Verify & activate** (`POST /api/v4/auth/mfa/verify`).
 5. Subsequent logins will return an MFA challenge requiring a 6-digit `totp_code` or single-use `recovery_code` (strictly rate-limited to 5 attempts per window).
 
-`GANTRY_REQUIRE_MFA=true` is enforced in one place only: reviewing quarantined transfers (`POST /api/v4/transfer/quarantine/{id}/review`) is refused for reviewers who have not enrolled TOTP. It does not force MFA at sign-in or for admin changes.
+`GANTRY_REQUIRE_MFA=true` is enforced in one place only: reviewing quarantined transfers (`POST /api/v4/transfer/quarantine/{id}/review`) is refused for reviewers who did not use a second factor when they signed in. It does not force MFA at sign-in or for admin changes.
+
+People who use single sign-on do not get asked for a Gantry code, so for them the second factor is up to the identity provider. It counts if the provider's token says so (`mfa` in the `amr` claim), or if you tick **This provider always asks for a second factor** in its settings. Tick it only if the provider enforces that for everybody, because Gantry cannot check. Entra ID leaves `amr` out, so it needs the tick.
 
 To reset a user's MFA (for example a lost device), an administrator calls `DELETE /api/v4/user/{username}/mfa`; there is no console control for this. It also signs the user out everywhere and revokes their API keys.
 
@@ -251,6 +253,7 @@ Configure single sign-on (Entra ID / Azure AD, Okta, Keycloak, Authentik, PingFe
    - **Group Claim**: `groups`
    - **Role Mappings**: map IdP group names/IDs to Gantry roles (e.g. `SG-Gantry-Approvers` → `approver`, `SG-Gantry-Auditors` → `auditor`, `SG-Gantry-Admins` → `admin`). Only a mapped role of `admin` or `administrator` grants administrator rights; `administration` does not.
    - **Clearance Mappings**: map IdP groups to max classification (e.g. `SG-Clearance-NV1` → `SECRET`)
+   - **This provider always asks for a second factor**: see [Enforcing TOTP MFA](#3-enforcing-totp-mfa--recovery-codes) above.
    - **Create an account when someone first signs in**: tick this unless everyone already has an account from this provider. While it is off, nobody new can sign in.
 4. Save, sign out, and use the **Continue with …** button on the sign-in page. If it fails, the reason is in **Status → Security Audit Log** under `auth.oidc.authorize` if the provider's page never opened, and `auth.oidc.callback` if it did.
 
@@ -499,6 +502,7 @@ For automated pipeline callers invoking `POST /api/v4/transfer/submit`:
   3. Gantry signs every callback with two headers:
      - `X-Gantry-Timestamp`: Unix epoch seconds
      - `X-Gantry-Signature-256`: `sha256=<hex>` HMAC-SHA256 over `{timestamp}.{raw_body}`
+  4. A callback has the transfer's ID, status, and direction, but not the file name, markings, or reasons. Fetch those with `GET /api/v4/transfer/status/{id}`.
 
 ---
 
@@ -567,7 +571,7 @@ Open **System → Status** (`/status`) to add, test (`POST /api/v4/system/sinks/
 | **Microsoft Sentinel** | `GANTRY_SENTINEL_WEBHOOK_URL`, `GANTRY_SENTINEL_TOKEN` | Azure Monitor DCE/DCR JSON ingestion |
 | **Elastic ECS 8.11** | `GANTRY_ELASTIC_URL`, `GANTRY_ELASTIC_INDEX` (default `logs-gantry.triage-default`), `GANTRY_ELASTIC_API_KEY`, `GANTRY_ELASTIC_NDJSON_PATH` | `_bulk` API and/or local NDJSON file for Filebeat/Vector |
 | **Generic Webhook** | `GANTRY_WEBHOOK_URL`, `GANTRY_WEBHOOK_SECRET` | JSON POST for SOAR, Slack, Teams, or Logic Apps |
-| **Filtering & Guardrail** | `GANTRY_SIEM_MIN_SCORE` (default `0`), `GANTRY_SIEM_ALLOW_RESTRICTED` (`false`) | Cloud metadata IPs (`169.254.169.254`, etc.) are always blocked |
+| **Filtering & Guardrail** | `GANTRY_SIEM_MIN_SCORE` (default `0`), `GANTRY_SIEM_AUDIT_EVENTS` (`false`, sends the audit log too), `GANTRY_SIEM_ALLOW_RESTRICTED` (`false`) | Cloud metadata IPs (`169.254.169.254`, etc.) are always blocked |
 
 ### 5. Connecting SOC & AI Agents to the Built-in 23-Tool MCP Server
 
@@ -603,7 +607,7 @@ Under the **Detection** section in the left rail:
 - **Readiness:** `GET /readyz` (unauthenticated — verifies SQLite datastore + filestore accessibility; wire to load balancer & readiness probe).
 - **Prometheus Metrics:** `GET /metrics` — exposes `gantry_uptime_seconds`, `gantry_storage_bytes`, `gantry_queue_depth`, `gantry_active_submissions`, `gantry_external_queue_depth`, `gantry_live_ws_subscribers`, `gantry_records_total{collection=...}`, and `gantry_icap_*` counters. Requires admin auth by default; set `GANTRY_METRICS_PUBLIC=true` only if `/metrics` is restricted to an internal scrape network.
 - **JSON Logging:** Set `GANTRY_LOG_FORMAT=json` and `GANTRY_LOG_LEVEL=info` (or fine-grained `RUST_LOG=info,gantry_server=debug`) for log shippers. `RUST_LOG` takes precedence when set, and the container image and compose file always set it, so in Docker change `RUST_LOG` rather than `GANTRY_LOG_LEVEL`.
-- **Security Audit Log:** Inspect logins, MFA events, user/role changes, policy edits, quarantine decisions, and feed imports on **System → Status** (`/status`) or via `GET /api/v4/system/audit?limit=50&action=auth.login` (admin-only).
+- **Security Audit Log:** Inspect logins, MFA events, user/role changes, policy edits, quarantine decisions, and feed imports on **System → Status** (`/status`) or via `GET /api/v4/system/audit?limit=50&action=auth.login` (administrators, and auditors with the highest clearance).
 
 ### 2. Safe Backup & Restore
 
@@ -654,7 +658,8 @@ curl -fsS http://127.0.0.1:8080/readyz
 | **ICAP `Connection refused`, `503 Service Unavailable`, or unexpected blocks** | `--icap-bind` not enabled, >100 concurrent ICAP connections, or proxy passed an unknown `?policy=<name>` (which fails closed). | Verify `GANTRY_ICAP_BIND=0.0.0.0:1344` and firewall/port mapping; check `GET /api/v4/system/icap`; verify the `?policy=` name exists under `/manage/policies`. |
 | **`403 Separation of duties violation: reviewer cannot approve or review their own transfer`** | The logged-in reviewer matches the transfer's `submitter` or `sponsor` (blocked even for admins), or the user lacks the `approver` role. | Have a **different** operator with the `approver` or `admin` role review the item in **Transfers → Quarantine**. |
 | **CDR rejects large/complex documents with Item ID `9006` under `--cdr-sandbox`** | The isolated `gantry --cdr-worker` hit the Linux 512 MiB `RLIMIT_AS` memory cap or `timeout_secs + 5s` CPU cap and failed closed. | Raise `sys.timeout_secs` / `sys.max_input_bytes` / `sys.max_stream_bytes` in the CDR policy (`/manage/policies`), or inspect worker logs with `RUST_LOG=gantry_server::cdr_sandbox=debug`. |
-| **`429 API rate limit exceeded`** | A single client IP exceeded `GANTRY_API_RATE_LIMIT_RPM` (default `600` req/min). The limit is keyed by TCP peer IP only (not session, API key or `X-Forwarded-For`), so behind a reverse proxy every client shares one budget. | Check `X-RateLimit-Remaining` and `Retry-After` headers; raise `--api-rate-limit-rpm` (or set `0` to disable and rate limit at the proxy) for high-volume ingest gateways. |
+| **`500` errors or missing files after somebody submits malware** | Antivirus software on the host quarantines or blocks the samples that Gantry stores in its data folder. | Exclude the data folder (`--data-dir`) from real-time and scheduled scans on the host, or set `GANTRY_ENCRYPT_AT_REST=true`, so that files stored from then on are not recognised. |
+| **`429 API rate limit exceeded`** | A single client IP exceeded `GANTRY_API_RATE_LIMIT_RPM` (default `600` req/min). Behind a reverse proxy, every client shares one budget unless `GANTRY_TRUSTED_PROXIES` names the proxy. | Check `X-RateLimit-Remaining` and `Retry-After` headers; raise `--api-rate-limit-rpm` (or set `0` to disable and rate limit at the proxy) for high-volume ingest gateways. |
 | **Transfer webhook callbacks fail with `GANTRY_CALLBACK_ALLOWED_HOSTS` error** | Outbound callbacks fail closed unless target hostnames are explicitly whitelisted and resolve to globally routable HTTPS IPs. | Set `GANTRY_CALLBACK_ALLOWED_HOSTS=host1.example.org,host2.example.org` and `GANTRY_CALLBACK_SECRET=<secret>` in Gantry's environment. |
 | **Locked-out `admin` account (lost password or lost MFA device)** | `GANTRY_ADMIN_PASSWORD` only seeds a brand-new database; it does not overwrite an existing `admin` row. | 1. Stop Gantry and take an SQLite backup.<br>2. Start Gantry briefly bound **only to `127.0.0.1:8080`** with `GANTRY_NO_AUTH=true` (never on `0.0.0.0`!).<br>3. Rotate the `admin` password via `POST /api/v4/user/admin` (and reset MFA via `DELETE /api/v4/user/admin/mfa` if locked out of TOTP).<br>4. Immediately restart Gantry with `GANTRY_NO_AUTH=false` and verify normal login. |
 
@@ -679,7 +684,7 @@ curl -fsS http://127.0.0.1:8080/readyz
 | `--icap-upload-policy` | `GANTRY_ICAP_UPLOAD_POLICY` | *(not checked)* | Transfer policy whose markings, caveats, dirty words, and DLP rules apply to files leaving through ICAP |
 | `--icap-upload-classification` | `GANTRY_ICAP_UPLOAD_CLASSIFICATION` | *(lowest level)* | Classification of where ICAP uploads go; files marked higher are blocked |
 | `--alert-threshold` | `GANTRY_ALERT_THRESHOLD` | `500` | Minimum submission score that auto-generates an alert |
-| `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | `600` | API requests per minute per client (TCP peer) IP (`0` disables) |
+| `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | `600` | API requests per minute per client address (`0` disables). Behind a proxy, also set `--trusted-proxies` |
 | `--callback-secret` | `GANTRY_CALLBACK_SECRET` | *(unsigned)* | HMAC-SHA256 signing secret for transfer status webhooks |
 | *(env only)* | `GANTRY_CALLBACK_ALLOWED_HOSTS` | *(none — fails closed)* | Comma-separated HTTPS host allowlist for transfer status callbacks |
 | `--metrics-public` | `GANTRY_METRICS_PUBLIC` | `false` | Expose Prometheus `/metrics` without admin authentication |
@@ -688,9 +693,10 @@ curl -fsS http://127.0.0.1:8080/readyz
 | `--static-dir` | `GANTRY_STATIC_DIR` | *(embedded)* | Override embedded React SPA with a local directory |
 | *(env only)* | `GANTRY_OSV_BUNDLE_PATH` / `GANTRY_OSV_ONLINE` | *(unset / `false`)* | Offline OSV JSON advisory bundle path / opt-in online OSV.dev lookup |
 | *(env only)* | `GANTRY_SIEM_ALLOW_RESTRICTED` | `false` | Permit SIEM export of `TLP:AMBER+STRICT`/`TLP:RED` or AU PSPF `PROTECTED`+ events |
+| `--trusted-proxies` | `GANTRY_TRUSTED_PROXIES` | *(none)* | Addresses of the load balancers or reverse proxies in front of Gantry. Set this if there are any, or everybody shares one sign-in limit |
 | `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | `15` | Minutes without activity before a person is signed out (`0` disables) |
 | `--ocr-models` | `GANTRY_OCR_MODELS` | *(off; on in the container)* | Folder with the text recognition models, which turns on reading of pictures and scanned pages |
 | `--ocr-seconds` | `GANTRY_OCR_SECONDS` | `30` | Seconds allowed for reading the pictures in one file; a file that needs longer is held |
-| `--require-mfa` | `GANTRY_REQUIRE_MFA` | `false` | Require TOTP enrolment before a reviewer can review quarantined transfers (the only place it is enforced) |
+| `--require-mfa` | `GANTRY_REQUIRE_MFA` | `false` | Require a second factor at sign-in before a reviewer can review quarantined transfers (the only place it is enforced) |
 
 This table is a selection. For every flag and environment variable, see the [Configuration Reference](reference/CONFIGURATION.md).

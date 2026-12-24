@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod cdr_sandbox;
+mod client_ip;
 pub mod config;
 pub(crate) mod connector_pull;
 pub mod connector_scheduler;
@@ -10,6 +11,7 @@ pub mod error;
 pub mod icap;
 mod icap_names;
 mod icap_text;
+mod policies;
 pub mod response;
 pub mod routes;
 pub mod seccomp;
@@ -35,6 +37,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::normalize_path::NormalizePath;
 use tower_http::trace::TraceLayer;
 
+pub use client_ip::{ClientIp, TrustedProxies};
 pub use config::ServerConfig;
 pub use connector_scheduler::spawn_connector_scheduler;
 pub use icap::{
@@ -80,19 +83,25 @@ pub(crate) fn is_allowed_origin(
 }
 
 /// Security middleware enforcing:
-/// 1. Per-peer API rate limiting keyed strictly on peer IP (`ConnectInfo<SocketAddr>`).
+/// 1. API rate limiting for each client address (see [`client_ip`]).
 /// 2. CSRF `Origin` validation for cookie-authenticated or `--no-auth` state-changing requests.
 /// 3. Request execution/body timeouts to mitigate slowloris body-drip attacks.
 /// 4. Standard HTTP security headers (`X-Content-Type-Options`, `X-Frame-Options`,
 ///    `Referrer-Policy`, `Permissions-Policy`, and `Content-Security-Policy`).
 async fn security_headers_and_csrf(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
+    let client = state
+        .trusted_proxies
+        .client_of(req.extensions(), req.headers());
+    if let Some(client) = client {
+        req.extensions_mut().insert(client);
+    }
     let is_mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
 
-    // 0. Per-peer API rate limiting: derive strictly from peer IP (NEVER trust unverified
+    // 0. API rate limiting: derive strictly from the client's address (NEVER trust unverified
     //    Authorization / X-Apikey / Cookie / X-User header values before authentication!).
     let path = req.uri().path().to_string();
     let should_rate_limit = state.api_rate_limiter.max_rpm() > 0
@@ -100,16 +109,10 @@ async fn security_headers_and_csrf(
             || path == "/metrics"
             || path == "/readyz");
     let rate_decision = if should_rate_limit {
-        let peer_key = req
-            .extensions()
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|ci| format!("ip:{}", ci.0.ip()))
-            .or_else(|| {
-                req.extensions()
-                    .get::<axum::extract::ConnectInfo<TlsPeerAddr>>()
-                    .map(|ci| format!("ip:{}", ci.0 .0.ip()))
-            })
-            .unwrap_or_else(|| "peer:unauthenticated".to_string());
+        let peer_key = client.map_or_else(
+            || "peer:unauthenticated".to_string(),
+            |client| format!("ip:{}", client.rate_key()),
+        );
         let dec = state.api_rate_limiter.check(&peer_key);
         if !dec.allowed {
             let mut resp = error::ApiError::TooManyRequests(format!(
@@ -253,7 +256,7 @@ async fn security_headers_and_csrf(
         });
     headers.entry(CONTENT_SECURITY_POLICY).or_insert_with(|| {
         HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            "default-src 'self'; script-src 'self'; object-src 'none'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
         )
     });
     resp

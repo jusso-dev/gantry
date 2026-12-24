@@ -24,7 +24,7 @@ use gantry_store::TipConnectorRow;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{AdminUser, AuthUser};
+use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
@@ -99,16 +99,21 @@ fn load_tip_config(state: &AppState, id: &str) -> ApiResult<(TipConnectorConfig,
     Ok((cfg, row))
 }
 
-/// `GET /api/v4/intel/tip` — List all configured TIP connectors with secrets redacted.
+/// `GET /api/v4/intel/tip` — List all configured TIP connectors with secrets redacted, and without
+/// their addresses unless the caller is an administrator.
 pub async fn list_tip_connectors(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<Vec<TipConnectorPublic>>> {
     let rows = state.db().list_tip_connectors()?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         if let Ok(cfg) = serde_json::from_str::<TipConnectorConfig>(&row.config_json) {
-            out.push(cfg.to_public(row.updated_at));
+            let mut connector = cfg.to_public(row.updated_at);
+            if !caller.is_effective_admin() {
+                connector.url.clear();
+            }
+            out.push(connector);
         }
     }
     ok(out)

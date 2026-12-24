@@ -64,6 +64,14 @@ fn is_inherently_compressed_type(file_type: &str) -> bool {
             | "document/office/word"
             | "document/office/excel"
             | "document/office/powerpoint"
+            | "document/office/visio"
+            | "document/odt/text"
+            | "document/odt/spreadsheet"
+            | "document/odt/presentation"
+            | "document/epub"
+            | "archive/zstd"
+            | "archive/cabinet"
+            | "image/tiff"
     )
 }
 

@@ -27,6 +27,7 @@ import {
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { classificationChoices } from '../lib/classification';
 import { bytesToSize, formatRelativeTime, formatTimestamp, truncateHash } from '../lib/format';
 
 // ============================================================================
@@ -187,6 +188,8 @@ interface MfaStatus {
   remaining_recovery_codes: number;
   enrolled_at: string | null;
   last_verified_at: string | null;
+  signed_in_with_mfa: boolean;
+  single_sign_on: boolean;
 }
 
 interface MfaEnrollResponse {
@@ -251,6 +254,7 @@ interface OidcProviderConfig {
   scopes: string[];
   group_claim: string;
   allow_jit_provisioning: boolean;
+  enforces_mfa: boolean;
   allowed_tenant_ids: string[];
   authorization_endpoint: string | null;
   token_endpoint: string | null;
@@ -268,14 +272,6 @@ interface KeyValueMappingRow {
 // ============================================================================
 // Constants & Fallback Presets
 // ============================================================================
-
-const DEFAULT_TLP_CLASSIFICATIONS: string[] = [
-  'TLP:CLEAR',
-  'TLP:GREEN',
-  'TLP:AMBER',
-  'TLP:AMBER+STRICT',
-  'TLP:RED',
-];
 
 const FALLBACK_GATEKEEPER_PROFILES: GatekeeperProfileOption[] = [
   { name: 'default', description: 'Balanced 5-stage Gatekeeper pipeline' },
@@ -344,6 +340,7 @@ function makeEmptyOidcDraft(): OidcProviderConfig {
     scopes: DEFAULT_OIDC_SCOPES,
     group_claim: 'groups',
     allow_jit_provisioning: false,
+    enforces_mfa: false,
     allowed_tenant_ids: [],
     authorization_endpoint: null,
     token_endpoint: null,
@@ -608,6 +605,8 @@ function normalizeMfaStatus(raw: unknown): MfaStatus {
     ),
     enrolled_at: asNullableString(o.enrolled_at),
     last_verified_at: asNullableString(o.last_verified_at),
+    signed_in_with_mfa: asBoolean(o.signed_in_with_mfa, false),
+    single_sign_on: asBoolean(o.single_sign_on, false),
   };
 }
 
@@ -663,6 +662,23 @@ function normalizeClearanceMappings(raw: unknown): Record<string, string> {
   return out;
 }
 
+/** Combine lists of transfers, newest first, with each only once. */
+function mergeQuarantineItems(
+  lists: unknown[],
+  shown: TransferQuarantineItem[] = []
+): TransferQuarantineItem[] {
+  const byId = new Map(shown.map((item) => [item.id, item]));
+  for (const raw of lists) {
+    for (const item of extractRawList(raw).map(normalizeQuarantineItem)) byId.set(item.id, item);
+  }
+  // What is waiting comes first. Otherwise a page of older transfers would land in the middle.
+  const isDone = (item: TransferQuarantineItem) => Number(item.status !== 'pending_review');
+  return [...byId.values()].sort(
+    (a, b) =>
+      isDone(a) - isDone(b) || (b.created_at ?? '').localeCompare(a.created_at ?? '')
+  );
+}
+
 function normalizeOidcProvider(raw: unknown): OidcProviderConfig {
   const o = asRecord(raw);
   const scopes = asStringArray(o.scopes);
@@ -679,6 +695,7 @@ function normalizeOidcProvider(raw: unknown): OidcProviderConfig {
     scopes: scopes.length > 0 ? scopes : DEFAULT_OIDC_SCOPES,
     group_claim: asString(o.group_claim, 'groups'),
     allow_jit_provisioning: asBoolean(o.allow_jit_provisioning, false),
+    enforces_mfa: asBoolean(o.enforces_mfa, false),
     allowed_tenant_ids: asStringArray(o.allowed_tenant_ids),
     authorization_endpoint: asNullableString(o.authorization_endpoint),
     token_endpoint: asNullableString(o.token_endpoint),
@@ -961,12 +978,16 @@ function QuarantineQueueTab({
   selectedId,
   onSelectId,
   onRefresh,
+  onLoadOlder,
 }: {
   items: TransferQuarantineItem[];
   loading: boolean;
   selectedId: string | null;
   onSelectId: (id: string | null) => void;
-  onRefresh: () => Promise<void>;
+  /** `reviewed` is a transfer whose new state must be shown even if it is an old one. */
+  onRefresh: (reviewed?: unknown) => Promise<void>;
+  /** Missing when there is nothing older. Resolves to how many were added. */
+  onLoadOlder?: () => Promise<number>;
 }) {
   const { user } = useAuth();
   const toast = useToast();
@@ -977,6 +998,24 @@ function QuarantineQueueTab({
   const [urgentOverride, setUrgentOverride] = useState(false);
   const [submittingAction, setSubmittingAction] = useState<QuarantineReviewAction | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState<string | null>(null);
+  const [olderNote, setOlderNote] = useState('');
+
+  const handleLoadOlder = async () => {
+    if (!onLoadOlder) return;
+    setLoadingOlder(true);
+    setOlderError(null);
+    try {
+      const added = await onLoadOlder();
+      setOlderNote(`${added} older ${added === 1 ? 'transfer' : 'transfers'} added.`);
+    } catch (err) {
+      const reason = err instanceof Error ? ` (${err.message})` : '';
+      setOlderError(`Could not load older transfers${reason}. Try again.`);
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
 
   const counts = useMemo(() => {
     const map: Record<QuarantineFilter, number> = {
@@ -1062,7 +1101,7 @@ function QuarantineQueueTab({
 
     setSubmittingAction(action);
     try {
-      await apiRequest<unknown>(
+      const reviewed = await apiRequest<unknown>(
         `/api/v4/transfer/quarantine/${encodeURIComponent(selectedItem.id)}/review`,
         {
           method: 'POST',
@@ -1083,7 +1122,7 @@ function QuarantineQueueTab({
       toast.success(`Transfer "${selectedItem.filename}" ${actionLabel}.`);
       setJustification('');
       setUrgentOverride(false);
-      await onRefresh();
+      await onRefresh(reviewed);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to submit quarantine review');
     } finally {
@@ -1194,6 +1233,7 @@ function QuarantineQueueTab({
             </h2>
             <span className="text-[11px] font-mono text-[var(--color-muted)] tabular-nums">
               {filteredItems.length} / {items.length}
+              {onLoadOlder && ' loaded'}
             </span>
           </div>
 
@@ -1205,10 +1245,14 @@ function QuarantineQueueTab({
           ) : filteredItems.length === 0 ? (
             <div className="p-8 text-center space-y-1">
               <p className="text-xs font-medium text-[var(--color-ink)]">
-                No quarantined transfers match this filter.
+                {onLoadOlder
+                  ? 'No match in the transfers loaded so far.'
+                  : 'No quarantined transfers match this filter.'}
               </p>
               <p className="text-[11px] text-[var(--color-muted)]">
-                Held high-to-low releases, encrypted archives, and DLP holds appear here.
+                {onLoadOlder
+                  ? 'Load older transfers to keep looking.'
+                  : 'Held high-to-low releases, encrypted archives, and DLP holds appear here.'}
               </p>
             </div>
           ) : (
@@ -1335,6 +1379,32 @@ function QuarantineQueueTab({
               })}
             </div>
           )}
+
+          {onLoadOlder && (
+            <div className="p-3 border-t border-[var(--color-rule)] text-center space-y-1.5">
+              <button
+                type="button"
+                onClick={() => void handleLoadOlder()}
+                disabled={loading || loadingOlder}
+                className="g-btn-secondary h-8 px-3 text-xs"
+              >
+                {loadingOlder && <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />}
+                {loadingOlder ? 'Loading older transfers…' : 'Load older transfers'}
+              </button>
+              {olderError ? (
+                <p role="alert" className="text-[11px] text-[var(--verdict-critical)]">
+                  {olderError}
+                </p>
+              ) : (
+                <p className="text-[11px] text-[var(--color-muted)]">
+                  Filters and counts cover the transfers loaded so far.
+                </p>
+              )}
+            </div>
+          )}
+          <p role="status" className="sr-only">
+            {olderNote}
+          </p>
         </section>
 
         {/* Separation of Duties Review Panel */}
@@ -2369,11 +2439,14 @@ function ExternalSharesTab({
   loadingShares,
   gatekeeperProfiles,
   onRefreshShares,
+  onLoadMoreShares,
 }: {
   shares: ExternalShare[];
   loadingShares: boolean;
   gatekeeperProfiles: GatekeeperProfileOption[];
   onRefreshShares: () => Promise<void>;
+  /** Missing when every share is shown. */
+  onLoadMoreShares?: () => Promise<void>;
 }) {
   const toast = useToast();
 
@@ -2822,7 +2895,9 @@ function ExternalSharesTab({
             </div>
           ) : filteredShares.length === 0 ? (
             <div className="p-8 text-center text-xs text-[var(--color-muted)]">
-              No external shares found for this filter.
+              {onLoadMoreShares
+                ? 'No match in the shares loaded so far. Load more to keep looking.'
+                : 'No external shares found for this filter.'}
             </div>
           ) : (
             <div className="divide-y divide-[var(--color-rule)]">
@@ -2976,6 +3051,19 @@ function ExternalSharesTab({
               })}
             </div>
           )}
+
+          {onLoadMoreShares && (
+            <div className="p-3 border-t border-[var(--color-rule)] text-center">
+              <button
+                type="button"
+                onClick={() => void onLoadMoreShares()}
+                disabled={loadingShares}
+                className="g-btn-secondary h-8 px-3 text-xs"
+              >
+                Load more shares
+              </button>
+            </div>
+          )}
         </section>
       </div>
     </div>
@@ -3008,6 +3096,9 @@ function IdentityAndConnectorsTab({
   const [mfaStatus, setMfaStatus] = useState<MfaStatus | null>(null);
   const [loadingMfa, setLoadingMfa] = useState(false);
   const [enrollingMfa, setEnrollingMfa] = useState(false);
+  // Single sign-on never asks for a Gantry code, so having one does not help these people.
+  const ssoHandlesMfa = Boolean(mfaStatus?.single_sign_on);
+  const showsTotp = Boolean(mfaStatus && (!ssoHandlesMfa || mfaStatus.enrolled));
   const [showEnrollForm, setShowEnrollForm] = useState(false);
   const [enrollPassword, setEnrollPassword] = useState('');
   const [disablePassword, setDisablePassword] = useState('');
@@ -3397,26 +3488,72 @@ function IdentityAndConnectorsTab({
         <div className="g-panel-header">
           <div>
             <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-              Two-factor authentication (TOTP)
+              {showsTotp && !ssoHandlesMfa
+                ? 'Two-factor authentication (TOTP)'
+                : 'Two-factor authentication'}
             </h2>
             <p className="text-[11px] text-[var(--color-muted)] mt-0.5">
-              Authenticator app enrollment and offline recovery codes.
+              {showsTotp
+                ? 'Authenticator app enrollment and offline recovery codes.'
+                : 'A second check of who you are when you sign in.'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadMfaStatus()}
-            disabled={loadingMfa}
-            className="g-btn-secondary h-8 px-2.5 text-xs"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${loadingMfa ? 'animate-spin' : ''}`}
-              strokeWidth={1.75}
-            />
-            Refresh
-          </button>
+          {(showsTotp || !mfaStatus) && (
+            <button
+              type="button"
+              onClick={() => void loadMfaStatus()}
+              disabled={loadingMfa}
+              className="g-btn-secondary h-8 px-2.5 text-xs"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loadingMfa ? 'animate-spin' : ''}`}
+                strokeWidth={1.75}
+              />
+              Refresh
+            </button>
+          )}
         </div>
 
+        {!mfaStatus && (
+          <p className="p-4 text-xs text-[var(--color-muted)]">
+            {loadingMfa ? 'Checking two-factor status…' : 'Could not load two-factor status.'}
+          </p>
+        )}
+
+        {ssoHandlesMfa && (
+          <div className="p-4 space-y-1">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <span className="text-xs font-semibold text-[var(--color-ink)]">
+                Handled by your identity provider
+              </span>
+              <StatusDot
+                label={
+                  mfaStatus?.signed_in_with_mfa
+                    ? 'Accepted at this sign-in'
+                    : 'Not confirmed at this sign-in'
+                }
+                dotClass={
+                  mfaStatus?.signed_in_with_mfa
+                    ? 'bg-[var(--verdict-safe)]'
+                    : 'bg-[var(--color-rule-strong)]'
+                }
+                textClass={
+                  mfaStatus?.signed_in_with_mfa
+                    ? 'text-[var(--verdict-safe)]'
+                    : 'text-[var(--color-muted)]'
+                }
+              />
+            </div>
+            <p className="text-[11px] text-[var(--color-muted)] max-w-3xl">
+              {mfaStatus?.signed_in_with_mfa
+                ? 'You use single sign-on, so there is nothing to set up here.'
+                : 'You use single sign-on, and your provider did not confirm that it asked for a second factor. This matters only if Gantry refuses to let you review a transfer. If it does, ask an administrator to check the provider’s second-factor setting, then sign out and sign in again.'}
+              {mfaStatus?.enrolled &&
+                ' The code below is asked for only when you sign in with a Gantry password.'}
+            </p>
+          </div>
+        )}
+        {showsTotp && (
         <div className="p-4 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1">
@@ -3710,6 +3847,7 @@ function IdentityAndConnectorsTab({
             </form>
           )}
         </div>
+        )}
       </section>
 
       {/* ================================================================== */}
@@ -4248,6 +4386,13 @@ function IdentityAndConnectorsTab({
                           New accounts:{' '}
                           {prov.allow_jit_provisioning ? 'created at first sign-in' : 'not created'}
                         </span>
+                        <span className="text-[var(--color-rule-strong)]">·</span>
+                        <span>
+                          Second factor:{' '}
+                          {prov.enforces_mfa
+                            ? 'always asked (set by an administrator)'
+                            : 'only if the token says so'}
+                        </span>
                       </div>
                     </div>
                   ))}
@@ -4460,6 +4605,25 @@ function IdentityAndConnectorsTab({
                   </p>
                 </div>
 
+                <div className="space-y-0.5">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={ssoDraft.enforces_mfa}
+                      onChange={(e) => setSsoDraft({ ...ssoDraft, enforces_mfa: e.target.checked })}
+                      aria-describedby="sso-mfa-help"
+                      className="accent-[var(--color-accent)]"
+                    />
+                    <span>This provider always asks for a second factor</span>
+                  </label>
+                  <p id="sso-mfa-help" className="pl-5 text-[11px] text-[var(--color-muted)]">
+                    Tick this only if the provider requires a second factor from everyone. Gantry cannot
+                    check, and will trust every sign-in. Entra ID needs this, as does any provider that
+                    does not put <code>mfa</code> in the token’s <code>amr</code> claim. Used when{' '}
+                    <code>GANTRY_REQUIRE_MFA</code> is on, from each person’s next sign-in.
+                  </p>
+                </div>
+
                 <label className="inline-flex items-center gap-1.5 text-xs text-[var(--color-ink-2)] cursor-pointer">
                   <input
                     type="checkbox"
@@ -4494,56 +4658,46 @@ export function TransfersPage() {
   const { user } = useAuth();
   const isAdmin = Boolean(user?.is_admin);
 
-  // Council H2: Build classification options dynamically from the server's active marking engine.
-  const { classificationOptions, defaultClassification } = useMemo(() => {
-    const def = user?.classification_definition;
-    const rawLevels = def?.levels;
-    if (Array.isArray(rawLevels) && rawLevels.length > 0) {
-      const sorted = [...rawLevels]
-        .sort((a, b) => a.lvl - b.lvl)
-        .map((l) => l.name || l.short_name)
-        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
-      if (sorted.length > 0) {
-        const unrestricted =
-          (typeof def?.unrestricted === 'string' && def.unrestricted.trim()) || sorted[0];
-        const unique = Array.from(new Set(sorted));
-        return {
-          classificationOptions: unique,
-          defaultClassification: unique.includes(unrestricted) ? unrestricted : unique[0],
-        };
-      }
-    }
-    const fallbackUnrestricted =
-      (typeof def?.unrestricted === 'string' && def.unrestricted.trim()) ||
-      DEFAULT_TLP_CLASSIFICATIONS[0];
-    return {
-      classificationOptions: DEFAULT_TLP_CLASSIFICATIONS,
-      defaultClassification: fallbackUnrestricted,
-    };
-  }, [user?.classification_definition]);
+  const { options: classificationOptions, unrestricted: defaultClassification } = useMemo(
+    () => classificationChoices(user?.classification_definition),
+    [user?.classification_definition],
+  );
 
   const [activeTab, setActiveTab] = useState<TransfersWorkbenchTab>('quarantine');
   const [selectedQuarantineId, setSelectedQuarantineId] = useState<string | null>(null);
 
   const [quarantineItems, setQuarantineItems] = useState<TransferQuarantineItem[]>([]);
   const [loadingQuarantine, setLoadingQuarantine] = useState(false);
+  /** Where the next older page starts, or null when everything is shown. */
+  const [olderFrom, setOlderFrom] = useState<number | null>(null);
+  /** How many of the newest transfers are shown, whatever their status. */
+  const newestShown = useRef(100);
 
   const [policies, setPolicies] = useState<DirectionalPolicy[]>([]);
   const [loadingPolicies, setLoadingPolicies] = useState(false);
 
   const [shares, setShares] = useState<ExternalShare[]>([]);
   const [loadingShares, setLoadingShares] = useState(false);
+  const [shareTotal, setShareTotal] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [gatekeeperProfiles, setGatekeeperProfiles] = useState<GatekeeperProfileOption[]>(
     FALLBACK_GATEKEEPER_PROFILES
   );
 
-  const loadQuarantine = useCallback(async () => {
+  const loadQuarantine = useCallback(async (reviewed?: unknown) => {
     setLoadingQuarantine(true);
     try {
-      const raw = await apiRequest<unknown>('/api/v4/transfer/quarantine');
-      setQuarantineItems(extractRawList(raw).map(normalizeQuarantineItem));
+      // As many as were shown, so that a refresh does not take older ones away.
+      const limit = Math.min(500, newestShown.current);
+      // Everything still waiting is loaded, however long ago it arrived.
+      const [waiting, recent] = await Promise.all([
+        apiRequest<unknown>('/api/v4/transfer/quarantine?status=pending_review&limit=500'),
+        apiRequest<unknown>(`/api/v4/transfer/quarantine?limit=${limit}`),
+      ]);
+      setQuarantineItems(mergeQuarantineItems([waiting, recent, reviewed ? [reviewed] : []]));
+      const hasMore = asBoolean(asRecord(recent).has_more, false);
+      setOlderFrom(hasMore ? extractRawList(recent).length : null);
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed loading quarantine queue');
@@ -4551,6 +4705,26 @@ export function TransfersPage() {
       setLoadingQuarantine(false);
     }
   }, []);
+
+  const loadOlderQuarantine = useCallback(async () => {
+    const shown = new Set(quarantineItems.map((item) => item.id));
+    const pages: unknown[] = [];
+    let added = 0;
+    let next = olderFrom;
+    // A page can hold only transfers that are shown already, because they are still waiting.
+    while (next !== null && added === 0) {
+      const raw = await apiRequest<unknown>(`/api/v4/transfer/quarantine?offset=${next}`);
+      const page = extractRawList(raw);
+      pages.push(page);
+      added = page.filter((item) => !shown.has(asString(asRecord(item).id, ''))).length;
+      newestShown.current = Math.max(newestShown.current, next + page.length);
+      const hasMore = page.length > 0 && asBoolean(asRecord(raw).has_more, false);
+      next = hasMore ? next + page.length : null;
+    }
+    setQuarantineItems((items) => mergeQuarantineItems(pages, items));
+    setOlderFrom(next);
+    return added;
+  }, [olderFrom, quarantineItems]);
 
   const loadPolicies = useCallback(async () => {
     setLoadingPolicies(true);
@@ -4570,6 +4744,7 @@ export function TransfersPage() {
     try {
       const raw = await apiRequest<unknown>('/api/v4/shares');
       setShares(extractRawList(raw).map(normalizeExternalShare));
+      setShareTotal(asNumber(asRecord(raw).total_matching, 0));
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Failed loading external shares');
@@ -4577,6 +4752,23 @@ export function TransfersPage() {
       setLoadingShares(false);
     }
   }, []);
+
+  const loadMoreShares = useCallback(async () => {
+    setLoadingShares(true);
+    try {
+      const raw = await apiRequest<unknown>(`/api/v4/shares?offset=${shares.length}`);
+      const more = extractRawList(raw).map(normalizeExternalShare);
+      // A new share moves the rest along by one, so the first of these may be shown already.
+      const shown = new Set(shares.map((share) => share.id));
+      const added = more.filter((share) => !shown.has(share.id));
+      setShares([...shares, ...added]);
+      setShareTotal(added.length > 0 ? asNumber(asRecord(raw).total_matching, 0) : shares.length);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Failed loading more external shares');
+    } finally {
+      setLoadingShares(false);
+    }
+  }, [shares]);
 
   const loadGatekeeperProfiles = useCallback(async () => {
     try {
@@ -4714,6 +4906,7 @@ export function TransfersPage() {
             selectedId={selectedQuarantineId}
             onSelectId={setSelectedQuarantineId}
             onRefresh={loadQuarantine}
+            onLoadOlder={olderFrom === null ? undefined : loadOlderQuarantine}
           />
         )}
         {activeTab === 'directional' && (
@@ -4734,6 +4927,7 @@ export function TransfersPage() {
             loadingShares={loadingShares}
             gatekeeperProfiles={gatekeeperProfiles}
             onRefreshShares={loadShares}
+            onLoadMoreShares={shares.length < shareTotal ? loadMoreShares : undefined}
           />
         )}
         {activeTab === 'identity' && (

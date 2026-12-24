@@ -40,6 +40,12 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_ISM_PASSWORD_POLICY", default_value_t = false)]
     pub ism_password_policy: bool,
 
+    /// Comma-separated addresses or CIDR ranges of the load balancers and reverse proxies in front of
+    /// Gantry. Their `X-Forwarded-For` header then says who each request is from. Without this,
+    /// everybody behind a proxy shares one limit on sign-in attempts and requests.
+    #[arg(long, env = "GANTRY_TRUSTED_PROXIES")]
+    pub trusted_proxies: Option<String>,
+
     /// Minutes without activity before a person is signed out of the console (ISM-0428). A page
     /// refreshing itself does not count as activity. `0` sets no limit.
     #[arg(long, env = "GANTRY_SESSION_IDLE_MINUTES", default_value_t = crate::state::DEFAULT_SESSION_IDLE_MINUTES)]
@@ -158,7 +164,7 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_CLASSIFICATION_PRESET", default_value = "tlp")]
     pub classification_preset: String,
 
-    /// Per-principal API rate limit in requests per minute (`0` disables API rate limiting).
+    /// API requests per minute for each client address (`0` disables API rate limiting).
     #[arg(long, env = "GANTRY_API_RATE_LIMIT_RPM", default_value_t = 600)]
     pub api_rate_limit_rpm: u32,
 

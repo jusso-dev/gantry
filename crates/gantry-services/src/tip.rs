@@ -14,7 +14,7 @@
 //! - API tokens are redacted on read views and encrypted at rest in SQLite via `AtRestCipher`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::external_intel::is_tlp_red;
+use crate::net_guard::{is_metadata_host, is_never_a_server};
 
 const TIP_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const TIP_DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -235,44 +236,6 @@ pub struct TipPushResult {
 // 1. SSRF-Hardened HTTP Client (On-Prem RFC1918 Allowed, Metadata Blocked)
 // ============================================================================
 
-fn is_blocked_metadata_hostname(host: &str) -> bool {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        h.as_str(),
-        "metadata.google.internal"
-            | "metadata.goog"
-            | "metadata"
-            | "instance-data"
-            | "instance-data.ec2.internal"
-            | "metadata.azure.internal"
-            | "169.254.169.254"
-            | "169.254.170.2"
-            | "fd00:ec2::254"
-    )
-}
-
-fn is_blocked_metadata_or_link_local(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4 == Ipv4Addr::new(169, 254, 169, 254)
-                || v4 == Ipv4Addr::new(169, 254, 170, 2)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_blocked_metadata_or_link_local(IpAddr::V4(mapped));
-            }
-            v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
-        }
-    }
-}
-
 /// Validate a TIP URL and build a DNS-pinned `reqwest::Client` that blocks cloud metadata and
 /// link-local addresses, disables redirects, and always enforces TLS verification.
 pub async fn build_tip_http_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
@@ -284,8 +247,11 @@ pub async fn build_tip_http_client(base_url: &str) -> anyhow::Result<reqwest::Cl
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow!("TIP URL missing host"))?;
-    let host_clean = host.trim_end_matches('.').to_ascii_lowercase();
-    if is_blocked_metadata_hostname(&host_clean) {
+    let host_clean = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if is_metadata_host(&host_clean) {
         bail!("TIP host '{host}' is blocked by SSRF policy");
     }
     let port = parsed
@@ -304,7 +270,7 @@ pub async fn build_tip_http_client(base_url: &str) -> anyhow::Result<reqwest::Cl
         bail!("TIP host '{host}' resolved to no IP addresses");
     }
     for sa in &addrs {
-        if is_blocked_metadata_or_link_local(sa.ip()) {
+        if is_never_a_server(sa.ip()) {
             bail!("TIP resolved IP '{}' is blocked by SSRF policy", sa.ip());
         }
     }

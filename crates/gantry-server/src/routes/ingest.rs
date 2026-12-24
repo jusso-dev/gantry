@@ -7,13 +7,13 @@ use axum::Json;
 use base64::Engine as _;
 use gantry_core::gatekeeper::evaluate_gatekeeper_with_cdr;
 use gantry_core::{IngressOptions, PersistMode, ReleaseScan, StrelkaScanEvent};
-use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, GatekeeperDecision};
+use gantry_models::{CdrAnalysisReport, CdrOutcome, GatekeeperDecision};
 use gantry_services::cdr::{CdrReport, DisarmedElement};
-use gantry_services::dlp::DlpPolicy;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
+use crate::policies;
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
@@ -131,44 +131,6 @@ fn cdr_report_from_analysis(
         disarmed_items,
         sanitized_bytes,
     }
-}
-
-fn resolve_cdr_policy_strict(state: &AppState, raw_name: &str) -> ApiResult<CdrPolicy> {
-    let norm = raw_name.trim().to_ascii_lowercase();
-    let effective = if norm.is_empty() {
-        "default"
-    } else {
-        norm.as_str()
-    };
-    if let Some(pol) = state.db().get_cdr_policy(effective)? {
-        return Ok(pol);
-    }
-    if effective == "default" {
-        return Ok(CdrPolicy::preset_default());
-    }
-    Err(ApiError::NotFound(format!(
-        "CDR policy '{effective}' not found"
-    )))
-}
-
-fn resolve_dlp_policy_strict(state: &AppState, raw_name: &str) -> ApiResult<DlpPolicy> {
-    let norm = raw_name.trim().to_ascii_lowercase();
-    let effective = if norm.is_empty() {
-        "default"
-    } else {
-        norm.as_str()
-    };
-    if let Some(val) = state.db().get_dlp_policy_json(effective)? {
-        let parsed = serde_json::from_value::<DlpPolicy>(val)
-            .map_err(|e| ApiError::Internal(format!("Corrupted DLP policy '{effective}': {e}")))?;
-        return Ok(parsed);
-    }
-    if matches!(effective, "default" | "strict" | "redact") {
-        return Ok(DlpPolicy::from_mode(effective));
-    }
-    Err(ApiError::NotFound(format!(
-        "DLP policy '{effective}' not found"
-    )))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -495,15 +457,9 @@ pub async fn ingest(
     let (cdr, sanitized_base64, gatekeeper) = if let Some(prof_name) = profile_name {
         // When a Gatekeeper profile is specified, it strictly governs CDR/DLP/sanitized output
         // so standalone `cdr=true` can never override or leak blocked/unredacted bytes (F-929ba0c5f9).
-        let prof_norm = prof_name.trim().to_ascii_lowercase();
-        let profile = state
-            .db()
-            .get_gatekeeper_profile(&prof_norm)?
-            .ok_or_else(|| {
-                ApiError::NotFound(format!("Gatekeeper profile '{prof_norm}' not found"))
-            })?;
-        let cdr_policy = resolve_cdr_policy_strict(&state, &profile.cdr_policy_name)?;
-        let dlp_policy = resolve_dlp_policy_strict(&state, &profile.dlp_policy_name)?;
+        let profile = policies::gatekeeper_profile(state.db(), &prof_name)?;
+        let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+        let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
         let gk_bytes = post_bytes.unwrap_or_default();
         let fname = event.file.name.clone();
         let score = event.scan.score;
@@ -540,7 +496,7 @@ pub async fn ingest(
         (cdr_rep, sanitized_b64, Some(eval.decision))
     } else if run_cdr {
         if let Some(raw_bytes) = post_bytes {
-            let default_policy = resolve_cdr_policy_strict(&state, "default")?;
+            let default_policy = policies::cdr_policy(state.db(), "default")?;
             let ftype = event.file.file_type.clone();
             let fname = event.file.name.clone();
             let (analysis, sanitized_opt) = crate::cdr_sandbox::protect_bytes_with_isolation(

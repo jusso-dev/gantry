@@ -518,21 +518,22 @@ fn transfer_share_and_identity_paths() -> Value {
         "/api/v4/system/audit/verify": {
             "get": {
                 "tags": ["System & ICAP"],
-                "summary": "Verify the SHA-256 tamper-evident audit log hash chain end-to-end (Admin only)",
+                "summary": "Verify the SHA-256 tamper-evident audit log hash chain end-to-end (administrators, and auditors with the highest clearance)",
                 "responses": { "200": { "description": "AuditChainVerificationReport + agency signing public key" } }
             }
         },
         "/api/v4/system/audit/export": {
             "get": {
                 "tags": ["System & ICAP"],
-                "summary": "Export ordered tamper-evident audit log entries (JSON or CSV) with optional Ed25519 signature (Admin only)",
+                "summary": "Export ordered tamper-evident audit log entries (JSON or CSV) with optional Ed25519 signature (administrators, and auditors with the highest clearance)",
                 "parameters": [
                     { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["json", "csv"] } },
                     { "name": "sign", "in": "query", "required": false, "schema": { "type": "boolean" } },
                     { "name": "from", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
                     { "name": "to", "in": "query", "required": false, "schema": { "type": "string", "format": "date-time" } },
                     { "name": "action", "in": "query", "required": false, "schema": { "type": "string" } },
-                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer" } }
+                    { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer" } },
+                    { "name": "after_id", "in": "query", "required": false, "schema": { "type": "integer" }, "description": "Continue after this entry, from next_after_id of an export that was cut short" }
                 ],
                 "responses": { "200": { "description": "Audit export payload and optional Ed25519 signature" } }
             }
@@ -593,7 +594,7 @@ fn system_and_cdr_paths() -> Value {
         "/api/v4/system/audit": {
             "get": {
                 "tags": ["System & ICAP"],
-                "summary": "List immutable security audit log entries (Admin only)",
+                "summary": "List immutable security audit log entries (administrators, and auditors with the highest clearance)",
                 "parameters": [
                     { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 100 } },
                     { "name": "offset", "in": "query", "schema": { "type": "integer", "default": 0 } },

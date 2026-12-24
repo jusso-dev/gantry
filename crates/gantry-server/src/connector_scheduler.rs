@@ -1,13 +1,14 @@
 //! Runs enabled transfer connectors on their configured poll interval.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gantry_core::is_connector_due;
 use gantry_models::TransferConnector;
 use tokio::sync::watch;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tracing::{info, warn};
 
 use crate::error::ApiError;
@@ -47,11 +48,7 @@ pub fn spawn_connector_scheduler(
                     }
                 }
                 _ = ticker.tick() => scheduler.start_due_sweeps(),
-                Some(done) = scheduler.sweeps.join_next() => {
-                    if let Ok((id, result)) = done {
-                        scheduler.finish(&id, result);
-                    }
-                }
+                Some(done) = scheduler.sweeps.join_next_with_id() => scheduler.finished(done),
             }
         }
         let drain = async { while scheduler.sweeps.join_next().await.is_some() {} };
@@ -65,7 +62,9 @@ struct Scheduler {
     state: AppState,
     running: HashSet<String>,
     failures: HashMap<String, Failure>,
-    sweeps: JoinSet<(String, Result<(), ApiError>)>,
+    sweeps: JoinSet<Result<(), ApiError>>,
+    /// Which connector each task is for. A task that crashes cannot say so itself.
+    tasks: HashMap<tokio::task::Id, String>,
 }
 
 impl Scheduler {
@@ -75,6 +74,7 @@ impl Scheduler {
             running: HashSet::new(),
             failures: HashMap::new(),
             sweeps: JoinSet::new(),
+            tasks: HashMap::new(),
         }
     }
 
@@ -110,14 +110,42 @@ impl Scheduler {
             if self.running.len() >= MAX_CONCURRENT_SWEEPS {
                 break;
             }
-            let id = conn.id.clone();
-            self.running.insert(id.clone());
             let state = self.state.clone();
-            self.sweeps.spawn(async move {
-                let result = run_scheduled(&state, &conn).await;
-                (id, result)
+            self.start(conn.id.clone(), async move {
+                run_scheduled(&state, &conn).await
             });
         }
+    }
+
+    fn start(
+        &mut self,
+        id: String,
+        sweep: impl Future<Output = Result<(), ApiError>> + Send + 'static,
+    ) {
+        self.running.insert(id.clone());
+        let task = self.sweeps.spawn(sweep);
+        self.tasks.insert(task.id(), id);
+    }
+
+    fn finished(&mut self, done: Result<(tokio::task::Id, Result<(), ApiError>), JoinError>) {
+        let (task, result) = match done {
+            Ok(done) => done,
+            Err(crash) => {
+                let problem = format!("The sweep stopped unexpectedly: {crash}");
+                (crash.id(), Err(ApiError::Internal(problem)))
+            }
+        };
+        let Some(id) = self.tasks.remove(&task) else {
+            return;
+        };
+        // A sweep records its own problems, unless it never got that far.
+        if let Err(ApiError::Internal(problem)) = &result {
+            let db = self.state.db();
+            if let Err(err) = db.set_transfer_connector_error(&id, Some(problem)) {
+                warn!(connector_id = id, error = %err, "could not record connector problem");
+            }
+        }
+        self.finish(&id, result);
     }
 
     fn finish(&mut self, id: &str, result: Result<(), ApiError>) {
@@ -164,6 +192,28 @@ async fn run_scheduled(state: &AppState, conn: &TransferConnector) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_sweep_that_crashes_does_not_stop_its_connector_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = gantry_store::Storage::open(
+            dir.path(),
+            gantry_markings::ClassificationEngine::default(),
+        )
+        .unwrap();
+        let engine = gantry_core::GantryEngine::with_defaults(storage);
+        let mut scheduler = Scheduler::new(AppState::new(engine, false, None, 500));
+
+        scheduler.start("drop".to_string(), async { panic!("bug in a parser") });
+        assert!(scheduler.running.contains("drop"));
+        let done = scheduler.sweeps.join_next_with_id().await.unwrap();
+        scheduler.finished(done);
+        assert!(scheduler.running.is_empty());
+        assert!(
+            scheduler.failures["drop"].retry_at > Utc::now(),
+            "but it waits first"
+        );
+    }
 
     #[test]
     fn backoff_doubles_and_is_capped() {

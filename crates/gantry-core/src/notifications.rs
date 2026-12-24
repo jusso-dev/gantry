@@ -2,7 +2,11 @@
 //! for submitters and approvers across the cross-domain transfer lifecycle
 //! (`received`, `held`, `rejected`, `released`, `failed`).
 
+use std::sync::OnceLock;
+
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use gantry_markings::{au_pspf_ism_config, ClassificationEngine};
 use gantry_models::QuarantineReason;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -116,18 +120,18 @@ pub fn remediation_steps_for_reasons(reasons: &[QuarantineReason]) -> Vec<String
     steps
 }
 
-/// Dispatch transfer notification to configured webhook (`callback_url` and/or
-/// `GANTRY_NOTIFY_WEBHOOK_URL`) and optional SMTP mail relay (`GANTRY_NOTIFY_SMTP_ADDR`).
+/// Send a transfer notification to the operator's webhook (`GANTRY_NOTIFY_WEBHOOK_URL`) and to the
+/// submitter by email (`GANTRY_NOTIFY_SMTP_ADDR`). It names the file and its markings, so it must
+/// not go to a submitter's `callback_url`.
 pub fn spawn_transfer_notification(
     payload: TransferNotificationPayload,
-    explicit_webhook: Option<String>,
     recipient_email: Option<String>,
     hmac_secret: Option<String>,
 ) {
-    let env_webhook = std::env::var("GANTRY_NOTIFY_WEBHOOK_URL")
+    let webhook = std::env::var("GANTRY_NOTIFY_WEBHOOK_URL")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| validate_callback_url(s).is_ok());
     let smtp_addr = std::env::var("GANTRY_NOTIFY_SMTP_ADDR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -138,22 +142,16 @@ pub fn spawn_transfer_notification(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "gantry-notifications@localhost".to_string());
 
-    let webhook_targets: Vec<String> = [explicit_webhook, env_webhook]
-        .into_iter()
-        .flatten()
-        .filter(|u| validate_callback_url(u).is_ok())
-        .collect();
-
-    if webhook_targets.is_empty() && (smtp_addr.is_none() || recipient_email.is_none()) {
+    if webhook.is_none() && (smtp_addr.is_none() || recipient_email.is_none()) {
         return;
     }
 
     tokio::spawn(async move {
         let json_val = serde_json::to_value(&payload).unwrap_or_else(|_| serde_json::json!({}));
-        for url in webhook_targets {
+        if let Some(url) = webhook {
             if let Err(err) = deliver_status_callback(&url, hmac_secret.as_deref(), &json_val).await
             {
-                tracing::warn!(url = %url, error = %err, "transfer notification webhook delivery failed");
+                tracing::warn!(error = %err, "transfer notification webhook delivery failed");
             }
         }
         if let (Some(addr), Some(to_email)) = (smtp_addr, recipient_email) {
@@ -206,18 +204,177 @@ fn dot_stuff_smtp_body(raw: &str) -> String {
     out
 }
 
-/// Minimal pure-Rust async SMTP client (RFC 5321) for delivering transfer status notices
-/// to submitters and approvers via an internal relay or Exchange Smart Host.
-/// Strictly strips control characters, applies RFC 5321 dot-stuffing, and stamps
-/// Australian Government `X-Protective-Marking` headers.
+/// `classification` as the Australian Government's Email Protective Marking Standard writes it, for
+/// example `SEC=OFFICIAL:Sensitive, ACCESS=Personal-Privacy`. `None` if it is not one of its markings.
+///
+/// Receiving mail systems compare the text. With a space after the colon, for example, they take
+/// the message to be OFFICIAL.
+fn protective_marking(classification: &str) -> Option<String> {
+    static ENGINE: OnceLock<ClassificationEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(|| {
+        ClassificationEngine::new(au_pspf_ism_config()).expect("the built-in markings are valid")
+    });
+    // That engine also reads TLP markings, as the nearest government one.
+    if classification
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("TLP")
+    {
+        return None;
+    }
+    let parts = engine.parts(classification).ok()?;
+    let level = match parts.level {
+        100 => "OFFICIAL",
+        110 => "OFFICIAL:Sensitive",
+        120 => "PROTECTED",
+        130 => "SECRET",
+        140 => "TOP-SECRET",
+        _ => return None,
+    };
+    let mut out = format!("SEC={level}");
+    // The standard has the caveats before the information management markers.
+    for (short_name, field) in [
+        ("CAB", "CAVEAT=SH:CABINET"),
+        ("NC", "CAVEAT=SH:NATIONAL-CABINET"),
+        ("AUSTEO", "CAVEAT=RI:AUSTEO"),
+        ("AGAO", "CAVEAT=RI:AGAO"),
+        ("FVEY", "CAVEAT=RI:REL AUS/CAN/GBR/NZL/USA"),
+        ("LP", "ACCESS=Legal-Privilege"),
+        ("PP", "ACCESS=Personal-Privacy"),
+    ] {
+        if parts
+            .required
+            .iter()
+            .chain(&parts.groups)
+            .any(|p| p == short_name)
+        {
+            out.push_str(", ");
+            out.push_str(field);
+        }
+    }
+    Some(out)
+}
+
+/// Text for a header line: as it is if it is ASCII, or else in RFC 2047 encoded words.
+fn header_text(text: &str) -> String {
+    // An encoded word may have 75 characters, which leaves room for 45 bytes.
+    const MAX_WORD_BYTES: usize = 45;
+    if text.is_ascii() && !text.contains("=?") {
+        return text.to_string();
+    }
+    let mut words = vec![String::new()];
+    for c in text.chars() {
+        if words
+            .last()
+            .is_some_and(|w| w.len() + c.len_utf8() > MAX_WORD_BYTES)
+        {
+            words.push(String::new());
+        }
+        words.last_mut().expect("never empty").push(c);
+    }
+    let encode = |word: &String| {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(word);
+        format!("=?utf-8?B?{encoded}?=")
+    };
+    words.iter().map(encode).collect::<Vec<_>>().join("\r\n ")
+}
+
+/// The message about a transfer, ready to send: headers, body, and the final dot.
+fn notification_message(from: &str, to: &str, payload: &TransferNotificationPayload) -> String {
+    let line = |raw: &str| sanitize_smtp_single_line(raw);
+    let status = line(&payload.status);
+    let file = line(&payload.filename);
+    let id = line(&payload.transfer_id);
+    let marking = line(&payload.classification);
+    let steps = payload
+        .remediation_steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| format!("  {}. {}", i + 1, line(s)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = format!(
+        "{marking}\n\n\
+         Transfer ID: {id}\n\
+         File: {file}\n\
+         Status: {status}\n\
+         Route: {} ({marking}) -> {} ({})\n\
+         Submitter: {}\n\
+         Summary: {}\n\n\
+         Next / Remediation Steps:\n{steps}\n\n\
+         {marking}",
+        line(&payload.source_domain),
+        line(&payload.target_domain),
+        line(&payload.target_classification),
+        line(&payload.submitter),
+        line(&payload.summary),
+    );
+    let (encoding, body) = if body.is_ascii() && body.lines().all(|l| l.len() < 990) {
+        ("7bit", dot_stuff_smtp_body(&body))
+    } else {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(body.replace('\n', "\r\n"));
+        let mut lines = String::with_capacity(encoded.len() + encoded.len() / 38 + 2);
+        for chunk in encoded.as_bytes().chunks(76) {
+            lines.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
+            lines.push_str("\r\n");
+        }
+        ("base64", lines)
+    };
+
+    let protective = protective_marking(&payload.classification);
+    let shown = protective.as_deref().unwrap_or(&marking);
+    let subject = header_text(&format!(
+        "[Gantry] Transfer {status}: {file} ({id}) [{shown}]"
+    ));
+    let marking_header = protective.as_deref().map_or_else(String::new, |sec| {
+        format!("X-Protective-Marking: VER=2018.4, NS=gov.au, {sec}, ORIGIN={from}\r\n")
+    });
+    let host = from
+        .rsplit_once('@')
+        .map_or("gantry.local", |(_, host)| host);
+    format!(
+        "From: {from}\r\n\
+         To: {to}\r\n\
+         Subject: {subject}\r\n\
+         Date: {}\r\n\
+         Message-ID: <{}@{host}>\r\n\
+         Auto-Submitted: auto-generated\r\n\
+         {marking_header}\
+         MIME-Version: 1.0\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Transfer-Encoding: {encoding}\r\n\r\n\
+         {body}.\r\n",
+        Utc::now().to_rfc2822(),
+        uuid::Uuid::new_v4().simple(),
+    )
+}
+
+/// An address that can go between `<` and `>` in an SMTP command.
+fn mailbox(raw: &str) -> anyhow::Result<&str> {
+    let address = raw.trim();
+    let usable = address.contains('@')
+        && address.len() <= 254
+        && !address
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>'));
+    anyhow::ensure!(
+        usable,
+        "'{}' is not an email address",
+        address.escape_debug()
+    );
+    Ok(address)
+}
+
+/// Minimal async SMTP client (RFC 5321) that tells people about a transfer through an internal
+/// relay or Exchange smart host.
 pub async fn send_smtp_notification(
     smtp_addr: &str,
     from_addr: &str,
     to_addr: &str,
     payload: &TransferNotificationPayload,
 ) -> anyhow::Result<()> {
-    let clean_from = sanitize_smtp_single_line(from_addr);
-    let clean_to = sanitize_smtp_single_line(to_addr);
+    let from = mailbox(from_addr)?;
+    let to = mailbox(to_addr)?;
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         TcpStream::connect(smtp_addr),
@@ -235,8 +392,8 @@ pub async fn send_smtp_notification(
 
     for cmd in [
         "EHLO gantry.local\r\n".to_string(),
-        format!("MAIL FROM:<{clean_from}>\r\n"),
-        format!("RCPT TO:<{clean_to}>\r\n"),
+        format!("MAIL FROM:<{from}>\r\n"),
+        format!("RCPT TO:<{to}>\r\n"),
         "DATA\r\n".to_string(),
     ] {
         write_half.write_all(cmd.as_bytes()).await?;
@@ -247,43 +404,7 @@ pub async fn send_smtp_notification(
         }
     }
 
-    let steps_text = payload
-        .remediation_steps
-        .iter()
-        .enumerate()
-        .map(|(i, s)| format!("  {}. {}", i + 1, sanitize_smtp_single_line(s)))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let status = sanitize_smtp_single_line(&payload.status);
-    let file = sanitize_smtp_single_line(&payload.filename);
-    let id = sanitize_smtp_single_line(&payload.transfer_id);
-    let src_dom = sanitize_smtp_single_line(&payload.source_domain);
-    let src_cls = sanitize_smtp_single_line(&payload.classification);
-    let dst_dom = sanitize_smtp_single_line(&payload.target_domain);
-    let dst_cls = sanitize_smtp_single_line(&payload.target_classification);
-    let sub = sanitize_smtp_single_line(&payload.submitter);
-    let summary = sanitize_smtp_single_line(&payload.summary);
-
-    let body = format!(
-        "Transfer ID: {id}\n\
-         File: {file}\n\
-         Status: {status}\n\
-         Route: {src_dom} ({src_cls}) -> {dst_dom} ({dst_cls})\n\
-         Submitter: {sub}\n\
-         Summary: {summary}\n\n\
-         Next / Remediation Steps:\n{steps_text}"
-    );
-    let stuffed_body = dot_stuff_smtp_body(&body);
-
-    let msg = format!(
-        "From: {clean_from}\r\n\
-         To: {clean_to}\r\n\
-         Subject: [Gantry] Transfer {status}: {file} ({id}) [SEC={src_cls}]\r\n\
-         X-Protective-Marking: VER=2018.4, NS=gov.au, SEC={src_cls}\r\n\
-         Content-Type: text/plain; charset=utf-8\r\n\r\n\
-         {stuffed_body}.\r\n"
-    );
+    let msg = notification_message(from, to, payload);
     write_half.write_all(msg.as_bytes()).await?;
     write_half.flush().await?;
     let (c, l) = read_smtp_reply(&mut reader).await?;
@@ -316,5 +437,92 @@ mod tests {
         assert!(steps[3].contains("keywords"));
         assert!(steps[4].contains("AUSTEO"));
         assert!(steps[5].contains("password"));
+    }
+
+    fn payload(filename: &str, classification: &str) -> TransferNotificationPayload {
+        TransferNotificationPayload {
+            event: "transfer.held".to_string(),
+            transfer_id: "tx-1".to_string(),
+            filename: filename.to_string(),
+            status: "pending".to_string(),
+            submitter: "jo".to_string(),
+            source_domain: "high".to_string(),
+            target_domain: "low".to_string(),
+            classification: classification.to_string(),
+            target_classification: "OFFICIAL".to_string(),
+            summary: ".starts with a dot".to_string(),
+            reasons: Vec::new(),
+            remediation_steps: vec!["Wait.".to_string()],
+            timestamp: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn markings_are_written_as_the_email_standard_has_them() {
+        for (classification, expected) in [
+            ("OFFICIAL", "SEC=OFFICIAL"),
+            ("OFFICIAL: Sensitive", "SEC=OFFICIAL:Sensitive"),
+            (
+                "OFFICIAL: Sensitive//PERSONAL PRIVACY",
+                "SEC=OFFICIAL:Sensitive, ACCESS=Personal-Privacy",
+            ),
+            (
+                "PROTECTED//LEGAL PRIVILEGE/CABINET",
+                "SEC=PROTECTED, CAVEAT=SH:CABINET, ACCESS=Legal-Privilege",
+            ),
+            ("SECRET//AUSTEO", "SEC=SECRET, CAVEAT=RI:AUSTEO"),
+            (
+                "SECRET//REL FVEY",
+                "SEC=SECRET, CAVEAT=RI:REL AUS/CAN/GBR/NZL/USA",
+            ),
+            ("TOP SECRET", "SEC=TOP-SECRET"),
+        ] {
+            assert_eq!(
+                protective_marking(classification).as_deref(),
+                Some(expected),
+                "{classification}"
+            );
+        }
+        for other in ["TLP:AMBER", "tlp:red", "COMPANY CONFIDENTIAL", ""] {
+            assert_eq!(protective_marking(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_message_is_valid_whatever_the_file_is_called() {
+        let message = |file: &str, marking: &str| {
+            notification_message(
+                "gantry@agency.test",
+                "jo@agency.test",
+                &payload(file, marking),
+            )
+        };
+        let plain = message("report.pdf", "OFFICIAL: Sensitive");
+        assert!(plain.contains(
+            "\r\nSubject: [Gantry] Transfer pending: report.pdf (tx-1) [SEC=OFFICIAL:Sensitive]\r\n"
+        ));
+        assert!(plain.contains(
+            "\r\nX-Protective-Marking: VER=2018.4, NS=gov.au, SEC=OFFICIAL:Sensitive, ORIGIN=gantry@agency.test\r\n"
+        ));
+        assert!(plain.contains("\r\nMIME-Version: 1.0\r\n"));
+
+        let name = "Résumé – 機密 plan\r\nBcc: x@example.org ".repeat(6);
+        let encoded = message(&name, "TLP:AMBER");
+        assert!(encoded.is_ascii());
+        assert!(!encoded.contains("\r\nBcc:") && !encoded.contains("X-Protective-Marking"));
+        let lines: Vec<&str> = encoded.split("\r\n").collect();
+        assert!(lines.iter().all(|l| l.len() <= 78 + "Subject: ".len()));
+        let (headers, _) = encoded.split_once("\r\n\r\n").unwrap();
+        let shown = gantry_services::cdr::decode_encoded_words(&headers.replace("\r\n ", " "));
+        assert!(
+            shown.contains("Résumé – 機密 planBcc: x@example.org"),
+            "{shown}"
+        );
+        assert!(shown.contains("[TLP:AMBER]"), "{shown}");
+
+        assert!(mailbox("jo@agency.test").is_ok());
+        for bad in ["jo", "jo@x> NOTIFY=NEVER", "jo@x\r\nDATA", "<jo@x>"] {
+            assert!(mailbox(bad).is_err(), "{bad}");
+        }
     }
 }

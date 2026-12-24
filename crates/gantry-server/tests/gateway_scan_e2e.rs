@@ -27,7 +27,7 @@ use gantry_server::{
     IcapMetrics, IcapOptions, IcapUploadPolicy,
 };
 use gantry_services::ClamAvService;
-use gantry_store::Storage;
+use gantry_store::{BlobStore, Storage};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -206,6 +206,24 @@ async fn icap_blocks_malware_and_failed_scans_unless_the_policy_opts_out() {
         "default".to_string(),
         std::future::pending(),
     ));
+
+    // Without the header that says where the body starts, a body would go through unchecked.
+    let mut stream = TcpStream::connect(&addr).await.unwrap();
+    let request = "REQMOD icap://gantry/reqmod ICAP/1.0\r\nHost: gantry\r\nAllow: 204\r\n\r\n";
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("ICAP/1.0 400"), "{reply}");
+
+    // The body of a request that is not supported is not read as another request.
+    let mut stream = TcpStream::connect(&addr).await.unwrap();
+    let hidden = "OPTIONS icap://gantry/respmod ICAP/1.0\r\nHost: gantry\r\n\r\n";
+    let request = format!("FILEMOD icap://gantry/ ICAP/1.0\r\nHost: gantry\r\n\r\n{hidden}");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    // The rest is thrown away, so the connection may be reset after the reply.
+    let _ = stream.read_to_string(&mut reply).await;
+    assert!(!reply.contains("ICAP/1.0 200"), "{reply}");
 
     let clean = "<html><body><p>Hello</p></body></html>";
     let reply = icap_respmod(&addr, "default", clean).await;
@@ -427,7 +445,7 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
             r#"{"a":"<p onclick='x()'>Hi</p>"}"#,
             Some("ICAP-FILE-IN-TEXT"),
         ),
-        (&json, r#"{"a":"#, Some("ICAP-UNSUPPORTED-FORMAT")),
+        (&json, r#"{"a":"#, Some("JSON-MALFORMED")),
         (&json, &virus, Some("ICAP-MALWARE")),
         (
             &typed("application/x-protobuf"),
@@ -493,6 +511,16 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
 // ---------------------------------------------------------------------------------------------
 
 fn diode_bundle(key: &AgencySigningKey, seq: u64, name: &str, body: &[u8]) -> String {
+    marked_diode_bundle(key, seq, name, "TLP:AMBER", body)
+}
+
+fn marked_diode_bundle(
+    key: &AgencySigningKey,
+    seq: u64,
+    name: &str,
+    marking: &str,
+    body: &[u8],
+) -> String {
     let manifest = ReleaseReceiptManifest {
         channel_id: None,
         schema_version: "1.0".to_string(),
@@ -505,7 +533,7 @@ fn diode_bundle(key: &AgencySigningKey, seq: u64, name: &str, body: &[u8]) -> St
         source_domain: "low".to_string(),
         target_domain: "high".to_string(),
         source_classification: "TLP:CLEAR".to_string(),
-        target_classification: "TLP:AMBER".to_string(),
+        target_classification: marking.to_string(),
         policy_name: "one-way-low-to-high".to_string(),
         profile_name: "default".to_string(),
         submitter: "sender".to_string(),
@@ -561,6 +589,19 @@ async fn diode_scans_payloads_and_an_engine_outage_does_not_use_up_the_bundle() 
     let (status, reply) = ingest(third).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["api_response"]["accepted"], false, "{reply}");
+
+    // Nobody would be cleared to see a file with a marking that is not known here.
+    let unknown = marked_diode_bundle(&key, 4, "telemetry.html", "COSMIC", page);
+    let (status, reply) = ingest(unknown).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    let fourth = diode_bundle(&key, 4, "telemetry..final.html", page);
+    let (status, reply) = ingest(fourth).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let reply = &reply["api_response"];
+    assert_eq!(reply["sequence"]["accepted"], true, "{reply}");
+    let received = h.quarantine();
+    assert_eq!(received.len(), 4);
+    assert!(received.iter().any(|t| t.id == reply["local_transfer_id"]));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -726,6 +767,9 @@ impl FakeS3 {
                 return (StatusCode::NO_CONTENT, Vec::new());
             }
             s3.downloads.lock().unwrap().push(key.clone());
+            if key.starts_with("denied/") {
+                return (StatusCode::FORBIDDEN, Vec::new());
+            }
             let found = objects.get(&key).cloned();
             if let Some(newer) = s3.replacements.lock().unwrap().remove(&key) {
                 objects.insert(key, newer);
@@ -908,4 +952,184 @@ async fn scheduler_runs_connectors_unattended_without_repeating_or_taking_partia
         .unwrap();
     let count = |id: &str| entries.iter().filter(|e| e.target == id).count();
     assert_eq!((count("kept"), count("broken")), (1, 1));
+}
+
+/// Empty files are common in drop folders, as markers, and are never taken.
+#[tokio::test]
+async fn files_that_cannot_be_taken_do_not_block_the_ones_after_them() {
+    let h = Harness::new();
+    h.save_connector("drop", json!({ "delete_source_after_ingest": true }))
+        .await;
+    let inbox = h.transfer_dir("drop_in");
+    for n in 0..70 {
+        std::fs::write(inbox.join(format!("a{n:02}.done")), b"").unwrap();
+    }
+    std::fs::write(inbox.join("report.txt"), b"quarterly figures").unwrap();
+    for _ in 0..3 {
+        h.run_connector("drop").await;
+    }
+    assert!(
+        !inbox.join("report.txt").exists(),
+        "it was reached and taken"
+    );
+    assert_eq!(h.connector("drop").files_processed, 1);
+
+    // One that could not be read is tried again, however many others there are.
+    std::fs::write(inbox.join("a65.done"), b"no longer empty").unwrap();
+    for _ in 0..3 {
+        h.run_connector("drop").await;
+    }
+    assert_eq!(h.connector("drop").files_processed, 2);
+}
+
+/// One bad object must not cost a place in every sweep, or enough of them would stop the connector.
+#[tokio::test]
+async fn objects_that_cannot_be_downloaded_do_not_block_the_ones_after_them() {
+    let h = Harness::new();
+    let s3 = FakeS3::default();
+    let endpoint = s3.start().await;
+    for n in 0..40 {
+        s3.put(&format!("denied/{n:02}.csv"), "id\n1\n");
+    }
+    s3.put("report.csv", "id\n2\n");
+    h.save_connector(
+        "s3-denied",
+        json!({
+            "kind": "s3", "delete_source_after_ingest": true,
+            "mft_config": { "endpoint": endpoint, "bucket_or_drive": "drop" },
+        }),
+    )
+    .await;
+    for _ in 0..2 {
+        h.run_connector("s3-denied").await;
+    }
+    assert!(
+        !s3.keys().contains(&"report.csv".to_string()),
+        "it was reached"
+    );
+    let problem = h.connector("s3-denied").last_error.expect("still surfaced");
+    assert!(problem.contains("403"), "{problem}");
+    let tried: std::collections::BTreeSet<_> =
+        s3.downloads.lock().unwrap().iter().cloned().collect();
+    assert_eq!(tried.len(), 41, "every one gets another turn");
+}
+
+/// Lists have a limit. Decisions, and what people can see, must not depend on it.
+#[tokio::test]
+async fn a_long_history_hides_nothing() {
+    let h = Harness::new();
+    let body = b"a harmless file";
+    let sha = hex::encode(Sha256::digest(body));
+    h.state.filestore().put(&sha, body).await.unwrap();
+    let info: gantry_models::FileInfo = serde_json::from_value(json!({
+        "sha256": sha, "md5": "", "sha1": "", "size": body.len(), "type": "text/plain",
+        "classification": "TLP:CLEAR",
+        "seen_first": Utc::now(), "seen_last": Utc::now(),
+    }))
+    .unwrap();
+    h.state.db().put_file(&info).unwrap();
+
+    let mut user = h.state.db().get_user("admin").unwrap().unwrap();
+    user.username = "jo".to_string();
+    user.is_admin = false;
+    user.roles = vec!["user".to_string()];
+    user.classification = "TLP:GREEN".to_string();
+    h.state.db().put_user(&user).unwrap();
+    let transfer = |n: usize, extra: Value| {
+        let mut item = json!({
+            "id": format!("tx-{n:04}"), "filename": "a.txt", "sha256": format!("{n:064x}"),
+            "submitter": "someone", "status": "pending_review",
+            "classification": "TLP:CLEAR", "target_classification": "TLP:CLEAR",
+            "created_at": Utc::now() - chrono::Duration::minutes(n as i64),
+        });
+        item.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let item: TransferQuarantineItem = serde_json::from_value(item).unwrap();
+        h.state.db().put_quarantine_item(&item).unwrap();
+    };
+    for n in 0..600 {
+        transfer(n, json!({}));
+    }
+    // The oldest ones, behind 600 others.
+    transfer(700, json!({ "sha256": sha, "status": "rejected" }));
+    transfer(701, json!({ "submitter": "jo" }));
+    transfer(
+        702,
+        json!({ "submitter": "jo", "highest_detected_marking": "TLP:RED" }),
+    );
+
+    let share = json!({ "entity_name": "Partner", "mode": "read_only", "file_sha256": sha });
+    let (status, reply) = h.call(Method::POST, "/api/v4/shares", Some(share)).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "it was rejected in review: {reply}"
+    );
+    let problem = reply["api_error_message"].as_str().unwrap();
+    assert!(problem.contains("rejected in transfer review"), "{problem}");
+
+    let session = h.state.db().create_session("jo", 3600).unwrap();
+    let request = Request::builder()
+        .uri("/api/v4/transfer/quarantine")
+        .header(header::COOKIE, format!("gantry_session={}", session.token))
+        .body(Body::empty())
+        .unwrap();
+    let response = h.app.clone().oneshot(request).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 16 << 20).await.unwrap();
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    let ids: Vec<_> = reply["api_response"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        ["tx-0701"],
+        "their own, but not one marked above their clearance"
+    );
+
+    let path = "/api/v4/transfer/quarantine?limit=500&offset=500";
+    let (_, reply) = h.call(Method::GET, path, None).await;
+    let page = &reply["api_response"];
+    assert_eq!(page["items"].as_array().unwrap().len(), 103);
+    assert_eq!(page["has_more"], false);
+}
+
+#[tokio::test]
+async fn a_one_time_upload_link_is_not_used_up_by_a_failure_or_a_lost_connection() {
+    let h = Harness::new();
+    let mut profile = gantry_models::GatekeeperProfile::preset_default();
+    profile.name = "partners".to_string();
+    profile.is_builtin = false;
+    h.state.db().put_gatekeeper_profile(&profile).unwrap();
+    let share = json!({
+        "entity_name": "Partner", "mode": "write_only", "profile_name": "partners", "max_uses": 1,
+    });
+    let (status, reply) = h.call(Method::POST, "/api/v4/shares", Some(share)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let token = reply["api_response"]["token"].as_str().unwrap();
+    let path = format!("/api/v4/public/share/{token}/upload");
+    let file = json!({ "filename": "a.html", "content": "<html><body>Hello</body></html>" });
+
+    h.state.db().delete_gatekeeper_profile("partners").unwrap();
+    let (status, _) = h.call(Method::POST, &path, Some(file.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    h.state.db().put_gatekeeper_profile(&profile).unwrap();
+
+    // The sender goes away as soon as the use is taken.
+    let share = || {
+        let shares = h.state.db();
+        let shares = shares.list_external_shares_page(None, false, |_| true, 0, 1);
+        shares.unwrap().0.remove(0)
+    };
+    tokio::select! {
+        biased;
+        () = eventually("the use to be taken", || share().use_count == 1) => {}
+        _ = h.call(Method::POST, &path, Some(file.clone())) => panic!("nothing was interrupted"),
+    }
+    eventually("the file to arrive", || !share().uploaded_files.is_empty()).await;
+    let (status, reply) = h.call(Method::POST, &path, Some(file)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
 }

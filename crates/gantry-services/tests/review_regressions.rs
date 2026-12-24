@@ -129,7 +129,7 @@ fn calendar_and_markdown_script_links_are_removed() {
         "# T\n\n<img src=x\nonerror=alert(1)>\n\n[x](javascript&colon;alert(1)) [ok](https://a.test)\n",
     );
     assert!(
-        !out.contains("onerror") && !out.contains("&colon;"),
+        out.contains("&lt;img src=x\nonerror") && !out.contains("&colon;"),
         "{out}"
     );
     assert!(

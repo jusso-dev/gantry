@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -5,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use gantry_models::LiveEvent;
-use gantry_store::Storage;
+use gantry_store::{Storage, StoreResult};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
@@ -106,29 +107,8 @@ pub async fn run_housekeeping_once(storage: &Storage) {
         warn!(error = %err, "housekeeping expire_quarantine_items failed");
     }
 
-    let data_dir = storage.filestore.root().parent();
-    for status in ["expired", "rejected"] {
-        match storage.db.list_quarantine_items(Some(status), 500) {
-            Ok(items) => {
-                for item in items {
-                    if let Err(err) = storage.db.revoke_shares_for_quarantine(&item.id) {
-                        warn!(
-                            error = %err,
-                            quarantine_id = %item.id,
-                            "housekeeping revoke_shares_for_quarantine failed"
-                        );
-                    }
-                    if let (Some(base_dir), Some(rel)) =
-                        (data_dir, item.quarantine_file_rel.as_deref())
-                    {
-                        remove_confined_quarantine_file(base_dir, rel);
-                    }
-                }
-            }
-            Err(err) => {
-                warn!(error = %err, status, "housekeeping list_quarantine_items failed");
-            }
-        }
+    if let Err(err) = clean_up_quarantine(storage) {
+        warn!(error = %err, "housekeeping quarantine clean-up failed");
     }
 
     // 2. Purge expired database records and reclaim unreferenced filestore blobs (including
@@ -183,8 +163,49 @@ pub async fn run_housekeeping_once(storage: &Storage) {
     }
 }
 
+/// Remove the files and share links of every expired or rejected item. One that fails is tried again
+/// next time.
+fn clean_up_quarantine(storage: &Storage) -> StoreResult<()> {
+    const BATCH: usize = 200;
+    /// Leaves the rest for next time, so that a long backlog does not hold up everything else.
+    const MAX_BATCHES: usize = 25;
+
+    let data_dir = storage.filestore.root().parent();
+    let mut failed = HashSet::new();
+    for _ in 0..MAX_BATCHES {
+        // Failures stay at the front of the queue, so look past them.
+        let items = storage
+            .db
+            .quarantine_items_to_clean_up(BATCH + failed.len())?;
+        let waiting: Vec<_> = items
+            .into_iter()
+            .filter(|item| !failed.contains(&item.id))
+            .collect();
+        if waiting.is_empty() {
+            break;
+        }
+        for item in waiting {
+            let revoked = storage.db.revoke_shares_for_quarantine(&item.id);
+            if let Err(err) = &revoked {
+                warn!(error = %err, quarantine_id = %item.id, "could not revoke share links of a quarantined file");
+            }
+            let removed = match (data_dir, item.quarantine_file_rel.as_deref()) {
+                (Some(dir), Some(rel)) => remove_confined_quarantine_file(dir, rel),
+                _ => true,
+            };
+            if revoked.is_ok() && removed {
+                storage.db.mark_quarantine_item_cleaned_up(&item.id)?;
+            } else {
+                failed.insert(item.id);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Safely delete an expired quarantine disk copy strictly confined under `{data_dir}/transfers/`.
-fn remove_confined_quarantine_file(data_dir: &Path, rel: &str) {
+/// Returns whether nothing is left to delete.
+fn remove_confined_quarantine_file(data_dir: &Path, rel: &str) -> bool {
     let trimmed = rel.trim();
     if trimmed.is_empty()
         || trimmed.contains('\0')
@@ -192,7 +213,7 @@ fn remove_confined_quarantine_file(data_dir: &Path, rel: &str) {
         || trimmed.starts_with('\\')
         || trimmed.contains('\\')
     {
-        return;
+        return true;
     }
 
     let rel_path = Path::new(trimmed);
@@ -201,18 +222,18 @@ fn remove_confined_quarantine_file(data_dir: &Path, rel: &str) {
         match comp {
             Component::Normal(os) => {
                 let Some(s) = os.to_str() else {
-                    return;
+                    return true;
                 };
                 if s.is_empty() || s == "." || s == ".." {
-                    return;
+                    return true;
                 }
                 parts.push(s);
             }
-            _ => return,
+            _ => return true,
         }
     }
     let Some((file_name, parent_parts)) = parts.split_last() else {
-        return;
+        return true;
     };
 
     let target_path = if parent_parts.is_empty() {
@@ -220,13 +241,13 @@ fn remove_confined_quarantine_file(data_dir: &Path, rel: &str) {
         if std::fs::symlink_metadata(&transfers_root)
             .is_ok_and(|meta| meta.file_type().is_symlink())
         {
-            return;
+            return true;
         }
         transfers_root.join(file_name)
     } else {
         let parent_rel = parent_parts.join("/");
         let Ok(confined_dir) = resolve_confined_transfer_dir(data_dir, &parent_rel) else {
-            return;
+            return true;
         };
         confined_dir.join(file_name)
     };
@@ -239,9 +260,11 @@ fn remove_confined_quarantine_file(data_dir: &Path, rel: &str) {
                     path = %target_path.display(),
                     "failed to remove expired quarantine file"
                 );
+                return false;
             }
+            true
         }
-        _ => {}
+        _ => true,
     }
 }
 

@@ -159,6 +159,7 @@ async fn audit_verify_and_signed_export_endpoints_work_end_to_end() {
         .append_audit_log("admin", "auth.login", "admin", "success", json!({}))
         .unwrap();
 
+    let db = engine.db().clone();
     let state = AppState::new(engine, false, None, 500).with_runtime_flags(false, false);
     let app = build_router(state);
 
@@ -271,6 +272,73 @@ async fn audit_verify_and_signed_export_endpoints_work_end_to_end() {
         .await
         .unwrap();
     assert_eq!(bad_from.status(), StatusCode::BAD_REQUEST);
+
+    // 5. An export that does not fit says so, inside the signed payload too, and can be continued.
+    let export = |query: String, cookie: String| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v4/system/audit{query}"))
+                        .header(header::COOKIE, cookie)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body["api_response"].clone())
+        }
+    };
+    let ids = |export: &Value| -> Vec<i64> {
+        let payload: Value = serde_json::from_str(export["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["truncated"], export["truncated"]);
+        assert_eq!(payload["next_after_id"], export["next_after_id"]);
+        let entries = payload["entries"].as_array().unwrap();
+        entries.iter().map(|e| e["id"].as_i64().unwrap()).collect()
+    };
+    let (_, first) = export("/export?limit=2".into(), cookie.clone()).await;
+    assert_eq!(first["truncated"], true);
+    assert_eq!(ids(&first), [1, 2]);
+    assert_eq!(first["next_after_id"], 2);
+    let (_, rest) = export("/export?after_id=2".into(), cookie.clone()).await;
+    assert_eq!(rest["truncated"], false);
+    assert_eq!(rest["next_after_id"], Value::Null);
+    // Entries 3 to 5 are the exports above.
+    assert_eq!(ids(&rest), [3, 4, 5]);
+    let (_, exact) = export(
+        "/export?action=system.audit.*&limit=4&to=2100-01-01T00:00:00Z".into(),
+        cookie.clone(),
+    )
+    .await;
+    assert_eq!(exact["truncated"], false, "all four matching entries fit");
+    assert_eq!(ids(&exact), [3, 4, 5, 6]);
+
+    // 6. An auditor may read the log, but only with the clearance for anything it can name.
+    let cases = [
+        ("auditor", "TOP SECRET", StatusCode::OK),
+        ("auditor", "PROTECTED", StatusCode::FORBIDDEN),
+        ("approver", "TOP SECRET", StatusCode::FORBIDDEN),
+    ];
+    for (n, (role, clearance, expected)) in cases.into_iter().enumerate() {
+        let mut user = admin.clone();
+        user.username = format!("person{n}");
+        user.is_admin = false;
+        user.roles = vec![role.to_string()];
+        user.classification = clearance.to_string();
+        db.put_user(&user).unwrap();
+        let session = db.create_session(&user.username, 3600).unwrap();
+        for path in ["", "/verify", "/export"] {
+            let (status, _) =
+                export(path.into(), format!("gantry_session={}", session.token)).await;
+            assert_eq!(status, expected, "{role} with {clearance} at '{path}'");
+        }
+    }
 }
 
 #[test]

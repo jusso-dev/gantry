@@ -1,10 +1,35 @@
-export const TLP_OPTIONS = [
-  'TLP:CLEAR',
-  'TLP:GREEN',
-  'TLP:AMBER',
-  'TLP:AMBER+STRICT',
-  'TLP:RED',
-] as const;
+import type { ClassificationDefinition } from '../api/types';
+
+const TLP_OPTIONS = ['TLP:CLEAR', 'TLP:GREEN', 'TLP:AMBER', 'TLP:AMBER+STRICT', 'TLP:RED'];
+
+export interface ClassificationChoices {
+  /** The deployment's markings, lowest first. */
+  options: string[];
+  /** The marking for something that has no restrictions. */
+  unrestricted: string;
+  /** Whether Gantry keeps anything with this marking away from outside services. */
+  staysInside: (marking: string) => boolean;
+}
+
+/** The markings this deployment uses. TLP until the server has said which ones they are. */
+export function classificationChoices(
+  definition?: ClassificationDefinition | null,
+): ClassificationChoices {
+  const levels = Array.isArray(definition?.levels) ? definition.levels : [];
+  const shown = levels.filter((level) => !level.is_hidden);
+  const names = [...shown]
+    .sort((a, b) => a.lvl - b.lvl)
+    .map((level) => level.name || level.short_name)
+    .filter((name) => typeof name === 'string' && name.trim().length > 0);
+  const options = names.length > 0 ? Array.from(new Set(names)) : TLP_OPTIONS;
+  const unrestricted = definition?.unrestricted?.trim();
+  return {
+    options,
+    unrestricted: unrestricted && options.includes(unrestricted) ? unrestricted : options[0],
+    staysInside: (marking) =>
+      levels.some((level) => (level.name || level.short_name) === marking && level.outbound_blocked),
+  };
+}
 
 export interface TlpStyle {
   label: string;

@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Plus, RefreshCw, Shield, Trash2 } from 'lucide-react';
 import { userApi } from '../api/client';
 import type { User } from '../api/types';
-import { TLP_OPTIONS } from '../lib/classification';
+import { classificationChoices } from '../lib/classification';
 import { formatRelativeTime } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -20,11 +20,10 @@ export function UsersPage() {
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const defaultClassification =
-    currentUser?.classification_definition?.unrestricted &&
-    (TLP_OPTIONS as readonly string[]).includes(currentUser.classification_definition.unrestricted)
-      ? currentUser.classification_definition.unrestricted
-      : 'TLP:CLEAR';
+  const { options: classificationOptions, unrestricted: defaultClassification } = useMemo(
+    () => classificationChoices(currentUser?.classification_definition),
+    [currentUser?.classification_definition],
+  );
 
   // Create user modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -32,6 +31,7 @@ export function UsersPage() {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [mustChange, setMustChange] = useState(true);
   const [classification, setClassification] = useState<string>(defaultClassification);
   const [isAdmin, setIsAdmin] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -43,6 +43,7 @@ export function UsersPage() {
     setName('');
     setEmail('');
     setPassword('');
+    setMustChange(true);
     setClassification(defaultClassification);
     setIsAdmin(false);
   }, [defaultClassification]);
@@ -91,6 +92,7 @@ export function UsersPage() {
         roles: isAdmin ? [ADMIN_ROLE, ...BASE_USER_ROLES] : [...BASE_USER_ROLES],
         // Never overwrite an existing account from the create form; the server returns 409.
         create_only: true,
+        must_change_password: mustChange,
       });
       toast.success(`Created user ${username.trim()}`);
       closeCreateModal();
@@ -133,7 +135,7 @@ export function UsersPage() {
             Users
           </h1>
           <p className="text-xs text-[var(--color-muted)] mt-0.5">
-            Manage operator accounts, roles, and TLP clearance levels.
+            Manage operator accounts, roles, and clearance levels.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -325,7 +327,7 @@ export function UsersPage() {
               onChange={(e) => setClassification(e.target.value)}
               className="g-input"
             >
-              {TLP_OPTIONS.map((opt) => (
+              {classificationOptions.map((opt) => (
                 <option key={opt} value={opt}>
                   {opt}
                 </option>
@@ -340,6 +342,15 @@ export function UsersPage() {
               className="accent-[var(--color-accent)] cursor-pointer"
             />
             <span>Grant Administrator privileges</span>
+          </label>
+          <label className="flex items-center gap-2 cursor-pointer text-[var(--color-ink-2)]">
+            <input
+              type="checkbox"
+              checked={mustChange}
+              onChange={(e) => setMustChange(e.target.checked)}
+              className="accent-[var(--color-accent)] cursor-pointer"
+            />
+            <span>Ask for a new password at first sign-in</span>
           </label>
         </div>
       </Modal>

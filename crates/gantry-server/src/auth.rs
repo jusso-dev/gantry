@@ -8,6 +8,7 @@ use chrono::Utc;
 use gantry_models::{ApiKeyRecord, User, UserSettings};
 
 use crate::error::ApiError;
+use crate::icap_names::percent_decode;
 use crate::state::AppState;
 
 /// Name of the HTTP-only session cookie set by `POST /api/v4/auth/login/`.
@@ -47,7 +48,10 @@ impl ApiKeyAcls {
 
 /// Internal request extension marking that `AuthUser` authenticated via `gantry_session` cookie.
 #[derive(Debug, Clone, Copy)]
-struct SessionCookieAuth;
+struct SessionCookieAuth {
+    second_factor: bool,
+    password_change_due: bool,
+}
 
 /// Authenticated caller with principal metadata (API-key ACLs and session-cookie origin).
 #[derive(Debug, Clone)]
@@ -55,6 +59,10 @@ pub struct CallerAuth {
     pub user: User,
     pub api_key_acls: Option<Vec<String>>,
     pub is_session_cookie: bool,
+    /// Whether a second factor was used to start this browser session.
+    pub session_second_factor: bool,
+    /// Whether the caller has to choose a new password before doing anything else.
+    pub password_change_due: bool,
 }
 
 impl CallerAuth {
@@ -146,6 +154,17 @@ pub fn extract_session_cookie(cookie_header: &str) -> Option<String> {
 /// reconnecting its live updates.
 fn made_by_a_person(headers: &HeaderMap) -> bool {
     !headers.contains_key(BACKGROUND_HEADER) && !headers.contains_key(UPGRADE)
+}
+
+/// Whether this request only finds out who is signed in, or changes their own account.
+fn is_part_of_password_change(parts: &Parts, username: &str) -> bool {
+    let path = parts.uri.path().trim_end_matches('/');
+    let account = path.strip_prefix("/api/v4/user/").unwrap_or_default();
+    match parts.method {
+        Method::GET => account == "whoami",
+        Method::POST => percent_decode(account).trim() == username,
+        _ => false,
+    }
 }
 
 fn fallback_admin_user(classification: &str) -> User {
@@ -269,7 +288,18 @@ impl FromRequestParts<AppState> for AuthUser {
                             .map_err(ApiError::from)?
                         {
                             if user.is_active {
-                                parts.extensions.insert(SessionCookieAuth);
+                                if session.password_change_due
+                                    && !is_part_of_password_change(parts, &user.username)
+                                {
+                                    return Err(ApiError::Forbidden(format!(
+                                        "Choose a new password first, with POST /api/v4/user/{}",
+                                        user.username
+                                    )));
+                                }
+                                parts.extensions.insert(SessionCookieAuth {
+                                    second_factor: session.second_factor,
+                                    password_change_due: session.password_change_due,
+                                });
                                 return Ok(AuthUser(user));
                             }
                             return Err(ApiError::Unauthorized(
@@ -299,11 +329,13 @@ impl FromRequestParts<AppState> for CallerAuth {
             .extensions
             .get::<ApiKeyAcls>()
             .map(|acls| acls.0.clone());
-        let is_session_cookie = parts.extensions.get::<SessionCookieAuth>().is_some();
+        let session = parts.extensions.get::<SessionCookieAuth>();
         Ok(CallerAuth {
             user,
             api_key_acls,
-            is_session_cookie,
+            is_session_cookie: session.is_some(),
+            session_second_factor: session.is_some_and(|s| s.second_factor),
+            password_change_due: session.is_some_and(|s| s.password_change_due),
         })
     }
 }

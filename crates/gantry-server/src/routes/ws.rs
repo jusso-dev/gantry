@@ -154,7 +154,7 @@ fn revalidate_ws_user(state: &AppState, cred: &WsCredential) -> Option<(User, bo
                 .ok()
                 .flatten()?;
             let user = state.db().get_user(&session.username).ok().flatten()?;
-            if !user.is_active {
+            if !user.is_active || session.password_change_due {
                 return None;
             }
             let is_admin = user.is_admin;
@@ -210,12 +210,11 @@ fn submission_event_visible_to_user(state: &AppState, user: &User, evt: &Submiss
     };
 
     match evt {
-        SubmissionEvent::Start { sid } => state
-            .db()
-            .get_submission(sid)
-            .ok()
-            .flatten()
-            .is_none_or(|sub| state.ensure_accessible(user, &sub.classification).is_ok()),
+        SubmissionEvent::Start { sid } => match state.db().get_submission(sid) {
+            Ok(Some(sub)) => state.ensure_accessible(user, &sub.classification).is_ok(),
+            Ok(None) => true,
+            Err(_) => false,
+        },
         SubmissionEvent::Result {
             sha256,
             service,
@@ -593,5 +592,44 @@ fn filter_live_event_for_user(
                 Some(LiveEvent::Heartbeat(sanitized))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gantry_core::{EngineConfig, GantryEngine};
+    use gantry_store::Storage;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn an_open_connection_ends_when_its_session_may_do_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path(), Default::default()).unwrap();
+        let state = AppState::new(
+            GantryEngine::new(storage, EngineConfig::default()),
+            false,
+            None,
+            500,
+        );
+        let user: User = serde_json::from_value(json!({
+            "username": "jo", "name": "Jo", "classification": "TLP:CLEAR", "roles": ["user"],
+            "is_admin": false, "is_active": true, "password_hash": "x",
+            "created": chrono::Utc::now(), "settings": {},
+        }))
+        .unwrap();
+        state.db().put_user(&user).unwrap();
+        let session = state.db().create_session("jo", 3600).unwrap();
+        let credential = WsCredential::SessionCookie(session.token.clone());
+        assert!(revalidate_ws_user(&state, &credential).is_some());
+
+        state.db().set_password_change_due("jo", true).unwrap();
+        assert!(revalidate_ws_user(&state, &credential).is_none());
+        state.db().set_password_change_due("jo", false).unwrap();
+        assert!(revalidate_ws_user(&state, &credential).is_some());
+
+        state.db().delete_session(&session.token).unwrap();
+        assert!(revalidate_ws_user(&state, &credential).is_none());
     }
 }

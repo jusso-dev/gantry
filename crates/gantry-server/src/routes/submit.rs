@@ -423,13 +423,7 @@ pub async fn submit(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let mut file_password = req
-        .headers()
-        .get("x-file-password")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 256)
-        .map(str::to_string);
+    let mut file_password = super::file_password_header(req.headers())?;
 
     if content_type.starts_with("multipart/form-data") {
         let mut multipart = Multipart::from_request(req, &state)
@@ -457,10 +451,7 @@ pub async fn submit(
             } else if field_name == "password" || field_name == "file_password" {
                 if file_password.is_none() {
                     let text = read_bounded_multipart_text(field, 512, &field_name).await?;
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() && trimmed.len() <= 256 {
-                        file_password = Some(trimmed.to_string());
-                    }
+                    file_password = super::file_password(&text)?;
                 }
             } else if field_name == "bin" || field_name == "file" || file_name.is_some() {
                 if files.len() >= MAX_MULTIPART_FILES {

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 
-use super::{make_item, sha256_hex, ReportCollector};
+use super::{file_name, make_item, markdown, sha256_hex, ReportCollector};
 
 pub(crate) fn looks_like_ics(bytes: &[u8], file_type: &str, lower_name: &str) -> bool {
     if file_type == "text/calendar" || lower_name.ends_with(".ics") || lower_name.ends_with(".ical")
@@ -36,14 +36,11 @@ pub(crate) fn looks_like_vcf(bytes: &[u8], file_type: &str, lower_name: &str) ->
 }
 
 pub(crate) fn is_plain_text_or_markdown(file_type: &str, lower_name: &str) -> bool {
-    if file_type.starts_with("code/") || file_type.starts_with("executable/") {
+    let is_code = file_type.starts_with("code/") && file_type != "code/json";
+    if is_code || file_type.starts_with("executable/") {
         return false;
     }
-    file_type == "text/markdown"
-        || lower_name.ends_with(".txt")
-        || lower_name.ends_with(".md")
-        || lower_name.ends_with(".markdown")
-        || lower_name.ends_with(".log")
+    file_type == "text/markdown" || file_name::is_plain_text(lower_name, file_type == "text/plain")
 }
 
 /// True for Unicode Bidirectional override/isolate characters (Trojan Source, CVE-2021-42574).
@@ -806,7 +803,10 @@ pub(crate) fn protect_plain_text(
         || safe_name.to_ascii_lowercase().ends_with(".markdown");
     let mime = if is_md { "text/markdown" } else { "text/plain" };
 
-    let Ok(raw_text) = std::str::from_utf8(bytes) else {
+    // Kept, because it tells older programs that the text is UTF-8.
+    const MARK: &[u8] = b"\xEF\xBB\xBF";
+    let unmarked = bytes.strip_prefix(MARK).unwrap_or(bytes);
+    let Ok(raw_text) = std::str::from_utf8(unmarked) else {
         collector.record_issue(
             6030,
             "TXT-INVALID-UTF8",
@@ -876,55 +876,8 @@ pub(crate) fn protect_plain_text(
         );
     }
 
-    // For Markdown, drop lines with script or frame tags and neutralise links that run script. A
-    // link target can hide the scheme behind entities (`javascript&colon;`), so it is decoded.
     if is_md {
-        static ACTIVE_TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        static LINK_TARGET: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        static EVENT_ATTR: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        let active_tag = ACTIVE_TAG.get_or_init(|| {
-            regex::Regex::new(r"(?i)</?(?:script|iframe|object|embed)\b").expect("static regex")
-        });
-        let link_target = LINK_TARGET.get_or_init(|| {
-            regex::Regex::new(r#"(?i)(\]\(\s*<?|\]:\s*<?|<|(?:href|src)\s*=\s*["']?)([^\s)>"']+)"#)
-                .expect("static regex")
-        });
-        let event_attr = EVENT_ATTR.get_or_init(|| {
-            regex::Regex::new(
-                r#"(?i)(<[a-z][^<>]*?)[\s/"']on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*)"#,
-            )
-            .expect("static regex")
-        });
-        let mut stripped_md = 0u32;
-        let mut safe_lines: Vec<String> = Vec::new();
-        for line in cleaned.split('\n') {
-            if active_tag.is_match(line) {
-                stripped_md = stripped_md.saturating_add(1);
-                continue;
-            }
-            let fixed = link_target
-                .replace_all(line, |caps: &regex::Captures<'_>| {
-                    if super::html_svg::is_script_uri(&caps[2]) {
-                        stripped_md = stripped_md.saturating_add(1);
-                        format!("{}#blocked", &caps[1])
-                    } else {
-                        caps[0].to_string()
-                    }
-                })
-                .into_owned();
-            safe_lines.push(fixed);
-        }
-        // Tags may span lines, so handlers are removed from the whole text. Each pass removes one
-        // handler per tag.
-        let mut safe_text = safe_lines.join("\n");
-        for _ in 0..32 {
-            let next = event_attr.replace_all(&safe_text, "$1").into_owned();
-            if next == safe_text {
-                break;
-            }
-            stripped_md = stripped_md.saturating_add(1);
-            safe_text = next;
-        }
+        let (safe_text, stripped_md) = markdown::without_active_markup(&cleaned);
         if stripped_md > 0 {
             let strip = collector.apply_count(
                 policy.html_svg.external_uris,
@@ -964,7 +917,10 @@ pub(crate) fn protect_plain_text(
         }
     }
 
-    let out_bytes = cleaned.into_bytes();
+    let mut out_bytes = cleaned.into_bytes();
+    if unmarked.len() != bytes.len() {
+        out_bytes.splice(..0, MARK.iter().copied());
+    }
     let outcome = if collector.modified {
         collector.push_remedy_item(make_item(
             6035,

@@ -22,10 +22,10 @@ pub use datastore::{
     redact_list_sources, schema_for_index, search_fields_metadata, verify_password,
     AlertStatistics, AuditChainVerification, AuditLogEntry, Datastore, DiodeChannelState,
     DiodeSequenceCheck, ExpiryReport, HashSearchResult, IdempotencyRecord, LabelCount,
-    OidcStateFull, OidcStateRecord, Session, SiemDlqEntry, SiemSinkRow, SubmissionFileEdge,
-    SystemCounts, TipConnectorRow, UserMfaRecord, ALERTS_SCHEMA, AUDIT_GENESIS_HASH,
-    BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA, RESULTS_SCHEMA,
-    SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
+    OidcStateFull, OidcStateRecord, QuarantinePosition, Session, SiemDlqEntry, SiemSinkRow,
+    SsoAccount, SubmissionFileEdge, SystemCounts, TipConnectorRow, UserMfaRecord, ALERTS_SCHEMA,
+    AUDIT_GENESIS_HASH, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA,
+    RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
 };
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;
@@ -980,6 +980,8 @@ mod tests {
                 username: "admin".to_string(),
                 created_at: past - Duration::hours(1),
                 expires_at: past,
+                second_factor: false,
+                password_change_due: false,
             })
             .unwrap();
 
@@ -1288,6 +1290,157 @@ mod tests {
     }
 
     #[test]
+    fn a_first_sign_in_never_takes_over_an_account() {
+        let db = Datastore::in_memory().unwrap();
+        db.seed_default_admin("password", "TLP:RED").unwrap();
+        let named = |username: &str| gantry_models::User {
+            username: username.to_string(),
+            is_admin: false,
+            ..db.get_user("admin").unwrap().unwrap()
+        };
+        let first = |name: &str, subject: &str| {
+            db.create_sso_user(&named(name), "agency", "https://idp", subject)
+                .unwrap()
+        };
+        assert_eq!(first("jo", "1"), SsoAccount::Created);
+        assert_eq!(
+            first("jo2", "1"),
+            SsoAccount::AlreadyLinked("jo".to_string())
+        );
+        assert_eq!(first("JO", "2"), SsoAccount::NameTaken);
+        assert_eq!(first("Admin", "3"), SsoAccount::NameTaken);
+        assert!(db.delete_user("jo").unwrap());
+        assert_eq!(
+            first("Jo", "4"),
+            SsoAccount::NameTaken,
+            "deleted names stay retired"
+        );
+        assert!(db.get_user("admin").unwrap().unwrap().is_admin);
+        assert!(db
+            .get_oidc_identity("agency", "https://idp", "2")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn an_upgrade_keeps_who_signed_in_with_a_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gantry.db");
+        let db = Datastore::open(&path).unwrap();
+        let mfa = |username: &str| UserMfaRecord {
+            username: username.to_string(),
+            secret_b32: "GEZDGNBVGY3TQOJQ".to_string(),
+            enabled: true,
+            enrolled_at: None,
+            last_used_step: None,
+            recovery_hashes: Vec::new(),
+        };
+        db.put_user_mfa(&mfa("with-code")).unwrap();
+        db.put_user_mfa(&mfa("single-sign-on")).unwrap();
+        let people = ["with-code", "single-sign-on", "password-only"];
+        let tokens = people.map(|name| db.create_session(name, 3600).unwrap().token);
+        drop(db);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE sessions DROP COLUMN second_factor;
+             INSERT INTO oidc_identities (provider_id, issuer, subject, username, created_at)
+             VALUES ('p', 'i', 's', 'single-sign-on', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = Datastore::open(&path).unwrap();
+        let used = |token: &String| db.get_session(token).unwrap().unwrap().second_factor;
+        assert_eq!(tokens.each_ref().map(used), [true, false, false]);
+        // Turning it off means that the next review needs it to be set up again.
+        db.delete_user_mfa("with-code").unwrap();
+        assert!(!used(&tokens[0]));
+    }
+
+    #[test]
+    fn a_transfer_is_reported_when_submitted_and_when_decided() {
+        let db = Datastore::in_memory().unwrap();
+        let at = |text: &str| -> DateTime<Utc> { text.parse().unwrap() };
+        let add = |id: &str, submitted: &str, decided: Option<&str>| {
+            let decided = decided.map(|when| {
+                serde_json::json!({ "reviewer": "sam", "action": "approve", "decided_at": when })
+            });
+            let updated = decided
+                .as_ref()
+                .map_or(submitted, |d| d["decided_at"].as_str().unwrap());
+            let item = serde_json::json!({
+                "id": id, "filename": "a.txt", "sha256": "a", "size": 1, "submitter": "jo",
+                "file_type": "text", "source_domain": "a", "target_domain": "b",
+                "classification": "TLP:CLEAR", "target_classification": "TLP:CLEAR",
+                "direction": "lateral", "policy_name": "p", "profile_name": "p",
+                "created_at": submitted, "updated_at": updated,
+                "approvals": Vec::from_iter(&decided),
+            });
+            db.put_quarantine_item(&serde_json::from_value(item).unwrap())
+                .unwrap();
+        };
+        add("december", "2026-12-31T23:59:59.999999Z", None);
+        add("both", "2026-12-30T00:00:00Z", Some("2027-01-02T00:00:00Z"));
+        add(
+            "january",
+            "2027-01-01T00:00:00Z",
+            Some("2027-01-31T23:59:59.5Z"),
+        );
+        add("late", "2026-12-01T00:00:00Z", Some("2027-02-01T00:00:00Z"));
+        let report = |from: &str, to: &str| {
+            let items = db.quarantine_items_in_period(Some(at(from)), Some(at(to)));
+            let ids: Vec<_> = items.unwrap().into_iter().map(|item| item.id).collect();
+            ids.join(" ")
+        };
+        let december = report("2026-12-01T00:00:00Z", "2026-12-31T23:59:59.999999999Z");
+        assert_eq!(december, "late both december");
+        let january = report("2027-01-01T00:00:00Z", "2027-01-31T23:59:59.999999999Z");
+        assert_eq!(january, "both january");
+        assert_eq!(db.quarantine_items_in_period(None, None).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn working_shares_come_first_and_hidden_ones_are_not_counted() {
+        let db = Datastore::in_memory().unwrap();
+        let add = |id: &str, days_ago: i64, extra: serde_json::Value| {
+            let mut share = serde_json::json!({
+                "id": id, "entity_name": "Partner", "created_by": "jo", "classification": "TLP:CLEAR",
+                "expires_at": Utc::now() + Duration::days(1),
+                "created_at": Utc::now() - Duration::days(days_ago),
+            });
+            let extra = extra.as_object().unwrap().clone();
+            share.as_object_mut().unwrap().extend(extra);
+            let mut share: gantry_models::ExternalShare = serde_json::from_value(share).unwrap();
+            share.token_hash = id.to_string();
+            db.put_external_share(&share).unwrap();
+        };
+        add("works", 9, serde_json::json!({}));
+        add("revoked", 1, serde_json::json!({ "revoked": true }));
+        add(
+            "expired",
+            2,
+            serde_json::json!({ "expires_at": Utc::now() - Duration::days(1) }),
+        );
+        add(
+            "hidden",
+            0,
+            serde_json::json!({ "classification": "TLP:RED" }),
+        );
+        let page = |offset, limit| {
+            let may_see = |marking: &str| marking != "TLP:RED";
+            let (shares, total) = db
+                .list_external_shares_page(None, false, may_see, offset, limit)
+                .unwrap();
+            let ids: Vec<_> = shares.into_iter().map(|share| share.id).collect();
+            (ids.join(" "), total)
+        };
+        assert_eq!(page(0, 2), ("works revoked".to_string(), 3));
+        assert_eq!(page(2, 2), ("expired".to_string(), 3));
+        let nobody = db.list_external_shares_page(None, true, |_| false, 0, 9);
+        assert_eq!(nobody.unwrap(), (Vec::new(), 0));
+    }
+
+    #[test]
     fn a_session_ends_when_nobody_uses_it() {
         let db = Datastore::in_memory().unwrap();
         let session = |minutes_ago: i64| {
@@ -1296,6 +1449,8 @@ mod tests {
                 username: "alice".to_string(),
                 created_at: Utc::now() - Duration::minutes(minutes_ago),
                 expires_at: Utc::now() + Duration::hours(8),
+                second_factor: false,
+                password_change_due: false,
             };
             db.put_session(&session).unwrap();
             session.token
@@ -1496,29 +1651,95 @@ mod tests {
         let db = &storage.db;
         db.defer_diode_receive_sequence("low", 1).unwrap();
         db.defer_diode_receive_sequence("low", 1).unwrap();
-        assert!(db.record_diode_receive_sequence("low", 2).unwrap().accepted);
-        let first = db.record_diode_receive_sequence("low", 1).unwrap();
+        assert!(
+            db.record_diode_receive_sequence("low", 2, None)
+                .unwrap()
+                .accepted
+        );
+        let first = db.record_diode_receive_sequence("low", 1, None).unwrap();
         assert!(first.accepted);
         assert!(first.outstanding_missing_sequences.is_empty());
         // A long outage does not make it forget any.
         for seq in 1..=4_100 {
             db.defer_diode_receive_sequence("outage", seq).unwrap();
         }
-        let newest = db.record_diode_receive_sequence("outage", 4_101).unwrap();
+        let newest = db
+            .record_diode_receive_sequence("outage", 4_101, None)
+            .unwrap();
         assert!(newest.accepted);
-        let last = db.record_diode_receive_sequence("outage", 4_100).unwrap();
+        let last = db
+            .record_diode_receive_sequence("outage", 4_100, None)
+            .unwrap();
         assert!(last.accepted);
 
         // Deferring a used number must not open it again.
         db.defer_diode_receive_sequence("low", 1).unwrap();
         assert!(
-            db.record_diode_receive_sequence("low", 1)
+            db.record_diode_receive_sequence("low", 1, None)
                 .unwrap()
                 .duplicate
         );
 
         // A channel that starts at a higher number does not call the earlier ones missing.
-        let late = db.record_diode_receive_sequence("other", 7).unwrap();
+        let late = db.record_diode_receive_sequence("other", 7, None).unwrap();
         assert!(late.outstanding_missing_sequences.is_empty());
+    }
+
+    #[test]
+    fn sending_and_receiving_on_a_channel_of_one_name_count_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gantry.db");
+        let db = Datastore::open(&path).unwrap();
+        assert_eq!(db.next_diode_send_sequence("north").unwrap(), 1);
+        assert_eq!(db.next_diode_send_sequence("north").unwrap(), 2);
+        let receive = |db: &Datastore, channel: &str, seq| {
+            db.record_diode_receive_sequence(channel, seq, None)
+                .unwrap()
+        };
+        assert!(receive(&db, "north", 1).accepted);
+        assert_eq!(db.next_diode_send_sequence("north").unwrap(), 3);
+        assert!(receive(&db, "north", 2).accepted);
+
+        // One count from an older version goes on in the directions that it was used for.
+        db.append_audit_log(
+            "admin",
+            "diode.package",
+            "both",
+            "success",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        drop(db);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE diode_channels;
+             CREATE TABLE diode_channels (
+                channel_id TEXT PRIMARY KEY, direction TEXT NOT NULL,
+                last_sequence INTEGER NOT NULL DEFAULT 0, duplicate_count INTEGER NOT NULL DEFAULT 0,
+                missing_json TEXT NOT NULL DEFAULT '[]', seen_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL);
+             INSERT INTO diode_channels VALUES
+                ('out', 'send', 5, 0, '[]', '[]', '2026-01-01T00:00:00Z'),
+                ('in', 'receive', 6, 1, '[4]', '[5,6]', '2026-01-01T00:00:00Z'),
+                ('both', 'receive', 7, 0, '[]', '[7]', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+        let db = Datastore::open(&path).unwrap();
+        let channels = db.list_diode_channels().unwrap();
+        let shown: Vec<_> = channels
+            .iter()
+            .map(|c| (c.channel_id.as_str(), c.direction.as_str(), c.last_sequence))
+            .collect();
+        let expected = [
+            ("both", "receive", 7),
+            ("both", "send", 7),
+            ("in", "receive", 6),
+            ("out", "send", 5),
+        ];
+        assert_eq!(shown, expected);
+        assert_eq!(db.next_diode_send_sequence("both").unwrap(), 8);
+        assert!(receive(&db, "in", 4).accepted);
+        assert!(receive(&db, "in", 6).duplicate);
     }
 }

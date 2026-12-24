@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path as StdPath, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, FromRequestParts, Multipart, Path, Query, Request, State};
@@ -17,11 +17,12 @@ use chrono::{Duration, Utc};
 use gantry_core::{
     attempt_controlled_decryption, deliver_status_callback, evaluate_directional_transfer,
     evaluate_gatekeeper, evaluate_gatekeeper_with_cdr, inspect_file_markings_and_keywords,
-    pack_diode_bundle, remediation_steps_for_reasons, resolve_confined_transfer_dir,
-    sign_release_receipt, spawn_transfer_notification, validate_callback_url,
-    verify_and_unpack_diode_bundle, verify_signed_release_receipt, ContentInspectionReport,
-    DecryptOutcome, GatekeeperEvalOutput, ReleaseReceiptManifest, ReleaseScan, ReleaseScanRequest,
-    ScanScope, SignedReleaseReceipt, TransferNotificationEvent, TransferNotificationPayload,
+    inspect_rebuilt_file, pack_diode_bundle, remediation_steps_for_reasons,
+    resolve_confined_transfer_dir, sign_release_receipt, spawn_transfer_notification,
+    validate_callback_url, verify_and_unpack_diode_bundle, verify_signed_release_receipt,
+    ContentInspectionReport, DecryptOutcome, GatekeeperEvalOutput, ReleaseReceiptManifest,
+    ReleaseScan, ReleaseScanRequest, ScanScope, SignedReleaseReceipt, TransferNotificationEvent,
+    TransferNotificationPayload, MAX_DIODE_PAYLOAD_BYTES,
 };
 use gantry_models::{
     check_separation_of_duties, ApiEnvelope, ApprovalDecision, CdrOutcome, CdrPolicy,
@@ -33,7 +34,7 @@ use gantry_models::{
 use gantry_services::dlp::DlpPolicy;
 use gantry_store::{
     hash_password, verify_password, BlobStore, Datastore, IdempotencyRecord, OidcStateFull,
-    UserMfaRecord,
+    SsoAccount, StoreError, UserMfaRecord,
 };
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -45,21 +46,17 @@ use uuid::Uuid;
 
 use crate::auth::{extract_session_cookie, AdminUser, AuthUser, CallerAuth, SESSION_COOKIE_NAME};
 use crate::cdr_sandbox::protect_bytes_with_isolation;
+use crate::client_ip::ClientIp;
 use crate::connector_pull::{pull_remote_files, TEMP_PREFIX};
 use crate::enterprise_auth;
 use crate::error::{ApiError, ApiResult};
+use crate::policies;
 use crate::response::{ok, ApiJson};
+use crate::routes::auth::MaybeClientIp;
+use crate::routes::system::{csv_escape_field, AuditReader};
+use crate::routes::user::{access_was_reduced, revoke_what_they_set_up};
 use crate::state::AppState;
 
-const BUILTIN_DIRECTIONAL_POLICY_NAMES: [&str; 3] = [
-    "one-way-low-to-high",
-    "bidirectional-controlled",
-    "external-exchange",
-];
-const BUILTIN_GATEKEEPER_PROFILE_NAMES: [&str; 4] =
-    ["default", "zero-trust", "email-gateway", "kiosk"];
-const BUILTIN_CDR_POLICY_NAMES: [&str; 3] = ["default", "strict", "permissive"];
-const BUILTIN_DLP_POLICY_NAMES: [&str; 3] = ["default", "strict", "redact"];
 const DEFAULT_INLINE_SCAN_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
 const IDEMPOTENCY_IN_PROGRESS_TTL_SECS: i64 = 120;
@@ -125,119 +122,6 @@ fn validate_sha256_hex(raw: &str) -> ApiResult<String> {
         )));
     }
     Ok(lower)
-}
-
-fn is_builtin_directional_policy_name(name: &str) -> bool {
-    BUILTIN_DIRECTIONAL_POLICY_NAMES
-        .iter()
-        .any(|b| b.eq_ignore_ascii_case(name))
-}
-
-fn resolve_gatekeeper_profile(state: &AppState, name: &str) -> ApiResult<GatekeeperProfile> {
-    let trimmed = name.trim();
-    let normalized = if trimmed.is_empty() {
-        "default".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    };
-    if let Some(found) = state.db().get_gatekeeper_profile(&normalized)? {
-        return Ok(found);
-    }
-    if !trimmed.is_empty()
-        && normalized != trimmed
-        && !BUILTIN_GATEKEEPER_PROFILE_NAMES.contains(&normalized.as_str())
-    {
-        if let Some(found) = state.db().get_gatekeeper_profile(trimmed)? {
-            return Ok(found);
-        }
-    }
-    Err(ApiError::NotFound(format!(
-        "Gatekeeper profile '{normalized}' not found"
-    )))
-}
-
-fn resolve_directional_policy(state: &AppState, name: &str) -> ApiResult<DirectionalPolicy> {
-    let trimmed = name.trim();
-    let normalized = if trimmed.is_empty() {
-        "bidirectional-controlled".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    };
-    if let Some(found) = state.db().get_directional_policy(&normalized)? {
-        return Ok(found);
-    }
-    if !trimmed.is_empty()
-        && normalized != trimmed
-        && !is_builtin_directional_policy_name(&normalized)
-    {
-        if let Some(found) = state.db().get_directional_policy(trimmed)? {
-            return Ok(found);
-        }
-    }
-    Err(ApiError::NotFound(format!(
-        "Directional policy '{normalized}' not found"
-    )))
-}
-
-fn resolve_cdr_policy(state: &AppState, name: &str) -> ApiResult<CdrPolicy> {
-    let trimmed = name.trim();
-    let normalized = if trimmed.is_empty() {
-        "default".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    };
-    if let Some(found) = state.db().get_cdr_policy(&normalized)? {
-        return Ok(found);
-    }
-    if !trimmed.is_empty()
-        && normalized != trimmed
-        && !BUILTIN_CDR_POLICY_NAMES.contains(&normalized.as_str())
-    {
-        if let Some(found) = state.db().get_cdr_policy(trimmed)? {
-            return Ok(found);
-        }
-    }
-    Err(ApiError::NotFound(format!(
-        "CDR policy '{normalized}' not found"
-    )))
-}
-
-fn resolve_dlp_policy(state: &AppState, name: &str) -> ApiResult<DlpPolicy> {
-    let trimmed = name.trim();
-    let normalized = if trimmed.is_empty() {
-        "default".to_string()
-    } else {
-        trimmed.to_ascii_lowercase()
-    };
-    if let Some(val) = state.db().get_dlp_policy_json(&normalized)? {
-        let parsed = serde_json::from_value::<DlpPolicy>(val).map_err(|e| {
-            ApiError::Internal(format!(
-                "Corrupt DLP policy '{normalized}' in datastore: {e}"
-            ))
-        })?;
-        return Ok(parsed);
-    }
-    if !trimmed.is_empty()
-        && normalized != trimmed
-        && !BUILTIN_DLP_POLICY_NAMES.contains(&normalized.as_str())
-    {
-        if let Some(val) = state.db().get_dlp_policy_json(trimmed)? {
-            let parsed = serde_json::from_value::<DlpPolicy>(val).map_err(|e| {
-                ApiError::Internal(format!("Corrupt DLP policy '{trimmed}' in datastore: {e}"))
-            })?;
-            return Ok(parsed);
-        }
-    }
-    // Built-in DLP policies are not pre-seeded in SQLite until customized via PUT;
-    // any missing/deleted custom DLP policy fails closed with 404.
-    match normalized.as_str() {
-        "default" => Ok(DlpPolicy::preset_default()),
-        "strict" => Ok(DlpPolicy::preset_strict()),
-        "redact" => Ok(DlpPolicy::preset_redact()),
-        _ => Err(ApiError::NotFound(format!(
-            "DLP policy '{normalized}' not found"
-        ))),
-    }
 }
 
 fn sanitize_metadata_filename(raw: &str, default_name: &str) -> String {
@@ -364,6 +248,34 @@ impl Drop for IdempotencyClaimGuard {
     }
 }
 
+/// Files each connector tried to take and could not, and in what order. They go to the back of the
+/// queue, or enough of them would block everything that sorts after them for good.
+static NOT_TAKEN: LazyLock<Mutex<HashMap<String, HashMap<PathBuf, u64>>>> =
+    LazyLock::new(Mutex::default);
+
+/// Pick the files for one sweep: new ones by name, then those that failed before, longest ago first.
+fn take_turns(connector_id: &str, mut waiting: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut not_taken = NOT_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let failed = not_taken.entry(connector_id.to_string()).or_default();
+    let present: HashSet<&PathBuf> = waiting.iter().collect();
+    failed.retain(|path, _| present.contains(path));
+    waiting.sort_by_cached_key(|path| (failed.get(path).copied().unwrap_or(0), path.clone()));
+    waiting.truncate(MAX_CONNECTOR_SWEEP_FILES);
+    // Assume the worst of each. `taken` corrects this for the ones that work out.
+    let last = failed.values().copied().max().unwrap_or(0);
+    for (n, path) in waiting.iter().enumerate() {
+        failed.insert(path.clone(), last + 1 + n as u64);
+    }
+    waiting
+}
+
+fn taken(connector_id: &str, path: &StdPath) {
+    let mut not_taken = NOT_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(failed) = not_taken.get_mut(connector_id) {
+        failed.remove(path);
+    }
+}
+
 struct ConnectorSweepGuard {
     connector_id: String,
 }
@@ -446,22 +358,6 @@ async fn remove_confined_quarantine_artifact(data_dir: &StdPath, rel: &str) {
 
 fn is_external_egress_prohibited(state: &AppState, classification: &str) -> bool {
     if state.is_restricted_classification(classification) {
-        return true;
-    }
-    let upper = classification.trim().to_ascii_uppercase();
-    let base = upper.split("//").next().unwrap_or(&upper).trim();
-    if matches!(
-        base,
-        "TLP:RED"
-            | "TLP:R"
-            | "TLP:AMBER+STRICT"
-            | "TLP:AMBER_STRICT"
-            | "TLP:A+S"
-            | "SECRET"
-            | "TOP SECRET"
-            | "TOP_SECRET"
-            | "TOPSECRET"
-    ) {
         return true;
     }
     if !state
@@ -686,6 +582,45 @@ async fn inspect_and_decrypt_off_thread(
     .map_err(|e| ApiError::Internal(format!("Content inspection worker failed: {e}")))
 }
 
+/// Inspect what the rebuild step produced, if it changed anything, and return the report about both
+/// files. What is released is the rebuilt one.
+#[allow(clippy::too_many_arguments)]
+async fn inspect_rebuilt(
+    state: &AppState,
+    mut report: ContentInspectionReport,
+    evaluated: &GatekeeperEvalOutput,
+    original: &[u8],
+    filename: &str,
+    declared_classification: &str,
+    target_classification: &str,
+    dir_policy: &DirectionalPolicy,
+) -> ApiResult<ContentInspectionReport> {
+    let Some(rebuilt) = evaluated.output_bytes.clone() else {
+        return Ok(report);
+    };
+    if rebuilt == original {
+        return Ok(report);
+    }
+    let (filename, policy) = (filename.to_string(), dir_policy.clone());
+    let declared = declared_classification.to_string();
+    let target = target_classification.to_string();
+    let markings = state.markings().clone();
+    tokio::task::spawn_blocking(move || {
+        inspect_rebuilt_file(
+            &mut report,
+            &rebuilt,
+            &filename,
+            &declared,
+            &target,
+            &policy,
+            &markings,
+        );
+        report
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Content inspection worker failed: {e}")))
+}
+
 pub(crate) fn apply_content_reasons(
     reasons: &mut Vec<QuarantineReason>,
     reason_details: &mut Vec<String>,
@@ -728,28 +663,8 @@ fn redact_content_report_for_non_admin(
         for hit in &mut r.dirty_word_hits {
             hit.term = "[redacted]".to_string();
         }
-        for h in &mut r.hold_reasons {
-            if h.contains("dirty word") {
-                *h = "File matched one or more restricted policy keywords (details restricted to administrators)"
-                    .to_string();
-            }
-        }
     }
     r
-}
-
-fn redact_reason_details_for_non_admin(details: &[String]) -> Vec<String> {
-    details
-        .iter()
-        .map(|d| {
-            if d.contains("dirty word") {
-                "File matched one or more restricted policy keywords (details restricted to administrators)"
-                    .to_string()
-            } else {
-                d.clone()
-            }
-        })
-        .collect()
 }
 
 fn header_filename(req: &Request) -> Option<String> {
@@ -1140,11 +1055,8 @@ fn spawn_callback_delivery(
     };
     tokio::spawn(async move {
         if let Err(err) = deliver_status_callback(&url, signing_secret.as_deref(), &payload).await {
-            tracing::warn!(
-                callback_url = %url,
-                error = %err,
-                "transfer status callback delivery failed"
-            );
+            // The address is left out, because the rest of it can be a secret.
+            tracing::warn!(error = %err, "transfer status callback delivery failed");
         }
     });
 }
@@ -1312,7 +1224,7 @@ pub fn merged_directional_policies(state: &AppState) -> ApiResult<Vec<Directiona
     }
 
     let mut items = Vec::with_capacity(by_name.len());
-    for builtin in BUILTIN_DIRECTIONAL_POLICY_NAMES {
+    for builtin in policies::BUILTIN_DIRECTIONAL_POLICY_NAMES {
         if let Some(p) = by_name.remove(builtin) {
             items.push(p);
         }
@@ -1352,7 +1264,10 @@ pub async fn put_directional_policy(
 ) -> ApiResult<ApiJson<DirectionalPolicy>> {
     let normalized_name =
         validate_identifier_name(&name, "Directional policy")?.to_ascii_lowercase();
-    let is_builtin = is_builtin_directional_policy_name(&normalized_name);
+    let is_builtin = policies::is_builtin(
+        &policies::BUILTIN_DIRECTIONAL_POLICY_NAMES,
+        &normalized_name,
+    );
     if normalized_name == "one-way-low-to-high"
         && (policy.allow_high_to_low || policy.allow_urgent_override)
     {
@@ -1420,6 +1335,9 @@ pub async fn delete_directional_policy(
     Path(name): Path<String>,
 ) -> ApiResult<ApiJson<Value>> {
     let normalized = name.trim().to_ascii_lowercase();
+    refuse_if_connectors_use("directional policy", &normalized, &state, |conn| {
+        &conn.directional_policy_name
+    })?;
     let deleted = state.db().delete_directional_policy(&normalized)?;
     let _ = state.db().append_audit_log(
         &admin.username,
@@ -1432,6 +1350,29 @@ pub async fn delete_directional_policy(
         "deleted": deleted,
         "name": normalized,
     }))
+}
+
+/// Refuse to delete a profile or policy that connectors still name, because they would stop.
+pub(crate) fn refuse_if_connectors_use(
+    what: &str,
+    name: &str,
+    state: &AppState,
+    named: impl Fn(&TransferConnector) -> &str,
+) -> ApiResult<()> {
+    let users: Vec<String> = state
+        .db()
+        .list_transfer_connectors()?
+        .into_iter()
+        .filter(|conn| named(conn).trim().eq_ignore_ascii_case(name))
+        .map(|conn| conn.name)
+        .collect();
+    if users.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::Conflict(format!(
+        "Cannot delete {what} '{name}': still used by connector(s): {}",
+        users.join(", ")
+    )))
 }
 
 // ============================================================================
@@ -1512,10 +1453,11 @@ struct SubmitTransferJsonBody {
 /// and HMAC-signed webhook callback delivery.
 pub async fn submit_transfer(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
     Query(query): Query<SubmitTransferQuery>,
     req: Request,
 ) -> ApiResult<Response> {
+    let user = caller.user.clone();
     let idempotency_key = extract_idempotency_key(&req)?;
     let content_type = request_content_type(&req);
     let hdr_filename = header_filename(&req);
@@ -1535,14 +1477,7 @@ pub async fn submit_transfer(
     let mut retention_days = query.retention_days;
     let mut retention_purpose = non_empty(query.retention_purpose);
     let mut run_scan = query.run_scan;
-    let hdr_password = req
-        .headers()
-        .get("x-file-password")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let mut file_password = hdr_password;
+    let mut file_password = super::file_password_header(req.headers())?;
 
     let bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
         let mut multipart = Multipart::from_request(req, &state).await.map_err(|e| {
@@ -1612,7 +1547,7 @@ pub async fn submit_transfer(
                         run_scan = parse_bool_str(trimmed);
                     }
                     "password" | "file_password" if file_password.is_none() => {
-                        file_password = Some(trimmed.to_string());
+                        file_password = super::file_password(trimmed)?;
                     }
                     _ => {}
                 }
@@ -1673,7 +1608,7 @@ pub async fn submit_transfer(
             run_scan = body.run_scan;
         }
         if file_password.is_none() {
-            file_password = non_empty(body.password);
+            file_password = super::file_password(body.password.as_deref().unwrap_or_default())?;
         }
         decode_json_bytes(body.content, body.content_base64, "transfer")?
     } else {
@@ -1835,10 +1770,10 @@ pub async fn submit_transfer(
         }
     }
 
-    let profile = resolve_gatekeeper_profile(&state, &effective_profile_name)?;
-    let cdr_policy = resolve_cdr_policy(&state, &profile.cdr_policy_name)?;
-    let dlp_policy = resolve_dlp_policy(&state, &profile.dlp_policy_name)?;
-    let dir_policy = resolve_directional_policy(&state, &effective_policy_name)?;
+    let profile = policies::gatekeeper_profile(state.db(), &effective_profile_name)?;
+    let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+    let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
+    let dir_policy = policies::directional_policy(state.db(), &effective_policy_name)?;
 
     state.filestore().put(&orig_sha, &bytes).await?;
 
@@ -1872,12 +1807,6 @@ pub async fn submit_transfer(
     } else {
         None
     };
-
-    let effective_src_cls = effective_source_classification(
-        &state,
-        &classification,
-        content_report.highest_detected_marking.as_deref(),
-    );
 
     let should_scan = run_scan.unwrap_or(effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES);
     let scan = if should_scan {
@@ -1921,6 +1850,22 @@ pub async fn submit_transfer(
     )
     .await?;
     scan.annotate(&mut gk_eval.decision);
+    let content_report = inspect_rebuilt(
+        &state,
+        content_report,
+        &gk_eval,
+        &effective_bytes,
+        &final_filename,
+        &classification,
+        &target_classification,
+        &dir_policy,
+    )
+    .await?;
+    let effective_src_cls = effective_source_classification(
+        &state,
+        &classification,
+        content_report.highest_detected_marking.as_deref(),
+    );
 
     let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval) && decrypt_failed_reason.is_none();
     let dlp_blocked = is_dlp_blocked(&gk_eval);
@@ -2061,9 +2006,7 @@ pub async fn submit_transfer(
 
     // Council C2: Hold callbacks on HighToLow transfers until a human reviewer makes a decision,
     // preventing pre-review exfiltration signals.
-    let allow_submit_webhook =
-        item.callback_url.is_some() && item.direction != TransferDirection::HighToLow;
-    if allow_submit_webhook {
+    if item.callback_url.is_some() && item.direction != TransferDirection::HighToLow {
         let cb_payload = build_transfer_callback_payload("transfer.submitted", &item, released);
         spawn_callback_delivery(
             item.callback_url.clone(),
@@ -2092,11 +2035,6 @@ pub async fn submit_transfer(
         QuarantineStatus::ApprovedReleased => TransferNotificationEvent::Released,
         QuarantineStatus::Rejected => TransferNotificationEvent::Rejected,
         _ => TransferNotificationEvent::Held,
-    };
-    let notif_webhook = if allow_submit_webhook {
-        item.callback_url.clone()
-    } else {
-        None
     };
     spawn_transfer_notification(
         TransferNotificationPayload {
@@ -2132,23 +2070,17 @@ pub async fn submit_transfer(
             remediation_steps: remediation_steps.clone(),
             timestamp: now,
         },
-        notif_webhook,
         user.email.clone(),
         state.callback_signing_secret.clone(),
     );
 
-    let visible_report = if user.is_admin {
+    let visible_report = if caller.is_effective_admin() {
         content_report.clone()
     } else {
         redact_content_report_for_non_admin(&content_report)
     };
-    let mut visible_item = item.clone();
-    if !user.is_admin {
-        visible_item.reason_details = redact_reason_details_for_non_admin(&item.reason_details);
-    }
-
     let cached_response_data = json!({
-        "transfer": visible_item,
+        "transfer": item,
         "directional": dir_eval,
         "gatekeeper": gk_eval.decision,
         "content_inspection": visible_report,
@@ -2232,6 +2164,9 @@ pub struct QuarantineListQuery {
     pub status: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// How many of the items the caller may see to skip.
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 /// Request payload for `POST /api/v4/transfer/quarantine/{id}/review`.
@@ -2250,25 +2185,67 @@ pub async fn list_quarantine(
     caller: CallerAuth,
     Query(q): Query<QuarantineListQuery>,
 ) -> ApiResult<ApiJson<Value>> {
-    let user = &caller.user;
-    let all = state
-        .db()
-        .list_quarantine_items(q.status.as_deref(), q.limit.unwrap_or(100))?;
-    let items: Vec<TransferQuarantineItem> = all
-        .into_iter()
-        .filter(|item| {
-            state.ensure_accessible(user, &item.classification).is_ok()
-                && state
-                    .ensure_accessible(user, &item.target_classification)
-                    .is_ok()
-                && caller_can_view_quarantine_item(&caller, item)
-        })
-        .collect();
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let (items, has_more) =
+        visible_quarantine_items(&state, &caller, q.status.as_deref(), offset, limit)?;
     let total = items.len();
     ok(json!({
         "items": items,
         "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": has_more,
     }))
+}
+
+/// Transfers that `caller` may see, newest first, and whether there are more after them.
+///
+/// Items the caller may not see are passed over rather than counted. Otherwise a busy system would
+/// hide people's own transfers from them, and older ones still waiting from reviewers.
+pub(crate) fn visible_quarantine_items(
+    state: &AppState,
+    caller: &CallerAuth,
+    status: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> ApiResult<(Vec<TransferQuarantineItem>, bool)> {
+    let user = &caller.user;
+    let sees_all = caller_can_approve(caller) || caller_can_audit(caller);
+    let submitter = (!sees_all).then_some(user.username.as_str());
+    let is_visible = |item: &TransferQuarantineItem| {
+        [
+            Some(item.classification.as_str()),
+            Some(item.target_classification.as_str()).filter(|c| !c.trim().is_empty()),
+            item.highest_detected_marking.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|marking| state.ensure_accessible(user, marking).is_ok())
+            && caller_can_view_quarantine_item(caller, item)
+    };
+
+    let mut visible = Vec::new();
+    let mut to_skip = offset;
+    let mut position = None;
+    loop {
+        let (page, next) = state
+            .db()
+            .quarantine_page(status, submitter, position.as_ref(), 500)?;
+        for item in page.into_iter().filter(is_visible) {
+            if to_skip > 0 {
+                to_skip -= 1;
+            } else if visible.len() == limit {
+                return Ok((visible, true));
+            } else {
+                visible.push(item);
+            }
+        }
+        if next.is_none() {
+            return Ok((visible, false));
+        }
+        position = next;
+    }
 }
 
 /// `GET /api/v4/transfer/quarantine/{id}` — Fetch a single quarantined transfer item.
@@ -2311,21 +2288,30 @@ pub async fn review_quarantine(
         ));
     }
     if state.require_mfa && !state.no_auth {
-        let mfa_active = state
-            .db()
-            .get_user_mfa(&user.username)?
-            .is_some_and(|m| m.enabled);
-        if !mfa_active {
+        // Single sign-on does not ask for the Gantry code, so having one is not enough in a browser.
+        let used_mfa = if caller.is_session_cookie {
+            caller.session_second_factor
+        } else {
+            state
+                .db()
+                .get_user_mfa(&user.username)?
+                .is_some_and(|m| m.enabled)
+        };
+        if !used_mfa {
             let _ = state.db().append_audit_log(
                 &user.username,
                 "transfer.mfa_required_blocked",
                 id.trim(),
                 "denied",
-                json!({ "reason": "GANTRY_REQUIRE_MFA active but reviewer has no active TOTP MFA" }),
+                json!({ "reason": "GANTRY_REQUIRE_MFA active but reviewer did not sign in with a second factor" }),
             );
             return Err(ApiError::Forbidden(
-                "Organization policy (GANTRY_REQUIRE_MFA) requires active TOTP MFA enrollment before approving or reviewing cross-domain transfers"
-                    .to_string(),
+                if state.db().has_oidc_identity(&user.username)? {
+                    "Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA), and your identity provider did not say that it asked you for a second factor. Ask an administrator to check the provider's second-factor setting, then sign out and sign in again."
+                } else {
+                    "Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA). Turn on two-factor authentication under Transfers → Folders & identity."
+                }
+                .to_string(),
             ));
         }
     }
@@ -2428,7 +2414,7 @@ pub async fn review_quarantine(
             // X-de4cc246b4 & X-67cd454859: Fail closed if the governing directional policy was
             // deleted, and ALWAYS re-evaluate against the live DirectionalPolicy.
             let dir_policy =
-                resolve_directional_policy(&state, &item.policy_name).map_err(|_| {
+                policies::directional_policy(state.db(), &item.policy_name).map_err(|_| {
                     ApiError::Forbidden(format!(
                         "Directional policy '{}' no longer exists; transfer cannot be approved",
                         item.policy_name
@@ -2680,7 +2666,6 @@ pub async fn review_quarantine(
             remediation_steps: remediation_steps_for_reasons(&item.reasons),
             timestamp: now,
         },
-        None,
         submitter_email,
         state.callback_signing_secret.clone(),
     );
@@ -2761,7 +2746,7 @@ fn authorise_release_blob(state: &AppState, item: &TransferQuarantineItem) -> Ap
 
     // X-de4cc246b4 & X-67cd454859: Fail closed if the directional policy was deleted and
     // re-enforce current directional prohibitions (direction & max_target_classification).
-    let dir_policy = resolve_directional_policy(state, &item.policy_name).map_err(|_| {
+    let dir_policy = policies::directional_policy(state.db(), &item.policy_name).map_err(|_| {
         ApiError::Forbidden(format!(
             "Directional policy '{}' no longer exists; transfer download is blocked",
             item.policy_name
@@ -2903,14 +2888,13 @@ pub async fn list_shares(
     let offset = q.offset.unwrap_or(0);
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
 
-    let (page, total_matching) =
-        state
-            .db()
-            .list_external_shares_page(owner_filter, active_only, offset, limit)?;
-    let items: Vec<ExternalShare> = page
-        .into_iter()
-        .filter(|share| state.ensure_accessible(user, &share.classification).is_ok())
-        .collect();
+    let (items, total_matching) = state.db().list_external_shares_page(
+        owner_filter,
+        active_only,
+        |marking| state.ensure_accessible(user, marking).is_ok(),
+        offset,
+        limit,
+    )?;
     let total = items.len();
     ok(json!({
         "items": items,
@@ -2967,7 +2951,7 @@ pub async fn create_share(
     let requested_profile_name = non_empty(req.profile_name)
         .unwrap_or_else(|| "default".to_string())
         .to_ascii_lowercase();
-    let profile = resolve_gatekeeper_profile(&state, &requested_profile_name)?;
+    let profile = policies::gatekeeper_profile(state.db(), &requested_profile_name)?;
     let profile_name = profile.name.clone();
 
     let now = Utc::now();
@@ -3012,14 +2996,11 @@ pub async fn create_share(
             if is_unrestricted {
                 // Unrestricted files need no release approval, but a reviewer's rejection or an
                 // open hold still stands.
-                let covers = |it: &TransferQuarantineItem| {
-                    it.sha256 == sha_lower || it.clean_sha256.as_deref() == Some(sha_lower.as_str())
-                };
-                let items = state.db().list_quarantine_items(None, 1000)?;
-                let released = items
+                let transfers = state.db().quarantine_items_for_file(&sha_lower)?;
+                let released = transfers
                     .iter()
-                    .any(|it| it.status == QuarantineStatus::ApprovedReleased && covers(it));
-                if !released && items.iter().any(covers) {
+                    .any(|it| it.status == QuarantineStatus::ApprovedReleased);
+                if !released && !transfers.is_empty() {
                     return Err(ApiError::Forbidden(
                         "This file is held or was rejected in transfer review and cannot be shared"
                             .to_string(),
@@ -3027,14 +3008,9 @@ pub async fn create_share(
                 }
             }
             if !is_unrestricted {
-                let approved_items = state.db().list_quarantine_items(
-                    Some(QuarantineStatus::ApprovedReleased.as_str()),
-                    500,
-                )?;
-                let released_match = approved_items.into_iter().find(|it| {
-                    let hash_match = it.sha256 == sha_lower
-                        || it.clean_sha256.as_deref() == Some(sha_lower.as_str());
-                    if !hash_match {
+                let transfers = state.db().quarantine_items_for_file(&sha_lower)?;
+                let released_match = transfers.into_iter().find(|it| {
+                    if it.status != QuarantineStatus::ApprovedReleased {
                         return false;
                     }
                     if it.expires_at.is_some_and(|exp| exp <= now) {
@@ -3070,7 +3046,8 @@ pub async fn create_share(
                     if !has_valid_human_approval {
                         return false;
                     }
-                    let Ok(dir_policy) = resolve_directional_policy(&state, &it.policy_name) else {
+                    let Ok(dir_policy) = policies::directional_policy(state.db(), &it.policy_name)
+                    else {
                         return false;
                     };
                     let has_override = it.approvals.iter().any(|a| a.urgent_override);
@@ -3380,7 +3357,51 @@ pub async fn public_share_upload(
                 "Share link is revoked, expired, or usage limit has been reached".to_string(),
             )
         })?;
+    let share_use = ShareUse {
+        db: Arc::clone(state.db()),
+        share_id: Some(share.id.clone()),
+    };
 
+    // In a task of its own, so that a sender who stops waiting for a slow scan still gets the file
+    // across.
+    tokio::spawn(async move {
+        let reply = receive_share_upload(state, share, filename, bytes).await?;
+        share_use.spend();
+        Ok(reply)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("Share upload task failed: {e}")))?
+}
+
+/// One use of a share link, given back if the upload it was for fails. A link often has only one,
+/// and the sender could not try again.
+struct ShareUse {
+    db: Arc<gantry_store::Datastore>,
+    share_id: Option<String>,
+}
+
+impl ShareUse {
+    fn spend(mut self) {
+        self.share_id = None;
+    }
+}
+
+impl Drop for ShareUse {
+    fn drop(&mut self) {
+        if let Some(share_id) = self.share_id.take() {
+            if let Err(err) = self.db.return_external_share_use(&share_id) {
+                tracing::warn!(%share_id, error = %err, "failed giving back the use of a share link");
+            }
+        }
+    }
+}
+
+async fn receive_share_upload(
+    state: AppState,
+    share: ExternalShare,
+    filename: Option<String>,
+    bytes: Vec<u8>,
+) -> ApiResult<Response> {
     // X-70289359b9: Bound and sanitize external filename before persistence in share, quarantine,
     // and audit_log records.
     let final_filename = sanitize_metadata_filename(
@@ -3390,10 +3411,10 @@ pub async fn public_share_upload(
     let orig_sha = sha256_hex(&bytes);
     state.filestore().put(&orig_sha, &bytes).await?;
 
-    let profile = resolve_gatekeeper_profile(&state, &share.profile_name)?;
-    let cdr_policy = resolve_cdr_policy(&state, &profile.cdr_policy_name)?;
-    let dlp_policy = resolve_dlp_policy(&state, &profile.dlp_policy_name)?;
-    let dir_policy = resolve_directional_policy(&state, "external-exchange")?;
+    let profile = policies::gatekeeper_profile(state.db(), &share.profile_name)?;
+    let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+    let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
+    let dir_policy = policies::directional_policy(state.db(), "external-exchange")?;
     let external_actor = format!("external:{}", share.entity_name);
 
     let (decrypt_outcome, effective_bytes, decrypt_failed_reason, content_report) =
@@ -3415,12 +3436,6 @@ pub async fn public_share_upload(
     } else {
         None
     };
-    let effective_src_cls = effective_source_classification(
-        &state,
-        state.markings().unrestricted(),
-        content_report.highest_detected_marking.as_deref(),
-    );
-
     let scan = if effective_bytes.len() <= DEFAULT_INLINE_SCAN_LIMIT_BYTES {
         state
             .engine
@@ -3455,6 +3470,22 @@ pub async fn public_share_upload(
     )
     .await?;
     scan.annotate(&mut gk_eval.decision);
+    let content_report = inspect_rebuilt(
+        &state,
+        content_report,
+        &gk_eval,
+        &effective_bytes,
+        &final_filename,
+        state.markings().unrestricted(),
+        &share.classification,
+        &dir_policy,
+    )
+    .await?;
+    let effective_src_cls = effective_source_classification(
+        &state,
+        state.markings().unrestricted(),
+        content_report.highest_detected_marking.as_deref(),
+    );
 
     // F-d9a166bb3d: Enforce external-exchange directional policy, CDR cleanliness, DLP, and
     // embedded marking/MIP/RMS/dirty-word checks consistently with submit_transfer.
@@ -3727,6 +3758,14 @@ pub async fn put_connector(
             d
         }
     };
+    let exists = policies::gatekeeper_profile(state.db(), &conn.profile_name)
+        .map(drop)
+        .and_then(|()| {
+            policies::directional_policy(state.db(), &conn.directional_policy_name).map(drop)
+        });
+    if let Err(ApiError::NotFound(why)) = exists {
+        return Err(ApiError::BadRequest(why));
+    }
     conn.poll_interval_secs = conn.poll_interval_secs.clamp(5, 86_400);
 
     if matches!(
@@ -4136,10 +4175,10 @@ async fn sweep_connector_locked(
         .map_err(|e| ApiError::Internal(format!("Failed creating quarantine directory: {e}")))?;
 
     // Resolve policies before pulling, so a misconfigured connector never empties its source.
-    let profile = resolve_gatekeeper_profile(state, &conn.profile_name)?;
-    let cdr_policy = resolve_cdr_policy(state, &profile.cdr_policy_name)?;
-    let dlp_policy = resolve_dlp_policy(state, &profile.dlp_policy_name)?;
-    let dir_policy = resolve_directional_policy(state, &conn.directional_policy_name)?;
+    let profile = policies::gatekeeper_profile(state.db(), &conn.profile_name)?;
+    let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+    let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
+    let dir_policy = policies::directional_policy(state.db(), &conn.directional_policy_name)?;
 
     let src_cls_raw = conn.classification.trim();
     let classification = if src_cls_raw.is_empty() {
@@ -4228,8 +4267,7 @@ async fn sweep_connector_locked(
         }
         candidates.push(path);
     }
-    candidates.sort();
-    candidates.truncate(MAX_CONNECTOR_SWEEP_FILES);
+    let candidates = take_turns(&conn.id, candidates);
 
     let connector_actor = format!("connector:{}", conn.id);
     let mut processed_now = 0u64;
@@ -4428,6 +4466,33 @@ async fn sweep_connector_locked(
             }
         };
         scan.annotate(&mut gk_eval.decision);
+        let inspected = inspect_rebuilt(
+            state,
+            content_report,
+            &gk_eval,
+            &effective_bytes,
+            &orig_name,
+            &effective_classification,
+            &target_classification,
+            &dir_policy,
+        )
+        .await;
+        let content_report = match inspected {
+            Ok(report) => report,
+            Err(err) => {
+                file_results.push(json!({
+                    "filename": orig_name,
+                    "status": "error",
+                    "reason": format!("Content inspection failed: {err}"),
+                }));
+                continue;
+            }
+        };
+        let effective_src_cls = effective_source_classification(
+            state,
+            &effective_classification,
+            content_report.highest_detected_marking.as_deref(),
+        );
 
         let cdr_ok = is_cdr_clean_or_sanitized(&gk_eval) && decrypt_failed_reason.is_none();
         let dlp_blocked = is_dlp_blocked(&gk_eval);
@@ -4675,6 +4740,7 @@ async fn sweep_connector_locked(
                 .db()
                 .record_connector_object(&conn.id, &orig_name, &version)?;
         }
+        taken(&conn.id, &path);
         processed_now += 1;
     }
 
@@ -4743,17 +4809,21 @@ pub struct MfaCodeRequest {
 /// `GET /api/v4/auth/mfa/status` — Return TOTP MFA enrollment status for the current user.
 pub async fn mfa_status(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<MfaStatusResponse>> {
-    let status = match state.db().get_user_mfa(&user.username)? {
+    let user = &caller.user;
+    let mut status = match state.db().get_user_mfa(&user.username)? {
         Some(rec) => MfaStatusResponse {
             enabled: rec.enabled,
             enrolled_at: rec.enrolled_at,
             recovery_codes_remaining: rec.recovery_hashes.len(),
             pending: !rec.enabled,
+            ..MfaStatusResponse::default()
         },
         None => MfaStatusResponse::default(),
     };
+    status.signed_in_with_mfa = caller.session_second_factor;
+    status.single_sign_on = state.db().has_oidc_identity(&user.username)?;
     ok(status)
 }
 
@@ -4926,7 +4996,7 @@ pub async fn mfa_verify(
         Some(
             state
                 .db()
-                .create_session(&user.username, state.session_duration_secs)?,
+                .create_session_with(&user.username, state.session_duration_secs, true)?,
         )
     } else {
         None
@@ -4949,6 +5019,8 @@ pub async fn mfa_verify(
         enrolled_at: activated.enrolled_at,
         recovery_codes_remaining: activated.recovery_hashes.len(),
         pending: false,
+        signed_in_with_mfa: true,
+        single_sign_on: state.db().has_oidc_identity(&user.username)?,
     })?;
     if let Some(session) = rotated_session {
         let secure_attr = if request_is_https(&headers, &state) {
@@ -5230,6 +5302,14 @@ pub async fn put_sso_provider(
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
 
+    for (group, clearance) in &p.clearance_mappings {
+        if let Err(err) = state.markings().parts(clearance) {
+            return Err(ApiError::BadRequest(format!(
+                "clearance_mappings: '{group}' has a marking that does not exist: {err}"
+            )));
+        }
+    }
+
     p.updated_at = Utc::now();
     state.db().put_sso_provider(&p)?;
     let _ = state.db().append_audit_log(
@@ -5242,6 +5322,10 @@ pub async fn put_sso_provider(
             "kind": p.kind,
             "enabled": p.enabled,
             "issuer_url": p.issuer_url,
+            "role_mappings": p.role_mappings,
+            "clearance_mappings": p.clearance_mappings,
+            "allow_jit_provisioning": p.allow_jit_provisioning,
+            "enforces_mfa": p.enforces_mfa,
         }),
     );
 
@@ -5453,10 +5537,11 @@ fn sanitize_oidc_audit_fragment(raw: &str) -> String {
 pub async fn oidc_callback(
     State(state): State<AppState>,
     Query(query): Query<OidcCallbackQuery>,
+    MaybeClientIp(client): MaybeClientIp,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let in_browser = accepts(&headers, "text/html");
-    let result = complete_oidc_login(state, query, headers).await;
+    let result = complete_oidc_login(state, query, client, headers).await;
     let location = match &result {
         Err(ApiError::Forbidden(_)) if in_browser => "/?sso_error=no_account",
         Err(_) if in_browser => "/?sso_error=failed",
@@ -5478,21 +5563,33 @@ pub async fn oidc_callback(
 async fn complete_oidc_login(
     state: AppState,
     query: OidcCallbackQuery,
+    client: Option<ClientIp>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    let audit = |who: &str, action: &str, provider: &str, outcome: &str, mut detail: Value| {
+        detail["client_ip"] = json!(client.map(|c| c.0));
+        let _ = state
+            .db()
+            .append_audit_log(who, action, provider, outcome, detail);
+    };
+    // The person is told only that it failed. An administrator can find out why.
+    let refuse = |provider: &str, detail: Value| {
+        audit(
+            "anonymous",
+            "auth.oidc.callback",
+            provider,
+            "failure",
+            detail,
+        );
+        ApiError::Unauthorized("OIDC authentication failed".to_string())
+    };
     if let Some(ref err_code) = query.error {
         let code_clean = sanitize_oidc_audit_fragment(err_code);
         let desc_clean =
             sanitize_oidc_audit_fragment(query.error_description.as_deref().unwrap_or(""));
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             "oidc",
-            "failure",
             json!({ "error": code_clean, "error_description": desc_clean }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     }
 
@@ -5511,15 +5608,9 @@ async fn complete_oidc_login(
 
     // 1. Atomically consume single-use state token (also verifies provider enabled & unchanged).
     let Some(state_rec) = state.db().consume_oidc_state_full(state_token)? else {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             "oidc",
-            "failure",
             json!({ "reason": "invalid_or_expired_state" }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     };
 
@@ -5529,40 +5620,22 @@ async fn complete_oidc_login(
         .as_deref()
         .filter(|s| !s.is_empty())
     else {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             &state_rec.provider_id,
-            "failure",
             json!({ "reason": "state_missing_browser_binding_hash" }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     };
     let Some(cookie_val) = extract_cookie_value(&headers, OIDC_BINDING_COOKIE_NAME) else {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             &state_rec.provider_id,
-            "failure",
             json!({ "reason": "missing_browser_binding_cookie" }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     };
     let actual_hash = sha256_hex(cookie_val.as_bytes());
     if !constant_time_str_eq(&actual_hash, expected_hash) {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             &state_rec.provider_id,
-            "failure",
             json!({ "reason": "mismatched_browser_binding_cookie" }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     }
 
@@ -5593,14 +5666,10 @@ async fn complete_oidc_login(
             .get(http, &provider.issuer_url, state.oidc_allow_loopback)
             .await
             .map_err(|e| {
-                let _ = state.db().append_audit_log(
-                    "anonymous",
-                    "auth.oidc.callback",
+                refuse(
                     &provider.id,
-                    "failure",
                     json!({ "reason": "discovery_failed", "detail": e.to_string() }),
-                );
-                ApiError::Unauthorized("OIDC authentication failed".to_string())
+                )
             })?;
         if token_endpoint.is_none() {
             token_endpoint = doc.token_endpoint;
@@ -5620,25 +5689,17 @@ async fn complete_oidc_login(
         state.oidc_allow_loopback,
     )
     .map_err(|e| {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        refuse(
             &provider.id,
-            "failure",
             json!({ "reason": "invalid_token_endpoint", "detail": e.to_string() }),
-        );
-        ApiError::Unauthorized("OIDC authentication failed".to_string())
+        )
     })?;
     enterprise_auth::validate_oidc_url_with_mode(&jwks_url, "jwks_uri", state.oidc_allow_loopback)
         .map_err(|e| {
-            let _ = state.db().append_audit_log(
-                "anonymous",
-                "auth.oidc.callback",
+            refuse(
                 &provider.id,
-                "failure",
                 json!({ "reason": "invalid_jwks_uri", "detail": e.to_string() }),
-            );
-            ApiError::Unauthorized("OIDC authentication failed".to_string())
+            )
         })?;
 
     let redirect_uri = state_rec
@@ -5671,39 +5732,27 @@ async fn complete_oidc_login(
         .send()
         .await
         .map_err(|e| {
-            let _ = state.db().append_audit_log(
-                "anonymous",
-                "auth.oidc.callback",
+            refuse(
                 &provider.id,
-                "failure",
                 json!({ "reason": "token_exchange_network_error", "detail": e.to_string() }),
-            );
-            ApiError::Unauthorized("OIDC authentication failed".to_string())
+            )
         })?;
     let token_status = token_http.status();
     let token_bytes =
         enterprise_auth::read_capped_bytes(token_http, 512 * 1024, "OIDC token response")
             .await
             .map_err(|e| {
-                let _ = state.db().append_audit_log(
-                    "anonymous",
-                    "auth.oidc.callback",
+                refuse(
                     &provider.id,
-                    "failure",
                     json!({ "reason": "token_response_read_error", "detail": e.to_string() }),
-                );
-                ApiError::Unauthorized("OIDC authentication failed".to_string())
+                )
             })?;
     let token_resp: enterprise_auth::OidcTokenResponse = serde_json::from_slice(&token_bytes)
         .map_err(|e| {
-            let _ = state.db().append_audit_log(
-                "anonymous",
-                "auth.oidc.callback",
+            refuse(
                 &provider.id,
-                "failure",
                 json!({ "reason": "token_response_json_error", "detail": e.to_string() }),
-            );
-            ApiError::Unauthorized("OIDC authentication failed".to_string())
+            )
         })?;
     if !token_status.is_success() || token_resp.error.is_some() {
         let err_msg = sanitize_oidc_audit_fragment(
@@ -5712,40 +5761,24 @@ async fn complete_oidc_login(
                 .as_deref()
                 .unwrap_or(&format!("HTTP {token_status}")),
         );
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             &provider.id,
-            "failure",
             json!({ "reason": "token_exchange_rejected", "error": err_msg }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     }
-    let id_token = token_resp.id_token.as_deref().ok_or_else(|| {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
-            &provider.id,
-            "failure",
-            json!({ "reason": "missing_id_token" }),
-        );
-        ApiError::Unauthorized("OIDC authentication failed".to_string())
-    })?;
+    let id_token = token_resp
+        .id_token
+        .as_deref()
+        .ok_or_else(|| refuse(&provider.id, json!({ "reason": "missing_id_token" })))?;
 
     // 5. Fetch JWKS and verify ID token signature, expiry, issuer, audience, and nonce.
     let jwks = enterprise_auth::fetch_oidc_jwks(http, &jwks_url, state.oidc_allow_loopback)
         .await
         .map_err(|e| {
-            let _ = state.db().append_audit_log(
-                "anonymous",
-                "auth.oidc.callback",
+            refuse(
                 &provider.id,
-                "failure",
                 json!({ "reason": "jwks_fetch_failed", "detail": e.to_string() }),
-            );
-            ApiError::Unauthorized("OIDC authentication failed".to_string())
+            )
         })?;
 
     let verified = enterprise_auth::verify_oidc_id_token(
@@ -5758,23 +5791,18 @@ async fn complete_oidc_login(
         &provider.allowed_tenant_ids,
     )
     .map_err(|e| {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        refuse(
             &provider.id,
-            "failure",
             json!({ "reason": "id_token_validation_failed", "detail": e.to_string() }),
-        );
-        ApiError::Unauthorized("OIDC authentication failed".to_string())
+        )
     })?;
 
     // 6. Map external IdP groups/roles to Gantry roles and security clearance.
-    let default_clearance = state.markings().unrestricted().to_string();
     let (mut mapped_roles, mapped_clearance) = enterprise_auth::map_external_groups(
         &verified.groups,
         &provider.role_mappings,
         &provider.clearance_mappings,
-        &default_clearance,
+        state.markings(),
     );
     if mapped_roles.is_empty() {
         mapped_roles.push("user".to_string());
@@ -5785,144 +5813,151 @@ async fn complete_oidc_login(
     let normalized_clearance = state
         .markings()
         .normalize_classification(&mapped_clearance, true)
-        .unwrap_or(default_clearance);
+        .unwrap_or_else(|_| state.markings().unrestricted().to_string());
 
     // 7. Resolve user strictly via durable `(provider_id, issuer, subject)` identity binding
     //    (Council C1: NEVER auto-link to an existing unlinked local account by username/email!).
+    let deny = |who: &str, detail: Value, message: &str| {
+        audit(who, "auth.oidc.login", &provider.id, "failure", detail);
+        ApiError::Forbidden(message.to_string())
+    };
     let linked_username =
         state
             .db()
             .get_oidc_identity(&provider.id, &verified.issuer, &verified.subject)?;
-    let user_record = match linked_username {
-        Some(uname) => {
-            let Some(mut u) = state.db().get_user(&uname)? else {
-                let _ = state.db().append_audit_log(
-                    &uname,
-                    "auth.oidc.login",
-                    &provider.id,
-                    "failure",
-                    json!({ "reason": "linked_user_missing", "sub": verified.subject }),
-                );
-                return Err(ApiError::Forbidden(
-                    "Linked user account no longer exists".to_string(),
-                ));
-            };
-            if !u.is_active {
-                let _ = state.db().append_audit_log(
-                    &u.username,
-                    "auth.oidc.login",
-                    &provider.id,
-                    "failure",
-                    json!({ "reason": "account_disabled" }),
-                );
-                return Err(ApiError::Forbidden("Account is disabled".to_string()));
-            }
-            if !verified.email.is_empty() {
-                u.email = Some(verified.email.clone());
-            }
-            u.name = verified.display_name.clone();
-            u.groups = verified.groups.clone();
-            if !provider.role_mappings.is_empty() {
-                u.roles = mapped_roles.clone();
-                u.is_admin = is_admin;
-            }
-            if !provider.clearance_mappings.is_empty() {
-                u.classification = normalized_clearance.clone();
-            }
-            u.last_login = Some(Utc::now());
-            state.db().put_user(&u)?;
-            u
-        }
+    let (linked_username, new_user) = match linked_username {
+        Some(username) => (Some(username), None),
         None => {
             if !provider.allow_jit_provisioning {
-                let _ = state.db().append_audit_log(
+                return Err(deny(
                     &verified.username,
-                    "auth.oidc.login",
-                    &provider.id,
-                    "failure",
                     json!({ "reason": "jit_provisioning_disabled", "sub": verified.subject }),
-                );
-                return Err(ApiError::Forbidden(
-                    "User account is not linked to this SSO identity and just-in-time provisioning is disabled"
-                        .to_string(),
+                    "User account is not linked to this SSO identity and just-in-time provisioning is disabled",
                 ));
             }
-            // Refuse to collide with or hijack any existing local/other-IdP account (including `admin`).
-            // SSO names are lowercased, and ownership checks ignore case, so `alice` must not be
-            // created beside a local `Alice`. A deleted name stays retired here as it does locally.
-            let name_taken = state.db().is_username_deleted(&verified.username)?
-                || state
-                    .db()
-                    .list_users()?
-                    .iter()
-                    .any(|u| u.username.eq_ignore_ascii_case(&verified.username));
-            if name_taken || verified.username.eq_ignore_ascii_case("admin") {
-                let _ = state.db().append_audit_log(
-                    &verified.username,
-                    "auth.oidc.login",
-                    &provider.id,
-                    "failure",
-                    json!({
-                        "reason": "local_account_collision_blocked",
-                        "issuer": verified.issuer,
-                        "sub": verified.subject,
-                    }),
-                );
-                return Err(ApiError::Forbidden(
-                    "SSO username collides with an existing local account; automatic linking is prohibited"
-                        .to_string(),
-                ));
-            }
-            // Generate an unguessable random password hash so SSO-provisioned accounts
-            // cannot be logged into with a blank/known local password.
-            let random_secret = format!(
+            // An unguessable password, so that nobody can sign in to the account with a local one.
+            let password = format!(
                 "{}{}",
                 enterprise_auth::generate_state_token(),
                 enterprise_auth::generate_state_token()
             );
-            let pw_hash = hash_password(&random_secret)
+            let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+                .await
+                .map_err(|e| ApiError::Internal(format!("Password hash task failed: {e}")))?
                 .map_err(|e| ApiError::Internal(format!("Password hash error: {e}")))?;
             let now = Utc::now();
-            let u = gantry_models::User {
+            let user = gantry_models::User {
                 username: verified.username.clone(),
                 name: verified.display_name.clone(),
-                email: if verified.email.is_empty() {
-                    None
-                } else {
-                    Some(verified.email.clone())
-                },
+                email: Some(verified.email.clone()).filter(|email| !email.is_empty()),
                 classification: normalized_clearance.clone(),
                 roles: mapped_roles.clone(),
                 is_admin,
                 is_active: true,
-                password_hash: pw_hash,
+                password_hash,
                 api_keys: BTreeMap::new(),
                 settings: gantry_models::UserSettings::default(),
                 groups: verified.groups.clone(),
                 created: now,
                 last_login: Some(now),
             };
-            state.db().put_user(&u)?;
-            state.db().put_oidc_identity(
-                &provider.id,
-                &verified.issuer,
-                &verified.subject,
-                &u.username,
-            )?;
-            u
+            // Refuse to collide with or hijack any existing local/other-IdP account, including one
+            // called `admin` that does not exist at the moment.
+            let account = if verified.username.eq_ignore_ascii_case("admin") {
+                SsoAccount::NameTaken
+            } else {
+                state.db().create_sso_user(
+                    &user,
+                    &provider.id,
+                    &verified.issuer,
+                    &verified.subject,
+                )?
+            };
+            match account {
+                SsoAccount::Created => (None, Some(user)),
+                SsoAccount::AlreadyLinked(username) => (Some(username), None),
+                SsoAccount::NameTaken => {
+                    return Err(deny(
+                        &verified.username,
+                        json!({
+                            "reason": "local_account_collision_blocked",
+                            "issuer": verified.issuer,
+                            "sub": verified.subject,
+                        }),
+                        "SSO username collides with an existing local account; automatic linking is prohibited",
+                    ));
+                }
+            }
         }
     };
+    let mut access_reduced = false;
+    let user_record = match (linked_username, new_user) {
+        (None, Some(user)) => user,
+        (username, _) => {
+            let username = username.unwrap_or_default();
+            // One step, so that this cannot undo an administrator disabling the account meanwhile.
+            let mut is_disabled = false;
+            let updated = state.db().update_existing_user_atomic(&username, |u| {
+                if !u.is_active {
+                    is_disabled = true;
+                    return Err(StoreError::InvalidKey("account_inactive".to_string()));
+                }
+                let before = u.clone();
+                if !verified.email.is_empty() {
+                    u.email = Some(verified.email.clone());
+                }
+                u.name = verified.display_name.clone();
+                u.groups = verified.groups.clone();
+                if !provider.role_mappings.is_empty() {
+                    u.roles = mapped_roles.clone();
+                    u.is_admin = is_admin;
+                }
+                if !provider.clearance_mappings.is_empty() {
+                    u.classification = normalized_clearance.clone();
+                }
+                u.last_login = Some(Utc::now());
+                access_reduced = access_was_reduced(&before, u, state.markings());
+                if access_reduced {
+                    u.api_keys.clear();
+                }
+                Ok(())
+            });
+            if is_disabled {
+                return Err(deny(
+                    &username,
+                    json!({ "reason": "account_disabled" }),
+                    "Account is disabled",
+                ));
+            }
+            updated?.ok_or_else(|| {
+                deny(
+                    &username,
+                    json!({ "reason": "linked_user_missing", "sub": verified.subject }),
+                    "Linked user account no longer exists",
+                )
+            })?
+        }
+    };
+    // Losing a group at the identity provider has the same effect as an administrator taking the
+    // access away here.
+    if access_reduced {
+        revoke_what_they_set_up(&state, &user_record.username, None);
+    }
 
     // 8. Issue hashed Gantry session cookie & clear single-use binding cookie.
-    let session = state
-        .db()
-        .create_session(&user_record.username, state.session_duration_secs)?;
-    let _ = state.db().append_audit_log(
+    let second_factor = verified.second_factor || provider.enforces_mfa;
+    let session = state.db().create_session_with(
+        &user_record.username,
+        state.session_duration_secs,
+        second_factor,
+    )?;
+    audit(
         &user_record.username,
         "auth.oidc.login",
         &provider.id,
         "success",
-        json!({
+        json!({ "access_reduced": access_reduced,
+            "second_factor": second_factor,
             "issuer": verified.issuer,
             "subject": verified.subject,
             "is_admin": user_record.is_admin,
@@ -6299,11 +6334,6 @@ pub async fn get_transfer_status(
         state.ensure_accessible(&caller.user, detected_cls)?;
     }
 
-    let reason_details = if caller.is_effective_admin() {
-        item.reason_details.clone()
-    } else {
-        redact_reason_details_for_non_admin(&item.reason_details)
-    };
     let remediation_steps = remediation_steps_for_reasons(&item.reasons);
     ok(json!({
         "transfer_id": item.id,
@@ -6319,7 +6349,7 @@ pub async fn get_transfer_status(
         "policy_name": item.policy_name,
         "profile_name": item.profile_name,
         "reasons": item.reasons,
-        "reason_details": reason_details,
+        "reason_details": item.reason_details,
         "remediation_steps": remediation_steps,
         "required_approvals": item.effective_required_approvals(),
         "approvals_collected": item.approvals_collected(),
@@ -6348,25 +6378,12 @@ pub struct MonthlyReportQuery {
     pub sign: Option<bool>,
 }
 
-/// Neutralise spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`) and quote CSV cells.
-fn csv_escape_cell(s: &str) -> String {
-    let safe: std::borrow::Cow<'_, str> = match s.chars().next() {
-        Some('=' | '+' | '-' | '@' | '\t' | '\r') => std::borrow::Cow::Owned(format!("'{s}")),
-        _ => std::borrow::Cow::Borrowed(s),
-    };
-    if safe.contains([',', '"', '\n', '\r']) || safe.starts_with('\'') {
-        format!("\"{}\"", safe.replace('"', "\"\""))
-    } else {
-        safe.into_owned()
-    }
-}
-
 /// `GET /api/v4/transfer/report/monthly` — ISM-1586 / ISM-1294 / ISM-0660 monthly transfer log
 /// verification export showing who authorised what, from where to where, when, why, and how
-/// (Admin only, supports `json` / `csv` and optional Ed25519 signature).
+/// (administrators and auditors, supports `json` / `csv` and optional Ed25519 signature).
 pub async fn monthly_transfer_report(
     State(state): State<AppState>,
-    AdminUser(admin): AdminUser,
+    AuditReader(reader): AuditReader,
     Query(query): Query<MonthlyReportQuery>,
 ) -> ApiResult<ApiJson<Value>> {
     let format = query
@@ -6443,17 +6460,19 @@ pub async fn monthly_transfer_report(
             ),
             None => None,
         };
+        // `23:59:59` means all of that second, or transfers in it would be in no day's report.
+        let t = t.map(|t| match t.timestamp_subsec_nanos() {
+            0 => t + Duration::nanoseconds(999_999_999),
+            _ => t,
+        });
         (f, t)
     };
 
     let db = state.db().clone();
-    let from_s = from_dt.map(|d| d.to_rfc3339());
-    let to_s = to_dt.map(|d| d.to_rfc3339());
-    let all_items = tokio::task::spawn_blocking(move || {
-        db.list_quarantine_items_between(from_s.as_deref(), to_s.as_deref())
-    })
-    .await
-    .map_err(|e| ApiError::Internal(format!("Monthly report query task failed: {e}")))??;
+    let all_items =
+        tokio::task::spawn_blocking(move || db.quarantine_items_in_period(from_dt, to_dt))
+            .await
+            .map_err(|e| ApiError::Internal(format!("Monthly report query task failed: {e}")))??;
 
     let mut rows = Vec::with_capacity(all_items.len());
     for item in all_items {
@@ -6522,22 +6541,18 @@ pub async fn monthly_transfer_report(
 
     let (content_type, payload_text) = if format == "csv" {
         let mut csv = String::from(
-            "transfer_id,who_submitted,who_authorised,what_filename,what_file_type,what_size_bytes,what_input_sha256,what_output_sha256,from_domain,from_classification,to_domain,to_classification,when_submitted,when_authorised,why,how_policy,how_profile,how_direction,status\n",
+            "transfer_id,who_submitted,who_authorised,what_filename,what_file_type,what_size_bytes,what_input_sha256,what_output_sha256,from_domain,from_classification,to_domain,to_classification,when_submitted,when_authorised,why,how_policy,how_profile,how_direction,status,who_approved,who_rejected,highest_detected_marking\n",
         );
         for r in &rows {
-            let auth_joined = r["who_authorised"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(";")
-                })
-                .unwrap_or_default();
+            let joined = |field: &str| {
+                let people = r[field].as_array().into_iter().flatten();
+                let people: Vec<_> = people.filter_map(Value::as_str).collect();
+                people.join(";")
+            };
             let fields = [
                 r["transfer_id"].as_str().unwrap_or(""),
                 r["who_submitted"].as_str().unwrap_or(""),
-                &auth_joined,
+                &joined("who_authorised"),
                 r["what_filename"].as_str().unwrap_or(""),
                 r["what_file_type"].as_str().unwrap_or(""),
                 &r["what_size_bytes"].to_string(),
@@ -6554,10 +6569,13 @@ pub async fn monthly_transfer_report(
                 r["how_profile"].as_str().unwrap_or(""),
                 r["how_direction"].as_str().unwrap_or(""),
                 r["status"].as_str().unwrap_or(""),
+                &joined("who_approved"),
+                &joined("who_rejected"),
+                r["highest_detected_marking"].as_str().unwrap_or(""),
             ];
             let line = fields
                 .iter()
-                .map(|f| csv_escape_cell(f))
+                .map(|f| csv_escape_field(f))
                 .collect::<Vec<_>>()
                 .join(",");
             csv.push_str(&line);
@@ -6569,7 +6587,7 @@ pub async fn monthly_transfer_report(
             "report_type": "ism_monthly_transfer_verification",
             "ism_controls": ["ISM-1586", "ISM-1294", "ISM-0660"],
             "generated_at": Utc::now().to_rfc3339(),
-            "generated_by": admin.username,
+            "generated_by": reader.username,
             "period_month": query.month,
             "from": from_dt.map(|d| d.to_rfc3339()),
             "to": to_dt.map(|d| d.to_rfc3339()),
@@ -6595,7 +6613,7 @@ pub async fn monthly_transfer_report(
     };
 
     let _ = state.db().append_audit_log(
-        &admin.username,
+        &reader.username,
         "transfer.report.monthly",
         query.month.as_deref().unwrap_or("custom"),
         "success",
@@ -6644,6 +6662,9 @@ pub async fn package_diode_transfer(
         return Err(ApiError::NotFound(format!("Transfer '{tx_id}' not found")));
     };
     state.ensure_accessible(&admin, &item.classification)?;
+    if let Some(ref detected) = item.highest_detected_marking {
+        state.ensure_accessible(&admin, detected)?;
+    }
     if item.status != QuarantineStatus::ApprovedReleased {
         return Err(ApiError::Forbidden(format!(
             "Only approved/released transfers can be packaged for diode transport (status: '{}')",
@@ -6654,6 +6675,14 @@ pub async fn package_diode_transfer(
     let file_bytes = state.filestore().get(&output_sha).await?.ok_or_else(|| {
         ApiError::NotFound("Released file blob not found in filestore".to_string())
     })?;
+
+    // Checked before a number is used, or the receiver would report a bundle missing.
+    if file_bytes.len() > MAX_DIODE_PAYLOAD_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "The file is larger than {} MB, the most that one diode bundle can carry",
+            MAX_DIODE_PAYLOAD_BYTES / (1024 * 1024)
+        )));
+    }
 
     let seq = state.db().next_diode_send_sequence(&channel_id)?;
     let approvers = item.distinct_approvers();
@@ -6801,6 +6830,17 @@ pub async fn ingest_diode_bundle(
         }
     }
 
+    // Nobody is cleared for a marking that this side does not know, so nobody could see the file.
+    let marking = |raw: &str| {
+        state.markings().normalize_classification(raw, true).map_err(|_| {
+            ApiError::BadRequest(format!(
+                "The bundle is marked '{raw}', which this side does not know. Its sequence number was not used"
+            ))
+        })
+    };
+    let source_classification = marking(&verified.manifest.source_classification)?;
+    let target_classification = marking(&verified.manifest.target_classification)?;
+
     // Resolve configuration before the sequence number is spent: a diode has no return channel, so
     // a mistyped policy name must stay retryable.
     let policy_name = req
@@ -6815,10 +6855,10 @@ pub async fn ingest_diode_bundle(
         .unwrap_or("default")
         .trim()
         .to_ascii_lowercase();
-    let dir_policy = resolve_directional_policy(&state, &policy_name)?;
-    let profile = resolve_gatekeeper_profile(&state, &profile_name)?;
-    let cdr_policy = resolve_cdr_policy(&state, &profile.cdr_policy_name)?;
-    let dlp_policy = resolve_dlp_policy(&state, &profile.dlp_policy_name)?;
+    let dir_policy = policies::directional_policy(state.db(), &policy_name)?;
+    let profile = policies::gatekeeper_profile(state.db(), &profile_name)?;
+    let cdr_policy = policies::cdr_policy(state.db(), &profile.cdr_policy_name)?;
+    let dlp_policy = policies::dlp_policy(state.db(), &profile.dlp_policy_name)?;
 
     // Keep the payload even if Pass-2 holds it. The sender cannot be asked for another copy.
     let received_sha = sha256_hex(&verified.payload_bytes);
@@ -6833,8 +6873,8 @@ pub async fn ingest_diode_bundle(
             verified.payload_bytes.clone(),
             verified.payload_filename.clone(),
             None,
-            verified.manifest.source_classification.clone(),
-            verified.manifest.target_classification.clone(),
+            source_classification.clone(),
+            target_classification.clone(),
             dir_policy.clone(),
         )
         .await?;
@@ -6844,7 +6884,7 @@ pub async fn ingest_diode_bundle(
             bytes: effective_bytes.clone(),
             filename: verified.payload_filename.clone(),
             source: format!("diode:{channel_id}"),
-            classification: verified.manifest.target_classification.clone(),
+            classification: target_classification.clone(),
             actor: admin.username.clone(),
             clearance: None,
             scope: ScanScope::LocalOnly,
@@ -6875,27 +6915,6 @@ pub async fn ingest_diode_bundle(
     }
     let was_decrypted = matches!(dec_outcome, DecryptOutcome::Decrypted { .. });
 
-    // Track monotonic sequence (reject duplicate replays; flag gaps).
-    let seq_check = state
-        .db()
-        .record_diode_receive_sequence(&channel_id, verified.sequence_number)?;
-    if seq_check.duplicate {
-        let _ = state.db().append_audit_log(
-            &admin.username,
-            "diode.ingest",
-            &channel_id,
-            "rejected_duplicate",
-            json!({
-                "sequence_number": verified.sequence_number,
-                "transfer_id": verified.manifest.transfer_id,
-            }),
-        );
-        return Err(ApiError::Conflict(format!(
-            "Duplicate/replayed diode sequence number {} rejected on channel '{}'",
-            verified.sequence_number, channel_id
-        )));
-    }
-
     // Pass-2 content inspection & Gatekeeper verification on the receiving high side.
 
     let profile_name = profile.name.clone();
@@ -6904,13 +6923,24 @@ pub async fn ingest_diode_bundle(
         effective_bytes.clone(),
         verified.payload_filename.clone(),
         scan.score,
-        verified.manifest.target_classification.clone(),
+        target_classification.clone(),
         profile,
         cdr_policy,
         dlp_policy,
     )
     .await?;
     scan.enforce(&mut gk_eval.decision);
+    let content_report = inspect_rebuilt(
+        &state,
+        content_report,
+        &gk_eval,
+        &effective_bytes,
+        &verified.payload_filename,
+        &source_classification,
+        &target_classification,
+        &dir_policy,
+    )
+    .await?;
 
     // The receiving side enforces its own transfer policy; the sender's may differ or be wrong.
     let dir_eval = evaluate_directional_transfer(
@@ -6918,10 +6948,10 @@ pub async fn ingest_diode_bundle(
         &dir_policy,
         &effective_source_classification(
             &state,
-            &verified.manifest.source_classification,
+            &source_classification,
             content_report.highest_detected_marking.as_deref(),
         ),
-        &verified.manifest.target_classification,
+        &target_classification,
         is_cdr_clean_or_sanitized(&gk_eval) && decrypt_err.is_none(),
         is_dlp_blocked(&gk_eval),
     );
@@ -6970,8 +7000,8 @@ pub async fn ingest_diode_bundle(
         file_type: gk_eval.decision.true_type.detected_type.clone(),
         source_domain: verified.manifest.source_domain.clone(),
         target_domain: verified.manifest.target_domain.clone(),
-        classification: verified.manifest.source_classification.clone(),
-        target_classification: verified.manifest.target_classification.clone(),
+        classification: source_classification.clone(),
+        target_classification: target_classification.clone(),
         highest_detected_marking: content_report.highest_detected_marking.clone(),
         direction: TransferDirection::LowToHigh,
         policy_name: dir_policy.name.clone(),
@@ -7001,7 +7031,30 @@ pub async fn ingest_diode_bundle(
         gatekeeper_summary: gatekeeper_summary_json(&gk_eval, &scan, was_decrypted),
         quarantine_file_rel: None,
     };
-    state.db().put_quarantine_item(&item)?;
+
+    // Track monotonic sequence (reject duplicate replays; flag gaps). This comes last, so that a
+    // failure on the way leaves the bundle to be ingested again.
+    let seq_check = state.db().record_diode_receive_sequence(
+        &channel_id,
+        verified.sequence_number,
+        Some(&item),
+    )?;
+    if seq_check.duplicate {
+        let _ = state.db().append_audit_log(
+            &admin.username,
+            "diode.ingest",
+            &channel_id,
+            "rejected_duplicate",
+            json!({
+                "sequence_number": verified.sequence_number,
+                "transfer_id": verified.manifest.transfer_id,
+            }),
+        );
+        return Err(ApiError::Conflict(format!(
+            "Duplicate/replayed diode sequence number {} rejected on channel '{}'",
+            verified.sequence_number, channel_id
+        )));
+    }
 
     let _ = state.db().append_audit_log(
         &admin.username,

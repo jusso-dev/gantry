@@ -7,10 +7,13 @@ mod epub;
 pub mod file_name;
 mod html_svg;
 mod image;
+mod markdown;
 mod odf;
 mod ole2;
 mod ooxml;
+pub(crate) use ooxml::decode_xml_bytes;
 mod pdf;
+mod text_encoding;
 pub mod watermark;
 mod xml_json;
 
@@ -747,6 +750,59 @@ pub(crate) fn looks_like_zip(bytes: &[u8]) -> bool {
     false
 }
 
+/// Codes for what rebuilding changes in nearly every harmless file: metadata, comments, internal
+/// links, fonts, and pictures that are saved again. They are listed in the report but do not score,
+/// unless something could not be made safe and the file was blocked.
+const ROUTINE_REMOVALS: &[&str] = &[
+    "IMG-COM",
+    "IMG-EXIF",
+    "IMG-METADATA",
+    "IMG-REENCODE",
+    "ODF-META",
+    "ODF-SETTINGS",
+    "OLE2-META",
+    "OLE2-REBUILT",
+    "OOXML-COMMENTS",
+    "OOXML-CUSTOMXML",
+    "OOXML-FONT",
+    "OOXML-IMAGE",
+    "OOXML-INTLINK",
+    "OOXML-META",
+    "OOXML-SIG",
+    "OOXML-TRACKED",
+    "PDF-GOTO",
+    "PDF-IMAGE",
+    "PDF-META",
+    "PDF-PRUNE",
+    "PDF-SIG",
+    "RTF-META",
+    "TXT-ENCODING",
+];
+
+/// A PDF or ZIP that starts with something else.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Preceded<'a> {
+    /// The PDF, without what comes before it.
+    pub pdf: Option<&'a [u8]>,
+    /// Whether the whole can be opened as a ZIP.
+    pub is_zip: bool,
+}
+
+/// Look for a PDF or ZIP behind other bytes. PDF readers find the start of a PDF anywhere in the
+/// first kilobyte and ZIP programs find an archive from its end. Rebuilding does as they do and
+/// drops what comes first, so anything that inspects a file has to look here too.
+pub fn preceded_document(bytes: &[u8]) -> Preceded<'_> {
+    let starts_as_zip = bytes.starts_with(b"PK\x03\x04");
+    Preceded {
+        pdf: pdf::find_pdf_header(bytes)
+            .filter(|&at| at > 0 && !starts_as_zip)
+            .map(|at| &bytes[at..]),
+        is_zip: !starts_as_zip
+            && looks_like_zip(bytes)
+            && zip::ZipArchive::new(std::io::Cursor::new(bytes)).is_ok(),
+    }
+}
+
 /// Check whether a validated ZIP buffer has trailing bytes after the EOCD comment end.
 pub(crate) fn zip_has_trailing_after_eocd(bytes: &[u8]) -> bool {
     if bytes.len() < 22 {
@@ -952,8 +1008,7 @@ fn probe_zip_container_kind(bytes: &[u8], max_entries: usize) -> ZipKindProbe {
 /// 4. `image-cdr` (JPEG, PNG, GIF, BMP, WebP pixel decode + clean re-encode)
 /// 5. `archive-cdr` (Recursive ZIP unpacking, Zip Slip handling, placeholders, `manifest.json`)
 ///
-/// Returns `(CdrAnalysisReport, Option<Vec<u8>>)` where the byte payload is `None` when
-/// `report.outcome == CdrOutcome::Disallowed`.
+/// Returns the report, and the rebuilt file only when the outcome is `Clean` or `Sanitised`.
 pub fn protect_bytes(
     bytes: &[u8],
     file_type: &str,
@@ -962,7 +1017,7 @@ pub fn protect_bytes(
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
     let mut nested_archives = 0usize;
     let mut shared_uncompressed = 0u64;
-    protect_bytes_with_budget(
+    let (report, out) = protect_bytes_with_budget(
         bytes,
         file_type,
         filename,
@@ -971,7 +1026,9 @@ pub fn protect_bytes(
         &mut nested_archives,
         &mut shared_uncompressed,
         Instant::now(),
-    )
+    );
+    let is_released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
+    (report, out.filter(|_| is_released))
 }
 
 pub(crate) fn protect_bytes_with_depth(
@@ -1011,7 +1068,7 @@ pub(crate) fn protect_bytes_with_budget(
     shared_uncompressed: &mut u64,
     started: Instant,
 ) -> (CdrAnalysisReport, Option<Vec<u8>>) {
-    let (report, out) = clean_with_matching_engine(
+    let (mut report, mut out) = clean_with_matching_engine(
         bytes,
         file_type,
         filename,
@@ -1021,6 +1078,40 @@ pub(crate) fn protect_bytes_with_budget(
         shared_uncompressed,
         started,
     );
+    // Without its control characters, `<scr\0ipt>` is a tag, and text can start like an email. So
+    // what comes out gets the checks that a new file does, unless the name settles what it is.
+    let is_page = file_name::opens_as_web_page(filename) || file_name::opens_as_svg(filename);
+    for _ in 0..3 {
+        let is_text = matches!(report.engine.as_str(), "text-cdr" | "html-svg-cdr");
+        let text = out
+            .as_ref()
+            .filter(|_| report.outcome == CdrOutcome::Sanitised);
+        let Some(text) = text.filter(|_| is_text && !is_page) else {
+            break;
+        };
+        let kind = gantry_identify::identify_bytes_with_name(text, Some(filename)).file_type;
+        let (mut next, next_out) = clean_with_matching_engine(
+            text,
+            &kind,
+            filename,
+            policy,
+            depth,
+            nested_archives,
+            shared_uncompressed,
+            started,
+        );
+        // A page without its markup can leave a few words, under a name that is not for text.
+        let is_settled = next.outcome == CdrOutcome::Clean
+            || (next.outcome == CdrOutcome::Unsupported && kind == "text/plain");
+        if is_settled {
+            break;
+        }
+        next.original_size = report.original_size;
+        next.original_sha256 = report.original_sha256;
+        next.sanitisation_items.extend(report.sanitisation_items);
+        next.remedy_items.extend(report.remedy_items);
+        (report, out) = (next, next_out);
+    }
     let released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
     let suits = |name: &str| file_name::engine_suits_name(&report.engine, &report.mime, name);
     // Removing part of a page or table can join up the rest into the start of a PDF.
@@ -1056,6 +1147,46 @@ pub(crate) fn protect_bytes_with_budget(
             report.engine
         ),
     )
+}
+
+/// The report on a text file whose text was converted to UTF-8 before it was cleaned.
+fn as_converted(
+    mut report: CdrAnalysisReport,
+    out: Option<Vec<u8>>,
+    original_size: usize,
+    original_sha256: String,
+    character_set: &str,
+) -> (CdrAnalysisReport, Option<Vec<u8>>) {
+    report.original_size = original_size;
+    report.original_sha256 = original_sha256;
+    let is_released = matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised);
+    let Some(mut out) = out.filter(|_| is_released) else {
+        return (report, None);
+    };
+    // Without this mark, Excel and browsers read accented letters as if the text were still in
+    // Windows-1252.
+    const MARK: &[u8] = b"\xEF\xBB\xBF";
+    let takes_mark =
+        matches!(report.mime.as_str(), "text/plain" | "text/html") || report.engine == "csv-cdr";
+    if takes_mark && !out.is_ascii() && !out.starts_with(MARK) {
+        out.splice(..0, MARK.iter().copied());
+    }
+    report.sanitized_size = out.len();
+    report.sanitized_sha256 = sha256_hex(&out);
+    report.outcome = CdrOutcome::Sanitised;
+    report.result_code = ProcessingResultCode::Sanitised.code();
+    report.result_label = ProcessingResultCode::Sanitised.label().to_string();
+    report.remedy_items.push(make_item(
+        6036,
+        "TXT-ENCODING",
+        "text.structure",
+        &report.sanitized_filename,
+        format!("Text saved as {character_set} was converted to UTF-8"),
+        "low",
+        "remedied",
+        1,
+    ));
+    (report, Some(out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1625,6 +1756,27 @@ fn clean_with_matching_engine(
     let suits_name =
         |engine: &str, mime: &str| file_name::engine_suits_name(engine, mime, filename);
 
+    // Email and RTF say which character set each piece of text is in, and are read byte by byte.
+    let is_email = suits_name("email-cdr", "")
+        && (email::looks_like_eml(bytes)
+            || file_type == "document/email"
+            || lower_name.ends_with(".eml"));
+    if !is_email && !csv_rtf::looks_like_rtf(bytes) {
+        if let Some((text, character_set)) = text_encoding::to_utf8(bytes) {
+            let (report, out) = clean_with_matching_engine(
+                text.as_bytes(),
+                file_type,
+                filename,
+                policy,
+                depth,
+                nested_archives,
+                shared_uncompressed,
+                started,
+            );
+            return as_converted(report, out, bytes.len(), original_sha256, character_set);
+        }
+    }
+
     if suits_name("rtf-cdr", "")
         && (csv_rtf::looks_like_rtf(bytes)
             || matches!(file_type, "document/rtf" | "document/office/rtf")
@@ -1671,12 +1823,7 @@ fn clean_with_matching_engine(
         );
     }
 
-    if !is_csv_by_name
-        && suits_name("email-cdr", "")
-        && (email::looks_like_eml(bytes)
-            || file_type == "document/email"
-            || lower_name.ends_with(".eml"))
-    {
+    if !is_csv_by_name && is_email {
         return email::protect_eml(
             bytes,
             file_type,
@@ -1808,7 +1955,7 @@ fn clean_with_matching_engine(
         );
     }
 
-    if suits_name("json-cdr", "") && xml_json::looks_like_json(bytes, file_type, &lower_name) {
+    if suits_name("json-cdr", "") && xml_json::looks_like_json(file_type, &lower_name) {
         return xml_json::protect_json(
             bytes,
             file_type,
@@ -2153,6 +2300,12 @@ impl GantryService for CdrSanitizerService {
 
         for item in &all_items {
             let is_issue = issue_ptrs.contains(&(*item as *const CdrReportItem));
+            if ROUTINE_REMOVALS.contains(&item.code.as_str()) {
+                if is_issue {
+                    *cdr2_sigs.entry(item.code.clone()).or_insert(0) += 1;
+                }
+                continue;
+            }
             match item.code.as_str() {
                 "OOXML-VBA"
                 | "OOXML-XLM"
@@ -2185,35 +2338,26 @@ impl GantryService for CdrSanitizerService {
                 "OOXML-EXTREL"
                 | "OOXML-EXTLINK"
                 | "OOXML-OLE"
-                | "OOXML-CUSTOMXML"
                 | "OOXML-REL-STRIP"
                 | "OOXML-CONTENTTYPE"
                 | "OOXML-DUPENTRY"
-                | "OOXML-META"
-                | "OOXML-COMMENTS"
-                | "OOXML-TRACKED"
                 | "OOXML-HIDDEN"
-                | "OOXML-SIG"
                 | "OOXML-FIELD"
-                | "OOXML-FONT"
-                | "OOXML-IMAGE"
                 | "OOXML-NONSPEC"
                 | "OOXML-EMBED-RECURSE"
-                | "OOXML-INTLINK"
                 | "PDF-EMBEDDED"
                 | "PDF-RICHMEDIA"
                 | "PDF-ACTION"
                 | "PDF-POLYGLOT"
                 | "PDF-URI"
                 | "PDF-REPAIR"
+                | "ODF-EXTLINK"
+                | "ODF-OBJECT"
+                | "RTF-LINK"
                 | "HTML-IFRAME"
                 | "HTML-OBJECT"
                 | "HTML-EMBED"
                 | "HTML-APPLET"
-                | "IMG-EXIF"
-                | "IMG-COM"
-                | "IMG-METADATA"
-                | "IMG-REENCODE"
                 | "ARCH-DUPENTRY"
                 | "ARCH-MAXDEPTH"
                 | "ARCH-MAXFILES"
@@ -2223,14 +2367,6 @@ impl GantryService for CdrSanitizerService {
                 }
                 "PDF-JS" | "PDF-HEXNAME" | "HTML-SCRIPT" | "HTML-EVENT" | "HTML-URI" => {
                     *cdr3_sigs.entry(item.code.clone()).or_insert(0) += 1;
-                }
-                // Normal document hygiene: internal page links, document metadata, signatures,
-                // embedded images and unreachable objects pruned during rebuild. Still listed in
-                // the sanitization table, but present in nearly every benign PDF, so not scored
-                // unless recorded as a blocked issue (e.g. a JBIG2/JPX/Crypt image).
-                "PDF-GOTO" | "PDF-META" | "PDF-SIG" | "PDF-IMAGE" | "PDF-PRUNE" if !is_issue => {}
-                "PDF-GOTO" | "PDF-META" | "PDF-SIG" | "PDF-IMAGE" | "PDF-PRUNE" => {
-                    *cdr2_sigs.entry(item.code.clone()).or_insert(0) += 1;
                 }
                 _ => {
                     *cdr1_sigs.entry(item.code.clone()).or_insert(0) += 1;

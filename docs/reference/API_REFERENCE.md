@@ -139,7 +139,7 @@ Role matching in `caller_has_explicit_role` is case-insensitive but does not tri
 ### 2.6 MFA and password policy
 
 - **TOTP MFA** is per user. When enabled, `POST /api/v4/auth/login` requires `totp_code` or `recovery_code` (see [5.2](#post-apiv4authlogin)). Enrolment endpoints are in [section 6](#6-users-and-mfa).
-- **`GANTRY_REQUIRE_MFA=true`** is enforced in exactly one place: `POST /api/v4/transfer/quarantine/{id}/review` refuses reviewers who have not enrolled TOTP (`transfers.rs:2249`). It does not force a TOTP code at review time, and it is not checked by any admin policy mutation, despite the flag's help text (`config.rs:35`).
+- **`GANTRY_REQUIRE_MFA=true`** is enforced in exactly one place: `POST /api/v4/transfer/quarantine/{id}/review` refuses reviewers who did not use a second factor to sign in. With single sign-on, that is a provider whose ID token has `mfa` in `amr`, or whose `enforces_mfa` setting is on. For an API key, its owner must have TOTP enabled. It does not force a TOTP code at review time, and it is not checked by any admin policy mutation, despite the flag's help text (`config.rs:35`).
 - **`GANTRY_ISM_PASSWORD_POLICY=true`** enforces ISM-0421 passphrase complexity (14 or more characters, or 10 or more with three of the four character classes) when a password is set through `POST /api/v4/user/{username}`.
 
 ### 2.7 Bootstrap administrator
@@ -148,6 +148,7 @@ On a new datastore the server seeds a user called `admin` with the restricted cl
 
 - If `GANTRY_ADMIN_PASSWORD` is set, it is used. On a non-loopback bind the value `gantry-admin` is refused and the server will not start.
 - If it is unset and the bind is loopback (or `--no-auth` is on), a random password is generated and written once to `{data_dir}/bootstrap-admin-password.txt` (mode 0600).
+- A generated password has to be changed at the first sign-in. `POST /api/v4/auth/login` and `GET /api/v4/user/whoami` then have `password_change_due: true`, and every other request gets 403 `Choose a new password first, with POST /api/v4/user/{username}`.
 - If it is unset on a non-loopback bind without `--no-auth`, the server refuses to start.
 
 ### 2.8 Examples
@@ -239,7 +240,7 @@ A timeout returns HTTP 408 with the envelope and the message `Request timed out`
 
 ### 3.5 Rate limiting
 
-- **API rate limit.** `GANTRY_API_RATE_LIMIT_RPM` requests per 60-second window per peer IP (default `600`; `0` disables it). It applies to `/api/*` except `/api/v4/ws/*`, and to `/metrics` and `/readyz`. It does not apply to `/healthz` or static files. The key is the TCP peer IP only; `X-Forwarded-For` is ignored, so behind a reverse proxy all clients share one bucket. Up to 10,000 keys are tracked.
+- **API rate limit.** `GANTRY_API_RATE_LIMIT_RPM` requests per 60-second window for each client address (default `600`; `0` disables it). Behind a proxy, set `GANTRY_TRUSTED_PROXIES`. It applies to `/api/*` except `/api/v4/ws/*`, and to `/metrics` and `/readyz`. It does not apply to `/healthz` or static files. Up to 10,000 addresses are tracked.
 - Every rate-limited response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`. When the limit is exceeded the response is 429 `API rate limit exceeded (<n> req/min); retry after <s>s` with `X-RateLimit-Remaining: 0` and `Retry-After`.
 - **Login throttling** is separate; see [5.2](#post-apiv4authlogin).
 - Other per-feature limits (share passphrase attempts, WebSocket connection caps, worker leases) are described in their sections.
@@ -267,7 +268,7 @@ Added to every response unless the handler already set them (`lib.rs:230-253`):
 | `X-Frame-Options` | `DENY` |
 | `Referrer-Policy` | `no-referrer` |
 | `Permissions-Policy` | `camera=(), microphone=(), geolocation=(), payment=()` |
-| `Content-Security-Policy` | `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` |
+| `Content-Security-Policy` | `default-src 'self'; script-src 'self'; object-src 'none'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` |
 | `Strict-Transport-Security` | `max-age=31536000; includeSubDomains`, only when `GANTRY_COOKIE_SECURE=true` |
 
 Responses are gzip-compressed when the client accepts it.
@@ -370,7 +371,7 @@ A submission whose `max_score` reaches `GANTRY_ALERT_THRESHOLD` (default `500`) 
 | 42 | GET | `/api/v4/transfer/quarantine/{id}/receipt` | User (submitter or effective admin) | Receipts, status and reports |
 | 43 | POST | `/api/v4/transfer/receipt/verify` | User | Receipts, status and reports |
 | 44 | GET | `/api/v4/transfer/status/{id}` | User (submitter or effective admin) | Receipts, status and reports |
-| 45 | GET | `/api/v4/transfer/report/monthly` | Admin | Receipts, status and reports |
+| 45 | GET | `/api/v4/transfer/report/monthly` | Admin or auditor | Receipts, status and reports |
 | 46 | POST | `/api/v4/diode/package` | Admin | Diode transport |
 | 47 | POST | `/api/v4/diode/ingest` | Admin | Diode transport |
 | 48 | GET | `/api/v4/diode/channels` | Admin | Diode transport |
@@ -521,7 +522,7 @@ Source: `crates/gantry-server/src/routes/auth.rs`. All four mutating routes and 
 | `is_admin` | bool | The user flag; not adjusted for API-key ACLs. |
 | `is_active` | bool | |
 | `settings` | `UserSettings` | See [section 6](#6-users-and-mfa). |
-| `classification_definition` | object | Same payload as `GET /api/v4/system/classification`: `enforce`, `unrestricted`, `restricted`, `dynamic_groups`, `levels[]` (`lvl`, `name`, `short_name`, `aliases`, `description`, `is_hidden`, `css`, `styles{color,banner,text}`), `levels_map` (name, short name and alias to level number), `required`, `groups`, `subgroups`. |
+| `classification_definition` | object | Same payload as `GET /api/v4/system/classification`: `enforce`, `unrestricted`, `restricted`, `dynamic_groups`, `levels[]` (`lvl`, `name`, `short_name`, `aliases`, `description`, `is_hidden`, `outbound_blocked`, `css`, `styles{color,banner,text}`), `levels_map` (name, short name and alias to level number), `required`, `groups`, `subgroups`. |
 | `system_config` | object | `version`, `no_auth`, `alert_threshold`, `max_file_size`, `default_ttl`, `default_max_depth`, `default_max_extracted`, `stages` (service stage names), `verdict_thresholds` (`{safe:-1, info:0, suspicious:100, malicious:500, highly_malicious:1000}`). |
 | `no_auth` | bool | `true` when the server runs in no-auth mode. |
 | `session_idle_secs` | int | Seconds without activity before the session ends. `0` means no limit. |
@@ -766,6 +767,7 @@ The password hash is never serialised.
 | `groups` | string[] | No | `["USERS"]` | Administrator only |
 | `settings` | `UserSettings` | No | Defaults, with `classification` set to the user's clearance | Replaces the whole settings object. `ttl` is clamped. |
 | `create_only` | bool | No | `false` | When `true`, the request only creates: if the username already exists it fails with 409 `User '{u}' already exists` and nothing is changed. The console's Create user form sets it. |
+| `must_change_password` | bool | No | unchanged, or `false` for a new user | Administrators only, about other people. While it is `true`, the user can do nothing but choose a new password, in open sessions too. |
 
 On update, administrator-only fields sent by a non-administrator are silently ignored.
 
@@ -898,10 +900,10 @@ curl -fsS -X POST https://gantry.example/api/v4/user/jsmith \
 - Rate limit: buckets `mfa_enroll:`, `mfa_verify:` and `mfa_disable:` followed by the lowercased username. Each allows 5 attempts (`MAX_MFA_ATTEMPTS`) per 300 s window, counted per attempt, not per failure. The bucket is cleared on success.
 
 #### `GET /api/v4/auth/mfa/status`
-**Auth:** `AuthUser`. API keys need ACL `R`.
+**Auth:** `CallerAuth`. API keys need ACL `R`.
 **Purpose:** Returns the caller's MFA enrolment status.
 **Path parameters / Query parameters / Request body:** None.
-**Response:** `api_response` = `MfaStatusResponse`. With no record, `{enabled:false, enrolled_at:null, recovery_codes_remaining:0, pending:false}`. A pending (unverified) enrolment shows `enabled:false`, `pending:true` and `recovery_codes_remaining:8`.
+**Response:** `api_response` = `MfaStatusResponse`. With no record, `{enabled:false, enrolled_at:null, recovery_codes_remaining:0, pending:false}`. `signed_in_with_mfa` says whether a second factor was used for this session, and `single_sign_on` whether the account belongs to an identity provider. A pending (unverified) enrolment shows `enabled:false`, `pending:true` and `recovery_codes_remaining:8`.
 **Errors:** Standard auth errors.
 
 #### `POST /api/v4/auth/mfa/enroll`
@@ -1323,7 +1325,7 @@ The sanitised bytes themselves are never serialised.
 | Name | Required | Notes |
 |---|---|---|
 | `Content-Type` | yes | A value starting with `multipart/form-data` selects multipart mode. Anything else is parsed as JSON, and axum's `Json` extractor requires `application/json`. |
-| `X-File-Password` | no | Trimmed. Ignored if empty or longer than 256 bytes. Takes precedence over the multipart `password`/`file_password` part. Kept in memory only (`#[serde(skip)]`) and merged into the services' `passwords` temporary data. At most 8 distinct passwords are used. |
+| `X-File-Password` | no | Trimmed. Ignored if empty. UTF-8, at most 256 bytes; anything else is refused with 400. Takes precedence over the multipart `password`/`file_password` part. Kept in memory only (`#[serde(skip)]`) and merged into the services' `passwords` temporary data. At most 8 distinct passwords are used. |
 
 **Request body: multipart**
 
@@ -1331,7 +1333,7 @@ The sanitised bytes themselves are never serialised.
 |---|---|---|---|---|
 | `bin`, `file`, or any part with a filename | file | at least one | up to 64 file parts | The part's filename is used. If it is blank, the name becomes `upload-<n>.bin`. Each part becomes one root file of the single submission. |
 | `json` or `params` | JSON text (SubmissionParamsPatch) | no | 64 KiB | Blank text is ignored. If several are sent, the last one wins. |
-| `password` or `file_password` | text | no | 512-byte part; value ≤ 256 bytes once trimmed | Read only when `X-File-Password` is absent. |
+| `password` or `file_password` | text | no | 512-byte part; value ≤ 256 bytes once trimmed, or 400 | Read only when `X-File-Password` is absent. |
 | any other part without a filename | — | — | — | Ignored. |
 
 **Request body: JSON**
@@ -3902,7 +3904,7 @@ Sources: `crates/gantry-server/src/routes/{cdr,gatekeeper,tip}.rs`, with models 
 |---|---|
 | `X-Filename` / `X-File-Name` | Filename, used when `?name=` is absent |
 | `X-Gantry-Policy-Json` | Dynamic policy: raw JSON starting with `{`, or base64 of that JSON. Takes precedence over the multipart `policy_json` part. |
-| `X-File-Password` | Candidate decryption password. Must be at most 256 chars; longer values are silently ignored. Used only in memory and never serialised. |
+| `X-File-Password` | Candidate decryption password. UTF-8, at most 256 bytes; anything else is refused with 400. Used only in memory and never serialised. |
 
 **Filename resolution:** `?name=`, then `X-Filename` / `X-File-Name`, then multipart `name`, then the multipart part's filename, then `upload.bin`.
 
@@ -4033,9 +4035,9 @@ curl -sS -X POST "https://gantry.example/api/v4/cdr/protect?format=binary&name=r
 | `block_on_type_mismatch` | bool | no | base | |
 | `max_threat_score` | i32 | no | base | Must be at least 0 |
 | `dlp_mode` | enum | no | base | `off` \| `detect` \| `redact` \| `block` |
-| `dlp_policy_name` | string | no | base | Lower-cased. **Existence is not checked.** |
+| `dlp_policy_name` | string | no | base | Lower-cased. Must exist. |
 | `cdr_enabled` | bool | no | base | |
-| `cdr_policy_name` | string | no | base | Lower-cased. **Existence is not checked.** |
+| `cdr_policy_name` | string | no | base | Lower-cased. Must exist. |
 | `cdr_watermark` | bool | no | base | |
 | `cve_gate` | enum | no | base | `none` \| `critical` \| `high` \| `medium` \| `low` |
 | `encrypted_archive_action` | enum | no | base | `allow` \| `quarantine` \| `block` |
@@ -4045,6 +4047,7 @@ curl -sS -X POST "https://gantry.example/api/v4/cdr/protect?format=binary&name=r
 **Errors:**
 - `400 "Gatekeeper profile name must be 1-64 characters and contain only ASCII alphanumeric, '-', or '_' characters"`
 - `400 "max_threat_score must be >= 0"`
+- `400 "CDR policy '<name>' not found"`, `400 "DLP policy '<name>' not found"`
 
 **Behaviour notes:** Writes audit action `gatekeeper_profile.save` with detail `{ is_builtin, channel }`.
 
@@ -4057,7 +4060,7 @@ curl -sS -X POST "https://gantry.example/api/v4/cdr/protect?format=binary&name=r
 | `name` | string | yes | — | Trimmed and lower-cased |
 
 **Response:** `api_response: { "deleted": bool, "name": "<name>" }`. Returns **200 with `deleted: false`** when the profile did not exist.
-**Errors:** `400 "cannot delete built-in 'default' Gatekeeper profile"`. This comes from the store layer and applies to `default` only.
+**Errors:** `400 "cannot delete built-in 'default' Gatekeeper profile"`. This comes from the store layer and applies to `default` only. `409 "Cannot delete Gatekeeper profile '<name>': still used by connector(s): <list>"`.
 **Behaviour notes:**
 - The built-ins `zero-trust`, `email-gateway` and `kiosk` **can** be deleted. After deletion, evaluation requests that name them fail with 404.
 - Audit action `gatekeeper_profile.delete` (result `success`, detail `{ deleted }`) is written even when nothing was deleted.
@@ -4182,7 +4185,7 @@ curl -sS -X POST "https://gantry.example/api/v4/gatekeeper/evaluate" \
 
 #### `GET /api/v4/dlp/policy`
 **Auth:** `AuthUser`.
-**Purpose:** Lists the built-in DLP presets combined with stored policies. A stored policy with the same name replaces the preset.
+**Purpose:** Lists the built-in DLP presets combined with stored policies. A stored policy with the same name replaces the preset. The `pattern` of a custom rule is `[hidden]` unless the caller is an effective administrator.
 **Response:** `api_response: { "items": DlpPolicy[], "total": number }`. Ordering is `default`, `strict`, `redact`, then custom policies in name order.
 **Behaviour notes:**
 - Stored rows that fail to deserialise are silently skipped.
@@ -4437,11 +4440,11 @@ Boolean variables accept `1|true|yes|on`.
 | `raw_summary` | object | Provider-specific |
 
 **Lookup order:**
-1. **Caller guardrail.** If the request classification is restricted for egress or `is_tlp_red`, the endpoint returns `provider: "tlp_guardrail"`, `verdict: "blocked_tlp"`, `raw_summary: { blocked: true, classification, reason }`. No network call is made.
-2. **Local badlist.**
+1. **Local badlist.**
    - Hashes match enabled, unexpired `File` entries.
    - IPs, domains and URLs match enabled, unexpired tag entries (`network.static.ip` / `.domain` / `.uri`).
    - If the caller is cleared for the entry, the endpoint returns `verdict: "malicious"`, `provider: "local_badlist"`, `raw_summary: { badlist_id, sources, classification }`. Sources above the caller's clearance are redacted.
+2. **Caller guardrail.** If the request classification is restricted for egress or `is_tlp_red`, the endpoint returns `provider: "tlp_guardrail"`, `verdict: "blocked_tlp"`, `raw_summary: { blocked: true, classification, reason }`. Nothing has been sent anywhere by then.
 3. **Egress lift.** The egress classification is raised to the highest marking among:
    - any matched badlist entry, even one the caller cannot see;
    - for hashes, any stored file record with that hash.
@@ -4480,7 +4483,7 @@ curl -sS -X POST "https://gantry.example/api/v4/intel/ioc" \
 
 #### `GET /api/v4/intel/tip`
 **Auth:** `AuthUser`. Not admin-only.
-**Purpose:** Lists TIP connectors with their secrets redacted.
+**Purpose:** Lists TIP connectors with their secrets redacted. `url` is empty unless the caller is an effective administrator.
 **Response:** `api_response` is a `TipConnectorPublic[]`. See [TIP connector object](#tip-connector-object). Rows whose stored config cannot be parsed are skipped silently.
 
 #### `POST /api/v4/intel/tip`
@@ -4727,7 +4730,7 @@ These defaults are the same in all three presets.
 |---|---|---|---|
 | `max_input_bytes` | usize | 104,857,600 (100 MiB) | 1024..2 GiB |
 | `max_stream_bytes` | u64 | 52,428,800 (50 MiB) | 1024..2 GiB |
-| `max_object_count` | usize | 100,000 | 10..5,000,000 |
+| `max_object_count` | usize | 100,000 | 10..5,000,000. Objects in a PDF, or parts of another file. 20 times as many XML elements, JSON values, or table cells are allowed. |
 | `max_expansion_ratio` | f64 | 100.0 | finite and at least 1.0 (else 400); at most 10,000 |
 | `timeout_secs` | u64 | 30 | 1..600 |
 
@@ -5165,7 +5168,7 @@ Preset values that differ from the serde defaults:
 
 **Response:** `api_response` = `{ "deleted": bool, "name": string }`. `deleted` is `false` when no row matched.
 
-**Errors:** 400 `"cannot delete built-in directional policy"` for the three built-in names. An override of a built-in therefore cannot be removed through this endpoint.
+**Errors:** 400 `"cannot delete built-in directional policy"` for the three built-in names. An override of a built-in therefore cannot be removed through this endpoint. 409 `"Cannot delete directional policy '<name>': still used by connector(s): <list>"`.
 
 **Behaviour notes:**
 - Audit action `directional_policy.delete`, result `success`, with details `{deleted}`.
@@ -5314,7 +5317,6 @@ The item is held when any of these is true:
   - Payload: `{event:"transfer.submitted", transfer_id, status, released, direction, updated_at}`.
   - Headers: `X-Gantry-Event: transfer.status`, `X-Gantry-Timestamp`, and `X-Gantry-Signature-256: sha256=<HMAC-SHA256 hex of "<timestamp>.<body>">` when a callback signing secret is configured.
 - **Notification.** A notification is also spawned with event `transfer.released`, `transfer.held` or `transfer.rejected`. Its payload is `{event, transfer_id, filename, status, submitter, source_domain, target_domain, classification, target_classification, summary, reasons, remediation_steps, timestamp}`. It goes to:
-  - `callback_url`, under the same direction rule
   - `GANTRY_NOTIFY_WEBHOOK_URL`, if set
   - the submitter's email through `GANTRY_NOTIFY_SMTP_ADDR`, if set
 
@@ -5339,7 +5341,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 
 #### `GET /api/v4/transfer/quarantine`
 **Auth:** `CallerAuth` (an API key needs `R`). Each item is returned only if:
-- the caller is cleared for both `classification` and `target_classification`, **and**
+- the caller is cleared for `classification`, `target_classification` and `highest_detected_marking` (if set), **and**
 - the caller is an effective admin, holds role `"approver"` or `"auditor"`, or is the item's `submitter`.
 
 **Purpose:** Lists transfer records (released and held), newest first.
@@ -5349,13 +5351,14 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 | Name | Type | Required | Default | Notes |
 |---|---|---|---|---|
 | `status` | string | no | all | Exact match on `pending_review`, `approved_released`, `rejected`, `remediated` or `expired`. Empty or `all` means no filter. |
-| `limit` | integer | no | `100` | Clamped to 1..500 in the store, applied **before** visibility filtering. |
+| `limit` | integer | no | `100` | Clamped to 1..500. Counts only items the caller may see. |
+| `offset` | integer | no | `0` | How many of the items the caller may see to skip. |
 
-**Response:** `api_response` = `{ "items": TransferQuarantineItem[], "total": number }`. `total` is the count after filtering. Items are returned unredacted.
+**Response:** `api_response` = `{ "items": TransferQuarantineItem[], "total": number, "offset": number, "limit": number, "has_more": boolean }`. `total` is the number of items in this page. Items are returned unredacted.
 
 **Errors:** authentication errors only.
 
-**Behaviour notes:** No audit entry. `highest_detected_marking` is not clearance-checked here, although it is checked in the single-item GET.
+**Behaviour notes:** No audit entry.
 
 #### `GET /api/v4/transfer/quarantine/{id}`
 **Auth:** `CallerAuth` (`R`). In order:
@@ -5380,7 +5383,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 #### `POST /api/v4/transfer/quarantine/{id}/review`
 **Auth:** `CallerAuth` (an API key needs `W`). Checks run in this order:
 1. `caller_can_approve`: effective admin or role `"approver"`.
-2. If `GANTRY_REQUIRE_MFA` / `--require-mfa` is on and the server is not in `--no-auth` mode, the reviewer must have **enrolled and enabled** TOTP MFA. No TOTP code is requested or verified in this call.
+2. If `GANTRY_REQUIRE_MFA` / `--require-mfa` is on and the server is not in `--no-auth` mode, the reviewer must have signed in with a second factor (see [2.6](#26-mfa-and-password-policy)). No TOTP code is requested or verified in this call.
 3. `urgent_override: true` requires an effective admin.
 4. Clearance for `classification`, `target_classification` and `highest_detected_marking`.
 5. Separation of duties: the reviewer must differ from `submitter` and from `sponsor` (case-insensitive).
@@ -5420,7 +5423,7 @@ curl -sS -X POST "$GANTRY/api/v4/transfer/submit" \
 **Errors:**
 - 403:
   - `"Approver or administrator role required to review quarantined transfers"`
-  - `"Organization policy (GANTRY_REQUIRE_MFA) requires active TOTP MFA enrollment before approving or reviewing cross-domain transfers"`
+  - `"Reviewing transfers needs multi-factor authentication (GANTRY_REQUIRE_MFA)…"`, and what to do about it
   - `"Only an administrator with extended (E) privileges may use urgent_override"`
   - `"Insufficient classification clearance"`
   - `"Separation of duties violation: submitter cannot review or approve their own transfer"`
@@ -5506,9 +5509,9 @@ The blob served is `clean_sha256` if present, otherwise the original `sha256`. T
 ### External shares
 
 #### `GET /api/v4/shares`
-**Auth:** `CallerAuth` (`R`). Effective admins and holders of role `"auditor"` see every share. Everyone else sees only shares they created. Shares whose `classification` the caller is not cleared for are removed from the page.
+**Auth:** `CallerAuth` (`R`). Effective admins and holders of role `"auditor"` see every share. Everyone else sees only shares they created. Shares whose `classification` the caller is not cleared for are left out.
 
-**Purpose:** Lists external share links and dropboxes, newest first.
+**Purpose:** Lists external share links and dropboxes. Those that still work come first, then the newest.
 
 **Query parameters**
 
@@ -5519,8 +5522,8 @@ The blob served is `clean_sha256` if present, otherwise the original `sha256`. T
 | `active_only` | bool | no | `false` | When true, only `revoked = 0 AND expires_at > now`. |
 
 **Response:** `api_response` = `{ "items": Share[], "total": number, "offset": number, "limit": number, "total_matching": number }`.
-- `total` is the number of items on this page after clearance filtering.
-- `total_matching` is the store's count before clearance filtering.
+- `total` is the number of items on this page.
+- `total_matching` is the number of shares the caller may see, on all pages.
 - `token_hash` and `passphrase_hash` are never included.
 
 **Errors:** authentication errors only.
@@ -5841,7 +5844,7 @@ All fields default (`#[serde(default)]`).
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `endpoint` | string | `""` | Must not be empty or contain control characters. S3 and SharePoint: must start with `http://` or `https://`. SFTP: only `[A-Za-z0-9.-_:]` and must not start with `-`. SMB: also allows `/`, must not start with `-`. |
+| `endpoint` | string | `""` | Must not be empty or contain control characters. S3, Azure Blob, and SharePoint: an `http://` or `https://` URL without a user name or password, and not a cloud metadata or link-local address. Azure Blob and SharePoint must use `https://` unless the host is this machine, because their credentials travel in the request. SFTP: only `[A-Za-z0-9.-_:]` and must not start with `-`. SMB: also allows `/`, must not start with `-`. |
 | `port` | u16 \| null | null | |
 | `username_or_client_id` | string \| null | null | Non-secret identifier. |
 | `secret_env` | string \| null | null | Name of an environment variable. Must start with `GANTRY_MFT_`, be longer than that prefix, be at most 128 characters, and use only `A-Z0-9_`. The variable must be set and non-empty at use time. |
@@ -5850,8 +5853,8 @@ All fields default (`#[serde(default)]`).
 | `bucket_or_drive` | string \| null | null | Required (non-empty) for `s3` (bucket) and `sharepoint` (Graph drive ID). |
 | `region_or_tenant` | string \| null | null | S3 region or Entra ID tenant ID. |
 | `remote_inbound_path` | string | `""` | Must not contain `..` or control characters. |
-| `remote_outbound_path` | string \| null | null | Same rule. If set and non-empty, released files are pushed to it. |
-| `token_endpoint` | string \| null | null | OAuth2 token URL override (SharePoint). |
+| `remote_outbound_path` | string \| null | null | Same rule. If set and non-empty, released files are pushed to it. For Azure Blob it can be a URL in another storage account, with the same rules as `endpoint`. |
+| `token_endpoint` | string \| null | null | OAuth2 token URL override. SharePoint sends the client secret there, so it must be `https://` on a Microsoft Entra ID sign-in host (`login.microsoftonline.com`, `login.microsoftonline.us`, `login.chinacloudapi.cn`, `login.microsoftonline.de`) or this machine. |
 | `schedule_hint` | string \| null | null | Informational only. |
 
 `validate_mft_config` errors are returned as 400 with the `anyhow` message. Examples: `"MFT secret_env must start with 'GANTRY_MFT_' and contain only uppercase ASCII letters, digits, and underscores"`, `"MFT endpoint must not be empty for connector kind 's3'"`, `"S3 connector requires 'bucket_or_drive' (S3 bucket name)"`, `"SFTP endpoint must be a valid hostname or IP address"`.
@@ -5885,6 +5888,7 @@ All fields default (`#[serde(default)]`).
 | Status | Message |
 |---|---|
 | 400 | `"Transfer connector name must be 1-64 characters and contain only ASCII alphanumeric, '-', or '_' characters"` |
+| 400 | `"Gatekeeper profile '<name>' not found"`, `"Directional policy '<name>' not found"` |
 | 400 | `"Connector kind '<kind>' requires 'mft_config'"` (kinds `sftp`, `smb`, `s3`, `sharepoint`) |
 | 400 | `mft_config` validation message (see above) |
 | 400 | `"Invalid watch_subdir: <reason>"`, `"Invalid output_subdir: <reason>"`, `"Invalid quarantine_subdir: <reason>"` |
@@ -6107,7 +6111,7 @@ curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 **Behaviour notes:** For non-admins, any `reason_details` entry containing `"dirty word"` is replaced with `"File matched one or more restricted policy keywords (details restricted to administrators)"`. No audit entry.
 
 #### `GET /api/v4/transfer/report/monthly`
-**Auth:** `AdminUser`.
+**Auth:** `AuditReader`: an administrator, or a user with the `auditor` role and the highest clearance.
 **Purpose:** Exports the ISM-1586 / ISM-1294 / ISM-0660 transfer log verification report (who, what, from, to, when, why, how) as JSON or CSV, with an optional Ed25519 signature.
 
 **Query parameters**
@@ -6116,11 +6120,11 @@ curl -sS -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 |---|---|---|---|---|
 | `month` | string | no | — | `YYYY-MM`. Covers UTC month start to next month start minus 1 ns. Takes precedence; `from`/`to` are ignored when set. |
 | `from` | string | no | — | RFC 3339, converted to UTC. Inclusive. |
-| `to` | string | no | — | RFC 3339, converted to UTC. Inclusive. |
+| `to` | string | no | — | RFC 3339, converted to UTC. Inclusive, including the rest of that second if no fraction is given. |
 | `format` | string | no | `json` | `json` or `csv` (trimmed, case-insensitive). |
 | `sign` | bool | no | `false` | |
 
-With no bounds, all quarantine items are included.
+A transfer is included if it was submitted or reviewed in the period, so one that was submitted in one month and approved in the next is in both reports. With no bounds, all transfers are included.
 
 **Response:** Always the JSON envelope (the report is a string inside it). `api_response`:
 - `format`
@@ -6135,7 +6139,7 @@ Each row: `transfer_id`, `who_submitted`, `who_authorised` (`"reviewer(action)"`
 
 `why` is the first available of: the last decision's non-blank justification, `retention_purpose`, `urgent_justification`, the joined `reason_details`, or `"Automated policy release"`.
 
-CSV header: `transfer_id,who_submitted,who_authorised,what_filename,what_file_type,what_size_bytes,what_input_sha256,what_output_sha256,from_domain,from_classification,to_domain,to_classification,when_submitted,when_authorised,why,how_policy,how_profile,how_direction,status`. `who_authorised` is joined with `;`. Each cell is protected against formula injection: a leading `=`, `+`, `-`, `@`, tab or CR gets a `'` prefix, and the cell is quoted when it contains `,`, `"`, newline or CR, or starts with `'`.
+CSV header: `transfer_id,who_submitted,who_authorised,what_filename,what_file_type,what_size_bytes,what_input_sha256,what_output_sha256,from_domain,from_classification,to_domain,to_classification,when_submitted,when_authorised,why,how_policy,how_profile,how_direction,status,who_approved,who_rejected,highest_detected_marking`. Names are joined with `;`. Each cell is protected against formula injection: a leading `=`, `+`, `-`, `@`, tab or CR gets a `'` prefix, and the cell is quoted when it contains `,`, `"`, newline or CR, or starts with `'`.
 
 **Errors (400)**
 - `"Invalid 'format' parameter; expected 'json' or 'csv'"`
@@ -6170,7 +6174,7 @@ CSV header: `transfer_id,who_submitted,who_authorised,what_filename,what_file_ty
 | Field | Type | Notes |
 |---|---|---|
 | `channel_id` | string | |
-| `direction` | string | `"send"` or `"receive"`, set when the row is first created |
+| `direction` | string | `"send"` or `"receive"`. A channel ID used for both has a row for each. |
 | `last_sequence` | u64 | Highest allocated (send) or seen (receive) sequence |
 | `duplicate_count` | u64 | |
 | `missing_sequences` | u64[] | Outstanding gaps. At most 1024 recorded per jump and 4096 kept in total. |
@@ -6210,7 +6214,8 @@ A sequence counts as a duplicate if it is in the last 2048 seen, or is ≤ `last
 | 403 | `"Insufficient classification clearance"` |
 | 403 | `"Only approved/released transfers can be packaged for diode transport (status: '<status>')"` |
 | 404 | `"Released file blob not found in filestore"` |
-| 500 | Payload over 32 MiB, or another packing failure (masked) |
+| 400 | `"The file is larger than 31 MB, the most that one diode bundle can carry"`. No sequence number is used. |
+| 500 | Another packing failure (masked) |
 
 **Behaviour notes:** The next send sequence for the channel is allocated atomically before packing. Audit action `diode.package`, target = channel, detail `{transfer_id, sequence_number, bundle_filename, bundle_size, key_id}`.
 
@@ -6256,16 +6261,18 @@ A payload that fails pass 2 still returns HTTP 200, with `accepted:false`.
 | 400 | `"trusted_public_key_pem is required for high-side diode verification"` |
 | 400 | `"Invalid bundle_base64: <err>"` |
 | 403 | `"Diode bundle cryptographic verification failed: <err>"`. For signature, key ID or hash failures, `<err>` is the context text `diode bundle cryptographic verification failed`, because anyhow `Display` prints only the outermost context. Structural errors (size, ZIP, entries, missing manifest or sequence) show their own message. |
+| 400 | `"The bundle is marked '<marking>', which this side does not know. Its sequence number was not used"` |
 | 409 | `"Duplicate/replayed diode sequence number <n> rejected on channel '<id>'"` |
 | 404 | `"Directional policy '<n>' not found"`, `"Gatekeeper profile '<n>' not found"`, CDR or DLP policy not found |
 
 **Behaviour notes:**
-- `pass2_clean` = Gatekeeper allowed, no decrypt error, no content hold reasons, and no block recommendation. Gatekeeper runs with threat score 0 (no malware scan) at the manifest's `target_classification`. The directional policy is used only for content inspection; no directional evaluation is applied.
-- If clean, the Gatekeeper output bytes (or the effective bytes) are stored in the filestore. No quarantine item is created either way.
-- The sequence is recorded before pass 2 and before policy lookup.
+- `pass2_clean` = no malware found, Gatekeeper and the receiving side's directional policy allow it, no approval is needed, and content inspection found nothing.
+- Every bundle becomes a transfer record, `local_transfer_id`. Accepted ones can be downloaded, and held ones reviewed.
+- The sequence number is used in the same step that stores the record. A bundle that fails before that can be ingested again.
 - Audit action `diode.ingest` with outcome:
   - `rejected_signature`, detail `{error}`
   - `rejected_duplicate`, detail `{sequence_number, transfer_id}`
+  - `deferred_scan_unavailable`, detail `{sequence_number, transfer_id, malware_scan}`. The reply is 503.
   - `accepted` or `held_pass2`, detail `{sequence_number, missing_sequences, transfer_id, filename, payload_sha256, pass2_clean}`
 
 ```bash
@@ -6295,16 +6302,18 @@ curl -sS -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/jso
 | `allowed_elements` | string[] | no | `[]` | XML local names. Empty allows all. |
 | `allowed_attributes` | string[] | no | `[]` | XML attribute local names. Empty allows all. |
 | `forbid_dtd_and_entities` | bool | no | `true` | Rejects `<!DOCTYPE` and `<!ENTITY` (case-insensitive) and DocType events. |
-| `max_text_node_bytes` | usize | no | 65 536 | |
-| `json_schema` | JSON \| null | no | null | Supported keywords: `type` (object, array, string, integer, number, boolean, null), `enum`, `minLength`, `maxLength`, `pattern` (Rust regex), `minimum`, `maximum`, `required`, `properties`, `additionalProperties` (bool; default true), `maxItems`, `items`. Other keywords are ignored. |
+| `max_text_node_bytes` | usize | no | 65 536 | For the text between two tags, including CDATA, and for each attribute value. |
+| `json_schema` | JSON \| null | no | null | Supported keywords: `type` (one or a list), `enum`, `const`, `minLength`, `maxLength`, `pattern` (Rust regex, matches anywhere unless it has `^` and `$`), `format` (`date`, `date-time`, `ipv4`, `ipv6`, `uuid`), `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `required`, `properties`, `additionalProperties`, `minProperties`, `maxProperties`, `items` (one schema), `minItems`, `maxItems`, `uniqueItems`, `allOf`, `anyOf`, `oneOf`, `not`, and notes such as `title`. **Nothing passes a schema with any other keyword,** such as `$ref`, because it could not be checked. |
 | `csv_expected_headers` | string[] | no | `[]` | Exact match after trimming. Empty means the first-line column count is used. |
-| `csv_column_types` | array | no | `[]` | Per column: `"string"`, `"integer"`, `"decimal"` (finite), `"boolean"` (`true`/`false`/`0`/`1`), `"date_iso"` (`YYYY-MM-DD` or RFC 3339), or `{"pattern":"<regex>"}`. |
+| `csv_column_types` | array | no | `[]` | Per column: `"string"`, `"integer"`, `"decimal"` (finite), `"boolean"` (`true`/`false`/`0`/`1`), `"date_iso"` (`YYYY-MM-DD` or RFC 3339), or `{"pattern":"<regex>"}`, which matches anywhere in the cell unless it has `^` and `$`. |
 | `csv_max_rows` | usize | no | 100 000 | |
 | `csv_max_cell_bytes` | usize | no | 4096 | |
-| `csv_forbid_formula_prefixes` | bool | no | `true` | Rejects cells starting with `=`, `+`, `@` or tab. |
+| `csv_forbid_formula_prefixes` | bool | no | `true` | Rejects cells and headers starting with `=`, `+`, `@`, their wide forms, a tab, or a `-` that is not part of a number. |
 
 Other validation rules:
-- XML rejects processing instructions in every case.
+- XML rejects processing instructions in every case. There must be one root element, closed, with no text outside it. References must be to a character or one of the five names that XML defines. Comments pass validation; `/sanitize` removes them.
+- JSON rejects a key given twice in one object, and numbers with more than 17 digits, because programs read them differently.
+- CSV rejects control characters, including a carriage return on its own, and quotation marks that do not enclose a whole cell. A cell cannot contain a line break.
 - The payload must be UTF-8.
 - About 32 violations are collected at most.
 
@@ -6390,9 +6399,10 @@ Source: `crates/gantry-server/src/routes/transfers.rs:4710-5580` and `crates/gan
 | `scopes` | string[] | no | `[]` | If empty, `openid profile email` is used. |
 | `group_claim` | string | no | `"groups"` | Extra claim read for groups. |
 | `role_mappings` | map\<string, string[]\> | no | `{}` | IdP group to Gantry roles. Group names match case-insensitively. |
-| `clearance_mappings` | map\<string, string\> | no | `{}` | IdP group to clearance. The highest rank wins. |
+| `clearance_mappings` | map\<string, string\> | no | `{}` | IdP group to clearance. Each one must be a marking that this deployment has, otherwise 400 `"clearance_mappings: '<group>' has a marking that does not exist: …"`. The highest level wins. |
 | `allowed_tenant_ids` | string[] | no | `[]` | Entra ID multi-tenant (`{tenantid}`, `common`, `organizations`) issuer matching works only if this is non-empty and contains the token's `tid`. |
 | `allow_jit_provisioning` | bool | no | `false` | |
+| `enforces_mfa` | bool | no | `false` | The provider asks everybody for a second factor, even if its tokens do not say so. |
 | `updated_at` | RFC 3339 | no | now | Overwritten on PUT. Any change invalidates outstanding OIDC states. |
 
 **OIDC URL validation** (`validate_oidc_url`, `enterprise_auth.rs:425`):
@@ -6404,18 +6414,6 @@ Source: `crates/gantry-server/src/routes/transfers.rs:4710-5580` and `crates/gan
 - Rejected IPs: any non-global IP (`is_forbidden_callback_ip`).
 - Error format: `"<label> must use https://"`, `"<label> failed SSRF validation: …"`, and so on.
 - A test-only loopback mode (`AppState::with_oidc_allow_loopback`) allows `http://127.0.0.1:`, `http://localhost:` and `http://[::1]:`. It is not exposed through configuration.
-
-**Clearance rank** (`clearance_rank`). The part before `//` is upper-cased, then ranked:
-
-| Rank | Labels |
-|---|---|
-| 100 | OFFICIAL, O, UNOFFICIAL, UNCLASSIFIED, UNRESTRICTED, U, TLP:CLEAR, TLP:WHITE, TLP:C, TLP:W |
-| 110 | OFFICIAL: SENSITIVE, OFFICIAL:SENSITIVE, OS, O:S, SENSITIVE, TLP:GREEN, TLP:G |
-| 120 | PROTECTED, P, PROT, CONFIDENTIAL, TLP:AMBER, TLP:A |
-| 125 | TLP:AMBER+STRICT, TLP:AMBER_STRICT, TLP:A+S |
-| 130 | SECRET, S, SEC, RESTRICTED, TLP:RED, TLP:R |
-| 140 | TOP SECRET, TOP_SECRET, TOPSECRET, TS |
-| 0 | anything else |
 
 #### `GET /api/v4/auth/sso/providers`
 **Auth:** **Unauthenticated access allowed.** The handler tries `AdminUser` internally. If that fails for any reason, including bad credentials, the caller gets the public view with no error.
@@ -6797,7 +6795,7 @@ curl -fsS https://gantry.example/metrics
 | `unrestricted` | string | e.g. `TLP:CLEAR` under the `tlp` preset |
 | `restricted` | string | |
 | `dynamic_groups` | bool | |
-| `levels` | array | Each entry: `lvl` (int), `name`, `short_name`, `aliases` (string[]), `description`, `is_hidden`, `css` (`{ color, banner?, text? }`, where `color` is one of `default`, `primary`, `secondary`, `success`, `info`, `warning`, `error`), `styles` (`{ color: <hex>, banner, text }`) |
+| `levels` | array | Each entry: `lvl` (int), `name`, `short_name`, `aliases` (string[]), `description`, `is_hidden`, `outbound_blocked` (Gantry looks nothing with this marking up with outside services), `css` (`{ color, banner?, text? }`, where `color` is one of `default`, `primary`, `secondary`, `success`, `info`, `warning`, `error`), `styles` (`{ color: <hex>, banner, text }`) |
 | `levels_map` | object | Maps every level `name`, `short_name` and alias to its `lvl` |
 | `required` | array | `RequiredDef`: `name`, `short_name`, `aliases`, `description`, `require_lvl`, `is_required_group`, `is_hidden` |
 | `groups` | array | `GroupDef`: `name`, `short_name`, `aliases`, `auto_select`, `solitary_display_name`, `description`, `is_hidden` |
@@ -6848,7 +6846,7 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `entry_hash` | string | |
 
 #### `GET /api/v4/system/audit`
-**Auth:** `AdminUser`. The `auditor` role (`caller_can_audit`, `routes/transfers.rs:851`) is **not** accepted.
+**Auth:** `AuditReader`: an administrator, or a user with the `auditor` role and the highest clearance, because entries can name files of any classification.
 **Purpose:** Page through the audit log, newest first.
 **Query parameters:**
 
@@ -6859,10 +6857,10 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `action` | string | No | none | Exact match. A trailing `*` gives a prefix match (SQL `LIKE 'prefix%'`). Blank is ignored. |
 
 **Response:** `{ items: AuditLogEntry[], total, limit, offset }`. `total` is the count matching the filter.
-**Errors:** Standard `AdminUser` errors. Axum 400 (plain text) for a non-numeric `limit` or `offset`.
+**Errors:** 401, or 403 `Administrator or auditor role required` or `The audit log can name files of any classification, so reading it needs {marking} clearance`. Axum 400 (plain text) for a non-numeric `limit` or `offset`.
 
 #### `GET /api/v4/system/audit/verify`
-**Auth:** `AdminUser`.
+**Auth:** `AuditReader`: an administrator, or a user with the `auditor` role and the highest clearance, because entries can name files of any classification.
 **Purpose:** Walk the whole hash chain and report integrity.
 **Response:**
 
@@ -6877,10 +6875,10 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `public_key_pem` | string | Server Ed25519 SPKI public key |
 | `key_id` | string | 16-hex-character key identifier |
 
-**Errors:** Standard `AdminUser` errors. 500 `Internal server error`.
+**Errors:** 401, or 403 `Administrator or auditor role required` or `The audit log can name files of any classification, so reading it needs {marking} clearance`. 500 `Internal server error`.
 
 #### `GET /api/v4/system/audit/export`
-**Auth:** `AdminUser`. The `auditor` role is not accepted.
+**Auth:** `AuditReader`: an administrator, or a user with the `auditor` role and the highest clearance, because entries can name files of any classification.
 **Purpose:** Export audit entries in ascending `id` order as JSON or CSV text, with chain verification status and an optional Ed25519 signature.
 **Query parameters:**
 
@@ -6892,6 +6890,7 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `from` | string | No | none | RFC 3339. Inclusive lower bound on `ts`. Blank is ignored. |
 | `to` | string | No | none | RFC 3339. Inclusive upper bound on `ts`. Blank is ignored. |
 | `limit` | u64 | No | `10000` | Clamped to 1–50 000 |
+| `after_id` | i64 | No | `0` | Only entries with a higher `id`. Use `next_after_id` from an export that was cut short. |
 
 **Response:** The export is returned **inside the envelope**. There is no file download and no `Content-Disposition` header. `api_response` contains:
 
@@ -6901,11 +6900,13 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `content_type` | string | `application/json` or `text/csv` (describes `payload` only) |
 | `chain_verification` | object | `{ valid, total_entries, verified_entries, head_hash, first_broken_id, error }` for the whole chain |
 | `count` | integer | Entries exported |
+| `truncated` | bool | `true` if more entries match than `limit` allowed. The oldest come first, so the newest are missing. |
+| `next_after_id` | integer or null | When `truncated`, the `after_id` that continues the export |
 | `payload` | string | See below |
 | `signature` | object or null | When `sign=true`: `{ algorithm: "Ed25519", key_id, public_key_pem, signature_b64 }`. The signature covers the exact UTF-8 bytes of `payload`. |
 
 The `payload` string takes one of two forms:
-- **JSON:** `{"exported_at": <RFC 3339>, "chain_valid": bool, "head_hash": "…", "total_exported": n, "entries": [AuditLogEntry…]}`
+- **JSON:** `{"exported_at": <RFC 3339>, "chain_valid": bool, "head_hash": "…", "total_exported": n, "truncated": bool, "next_after_id": id or null, "entries": [AuditLogEntry…]}`
 - **CSV:** header `id,ts,actor,action,target,outcome,prev_hash,entry_hash,detail_json`, then one row per entry.
   - `ts` and `detail_json` use the raw stored strings.
   - Fields beginning with `=`, `+`, `-`, `@`, tab or CR get a leading `'` to neutralise spreadsheet formula injection.
@@ -6942,6 +6943,7 @@ jq -r '.api_response.signature.signature_b64' export.json
 | `kind` | string | `cef_syslog`, `splunk_hec`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook` or `mde_indicators` |
 | `target` | string | Display summary with no secrets (see below) |
 | `min_score` | integer | |
+| `audit_events` | bool | Whether audit log entries are sent too |
 | `enabled` | bool | |
 | `sent_count` | u64 | In-memory counter |
 | `error_count` | u64 | In-memory counter |
@@ -6977,7 +6979,8 @@ In every case URLs have their userinfo, fragment and query removed. A removed qu
 | `name` | string | **Yes** | — | Trimmed and must not be empty |
 | `kind` | string | **Yes** | — | Trimmed and case-insensitive. One of the six kinds below. |
 | `target` | string | No | — | Shorthand for host or URL, depending on kind |
-| `min_score` | i32 | No | `0` | Events with a score below this are not delivered. Also applies to `mde_indicators`; see [Appendix B](#appendix-b-discrepancies-found-in-the-code-and-existing-docs). |
+| `min_score` | i32 | No | `0`, or `500` for `mde_indicators` | Events with a score below this are not delivered. |
+| `audit_events` | bool | No | `false` | Also send audit log entries, whatever `min_score` is and without file names. Not for `mde_indicators`. See [Configuration](CONFIGURATION.md). |
 | `enabled` | bool | No | `true` | |
 
 **Kind `cef_syslog`** — RFC 5424 syslog carrying ArcSight CEF.
@@ -7583,12 +7586,12 @@ Takes `hash` (string, required). **Returns:** `HashSearchResult` as `{hash, sha2
 | `content` | string | Yes | none | Submitted as UTF-8 bytes. Limited only by the 1 MiB request body. |
 | `name` | string | No | `"snippet.txt"` | Filename hint |
 | `description` | string | No | `""` | |
+| `classification` | string | No | The caller's default marking, or else the lowest | Must be one that the caller is cleared for |
 | `wait` | boolean | No | false | If true, waits up to 30 s for completion |
 | `generate_alert` | boolean | No | false | |
 
 **Returns:** a `Submission` object.
 - With `wait: true`, it is the completed submission. If the wait times out or errors, the original just-created submission is returned instead (mcp.rs:628-636).
-- The classification is always forced to the unrestricted marking (`markings().unrestricted()`, mcp.rs:615). There is no `classification` argument.
 - The submitter is the caller's username.
 
 ##### 8. `triage_alert`
@@ -8767,11 +8770,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 - **`GANTRY_REQUIRE_MFA` scope.**
   - `config.rs:35` says it covers "sensitive transfer approvals and admin policy mutations", but `put_directional_policy` and `delete_directional_policy` (`transfers.rs:1285–1361`) do not check it.
   - `review_quarantine` (`2249–2267`) only checks that MFA is enabled. It does not verify a TOTP code, so this is an enrolment gate, not a step-up check.
-- **Callback minimisation bypassed.** The comment at `transfers.rs:1090–1091` says callback payloads are kept minimal (no filename, classification or reasons). At submit, however, `spawn_transfer_notification` is also sent to `callback_url` (`2032–2074`), and its payload includes `filename`, `submitter`, the classifications, the domains and `reasons`. The callback URL therefore receives two POSTs.
-- **Dirty-word redaction is inconsistent.**
-  - Submit uses `user.is_admin` rather than `is_effective_admin()` (`2076`, `2082`).
-  - `GET /transfer/quarantine` and `GET /transfer/quarantine/{id}` return `reason_details` unredacted (`2204`, `2232`), so a submitter can read the dirty-word detail that submit hid from them.
-- **Clearance check gap in the list.** `list_quarantine` does not check clearance against `highest_detected_marking` (`2195–2200`). `get_quarantine` and `review_quarantine` do (`2224–2226`, `2283–2285`).
 - **Body-limit overflow returns 400, not 413.** On the 100 MiB routes, a body that exceeds the route limit surfaces as 400 because read errors are mapped to `BadRequest` (`1474–1491`, `1558–1560`, `1606–1608`, `3228–3246`, `3264–3276`).
 - **Default policy differs.** `resolve_directional_policy` defaults an empty name to `bidirectional-controlled` (`155–156`), while submit defaults to `one-way-low-to-high` (`1618–1619`). There is no practical effect, because submit never passes an empty name.
 - **Role matching differs.** `caller_has_explicit_role` (`843–845`) does not trim role strings. `gantry_models::user_has_role` (`transfer.rs:29–40`) does.
@@ -8794,15 +8792,9 @@ These were found while reading the handlers. Each item gives a file and line ref
 - `userinfo_endpoint` is validated (`transfers.rs:4817`) but never used.
 - `DirectoryConfig` is stored but nothing reads it for LDAP sync. `bind_password_env` has no `GANTRY_*` namespace restriction (`transfers.rs:5553`), unlike `client_secret_env` and `secret_env`.
 - Receipt and status access uses owner-or-effective-admin with a case-sensitive username comparison (`transfers.rs:5612, 5837`). `caller_can_view_quarantine_item` uses approver/auditor roles and a case-insensitive comparison (`transfers.rs:855-858`). Approvers and auditors therefore get 404 on status and receipt for other users' transfers.
-- `package_diode_transfer` checks clearance only for `classification`, not `highest_detected_marking` (`transfers.rs:6191`). The receipt and status endpoints check both.
-- Diode packaging allocates the sequence before packing (`transfers.rs:6206`). A pack failure, such as a payload over 32 MiB, leaves a gap that the receiver reports as missing.
-- Diode ingest records the sequence before resolving policy and profile and before pass 2 (`transfers.rs:6339-6375`). A 404 from policy lookup, or a pass-2 hold, consumes the sequence, so resending the same bundle gives 409.
-- Diode send and receive share one `diode_channels` row per `channel_id` (`datastore.rs:4678-4720`). Packaging and ingesting the same channel ID on one instance would interfere.
 - In ingest, `payload_sha256` (`stored_sha`) is the hash of `effective_bytes`. When Gatekeeper produces output bytes, the filestore key is the hash of those bytes instead (`transfers.rs:6405-6409`).
 - The ingest error text repeats itself for crypto failures: `"Diode bundle cryptographic verification failed: diode bundle cryptographic verification failed"` (`transfers.rs:6333` with `diode.rs:314`).
 - The structured guard's empty-payload error reads `"Structured payload payload cannot be empty"` (`transfers.rs:748` with `6480`).
-- The monthly report compares timestamps as strings: bounds come from `to_rfc3339()` (`+00:00` suffix, `transfers.rs:5995-5996`), while stored `created_at` uses micros with `Z` (`datastore.rs:7483`). Items at the exact `to` second, or the last microsecond of a month, can be excluded from an "inclusive" end. `from`/`to` are silently ignored when `month` is set (`transfers.rs:5930`).
-- The monthly report's CSV omits the `who_approved`, `who_rejected` and `highest_detected_marking` columns that the JSON rows include (`transfers.rs:6070`). The CSV escaper neutralises a leading `-` (`transfers.rs:5899`); the structured guard's formula check does not (`structured_data.rs:597`).
 - `mfa_verify` in `--no-auth` mode still revokes all API keys and deletes all sessions for `admin`, but issues no replacement session (`transfers.rs:4540-4553`).
 - `oidc_callback` clears the `gantry_oidc_binding` cookie only on success (`transfers.rs:5484`). Failure paths leave it in place until `Max-Age` expires. The OIDC state is consumed before the binding check (`transfers.rs:5045`).
 
@@ -8829,12 +8821,9 @@ These were found while reading the handlers. Each item gives a file and line ref
 
 **Code-level issues:**
 - **`user.rs:337-342` vs `user.rs:318-319` and `359-360`.** Shares and workflows are revoked whenever credentials are revoked, including on a password change alone. The audit detail still records `shares_and_workflows_revoked: false` in that case.
-- **`system.rs:783` vs `crates/gantry-core/src/sinks.rs:51, 269`.** API-created `mde_indicators` sinks default to `min_score` 0, while the serde/env default is 500. An MDE sink created without `min_score` can push Block indicators for low-score events.
-- **`system.rs:356, 376, 427`.** All three audit endpoints use `AdminUser`. The `auditor` role helper (`routes/transfers.rs:851-853`) is not used, so auditors cannot read the audit log.
 - **`worker.rs:146`.** An upload without `X-Task-Id` is charged to whichever lease `HashMap` iteration returns first, which is non-deterministic.
 - **`worker.rs:208-212, 220-225`.** A missing `service` parameter is rejected by Axum with a plain-text 400 before the enveloped `Query parameter 'service' is required` check runs. `POST /task/poll` (`mod.rs:428`) reads only the query string.
 - **`system.rs:1197`.** `GET /dlq` requires the sink to be registered in memory, so dead-letter rows for deleted sinks cannot be inspected. Replay (`sinks.rs:2549-2600`) bypasses the `enabled` and `min_score` checks.
-- **`system.rs:1225-1236`.** `siem.dlq.replay` is always audited with outcome `success`, even when `failed > 0`.
 - **`system.rs:225-229` vs `crates/gantry-core/src/registry.rs:410-414`.** The help text for `gantry_external_queue_depth` says "Pending tasks", but the value counts in-flight tasks too.
 - **`system.rs:518-528`.** The export signature covers the CSV after formula neutralisation (`system.rs:411-421`). For fields starting with `=`, `+`, `-` or `@`, entry hashes therefore cannot be recomputed directly from CSV values. The JSON export uses the raw `ts_raw` and `detail_json_raw` and is suitable for hash verification.
 - **`datastore.rs:6287-6320`.** Export date and action filtering reads the whole `audit_log` table in Rust on every call, and `verify_audit_chain` is also run on every export.
@@ -8851,13 +8840,11 @@ These were found while reading the handlers. Each item gives a file and line ref
 - **docs/api-contract.md:154-155:** only `list_sinks` is marked *(Admin)*. The code also requires effective admin for `add_badlist` and `add_safelist` (mcp.rs:400, 1082).
 - **docs/api-contract.md:151:** the doc lists `initialize`, `tools/list` and `tools/call`. The handler also answers `ping` and `notifications/initialized` (mcp.rs:105).
 - **MCP is unusable with an R-only key.** `CallerAuth` on a POST requires `W` (auth.rs:101-105), so an API key with only `R` gets 403 before any tool runs. A key with only `W` passes that check but then fails every read tool with "lacks required 'R' ACL" (mcp.rs:434). In practice, API-key callers need `R`+`W`, or `E` or `C`, and the per-tool `R` gate does not deliver the read-only access it implies.
-- **`list_directional_policies` (mcp.rs:1033)** redacts on `user.is_admin`, not `caller.is_effective_admin()`. An admin user using an API key without `E` therefore receives `decryption_passwords`, `dirty_words` and `blocked_caveats` unredacted. This is inconsistent with `list_services` (mcp.rs:719) and the admin tools.
 - **Undocumented tool arguments the handler accepts:**
   - `add_badlist` accepts `signature_name` and `classification` (mcp.rs:1120, 1182), and `add_safelist` accepts `classification`. Neither appears in its `inputSchema`.
   - `disarm_file` and `protect_file` accept `name` as an alias for `filename` (mcp.rs:762, 801).
 - **`scan_dlp` schema (mcp.rs:346)** offers `custom` as a policy, but there is no special handling. An unknown name with no stored policy silently becomes the default preset (dlp.rs:222-227). The schema also does not express that one of `sha256` or `content` is required.
-- **`list_quarantine` (mcp.rs:1049-1069)** applies the clearance, role and submitter filters after the database `LIMIT`, so it can return fewer than `limit` items even when more visible items exist. Its `status` enum is not validated server-side.
-- **`submit_content` (mcp.rs:615)** always uses the unrestricted classification, and there is no argument to set one. Its `wait` timeout silently returns the in-progress submission (mcp.rs:628-633).
+- **`submit_content`:** its `wait` timeout silently returns the in-progress submission.
 - **`triage_alert` (mcp.rs:653-711)** appends an `AlertEvent` even when no field changed, and writes no audit-log entry. By contrast, the MCP badlist and safelist upserts do write one (mcp.rs:1250, 1313).
 - **Spec and code disagree on `McpJsonRpcRequest` (openapi.rs:1366-1374):**
   - The spec marks `jsonrpc` required, but the code accepts it missing (mcp.rs:34-35).
@@ -8881,14 +8868,11 @@ These were found while reading the handlers. Each item gives a file and line ref
   - RESPMOD 206/`Content-Range` responses are blocked before the lookup (`icap.rs:485-511`), so a request naming a policy that does not exist gets a 403 block, not a 404.
 - **206 status wording.** `docs/ICAP_MFT_INTEROP.md:40` says 206 responses "fail closed (`403 Forbidden`)". The ICAP status is actually `200 OK` with an **encapsulated** HTTP 403 (`icap.rs:1127-1158`).
 - **503 in TLS mode.** The 503 at the connection limit is only written in plain mode; ICAPS connections are closed with no reply (`icap.rs:258-263`). No doc mentions this.
-- **Processing timeout.** Expiry of the 60 s processing timeout (`icap.rs:418-433`) drops the connection with no ICAP response and without counting it in `errors_count`. This is a gap against the fail-closed signalling the docs describe.
-- **405 leaves body unread.** After `405`, the connection stays open but any encapsulated body is not consumed (`icap.rs:435-439`). Leftover body bytes would then be parsed as the next request.
 - **Policy name case.** Policy lookup is case-sensitive in SQL (`gantry-store/src/datastore.rs:4190`), while the `default`/`named` source label is chosen without regard to case (`icap.rs:584-588`).
 - **Unread Squid option.** `docs/ICAP_MFT_INTEROP.md:86` sets `icap_send_client_ip on`, but the server never reads `X-Client-IP`.
 - **"curl" with no curl example.** `docs/ICAP_MFT_INTEROP.md:104` says to probe "with `curl` or `openssl s_client`" but gives only an `openssl` example.
 - **`/metrics` access.** `docs/ICAP_MFT_INTEROP.md:112` does not say that `/metrics` is admin-only by default (`routes/system.rs:177-183`).
 - **Implied default port 1344.** `README.md:59,67,87,104,225` and `docs/ARCHITECTURE.md:34` describe the ICAP server as running on `:1344`. ICAP is actually off unless `GANTRY_ICAP_BIND` is set, and there is no default port (`config.rs:79-81`, `main.rs:281-288`). `README.md:184` states this correctly.
-- **SMTP upstream unset.** The module doc (`smtp_gateway.rs:6-8`) says clean messages are forwarded to `--smtp-upstream`. If it is not set, messages get `250` and are discarded without being stored, while still counted as `messages_forwarded` and audited as forwarded (`smtp_gateway.rs:741-757`, `:317`).
 - **SMTP attachment coverage.** The module doc (`smtp_gateway.rs:3-5`) says "every … MIME attachment" is inspected. Two gaps:
   - Only top-level parts with `filename=` or `name=` are inspected; nested multiparts are not descended into (`:539-565`).
   - Quoted-printable bodies are not decoded before inspection (`:424-429, 569-579`).

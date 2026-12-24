@@ -189,12 +189,12 @@ fn check_odf_xml_budget(
         );
         return false;
     }
-    if collector.object_count.saturating_add(elem_count) > policy.sys.max_object_count {
+    if collector.object_count.saturating_add(elem_count) > policy.sys.max_element_count() {
         record_odf_malformed(
             path,
             format!(
-                "OpenDocument XML object count exceeds policy limit ({})",
-                policy.sys.max_object_count
+                "The document has more XML elements than the limit of {}",
+                policy.sys.max_element_count()
             ),
             ProcessingResultCode::StructuralLimitExceeded,
             collector,
@@ -618,7 +618,12 @@ fn rewrite_odf_content_xml(
                     if collector.apply(
                         policy.ooxml.macros,
                         6008,
-                        "ODF-SCRIPT",
+                        // LibreOffice writes an empty list of scripts in every file.
+                        if local == "scripts" {
+                            "ODF-SETTINGS"
+                        } else {
+                            "ODF-SCRIPT"
+                        },
                         "odf.scripts",
                         path,
                         format!("OpenDocument active/script element <{qname}/>"),
@@ -1673,14 +1678,22 @@ pub(crate) fn protect_odf_with_budget(
 
         // Drop Basic/**, Scripts/**, Configurations2/**, ObjectReplacements/**, Object */**
         if is_stripped_odf_part_path(&name_lower) {
+            // LibreOffice puts toolbar settings in nearly every file, and charts in objects.
+            let (code, what, risk) = if name_lower.starts_with("configurations2") {
+                ("ODF-SETTINGS", "toolbar settings", "low")
+            } else if name_lower.starts_with("object") {
+                ("ODF-OBJECT", "embedded object", "medium")
+            } else {
+                ("ODF-SCRIPT", "script or macro", "high")
+            };
             if collector.apply(
                 policy.ooxml.macros,
                 6008,
-                "ODF-SCRIPT",
+                code,
                 "odf.scripts",
                 &name,
-                format!("Stripped OpenDocument script/macro or embedded object part '{name}'"),
-                "high",
+                format!("Stripped OpenDocument {what} '{name}'"),
+                risk,
             ) {
                 removed_parts_lower.insert(name_lower);
                 continue;
@@ -1717,7 +1730,12 @@ pub(crate) fn protect_odf_with_budget(
         if !is_odf_allowlisted_part(&name_lower) {
             collector.record_remedy(
                 6012,
-                "ODF-NONSPEC",
+                // Writer keeps where its pages break.
+                if name_lower == "layout-cache" {
+                    "ODF-SETTINGS"
+                } else {
+                    "ODF-NONSPEC"
+                },
                 "odf.structure",
                 &name,
                 format!("Dropped non-standard unrecognised OpenDocument part '{name}'"),
@@ -2032,6 +2050,17 @@ pub(crate) fn protect_odf_with_budget(
                 break;
             }
             let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".xml") || lower.ends_with(".rdf") {
+                if let Err(why) = crate::xml_text::check_xml_part(&data) {
+                    record_odf_malformed(
+                        &name,
+                        why,
+                        ProcessingResultCode::Rejected,
+                        &mut collector,
+                    );
+                    break;
+                }
+            }
             if lower == "meta.xml" {
                 let (text, was_utf16) = decode_xml_bytes(&data);
                 if was_utf16 {

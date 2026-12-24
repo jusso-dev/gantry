@@ -371,6 +371,33 @@ fn push_ioc_row(iocs: &mut IocCollector, ioc_type: &str, value: String, source: 
     }
 }
 
+/// Whether `url` only names a file format. Every Office, SVG, and PDF file has some, and nothing
+/// fetches them. The host has to match exactly: `http://www.w3.org@a.example` goes somewhere else.
+fn is_format_name(url: &str) -> bool {
+    const HOSTS: &[&str] = &[
+        "docs.oasis-open.org",
+        "ns.adobe.com",
+        "openoffice.org",
+        "purl.oclc.org",
+        "purl.org",
+        "schemas.android.com",
+        "schemas.microsoft.com",
+        "schemas.openxmlformats.org",
+        "schemas.xmlsoap.org",
+        // In the colour profile of most photographs.
+        "www.color.org",
+        "www.iec.ch",
+        "www.aiim.org",
+        "www.w3.org",
+        "www.xfa.org",
+    ];
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#', '\\']).next().unwrap_or(rest);
+    HOSTS.iter().any(|known| host.eq_ignore_ascii_case(known))
+}
+
 fn scan_iocs_in_text(text: &str, source: &str, iocs: &mut IocCollector) {
     let p = patterns();
 
@@ -382,7 +409,7 @@ fn scan_iocs_in_text(text: &str, source: &str, iocs: &mut IocCollector) {
             let val = m
                 .as_str()
                 .trim_end_matches(['.', ',', ';', ')', ']', '"', '\'']);
-            if val.len() > MAX_IOC_VALUE_LEN {
+            if val.len() > MAX_IOC_VALUE_LEN || is_format_name(val) {
                 continue;
             }
             if iocs.urls.insert(val.to_string()) {
@@ -401,6 +428,11 @@ fn scan_iocs_in_text(text: &str, source: &str, iocs: &mut IocCollector) {
             if full.start() > 0 {
                 let prev = text.as_bytes()[full.start() - 1];
                 if prev == b'v' || prev == b'V' {
+                    continue;
+                }
+                // Or like "LibreOffice/7.0.4.2", but not "http://1.2.3.4".
+                let before = text.as_bytes()[..full.start() - 1].last();
+                if prev == b'/' && before.is_some_and(u8::is_ascii_alphanumeric) {
                     continue;
                 }
             }
@@ -753,6 +785,18 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Whether `data`, once XORed with `key`, is a Windows program: its first header says where the
+/// second one is.
+fn is_xored_program(data: &[u8], key: u8) -> bool {
+    let Some(at) = data.get(0x3C..0x40) else {
+        return false;
+    };
+    let at = u32::from_le_bytes([at[0] ^ key, at[1] ^ key, at[2] ^ key, at[3] ^ key]) as usize;
+    data.get(at..)
+        .and_then(|header| header.get(..4))
+        .is_some_and(|header| header.iter().zip(b"PE\0\0").all(|(a, b)| a ^ key == *b))
+}
+
 /// Key-independent O(N) single-byte XOR scan across keys `1..=255` (excluding `0x20` ASCII case flip).
 fn scan_single_byte_xor(data: &[u8], iocs: &mut IocCollector) -> Vec<XorHitRow> {
     let scan_slice = &data[..data.len().min(MAX_XOR_SCAN_BYTES)];
@@ -777,7 +821,8 @@ fn scan_single_byte_xor(data: &[u8], iocs: &mut IocCollector) -> Vec<XorHitRow> 
                     break;
                 }
             }
-            if !matched {
+            // Four bytes turn up by chance in one large photograph out of eight.
+            if !matched || (is_binary_needle && !is_xored_program(&data[i..], key)) {
                 continue;
             }
 
@@ -1131,5 +1176,63 @@ mod hardening_tests {
         let garbage = format!("-e {}", "/".repeat(400));
         let res_garbage = analyze_frankenstrings(garbage.as_bytes(), true);
         assert!(res_garbage.extracted.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hidden_program_needs_both_its_headers() {
+        let mut program = vec![0u8; 0x200];
+        program[..4].copy_from_slice(b"MZ\x90\0");
+        program[0x3C] = 0x80;
+        program[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let hits = |bytes: &[u8]| {
+            let mut data = b"some other data ".to_vec();
+            data.extend(bytes.iter().map(|b| b ^ 0x5A));
+            scan_single_byte_xor(&data, &mut IocCollector::default()).len()
+        };
+        assert_eq!(hits(&program), 1);
+        program[0x80] = b'X';
+        assert_eq!(hits(&program), 0);
+        assert_eq!(hits(b"MZ\x90\0"), 0);
+    }
+
+    #[test]
+    fn version_numbers_are_not_addresses() {
+        let found = |text: &str| {
+            let mut iocs = IocCollector::default();
+            scan_iocs_in_text(text, "test", &mut iocs);
+            iocs.ips.len()
+        };
+        assert_eq!(found("LibreOffice/7.0.4.2$Linux_X86_64 v8.8.4.4"), 0);
+        assert_eq!(found("http://8.8.4.4/a"), 1);
+        assert_eq!(found("connect 8.8.4.4 now"), 1);
+    }
+
+    #[test]
+    fn names_of_formats_are_not_links() {
+        let found = |text: &str| {
+            let mut iocs = IocCollector::default();
+            scan_iocs_in_text(text, "test", &mut iocs);
+            iocs.urls.len()
+        };
+        for name in [
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\">",
+            "IEC http://www.iec.ch",
+        ] {
+            assert_eq!(found(name), 0, "{name}");
+        }
+        for link in [
+            "http://www.w3.org@a.example/x",
+            "http://www.w3.org.a.example/x",
+            "http://www.w3.org:8080/x",
+            "https://a.example/?http://www.w3.org/",
+        ] {
+            assert_eq!(found(link), 1, "{link}");
+        }
     }
 }

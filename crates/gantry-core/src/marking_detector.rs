@@ -18,10 +18,17 @@ use std::sync::OnceLock;
 
 use gantry_markings::ClassificationEngine;
 use gantry_models::DirectionalPolicy;
+use gantry_services::data_uri::data_uris;
+use gantry_services::drawings::read_drawing;
+use gantry_services::office_text::{
+    excel_page_headers, is_shown_attribute, letter_by_number, whole_card_lines,
+};
+use gantry_services::pdf_extras::{pdf_attachments, pdf_notes};
+use gantry_services::xml_text::decode_xml_part;
 use gantry_services::{
-    decode_encoded_words, displayed_text, extract_mime_parts, pdf_shown_text, picture_text,
-    read_ole2, rtf_objects, unpack_compressed, wide_runs, with_plain_letters,
-    without_invisible_characters, MimePartKind,
+    decode_encoded_words, displayed_text, extract_mime_parts, holds_encrypted_text, pdf_shown_text,
+    picture_text, preceded_document, read_ole2, rtf_objects, unpack_compressed, wide_runs,
+    with_plain_letters, without_invisible_characters, MimePartKind, Preceded,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -29,8 +36,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
-const MAX_EXTRACTED_TEXT_BYTES: usize = 4 * 1024 * 1024;
-/// Text that needs no unpacking is already in memory, so more of it can be read.
+/// The most text read from one document.
+const MAX_EXTRACTED_TEXT_BYTES: usize = 32 * 1024 * 1024;
+/// The most of a file that is read as it stands.
 const MAX_PLAIN_TEXT_BYTES: usize = 32 * 1024 * 1024;
 /// Page drawing instructions, which are mostly not text.
 const MAX_PDF_CONTENT_BYTES: usize = 256 * 1024 * 1024;
@@ -89,6 +97,35 @@ pub struct ContentInspectionReport {
     pub block_recommended: bool,
 }
 
+impl ContentInspectionReport {
+    /// Add what was found in another reading of the same file.
+    fn add(&mut self, other: Self) {
+        fn join<T: PartialEq>(all: &mut Vec<T>, more: Vec<T>) {
+            for item in more {
+                if all.len() < MAX_LISTED && !all.contains(&item) {
+                    all.push(item);
+                }
+            }
+        }
+        if other.highest_detected_rank > self.highest_detected_rank {
+            self.highest_detected_rank = other.highest_detected_rank;
+            self.highest_detected_marking = other.highest_detected_marking;
+        }
+        join(&mut self.detected_markings, other.detected_markings);
+        join(&mut self.mip_labels, other.mip_labels);
+        join(&mut self.detected_caveats, other.detected_caveats);
+        join(&mut self.dirty_word_hits, other.dirty_word_hits);
+        join(&mut self.blocked_caveat_hits, other.blocked_caveat_hits);
+        join(&mut self.hold_reasons, other.hold_reasons);
+        self.rms_protected |= other.rms_protected;
+        self.rms_reason = self.rms_reason.take().or(other.rms_reason);
+        self.exceeds_declared_classification |= other.exceeds_declared_classification;
+        self.exceeds_target_classification |= other.exceeds_target_classification;
+        self.mip_exceeds_target_classification |= other.mip_exceeds_target_classification;
+        self.block_recommended |= other.block_recommended;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ExtractedSegment {
     source: String,
@@ -114,6 +151,37 @@ pub fn inspect_file_markings_and_keywords(
         markings,
         true,
     )
+}
+
+/// Inspect the file that rebuilding `original` produced, and add what is found to the report about
+/// `original`. The rebuilt file is the one that leaves, and the two steps could read the original
+/// in different ways.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_rebuilt_file(
+    report: &mut ContentInspectionReport,
+    rebuilt: &[u8],
+    filename: &str,
+    declared_classification: &str,
+    target_classification: &str,
+    policy: &DirectionalPolicy,
+    markings: &ClassificationEngine,
+) {
+    let inspect = || {
+        inspect_file_markings_and_keywords(
+            rebuilt,
+            filename,
+            declared_classification,
+            target_classification,
+            policy,
+            markings,
+        )
+    };
+    // Reading pictures takes long, and they were read in the original if that was the same format.
+    let mut found = picture_text::passing_over_pictures(inspect);
+    if found.format_inspected != report.format_inspected {
+        found = inspect();
+    }
+    report.add(found);
 }
 
 /// Inspect only the headers and text of an email, for a caller that inspects each attachment and
@@ -200,6 +268,15 @@ fn inspect(
 
     // Read web pages, HTML email, and RTF as they look on screen, as well as in their raw form.
     for i in 0..segments.len() {
+        // The characters that turn text around are among those taken out next.
+        if is_turned_around(&segments[i].text) {
+            let shown = without_invisible_characters(&segments[i].text);
+            let shown = shown.as_deref().unwrap_or(&segments[i].text);
+            segments.push(ExtractedSegment {
+                source: segments[i].source.clone(),
+                text: shown.chars().rev().collect(),
+            });
+        }
         if let Some(text) = without_invisible_characters(&segments[i].text) {
             segments[i].text = text;
         }
@@ -213,8 +290,11 @@ fn inspect(
     // Then as words written with letters from other alphabets, or with digits, are meant to look.
     for i in 0..segments.len() {
         let plain = with_plain_letters(&segments[i].text);
-        let spelled = digits_read_as_letters(plain.as_deref().unwrap_or(&segments[i].text));
-        for text in plain.into_iter().chain(spelled) {
+        let shown = plain.as_deref().unwrap_or(&segments[i].text);
+        let spelled = digits_read_as_letters(shown);
+        let closed_up = letters_set_apart(shown);
+        let others = [spelled, closed_up].into_iter().flatten();
+        for text in plain.clone().into_iter().chain(others) {
             segments.push(ExtractedSegment {
                 source: segments[i].source.clone(),
                 text,
@@ -225,6 +305,12 @@ fn inspect(
     if policy.enforce_content_marking_match {
         for warn in inspection_warnings {
             report.hold_reasons.push(warn);
+        }
+    }
+
+    for seg in &segments {
+        for (field, value) in mip_fields_in_text(&seg.text) {
+            mip_raw_props.push((seg.source.clone(), field, value));
         }
     }
 
@@ -330,6 +416,7 @@ fn inspect(
 
     // 6. Detect caveats (case-sensitive uppercase tokens to avoid HTML `rel=` prose false positives)
     //    and match per-policy dirty words (whitespace-collapsed, case-insensitive).
+    //    The email standard writes them as fields, in any case and with hyphens.
     let known_caveats = [
         "AUSTEO",
         "AGAO",
@@ -344,11 +431,27 @@ fn inspect(
     for seg in &segments {
         let normalized_ws = collapse_whitespace(&seg.text);
         let upper_ws = normalized_ws.to_ascii_uppercase();
+        let without_hyphens = hyphens_as_spaces(&normalized_ws);
+        let fields = caveat_fields(&normalized_ws);
+        let has_caveat = |name: &str| {
+            // Case-sensitive uppercase match for known caveats to avoid prose false positives
+            contains_word_token(&normalized_ws, name)
+                || contains_word_token(&without_hyphens, name)
+                || fields.iter().any(|field| field == name)
+        };
 
         for cav in known_caveats {
-            // Case-sensitive uppercase match for known caveats to avoid prose false positives
-            if contains_word_token(&normalized_ws, cav) {
+            if has_caveat(cav) {
                 found_caveats.insert(cav.to_string());
+            }
+        }
+        if releasable_to_regex().is_match(&seg.text) {
+            found_caveats.insert("REL TO".to_string());
+        }
+        // The file decides how many there are, so do not list them all.
+        for field in &fields {
+            if found_caveats.len() < MAX_LISTED_CAVEATS {
+                found_caveats.insert(field.clone());
             }
         }
 
@@ -361,11 +464,12 @@ fn inspect(
             }
             let target_tok = trimmed.to_ascii_uppercase();
             let matched = if target_tok == "REL" {
-                contains_word_token(&normalized_ws, "REL TO")
+                has_caveat("REL TO")
+                    || releasable_to_regex().is_match(&seg.text)
                     || normalized_ws.contains("//REL")
                     || normalized_ws.contains("REL/")
             } else {
-                contains_word_token(&normalized_ws, &target_tok)
+                has_caveat(&target_tok)
             };
             if matched {
                 report.blocked_caveat_hits.push(KeywordHit {
@@ -407,6 +511,18 @@ fn inspect(
                 ));
             }
         }
+        // Nobody can declare these, so a person has to look.
+        for cav in &report.detected_caveats {
+            if ["CODEWORD ", "FOREIGN GOVERNMENT ", "EXCLUSIVE FOR "]
+                .iter()
+                .any(|kind| cav.starts_with(kind))
+            {
+                report.exceeds_declared_classification = true;
+                report.hold_reasons.push(format!(
+                    "Embedded caveat '{cav}' limits who may have the file"
+                ));
+            }
+        }
     }
 
     let mut seen_kw = BTreeSet::new();
@@ -429,7 +545,54 @@ fn inspect(
             .push("Policy-restricted keyword detected in document content".to_string());
     }
 
+    // The file decides how many of these there are. A few are enough to act on.
+    let left_out = report.hold_reasons.len().saturating_sub(MAX_LISTED);
+    report.hold_reasons.truncate(MAX_LISTED);
+    if left_out > 0 {
+        report
+            .hold_reasons
+            .push(format!("{left_out} more reasons are not listed"));
+    }
+    report.mip_labels.truncate(MAX_LISTED);
+    report.detected_markings.truncate(MAX_LISTED);
+    report.dirty_word_hits.truncate(MAX_LISTED);
+    report.blocked_caveat_hits.truncate(MAX_LISTED);
     report
+}
+
+/// The words in `text` whose letters stand apart, as in `S E C R E T` or one below the other, put
+/// back together. More space than that is between words. Returns `None` if there are none.
+fn letters_set_apart(text: &str) -> Option<String> {
+    static WORDS: OnceLock<Regex> = OnceLock::new();
+    let words = WORDS.get_or_init(|| {
+        Regex::new(r"(?-u:\b)[A-Z](?:\s{1,6}[A-Z:]){4,40}(?-u:\b)").expect("spaced word regex")
+    });
+    let mut out = String::new();
+    for found in words.find_iter(text).take(1000) {
+        let mut spaces = 0;
+        for c in found.as_str().chars() {
+            if c.is_whitespace() {
+                spaces += 1;
+                continue;
+            }
+            if spaces > 1 {
+                out.push(' ');
+            }
+            spaces = 0;
+            out.push(c);
+        }
+        out.push('\n');
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether some of `text` is shown from right to left although its letters go the other way.
+fn is_turned_around(text: &str) -> bool {
+    static MARKUP: OnceLock<Regex> = OnceLock::new();
+    text.contains(['\u{202E}', '\u{202D}'])
+        || MARKUP
+            .get_or_init(|| Regex::new(r"(?i)<bdo(?-u:\b)|bidi-override").expect("direction regex"))
+            .is_match(text)
 }
 
 /// `text` with the letters put back in words in capitals where one or two digits stand in for them,
@@ -437,7 +600,8 @@ fn inspect(
 fn digits_read_as_letters(text: &str) -> Option<String> {
     static WORD: OnceLock<Regex> = OnceLock::new();
     let word = WORD.get_or_init(|| {
-        Regex::new(r"\b(?:[A-Z]+[013578]|[013578][A-Z])[A-Z013578]*\b").expect("word regex")
+        Regex::new(r"(?-u:\b)(?:[A-Z]+[013578]|[013578][A-Z])[A-Z013578]*(?-u:\b)")
+            .expect("word regex")
     });
     let mut changed = false;
     let spelled = word.replace_all(text, |found: &regex::Captures<'_>| {
@@ -482,6 +646,7 @@ fn holds_a_file(bytes: &[u8]) -> bool {
         || read_ole2(bytes, 0).is_some()
         || unpack_compressed(bytes, "", 0).is_some()
         || looks_like_eml(bytes)
+        || preceded_document(bytes) != Preceded::default()
 }
 
 /// Read a file found inside another one, which is `depth` levels down itself.
@@ -531,6 +696,19 @@ fn extract_any_file(
     if let Some(picture) = picture {
         push_picture_text(&format!("picture:{filename}"), picture, segments, warnings);
     }
+    if let Some(drawing) = read_drawing(bytes) {
+        for text in [drawing.text, drawing.joined] {
+            segments.push(ExtractedSegment {
+                source: format!("drawing:{filename}"),
+                text,
+            });
+        }
+        for picture in &drawing.pictures {
+            if let Some(picture) = picture_text::read_picture(picture, "") {
+                push_picture_text(&format!("drawing:{filename}"), picture, segments, warnings);
+            }
+        }
+    }
     // The rest of an RTF document is read as text below.
     match rtf_objects(bytes) {
         Some(Ok(files)) => {
@@ -558,11 +736,43 @@ fn extract_any_file(
         )),
         None => {}
     }
+    let preceded = preceded_document(bytes);
+    if let Some(pdf) = preceded.pdf {
+        extract_pdf_segments(
+            pdf,
+            filename,
+            depth,
+            segments,
+            mip_raw_props,
+            warnings,
+            unpack_budget,
+        );
+    }
+    if preceded.is_zip {
+        extract_zip_or_office_container(
+            bytes,
+            filename,
+            depth,
+            &mut String::new(),
+            segments,
+            mip_raw_props,
+            warnings,
+            unpack_budget,
+        );
+    }
     if bytes.starts_with(b"%PDF-") {
         if depth == 0 {
             *format_out = "pdf".to_string();
         }
-        extract_pdf_segments(bytes, segments, mip_raw_props, warnings);
+        extract_pdf_segments(
+            bytes,
+            filename,
+            depth,
+            segments,
+            mip_raw_props,
+            warnings,
+            unpack_budget,
+        );
     } else if bytes.starts_with(b"PK\x03\x04") {
         extract_zip_or_office_container(
             bytes,
@@ -609,8 +819,15 @@ fn extract_any_file(
                 );
             }
             if !stream.text.is_empty() {
+                let source = format!("ole2:{}", stream.path);
+                if stream.path.ends_with("Workbook") || stream.path.ends_with("Book") {
+                    segments.push(ExtractedSegment {
+                        source: source.clone(),
+                        text: excel_page_headers(&stream.text),
+                    });
+                }
                 segments.push(ExtractedSegment {
-                    source: format!("ole2:{}", stream.path),
+                    source,
                     text: stream.text,
                 });
             }
@@ -635,6 +852,12 @@ fn extract_any_file(
                 warnings.push(format!(
                     "'{filename}' could not be opened for marking inspection: {reason}"
                 ));
+                // What it does not compress can be seen all the same.
+                let shown = &bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)];
+                segments.push(ExtractedSegment {
+                    source: format!("raw:{filename}"),
+                    text: String::from_utf8_lossy(shown).into_owned(),
+                });
                 return;
             }
         };
@@ -654,7 +877,7 @@ fn extract_any_file(
                 unpack_budget,
             );
         }
-    } else if !is_picture && (lower_name.ends_with(".eml") || looks_like_eml(bytes)) {
+    } else if !is_picture && (is_message_name(&lower_name) || looks_like_eml(bytes)) {
         if depth == 0 {
             *format_out = "eml".to_string();
         }
@@ -677,16 +900,70 @@ fn extract_any_file(
             ));
         }
         let text = decode_text_utf8_or_utf16(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)]);
-        if !text.trim().is_empty() {
-            segments.push(ExtractedSegment {
-                source: if depth == 0 {
-                    "body".to_string()
-                } else {
-                    format!("zip:{filename}")
-                },
-                text,
-            });
+        extract_data_uris(
+            &text,
+            filename,
+            depth,
+            segments,
+            mip_raw_props,
+            warnings,
+            unpack_budget,
+        );
+        if holds_encrypted_text(&text) {
+            warnings.push(format!(
+                "'{filename}' could not be read for marking inspection: it holds an encrypted message"
+            ));
         }
+        if !text.trim().is_empty() {
+            let source = if depth == 0 {
+                "body".to_string()
+            } else {
+                format!("zip:{filename}")
+            };
+            segments.extend(whole_card_lines(&text).map(|text| ExtractedSegment {
+                source: source.clone(),
+                text,
+            }));
+            // Windows programs and many other files keep text with two bytes for each letter.
+            if !is_picture && bytes.contains(&0) {
+                segments.push(ExtractedSegment {
+                    source: source.clone(),
+                    text: wide_runs(&bytes[..bytes.len().min(MAX_PLAIN_TEXT_BYTES)]),
+                });
+            }
+            segments.push(ExtractedSegment { source, text });
+        }
+    }
+}
+
+/// Read the files that a web page or a drawing holds as `data:` addresses.
+fn extract_data_uris(
+    text: &str,
+    filename: &str,
+    depth: usize,
+    segments: &mut Vec<ExtractedSegment>,
+    mip_raw_props: &mut Vec<(String, String, String)>,
+    warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
+) {
+    match data_uris(text, MAX_PLAIN_TEXT_BYTES.min(*unpack_budget)) {
+        Ok(files) => {
+            for file in files {
+                *unpack_budget = unpack_budget.saturating_sub(file.len());
+                extract_inner_file(
+                    &file,
+                    "data",
+                    depth,
+                    segments,
+                    mip_raw_props,
+                    warnings,
+                    unpack_budget,
+                );
+            }
+        }
+        Err(reason) => warnings.push(format!(
+            "'{filename}' could not be read for marking inspection: {reason}"
+        )),
     }
 }
 
@@ -703,7 +980,6 @@ fn is_ooxml_formatting_part(lower: &str) -> bool {
                 | "settings.xml"
                 | "websettings.xml"
                 | "fonttable.xml"
-                | "numbering.xml"
                 | "calcchain.xml"
                 | "tablestyles.xml"
                 | "presprops.xml"
@@ -817,6 +1093,7 @@ fn detect_rms_or_irm_encryption(bytes: &[u8], filename: &str) -> Option<String> 
     }
 
     // PDF protected by Microsoft Purview / AIP: check via lopdf trailer AND full-buffer scan
+    let bytes = preceded_document(bytes).pdf.unwrap_or(bytes);
     if bytes.starts_with(b"%PDF-") {
         let has_encrypt = lopdf::Document::load_mem(bytes)
             .map(|d| d.is_encrypted())
@@ -843,8 +1120,19 @@ fn contains_ascii_or_utf16le(haystack: &[u8], needle: &str) -> bool {
     !utf16.is_empty() && haystack.windows(utf16.len()).any(|w| w == utf16.as_slice())
 }
 
+/// Email, and web pages that a browser saved in the same format.
+fn is_message_name(lower_name: &str) -> bool {
+    [".eml", ".mht", ".mhtml"]
+        .iter()
+        .any(|ending| lower_name.ends_with(ending))
+}
+
 fn looks_like_eml(bytes: &[u8]) -> bool {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]);
+    let first = head.trim_start().get(..13);
+    if first.is_some_and(|first| first.eq_ignore_ascii_case("mime-version:")) {
+        return true;
+    }
     let has_from = head.lines().any(|l| {
         let low = l.to_ascii_lowercase();
         low.starts_with("from:") || low.starts_with("x-protective-marking:")
@@ -925,7 +1213,7 @@ fn extract_eml_segments(
         Ok(parts) => parts,
         Err(err) => {
             // Text that merely resembles an email is fully covered by the raw body.
-            if filename.to_ascii_lowercase().ends_with(".eml") || bytes.len() > cap {
+            if is_message_name(&filename.to_ascii_lowercase()) || bytes.len() > cap {
                 warnings.push(format!(
                     "Email '{filename}' could not be decoded for protective marking inspection: {err}"
                 ));
@@ -937,6 +1225,20 @@ fn extract_eml_segments(
         match (part.kind, attachment_depth) {
             (MimePartKind::Text, _) => match part.text() {
                 Ok(text) if text.len() <= MAX_EXTRACTED_TEXT_BYTES => {
+                    if holds_encrypted_text(&text) {
+                        warnings.push(format!(
+                            "Email '{filename}' could not be read for marking inspection: it holds an encrypted message"
+                        ));
+                    }
+                    extract_data_uris(
+                        &text,
+                        filename,
+                        attachment_depth.unwrap_or(0),
+                        segments,
+                        mip_raw_props,
+                        warnings,
+                        unpack_budget,
+                    );
                     segments.push(ExtractedSegment {
                         source: "eml:text".to_string(),
                         text,
@@ -977,11 +1279,41 @@ fn extract_eml_segments(
 
 fn extract_pdf_segments(
     bytes: &[u8],
+    filename: &str,
+    depth: usize,
     segments: &mut Vec<ExtractedSegment>,
     mip_props: &mut Vec<(String, String, String)>,
     warnings: &mut Vec<String>,
+    unpack_budget: &mut usize,
 ) {
     if let Ok(doc) = lopdf::Document::load_mem(bytes) {
+        segments.push(ExtractedSegment {
+            source: "pdf:notes".to_string(),
+            text: pdf_notes(&doc),
+        });
+        match pdf_attachments(&doc, MAX_PLAIN_TEXT_BYTES.min(*unpack_budget)) {
+            Ok(files) => {
+                for file in files {
+                    *unpack_budget = unpack_budget.saturating_sub(file.bytes.len());
+                    extract_inner_file(
+                        &file.bytes,
+                        &file.name,
+                        depth,
+                        segments,
+                        mip_props,
+                        warnings,
+                        unpack_budget,
+                    );
+                }
+            }
+            Err(reason) => {
+                // It may have been unpacked up to the limit before it failed.
+                *unpack_budget = unpack_budget.saturating_sub(MAX_PLAIN_TEXT_BYTES);
+                warnings.push(format!(
+                    "'{filename}' could not be read for marking inspection: {reason}"
+                ));
+            }
+        }
         if let Ok(info_ref) = doc.trailer.get(b"Info") {
             let dict_opt = match info_ref {
                 lopdf::Object::Reference(id) => doc.get_dictionary(*id).ok(),
@@ -1216,6 +1548,12 @@ fn extract_zip_or_office_container(
         ));
     }
 
+    push_name(
+        "zip:comment",
+        &String::from_utf8_lossy(archive.comment()),
+        segments,
+    );
+
     // Detect OOXML vs ODF vs generic ZIP from actual container structure (not extension alone!)
     let mut has_content_types = false;
     let mut has_odf_mimetype = false;
@@ -1268,6 +1606,8 @@ fn extract_zip_or_office_container(
         });
 
         let mut total_read = 0usize;
+        let mut custom_xml = Vec::new();
+        let mut shows_custom_xml = false;
         for (idx, name) in entry_names {
             if total_read >= MAX_EXTRACTED_TEXT_BYTES {
                 warnings.push(format!(
@@ -1285,13 +1625,19 @@ fn extract_zip_or_office_container(
                     || lower == "docprops/custom.xml"
                     || lower == "docprops/app.xml"
                     || lower == "docmetadata/labelinfo.xml"
+                    // It has the text that is put around numbers.
+                    || lower == "xl/styles.xml"
                     || (["word/", "xl/", "ppt/"]
                         .iter()
                         .any(|d| lower.starts_with(d))
                         && lower.ends_with(".xml")
                         && !is_ooxml_formatting_part(&lower))
             };
-            if !interesting && is_office_housekeeping(&lower) {
+            let is_housekeeping = !interesting && is_office_housekeeping(&lower);
+            let is_xml = [".xml", ".vml", ".rels", ".rdf"]
+                .iter()
+                .any(|ending| lower.ends_with(ending));
+            if is_housekeeping && !is_xml {
                 continue;
             }
 
@@ -1301,7 +1647,7 @@ fn extract_zip_or_office_container(
                 ));
                 continue;
             };
-            if !interesting {
+            if !interesting && !is_housekeeping {
                 // An embedded file, or one that has no place in a document at all.
                 let remaining = MAX_PLAIN_TEXT_BYTES.min(*unpack_budget);
                 let mut buf = Vec::new();
@@ -1316,10 +1662,13 @@ fn extract_zip_or_office_container(
                 }
                 if lower.ends_with(".bin") {
                     // Binary workbooks and settings keep their text as UTF-16.
-                    segments.push(ExtractedSegment {
-                        source: name.clone(),
-                        text: wide_runs(&buf),
-                    });
+                    let text = wide_runs(&buf);
+                    for text in [excel_page_headers(&text), text] {
+                        segments.push(ExtractedSegment {
+                            source: name.clone(),
+                            text,
+                        });
+                    }
                 }
                 if let Some(picture) = picture_text::read_picture(&buf, &name) {
                     push_picture_text(&format!("picture:{name}"), picture, segments, warnings);
@@ -1343,7 +1692,21 @@ fn extract_zip_or_office_container(
             if let Some(picture) = picture_text::read_picture(&buf, &name) {
                 push_picture_text(&format!("picture:{name}"), picture, segments, warnings);
             }
-            let xml = String::from_utf8_lossy(&buf);
+            let xml = match decode_xml_part(&buf) {
+                Ok(xml) => xml,
+                Err(why) => {
+                    warnings.push(format!("'{name}' in '{filename}' could not be read: {why}"));
+                    continue;
+                }
+            };
+            shows_custom_xml |= xml.contains(":dataBinding");
+            // The document itself can have any name, even that of a part with only settings.
+            if is_housekeeping && !holds_document_text(&xml) {
+                if lower.starts_with("customxml/") {
+                    custom_xml.push((name, xml));
+                }
+                continue;
+            }
 
             if lower == "docprops/custom.xml" {
                 extract_ooxml_custom_properties(&name, &xml, mip_props);
@@ -1352,12 +1715,23 @@ fn extract_zip_or_office_container(
             }
             let mut text_out = String::new();
             extract_xml_mip_and_text(&name, &xml, &mut text_out, mip_props);
+            if lower.starts_with("xl/") {
+                let headers = excel_page_headers(&text_out);
+                text_out.push('\n');
+                text_out.push_str(&headers);
+            }
             if !text_out.trim().is_empty() {
                 segments.push(ExtractedSegment {
                     source: name,
                     text: text_out,
                 });
             }
+        }
+        // Word fills in the fields that are bound to it when it opens the file.
+        for (name, xml) in custom_xml.into_iter().filter(|_| shows_custom_xml) {
+            let mut text = String::new();
+            extract_xml_mip_and_text(&name, &xml, &mut text, mip_props);
+            segments.push(ExtractedSegment { source: name, text });
         }
     } else {
         // Generic ZIP archive (Council H5): recursively inspect every inner file!
@@ -1562,6 +1936,16 @@ fn resolve_xml_entity(raw: &str) -> Option<String> {
 
 /// Extract text joining split XML runs (`<w:t>PRO</w:t><w:t>TECTED</w:t>`) cleanly within
 /// paragraphs (`<w:p>`, `<a:p>`, `<text:p>`, `<si>`, `<v>`), resolving XML entities & CDATA!
+/// Whether an XML part has any of the elements that hold the text of a document.
+fn holds_document_text(xml: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"<(?:[\w.-]+:)?(?:t|instrText|delText|is|si)[\s/>]")
+            .expect("text element regex")
+    })
+    .is_match(xml)
+}
+
 fn extract_xml_mip_and_text(
     source: &str,
     xml: &str,
@@ -1574,11 +1958,47 @@ fn extract_xml_mip_and_text(
     // The same text with every element on its own line. A heading or property that is not in the
     // list of line elements below would otherwise run into whatever follows it.
     let mut apart = String::new();
+    // Text that is not between two tags: watermarks, descriptions of pictures, and names of sheets.
+    let mut attributes = String::new();
+    // Whether the text that follows is shown in capitals, however it was typed.
+    let mut in_capitals = false;
+    // The same text without what Word hides, if there is any. That can break up a word.
+    let mut visible = String::new();
+    let mut in_hidden = false;
+    let mut has_hidden = false;
     let from = text_out.len();
     loop {
         let read = text_out.len();
         let event = reader.read_event();
         let ends_element = matches!(event, Ok(Event::End(_)));
+        if let Ok(Event::Start(e) | Event::Empty(e)) = &event {
+            let element = e.local_name();
+            let element: &str = element.as_ref();
+            if matches!(element, "r" | "p") {
+                in_capitals = false;
+                in_hidden = false;
+            }
+            let mut is_off = false;
+            for attr in e.attributes().flatten() {
+                let name = attr.key.local_name();
+                let name: &str = name.as_ref();
+                let Ok(value) = attr.normalized_value(quick_xml::XmlVersion::default()) else {
+                    continue;
+                };
+                is_off |= name == "val" && matches!(value.as_ref(), "0" | "false" | "off");
+                in_capitals |= element == "rPr" && name == "cap" && value != "none";
+                if is_shown_attribute(element, name) {
+                    attributes.push('\n');
+                    attributes.push_str(&value);
+                }
+            }
+            in_capitals |= matches!(element, "caps" | "smallCaps") && !is_off;
+            in_hidden |= element == "vanish" && !is_off;
+            has_hidden |= in_hidden;
+            if element == "sym" {
+                text_out.extend(letter_by_number(e));
+            }
+        }
         match event {
             Ok(Event::Start(e)) => {
                 cur_tag = e.name().as_ref().to_string();
@@ -1618,7 +2038,11 @@ fn extract_xml_mip_and_text(
                 }
                 // Join text nodes within a paragraph WITHOUT injecting extra spaces so split runs
                 // like `<w:t>PRO</w:t><w:t>TECTED</w:t>` reconstruct to `PROTECTED`!
-                text_out.push_str(&t);
+                if in_capitals {
+                    text_out.push_str(&t.to_uppercase());
+                } else {
+                    text_out.push_str(&t);
+                }
             }
             Ok(Event::GeneralRef(e)) => {
                 if let Some(resolved) =
@@ -1667,22 +2091,62 @@ fn extract_xml_mip_and_text(
             _ => {}
         }
         apart.push_str(&text_out[read..]);
+        if !in_hidden {
+            visible.push_str(&text_out[read..]);
+        }
         if ends_element && !apart.ends_with('\n') {
             apart.push('\n');
         }
+    }
+    if has_hidden {
+        apart.push('\n');
+        apart.push_str(&visible);
     }
     if apart != text_out[from..] {
         text_out.push('\n');
         text_out.push_str(&apart);
     }
+    text_out.push_str(&attributes);
 }
 
+/// Microsoft Purview label fields written as text, as `(field name, value)`.
+///
+/// Outlook and Exchange put them in the `msip_labels` header, Outlook in `<meta>` elements, and
+/// Office in the custom properties of the web pages it saves.
+fn mip_fields_in_text(text: &str) -> Vec<(String, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        // Long header lines are folded, so there can be white space inside a name.
+        Regex::new(concat!(
+            r"(?i)MSIP_Label_\s*([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\s*_\s*([a-z]{2,20})",
+            r#"(?:\s*=\s*([^;\r\n]{0,200})|["']\s+content\s*=\s*["']([^"'<>]{0,200})|[^<>]{0,80}>([^<]{0,200})<)"#,
+        ))
+        .expect("label field regex")
+    });
+    re.captures_iter(text)
+        .filter_map(|cap| {
+            let value = cap.get(3).or_else(|| cap.get(4)).or_else(|| cap.get(5))?;
+            Some((
+                format!("MSIP_Label_{}_{}", &cap[1], &cap[2]),
+                value.as_str().trim().to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// The labels that `props` describe. There can be several copies of one, in different files of an
+/// archive for example. It is active if any copy is, and each name it goes by is listed, so that a
+/// copy which says something else cannot hide it.
 fn parse_mip_labels(
     props: &[(String, String, String)],
     custom_map: &BTreeMap<String, String>,
     markings: &ClassificationEngine,
 ) -> Vec<MipSensitivityLabel> {
-    let mut by_guid: BTreeMap<String, MipSensitivityLabel> = BTreeMap::new();
+    struct Copies {
+        first: MipSensitivityLabel,
+        names: BTreeSet<String>,
+    }
+    let mut by_guid: BTreeMap<String, Copies> = BTreeMap::new();
     for (source, raw_key, value) in props {
         let Some(pos) = raw_key.find("MSIP_Label_") else {
             continue;
@@ -1691,43 +2155,54 @@ fn parse_mip_labels(
         let Some((guid, field)) = rest.split_once('_') else {
             continue;
         };
-        let entry = by_guid
-            .entry(guid.to_string())
-            .or_insert_with(|| MipSensitivityLabel {
-                guid: guid.to_string(),
-                name: None,
-                enabled: false,
-                site_id: None,
-                method: None,
-                mapped_classification: None,
-                source: source.clone(),
+        let label = by_guid
+            .entry(guid.to_ascii_lowercase())
+            .or_insert_with(|| Copies {
+                first: MipSensitivityLabel {
+                    guid: guid.to_string(),
+                    name: None,
+                    enabled: false,
+                    site_id: None,
+                    method: None,
+                    mapped_classification: None,
+                    source: source.clone(),
+                },
+                names: BTreeSet::new(),
             });
+        let first = &mut label.first;
         match field.to_ascii_lowercase().as_str() {
-            "name" => entry.name = Some(value.clone()),
-            "enabled" => entry.enabled = value.eq_ignore_ascii_case("true") || value == "1",
-            "siteid" => entry.site_id = Some(value.clone()),
-            "method" => entry.method = Some(value.clone()),
+            "name" if !value.trim().is_empty() => {
+                label.names.insert(value.trim().to_string());
+            }
+            "enabled" => first.enabled |= value.eq_ignore_ascii_case("true") || value == "1",
+            "siteid" if first.site_id.is_none() => first.site_id = Some(value.clone()),
+            "method" if first.method.is_none() => first.method = Some(value.clone()),
             _ => {}
         }
     }
 
-    let mut out = Vec::new();
-    for (_, mut lbl) in by_guid {
-        let mut mapped = custom_map
+    let mapped_from = |key: &str| {
+        custom_map
             .iter()
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case(&lbl.guid))
-            .map(|(_, v)| v.clone());
-        if mapped.is_none() {
-            if let Some(ref name) = lbl.name {
-                mapped = custom_map
-                    .iter()
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case(name.trim()))
-                    .map(|(_, v)| v.clone())
-                    .or_else(|| infer_classification_from_label_name(name, markings));
-            }
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+    };
+    let mut out = Vec::new();
+    for Copies { mut first, names } in by_guid.into_values() {
+        first.mapped_classification = mapped_from(&first.guid);
+        if first.mapped_classification.is_some() || names.is_empty() {
+            first.name = names.into_iter().next();
+            out.push(first);
+            continue;
         }
-        lbl.mapped_classification = mapped;
-        out.push(lbl);
+        out.extend(
+            names.into_iter().map(|name| MipSensitivityLabel {
+                mapped_classification: mapped_from(&name)
+                    .or_else(|| infer_classification_from_label_name(&name, markings)),
+                name: Some(name),
+                ..first.clone()
+            }),
+        );
     }
     out
 }
@@ -1736,9 +2211,10 @@ fn infer_classification_from_label_name(
     label_name: &str,
     markings: &ClassificationEngine,
 ) -> Option<String> {
-    let upper = collapse_whitespace(label_name).to_ascii_uppercase();
+    let upper = with_spaces_for_hyphens(label_name).to_ascii_uppercase();
     let candidates: &[(&str, &str)] = &[
         ("TOP SECRET", "TOP SECRET"),
+        ("TOPSECRET", "TOP SECRET"),
         ("SECRET", "SECRET"),
         ("PROTECTED", "PROTECTED"),
         ("OFFICIAL: SENSITIVE", "OFFICIAL: Sensitive"),
@@ -1782,24 +2258,25 @@ fn compiled_marking_regexes() -> &'static (Regex, Vec<(Regex, &'static str)>) {
     static RE: OnceLock<(Regex, Vec<(Regex, &'static str)>)> = OnceLock::new();
     RE.get_or_init(|| {
         let sec_re = Regex::new(
-            r"(?i)\bSEC\s*=\s*(TOP[\s_]+SECRET|SECRET|PROTECTED|OFFICIAL\s*:\s*SENSITIVE|OFFICIAL|UNOFFICIAL)\b",
+            r"(?i)(?-u:\b)SEC\s*=\s*(TOP[\s_\p{Pd}]*SECRET|SECRET|PROTECTED|OFFICIAL[\s:_\p{Pd}]+SENSITIVE|OFFICIAL|UNOFFICIAL)(?-u:\b)",
         )
         .expect("sec regex");
         // Strict uppercase word-boundary matching so plain banners (`PROTECTED`, `SECRET`,
         // `OFFICIAL`) match inside headers/footers/paragraphs even with trailing whitespace,
         // without triggering on lowercase English prose like "a secret recipe".
         let patterns: &[(&str, &str)] = &[
-            (r"\bTOP\s+SECRET\b", "TOP SECRET"),
+            // The email standard has "TOP-SECRET".
+            (r"(?-u:\b)TOP[\s_\p{Pd}]*SECRET(?-u:\b)", "TOP SECRET"),
             // The colon is often a space or hyphen, and cannot be used in Windows file names.
-            (r"\bOFFICIAL[\s:-]+(?:SENSITIVE|Sensitive)\b", "OFFICIAL: Sensitive"),
-            (r"\bTLP\s*:\s*AMBER\+STRICT\b", "TLP:AMBER+STRICT"),
-            (r"\bTLP\s*:\s*RED\b", "TLP:RED"),
-            (r"\bTLP\s*:\s*AMBER\b", "TLP:AMBER"),
-            (r"\bTLP\s*:\s*GREEN\b", "TLP:GREEN"),
-            (r"\bTLP\s*:\s*CLEAR\b", "TLP:CLEAR"),
-            (r"\bSECRET\b", "SECRET"),
-            (r"\bPROTECTED\b", "PROTECTED"),
-            (r"\bOFFICIAL\b", "OFFICIAL"),
+            (r"(?-u:\b)OFFICIAL[\s:_\p{Pd}]+(?:SENSITIVE|Sensitive)(?-u:\b)", "OFFICIAL: Sensitive"),
+            (r"(?-u:\b)TLP[\s:_\p{Pd}]+AMBER[\s+_\p{Pd}]+STRICT(?-u:\b)", "TLP:AMBER+STRICT"),
+            (r"(?-u:\b)TLP[\s:_\p{Pd}]+RED(?-u:\b)", "TLP:RED"),
+            (r"(?-u:\b)TLP[\s:_\p{Pd}]+AMBER(?-u:\b)", "TLP:AMBER"),
+            (r"(?-u:\b)TLP[\s:_\p{Pd}]+GREEN(?-u:\b)", "TLP:GREEN"),
+            (r"(?-u:\b)TLP[\s:_\p{Pd}]+CLEAR(?-u:\b)", "TLP:CLEAR"),
+            (r"(?-u:\b)SECRET(?-u:\b)", "SECRET"),
+            (r"(?-u:\b)PROTECTED(?-u:\b)", "PROTECTED"),
+            (r"(?-u:\b)OFFICIAL(?-u:\b)", "OFFICIAL"),
         ];
         let compiled = patterns
             .iter()
@@ -1849,8 +2326,70 @@ fn scan_segment_for_markings(
     }
 }
 
+/// "Releasable to" without the "TO": `//REL AUS/GBR`, or followed by countries.
+fn releasable_to_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?m)//\s*REL(?:\s+(?:TO|FVEY|[A-Z]{3})(?-u:\b)|[\s)\]]*(?:$|//))",
+            r"|(?-u:\b)REL\s(?:FVEY(?-u:\b)|[A-Z]{3}(?:\s?[/,]\s?[A-Z]{3})+(?-u:\b))",
+        ))
+        .expect("rel regex")
+    })
+}
+
+/// The most caveats that a report names.
+const MAX_LISTED_CAVEATS: usize = 32;
+
+/// The most of anything else that a report lists.
+const MAX_LISTED: usize = 100;
+
+/// The caveats and information management markers in the fields of the email standard, such as
+/// `CAVEAT=SH:NATIONAL-CABINET` and `ACCESS=Personal-Privacy`, as they are written elsewhere.
+fn caveat_fields(text: &str) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?-u:\b)(?:CAVEAT\s*=\s*(SH|RI|C|FG)\s*:|ACCESS\s*=)\s*([\p{L}\p{N}][^,\]\r\n]{0,80})",
+        )
+        .expect("caveat field regex")
+    });
+    re.captures_iter(text)
+        .filter_map(|cap| {
+            let kind = cap.get(1).map_or("", |m| m.as_str()).to_ascii_uppercase();
+            let value = with_spaces_for_hyphens(&cap[2]).to_ascii_uppercase();
+            match kind.as_str() {
+                "C" => Some(format!("CODEWORD {value}")),
+                "FG" => Some(format!("FOREIGN GOVERNMENT {value}")),
+                "RI" if value.starts_with("REL") => Some("REL TO".to_string()),
+                // `ACCESS=` is also written in program settings, so only what the standard allows.
+                "" => ["LEGAL PRIVILEGE", "LEGISLATIVE SECRECY", "PERSONAL PRIVACY"]
+                    .into_iter()
+                    .find(|marker| value.starts_with(marker))
+                    .map(str::to_string),
+                _ => Some(value),
+            }
+        })
+        .collect()
+}
+
+fn with_spaces_for_hyphens(s: &str) -> String {
+    collapse_whitespace(&hyphens_as_spaces(s))
+}
+
+fn hyphens_as_spaces(s: &str) -> String {
+    s.replace(|c| matches!(c, '-' | '_' | '\u{2010}'..='\u{2015}'), " ")
+}
+
 fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn contains_word_token(haystack: &str, needle: &str) -> bool {
@@ -2004,7 +2543,6 @@ mod tests {
             )
         };
         let mut text = "word ".repeat(1_200_000);
-        assert!(text.len() > MAX_EXTRACTED_TEXT_BYTES);
         assert!(inspect(text.as_bytes()).hold_reasons.is_empty());
         text.push_str("PROTECTED");
         assert!(!inspect(text.as_bytes()).hold_reasons.is_empty());
@@ -2066,6 +2604,145 @@ mod tests {
             .any(|h| h.normalized_level == "PROTECTED" && h.source == "word/header1.xml"));
         assert_eq!(report.dirty_word_hits.len(), 1);
         assert_eq!(report.dirty_word_hits[0].term, "Project Falcon");
+    }
+
+    const LABEL: &str = "defa4170-0d19-0005-0004-bc88714345d2";
+
+    fn label_fields(enabled: &str, name: &str) -> String {
+        format!(
+            "MSIP_Label_{LABEL}_Enabled={enabled}; MSIP_Label_{LABEL}_SiteId=x; \
+             MSIP_Label_{LABEL}_Name={name}; MSIP_Label_{LABEL}_Method=Privileged"
+        )
+    }
+
+    #[test]
+    fn reads_purview_labels_in_email_and_web_pages() {
+        let fields = label_fields("True", "Board only");
+        let office_html = format!(
+            "<html><!--[if gte mso 9]><xml><o:CustomDocumentProperties>\
+             <o:MSIP_Label_{LABEL}_Enabled dt:dt=\"string\">true</o:MSIP_Label_{LABEL}_Enabled>\
+             <o:MSIP_Label_{LABEL}_Name dt:dt=\"string\">Board only</o:MSIP_Label_{LABEL}_Name>\
+             </o:CustomDocumentProperties></xml><![endif]--></html>"
+        );
+        let meta = format!(
+            "<html><meta name=\"MSIP_Label_{LABEL}_Enabled\" content=\"true\">\
+             <meta name='MSIP_Label_{LABEL}_Name' content='Board only'></html>"
+        );
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&fields);
+        let mut policy = DirectionalPolicy::preset_external_exchange();
+        for (name, file) in [
+            ("a.eml", eml_with(&format!("msip_labels: {fields}"), "Hi")),
+            (
+                "a.eml",
+                eml_with(
+                    &format!(
+                        "MSIP_Labels: {}",
+                        fields
+                            .replace("_Enabled", "\r\n _Enabled")
+                            .replace("; ", ";\r\n\t")
+                    ),
+                    "Hi",
+                ),
+            ),
+            (
+                "a.eml",
+                eml_with(&format!("msip_labels: =?utf-8?B?{encoded}?="), "Hi"),
+            ),
+            ("a.html", office_html.into_bytes()),
+            ("a.html", meta.into_bytes()),
+        ] {
+            let shown = String::from_utf8_lossy(&file).into_owned();
+            let mut inspect = |mapped_to: Option<&str>| {
+                policy.mip_label_map.clear();
+                if let Some(marking) = mapped_to {
+                    policy
+                        .mip_label_map
+                        .insert(LABEL.to_uppercase(), marking.to_string());
+                }
+                inspect_file_markings_and_keywords(
+                    &file,
+                    name,
+                    "OFFICIAL",
+                    "OFFICIAL",
+                    &policy,
+                    &au_engine(),
+                )
+            };
+            let unmapped = inspect(None);
+            assert_eq!(unmapped.mip_labels.len(), 1, "{shown}");
+            assert!(unmapped.hold_reasons[0].contains("Board only"), "{shown}");
+            let mapped = inspect(Some("SECRET"));
+            assert_eq!(
+                mapped.highest_detected_marking.as_deref(),
+                Some("SECRET"),
+                "{shown}"
+            );
+            assert!(inspect(Some("OFFICIAL")).hold_reasons.is_empty(), "{shown}");
+        }
+    }
+
+    #[test]
+    fn another_copy_of_a_label_cannot_turn_it_off() {
+        let real = label_fields("True", "SECRET");
+        for decoy in [
+            label_fields("False", "SECRET"),
+            label_fields("True", "OFFICIAL"),
+        ] {
+            let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, fields) in [("0.eml", &decoy), ("1.eml", &real), ("2.eml", &decoy)] {
+                zw.start_file(name, SimpleFileOptions::default()).unwrap();
+                zw.write_all(&eml_with(&format!("msip_labels: {fields}"), "Hi"))
+                    .unwrap();
+            }
+            let zip = zw.finish().unwrap().into_inner();
+            let office = |fields: &str| {
+                let props: String = fields
+                    .split("; ")
+                    .filter_map(|field| field.split_once('='))
+                    .map(|(name, value)| {
+                        format!(
+                            "<property name=\"{name}\"><vt:lpwstr>{value}</vt:lpwstr></property>"
+                        )
+                    })
+                    .collect();
+                let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+                for (name, xml) in [
+                    ("[Content_Types].xml", "<Types/>".to_string()),
+                    (
+                        "docProps/custom.xml",
+                        format!("<Properties>{props}</Properties>"),
+                    ),
+                ] {
+                    zw.start_file(name, SimpleFileOptions::default()).unwrap();
+                    zw.write_all(xml.as_bytes()).unwrap();
+                }
+                zw.finish().unwrap().into_inner()
+            };
+            let mut zw = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, fields) in [("0.docx", &decoy), ("1.docx", &real), ("2.docx", &decoy)] {
+                zw.start_file(name, SimpleFileOptions::default()).unwrap();
+                zw.write_all(&office(fields)).unwrap();
+            }
+            let documents = zw.finish().unwrap().into_inner();
+            let twice = eml_with(
+                &format!("msip_labels: {real}\r\nmsip_labels: {decoy}"),
+                "Hi",
+            );
+            for (name, file) in [("docs.zip", documents), ("a.zip", zip), ("a.eml", twice)] {
+                let report = inspect_file_markings_and_keywords(
+                    &file,
+                    name,
+                    "OFFICIAL",
+                    "OFFICIAL",
+                    &DirectionalPolicy::preset_external_exchange(),
+                    &au_engine(),
+                );
+                let active = report.mip_labels.iter().any(|label| {
+                    label.enabled && label.mapped_classification.as_deref() == Some("SECRET")
+                });
+                assert!(active, "{name}, {decoy}: {:?}", report.mip_labels);
+            }
+        }
     }
 
     #[test]
@@ -2134,6 +2811,178 @@ mod tests {
     fn eml_with(headers: &str, body: &str) -> Vec<u8> {
         format!("From: a@agency.gov.au\r\nTo: b@partner.example\r\n{headers}\r\n\r\n{body}")
             .into_bytes()
+    }
+
+    #[test]
+    fn reads_every_marking_in_the_email_standard() {
+        let mut missed = Vec::new();
+        for (written, marking) in [
+            ("OFFICIAL:Sensitive", "OFFICIAL: Sensitive"),
+            ("OFFICIAL-Sensitive", "OFFICIAL: Sensitive"),
+            ("PROTECTED", "PROTECTED"),
+            ("SECRET", "SECRET"),
+            ("TOP-SECRET", "TOP SECRET"),
+        ] {
+            for headers in [
+                format!("Subject: Brief [SEC={written}]"),
+                format!("Subject: Brief\r\nX-Protective-Marking: VER=2018.4, NS=gov.au, SEC={written}, ORIGIN=a@agency.gov.au"),
+                format!("Subject: Brief [sec={}]", written.to_lowercase()),
+            ] {
+                let report = inspect_eml(&eml_with(&headers, "Hello"));
+                let read = report.highest_detected_marking.as_deref().unwrap_or_default();
+                if !read.eq_ignore_ascii_case(marking) {
+                    missed.push(format!("{headers:?} read as {:?}", report.highest_detected_marking));
+                }
+            }
+        }
+        for (written, caveat) in [
+            ("CAVEAT=SH:CABINET", "CABINET"),
+            ("CAVEAT=SH:NATIONAL-CABINET", "NATIONAL CABINET"),
+            ("CAVEAT=RI:AUSTEO", "AUSTEO"),
+            ("CAVEAT=RI:AGAO", "AGAO"),
+            ("CAVEAT=RI:REL AUS/CAN/GBR/NZL/USA", "REL"),
+            ("ACCESS=Legal-Privilege", "LEGAL PRIVILEGE"),
+            ("ACCESS=Personal-Privacy", "PERSONAL PRIVACY"),
+            ("ACCESS=Legislative-Secrecy", "LEGISLATIVE SECRECY"),
+        ] {
+            let headers = format!("Subject: Brief [SEC=PROTECTED, {written}]");
+            let report = inspect_eml(&eml_with(&headers, "Hello"));
+            if !report.detected_caveats.iter().any(|c| c.contains(caveat)) {
+                missed.push(format!("{written} read as {:?}", report.detected_caveats));
+            }
+        }
+        for (written, caveat) in [
+            ("CAVEAT=C:LOBSTER", "CODEWORD LOBSTER"),
+            ("CAVEAT=FG:USA caveat", "FOREIGN GOVERNMENT USA CAVEAT"),
+            (
+                "CAVEAT=SH:EXCLUSIVE-FOR J Citizen",
+                "EXCLUSIVE FOR J CITIZEN",
+            ),
+        ] {
+            let headers = format!("Subject: Brief [SEC=OFFICIAL, {written}]");
+            let report = inspect_eml(&eml_with(&headers, "Hello"));
+            if !report.hold_reasons.iter().any(|r| r.contains(caveat)) {
+                missed.push(format!("{written} was not held: {:?}", report.hold_reasons));
+            }
+        }
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+
+        let labels: String = (0..5000)
+            .map(|i| format!("MSIP_Label_{i:08x}-0d19-0005-0004-bc88714345d2_Enabled=true\n"))
+            .collect();
+        let report = inspect_eml(&eml_with("Subject: x", &labels));
+        assert_eq!(report.mip_labels.len(), MAX_LISTED);
+        assert_eq!(
+            report.hold_reasons.last().unwrap(),
+            "4900 more reasons are not listed"
+        );
+
+        let many: String = (0..5000).map(|i| format!("CAVEAT=C:WORD{i}, ")).collect();
+        let report = inspect_eml(&eml_with("Subject: x", &format!("{many} NATIONAL CABINET")));
+        assert!(report.hold_reasons.len() < 50 && report.exceeds_declared_classification);
+        assert!(report
+            .detected_caveats
+            .iter()
+            .any(|c| c == "NATIONAL CABINET"));
+    }
+
+    #[test]
+    fn what_is_found_in_the_rebuilt_file_counts_too() {
+        let policy = DirectionalPolicy::preset_external_exchange();
+        for (original, rebuilt) in [("Lunch", "SECRET\n\nPlan"), ("SECRET\n\nPlan", "Lunch")] {
+            let mut report = inspect_file_markings_and_keywords(
+                original.as_bytes(),
+                "a.txt",
+                "OFFICIAL",
+                "OFFICIAL",
+                &policy,
+                &au_engine(),
+            );
+            inspect_rebuilt_file(
+                &mut report,
+                rebuilt.as_bytes(),
+                "a.txt",
+                "OFFICIAL",
+                "OFFICIAL",
+                &policy,
+                &au_engine(),
+            );
+            assert_eq!(report.highest_detected_marking.as_deref(), Some("SECRET"));
+            assert!(report.exceeds_declared_classification);
+            assert_eq!(report.hold_reasons.len(), 2, "{:?}", report.hold_reasons);
+        }
+    }
+
+    #[test]
+    fn reads_markings_with_other_punctuation() {
+        let inspect = |name: &str, text: &str, engine: &ClassificationEngine| {
+            let lowest = engine.unrestricted().to_string();
+            inspect_file_markings_and_keywords(
+                text.as_bytes(),
+                name,
+                &lowest,
+                &lowest,
+                &DirectionalPolicy::preset_external_exchange(),
+                engine,
+            )
+        };
+        let tlp = ClassificationEngine::default();
+        for (name, text, engine, marking) in [
+            ("TOP-SECRET plan.txt", "x", &au_engine(), "TOP SECRET"),
+            (
+                "a.txt",
+                "TOP\u{2011}SECRET\n\nPlan",
+                &au_engine(),
+                "TOP SECRET",
+            ),
+            ("a.txt", "TOPSECRET", &au_engine(), "TOP SECRET"),
+            ("TLP-RED report.txt", "x", &tlp, "TLP:RED"),
+            ("TLP_AMBER_STRICT.txt", "x", &tlp, "TLP:AMBER+STRICT"),
+            ("a.txt", "TLP AMBER", &tlp, "TLP:AMBER"),
+            ("a.txt", "S E C R E T\n\nPlan", &au_engine(), "SECRET"),
+            ("a.txt", "T O P   S E C R E T", &au_engine(), "TOP SECRET"),
+            ("a.txt", "S\nE\nC\nR\nE\nT\n", &au_engine(), "SECRET"),
+            ("a.txt", "T L P : R E D", &tlp, "TLP:RED"),
+            (
+                "a.txt",
+                "\u{202E}TERCES\u{202C} plan",
+                &au_engine(),
+                "SECRET",
+            ),
+            (
+                "a.html",
+                "<bdo dir=rtl>TERCES</bdo>",
+                &au_engine(),
+                "SECRET",
+            ),
+        ] {
+            let report = inspect(name, text, engine);
+            assert_eq!(
+                report.highest_detected_marking.as_deref(),
+                Some(marking),
+                "{name}: {text}"
+            );
+        }
+        for text in [
+            "SECRET//REL FVEY",
+            "SECRET//REL AUS/GBR",
+            "REL AUS/CAN/USA",
+            "(S//REL)\nBody",
+        ] {
+            let report = inspect("a.txt", text, &au_engine());
+            assert_eq!(report.detected_caveats, ["REL TO"], "{text}");
+        }
+        for harmless in [
+            "ACCESS=read-only",
+            "access = Granted",
+            "rel=\"stylesheet\"",
+            "REL ASE",
+            "//REL/notes",
+        ] {
+            let report = inspect("a.txt", harmless, &au_engine());
+            assert!(report.detected_caveats.is_empty(), "{harmless}: {report:?}");
+            assert!(report.hold_reasons.is_empty(), "{harmless}: {report:?}");
+        }
     }
 
     #[test]

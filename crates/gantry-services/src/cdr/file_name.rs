@@ -12,6 +12,31 @@ const INERT: &[&str] = &[
     "php", "asp", "aspx", "ashx", "axd", "jsp", "jspx", "do", "action", "cfm", "cgi", "nsf",
 ];
 
+/// Names that programs open only to show the text, or read as plain data. Left out are those that
+/// Windows acts on, such as `.ini`, `.reg` and `.url`.
+const PLAIN_TEXT: &[&str] = &[
+    "txt",
+    "text",
+    "log",
+    "md",
+    "markdown",
+    "asc",
+    "cfg",
+    "conf",
+    "diff",
+    "lst",
+    "patch",
+    "properties",
+    "rst",
+    "srt",
+    "toml",
+    "vtt",
+    "yaml",
+    "yml",
+];
+
+const JSON: &[&str] = &["json", "geojson", "jsonld", "har", "webmanifest"];
+
 const WEB_PAGE: &[&str] = &["html", "htm", "xhtml", "xht", "shtml", "shtm", "stm"];
 
 /// Extensions that run code, change settings or open a web page or link when the file is opened.
@@ -271,14 +296,19 @@ pub fn engine_suits_name(engine: &str, mime: &str, filename: &str) -> bool {
         "vcf-cdr" => &["vcf", "vcard"],
         // Reporting systems often send CSV text named `.xls`.
         "csv-cdr" => &["csv", "tsv", "tab", "xls"],
-        "text-cdr" => &["md", "markdown", "mdown", "mkd"],
+        "text-cdr" => {
+            let own = ["mdown", "mkd"];
+            return every_reading(filename, |ext| {
+                INERT.contains(&ext) || PLAIN_TEXT.contains(&ext) || own.contains(&ext)
+            });
+        }
         "html-svg-cdr" if mime == "image/svg+xml" => &["svg", "xml"],
         "html-svg-cdr" => &["html", "htm", "xhtml", "xht", "shtml", "shtm", "stm", "xml"],
         "xml-cdr" => &[
             "xml", "xsd", "wsdl", "rss", "atom", "kml", "gpx", "gml", "plist", "config", "resx",
             "xliff", "xlf", "xmp",
         ],
-        "json-cdr" => &["json", "geojson", "jsonld", "har", "webmanifest"],
+        "json-cdr" => JSON,
         // An empty attachment or archive member holds nothing to run.
         "empty-file" => return true,
         _ => return every_reading(filename, |ext| !RUNS_OR_OPENS_PAGE.contains(&ext)),
@@ -286,11 +316,26 @@ pub fn engine_suits_name(engine: &str, mime: &str, filename: &str) -> bool {
     every_reading(filename, |ext| INERT.contains(&ext) || own.contains(&ext))
 }
 
+/// True when the name opens as plain text. A name without an extension, such as `README`, goes by
+/// whether the content is text.
+pub fn is_plain_text(filename: &str, content_is_text: bool) -> bool {
+    match extensions(filename).as_slice() {
+        [] => content_is_text,
+        readings => readings.iter().all(|e| PLAIN_TEXT.contains(&e.as_str())),
+    }
+}
+
 /// True when the name opens as an HTML page, whatever the content looks like.
 pub fn opens_as_web_page(filename: &str) -> bool {
     extensions(filename)
         .iter()
         .any(|ext| WEB_PAGE.contains(&ext.as_str()))
+}
+
+/// True when the name is for JSON.
+pub fn opens_as_json(filename: &str) -> bool {
+    let readings = extensions(filename);
+    !readings.is_empty() && readings.iter().all(|e| JSON.contains(&e.as_str()))
 }
 
 /// True when the name opens as an SVG image.

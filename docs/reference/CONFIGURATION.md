@@ -193,7 +193,8 @@ Notes:
 
 - The account is created with the `administration` role and a full set of view/manage roles, `is_admin = true`, group `ADMINS`, email `admin@gantry.local`, and clearance set to the highest marking of the active classification preset.
 - The check is "no `admin` user exists", not "the database is empty". If the `admin` user is later deleted by another administrator, the next start creates it again with the current `GANTRY_ADMIN_PASSWORD` (or a generated one). Behaviour of the deleted-username tombstone table in this case is not specified in code.
-- Gantry does not delete `bootstrap-admin-password.txt`. Read it, sign in, change the password, then delete the file.
+- **A generated password has to be changed at the first sign-in,** and so does `gantry-admin`. One that you chose with `GANTRY_ADMIN_PASSWORD` does not, because scripts may sign in with it. Until it is changed, the account can do nothing else.
+- Gantry does not delete `bootstrap-admin-password.txt`. Delete it after the first sign-in.
 - Built-in CDR policies (`default`, `strict`, `permissive`), Gatekeeper profiles (`default`, `zero-trust`, `email-gateway`, `kiosk`) and directional transfer policies (`one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`) are inserted on every start if missing. Existing rows with the same name are not overwritten.
 - The classification preset is recorded on first start (see §2).
 - The agency signing key and (if enabled) the master key are generated on first start if not supplied (see §6).
@@ -255,7 +256,8 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 | `--cookie-secure` | `GANTRY_COOKIE_SECURE` | Flag / `true`, `false` | `false` | Always mark the `gantry_session` cookie `Secure` and send HSTS. |
 | `--metrics-public` | `GANTRY_METRICS_PUBLIC` | Flag / `true`, `false` | `false` | Allow unauthenticated `GET /metrics`. |
 | `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | Unsigned 32-bit integer | `600` | Requests per minute per client IP. `0` disables rate limiting. |
-| `--require-mfa` | `GANTRY_REQUIRE_MFA` | Flag / `true`, `false` | `false` | Require active TOTP MFA before reviewing quarantined transfers. |
+| `--require-mfa` | `GANTRY_REQUIRE_MFA` | Flag / `true`, `false` | `false` | Require a second factor at sign-in before reviewing quarantined transfers. |
+| `--trusted-proxies` | `GANTRY_TRUSTED_PROXIES` | Addresses and CIDR ranges, comma-separated | Unset | Load balancers and reverse proxies whose `X-Forwarded-For` header is believed. |
 | `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | Minutes | `15` | Sign people out after this long without activity. `0` sets no limit. |
 | `--ocr-models` | `GANTRY_OCR_MODELS` | Folder | Unset (`/usr/share/gantry/ocr` in the container) | Read the text in pictures and scanned pages, using the models in this folder. |
 | `--ocr-seconds` | `GANTRY_OCR_SECONDS` | Seconds | `30` | Time allowed for the pictures in one file. |
@@ -295,10 +297,20 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 ### `--api-rate-limit-rpm` / `GANTRY_API_RATE_LIMIT_RPM`
 
 - Applies to `/api/*` (except `/api/v4/ws/*`), `/metrics` and `/readyz`.
-- The key is **the TCP peer IP address only**. Credentials and `X-Forwarded-For` are not used. Behind a reverse proxy, every client shares the proxy's IP and one budget. The flag help text ("per-principal") and `docs/ADMIN_GUIDE.md` ("session, API key, or IP") describe this differently from the code.
+- Requests are counted for each client address, whoever is signed in. Behind a reverse proxy that is the proxy's address, so every client shares one budget, unless [`GANTRY_TRUSTED_PROXIES`](#--trusted-proxies--gantry_trusted_proxies) names the proxy.
 - Fixed 60-second window. Over-limit requests get HTTP 429 with `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`, `X-RateLimit-Reset` and `Retry-After`. Allowed requests also carry the rate-limit headers.
 - `/healthz` is not rate limited. `/readyz` is, which matters if a load balancer probes it often.
 - Example: `GANTRY_API_RATE_LIMIT_RPM=0` (disable, for example behind a proxy that already rate limits)
+
+### `--trusted-proxies` / `GANTRY_TRUSTED_PROXIES`
+
+**Set this if anything sits between your users and Gantry,** such as a load balancer, an ingress controller, or a reverse proxy. Limits on sign-in attempts (60 every 5 minutes) and requests (`--api-rate-limit-rpm`) are counted for each address. Behind a proxy, every request comes from the proxy, so without this setting everybody shares one count, and one person guessing passwords locks out the rest.
+
+- Give the addresses that the proxy connects to Gantry from, for example `10.20.0.0/16`. In Kubernetes that is usually the pod network of the ingress controller. To find out, sign in with this unset and look at `client_ip` in the audit log: that is the proxy's address.
+- The header is ignored from every other address, because anyone can send it. For the same reason, a range that covers every address is refused.
+- The proxy must add to `X-Forwarded-For` or replace it. Most do by default.
+- IPv6 addresses are counted by /64 network, since one connection can have a whole /64 to itself.
+- The address also appears as `client_ip` in the audit log for sign-ins.
 
 ### `--session-idle-minutes` / `GANTRY_SESSION_IDLE_MINUTES`
 
@@ -311,8 +323,9 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 
 - Set it to nothing to turn this off in the container: `-e GANTRY_OCR_MODELS=`.
 - The folder must hold `text-detection.onnx` and `text-recognition.onnx`, which are in `models/ocr` in the source. Gantry does not start if they cannot be loaded.
-- Covers JPEG, PNG, GIF, BMP, WebP, TIFF, ICO, PNM, and QOI files, and those inside archives, email, and Office files. In PDF files it covers JPEG, fax (CCITT), and uncompressed or Flate pictures. JBIG2 and JPEG 2000 scans cannot be opened, so those files are held.
-- It reads English letters. Handwriting, very small or faint text, and pictures in legacy Office files (`.doc`, `.xls`, `.ppt`) or in EMF and WMF format are not covered.
+- Covers JPEG, PNG, GIF, BMP, WebP, TIFF, ICO, PNM, and QOI files, and those inside archives, email, RTF, and Office files, old and new. In PDF files it covers JPEG, fax (CCITT), and uncompressed or Flate pictures. JBIG2 and JPEG 2000 scans cannot be opened, so those files are held.
+- It reads English letters. Handwriting, very small or faint text, and PICT drawings are not covered.
+- Drawings in EMF and WMF format, which charts and diagrams pasted from other programs often are, have their text read whether or not this is on, and the pictures in them if it is. Text that a drawing writes by the number of each glyph is not covered, because the font is not in the file.
 - A page takes about a second or two of processor time. `--ocr-seconds` limits each file, and a file with pictures left unread is held for review. Raise it if you transfer long scanned documents.
 - ICAP uploads get at most 10 seconds, whatever `--ocr-seconds` is, because the proxy is waiting. If pictures are left unread, the upload is blocked, since ICAP has no review queue.
 - Every frame of an animation is read, so a long one can run out of time.
@@ -321,7 +334,8 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 ### `--require-mfa` / `GANTRY_REQUIRE_MFA`
 
 - The final value is the flag value OR the environment value. Both are read.
-- Enforced in one place: `POST /api/v4/transfer/quarantine/{id}/review`. A reviewer without enabled TOTP MFA gets HTTP 403: `Organization policy (GANTRY_REQUIRE_MFA) requires active TOTP MFA enrollment before approving or reviewing cross-domain transfers`, and an audit event `transfer.mfa_required_blocked` is written.
+- Enforced in one place: `POST /api/v4/transfer/quarantine/{id}/review`. A reviewer who signed in without a second factor gets HTTP 403, and an audit event `transfer.mfa_required_blocked` is written. For an API key, its owner must have TOTP enabled.
+- With single sign-on, the second factor counts if the provider's ID token has `mfa` in `amr`, or if the provider's `enforces_mfa` setting is on.
 - The flag help text also mentions "admin policy mutations". No such check exists in the code.
 - Not enforced when `--no-auth` is on.
 - Users enrol MFA from the console (see §20).
@@ -332,6 +346,7 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 - The final value is the flag value OR the environment value.
 - Applies when creating a user and when changing a password through the user API. Rule (`validate_ism_passphrase`): at least 14 characters of any kind, or at least 10 characters with at least 3 of 4 classes (ASCII lower case, ASCII upper case, ASCII digit, symbol).
 - Does not apply to `GANTRY_ADMIN_PASSWORD` or the generated bootstrap password.
+- ISM-1595 also asks for passwords to be changed on first use. The console asks for that when you create a user, and API requests can with `must_change_password: true`. Change the one in `GANTRY_ADMIN_PASSWORD` yourself after the first sign-in; Gantry does not force that.
 - Example: `GANTRY_ISM_PASSWORD_POLICY=true`
 
 ### Headers always sent
@@ -526,7 +541,7 @@ Behaviour:
 - **`--smtp-allowed-domains` (`GANTRY_SMTP_ALLOWED_DOMAINS`)** is a comma-separated list of recipient domains. Other recipients get `550 5.7.1`. When unset, Gantry relays to any domain and logs a warning on a non-loopback bind.
 - Forwarding to the upstream uses plain SMTP (`EHLO gantry.local`) with a 15-second connect timeout. No STARTTLS or SMTP AUTH support exists in the gateway code, on either the listening or the forwarding side.
 - **`--smtp-policy` must name an existing policy.** If it does not, Gantry logs a warning at start-up and defers all mail with `451` until the policy exists. Built-in names: `one-way-low-to-high`, `bidirectional-controlled`, `external-exchange`.
-- The Gatekeeper profile is fixed to `email-gateway` and is not configurable. If it is missing from the database the built-in profile is used. Its CDR policy is the profile's `cdr_policy_name`.
+- The Gatekeeper profile is fixed to `email-gateway` and is not configurable. If it is missing from the database the built-in profile is used. Its CDR and DLP policies are the ones that the profile names. If one of them does not exist, mail is refused with a temporary error (`451`), so that the sending server tries again.
 - Limits (fixed in code): 64 concurrent connections, 25 MiB per message, 100 recipients, 60-second I/O timeout.
 - CDR runs under `--cdr-sandbox`.
 - The container image does not `EXPOSE` an SMTP port; publish one yourself.
@@ -576,6 +591,7 @@ Source: `crates/gantry-core/src/directional.rs` (`validate_callback_url`, `deliv
 
 - Email is sent only if `GANTRY_NOTIFY_SMTP_ADDR` is set and the recipient has an email address. On submission the recipient is the submitting user; on review it is the original submitter.
 - Plain SMTP with `EHLO gantry.local`, 10-second timeouts. No TLS or authentication in the code.
+- With the Australian markings, each message has an `X-Protective-Marking` header and a subject marking, written as the Email Protective Marking Standard has them (for example `SEC=OFFICIAL:Sensitive`). `ORIGIN` is the address in `GANTRY_NOTIFY_SMTP_FROM`, so use one that belongs to your agency. With TLP markings, the subject has the marking and there is no header.
 - Example: `GANTRY_NOTIFY_SMTP_ADDR=mailrelay.corp.internal:25`, `GANTRY_NOTIFY_SMTP_FROM=gantry@agency.gov.au`
 
 ---
@@ -761,10 +777,13 @@ Environment sink IDs: `env-cef-syslog`, `env-splunk-hec`, `env-sentinel-webhook`
 | Environment variable | Type / values | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `GANTRY_SIEM_MIN_SCORE` | Signed integer | `0` | Minimum score for events from environment sinks. |
+| `GANTRY_SIEM_AUDIT_EVENTS` | `1`, `true`, `yes` | Unset (`false`) | Also send audit log entries to environment sinks, except Defender. See below. |
 | `GANTRY_SIEM_ALLOW_RESTRICTED` | `1`, `true`, `yes` | Unset (`false`) | Allow export of restricted classifications. Read for every event. |
 | `GANTRY_SINK_HOSTNAME` | String | Falls back to `HOSTNAME`, then `gantry` | Source host name in events. Non-printable characters removed, maximum 255 characters. |
 
 `GANTRY_SIEM_ALLOW_RESTRICTED`: by default events are dropped if their classification is empty, unparseable, or restricted under the active preset (TLP: `TLP:AMBER+STRICT` and above; PSPF: `PROTECTED` and above, or any caveat or dissemination group). Setting it sends everything.
+
+`GANTRY_SIEM_AUDIT_EVENTS`: sinks added in the console or API have their own setting, `audit_events`. Every audit log entry is sent, whatever the minimum score, with its time, actor, action, outcome, number, and hash. The target is sent if it is an account, a setting, a share, or a transfer ID, and sign-ins include the address and the reason for a refusal. File names and other details are not sent, because they can be classified. The number and hash let the SIEM show whether Gantry's own log was altered or cut short: compare them with `GET /api/v4/system/audit/export`.
 
 In containers `HOSTNAME` is usually the container ID; set `GANTRY_SINK_HOSTNAME` for a stable name.
 
@@ -1185,7 +1204,7 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `GANTRY_NOTIFY_WEBHOOK_URL`, `GANTRY_NOTIFY_SMTP_ADDR`, `GANTRY_NOTIFY_SMTP_FROM` | 11 |
 | `GANTRY_OSV_BUNDLE_PATH`, `GANTRY_OSV_ONLINE` | 14 |
 | `GANTRY_SENTINEL_WEBHOOK_URL`, `GANTRY_SENTINEL_TOKEN` | 15 |
-| `GANTRY_SIEM_MIN_SCORE`, `GANTRY_SIEM_ALLOW_RESTRICTED`, `GANTRY_SINK_HOSTNAME` | 15 |
+| `GANTRY_SIEM_MIN_SCORE`, `GANTRY_SIEM_AUDIT_EVENTS`, `GANTRY_SIEM_ALLOW_RESTRICTED`, `GANTRY_SINK_HOSTNAME` | 15 |
 | `GANTRY_SIGNING_KEY_PEM`, `GANTRY_SIGNING_KEY_FILE` | 6 |
 | `GANTRY_SPLUNK_HEC_URL`, `_TOKEN`, `_INDEX`, `_SOURCETYPE` | 15 |
 | `GANTRY_SYSLOG_ADDR`, `GANTRY_SYSLOG_CA_PEM`, `GANTRY_SYSLOG_TLS_SERVER_NAME` | 15 |

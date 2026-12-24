@@ -13,9 +13,16 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::cdr::{extract_mime_parts, MimePartKind};
+use crate::data_uri::data_uris;
+use crate::drawings::read_drawing;
 use crate::embedded::rtf_objects;
-use crate::extract::unpack_compressed;
+use crate::embedded::EmbeddedFile;
+use crate::extract::{holds_encrypted_text, unpack_compressed};
+use crate::office_text::{
+    letter_by_number, sheet_page_headers, whole_card_lines, without_hidden_runs,
+};
 use crate::ole2_text::{read_ole2, wide_runs};
+use crate::pdf_extras::{attached_files, pdf_attachments};
 use crate::pdf_text::pdf_shown_text;
 use crate::picture_text;
 use crate::sdk::{
@@ -24,6 +31,7 @@ use crate::sdk::{
 };
 use crate::visible_text::{displayed_text, with_plain_letters, without_invisible_characters};
 use crate::xlsb;
+use crate::xml_text::check_xml_part;
 
 const SERVICE_NAME: &str = "ProactiveDlp";
 const SERVICE_VERSION: &str = "0.1.0";
@@ -511,8 +519,21 @@ fn known_iban_length(country: &str) -> Option<usize> {
         "MT" | "SC" => Some(31),
         "LC" => Some(32),
         "RU" => Some(33),
+        "FK" => Some(18),
+        "HN" => Some(28),
+        // Not in the registry, but used by banks.
+        "AO" | "CV" | "GW" | "MZ" => Some(25),
+        "DZ" | "IR" => Some(26),
+        "CF" | "CG" | "CM" | "GA" | "GQ" | "KM" | "MG" | "TD" => Some(27),
+        "BF" | "BJ" | "CI" | "MA" | "ML" | "NE" | "SN" | "TG" => Some(28),
         _ => None,
     }
+}
+
+/// Whether the digits at `start` are the decimals of a number, such as `0.3411123412341234`.
+fn is_after_decimal_point(text: &str, start: usize) -> bool {
+    let before = &text.as_bytes()[..start];
+    matches!(before, [.., digit, b'.'] if digit.is_ascii_digit())
 }
 
 /// Validate an IBAN using ISO 7064 mod-97 (`rem == 1`) and ISO 13616 country lengths.
@@ -539,12 +560,10 @@ pub fn iban_mod97_valid(candidate: &str) -> bool {
         return false;
     }
 
-    // Check official length when country code is in the ISO 13616 registry.
-    let country = &cleaned[..2];
-    if let Some(expected_len) = known_iban_length(country) {
-        if bytes.len() != expected_len {
-            return false;
-        }
+    // Without this, one long hexadecimal number in a few hundred is an account in a country that
+    // does not exist.
+    if known_iban_length(&cleaned[..2]) != Some(bytes.len()) {
+        return false;
     }
 
     // Require at least 6 digits in the BBAN to prevent random uppercase alphanumeric identifiers.
@@ -577,7 +596,7 @@ struct DlpPatterns {
     stripe_key: Regex,
     gcp_key: Regex,
     slack_token: Regex,
-    pem_key: Regex,
+    pem_line: Regex,
     jwt: Regex,
     // Financial
     credit_card: Regex,
@@ -595,6 +614,24 @@ struct DlpPatterns {
     phone: Regex,
 }
 
+/// Private keys in PEM format, each up to its END line, and whether it has one. One pass, because a
+/// search for the end from every BEGIN line takes minutes in a file that has nothing but those.
+fn private_keys(text: &str, line: &Regex) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut keys = Vec::new();
+    // BEGIN lines that no END line has followed yet.
+    let mut open: Vec<std::ops::Range<usize>> = Vec::new();
+    for found in line.find_iter(text) {
+        if found.as_str().starts_with("-----BEGIN") {
+            open.push(found.range());
+        } else if let Some(first) = open.first() {
+            keys.push((first.start..found.end(), true));
+            open.clear();
+        }
+    }
+    keys.extend(open.into_iter().map(|begin| (begin, false)));
+    keys
+}
+
 fn patterns() -> &'static DlpPatterns {
     static P: OnceLock<DlpPatterns> = OnceLock::new();
     P.get_or_init(|| DlpPatterns {
@@ -606,8 +643,8 @@ fn patterns() -> &'static DlpPatterns {
         stripe_key: Regex::new(r"(?:sk|rk)_live_[0-9a-zA-Z]{24,}").unwrap(),
         gcp_key: Regex::new(r"AIza[0-9A-Za-z_-]{35}").unwrap(),
         slack_token: Regex::new(r"xox[baprs]-[0-9A-Za-z-]{10,48}").unwrap(),
-        pem_key: Regex::new(
-            r"(?s)-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----)?",
+        pem_line: Regex::new(
+            r"-----(?:BEGIN|END) (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----",
         )
         .unwrap(),
         jwt: Regex::new(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
@@ -634,7 +671,7 @@ fn patterns() -> &'static DlpPatterns {
         au_medicare: Regex::new(r"[2-6]\d{3}[ -]?\d{5}[ -]?\d").unwrap(),
         au_passport: Regex::new(r"(?:PA|PB|PC|PD|PE|RA|RB|N|E|M|L|D|C|R)[0-9]{7}").unwrap(),
         us_ssn: Regex::new(r"\d{3}-\d{2}-\d{4}").unwrap(),
-        email: Regex::new(r"\b[A-Za-z0-9._%+-]{2,64}@[A-Za-z0-9.-]{2,128}\.[A-Za-z]{2,10}\b")
+        email: Regex::new(r"(?-u:\b)[A-Za-z0-9._%+-]{2,64}@[A-Za-z0-9.-]{2,128}\.[A-Za-z]{2,10}(?-u:\b)")
             .unwrap(),
         phone: Regex::new(
             r"(?:\+[1-9]\d{0,2}[ -]?(?:\(\d{1,4}\)[ -]?)?(?:\d[ -]?){7,12}\d|\(\d{2,3}\)[ -]?\d{3,4}[ -]?\d{4}|04\d{2}[ -]\d{3}[ -]\d{3}|\b\d{3}[ -]\d{3}[ -]\d{4}\b)",
@@ -902,23 +939,23 @@ fn scan_text_spans(
     if !cap_reached && policy.secrets_action != DlpAction::Allow {
         let action = policy.secrets_action;
 
-        for m in pat.pem_key.find_iter(text) {
+        for (key, is_whole) in private_keys(text, &pat.pem_line) {
             // Without an END line the key body lies outside this match (Word stores one line per
             // paragraph), so redacting would release it. Block instead.
-            let action = if action == DlpAction::Redact && !m.as_str().contains("-----END") {
+            let action = if action == DlpAction::Redact && !is_whole {
                 DlpAction::Block
             } else {
                 action
             };
             push_span!(SpanMatch {
-                start: m.start(),
-                end: m.end(),
+                start: key.start,
+                end: key.end,
                 rule_id: "DLP-PEM-KEY".to_string(),
                 rule_name: "PEM Private Key".to_string(),
                 category: DlpCategory::Secret,
                 severity: DlpSeverity::Critical,
                 action,
-                masked_match: mask_sensitive_value(m.as_str()),
+                masked_match: mask_sensitive_value(&text[key.clone()]),
                 priority: 5,
             });
         }
@@ -1037,7 +1074,9 @@ fn scan_text_spans(
         let action = policy.financial_action;
 
         for m in find_accepted(&pat.credit_card, text, |m| {
-            is_alnum_boundary(text, m.start(), m.end()) && luhn_valid(&digits_of(m.as_str()))
+            is_alnum_boundary(text, m.start(), m.end())
+                && !is_after_decimal_point(text, m.start())
+                && luhn_valid(&digits_of(m.as_str()))
         }) {
             if !is_alnum_boundary(text, m.start(), m.end()) {
                 continue;
@@ -1956,6 +1995,7 @@ struct PdfExtraction {
     text: String,
     /// Page and watermark text with words that were drawn in pieces put back together.
     joined: String,
+    attachments: Vec<EmbeddedFile>,
     truncated: bool,
     reason: Option<String>,
 }
@@ -2085,6 +2125,7 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
         .unwrap_or(bytes);
     let mut extracted = String::new();
     let mut joined = String::new();
+    let mut attachments = Vec::new();
     let mut truncated = false;
     let mut reason: Option<String> = None;
 
@@ -2176,7 +2217,17 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
 
                 let mut decompressed_budget = MAX_PDF_DECOMPRESSED_BYTES;
                 let mut streams_processed = 0usize;
-                let skip_streams = non_text_pdf_stream_ids(&doc);
+                let mut skip_streams = non_text_pdf_stream_ids(&doc);
+                match pdf_attachments(&doc, MAX_PDF_DECOMPRESSED_BYTES) {
+                    Ok(files) => {
+                        attachments = files;
+                        skip_streams.extend(attached_files(&doc).into_keys());
+                    }
+                    Err(problem) => {
+                        truncated = true;
+                        reason.get_or_insert_with(|| format!("PDF could not be read: {problem}"));
+                    }
+                }
                 for (obj_id, obj) in &doc.objects {
                     if text_budget > 0 && visited_objs < 4096 {
                         collect_pdf_object_strings(
@@ -2260,6 +2311,7 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
     }
 
     PdfExtraction {
+        attachments,
         text: extracted,
         joined,
         truncated,
@@ -2395,6 +2447,30 @@ fn scan_xml_element_attributes(
 /// Scan an XML document's coalesced text/CDATA runs, attributes, and comments for DLP matches
 /// without modifying it. Coalesces adjacent text across inline runs (e.g. `<w:t>`), comments,
 /// and CDATA so split secrets cannot evade inspection.
+/// Scan a Word part again without the text that Word hides, which can break up a number. Returns
+/// whether that finds something to redact.
+fn scan_without_hidden_runs(
+    xml: &str,
+    location: &str,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) -> bool {
+    let Some(shown) = without_hidden_runs(xml) else {
+        return false;
+    };
+    let mut again = FindingCollector::new("");
+    scan_xml_text_nodes(&shown, location, policy, custom_rules, &mut again);
+    let mut redact = false;
+    for (key, finding) in again.by_key {
+        redact |= finding.action_taken == DlpAction::Redact;
+        collector.blocked |= finding.action_taken == DlpAction::Block;
+        collector.by_key.entry(key).or_insert(finding);
+    }
+    collector.has_redact_finding |= redact;
+    redact
+}
+
 fn scan_xml_text_nodes(
     xml: &str,
     location: &str,
@@ -2475,6 +2551,9 @@ fn scan_xml_text_nodes(
             }
             Ok(Event::Start(ref e)) => {
                 scan_xml_element_attributes(e, location, policy, custom_rules, collector);
+                if e.local_name().as_ref() == "sym" {
+                    pending_text.extend(letter_by_number(e));
+                }
                 if is_xml_block_element(e.name().as_ref()) {
                     flush_pending(&mut pending_text, &mut prev_context, collector);
                 }
@@ -2482,6 +2561,9 @@ fn scan_xml_text_nodes(
             Ok(Event::Empty(ref e)) => {
                 scan_xml_element_attributes(e, location, policy, custom_rules, collector);
                 pending_text.extend(xml_spacing_element(e.name().as_ref()));
+                if e.local_name().as_ref() == "sym" {
+                    pending_text.extend(letter_by_number(e));
+                }
                 if is_xml_block_element(e.name().as_ref()) {
                     flush_pending(&mut pending_text, &mut prev_context, collector);
                 }
@@ -3079,6 +3161,9 @@ fn scan_nested_container(
         incomplete(collector, "Nested ZIP failed structural validation");
         return true;
     };
+    let comment = String::from_utf8_lossy(archive.comment()).into_owned();
+    let (spans, _) = scan_text_spans(&comment, "", policy, custom_rules);
+    collector.record_spans(name, &spans);
     if archive.len() > MAX_ZIP_ENTRIES {
         incomplete(
             collector,
@@ -3229,7 +3314,15 @@ fn is_other_container(bytes: &[u8]) -> bool {
 }
 
 fn is_email(bytes: &[u8], filename: &str) -> bool {
-    filename.to_ascii_lowercase().ends_with(".eml") || crate::cdr::looks_like_eml(bytes)
+    let name = filename.to_ascii_lowercase();
+    // The last two are web pages that a browser saved in the same format.
+    let is_named = [".eml", ".mht", ".mhtml"]
+        .iter()
+        .any(|ending| name.ends_with(ending));
+    let start = bytes.trim_ascii_start().get(..13);
+    is_named
+        || start.is_some_and(|start| start.eq_ignore_ascii_case(b"mime-version:"))
+        || crate::cdr::looks_like_eml(bytes)
 }
 
 /// Scan the decoded parts of an email. Without `include_plain_text`, skip message text that can be
@@ -3280,6 +3373,13 @@ fn scan_displayed_text(
     custom_rules: &[CompiledCustomRule<'_>],
     collector: &mut FindingCollector,
 ) -> bool {
+    if holds_encrypted_text(source) {
+        collector.record_inspection_failure(
+            name,
+            "The text holds an encrypted message, which cannot be read",
+            policy.is_enforcing(),
+        );
+    }
     let mut redact = false;
     for shown in other_readings(source) {
         redact |= scan_again(name, source, found, &shown, policy, custom_rules, collector);
@@ -3293,7 +3393,8 @@ fn other_readings(source: &str) -> Vec<String> {
     let cleaned = without_invisible_characters(source);
     let shown = displayed_text(cleaned.as_deref().unwrap_or(source)).or(cleaned);
     let plain = with_plain_letters(shown.as_deref().unwrap_or(source));
-    shown.into_iter().chain(plain).collect()
+    let whole = whole_card_lines(source);
+    shown.into_iter().chain(plain).chain(whole).collect()
 }
 
 /// Whether `text` has anything to redact, as it stands or as a reader sees it. Run on redacted
@@ -3340,8 +3441,76 @@ fn scan_again(
     spans.iter().any(|span| span.action == DlpAction::Redact)
 }
 
-/// Scan the text in a picture, if reading pictures is on and `bytes` is one. Nothing in a picture can
-/// be redacted.
+/// Scan the files attached to a PDF.
+fn scan_attachments(
+    name: &str,
+    pdf: &PdfExtraction,
+    nesting: usize,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) {
+    for file in &pdf.attachments {
+        let path = format!("{name}/{}", file.name);
+        scan_zip_member_bytes(
+            &path,
+            &file.bytes,
+            nesting + 1,
+            policy,
+            custom_rules,
+            collector,
+        );
+    }
+}
+
+/// Scan the files that a web page or a drawing holds as `data:` addresses. Nothing in them can be
+/// redacted.
+fn scan_data_uris(
+    name: &str,
+    text: &str,
+    nesting: usize,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) {
+    match data_uris(text, collector.unpack_allowance()) {
+        Ok(files) if files.is_empty() || nesting < MAX_NESTING => {
+            for file in files {
+                collector.spend(file.len());
+                let path = format!("{name}/data");
+                scan_zip_member_bytes(&path, &file, nesting + 1, policy, custom_rules, collector);
+            }
+        }
+        Ok(_) => {
+            let reason = "Nesting exceeds the DLP inspection depth";
+            collector.record_inspection_failure(name, reason, policy.is_enforcing());
+        }
+        Err(reason) => {
+            let reason = format!("Web page not inspected in full: {reason}");
+            collector.record_inspection_failure(name, &reason, policy.is_enforcing());
+        }
+    }
+}
+
+/// Scan the page headers of a sheet as they are printed. Returns whether anything in them should be
+/// redacted that is not found in the codes as they stand, because that cannot be done in place.
+fn scan_page_headers(
+    name: &str,
+    xml: &str,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) -> bool {
+    let printed = match name.to_ascii_lowercase().starts_with("xl/") {
+        true => sheet_page_headers(xml),
+        false => return false,
+    };
+    let (found, _) = scan_text_spans(xml, "", policy, custom_rules);
+    scan_again(name, xml, &found, &printed, policy, custom_rules, collector)
+}
+
+/// Scan the text in a drawing, or in a picture if reading those is on. Nothing in either can be
+/// redacted.
 fn scan_picture(
     name: &str,
     bytes: &[u8],
@@ -3349,8 +3518,17 @@ fn scan_picture(
     custom_rules: &[CompiledCustomRule<'_>],
     collector: &mut FindingCollector,
 ) {
-    let Some(picture) = picture_text::read_picture(bytes, name) else {
-        return;
+    let drawing = read_drawing(bytes);
+    let text = drawing.as_ref().map(|drawing| drawing.text.clone());
+    for picture in drawing.into_iter().flat_map(|drawing| drawing.pictures) {
+        scan_picture(name, &picture, policy, custom_rules, collector);
+    }
+    let picture = match text {
+        Some(text) => picture_text::PictureText { text, unread: None },
+        None => match picture_text::read_picture(bytes, name) {
+            Some(picture) => picture,
+            None => return,
+        },
     };
     let (spans, cap_hit) = scan_text_spans(&picture.text, "", policy, custom_rules);
     if cap_hit {
@@ -3384,10 +3562,17 @@ fn scan_zip_member_bytes(
     // A picture can be given any name, so this comes before anything that goes by the name.
     scan_picture(name, buf, policy, custom_rules, collector);
     if lower.ends_with(".xml") || lower.ends_with(".rels") {
+        if let Err(why) = check_xml_part(buf) {
+            let reason = format!("XML not inspected: {why}");
+            collector.record_inspection_failure(name, &reason, policy.is_enforcing());
+        }
         let (xml_str, _) = decode_text_with_encoding(buf);
         scan_xml_text_nodes(&xml_str, name, policy, custom_rules, collector);
+        scan_without_hidden_runs(&xml_str, name, policy, custom_rules, collector);
+        scan_page_headers(name, &xml_str, policy, custom_rules, collector);
     } else if looks_like_pdf(buf, "", name) {
         let pdf = extract_pdf_text(buf);
+        scan_attachments(name, &pdf, nesting, policy, custom_rules, collector);
         if !(pdf.text.is_empty() && pdf.joined.is_empty()) {
             let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, custom_rules);
             if cap_hit {
@@ -3422,6 +3607,7 @@ fn scan_zip_member_bytes(
         }
         collector.record_spans(name, &spans);
         scan_displayed_text(name, &text, &spans, policy, custom_rules, collector);
+        scan_data_uris(name, &text, nesting, policy, custom_rules, collector);
     } else {
         let mut printable = extract_printable_runs(buf, MAX_ZIP_TOTAL_BYTES);
         if xlsb::is_workbook_part(name) {
@@ -3477,6 +3663,9 @@ pub fn scan_bytes_dlp(
     if is_zip_container(bytes, file_type) {
         match open_zip_validated(bytes) {
             Ok(mut archive) => {
+                let comment = String::from_utf8_lossy(archive.comment()).into_owned();
+                let (spans, _) = scan_text_spans(&comment, "", policy, &custom_rules);
+                collector.record_spans("zip:comment", &spans);
                 let total_entries = archive.len();
                 if total_entries > MAX_ZIP_ENTRIES {
                     collector.record_inspection_failure(
@@ -3569,6 +3758,7 @@ pub fn scan_bytes_dlp(
     // 2. PDF documents
     if looks_like_pdf(bytes, file_type, filename) {
         let pdf = extract_pdf_text(bytes);
+        scan_attachments("pdf", &pdf, 0, policy, &custom_rules, &mut collector);
         if !(pdf.text.is_empty() && pdf.joined.is_empty()) {
             let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, &custom_rules);
             if cap_hit {
@@ -3635,6 +3825,7 @@ pub fn scan_bytes_dlp(
         }
         collector.record_spans("body", &spans);
         scan_displayed_text("body", &text, &spans, policy, &custom_rules, &mut collector);
+        scan_data_uris("body", &text, 0, policy, &custom_rules, &mut collector);
         return collector.into_report();
     }
 
@@ -3685,6 +3876,9 @@ pub fn redact_bytes_dlp(
     if is_zip_container(bytes, file_type) {
         match open_zip_validated(bytes) {
             Ok(mut archive) => {
+                let comment = String::from_utf8_lossy(archive.comment()).into_owned();
+                let (spans, _) = scan_text_spans(&comment, "", policy, &custom_rules);
+                collector.record_spans("zip:comment", &spans);
                 let total_entries = archive.len();
                 if total_entries > MAX_ZIP_ENTRIES {
                     collector.record_inspection_failure(
@@ -3700,7 +3894,7 @@ pub fn redact_bytes_dlp(
                 let mut total_scanned_bytes = 0usize;
                 let mut total_passthrough_bytes = 0usize;
                 let mut any_xml_modified = false;
-                let mut any_unredacted_sensitive = false;
+                let mut any_unredacted_sensitive = collector.has_redact_finding;
                 let mut can_rebuild_zip = total_entries <= MAX_ZIP_ENTRIES;
 
                 for i in 0..total_entries.min(MAX_ZIP_ENTRIES) {
@@ -3787,6 +3981,13 @@ pub fn redact_bytes_dlp(
                             _ => decoded,
                         };
 
+                        any_unredacted_sensitive |= scan_page_headers(
+                            &name,
+                            &xml_str,
+                            policy,
+                            &custom_rules,
+                            &mut collector,
+                        );
                         if is_redactable_ooxml_part(&name) && policy.has_any_redact_action() {
                             let outcome = scan_and_redact_xml_part(
                                 &xml_str,
@@ -3798,12 +3999,35 @@ pub fn redact_bytes_dlp(
                             if outcome.unredactable_sensitive || outcome.parse_error {
                                 any_unredacted_sensitive = true;
                             }
-                            if outcome.modified {
+                            let rewritten = if outcome.modified {
                                 any_xml_modified = true;
                                 outcome.bytes
                             } else {
                                 buf
+                            };
+                            any_unredacted_sensitive |= scan_without_hidden_runs(
+                                &decode_text_with_encoding(&rewritten).0,
+                                &name,
+                                policy,
+                                &custom_rules,
+                                &mut collector,
+                            );
+                            // Letters given by their number are read, but cannot be rewritten.
+                            if xml_str.contains(":sym ") {
+                                let (left, _) = decode_text_with_encoding(&rewritten);
+                                let place = format!("{name}#symbols");
+                                scan_xml_text_nodes(
+                                    &left,
+                                    &place,
+                                    policy,
+                                    &custom_rules,
+                                    &mut collector,
+                                );
+                                any_unredacted_sensitive |= collector.by_key.values().any(|f| {
+                                    f.location == place && f.action_taken == DlpAction::Redact
+                                });
                             }
+                            rewritten
                         } else {
                             let prev_redact = collector.has_redact_finding;
                             scan_xml_text_nodes(
@@ -3933,6 +4157,7 @@ pub fn redact_bytes_dlp(
     // 2. PDF documents (inline PDF stream rewriting is not supported; fail closed on Redact findings)
     if looks_like_pdf(bytes, file_type, filename) {
         let pdf = extract_pdf_text(bytes);
+        scan_attachments("pdf", &pdf, 0, policy, &custom_rules, &mut collector);
         if !(pdf.text.is_empty() && pdf.joined.is_empty()) {
             let (spans, cap_hit) = scan_text_spans(&pdf.text, "", policy, &custom_rules);
             if cap_hit {
@@ -4041,6 +4266,14 @@ pub fn redact_bytes_dlp(
     // 3. Plain text / CSV / HTML / SVG / XML / JSON / Markdown (inline redaction supported)
     if is_text_format(bytes, file_type, filename) {
         let (text, enc) = decode_text_with_encoding(bytes);
+        scan_data_uris("body", &text, 0, policy, &custom_rules, &mut collector);
+        if collector.has_redact_finding {
+            collector.record_inspection_failure(
+                "body",
+                "Sensitive content in a picture or file written into the page cannot be redacted; failing closed",
+                true,
+            );
+        }
         let (spans, cap_hit) = scan_text_spans(&text, "", policy, &custom_rules);
         if cap_hit {
             collector.record_inspection_failure("body", "DLP span match cap exceeded", enforcing);
@@ -4431,6 +4664,36 @@ mod tests {
     use gantry_models::{BodyFormat, FileInfo, DEFAULT_CLASSIFICATION};
 
     use super::*;
+
+    /// Without the pairing in one pass, this took a minute.
+    #[test]
+    fn private_keys_are_found_whole_in_one_pass() {
+        let line = &patterns().pem_line;
+        let begin = "-----BEGIN RSA PRIVATE KEY-----";
+        let end = "-----END RSA PRIVATE KEY-----";
+        let key = format!("{begin}\nQUJD\n{end}");
+        let found = |text: &str| -> Vec<(String, bool)> {
+            let keys = private_keys(text, line);
+            keys.into_iter()
+                .map(|(at, whole)| (text[at].to_string(), whole))
+                .collect()
+        };
+        let text = format!("{end} a {key} b {key} c {begin} d {begin}");
+        let whole = (key.clone(), true);
+        let half = (begin.to_string(), false);
+        assert_eq!(found(&text), [whole.clone(), whole, half.clone(), half]);
+        let text = format!("{begin} a {key} b");
+        assert_eq!(found(&text), [(format!("{begin} a {key}"), true)]);
+
+        let started = std::time::Instant::now();
+        let many = format!("{begin}\n").repeat(60_000);
+        let report = scan_bytes_dlp(many.as_bytes(), "", "a.txt", &DlpPolicy::preset_strict());
+        assert!(
+            report.blocked && started.elapsed().as_secs() < 30,
+            "{:?}",
+            started.elapsed()
+        );
+    }
     use crate::sdk::{DefaultSignatureProvider, NoopListLookup};
 
     fn legacy_file(content: &[u8]) -> Vec<u8> {
@@ -4652,10 +4915,37 @@ mod tests {
     }
 
     #[test]
+    fn the_decimals_of_a_number_are_not_a_card() {
+        let count = |text: &str| {
+            let report = scan_bytes_dlp(text.as_bytes(), "", "a.csv", &DlpPolicy::preset_strict());
+            let cards = report
+                .findings
+                .iter()
+                .filter(|f| f.rule_id == "DLP-CC-LUHN");
+            cards.map(|f| f.count).sum::<usize>()
+        };
+        assert_eq!(count("0.4111111111111111,-3.4111111111111111\n"), 0);
+        assert_eq!(count("Card.4111111111111111\n"), 1);
+        assert_eq!(count("4111111111111111,4111 1111 1111 1111\n"), 2);
+    }
+
+    #[test]
     fn iban_mod97_and_us_ssn_validation() {
         assert!(iban_mod97_valid("GB82 WEST 1234 5698 7654 32"));
         assert!(iban_mod97_valid("DE89370400440532013000"));
         assert!(!iban_mod97_valid("GB82 WEST 1234 5698 7654 33"));
+        // The checksum is right, but there is no such country.
+        let made_up = (0..97)
+            .map(|check| format!("DF{check:02}1234567890123456"))
+            .find(|iban| {
+                let digits = format!("{}1315{}", &iban[4..], &iban[2..4]);
+                let left = digits
+                    .bytes()
+                    .fold(0, |rem, b| (rem * 10 + u32::from(b - b'0')) % 97);
+                left == 1
+            })
+            .unwrap();
+        assert!(!iban_mod97_valid(&made_up), "{made_up}");
 
         let policy = DlpPolicy::preset_default();
         let payload = b"Wire to GB82 WEST 1234 5698 7654 32 PAID or DE89370400440532013000.\n\

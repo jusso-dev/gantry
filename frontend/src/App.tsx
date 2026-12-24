@@ -14,6 +14,7 @@ import { GatekeeperPage } from './pages/GatekeeperPage';
 import { HeuristicsPage } from './pages/HeuristicsPage';
 import { ListsPage } from './pages/ListsPage';
 import { LoginPage } from './pages/LoginPage';
+import { NewPasswordPage } from './pages/NewPasswordPage';
 import { PoliciesPage } from './pages/PoliciesPage';
 import { PublicSharePage } from './pages/PublicSharePage';
 import { SearchPage } from './pages/SearchPage';
@@ -77,7 +78,7 @@ function AdminRoute({ children }: { children: React.ReactNode }) {
 }
 
 function AuthGate() {
-  const { status, errorMessage, refresh } = useAuth();
+  const { status, user, errorMessage, refresh } = useAuth();
 
   if (status === 'loading') {
     return (
@@ -109,6 +110,10 @@ function AuthGate() {
 
   if (status === 'unauthenticated') {
     return <LoginPage />;
+  }
+
+  if (user?.password_change_due) {
+    return <NewPasswordPage />;
   }
 
   return (

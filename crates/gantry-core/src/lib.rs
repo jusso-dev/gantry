@@ -33,6 +33,7 @@ pub use diode::{
     verify_and_unpack_diode_bundle, write_diode_drop_bundle, DiodeFecConfig, DiodeUdpReceiveStats,
     DiodeUdpSendStats, PackedDiodeBundle, VerifiedDiodeBundle, DEFAULT_DIODE_FEC_GROUP_SIZE,
     DIODE_UDP_CHUNK_BYTES, MAX_DIODE_BUNDLE_BYTES, MAX_DIODE_FEC_GROUP_SIZE,
+    MAX_DIODE_PAYLOAD_BYTES,
 };
 pub use directional::{
     deliver_status_callback, evaluate_directional_transfer, hmac_sha256_hex,
@@ -49,20 +50,20 @@ pub use ingress::{
     IngressOptions, PersistMode, StrelkaFileInfo, StrelkaScanEvent, StrelkaScanSummary,
 };
 pub use marking_detector::{
-    inspect_email_text_markings, inspect_file_markings_and_keywords, ContentInspectionReport,
-    DetectedMarkingHit, KeywordHit, MipSensitivityLabel,
+    inspect_email_text_markings, inspect_file_markings_and_keywords, inspect_rebuilt_file,
+    ContentInspectionReport, DetectedMarkingHit, KeywordHit, MipSensitivityLabel,
 };
 pub use mft_connectors::{
     azure_blob_delete_object, azure_blob_get_object, azure_blob_list_objects, azure_blob_list_page,
     azure_blob_put_object, azure_blob_resolve_auth, build_azure_shared_key_auth,
     build_s3_sigv4_headers, claimed_file, is_allowed_mft_secret_env, is_claimed, is_connector_due,
-    is_partial_upload_name, local_name_for_remote, remote_file_problem,
+    is_partial_upload_name, is_too_large, local_name_for_remote, remote_file_problem,
     resolve_azure_outbound_target, resolve_mft_secret, s3_delete_object, s3_get_object,
     s3_list_objects, s3_list_page, s3_put_object, sftp_delete_files, sftp_fetch_files,
     sftp_list_files, sftp_push_file, sharepoint_acquire_token, sharepoint_download_item,
     sharepoint_list_files, sharepoint_list_page, sharepoint_upload_item, smb_delete_files,
     smb_fetch_files, smb_list_files, smb_push_file, validate_mft_config, AzureBlobAuth, ObjectPage,
-    RemoteMftObject, MAX_MFT_OBJECT_BYTES, MAX_MFT_SWEEP_ITEMS,
+    RemoteMftObject, MAX_MFT_OBJECT_BYTES, MAX_MFT_SWEEP_ITEMS, TOO_LARGE_PROBLEM,
 };
 pub use notifications::{
     remediation_steps_for_reasons, send_smtp_notification, spawn_transfer_notification,
@@ -80,7 +81,7 @@ pub use sinks::{
     build_mde_indicator_payload, escape_cef_extension, escape_cef_header, format_cef_line,
     format_ecs_document, format_sentinel_record, format_splunk_hec_event, validate_sink_url,
     MdeIndicatorAction, SiemDlqReplaySummary, SinkConfig, SinkEvent, SinkHandle, SinkKind,
-    SinkManager, SinkStatus, SyslogProtocol,
+    SinkManager, SinkStatus, SyslogProtocol, DEFAULT_MDE_MIN_SCORE,
 };
 pub use structured_data::{
     sanitize_structured_data, validate_structured_data, CsvColumnType, StructuredSanitizeResult,

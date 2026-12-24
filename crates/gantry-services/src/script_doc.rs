@@ -58,8 +58,13 @@ struct DocPatterns {
     curl_bash: Regex,
     nc_exec: Regex,
     python_exec: Regex,
-    ooxml_ext_rel: Regex,
-    odf_ext_href: Regex,
+    relationship: Regex,
+    odf_link: Regex,
+    field_code: Regex,
+    markup_action: Regex,
+    rtf_dde: Regex,
+    binary_dde: Regex,
+    macro_code: Regex,
 }
 
 fn doc_patterns() -> &'static DocPatterns {
@@ -78,8 +83,26 @@ fn doc_patterns() -> &'static DocPatterns {
             r#"(?i)(?:os\.system\s*\(|subprocess\.(?:Popen|call|run)\s*\(|exec\s*\(\s*base64|eval\s*\(\s*compile)"#,
         )
         .unwrap(),
-        ooxml_ext_rel: Regex::new(r#"(?i)TargetMode\s*=\s*["']External["'][^>]*Target\s*=\s*["']([^"']+)["']|Target\s*=\s*["']([^"']+)["'][^>]*TargetMode\s*=\s*["']External["']"#).unwrap(),
-        odf_ext_href: Regex::new(r#"(?i)xlink:href\s*=\s*["'](https?://[^"']+|file://[^"']+|smb://[^"']+)["']"#).unwrap(),
+        relationship: Regex::new(r"(?is)<(?:\w+:)?Relationship\s[^>]*>").unwrap(),
+        odf_link: Regex::new(
+            r#"(?is)<(?:[\w.-]+:)?([\w.-]+)\s[^>]*?xlink:href\s*=\s*["']([^"']+)["']"#,
+        )
+        .unwrap(),
+        field_code: Regex::new(
+            r#"(?is)<(?:\w+:)?instrText[^>]*>([^<]*)|<(?:\w+:)?fldSimple\s[^>]*?instr\s*=\s*["']([^"']*)"#,
+        )
+        .unwrap(),
+        markup_action: Regex::new(
+            r"(?i)<(?:\w+:)?ddeLink\b|<office:script[\s>]|script:event-listener\b|vnd\.sun\.star\.script:|ppaction://(?:program|macro|ole)",
+        )
+        .unwrap(),
+        rtf_dde: Regex::new(r"(?is)\\fldinst.{0,400}?\bdde(?:auto)?\b").unwrap(),
+        binary_dde: Regex::new(r"(?i)\x13\s*dde(?:auto)?\b").unwrap(),
+        macro_code: Regex::new(concat!(
+            r"(?i)_vba_project|attribut.{0,3}e vb_nam|createobject\s*\(",
+            r"|\b(?:sub|function)\s+(?:auto_?(?:open|exec|close|new)|(?:document|workbook)_open)",
+        ))
+        .unwrap(),
     })
 }
 
@@ -608,6 +631,75 @@ fn analyze_scripts(text: &str, out: &mut ResultBuilder) {
     out.add_section(sec);
 }
 
+/// The links in an Office or OpenDocument part that load something when the document is opened, or
+/// that hand it to another program. A link to a web page or an email address does neither.
+fn risky_links(xml: &str) -> Vec<String> {
+    let patterns = doc_patterns();
+    let attribute = |tag: &str, name: &str| -> Option<String> {
+        let lower = tag.to_ascii_lowercase();
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(name) {
+            let before = lower[..from + at].chars().next_back();
+            from += at + name.len();
+            let value = tag[from..].trim_start().strip_prefix('=');
+            let value = value.map(str::trim_start);
+            let quote = value.and_then(|v| v.chars().next().filter(|c| matches!(c, '"' | '\'')));
+            if let (Some(value), Some(quote), true) =
+                (value, quote, before.is_some_and(char::is_whitespace))
+            {
+                return value[1..].split(quote).next().map(str::to_string);
+            }
+        }
+        None
+    };
+    let relationships = patterns.relationship.find_iter(xml).filter_map(|tag| {
+        let tag = tag.as_str();
+        let mode = attribute(tag, "targetmode")?;
+        let kind = attribute(tag, "type").unwrap_or_default();
+        let kind = kind.rsplit('/').next().unwrap_or_default().to_string();
+        let target = attribute(tag, "target")?;
+        mode.eq_ignore_ascii_case("external")
+            .then_some((kind, target))
+    });
+    let links = patterns.odf_link.captures_iter(xml).filter_map(|link| {
+        let (element, target) = (&link[1], &link[2]);
+        let kind = if element == "a" { "hyperlink" } else { element };
+        // Everything else is inside the file.
+        let leaves = target.contains("://") || target.starts_with("//") || target.contains('\\');
+        leaves.then(|| (kind.to_string(), target.to_string()))
+    });
+    relationships
+        .chain(links)
+        .filter(|(kind, target)| is_risky_link(kind, target))
+        .map(|(_, target)| truncate_str(&target, MAX_ITEM_LEN))
+        .collect()
+}
+
+fn is_risky_link(kind: &str, target: &str) -> bool {
+    let target = target.trim().to_ascii_lowercase().replace('\\', "/");
+    let is_web = ["http://", "https://"]
+        .iter()
+        .any(|s| target.starts_with(s));
+    let is_message = ["mailto:", "tel:", "sms:"]
+        .iter()
+        .any(|s| target.starts_with(s));
+    // `file:///c:/a` is on this computer, and `file://server/a` is not. Asking a server for a file
+    // tells it who the user is.
+    let is_local = target
+        .strip_prefix("file:///")
+        .is_some_and(|path| !path.starts_with('/'));
+    let is_relative = !target.contains(':') && !target.starts_with("//");
+    match kind.to_ascii_lowercase().as_str() {
+        "hyperlink" => !(is_web || is_message || is_local || is_relative),
+        // Rebuilding removes the remote ones.
+        "image" | "audio" | "video" | "media" => !(is_web || is_local || is_relative),
+        // Workbooks that take figures from each other.
+        "externallinkpath" | "externallink" => !(is_web || is_local || is_relative),
+        // Templates, linked objects, and frames are loaded with the document.
+        _ => true,
+    }
+}
+
 fn scan_office_text(
     text: &str,
     office_checks: &[(&'static str, &'static str, &'static str)],
@@ -640,7 +732,9 @@ fn scan_office_text(
 }
 
 fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
-    const OFFICE_CHECKS: &[(&str, &str, &str)] = &[
+    // Only looked for where macros are kept. Documents can be about them, and three letters turn up
+    // by chance in any large picture.
+    const MACRO_CHECKS: &[(&str, &str, &str)] = &[
         ("VBA", "vba", "vba_macro"),
         ("AutoOpen", "autoopen", "macro_autoexec"),
         ("Auto_Open", "auto_open", "macro_autoexec"),
@@ -652,15 +746,6 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
             "macro_exec",
         ),
         ("WScript.Shell", "wscript.shell", "macro_exec"),
-        ("DDEAUTO", "ddeauto", "dde_exec"),
-        ("\\objdata", "\\objdata", "rtf_embedded_object"),
-        (
-            "script:event-listener",
-            "script:event-listener",
-            "odf_macro",
-        ),
-        ("office:scripts", "office:scripts", "odf_macro"),
-        ("vnd.sun.star.script:", "vnd.sun.star.script:", "odf_macro"),
     ];
 
     let mut rows = Vec::new();
@@ -669,6 +754,8 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
     let mut ordered_labels: Vec<&'static str> = Vec::new();
     let mut external_links: Vec<String> = Vec::new();
     let mut seen_links: HashSet<String> = HashSet::new();
+    let mut field_codes = String::new();
+    let mut is_archive = false;
     let mut has_vba_project = false;
     let mut has_odf_scripts_dir = false;
     let mut invalid_utf8_names = 0usize;
@@ -678,6 +765,7 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
     if crate::cdr::looks_like_zip(data) {
         match open_zip_validated(data) {
             Ok(mut archive) => {
+                is_archive = true;
                 let total_entries = archive.len();
                 let n = total_entries.min(MAX_OFFICE_SCAN_ENTRIES);
                 let mut decompressed_entries = 0usize;
@@ -738,46 +826,41 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
                             total_decompressed_bytes.saturating_add(buf.len());
                         let text = String::from_utf8_lossy(&buf);
 
-                        if lower_name.ends_with(".rels")
-                            && external_links.len() < MAX_EXTRACTED_ITEMS
-                        {
-                            for cap in doc_patterns().ooxml_ext_rel.captures_iter(&text) {
-                                if external_links.len() >= MAX_EXTRACTED_ITEMS {
-                                    break;
-                                }
-                                if let Some(target) = cap.get(1).or_else(|| cap.get(2)) {
-                                    let t = truncate_str(target.as_str(), MAX_ITEM_LEN);
-                                    if seen_links.insert(t.clone()) {
-                                        external_links.push(t);
-                                    }
+                        if lower_name.ends_with(".rels") || lower_name.ends_with(".xml") {
+                            for link in risky_links(&text) {
+                                if external_links.len() < MAX_EXTRACTED_ITEMS
+                                    && seen_links.insert(link.clone())
+                                {
+                                    external_links.push(link);
                                 }
                             }
-                        } else if lower_name.ends_with(".xml")
-                            && external_links.len() < MAX_EXTRACTED_ITEMS
-                            && text.contains("xlink:href")
-                        {
-                            for cap in doc_patterns().odf_ext_href.captures_iter(&text) {
-                                if external_links.len() >= MAX_EXTRACTED_ITEMS {
-                                    break;
-                                }
-                                if let Some(target) = cap.get(1) {
-                                    let t = truncate_str(target.as_str(), MAX_ITEM_LEN);
-                                    if seen_links.insert(t.clone()) {
-                                        external_links.push(t);
-                                    }
+                            let patterns = doc_patterns();
+                            for code in patterns.field_code.captures_iter(&text) {
+                                let code = code.get(1).or_else(|| code.get(2));
+                                if field_codes.len() < MAX_OFFICE_ENTRY_BYTES {
+                                    field_codes.push_str(code.map_or("", |code| code.as_str()));
                                 }
                             }
+                            if let Some(found) = patterns.markup_action.find(&text) {
+                                sigs.insert("document_action".to_string(), 1);
+                                rows.push(IndicatorRow {
+                                    indicator: "Action or DDE link in the document".to_string(),
+                                    count: 1,
+                                    category: "document_action".to_string(),
+                                    sample: found.as_str().to_string(),
+                                });
+                            }
+                        } else {
+                            // Scan immediately and drop `text`/`buf` on loop iteration end.
+                            scan_office_text(
+                                &text,
+                                MACRO_CHECKS,
+                                &mut seen_labels,
+                                &mut ordered_labels,
+                                &mut sigs,
+                                &mut rows,
+                            );
                         }
-
-                        // Scan immediately and drop `text`/`buf` on loop iteration end (no scan_blobs retention)
-                        scan_office_text(
-                            &text,
-                            OFFICE_CHECKS,
-                            &mut seen_labels,
-                            &mut ordered_labels,
-                            &mut sigs,
-                            &mut rows,
-                        );
                     }
                 }
             }
@@ -835,17 +918,53 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
         }
     }
 
-    // Also inspect bounded raw bytes (for OLE2, RTF, or flat macro test buffers)
-    let raw_slice = &data[..data.len().min(MAX_OFFICE_TOTAL_BYTES)];
-    let raw_text = String::from_utf8_lossy(raw_slice);
-    scan_office_text(
-        &raw_text,
-        OFFICE_CHECKS,
-        &mut seen_labels,
-        &mut ordered_labels,
-        &mut sigs,
-        &mut rows,
-    );
+    // The parts of an archive have been read one by one. Everything else is read as it stands.
+    if !is_archive {
+        let raw = &data[..data.len().min(MAX_OFFICE_TOTAL_BYTES)];
+        // This turns UTF-16 into plain letters.
+        let narrow: Vec<u8> = raw.iter().copied().filter(|&b| b != 0).collect();
+        let text = String::from_utf8_lossy(&narrow);
+        let patterns = doc_patterns();
+        let is_rtf = data.trim_ascii_start().starts_with(b"{\\rt");
+        if is_rtf && count_case_insensitive(&text.to_ascii_lowercase(), "\\objdata") > 0 {
+            seen_labels.insert("\\objdata");
+            ordered_labels.push("\\objdata");
+            sigs.insert("\\objdata".to_string(), 1);
+            rows.push(IndicatorRow {
+                indicator: "\\objdata".to_string(),
+                count: 1,
+                category: "rtf_embedded_object".to_string(),
+                sample: "Object embedded in an RTF document".to_string(),
+            });
+        }
+        for dde in [&patterns.rtf_dde, &patterns.binary_dde] {
+            if let Some(found) = dde.find(&text) {
+                field_codes.push_str(found.as_str());
+            }
+        }
+        if !is_rtf && patterns.macro_code.is_match(&text) {
+            scan_office_text(
+                &text,
+                MACRO_CHECKS,
+                &mut seen_labels,
+                &mut ordered_labels,
+                &mut sigs,
+                &mut rows,
+            );
+        }
+    }
+
+    // Word joins the pieces of a field code, so they can be split anywhere.
+    if field_codes.to_ascii_lowercase().contains("dde") {
+        ordered_labels.push("DDEAUTO");
+        sigs.insert("DDEAUTO".to_string(), 1);
+        rows.push(IndicatorRow {
+            indicator: "DDE field".to_string(),
+            count: 1,
+            category: "dde_exec".to_string(),
+            sample: truncate_str(field_codes.trim(), MAX_ITEM_LEN),
+        });
+    }
 
     if sigs.is_empty() {
         return;
@@ -862,7 +981,7 @@ fn analyze_office(data: &[u8], out: &mut ResultBuilder) {
         500,
         &["T1566.001"],
         sigs,
-        "Office document contains VBA/ODF macros, auto-execution triggers, WScript.Shell invocation, DDE, external template links, or evasive archive structure.",
+        "Office document contains VBA/ODF macros, DDE, a remote template or linked object, a link to a network share or another program, or evasive archive structure.",
     ))
     .tag("file.behavior", "office_macro_or_dde");
 
@@ -939,7 +1058,7 @@ impl GantryService for ScriptDocAnalyzerService {
                     SERVICE_NAME,
                     "SCR-4",
                     "Office Macro / DDE Indicators",
-                    "Office document contains VBA/ODF macros, auto-execution hooks, WScript.Shell, DDEAUTO, or external templates.",
+                    "Office document contains VBA/ODF macros, DDE, a remote template or linked object, or a link to a network share or another program.",
                     "document/office/.*|document/odt/.*",
                     500,
                     Some(500),
@@ -1174,5 +1293,178 @@ mod pdf_token_tests {
     fn longer_names_sharing_a_prefix_are_not_counted() {
         let pdf = b"%PDF-1.7\n1 0 obj\n<< /JSONData (x) /AAPL 1 >>\nendobj\n%%EOF";
         assert_eq!(score(pdf), 0);
+    }
+
+    fn office_file(parts: &[(&str, &str)]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, body) in parts {
+            zip.start_file(*name, stored).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn office_score(data: &[u8]) -> i32 {
+        run_script_doc_blocking(data, "document/office/word").total_score()
+    }
+
+    fn linked(kind: &str, target: &str) -> Vec<u8> {
+        let rels = format!(
+            "<Relationships><Relationship Id=\"r1\" Type=\"http://schemas.openxmlformats.org/\
+             officeDocument/2006/relationships/{kind}\" Target=\"{target}\" TargetMode=\"External\"/>\
+             </Relationships>"
+        );
+        office_file(&[
+            ("[Content_Types].xml", "<Types/>"),
+            ("word/_rels/document.xml.rels", &rels),
+        ])
+    }
+
+    #[test]
+    fn ordinary_office_files_are_not_called_malicious() {
+        let document = |text: &str| {
+            let xml = format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+            office_file(&[
+                ("[Content_Types].xml", "<Types/>"),
+                ("word/document.xml", &xml),
+            ])
+        };
+        for (what, file) in [
+            ("web link", linked("hyperlink", "https://www.example.org/a")),
+            ("email link", linked("hyperlink", "mailto:a@example.org")),
+            (
+                "link to a file next to it",
+                linked("hyperlink", "Annex%20A.docx"),
+            ),
+            (
+                "web picture",
+                linked("image", "https://www.example.org/a.png"),
+            ),
+            (
+                "other workbook",
+                linked("externalLinkPath", "file:///C:/Work/Book2.xlsx"),
+            ),
+            (
+                "about macros",
+                document("AutoOpen, VBA and WScript.Shell, and DDEAUTO"),
+            ),
+            (
+                "three letters in a picture",
+                office_file(&[
+                    ("[Content_Types].xml", "<Types/>"),
+                    ("word/media/image1.png", "\u{1}vBa\u{2}"),
+                ]),
+            ),
+            (
+                "LibreOffice",
+                office_file(&[
+                    ("mimetype", "application/vnd.oasis.opendocument.text"),
+                    (
+                        "content.xml",
+                        "<office:document-content><office:scripts/><text:a \
+                         xlink:type=\"simple\" xlink:href=\"https://www.example.org/\">x</text:a>\
+                         </office:document-content>",
+                    ),
+                ]),
+            ),
+            (
+                "RTF about macros",
+                br"{\rtf1 VBA, AutoOpen and WScript.Shell}".to_vec(),
+            ),
+        ] {
+            assert_eq!(office_score(&file), 0, "{what}");
+        }
+    }
+
+    #[test]
+    fn what_attacks_use_still_scores() {
+        let part = |name: &str, body: &str| {
+            office_file(&[("[Content_Types].xml", "<Types/>"), (name, body)])
+        };
+        let wide: Vec<u8> = "_VBA_PROJECT"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let ole2 = [&b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"[..], &wide].concat();
+        for (what, file) in [
+            (
+                "remote template",
+                linked("attachedTemplate", "https://a.example/t.dotm"),
+            ),
+            (
+                "linked object",
+                linked("oleObject", "https://a.example/a.html!"),
+            ),
+            ("frame", linked("frame", "https://a.example/a")),
+            (
+                "network share",
+                linked("hyperlink", r"file://\\10.0.0.1\share\a"),
+            ),
+            (
+                "network share picture",
+                linked("image", "file://server/share/a.png"),
+            ),
+            (
+                "network share by path",
+                linked("image", r"\\server\share\a.png"),
+            ),
+            ("handler", linked("hyperlink", "ms-msdt:/id PCWDiagnostic")),
+            ("script link", linked("hyperlink", "javascript:x()")),
+            ("macros", part("word/vbaProject.bin", "x")),
+            (
+                "split DDE field",
+                part(
+                    "word/document.xml",
+                    "<w:instrText>DD</w:instrText><w:t/><w:instrText>EAUTO c:\\a</w:instrText>",
+                ),
+            ),
+            (
+                "simple DDE field",
+                part("word/document.xml", "<w:fldSimple w:instr=\"DDE cmd a\"/>"),
+            ),
+            (
+                "DDE link",
+                part(
+                    "xl/externalLinks/externalLink1.xml",
+                    "<ddeLink ddeService=\"cmd\"/>",
+                ),
+            ),
+            (
+                "program behind a button",
+                part(
+                    "ppt/slides/slide1.xml",
+                    "<a:hlinkClick action=\"ppaction://program\"/>",
+                ),
+            ),
+            (
+                "OpenDocument event",
+                part(
+                    "content.xml",
+                    "<script:event-listener script:language=\"ooo:script\"/>",
+                ),
+            ),
+            (
+                "OpenDocument linked section",
+                part(
+                    "content.xml",
+                    "<text:section-source xlink:href=\"https://a.example/a\"/>",
+                ),
+            ),
+            ("old Word macros", ole2),
+            (
+                "old Word DDE",
+                b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 \x13 DDEAUTO c:\\a \x14".to_vec(),
+            ),
+            ("RTF object", br"{\rtf1{\object{\*\objdata 01}}}".to_vec()),
+            (
+                "RTF DDE",
+                br"{\rtf1{\field{\*\fldinst DDEAUTO c:\\a}}}".to_vec(),
+            ),
+        ] {
+            assert_eq!(office_score(&file), 500, "{what}");
+        }
     }
 }

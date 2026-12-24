@@ -6,21 +6,22 @@
 //! there. What could not be read at all is reported in [`PictureText::unread`].
 
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
 use image::{AnimationDecoder, DynamicImage, GrayImage, ImageReader, ImageResult, Limits, Luma};
-use lopdf::{Dictionary, Document, Object};
+use lopdf::{Dictionary, Document, Object, ObjectId};
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use crate::cdr::{detect_picture_format, PictureFormat};
+use crate::pdf_strips::strips;
 
 pub const DETECTION_MODEL: &str = "text-detection.onnx";
 pub const RECOGNITION_MODEL: &str = "text-recognition.onnx";
@@ -63,8 +64,55 @@ impl PictureText {
     }
 }
 
+/// Limits how many files are read at once. A large picture takes hundreds of megabytes to open, and
+/// reading one keeps every processor busy, so doing more at a time only runs out of memory.
+struct Turns {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn new(at_once: usize) -> Self {
+        Self {
+            free: Mutex::new(at_once),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Wait for a turn until the current file runs out of time.
+    fn wait(&self) -> Option<Turn<'_>> {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            let left = DEADLINE.get().map_or(Duration::MAX, |at| {
+                at.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return None;
+            }
+            free = self
+                .freed
+                .wait_timeout(free, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *free -= 1;
+        Some(Turn(self))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
 struct Reader {
-    engine: OcrEngine,
+    /// `None` when only the opening of pictures is being tested.
+    engine: Option<OcrEngine>,
+    turns: Turns,
     time_per_file: Duration,
     recent: Mutex<Recent>,
 }
@@ -91,12 +139,24 @@ pub fn enable(folder: &Path, time_per_file: Duration) -> Result<()> {
         ..OcrEngineParams::default()
     })
     .map_err(|e| anyhow!("could not start text recognition: {e}"))?;
+    start(Some(engine), time_per_file);
+    Ok(())
+}
+
+/// Open pictures without reading them, which is all that fuzzing needs.
+#[doc(hidden)]
+pub fn enable_without_models(time_per_file: Duration) {
+    start(None, time_per_file);
+}
+
+fn start(engine: Option<OcrEngine>, time_per_file: Duration) {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let _ = READER.set(Reader {
         engine,
+        turns: Turns::new((cores / 4).clamp(1, 4)),
         time_per_file,
         recent: Mutex::default(),
     });
-    Ok(())
 }
 
 pub fn is_enabled() -> bool {
@@ -141,6 +201,23 @@ fn out_of_time() -> bool {
     DEADLINE.get().is_some_and(|at| Instant::now() >= at)
 }
 
+thread_local! {
+    static PASS_OVER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `inspect` without reading the words in any picture, for a file whose pictures have been read
+/// already.
+pub fn passing_over_pictures<T>(inspect: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PASS_OVER.set(self.0);
+        }
+    }
+    let _restore = Restore(PASS_OVER.replace(true));
+    inspect()
+}
+
 const OUT_OF_TIME: &str = "it has more pictures than could be read in the time allowed";
 
 /// Whether `bytes` is a kind of picture that can be read, whatever its name says.
@@ -163,7 +240,13 @@ fn picture_format(bytes: &[u8], name: &str) -> Option<PictureFormat> {
 pub fn read_picture(bytes: &[u8], name: &str) -> Option<PictureText> {
     let reader = READER.get()?;
     let format = picture_format(bytes, name)?;
+    if PASS_OVER.get() {
+        return Some(PictureText::default());
+    }
     let _timer = FileTimer::start();
+    let Some(_turn) = reader.turns.wait() else {
+        return Some(PictureText::unread(OUT_OF_TIME));
+    };
     let cursor = Cursor::new(bytes);
     Some(match format {
         PictureFormat::Tiff => reader.read_tiff(bytes),
@@ -185,28 +268,36 @@ pub fn read_picture(bytes: &[u8], name: &str) -> Option<PictureText> {
 /// Read every picture in a PDF, which is all there is in a scanned one. `inline` holds those drawn
 /// from within a page. Returns `None` if this is off or there are no pictures.
 pub fn read_pdf_pictures(doc: &Document, inline: &InlinePictures) -> Option<PictureText> {
-    let reader = READER.get()?;
+    let reader = READER.get().filter(|_| !PASS_OVER.get())?;
     let _timer = FileTimer::start();
-    let objects = doc.objects.values().filter_map(|object| match object {
-        Object::Stream(stream)
-            if stream
-                .dict
-                .get_deref(b"Subtype", doc)
-                .and_then(Object::as_name)
-                .is_ok_and(|name| name == b"Image") =>
-        {
-            Some(stream)
-        }
-        _ => None,
-    });
     let mut all: Option<PictureText> = inline.unread.then(|| {
         PictureText::unread("a picture drawn within a page of the PDF could not be opened")
     });
-    for stream in objects.chain(&inline.pictures) {
-        let found = if out_of_time() {
+    // Most PDFs have none, and need not wait for the ones that do.
+    if inline.pictures.is_empty() && stored_pictures(doc).next().is_none() {
+        return all;
+    }
+    let turn = reader.turns.wait();
+    // Those that were read as part of a whole page, and need not be read again.
+    let mut joined = HashSet::new();
+    for strips in strips(doc) {
+        // What is left is reported below.
+        if turn.is_none() || out_of_time() {
+            break;
+        }
+        if let Some(page) = joined_strips(doc, &strips) {
+            all.get_or_insert_with(PictureText::default)
+                .add(reader.read(&page));
+            joined.extend(strips);
+        }
+    }
+    let stored = stored_pictures(doc).filter(|(id, _)| !joined.contains(id));
+    let pictures = stored.map(|(_, stream)| stream).chain(&inline.pictures);
+    for stream in pictures {
+        let found = if turn.is_none() || out_of_time() {
             PictureText::unread(OUT_OF_TIME)
         } else {
-            match pdf_picture(doc, stream) {
+            match pdf_picture(doc, stream, false) {
                 Ok(Some((picture, unread))) => {
                     let mut found = reader.read(&picture);
                     found.unread = found.unread.or(unread);
@@ -363,17 +454,19 @@ impl Reader {
     }
 
     fn read_upright(&self, picture: &GrayImage) -> Result<Option<String>, String> {
+        let Some(engine) = &self.engine else {
+            return Ok(None);
+        };
         let failed = |e: &dyn std::fmt::Display| format!("text recognition failed: {e}");
         let source = ImageSource::from_bytes(picture.as_raw(), picture.dimensions())
             .map_err(|e| failed(&e))?;
-        let input = self.engine.prepare_input(source).map_err(|e| failed(&e))?;
-        let words = self.engine.detect_words(&input).map_err(|e| failed(&e))?;
+        let input = engine.prepare_input(source).map_err(|e| failed(&e))?;
+        let words = engine.detect_words(&input).map_err(|e| failed(&e))?;
         if words.is_empty() {
             return Ok(None);
         }
-        let lines = self.engine.find_text_lines(&input, &words);
-        let lines = self
-            .engine
+        let lines = engine.find_text_lines(&input, &words);
+        let lines = engine
             .recognize_text(&input, &lines)
             .map_err(|e| failed(&e))?;
         let text: Vec<String> = lines
@@ -535,11 +628,45 @@ fn setting<'a>(
         .find_map(|key| dict.get_deref(key, doc).ok())
 }
 
+fn stored_pictures(doc: &Document) -> impl Iterator<Item = (ObjectId, &lopdf::Stream)> {
+    doc.objects.iter().filter_map(|(id, object)| {
+        let stream = object.as_stream().ok()?;
+        let kind = stream.dict.get_deref(b"Subtype", doc);
+        let is_picture = kind.and_then(Object::as_name).is_ok_and(|k| k == b"Image");
+        is_picture.then_some((*id, stream))
+    })
+}
+
+/// The page that `strips` are cut from, or `None` if they do not go together or one of them cannot
+/// be opened in full.
+fn joined_strips(doc: &Document, strips: &[ObjectId]) -> Option<GrayImage> {
+    let mut width = 0;
+    let mut rows = Vec::new();
+    for id in strips {
+        if out_of_time() {
+            return None;
+        }
+        let stream = doc.get_object(*id).and_then(Object::as_stream).ok()?;
+        let (strip, unread) = pdf_picture(doc, stream, true).ok()??;
+        if width == 0 {
+            width = strip.width();
+        }
+        let is_too_large = rows.len() as u64 + strip.as_raw().len() as u64 > MAX_PIXELS;
+        if strip.width() != width || unread.is_some() || is_too_large {
+            return None;
+        }
+        rows.extend_from_slice(strip.as_raw());
+    }
+    let height = u32::try_from(rows.len() / width.max(1) as usize).ok()?;
+    GrayImage::from_raw(width, height, rows)
+}
+
 /// Decode a picture in a PDF. Also returns why, if part of it is missing. Returns `None` if it is too
-/// small to hold any writing.
+/// small to hold any writing, unless it is a strip of something larger.
 fn pdf_picture(
     doc: &Document,
     stream: &lopdf::Stream,
+    is_strip: bool,
 ) -> Result<Option<(GrayImage, Option<String>)>, String> {
     let dict = &stream.dict;
     let side = |name, short| {
@@ -548,7 +675,7 @@ fn pdf_picture(
             .ok_or("a picture in the PDF does not give its size")
     };
     let (width, height) = (side(b"Width", b"W")?, side(b"Height", b"H")?);
-    if width.max(height) < MIN_WIDTH || width.min(height) < MIN_HEIGHT {
+    if !is_strip && (width.max(height) < MIN_WIDTH || width.min(height) < MIN_HEIGHT) {
         return Ok(None);
     }
     let pixels = u64::from(width) * u64::from(height);
@@ -810,4 +937,28 @@ fn indexed_shades(doc: &Document, space: &Object) -> Result<Option<Vec<u8>>, Str
             })
             .collect(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_waits_for_its_turn_and_gives_up_when_its_time_is_up() {
+        let turns = Arc::new(Turns::new(1));
+        let first = turns.wait().unwrap();
+
+        DEADLINE.set(Some(Instant::now() + Duration::from_millis(30)));
+        assert!(turns.wait().is_none());
+        DEADLINE.set(None);
+
+        let waiting = std::thread::spawn({
+            let turns = turns.clone();
+            move || turns.wait().is_some()
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        drop(first);
+        assert!(waiting.join().unwrap());
+        assert_eq!(*turns.free.lock().unwrap(), 1);
+    }
 }

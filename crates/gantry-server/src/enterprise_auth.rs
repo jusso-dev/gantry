@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use gantry_markings::ClassificationEngine;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -559,41 +560,16 @@ pub fn build_oidc_authorize_url(
     ))
 }
 
-fn clearance_rank(clearance: &str) -> u16 {
-    let base = clearance
-        .split("//")
-        .next()
-        .unwrap_or(clearance)
-        .trim()
-        .to_ascii_uppercase();
-    match base.as_str() {
-        "OFFICIAL" | "O" | "UNOFFICIAL" | "UNCLASSIFIED" | "UNRESTRICTED" | "U" | "TLP:CLEAR"
-        | "TLP:WHITE" | "TLP:C" | "TLP:W" => 100,
-        "OFFICIAL: SENSITIVE"
-        | "OFFICIAL:SENSITIVE"
-        | "OS"
-        | "O:S"
-        | "SENSITIVE"
-        | "TLP:GREEN"
-        | "TLP:G" => 110,
-        "PROTECTED" | "P" | "PROT" | "CONFIDENTIAL" | "TLP:AMBER" | "TLP:A" => 120,
-        "TLP:AMBER+STRICT" | "TLP:AMBER_STRICT" | "TLP:A+S" => 125,
-        "SECRET" | "S" | "SEC" | "RESTRICTED" | "TLP:RED" | "TLP:R" => 130,
-        "TOP SECRET" | "TOP_SECRET" | "TOPSECRET" | "TS" => 140,
-        _ => 0,
-    }
-}
-
 /// Map external OIDC/SSO group claims into deduplicated Gantry roles and the
-/// highest matching security clearance (falling back to `default_clearance`).
+/// highest matching security clearance. Somebody without one gets the lowest marking.
 pub fn map_external_groups(
     groups: &[String],
     role_mappings: &BTreeMap<String, Vec<String>>,
     clearance_mappings: &BTreeMap<String, String>,
-    default_clearance: &str,
+    markings: &ClassificationEngine,
 ) -> (Vec<String>, String) {
     let mut roles = BTreeSet::new();
-    let mut best_clearance: Option<(u16, String)> = None;
+    let mut best_clearance: Option<(i32, String)> = None;
 
     for raw_group in groups {
         let group = raw_group.trim();
@@ -615,10 +591,15 @@ pub fn map_external_groups(
         for (mapped_group, mapped_clearance) in clearance_mappings {
             if mapped_group.trim().eq_ignore_ascii_case(group) {
                 let candidate = mapped_clearance.trim();
-                if candidate.is_empty() {
+                // Saving a provider checks these, but the markings can have changed since.
+                let Ok(rank) = markings.parts(candidate).map(|parts| parts.level) else {
+                    tracing::warn!(
+                        group,
+                        clearance = candidate,
+                        "unknown marking in clearance_mappings"
+                    );
                     continue;
-                }
-                let rank = clearance_rank(candidate);
+                };
                 if best_clearance
                     .as_ref()
                     .is_none_or(|(best_rank, _)| rank > *best_rank)
@@ -629,7 +610,7 @@ pub fn map_external_groups(
         }
     }
 
-    let clearance = best_clearance.map_or_else(|| default_clearance.to_string(), |(_, c)| c);
+    let clearance = best_clearance.map_or_else(|| markings.unrestricted().to_string(), |(_, c)| c);
     (roles.into_iter().collect(), clearance)
 }
 
@@ -766,6 +747,8 @@ pub struct VerifiedOidcIdentity {
     pub email: String,
     pub groups: Vec<String>,
     pub issuer: String,
+    /// The provider says that a second factor was used (RFC 8176).
+    pub second_factor: bool,
 }
 
 /// Validate an OIDC URL, optionally allowing loopback `http://127.0.0.1` / `http://localhost`
@@ -1403,6 +1386,9 @@ pub fn verify_oidc_id_token(
         email,
         groups: group_set.into_iter().collect(),
         issuer: token_iss.to_string(),
+        second_factor: extract_string_list_claim(&claims, "amr")
+            .iter()
+            .any(|method| method == "mfa"),
     })
 }
 
@@ -1741,16 +1727,19 @@ mod tests {
         let mut clearance_map = BTreeMap::new();
         clearance_map.insert("soc-analysts".to_string(), "PROTECTED".to_string());
         clearance_map.insert("soc-secret".to_string(), "SECRET//AUSTEO".to_string());
+        clearance_map.insert("soc-other".to_string(), "SECERT".to_string());
+        let markings = ClassificationEngine::new(gantry_markings::au_pspf_ism_config()).unwrap();
 
         let (roles, clearance) = map_external_groups(
             &[
                 "SOC-Analysts".to_string(),
                 "soc-admins".to_string(),
                 "soc-secret".to_string(),
+                "soc-other".to_string(),
             ],
             &role_map,
             &clearance_map,
-            "OFFICIAL",
+            &markings,
         );
         assert_eq!(
             roles,
@@ -1759,10 +1748,10 @@ mod tests {
         assert_eq!(clearance, "SECRET//AUSTEO");
 
         let (empty_roles, fallback) = map_external_groups(
-            &["unrelated-group".to_string()],
+            &["unrelated-group".to_string(), "soc-other".to_string()],
             &role_map,
             &clearance_map,
-            "OFFICIAL",
+            &markings,
         );
         assert!(empty_roles.is_empty());
         assert_eq!(fallback, "OFFICIAL");

@@ -9,6 +9,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`GANTRY_TRUSTED_PROXIES`, for running behind a load balancer or reverse proxy.** Without it, everybody behind the proxy shares one limit on sign-in attempts, so one person guessing passwords could lock out the rest.
+- Sign-ins are recorded in the audit log with the address they came from.
+- **Auditors can read, verify, and export the audit log, and get the monthly transfer report.** They need the highest clearance as well as the `auditor` role, because entries can name files of any classification. Before, only administrators could.
+- **People who use single sign-on can review transfers when `GANTRY_REQUIRE_MFA` is on.** They could not before, because it asked for a Gantry code that they cannot set up. Their identity provider's second factor now counts, if its token says so or an administrator ticks **This provider always asks for a second factor**. Entra ID needs the tick.
+- **A password that somebody else knows has to be replaced at the first sign-in.** That is so for the administrator password that Gantry generates and for accounts created in the console unless **Ask for a new password at first sign-in** is cleared (ISM-1595). API requests can ask for it with `must_change_password`. A `GANTRY_ADMIN_PASSWORD` that you chose still works for scripts.
+- **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
+
+### Security
+- **A web page could run script after it was cleaned** if the browser read it in the Japanese character set ISO-2022-JP, where an escape character changes what the characters after it mean. Control characters are now removed from pages, SVG pictures, and HTML email. ICAP refuses pages whose header declares a character set that Gantry does not read, and corrects the header when it converts one.
+- **Markdown files could keep HTML that runs script,** such as links split over two lines, buttons with a script address, and SVG animations. That matters in programs that show HTML in Markdown as it is. Every tag is now read the way a browser reads it, and tags that could run something are shown as text.
+- Text that turns into a web page or an email once its control characters are removed, such as `<scr` and `ipt>` with a zero byte between them, is now cleaned as one.
+- **An encrypted message in the body of an email was let through without being read.** Encrypted files were held already. PGP, age, S/MIME, OpenSSL, and Ansible Vault text is now held wherever it is in an email or a text file, and DLP reports it.
+- **Small files could keep the server busy for minutes or hours.** Three shapes did: a PDF with many streams that never end, a file that repeats the first line of a private key, and JSON with many long numbers, such as an ordinary map file. The time now grows in step with the size.
+- **Words that are broken up with hidden letters are found,** in web pages, email, RTF, and Word files, by the marking checks and by DLP. This is a common way to get past mail filters.
+- Markings are also found when their letters are spaced out (`S E C R E T`), when text is turned around with a direction mark, and in fields and list numbers of OpenDocument files.
+- Words in a PDF are found when their letters are not drawn in the order in which they are read.
+- **Office and OpenDocument files in other character sets are refused.** Their standards only allow UTF-8 and UTF-16. A part in EBCDIC, for example, was not read, and rebuilding left its links and fields in.
+- **Markings are found in more places in Word files:** in a document body that is stored under the name of a settings part, in bullets, in fields bound to custom data, and in letters given by their number in a font.
+- **One byte in front of a Word, OpenDocument, ZIP, or PDF file hid its marking.** The marking was not looked for, and rebuilding dropped the byte and released a file that opens normally. In a PDF, a blank line was enough. All steps now look behind whatever comes first, and what rebuilding produces is inspected as well before it is released.
+- **Outlook's `winmail.dat` files are held,** because what is attached to them cannot be inspected. So are encrypted and compressed S/MIME messages, Access databases, RPM, ARJ, LZ4, Snappy, Git, and Parquet files, and UDF and Mac disk images.
+- **A Microsoft Purview label could be turned off by a second file.** In an archive, the last copy of a label counted, so a labelled document was not held if another document had the same label switched off or under another name. Now every copy counts.
+- **Purview labels on email and web pages are read,** not only those on Office files and PDFs. Labelled mail follows the policy's label mapping, and mail with a label that has no mapping is held.
+- **`SEC=TOP-SECRET` was read as SECRET.** That is how the government's email marking standard writes it, and lower case was not read at all. Mail so marked was let through to a SECRET system. The standard's other fields are now read too: `NATIONAL-CABINET`, `REL`, codeword, foreign government, and exclusive-for caveats, and the privacy, legal, and secrecy markers. Mail with a codeword, foreign government, or exclusive-for caveat is always held.
+- Markings are found when they are written with hyphens, underscores, or no space, such as `TLP-RED` in a file name, and `//REL FVEY` counts as a releasability caveat.
+- **`GANTRY_REQUIRE_MFA` now checks that a second factor was used to sign in,** not only that the person has one set up. Single sign-on never asked for it.
+- **A file that was rejected in review could be shared externally** if more than 500 newer transfers existed, because only those were checked. A file whose approval was older than that could not be shared, although it should have been. The check now looks up every transfer of the file.
+- **The list of quarantined transfers showed items to people who are not cleared for the marking found inside the file.** Opening one was already refused.
+- **Losing a group at the identity provider now revokes what was set up with it.** API keys, share links, workflows, and other sessions went on working, although they end when an administrator takes the same access away in Gantry.
+- A single sign-on that was already under way could enable an account that an administrator was disabling, and two people whose names come out the same could get one account by signing in for the first time together.
+- Sign-in attempts from IPv6 are counted by network. One connection has enough addresses to use a new one each time.
+- **A submitter's callback address was sent the file name, markings, and hold reasons.** It now gets only the transfer's ID, status, and direction, as documented. `GANTRY_NOTIFY_WEBHOOK_URL` still gets the rest.
+- **The structured data guard let through data that its rules were meant to stop.** Files that it wrongly passed before may now be refused:
+  - JSON Schema keywords that it did not know, and lists of types, were ignored, so nothing was checked. Many more are now supported, and nothing passes a schema with one that is not.
+  - JSON could give a key twice, so that a program could read a value that was not checked.
+  - XML could be cut short or have several root elements, and the limit on text did not cover CDATA, attributes, or text split up by comments.
+  - CSV could hide a row behind a carriage return, and a formula behind a space, a minus sign, or in a header.
+- **Content submitted through the MCP server always got the lowest marking,** so everybody could see it and outside services could be asked about it. `submit_content` now takes a `classification`, and otherwise uses the account's default.
+- **A Defender for Endpoint sink added through the API without `min_score` could block files that nothing was found in.** The default is now 500, as in the console. Sinks added that way keep a minimum of 0 until they are added again.
+- **ICAP: when a check took too long, the connection just closed.** The proxy now gets an error, so that it does not take it for a passing fault. After a method that is not supported, the connection closes, so that the rest of that request is not read as another one. A request without the header that says where its body starts is refused, instead of let through.
+- The console's content security policy no longer allows scripts inside the page.
+- Addresses of webhooks that could not be reached are no longer written to the log, because they often contain a secret.
+- **Deleting a submission, which also deletes its alerts, left nothing in the audit log.** Neither did changing an alert, for example to say that it is not malicious. Both are recorded now, with the score and the hashes of what was deleted.
+- **The patterns of custom DLP rules were shown to every user.** They can be as secret as the words in a transfer policy, which were hidden already. Only administrators see them now, and the addresses of threat intelligence platforms.
+- Somebody with many addresses could stop everybody from signing in by filling the list of recent sign-in attempts.
+- No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.
+- **Connectors only send credentials where they belong.** SharePoint could be set up to send its client secret to any address, and without encryption. The secret now goes only to Microsoft's sign-in hosts, and SharePoint and Azure Blob need `https://`.
+- **Names that lead to a cloud metadata service are refused for connectors and single sign-on,** each time Gantry connects. Before, only the address as typed was checked for single sign-on, and nothing was for connectors. OpenCTI and MISP connections now also refuse IPv6 addresses with a metadata address inside.
+- **The email gateway checked mail with the `default` DLP policy when its profile named `strict` or `redact`,** unless somebody had edited that policy before. Personal information, which only those two look for, was let through. A policy that does not exist was replaced by the default one too, and now mail waits until that is put right.
+- **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
+
+### Fixed
+- **Text from Windows programs is no longer refused.** Text, CSV, HTML, XML, JSON, calendar, and contact files in UTF-16 or Windows-1252 are converted to UTF-8. Excel and browsers now show the accents in them correctly. Other character sets are still refused, because a wrong guess would change the text.
+- **ICAP: answers from web services in JSON were blocked** unless their address ended in `.json`. They are now rebuilt like other JSON. So are GeoJSON, JSON-LD, HAR, and web manifest files.
+- A file password that was too long, or had an accented letter in the `X-File-Password` header, was ignored without a word, and the file was reported as locked. Accents now work, and a password over 256 bytes is refused with a message.
+- Email whose `Content-Type` has parameter names that are not allowed is held. Rebuilding such a message could change what the header meant.
+- **Lines of a Markdown file that mentioned `<script>` or `<iframe>` were deleted,** as in a guide or a table. They now stay, with the tag shown as text.
+- **Delivery failure notices, read receipts, and signed PGP mail are no longer refused,** and nor are plain text files named `.yaml`, `.yml`, `.toml`, `.conf`, `.cfg`, `.srt`, `.vtt`, `.rst`, `.patch`, `.diff`, `.properties`, `.lst`, or `.asc`, or without an extension, such as `README`. Text files that Windows acts on, such as `.ini`, `.reg`, and `.url`, still are.
+- **Ordinary Office files are no longer called malicious.** Any link to a web page or an email address scored 500, which holds a file. So did the word "VBA" in the text, and the letters `vba` by chance in the data of a large picture. The check now looks for macros where macros are kept, for DDE field codes, and for links that load something, start a program, or lead to a network share.
+- **One large photograph out of eight was called malicious,** because four bytes in it looked like a hidden program. A program now has to have both its headers.
+- Office files no longer score 150 for the names of their own XML formats.
+- **Routine clean-up no longer scores.** Removing the metadata of a photograph, a comment, or LibreOffice's toolbar settings made the file "suspicious". So did being an OpenDocument file or a TIFF, and having a version number that looks like an address. In a sample of 709 harmless files, 12 were called malicious and 304 suspicious or worse. Now it is 5 and 189, and those 5 are scripts and web pages with scripts.
+- An archive with more than 1,024 files is held as not fully scanned, instead of being called malicious.
+- So is one with a file over 25 MB in it, which was called a decompression bomb. The other files in it are now scanned.
+- **Photographs from current phones can be transferred.** Anything over 13 megapixels was refused. The limit is now 52, and pictures that are over it are no longer called corrupt.
+- **Spreadsheets with more than about 10,000 rows can be transferred.** They were refused as ZIP bombs. CSV, JSON, and XML files had the same limit of 100,000 cells, values, or elements, which is now 2 million.
+- DLP no longer takes the decimals of a number for a card number, or a hexadecimal number for a bank account in a country that does not exist.
+- Large files are checked for markings about twice as fast.
+- **A misspelt clearance in a single sign-on provider's group mappings is refused when it is saved.** People in that group used to get the lowest clearance with no explanation. The audit log now has the mappings, because they decide who is an administrator.
+- The audit log records when an external scanning service registers for the first time or changes version.
+- **Emails about transfers use the government's spelling of markings.** Gantry wrote `SEC=OFFICIAL: Sensitive` with a space, which mail systems set up as Microsoft suggests take to be OFFICIAL. The messages also have the date, ID, and encoding headers that they lacked, and file names with accents arrive intact.
+- **The console offers the deployment's own markings everywhere.** Submitting a file, creating a user, and looking up an indicator only offered TLP markings, so with the Australian preset the real names were not shown and `TOP SECRET` could not be chosen.
+- **Looking up an indicator with a restricted marking checks the local badlist.** The page said so, but the lookup was refused before that, so a known bad file was not reported. Nothing is sent to outside services, as before.
+- **The monthly transfer report left out approvals of transfers submitted in an earlier month,** so they were in no report once that month's had been made. A transfer is now in the report of each month in which it was submitted or reviewed. The CSV also says who approved and who rejected, and the highest marking found.
+- **An audit log export left out the newest entries without saying so** once there were more than its limit (10,000 unless asked for more). It now says that it was cut short, in the signed part too when it is JSON, and how to get the rest.
+- **Connectors stopped for good after 32 files that could not be taken,** such as empty marker files in a watched folder, or objects that are too large or not readable on a server. They now wait behind the others.
+- **Files sent over a one-way link could be lost without the sender knowing.** The receiver refused names such as `report..final.txt` and files just under 32 MB, and used up the number of a bundle even if it then failed to store the file. The limit is now 31 MB, checked before sending.
+- Sending and receiving over one-way channels of the same name on one server shared a count, so bundles were refused as repeats.
+- A bundle whose marking the receiving side does not know was stored where nobody could see it. It is now refused with the reason, and can be ingested again.
+- **Pictures in older Office files (`.doc`, `.xls`, `.ppt`), in RTF, and attached to Outlook messages were not read for markings and sensitive data,** and nothing said so. They now are, if reading pictures is on. More of these files will be held.
+- **Markings and sensitive data were missed in several places that a reader sees.** More files will be held:
+  - Word watermarks, descriptions of pictures, and text that is typed small but shown in capitals.
+  - Excel page headers with formatting codes, names of sheets and table columns, prompts, pivot tables, and text around numbers.
+  - PDF notes, form fields, bookmarks, layers, and page numbers, and files attached to a PDF, which were not opened.
+  - Pictures and files written into a web page as `data:` addresses, web pages saved as `.mht`, long lines in calendar files, sections of a presentation, and comments of a ZIP file.
+- **Archives and other containers that Gantry cannot open passed the marking and DLP checks without a word,** except RAR and CAB. Disk images, OneNote and Outlook data files, encrypted files, and more than a dozen older kinds of archive are now held, with the reason. Text files that consist of Base64 or `uuencode` are decoded first, and text in programs is read.
+- **Text in EMF and WMF drawings was not read,** such as the labels of a chart or diagram pasted from Visio or Excel, in new and old Office files, RTF, and files of their own. It now is, whether or not reading pictures is on.
+- **A scanned page that a PDF stores as thin strips was not read,** because the cuts go through the letters, and nothing said so. The strips are now put together first.
+- A password-protected ZIP with a file named like `report..final.txt` could not be opened. When a ZIP is held although the password was right, the reason now says why, such as contents over 64 MB or a second password.
+- A connector whose sweep crashed did not run again until a restart.
+- **A one-time upload link was used up even if the upload failed,** or if the sender's connection ended during a long scan, and then the file was lost. The file is now taken in either way, and a failed upload can be tried again.
+- The list of external shares showed only the newest 100, so an older link that still worked could not be found or revoked in the console. Working links now come first, and the rest can be loaded. For an auditor without the highest clearance, the total counted shares that they may not see.
+- People could not see their own transfers, and reviewers missed older ones still waiting, if there were 100 newer ones. The console now shows everything waiting, and can load older transfers.
+- **Copies of rejected and expired quarantined files could stay on disk, and their share links stay valid,** if more than 500 newer items had been rejected or had expired. Every item is now cleaned up, including those missed before.
+- **Email gateway: one recipient that the mail server refused stopped the message for all of them.** Each recipient is now checked with the mail server as the sender names them, so the sender hears about that one and the rest get the message.
+- Email gateway: a message could be delivered several times if the mail server took more than 15 seconds to accept it. Gantry now waits up to 7 minutes, and no longer waits without limit for a server that stops reading.
+
 ## [0.1.0] - 2026-12-24
 
 The first published version. The upgrade notes are for people who built Gantry from source before this.

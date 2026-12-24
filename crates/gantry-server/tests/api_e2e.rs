@@ -198,6 +198,14 @@ async fn auth_login_cookie_apikey_rbac_and_no_auth_flow() {
     assert_eq!(me["api_response"]["username"], "admin");
     assert_eq!(me["api_response"]["is_admin"], true);
     assert!(me["api_response"]["classification_definition"]["levels_map"].is_object());
+    let blocked: Vec<&str> = me["api_response"]["classification_definition"]["levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|level| level["outbound_blocked"] == true)
+        .map(|level| level["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(blocked, ["TLP:AMBER+STRICT", "TLP:RED"]);
 
     // 4. Create API key and authenticate via BOTH X-User/X-Apikey and Authorization: Bearer
     let (status, _, key_resp) = h
@@ -1061,6 +1069,25 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(reg["api_response"]["is_external"], true);
+    let mut manifest = reg["api_response"].clone();
+    for (version, recorded) in [("1.0.0", 1), ("1.1.0", 2), ("1.1.0", 2)] {
+        manifest["version"] = json!(version);
+        let (st, _, body) = h
+            .json_req(
+                Method::PUT,
+                "/api/v1/service/register",
+                None,
+                Some(manifest.clone()),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (_, entries) = h
+            .state
+            .db()
+            .list_audit_logs(10, 0, Some("service.register"))
+            .unwrap();
+        assert_eq!(entries, recorded, "version {version}");
+    }
 
     let blob = b"worker-extracted-artifact";
     let blob_sha = hex::encode(Sha256::digest(blob));
@@ -1142,6 +1169,31 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
     let mcp_sub_json: Value = serde_json::from_str(mcp_sub_text).unwrap();
     assert_eq!(mcp_sub_json["state"], "completed");
     assert!(mcp_sub_json["max_score"].as_i64().unwrap() >= 1000);
+    // The account's default marking, as for an upload.
+    assert_eq!(mcp_sub_json["params"]["classification"], "TLP:RED");
+
+    for (marking, expected) in [("tlp:amber", Some("TLP:AMBER")), ("NONSENSE", None)] {
+        let (_, _, reply) = h
+            .json_req(
+                Method::POST,
+                "/api/v4/mcp",
+                None,
+                Some(json!({
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {
+                        "name": "submit_content",
+                        "arguments": { "content": "Marked", "classification": marking },
+                    },
+                })),
+            )
+            .await;
+        assert_eq!(reply["result"]["isError"], expected.is_none(), "{reply}");
+        if let Some(expected) = expected {
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            let submission: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(submission["params"]["classification"], expected);
+        }
+    }
 
     let (st, _, mcp_svcs) = h
         .json_req(
@@ -4007,6 +4059,25 @@ async fn gatekeeper_dlp_sbom_feeds_and_intel_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ioc_tlp_red["api_response"]["verdict"], "blocked_tlp");
 
+    // The local badlist is still checked, because that sends nothing anywhere.
+    let (st, _, known_and_restricted) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/intel/ioc",
+            Some(&admin_cookie),
+            Some(json!({
+                "ioc_type": "hash",
+                "value": bad_hash,
+                "classification": "TLP:RED",
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        known_and_restricted["api_response"]["provider"],
+        "local_badlist"
+    );
+
     // 6. New MCP tools (`list_gatekeeper_profiles`)
     let (st, _, mcp_gk) = h
         .json_req(
@@ -4373,7 +4444,7 @@ async fn government_tender_pillars_cross_domain_sod_mfa_shares_idempotency_and_c
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // Login with single-use recovery code succeeds
-    let (st, _, _) = h
+    let (st, signed_in, _) = h
         .json_req(
             Method::POST,
             "/api/v4/auth/login",
@@ -4386,6 +4457,12 @@ async fn government_tender_pillars_cross_domain_sod_mfa_shares_idempotency_and_c
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+    let cookie = signed_in["set-cookie"].to_str().unwrap();
+    let (_, _, status) = h
+        .json_req(Method::GET, "/api/v4/auth/mfa/status", Some(cookie), None)
+        .await;
+    assert_eq!(status["api_response"]["signed_in_with_mfa"], true);
+    assert_eq!(status["api_response"]["single_sign_on"], false);
 
     // Reusing the same recovery code must fail (single-use burn!)
     let (st, _, _) = h
@@ -4936,6 +5013,24 @@ async fn e2e_mde_status_and_mde_indicators_sink_crud_and_metrics() {
         .as_str()
         .unwrap()
         .contains("au.api.security.microsoft.com"));
+
+    // Without `min_score` it must not block files that nothing was found in.
+    let (st, _, reply) = h
+        .json_req(
+            Method::POST,
+            "/api/v4/system/sinks",
+            Some(&admin_cookie),
+            Some(json!({
+                "id": "mde-default", "name": "MDE", "kind": "mde_indicators",
+                "tenant_id": "00000000-0000-0000-0000-000000000001",
+                "client_id": "gantry-mde-client", "enabled": false,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{reply}");
+    let sinks = h.state.engine.sinks().list_sinks();
+    let sink = sinks.iter().find(|sink| sink.id == "mde-default").unwrap();
+    assert_eq!(sink.kind.min_score(), 500);
 
     // 3. MDE status and Prometheus /metrics reflect active MDE indicator sink
     let (st, _, mde_after) = h

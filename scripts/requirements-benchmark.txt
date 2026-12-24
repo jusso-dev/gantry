@@ -5,6 +5,9 @@
 # (memory exhaustion via retained decoded streams). The fix (py-pdf/pypdf@2550097, PR #4676) is not yet
 # in a release. Pinned exactly so the version is known; benchmark-suite.py parses untrusted PDFs with
 # pypdf only in a memory/time-limited child process. TODO: bump to the first release containing 2550097.
+#
+# pillow: every release up to 13.0.0 is affected by GHSA-rr9w-vmjp-9cg9, a crash in ImageMath, and there
+# is no fixed one yet. The scripts here do not use ImageMath.
 pypdf==7.4.2
 openpyxl==3.1.5
 pillow==13.0.0

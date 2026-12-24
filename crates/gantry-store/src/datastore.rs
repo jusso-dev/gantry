@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use argon2::password_hash::phc::PasswordHash;
@@ -32,6 +32,23 @@ use crate::query::{
     compile_ast, compile_sort, parse_query, FieldDef, FieldType, QueryAst, SqlValue, TableSchema,
 };
 
+/// Where a page of quarantined transfers ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantinePosition {
+    created_at: String,
+    id: String,
+}
+
+/// What became of a first sign-in through an identity provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SsoAccount {
+    Created,
+    /// The same person signed in at the same moment, or before.
+    AlreadyLinked(String),
+    /// Somebody else has, or had, the name.
+    NameTaken,
+}
+
 /// Authenticated browser/API session record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -39,6 +56,11 @@ pub struct Session {
     pub username: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// Whether a second factor was used to sign in, here or at the identity provider.
+    pub second_factor: bool,
+    /// The password was chosen by somebody else, and must be changed before anything else is done.
+    /// Set when a session is read.
+    pub password_change_due: bool,
 }
 
 /// Parent-child file relationship edge within a submission.
@@ -1077,7 +1099,15 @@ pub struct SiemDlqEntry {
 pub struct Datastore {
     pool: Pool<SqliteConnectionManager>,
     cipher: Option<AtRestCipher>,
+    audit_listener: RwLock<Option<AuditListener>>,
 }
+
+type AuditListener = Box<dyn Fn(&AuditLogEntry) + Send + Sync>;
+
+/// People who use single sign-on have no password of their own to change.
+const PASSWORD_CHANGE_DUE: &str =
+    "(EXISTS (SELECT 1 FROM password_changes_due due WHERE due.username = account.username)
+      AND NOT EXISTS (SELECT 1 FROM oidc_identities sso WHERE sso.username = account.username))";
 
 impl Datastore {
     /// Open (or create) a file-backed SQLite database in WAL mode with `busy_timeout = 5000ms`
@@ -1121,7 +1151,11 @@ impl Datastore {
             .connection_timeout(Duration::from_secs(10))
             .build(manager)?;
         restrict_sqlite_files_0600(path);
-        let store = Self { pool, cipher };
+        let store = Self {
+            pool,
+            cipher,
+            audit_listener: RwLock::default(),
+        };
         store.run_migrations()?;
         restrict_sqlite_files_0600(path);
         Ok(store)
@@ -1170,7 +1204,11 @@ impl Datastore {
             .max_size(1)
             .connection_timeout(Duration::from_secs(10))
             .build(manager)?;
-        let store = Self { pool, cipher: None };
+        let store = Self {
+            pool,
+            cipher: None,
+            audit_listener: RwLock::default(),
+        };
         store.run_migrations()?;
         Ok(store)
     }
@@ -1197,7 +1235,11 @@ impl Datastore {
             .max_size(4)
             .connection_timeout(std::time::Duration::from_secs(10))
             .build(manager)?;
-        Ok(Self { pool, cipher: None })
+        Ok(Self {
+            pool,
+            cipher: None,
+            audit_listener: RwLock::default(),
+        })
     }
 
     fn conn(&self) -> StoreResult<PooledConnection<SqliteConnectionManager>> {
@@ -1212,7 +1254,10 @@ impl Datastore {
         migrate_access_lvl_columns(&mut conn)?;
         migrate_oidc_states_columns(&mut conn)?;
         migrate_sessions_last_active(&mut conn)?;
+        migrate_sessions_second_factor(&mut conn)?;
+        migrate_quarantine_cleaned_up(&conn)?;
         migrate_audit_log_hash_chain(&mut conn)?;
+        migrate_diode_channel_directions(&mut conn)?;
         // Invalidate any legacy unhashed session tokens that are not 64-char SHA-256 hex digests.
         conn.execute("DELETE FROM sessions WHERE length(token) != 64", [])?;
         backfill_api_keys_table(&mut conn)?;
@@ -3380,6 +3425,68 @@ impl Datastore {
     fn write_user(&self, user: &User, upsert: bool) -> StoreResult<()> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::write_user_in_tx(&tx, user, upsert)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Create an account for somebody signing in through an identity provider for the first time,
+    /// and tie it to their identity there.
+    ///
+    /// The checks and the writes are one step. Otherwise two people whose names come out the same
+    /// could sign in together and share an account.
+    pub fn create_sso_user(
+        &self,
+        user: &User,
+        provider_id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> StoreResult<SsoAccount> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let linked: Option<String> = tx
+            .query_row(
+                "SELECT username FROM oidc_identities
+                 WHERE provider_id = ?1 AND issuer = ?2 AND subject = ?3",
+                params![provider_id, issuer, subject],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(username) = linked {
+            return Ok(SsoAccount::AlreadyLinked(username));
+        }
+        // Ownership checks ignore case, so `alice` must not be created beside a local `Alice`. A
+        // deleted name stays retired.
+        let taken: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE LOWER(username) = LOWER(?1))
+                 OR EXISTS(SELECT 1 FROM deleted_usernames WHERE LOWER(username) = LOWER(?1))",
+            params![user.username],
+            |r| r.get(0),
+        )?;
+        if taken != 0 {
+            return Ok(SsoAccount::NameTaken);
+        }
+        Self::write_user_in_tx(&tx, user, false)?;
+        tx.execute(
+            "INSERT INTO oidc_identities (provider_id, issuer, subject, username, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                provider_id,
+                issuer,
+                subject,
+                user.username,
+                fmt_dt(Utc::now())
+            ],
+        )?;
+        tx.commit()?;
+        Ok(SsoAccount::Created)
+    }
+
+    fn write_user_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        user: &User,
+        upsert: bool,
+    ) -> StoreResult<()> {
         if !upsert {
             let exists: i64 = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
@@ -3453,8 +3560,6 @@ impl Datastore {
                 ],
             )?;
         }
-
-        tx.commit()?;
         Ok(())
     }
 
@@ -3511,6 +3616,10 @@ impl Datastore {
         )?;
         tx.execute(
             "DELETE FROM user_mfa WHERE username = ?1",
+            params![username],
+        )?;
+        tx.execute(
+            "DELETE FROM password_changes_due WHERE username = ?1",
             params![username],
         )?;
         let transfer_prefix = format!("transfer:{username}:");
@@ -4052,6 +4161,16 @@ impl Datastore {
     // ------------------------------------------------------------------------
 
     pub fn create_session(&self, username: &str, ttl_secs: i64) -> StoreResult<Session> {
+        self.create_session_with(username, ttl_secs, false)
+    }
+
+    /// Like [`Self::create_session`], recording whether a second factor was used.
+    pub fn create_session_with(
+        &self,
+        username: &str,
+        ttl_secs: i64,
+        second_factor: bool,
+    ) -> StoreResult<Session> {
         let raw_now = Utc::now();
         let now = DateTime::from_timestamp_micros(raw_now.timestamp_micros()).unwrap_or(raw_now);
         let session = Session {
@@ -4059,27 +4178,53 @@ impl Datastore {
             username: username.to_string(),
             created_at: now,
             expires_at: now + ChronoDuration::seconds(ttl_secs.max(1)),
+            second_factor,
+            password_change_due: self.is_password_change_due(username)?,
         };
         self.put_session(&session)?;
         Ok(session)
+    }
+
+    /// Set or clear that `username` must choose a new password at the next sign-in, and before doing
+    /// anything else in the sessions that are open.
+    pub fn set_password_change_due(&self, username: &str, is_due: bool) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let change = if is_due {
+            "INSERT OR IGNORE INTO password_changes_due (username) VALUES (?1)"
+        } else {
+            "DELETE FROM password_changes_due WHERE username = ?1"
+        };
+        conn.execute(change, params![username])?;
+        Ok(())
+    }
+
+    pub fn is_password_change_due(&self, username: &str) -> StoreResult<bool> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(
+            &format!("SELECT {PASSWORD_CHANGE_DUE} FROM (SELECT ?1 AS username) account"),
+            params![username],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn put_session(&self, session: &Session) -> StoreResult<()> {
         let conn = self.conn()?;
         let token_hash = hash_api_key(&session.token);
         conn.execute(
-            "INSERT INTO sessions (token, username, created_at, expires_at, last_active_at)
-             VALUES (?1, ?2, ?3, ?4, ?3)
+            "INSERT INTO sessions (token, username, created_at, expires_at, last_active_at, second_factor)
+             VALUES (?1, ?2, ?3, ?4, ?3, ?5)
              ON CONFLICT(token) DO UPDATE SET
                 username = excluded.username,
                 created_at = excluded.created_at,
                 expires_at = excluded.expires_at,
-                last_active_at = excluded.last_active_at",
+                last_active_at = excluded.last_active_at,
+                second_factor = excluded.second_factor",
             params![
                 token_hash,
                 session.username,
                 fmt_dt(session.created_at),
                 fmt_dt(session.expires_at),
+                session.second_factor,
             ],
         )?;
         Ok(())
@@ -4090,15 +4235,28 @@ impl Datastore {
     pub fn get_session(&self, token: &str) -> StoreResult<Option<Session>> {
         let conn = self.conn()?;
         let token_hash = hash_api_key(token);
-        let row: Option<(String, String, String, String)> = conn
+        let row: Option<(String, String, String, String, bool, bool)> = conn
             .query_row(
-                "SELECT token, username, created_at, expires_at
-                 FROM sessions WHERE token = ?1",
+                &format!(
+                    "SELECT token, username, created_at, expires_at, second_factor, {PASSWORD_CHANGE_DUE}
+                     FROM sessions account WHERE token = ?1"
+                ),
                 params![&token_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((stored_tok, username, created_s, expires_s)) = row else {
+        let Some((stored_tok, username, created_s, expires_s, second_factor, password_change_due)) =
+            row
+        else {
             return Ok(None);
         };
         let created_at = parse_dt(&created_s)?;
@@ -4115,6 +4273,8 @@ impl Datastore {
             username,
             created_at,
             expires_at,
+            second_factor,
+            password_change_due,
         }))
     }
 
@@ -4617,28 +4777,7 @@ impl Datastore {
     // ------------------------------------------------------------------------
 
     pub fn put_quarantine_item(&self, item: &TransferQuarantineItem) -> StoreResult<()> {
-        let conn = self.conn()?;
-        let data = serde_json::to_string(item)?;
-        conn.execute(
-            "INSERT INTO transfer_quarantine (id, status, submitter, classification, expires_at, created_at, updated_at, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET
-                status = excluded.status,
-                expires_at = excluded.expires_at,
-                updated_at = excluded.updated_at,
-                data = excluded.data",
-            params![
-                item.id,
-                item.status.as_str(),
-                item.submitter,
-                item.classification,
-                item.expires_at.map(fmt_dt),
-                fmt_dt(item.created_at),
-                fmt_dt(item.updated_at),
-                data,
-            ],
-        )?;
-        Ok(())
+        put_quarantine_item_on(&*self.conn()?, item)
     }
 
     pub fn get_quarantine_item(&self, id: &str) -> StoreResult<Option<TransferQuarantineItem>> {
@@ -4684,57 +4823,95 @@ impl Datastore {
         Ok(out)
     }
 
-    /// Return all transfer records whose `created_at` falls within the optional RFC 3339
-    /// inclusive range (`from_ts`..=`to_ts`) in chronological order, without the UI 500-row cap
-    /// (used by the ISM-1586 monthly verification report).
-    pub fn list_quarantine_items_between(
+    /// Every transfer of a file, before or after cleaning, newest first. Decisions about a file must
+    /// use this, because a list with a limit can leave out the transfer that matters.
+    pub fn quarantine_items_for_file(
         &self,
-        from_ts: Option<&str>,
-        to_ts: Option<&str>,
+        sha256: &str,
     ) -> StoreResult<Vec<TransferQuarantineItem>> {
         let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT data FROM transfer_quarantine
+             WHERE json_extract(data, '$.sha256') = ?1
+                OR json_extract(data, '$.clean_sha256') = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![sha256.trim().to_ascii_lowercase()], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.map(|data| Ok(serde_json::from_str(&data?)?)).collect()
+    }
+
+    /// One page of transfers, newest first, starting after `position`. Also returns the position of
+    /// the next page, or `None` at the end.
+    pub fn quarantine_page(
+        &self,
+        status: Option<&str>,
+        submitter: Option<&str>,
+        position: Option<&QuarantinePosition>,
+        limit: usize,
+    ) -> StoreResult<(Vec<TransferQuarantineItem>, Option<QuarantinePosition>)> {
+        let status = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all");
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT created_at, id, data FROM transfer_quarantine
+             WHERE (?1 IS NULL OR status = ?1)
+               AND (?2 IS NULL OR LOWER(submitter) = LOWER(?2))
+               AND (?3 IS NULL OR (created_at, id) < (?3, ?4))
+             ORDER BY created_at DESC, id DESC LIMIT ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                status,
+                submitter,
+                position.map(|p| &p.created_at),
+                position.map(|p| &p.id),
+                limit as i64
+            ],
+            |r| {
+                let position = QuarantinePosition {
+                    created_at: r.get(0)?,
+                    id: r.get(1)?,
+                };
+                Ok((position, r.get::<_, String>(2)?))
+            },
+        )?;
+        let mut items = Vec::new();
+        let mut last = None;
+        for row in rows {
+            let (position, data) = row?;
+            items.push(serde_json::from_str(&data)?);
+            last = Some(position);
+        }
+        let next = last.filter(|_| items.len() == limit);
+        Ok((items, next))
+    }
+
+    /// Transfers submitted or decided on from `from` to `to`, both included, oldest first. One that
+    /// was submitted in one month and approved in the next is in the reports of both.
+    pub fn quarantine_items_in_period(
+        &self,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+    ) -> StoreResult<Vec<TransferQuarantineItem>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT data FROM transfer_quarantine
+             WHERE (?1 IS NULL OR created_at >= ?1 OR updated_at >= ?1)
+               AND (?2 IS NULL OR created_at <= ?2)
+             ORDER BY created_at ASC",
+        )?;
+        let is_inside =
+            |at: DateTime<Utc>| from.is_none_or(|from| at >= from) && to.is_none_or(|to| at <= to);
         let mut out = Vec::new();
-        match (from_ts, to_ts) {
-            (Some(f), Some(t)) => {
-                let mut stmt = conn.prepare(
-                    "SELECT data FROM transfer_quarantine
-                     WHERE created_at >= ?1 AND created_at <= ?2
-                     ORDER BY created_at ASC",
-                )?;
-                let rows = stmt.query_map(params![f, t], |r| r.get::<_, String>(0))?;
-                for r in rows {
-                    out.push(serde_json::from_str(&r?)?);
-                }
-            }
-            (Some(f), None) => {
-                let mut stmt = conn.prepare(
-                    "SELECT data FROM transfer_quarantine
-                     WHERE created_at >= ?1
-                     ORDER BY created_at ASC",
-                )?;
-                let rows = stmt.query_map(params![f], |r| r.get::<_, String>(0))?;
-                for r in rows {
-                    out.push(serde_json::from_str(&r?)?);
-                }
-            }
-            (None, Some(t)) => {
-                let mut stmt = conn.prepare(
-                    "SELECT data FROM transfer_quarantine
-                     WHERE created_at <= ?1
-                     ORDER BY created_at ASC",
-                )?;
-                let rows = stmt.query_map(params![t], |r| r.get::<_, String>(0))?;
-                for r in rows {
-                    out.push(serde_json::from_str(&r?)?);
-                }
-            }
-            (None, None) => {
-                let mut stmt =
-                    conn.prepare("SELECT data FROM transfer_quarantine ORDER BY created_at ASC")?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                for r in rows {
-                    out.push(serde_json::from_str(&r?)?);
-                }
+        let bounds = params![from.map(fmt_dt), to.map(fmt_dt)];
+        for data in stmt.query_map(bounds, |r| r.get::<_, String>(0))? {
+            let item: TransferQuarantineItem = serde_json::from_str(&data?)?;
+            if is_inside(item.created_at) || item.approvals.iter().any(|a| is_inside(a.decided_at))
+            {
+                out.push(item);
             }
         }
         Ok(out)
@@ -4759,22 +4936,14 @@ impl Datastore {
         Ok(uname)
     }
 
-    /// Bind an external OIDC `(provider_id, issuer, subject)` identity to a Gantry username.
-    pub fn put_oidc_identity(
-        &self,
-        provider_id: &str,
-        issuer: &str,
-        subject: &str,
-        username: &str,
-    ) -> StoreResult<()> {
+    /// Whether this account belongs to somebody who uses single sign-on.
+    pub fn has_oidc_identity(&self, username: &str) -> StoreResult<bool> {
         let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO oidc_identities (provider_id, issuer, subject, username, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(provider_id, issuer, subject) DO NOTHING",
-            params![provider_id, issuer, subject, username, fmt_dt(Utc::now())],
-        )?;
-        Ok(())
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM oidc_identities WHERE username = ?1)",
+            params![username],
+            |r| r.get(0),
+        )?)
     }
 
     /// Atomically allocate the next monotonic outbound sequence number (`>= 1`) for a diode channel.
@@ -4785,17 +4954,19 @@ impl Datastore {
         tx.execute(
             "INSERT INTO diode_channels (channel_id, direction, last_sequence, duplicate_count, missing_json, seen_json, updated_at)
              VALUES (?1, 'send', 0, 0, '[]', '[]', ?2)
-             ON CONFLICT(channel_id) DO NOTHING",
+             ON CONFLICT(channel_id, direction) DO NOTHING",
             params![channel_id, now],
         )?;
         let cur: i64 = tx.query_row(
-            "SELECT last_sequence FROM diode_channels WHERE channel_id = ?1",
+            "SELECT last_sequence FROM diode_channels
+             WHERE channel_id = ?1 AND direction = 'send'",
             params![channel_id],
             |r| r.get(0),
         )?;
         let next = (cur.max(0) as u64).saturating_add(1);
         tx.execute(
-            "UPDATE diode_channels SET last_sequence = ?1, updated_at = ?2 WHERE channel_id = ?3",
+            "UPDATE diode_channels SET last_sequence = ?1, updated_at = ?2
+             WHERE channel_id = ?3 AND direction = 'send'",
             params![next as i64, now, channel_id],
         )?;
         tx.commit()?;
@@ -4815,11 +4986,12 @@ impl Datastore {
         tx.execute(
             "INSERT INTO diode_channels (channel_id, direction, last_sequence, duplicate_count, missing_json, seen_json, updated_at)
              VALUES (?1, 'receive', 0, 0, '[]', '[]', ?2)
-             ON CONFLICT(channel_id) DO NOTHING",
+             ON CONFLICT(channel_id, direction) DO NOTHING",
             params![channel_id, now],
         )?;
         let (last_seq, missing_json): (i64, String) = tx.query_row(
-            "SELECT last_sequence, missing_json FROM diode_channels WHERE channel_id = ?1",
+            "SELECT last_sequence, missing_json FROM diode_channels
+             WHERE channel_id = ?1 AND direction = 'receive'",
             params![channel_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -4828,7 +5000,8 @@ impl Datastore {
         if sequence_number > last_seq.max(0) as u64 && !missing.contains(&sequence_number) {
             missing.push(sequence_number);
             tx.execute(
-                "UPDATE diode_channels SET missing_json = ?1, updated_at = ?2 WHERE channel_id = ?3",
+                "UPDATE diode_channels SET missing_json = ?1, updated_at = ?2
+                 WHERE channel_id = ?3 AND direction = 'receive'",
                 params![serde_json::to_string(&missing)?, now, channel_id],
             )?;
         }
@@ -4837,11 +5010,13 @@ impl Datastore {
     }
 
     /// Atomically record an incoming high-side diode bundle sequence number, detecting duplicates
-    /// (replay rejection) and missing sequence gaps.
+    /// (replay rejection) and missing sequence gaps. `received` is stored in the same step, because
+    /// a bundle whose number is used but whose file is not listed would be lost.
     pub fn record_diode_receive_sequence(
         &self,
         channel_id: &str,
         sequence_number: u64,
+        received: Option<&TransferQuarantineItem>,
     ) -> StoreResult<DiodeSequenceCheck> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -4849,13 +5024,13 @@ impl Datastore {
         tx.execute(
             "INSERT INTO diode_channels (channel_id, direction, last_sequence, duplicate_count, missing_json, seen_json, updated_at)
              VALUES (?1, 'receive', 0, 0, '[]', '[]', ?2)
-             ON CONFLICT(channel_id) DO NOTHING",
+             ON CONFLICT(channel_id, direction) DO NOTHING",
             params![channel_id, now],
         )?;
         let (last_seq_i64, dup_count_i64, missing_json, seen_json): (i64, i64, String, String) = tx
             .query_row(
                 "SELECT last_sequence, duplicate_count, missing_json, seen_json
-                 FROM diode_channels WHERE channel_id = ?1",
+                 FROM diode_channels WHERE channel_id = ?1 AND direction = 'receive'",
                 params![channel_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
@@ -4869,7 +5044,8 @@ impl Datastore {
         {
             dup_count = dup_count.saturating_add(1);
             tx.execute(
-                "UPDATE diode_channels SET duplicate_count = ?1, updated_at = ?2 WHERE channel_id = ?3",
+                "UPDATE diode_channels SET duplicate_count = ?1, updated_at = ?2
+                 WHERE channel_id = ?3 AND direction = 'receive'",
                 params![dup_count as i64, now, channel_id],
             )?;
             tx.commit()?;
@@ -4913,7 +5089,7 @@ impl Datastore {
         tx.execute(
             "UPDATE diode_channels
              SET last_sequence = ?1, missing_json = ?2, seen_json = ?3, updated_at = ?4
-             WHERE channel_id = ?5",
+             WHERE channel_id = ?5 AND direction = 'receive'",
             params![
                 new_highest as i64,
                 serde_json::to_string(&missing)?,
@@ -4922,6 +5098,9 @@ impl Datastore {
                 channel_id
             ],
         )?;
+        if let Some(item) = received {
+            put_quarantine_item_on(&tx, item)?;
+        }
         tx.commit()?;
 
         Ok(DiodeSequenceCheck {
@@ -4940,7 +5119,7 @@ impl Datastore {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT channel_id, direction, last_sequence, duplicate_count, missing_json, updated_at
-             FROM diode_channels ORDER BY channel_id ASC",
+             FROM diode_channels ORDER BY channel_id, direction",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -5015,6 +5194,30 @@ impl Datastore {
         )?;
         tx.commit()?;
         Ok(changed == 1)
+    }
+
+    /// Expired and rejected items whose files and share links have not been removed yet, longest ago
+    /// first.
+    pub fn quarantine_items_to_clean_up(
+        &self,
+        limit: usize,
+    ) -> StoreResult<Vec<TransferQuarantineItem>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT data FROM transfer_quarantine
+             WHERE status IN ('expired', 'rejected') AND cleaned_up = 0
+             ORDER BY updated_at LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+        rows.map(|data| Ok(serde_json::from_str(&data?)?)).collect()
+    }
+
+    pub fn mark_quarantine_item_cleaned_up(&self, id: &str) -> StoreResult<()> {
+        self.conn()?.execute(
+            "UPDATE transfer_quarantine SET cleaned_up = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
     }
 
     pub fn expire_quarantine_items(&self) -> StoreResult<u64> {
@@ -5119,59 +5322,42 @@ impl Datastore {
         .transpose()
     }
 
-    pub fn list_external_shares(&self) -> StoreResult<Vec<ExternalShare>> {
-        let conn = self.conn()?;
-        let now_s = fmt_dt(Utc::now());
-        let mut stmt = conn.prepare(
-            "SELECT token_hash, passphrase_hash, data FROM external_shares
-             ORDER BY revoked ASC, CASE WHEN expires_at > ?1 THEN 0 ELSE 1 END ASC, created_at DESC
-             LIMIT 200",
-        )?;
-        let rows = stmt.query_map(params![&now_s], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (th, ph, d) = r?;
-            let mut s: ExternalShare = serde_json::from_str(&d)?;
-            s.token_hash = th;
-            s.passphrase_hash = ph;
-            out.push(s);
-        }
-        Ok(out)
-    }
-
-    /// Paginated external share listing with SQL-level owner and active-status filtering.
-    /// Returns `(page_items, total_matching)`.
+    /// A page of external shares, usable ones first and then newest first, and how many there are.
+    /// `may_see` says which classifications count; the rest are left out of both.
     pub fn list_external_shares_page(
         &self,
         created_by: Option<&str>,
         active_only: bool,
+        may_see: impl Fn(&str) -> bool,
         offset: u64,
         limit: u64,
     ) -> StoreResult<(Vec<ExternalShare>, u64)> {
         let conn = self.conn()?;
-        let mut conds: Vec<&'static str> = Vec::new();
-        let mut binds: Vec<SqlValue> = Vec::new();
+        let now = SqlValue::Text(fmt_dt(Utc::now()));
+        let markings = conn
+            .prepare("SELECT DISTINCT COALESCE(data ->> '$.classification', 'TLP:CLEAR') FROM external_shares")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut binds: Vec<SqlValue> = markings
+            .into_iter()
+            .filter(|marking| may_see(marking))
+            .map(SqlValue::Text)
+            .collect();
+        let mut conds = vec![format!(
+            "COALESCE(data ->> '$.classification', 'TLP:CLEAR') IN ({})",
+            vec!["?"; binds.len()].join(", ")
+        )];
 
         if let Some(owner) = created_by.map(str::trim).filter(|s| !s.is_empty()) {
-            conds.push("created_by = ?");
+            conds.push("created_by = ?".to_string());
             binds.push(SqlValue::Text(owner.to_string()));
         }
         if active_only {
-            conds.push("revoked = 0 AND expires_at > ?");
-            binds.push(SqlValue::Text(fmt_dt(Utc::now())));
+            conds.push("revoked = 0 AND expires_at > ?".to_string());
+            binds.push(now.clone());
         }
 
-        let where_sql = if conds.is_empty() {
-            "1 = 1".to_string()
-        } else {
-            conds.join(" AND ")
-        };
+        let where_sql = conds.join(" AND ");
 
         let count_refs: Vec<&dyn ToSql> = binds.iter().map(|v| v as &dyn ToSql).collect();
         let total: i64 = conn.query_row(
@@ -5183,6 +5369,7 @@ impl Datastore {
         let cap = limit.clamp(1, 500) as i64;
         let off = offset as i64;
         let mut data_binds = binds;
+        data_binds.push(now);
         data_binds.push(SqlValue::Integer(cap));
         data_binds.push(SqlValue::Integer(off));
         let data_refs: Vec<&dyn ToSql> = data_binds.iter().map(|v| v as &dyn ToSql).collect();
@@ -5190,7 +5377,7 @@ impl Datastore {
         let mut stmt = conn.prepare(&format!(
             "SELECT token_hash, passphrase_hash, data FROM external_shares
              WHERE {where_sql}
-             ORDER BY created_at DESC
+             ORDER BY (revoked = 0 AND expires_at > ?) DESC, created_at DESC, id
              LIMIT ? OFFSET ?"
         ))?;
         let rows = stmt.query_map(data_refs.as_slice(), |r| {
@@ -5394,6 +5581,18 @@ impl Datastore {
         )?;
         tx.commit()?;
         Ok(Some(share))
+    }
+
+    /// Undo one [`Self::reserve_external_share_use`].
+    pub fn return_external_share_use(&self, share_id: &str) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE external_shares
+             SET data = json_set(data, '$.use_count', max(0, (data ->> '$.use_count') - 1))
+             WHERE id = ?1",
+            params![share_id],
+        )?;
+        Ok(())
     }
 
     /// Atomically append an uploaded file record to an external share without overwriting
@@ -5913,11 +6112,17 @@ impl Datastore {
     }
 
     pub fn delete_user_mfa(&self, username: &str) -> StoreResult<bool> {
-        let conn = self.conn()?;
-        let deleted = conn.execute(
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
             "DELETE FROM user_mfa WHERE username = ?1",
             params![username],
         )?;
+        tx.execute(
+            "UPDATE sessions SET second_factor = 0 WHERE username = ?1",
+            params![username],
+        )?;
+        tx.commit()?;
         Ok(deleted > 0)
     }
 
@@ -6426,7 +6631,9 @@ impl Datastore {
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
-        Ok(AuditLogEntry {
+        // The listener may need one too, and there are only so many.
+        drop(conn);
+        let entry = AuditLogEntry {
             id,
             ts,
             ts_raw: ts_str,
@@ -6438,7 +6645,18 @@ impl Datastore {
             detail_json_raw: detail_json,
             prev_hash,
             entry_hash,
-        })
+        };
+        let listener = self.audit_listener.read();
+        if let Some(listener) = listener.unwrap_or_else(|e| e.into_inner()).as_ref() {
+            listener(&entry);
+        }
+        Ok(entry)
+    }
+
+    /// Call `listener` with every audit log entry from now on, instead of any earlier listener.
+    pub fn on_audit(&self, listener: impl Fn(&AuditLogEntry) + Send + Sync + 'static) {
+        let slot = self.audit_listener.write();
+        *slot.unwrap_or_else(|e| e.into_inner()) = Some(Box::new(listener));
     }
 
     /// Walk the entire `audit_log` hash chain in ascending `id` order and verify every
@@ -6533,59 +6751,48 @@ impl Datastore {
         })
     }
 
-    /// Export audit log entries in ascending chronological (`id ASC`) order with optional
-    /// RFC 3339 date range (`from_ts`..=`to_ts`) and exact or prefix `action` filter.
+    /// Audit log entries after `after_id`, oldest first, and whether there are more than `limit`.
     pub fn export_audit_logs_ordered(
         &self,
+        after_id: i64,
         from_ts: Option<&str>,
         to_ts: Option<&str>,
         action_filter: Option<&str>,
         limit: u64,
-    ) -> StoreResult<Vec<AuditLogEntry>> {
+    ) -> StoreResult<(Vec<AuditLogEntry>, bool)> {
         let conn = self.conn()?;
-        let limit_i64 = limit.clamp(1, 50_000) as i64;
+        let limit = limit.clamp(1, 50_000) as usize;
         let mut stmt = conn.prepare(
             "SELECT id, ts, actor, action, target, outcome, detail_json, prev_hash, entry_hash
              FROM audit_log
+             WHERE id > ?1
              ORDER BY id ASC",
         )?;
-        let mapped = stmt.query_map([], row_to_audit_entry)?;
-        let from_dt = from_ts
-            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-            .map(|dt| dt.with_timezone(&Utc));
-        let to_dt = to_ts
-            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-            .map(|dt| dt.with_timezone(&Utc));
-        let filter = action_filter.map(str::trim).filter(|s| !s.is_empty());
+        let parse = |ts: Option<&str>| {
+            ts.and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+        };
+        let (from, to) = (parse(from_ts), parse(to_ts));
+        let action = action_filter.map(str::trim).filter(|s| !s.is_empty());
 
         let mut out = Vec::new();
-        for r in mapped {
-            let entry = r?;
-            if let Some(f) = from_dt {
-                if entry.ts < f {
-                    continue;
-                }
+        for entry in stmt.query_map(params![after_id], row_to_audit_entry)? {
+            let entry = entry?;
+            let in_range =
+                from.is_none_or(|from| entry.ts >= from) && to.is_none_or(|to| entry.ts <= to);
+            let is_wanted = action.is_none_or(|action| match action.strip_suffix('*') {
+                Some(prefix) => entry.action.starts_with(prefix),
+                None => entry.action == action,
+            });
+            if !(in_range && is_wanted) {
+                continue;
             }
-            if let Some(t) = to_dt {
-                if entry.ts > t {
-                    continue;
-                }
-            }
-            if let Some(act) = filter {
-                if let Some(prefix) = act.strip_suffix('*') {
-                    if !entry.action.starts_with(prefix) {
-                        continue;
-                    }
-                } else if entry.action != act {
-                    continue;
-                }
+            if out.len() == limit {
+                return Ok((out, true));
             }
             out.push(entry);
-            if out.len() as i64 >= limit_i64 {
-                break;
-            }
         }
-        Ok(out)
+        Ok((out, false))
     }
 
     /// List security audit log entries ordered newest-first, with optional exact or prefix `action` filter.
@@ -8027,20 +8234,116 @@ fn migrate_oidc_states_columns(conn: &mut rusqlite::Connection) -> StoreResult<(
     Ok(())
 }
 
+fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> StoreResult<bool> {
+    let mut stmt = conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
+    Ok(stmt.exists(params![table, column])?)
+}
+
+fn put_quarantine_item_on(
+    conn: &rusqlite::Connection,
+    item: &TransferQuarantineItem,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO transfer_quarantine (id, status, submitter, classification, expires_at, created_at, updated_at, data)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            expires_at = excluded.expires_at,
+            updated_at = excluded.updated_at,
+            data = excluded.data",
+        params![
+            item.id,
+            item.status.as_str(),
+            item.submitter,
+            item.classification,
+            item.expires_at.map(fmt_dt),
+            fmt_dt(item.created_at),
+            fmt_dt(item.updated_at),
+            serde_json::to_string(item)?,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Sending and receiving on a channel of the same name used to share one count.
+fn migrate_diode_channel_directions(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+    let is_done: bool = conn.query_row(
+        "SELECT pk > 0 FROM pragma_table_info('diode_channels') WHERE name = 'direction'",
+        [],
+        |r| r.get(0),
+    )?;
+    if is_done {
+        return Ok(());
+    }
+    // Where one count served both, both go on from it. Starting again at 1 would make the other
+    // side refuse the next bundles as repeats.
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         ALTER TABLE diode_channels RENAME TO diode_channels_shared;
+         CREATE TABLE diode_channels (
+            channel_id TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            last_sequence INTEGER NOT NULL DEFAULT 0,
+            duplicate_count INTEGER NOT NULL DEFAULT 0,
+            missing_json TEXT NOT NULL DEFAULT '[]',
+            seen_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (channel_id, direction)
+         );
+         INSERT INTO diode_channels
+            SELECT channel_id, 'receive', last_sequence, duplicate_count, missing_json, seen_json, updated_at
+            FROM diode_channels_shared
+            WHERE direction = 'receive' OR seen_json <> '[]' OR missing_json <> '[]';
+         INSERT INTO diode_channels
+            SELECT channel_id, 'send', last_sequence, 0, '[]', '[]', updated_at
+            FROM diode_channels_shared shared
+            WHERE direction = 'send' OR EXISTS (
+                SELECT 1 FROM audit_log WHERE action = 'diode.package' AND target = shared.channel_id);
+         DROP TABLE diode_channels_shared;
+         COMMIT;",
+    )?;
+    Ok(())
+}
+
+/// Everything already expired or rejected is gone through once more, because items used to be
+/// missed.
+fn migrate_quarantine_cleaned_up(conn: &rusqlite::Connection) -> StoreResult<()> {
+    if !has_column(conn, "transfer_quarantine", "cleaned_up")? {
+        conn.execute(
+            "ALTER TABLE transfer_quarantine ADD COLUMN cleaned_up INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn migrate_sessions_last_active(conn: &mut rusqlite::Connection) -> StoreResult<()> {
-    let present = conn
-        .prepare("PRAGMA table_info(sessions)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .any(|col| col == "last_active_at");
-    if !present {
+    if !has_column(conn, "sessions", "last_active_at")? {
         conn.execute("ALTER TABLE sessions ADD COLUMN last_active_at TEXT", [])?;
         // Count from the upgrade, so that people who are signed in are not all signed out by it.
         conn.execute(
             "UPDATE sessions SET last_active_at = ?1",
             params![fmt_dt(Utc::now())],
         )?;
+    }
+    Ok(())
+}
+
+fn migrate_sessions_second_factor(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+    if !has_column(conn, "sessions", "second_factor")? {
+        let tx = conn.transaction()?;
+        tx.execute(
+            "ALTER TABLE sessions ADD COLUMN second_factor INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+        // Signing in with a password always asked for the code. Single sign-on never did.
+        tx.execute(
+            "UPDATE sessions SET second_factor = 1
+             WHERE username IN (SELECT username FROM user_mfa WHERE enabled = 1)
+               AND username NOT IN (SELECT username FROM oidc_identities)",
+            [],
+        )?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -8679,9 +8982,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     username TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    last_active_at TEXT
+    last_active_at TEXT,
+    second_factor INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
+
+CREATE TABLE IF NOT EXISTS password_changes_due (
+    username TEXT PRIMARY KEY
+);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 
 CREATE TABLE IF NOT EXISTS ontologies (
@@ -8738,13 +9046,14 @@ CREATE TABLE IF NOT EXISTS oidc_identities (
 CREATE INDEX IF NOT EXISTS idx_oidc_identities_username ON oidc_identities(username);
 
 CREATE TABLE IF NOT EXISTS diode_channels (
-    channel_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
     direction TEXT NOT NULL,
     last_sequence INTEGER NOT NULL DEFAULT 0,
     duplicate_count INTEGER NOT NULL DEFAULT 0,
     missing_json TEXT NOT NULL DEFAULT '[]',
     seen_json TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (channel_id, direction)
 );
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);
@@ -8796,10 +9105,13 @@ CREATE TABLE IF NOT EXISTS transfer_quarantine (
     expires_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    data TEXT NOT NULL
+    data TEXT NOT NULL,
+    cleaned_up INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_quarantine_status ON transfer_quarantine(status);
 CREATE INDEX IF NOT EXISTS idx_quarantine_created ON transfer_quarantine(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_quarantine_sha256 ON transfer_quarantine(json_extract(data, '$.sha256'));
+CREATE INDEX IF NOT EXISTS idx_quarantine_clean_sha256 ON transfer_quarantine(json_extract(data, '$.clean_sha256'));
 
 CREATE TABLE IF NOT EXISTS external_shares (
     id TEXT PRIMARY KEY,

@@ -160,7 +160,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'If approval is refused',
-            body: 'The server refuses with `403` when the policy no longer exists, the file is RMS-protected, the policy prohibits high-to-low release, the transfer fails the live policy check or was `directional_blocked`, or security or content hazards remain unresolved (the last two can be passed only by a permitted admin urgent override). `409` errors mean the item is no longer `pending_review`, has expired, or was reviewed by someone else at the same moment. If the server sets `GANTRY_REQUIRE_MFA`, reviewers need active TOTP MFA.',
+            body: 'The server refuses with `403` when the policy no longer exists, the file is RMS-protected, the policy prohibits high-to-low release, the transfer fails the live policy check or was `directional_blocked`, or security or content hazards remain unresolved (the last two can be passed only by a permitted admin urgent override). `409` errors mean the item is no longer `pending_review`, has expired, or was reviewed by someone else at the same moment. If the server sets `GANTRY_REQUIRE_MFA`, reviewers must have signed in with a second factor.',
           },
         ],
       },
@@ -312,7 +312,7 @@ export const PAGES: DocPage[] = [
         steps: [
           {
             title: 'Open Transfers → Folders & identity',
-            body: 'The Two-factor authentication (TOTP) section is available to every user. It shows "TOTP enabled" / `Protected`, "Verification pending" (a secret was issued but not verified) or "TOTP not enrolled" / `Not enabled`, and the remaining recovery codes.',
+            body: 'The Two-factor authentication (TOTP) section is available to every user. It shows "TOTP enabled" / `Protected`, "Verification pending" (a secret was issued but not verified) or "TOTP not enrolled" / `Not enabled`, and the remaining recovery codes. If you use single sign-on, it shows "Handled by your identity provider" instead, and there is nothing to set up.',
             actionLabel: 'Open Transfers',
             actionTo: '/transfers',
           },
@@ -1014,7 +1014,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Status line',
-                '"TOTP enabled" + `Protected`, "Verification pending" + `Not enabled`, or "TOTP not enrolled" + `Not enabled`',
+                '"TOTP enabled" + `Protected`, "Verification pending" + `Not enabled`, or "TOTP not enrolled" + `Not enabled`. With single sign-on: "Handled by your identity provider" + `Accepted at this sign-in` or `Not confirmed at this sign-in`',
                 'Pending comes from `pending: true` in the status response. Also shows `Remaining recovery codes: <n>` and `Enrolled <timestamp>` when known.',
               ],
             },
@@ -1223,6 +1223,7 @@ export const PAGES: DocPage[] = [
             { cells: ['Group → clearance mappings', 'None', 'Group to clearance (e.g. `SECRET`). Blank rows are dropped.'] },
             { cells: ['Allowed Entra tenant IDs', 'Empty', 'Only needed when the issuer URL covers several tenants.'] },
             { cells: ['Create an account when someone first signs in', 'Off', '`allow_jit_provisioning`. While it is off, nobody new can sign in with this provider.'] },
+            { cells: ['This provider always asks for a second factor', 'Off', '`enforces_mfa`. Lets people from this provider review transfers under `GANTRY_REQUIRE_MFA`. Not needed if its tokens say so (`mfa` in `amr`).'] },
             { cells: ['Enable OIDC provider', 'Checked', '`enabled`; enabled providers appear on the sign-in page.'] },
             { cells: ['Save OIDC provider', '—', '`PUT /api/v4/auth/sso/providers/{id}`. Toast `Saved OIDC/SSO provider "<id>".`'] },
           ],

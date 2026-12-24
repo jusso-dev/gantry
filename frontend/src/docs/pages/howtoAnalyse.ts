@@ -215,7 +215,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Set the parameters',
-            body: 'Optionally add a `Description` and, for encrypted PDF/ZIP/7z files, a password. Choose `Classification (TLP)` (default `TLP:CLEAR`), `Priority` (default `Medium (1000)`), `TTL (days)` (default `30`) and `Max extraction depth` (default `5`, server range 1–10).',
+            body: 'Optionally add a `Description` and, for encrypted PDF/ZIP/7z files, a password. Choose `Classification` (default: your deployment’s unrestricted marking), `Priority` (default `Medium (1000)`), `TTL (days)` (default `30`) and `Max extraction depth` (default `5`, server range 1–10).',
           },
           {
             title: 'Choose the scan flags',
@@ -881,8 +881,8 @@ export const PAGES: DocPage[] = [
             },
             {
               cells: [
-                '`Classification (TLP)`',
-                '`TLP:CLEAR` (default), `TLP:GREEN`, `TLP:AMBER`, `TLP:AMBER+STRICT`, `TLP:RED`',
+                '`Classification`',
+                'Your deployment’s markings, lowest first; the unrestricted one is the default',
                 'Sent as `classification`. Not cleared: `Insufficient classification clearance` (403). Unknown marking: `Invalid classification: …` (400).',
               ],
             },

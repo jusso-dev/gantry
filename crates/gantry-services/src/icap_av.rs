@@ -18,9 +18,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::external_intel::{
-    is_blocked_metadata_hostname, is_blocked_metadata_or_link_local_ip, is_tlp_red,
-};
+use crate::external_intel::is_tlp_red;
+use crate::net_guard::{is_metadata_host, is_special_purpose};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
@@ -162,7 +161,7 @@ pub fn parse_icap_av_endpoints(raw: &str) -> anyhow::Result<Vec<IcapAvEndpoint>>
         if host.is_empty() || port == 0 {
             bail!("Invalid ICAP AV host/port in '{trimmed}'");
         }
-        if is_blocked_metadata_hostname(&host.to_ascii_lowercase()) {
+        if is_metadata_host(&host.to_ascii_lowercase()) {
             bail!("ICAP AV host '{host}' is blocked by SSRF metadata policy");
         }
 
@@ -181,7 +180,7 @@ pub fn parse_icap_av_endpoints(raw: &str) -> anyhow::Result<Vec<IcapAvEndpoint>>
 
 async fn resolve_validated_icap_addr(ep: &IcapAvEndpoint) -> anyhow::Result<(SocketAddr, bool)> {
     let host_clean = ep.host.trim_end_matches('.').to_ascii_lowercase();
-    if is_blocked_metadata_hostname(&host_clean) {
+    if is_metadata_host(&host_clean) {
         bail!("ICAP AV host '{}' is blocked by SSRF policy", ep.host);
     }
     let addrs: Vec<SocketAddr> = tokio::time::timeout(
@@ -196,7 +195,7 @@ async fn resolve_validated_icap_addr(ep: &IcapAvEndpoint) -> anyhow::Result<(Soc
         bail!("ICAP host '{}' resolved to no addresses", ep.host);
     }
     for addr in &addrs {
-        if is_blocked_metadata_or_link_local_ip(addr.ip()) {
+        if is_special_purpose(addr.ip()) {
             bail!(
                 "ICAP host '{}' resolved to blocked link-local/metadata IP {}",
                 ep.host,

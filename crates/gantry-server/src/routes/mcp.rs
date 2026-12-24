@@ -204,6 +204,7 @@ fn mcp_tool_definitions() -> Vec<Value> {
                     "content": { "type": "string", "description": "Raw text/script payload to analyze" },
                     "name": { "type": "string", "description": "Filename hint (default 'snippet.txt')" },
                     "description": { "type": "string", "description": "Submission description" },
+                    "classification": { "type": "string", "description": "Protective marking of the content. Who can see it, and whether outside services may, depends on this (default: your account's default marking, or else the lowest)" },
                     "wait": { "type": "boolean", "description": "If true, wait up to 30s for analysis completion (default false)" },
                     "generate_alert": { "type": "boolean", "description": "Force alert creation regardless of score" }
                 }
@@ -610,8 +611,15 @@ async fn dispatch_tool(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
+            let classification = args
+                .get("classification")
+                .and_then(Value::as_str)
+                .unwrap_or(&user.settings.classification);
+
             let params = SubmissionParams {
-                classification: state.markings().unrestricted().to_string(),
+                classification: state
+                    .normalize_and_check_classification(user, Some(classification))
+                    .map_err(|e| e.to_string())?,
                 description,
                 generate_alert,
                 submitter: user.username.clone(),
@@ -885,13 +893,8 @@ async fn dispatch_tool(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("default")
                 .to_ascii_lowercase();
-            let policy = state
-                .db()
-                .get_dlp_policy_json(&policy_name)
-                .ok()
-                .flatten()
-                .and_then(|v| serde_json::from_value::<gantry_services::dlp::DlpPolicy>(v).ok())
-                .unwrap_or_else(|| gantry_services::dlp::DlpPolicy::from_mode(&policy_name));
+            let policy =
+                crate::policies::dlp_policy(state.db(), &policy_name).map_err(|e| e.to_string())?;
 
             let (bytes, ftype, fname) =
                 if let Some(sha) = args.get("sha256").and_then(Value::as_str) {
@@ -1039,28 +1042,10 @@ async fn dispatch_tool(
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
-                .min(200) as usize;
-            let items = state
-                .db()
-                .list_quarantine_items(status, limit)
-                .map_err(|e| format!("Failed listing quarantine items: {e}"))?;
-            let can_see_all = crate::routes::transfers::caller_can_approve(caller)
-                || crate::routes::transfers::caller_can_audit(caller);
-            let visible: Vec<_> = items
-                .into_iter()
-                .filter(|item| {
-                    state.ensure_accessible(user, &item.classification).is_ok()
-                        && (item.target_classification.trim().is_empty()
-                            || state
-                                .ensure_accessible(user, &item.target_classification)
-                                .is_ok())
-                        && item
-                            .highest_detected_marking
-                            .as_deref()
-                            .is_none_or(|m| state.ensure_accessible(user, m).is_ok())
-                        && (can_see_all || item.submitter.eq_ignore_ascii_case(&user.username))
-                })
-                .collect();
+                .clamp(1, 200) as usize;
+            let (visible, _) =
+                crate::routes::transfers::visible_quarantine_items(state, caller, status, 0, limit)
+                    .map_err(|e| format!("Failed listing quarantine items: {e}"))?;
             serde_json::to_value(visible).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown MCP tool: '{other}'")),

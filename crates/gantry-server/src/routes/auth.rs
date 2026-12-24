@@ -1,6 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
-
-use axum::extract::{ConnectInfo, FromRequestParts, Path, State};
+use axum::extract::{FromRequestParts, Path, State};
 use axum::http::header::{CACHE_CONTROL, COOKIE, PRAGMA, SET_COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -13,7 +11,8 @@ use rand::Rng;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::auth::{extract_session_cookie, AuthUser, CallerAuth, SESSION_COOKIE_NAME};
+use crate::auth::{extract_session_cookie, CallerAuth, SESSION_COOKIE_NAME};
+use crate::client_ip::ClientIp;
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
 use crate::routes::system::{build_classification_payload, build_system_config};
@@ -23,27 +22,14 @@ const MAX_USERNAME_BYTES: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 1024;
 const MAX_API_KEY_NAME_BYTES: usize = 128;
 
-/// Optional peer IP extracted from `ConnectInfo<SocketAddr>` when available (falls back cleanly
-/// to `None` in `tower::ServiceExt::oneshot` unit tests).
-pub struct MaybePeerIp(pub Option<IpAddr>);
+/// The address a request came from. `None` in tests that skip the network.
+pub struct MaybeClientIp(pub Option<ClientIp>);
 
-impl<S: Send + Sync> FromRequestParts<S> for MaybePeerIp {
+impl<S: Send + Sync> FromRequestParts<S> for MaybeClientIp {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let ip = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip())
-            // The native TLS listener records the peer under its own type. Without this every
-            // HTTPS client shares one login rate-limit bucket.
-            .or_else(|| {
-                parts
-                    .extensions
-                    .get::<ConnectInfo<crate::TlsPeerAddr>>()
-                    .map(|ci| ci.0 .0.ip())
-            });
-        Ok(MaybePeerIp(ip))
+        Ok(Self(parts.extensions.get::<ClientIp>().copied()))
     }
 }
 
@@ -56,8 +42,9 @@ fn attach_no_store_headers(resp: &mut Response) {
 /// `GET /api/v4/user/whoami`
 pub async fn whoami(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<Value>> {
+    let user = caller.user;
     let classification_definition = build_classification_payload(&state);
     let system_config = build_system_config(&state);
 
@@ -74,6 +61,7 @@ pub async fn whoami(
         "system_config": system_config,
         "no_auth": state.no_auth,
         "session_idle_secs": state.session_idle_secs,
+        "password_change_due": caller.password_change_due,
     }))
 }
 
@@ -111,7 +99,7 @@ fn request_is_https(headers: &HeaderMap, state: &AppState) -> bool {
 /// `POST /api/v4/auth/login`
 pub async fn login(
     State(state): State<AppState>,
-    MaybePeerIp(peer_ip): MaybePeerIp,
+    MaybeClientIp(client): MaybeClientIp,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> ApiResult<Response> {
@@ -139,10 +127,14 @@ pub async fn login(
         ));
     }
 
-    let peer_tag = peer_ip
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "local".to_string());
+    let peer_tag = client.map_or_else(|| "local".to_string(), ClientIp::rate_key);
     let norm_user = username.to_ascii_lowercase();
+    let audit = |who: &str, outcome: &str, mut detail: Value| {
+        detail["client_ip"] = json!(client.map(|c| c.0));
+        let _ = state
+            .db()
+            .append_audit_log(who, "auth.login", who, outcome, detail);
+    };
     // Separate namespaces (`login_ip:`, `login:`, `mfa_login:`) and per-(IP, username) keys
     // prevent third-party lockout of legitimate account owners and bucket namespace collisions.
     let ip_rate_key = format!("login_ip:{peer_tag}");
@@ -151,13 +143,7 @@ pub async fn login(
     if !state.try_consume_login_attempt(&ip_rate_key, 60)
         || !state.try_consume_login_attempt(&pair_rate_key, 15)
     {
-        let _ = state.db().append_audit_log(
-            username,
-            "auth.login",
-            username,
-            "rate_limited",
-            json!({}),
-        );
+        audit(username, "rate_limited", json!({}));
         return Err(ApiError::Unauthorized(
             "Too many failed login attempts; please wait before retrying".to_string(),
         ));
@@ -182,22 +168,14 @@ pub async fn login(
     };
 
     let Some(user) = user_opt else {
-        let _ = state.db().append_audit_log(
-            username,
-            "auth.login",
-            username,
-            "failure",
-            json!({ "reason": "unknown_user" }),
-        );
+        audit(username, "failure", json!({ "reason": "unknown_user" }));
         return Err(ApiError::Unauthorized(
             "Invalid username or password".to_string(),
         ));
     };
 
     if !pw_ok || !user.is_active {
-        let _ = state.db().append_audit_log(
-            &user.username,
-            "auth.login",
+        audit(
             &user.username,
             "failure",
             json!({ "reason": if !user.is_active { "inactive_account" } else { "invalid_password" } }),
@@ -208,6 +186,7 @@ pub async fn login(
     }
 
     // Enforce TOTP MFA / single-use recovery code when enabled on the account.
+    let mut second_factor = false;
     if let Some(mfa) = state.db().get_user_mfa(&user.username)? {
         if mfa.enabled {
             let supplied_totp = req
@@ -223,13 +202,7 @@ pub async fn login(
 
             if supplied_totp.is_none() && supplied_recovery.is_none() {
                 state.clear_login_failures(&pair_rate_key);
-                let _ = state.db().append_audit_log(
-                    &user.username,
-                    "auth.login",
-                    &user.username,
-                    "mfa_challenge",
-                    json!({}),
-                );
+                audit(&user.username, "mfa_challenge", json!({}));
                 let envelope = gantry_models::ApiEnvelope::with_status(
                     StatusCode::UNAUTHORIZED.as_u16(),
                     json!({ "mfa_required": true }),
@@ -242,13 +215,7 @@ pub async fn login(
 
             let mfa_rate_key = format!("mfa_login:{peer_tag}:{norm_user}");
             if !state.try_consume_login_attempt(&mfa_rate_key, 5) {
-                let _ = state.db().append_audit_log(
-                    &user.username,
-                    "auth.login",
-                    &user.username,
-                    "mfa_rate_limited",
-                    json!({}),
-                );
+                audit(&user.username, "mfa_rate_limited", json!({}));
                 return Err(ApiError::Unauthorized(
                     "Too many failed MFA attempts; please wait before retrying".to_string(),
                 ));
@@ -274,18 +241,13 @@ pub async fn login(
                 }
             }
             if !mfa_ok {
-                let _ = state.db().append_audit_log(
-                    &user.username,
-                    "auth.login",
-                    &user.username,
-                    "mfa_invalid",
-                    json!({}),
-                );
+                audit(&user.username, "mfa_invalid", json!({}));
                 return Err(ApiError::Unauthorized(
                     "Invalid MFA verification or recovery code".to_string(),
                 ));
             }
             state.clear_login_failures(&mfa_rate_key);
+            second_factor = true;
         }
     }
 
@@ -297,9 +259,7 @@ pub async fn login(
         ));
     };
     if !fresh_user.is_active || fresh_user.password_hash != user.password_hash {
-        let _ = state.db().append_audit_log(
-            &fresh_user.username,
-            "auth.login",
+        audit(
             &fresh_user.username,
             "failure",
             json!({ "reason": "account_changed_during_login" }),
@@ -311,16 +271,16 @@ pub async fn login(
 
     state.clear_login_failures(&pair_rate_key);
 
-    let session = state
-        .db()
-        .create_session(&fresh_user.username, state.session_duration_secs)?;
+    let session = state.db().create_session_with(
+        &fresh_user.username,
+        state.session_duration_secs,
+        second_factor,
+    )?;
     // Atomically update ONLY `last_login` (never full-row `put_user` with a stale snapshot).
     let _ = state
         .db()
         .update_user_last_login(&fresh_user.username, Utc::now());
-    let _ = state.db().append_audit_log(
-        &fresh_user.username,
-        "auth.login",
+    audit(
         &fresh_user.username,
         "success",
         json!({ "is_admin": fresh_user.is_admin }),
@@ -336,6 +296,7 @@ pub async fn login(
         "username": fresh_user.username,
         "privileges": privileges,
         "session_duration": state.session_duration_secs,
+        "password_change_due": session.password_change_due,
     }));
 
     let mut resp = body.into_response();

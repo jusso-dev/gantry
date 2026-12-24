@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use gantry_core::{
@@ -26,6 +28,7 @@ use tracing::{debug, info, warn};
 
 use crate::icap_names::{has_filename_param, names_for_message, names_for_part, percent_decode};
 use crate::icap_text::{is_markup, RequestText};
+use crate::policies;
 use crate::MAX_BODY_SIZE_BYTES;
 
 const ICAP_ISTAG: &str = "\"GANTRY-0.1.0\"";
@@ -445,10 +448,14 @@ where
                     }
                 };
 
-                tokio::time::timeout(
+                let mut answer = Answer {
+                    to: &mut write_half,
+                    has_started: false,
+                };
+                let result = tokio::time::timeout(
                     IDLE_READ_TIMEOUT,
                     handle_mod_request(
-                        &mut write_half,
+                        &mut answer,
                         &engine,
                         &metrics,
                         &parsed,
@@ -460,18 +467,62 @@ where
                     ),
                 )
                 .await
-                .map_err(|_| anyhow::anyhow!("ICAP mod response timed out"))??;
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("ICAP mod response timed out")));
+                if let Err(err) = result {
+                    metrics.errors_count.fetch_add(1, Ordering::Relaxed);
+                    answer.fail().await;
+                    return Err(err);
+                }
             }
             other => {
                 warn!(method = %other, "Unsupported ICAP method");
                 metrics.errors_count.fetch_add(1, Ordering::Relaxed);
                 write_simple_icap_error(&mut write_half, "405 Method Not Allowed").await?;
+                // What follows may be the body, which must not be read as another request.
+                return Ok(());
             }
         }
 
         if should_close {
             return Ok(());
         }
+    }
+}
+
+/// A reply that knows whether any of it was sent.
+struct Answer<'a, W> {
+    to: &'a mut W,
+    has_started: bool,
+}
+
+impl<W: AsyncWrite + Unpin> Answer<'_, W> {
+    /// Tell the client that its file was not checked. Without this it only sees the connection
+    /// close, and may take that for a passing fault and let the file through.
+    async fn fail(self) {
+        // An error cannot follow part of a reply. Closing the connection cuts that short instead.
+        if !self.has_started {
+            let error = write_simple_icap_error(self.to, "500 Internal Server Error");
+            let _ = tokio::time::timeout(Duration::from_secs(5), error).await;
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for Answer<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.has_started = true;
+        Pin::new(&mut *self.to).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.to).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.to).poll_shutdown(cx)
     }
 }
 
@@ -1106,11 +1157,7 @@ impl UploadRules {
             .db()
             .get_directional_policy(&settings.policy)?
             .ok_or_else(|| anyhow::anyhow!("transfer policy '{}' not found", settings.policy))?;
-        // The built-in DLP policy is stored only once an administrator has changed it.
-        let dlp = match engine.db().get_dlp_policy_json("default")? {
-            Some(stored) => serde_json::from_value(stored)?,
-            None => DlpPolicy::preset_default(),
-        };
+        let dlp = policies::dlp_policy(engine.db(), "default")?;
         let header = |name: &str| {
             let value = request.headers.get(name)?;
             Some(
@@ -1304,7 +1351,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
         // The names of fields and files leave with the form too.
         form_text.push(&String::from_utf8_lossy(&part.raw_headers));
 
-        let names = names_for_part(&part.raw_headers);
+        let names = names_for_part(&part.raw_headers, &part.body);
         let has_filename = has_filename_param(&part.raw_headers);
         let part_ct = extract_header_from_block(&part.raw_headers, "content-type");
 
@@ -1398,6 +1445,11 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             CdrOutcome::Sanitised => {
                 let rebuilt = sanitized_opt.unwrap_or_else(|| part.body.clone());
                 part.body = rebuilt;
+                if was_converted(&report) {
+                    if let Ok(headers) = std::str::from_utf8(&part.raw_headers) {
+                        part.raw_headers = declare_utf8(headers).into_bytes();
+                    }
+                }
                 any_sanitised = true;
                 last_engine = report.engine;
                 last_result_code = report.result_code;
@@ -2030,21 +2082,13 @@ where
     R: AsyncBufReadExt + AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    let Some(enc_raw) = headers.get("encapsulated") else {
-        return Ok(EncapsulatedPayload {
-            req_hdr: None,
-            res_hdr: None,
-            body: None,
-        });
+    // Without it there is no telling whether a body follows, which would go through unchecked.
+    let entries = match headers.get("encapsulated") {
+        Some(value) => parse_encapsulated_header(value)?,
+        None => Vec::new(),
     };
-
-    let entries = parse_encapsulated_header(enc_raw)?;
     if entries.is_empty() {
-        return Ok(EncapsulatedPayload {
-            req_hdr: None,
-            res_hdr: None,
-            body: None,
-        });
+        anyhow::bail!("The request has no Encapsulated header");
     }
 
     let mut req_hdr: Option<Vec<u8>> = None;
@@ -2538,7 +2582,10 @@ fn reassemble_multipart_parts(parts: &[MultipartPart], boundary: &str) -> Vec<u8
 /// - Strips `Transfer-Encoding`, `Content-Encoding`, `Content-Range`, `Range`, `If-Range`
 /// - Injects `X-Gantry-CDR-Outcome`, `X-Gantry-CDR-Engine`, `X-Gantry-CDR-Policy`, `X-Gantry-CDR-Sanitised-Count`
 fn rewrite_http_headers(raw_hdr: &[u8], new_len: usize, report: &CdrAnalysisReport) -> Vec<u8> {
-    let text = String::from_utf8_lossy(raw_hdr);
+    let mut text = String::from_utf8_lossy(raw_hdr).into_owned();
+    if was_converted(report) {
+        text = declare_utf8(&text);
+    }
     let mut lines = text.lines();
     let start_line = lines
         .next()
@@ -2603,6 +2650,52 @@ fn rewrite_http_headers(raw_hdr: &[u8], new_len: usize, report: &CdrAnalysisRepo
     out.into_bytes()
 }
 
+/// Whether the text was in another character set, so that the headers have to be changed as well.
+fn was_converted(report: &CdrAnalysisReport) -> bool {
+    report.remedy_items.iter().any(|i| i.code == "TXT-ENCODING")
+}
+
+/// Headers with the character set in `Content-Type` changed to UTF-8.
+fn declare_utf8(headers: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut is_type = false;
+    for line in headers.lines() {
+        // The rest of the header before it.
+        let is_continued = line.starts_with([' ', '\t']);
+        if !is_continued {
+            let name = line.split(':').next().unwrap_or_default().trim();
+            is_type = name.eq_ignore_ascii_case("content-type");
+        }
+        match (is_type, is_continued) {
+            (false, _) => out.push(line.to_string()),
+            (true, false) => out.push(line.trim_end().to_string()),
+            (true, true) => {
+                let last = out.last_mut().expect("follows a header");
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+        }
+    }
+    for line in &mut out {
+        let name = line.split(':').next().unwrap_or_default().trim();
+        if name.eq_ignore_ascii_case("content-type") {
+            *line = with_utf8_charset(line);
+        }
+    }
+    out.join("\r\n")
+}
+
+/// A `Content-Type` header with any `charset` replaced by UTF-8.
+fn with_utf8_charset(header: &str) -> String {
+    let mut parts = header.split(';').map(str::trim);
+    let kind = parts.next().unwrap_or_default().to_string();
+    let others = parts.filter(|part| {
+        let name = part.split('=').next().unwrap_or_default().trim();
+        !name.is_empty() && !name.eq_ignore_ascii_case("charset")
+    });
+    others.fold(kind, |header, part| header + "; " + part) + "; charset=utf-8"
+}
+
 fn sanitize_header_value(raw: &str) -> String {
     raw.chars()
         .filter(|&c| c != '\r' && c != '\n' && !c.is_control())
@@ -2662,7 +2755,7 @@ pub fn fuzz_request(data: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::load_icap_tls_acceptor;
+    use super::{load_icap_tls_acceptor, Answer, AsyncWriteExt};
     use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
     use ed25519_dalek::pkcs8::EncodePrivateKey;
     use ed25519_dalek::SigningKey;
@@ -2690,6 +2783,27 @@ MNGVdij9Mo+/WDPuSlPs6Aw=
         let path = dir.path().join(name);
         std::fs::write(&path, body).expect("write test pem");
         path
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_is_reported_unless_a_reply_has_begun() {
+        for begun in ["", "ICAP/1.0 200 OK\r\n"] {
+            let mut sent = Vec::new();
+            let mut answer = Answer {
+                to: &mut sent,
+                has_started: false,
+            };
+            if !begun.is_empty() {
+                answer.write_all(begun.as_bytes()).await.unwrap();
+            }
+            answer.fail().await;
+            let sent = String::from_utf8(sent).unwrap();
+            if begun.is_empty() {
+                assert!(sent.starts_with("ICAP/1.0 500 "), "{sent}");
+            } else {
+                assert_eq!(sent, begun);
+            }
+        }
     }
 
     #[test]

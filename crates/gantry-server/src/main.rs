@@ -14,7 +14,7 @@ use gantry_server::{
     run_healthcheck, seccomp, serve_icap_with_options, serve_smtp_gateway,
     spawn_connector_scheduler, AppState, IcapMetrics, IcapOptions, IcapRuntimeConfig,
     IcapUploadPolicy, RustlsTcpListener, ServerConfig, SmtpGatewayConfig, SmtpGatewayMetrics,
-    TlsPeerAddr,
+    TlsPeerAddr, TrustedProxies,
 };
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
 use gantry_services::{
@@ -215,6 +215,15 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             .seed_default_admin(&bootstrap_pw, storage.markings.restricted())
             .context("failed to seed default admin account")?;
 
+        // Whoever can read the disk knows this password. One that was chosen for this server is kept,
+        // because scripts may sign in with it.
+        if seeded_admin && (was_generated || bootstrap_pw == "gantry-admin") {
+            storage
+                .db
+                .set_password_change_due("admin", true)
+                .context("failed to require a new administrator password")?;
+        }
+
         if seeded_admin {
             if was_generated {
                 let pw_file = cfg.data_dir.join("bootstrap-admin-password.txt");
@@ -242,6 +251,9 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     clearance = %storage.markings.restricted(),
                     "seeded administrator account from GANTRY_ADMIN_PASSWORD"
                 );
+                if cfg.ism_password_policy {
+                    warn!("the administrator password is in this server's settings; ISM-1595 asks for it to be changed after the first sign-in");
+                }
             }
         }
     }
@@ -520,6 +532,9 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     };
     let effective_cookie_secure = cfg.cookie_secure || http_tls_acceptor.is_some();
 
+    let trusted_proxies = TrustedProxies::parse(cfg.trusted_proxies.as_deref().unwrap_or(""))
+        .context("invalid --trusted-proxies")?;
+
     let state = AppState::new(
         engine.clone(),
         cfg.no_auth,
@@ -535,7 +550,8 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     .with_runtime_flags(cfg.cdr_sandbox, cfg.metrics_public)
     .with_enterprise_controls(cfg.api_rate_limit_rpm, cfg.callback_secret.clone())
     .with_defence_auth_policy(cfg.require_mfa, cfg.ism_password_policy)
-    .with_session_idle_minutes(cfg.session_idle_minutes);
+    .with_session_idle_minutes(cfg.session_idle_minutes)
+    .with_trusted_proxies(trusted_proxies);
     let app = build_router(state.clone());
 
     let listener = TcpListener::bind(&cfg.bind)

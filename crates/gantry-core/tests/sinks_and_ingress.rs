@@ -4,12 +4,13 @@ use std::time::Duration;
 use chrono::Utc;
 use gantry_core::{
     escape_cef_extension, escape_cef_header, format_cef_line, format_ecs_document,
-    format_sentinel_record, GantryEngine, IngressOptions, PersistMode, SinkConfig, SinkEvent,
-    SinkKind, SinkManager, SyslogProtocol,
+    format_sentinel_record, EngineConfig, GantryEngine, IngressOptions, PersistMode, SinkConfig,
+    SinkEvent, SinkKind, SinkManager, SyslogProtocol,
 };
 use gantry_markings::ClassificationEngine;
 use gantry_models::{SubmissionParams, Verdict};
 use gantry_store::Storage;
+use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -177,6 +178,7 @@ async fn cef_syslog_udp_delivery_and_status_metrics() {
         id: "udp-cef-1".to_string(),
         name: "Local Sentinel AMA UDP".to_string(),
         enabled: true,
+        audit_events: false,
         kind: SinkKind::CefSyslog {
             host: "127.0.0.1".to_string(),
             port: recv_addr.port(),
@@ -229,6 +231,7 @@ async fn elastic_ecs_ndjson_file_sink_and_bulk_http() {
         id: "ecs-dual".to_string(),
         name: "Elastic ECS Dual".to_string(),
         enabled: true,
+        audit_events: false,
         kind: SinkKind::ElasticEcs {
             url: Some(mock_es_url.clone()),
             index: "logs-gantry.triage-prod".to_string(),
@@ -293,6 +296,7 @@ async fn sentinel_and_generic_webhooks_post_expected_payloads_and_headers() {
         id: "sentinel-1".to_string(),
         name: "Sentinel DCR".to_string(),
         enabled: true,
+        audit_events: false,
         kind: SinkKind::SentinelWebhook {
             url: format!("{sentinel_url}/dataCollectionRules/dcr-1/streams/Custom-Gantry_CL"),
             bearer_token: Some("entra-bearer-secret-token".to_string()),
@@ -303,6 +307,7 @@ async fn sentinel_and_generic_webhooks_post_expected_payloads_and_headers() {
         id: "soar-1".to_string(),
         name: "SOAR Generic".to_string(),
         enabled: true,
+        audit_events: false,
         kind: SinkKind::GenericWebhook {
             url: format!("{generic_url}/webhook/triage"),
             secret_header: Some("X-Soar-Token: top-secret-soar".to_string()),
@@ -393,6 +398,7 @@ async fn engine_live_sink_listener_dispatches_eicar_alert_end_to_end() {
         id: "live-cef".to_string(),
         name: "Live CEF".to_string(),
         enabled: true,
+        audit_events: false,
         kind: SinkKind::CefSyslog {
             host: "127.0.0.1".to_string(),
             port: udp_port,
@@ -406,6 +412,7 @@ async fn engine_live_sink_listener_dispatches_eicar_alert_end_to_end() {
         id: "live-ecs".to_string(),
         name: "Live ECS".to_string(),
         enabled: true,
+        audit_events: false,
         kind: SinkKind::ElasticEcs {
             url: None,
             index: "logs-gantry.triage-default".to_string(),
@@ -613,6 +620,7 @@ async fn siem_sinks_persist_across_restart_and_deliver_via_bounded_worker_queue(
             id: "persisted-ecs".to_string(),
             name: "Persisted Elastic NDJSON".to_string(),
             enabled: true,
+            audit_events: false,
             kind: SinkKind::ElasticEcs {
                 url: None,
                 index: "logs-gantry.triage-test".to_string(),
@@ -658,4 +666,86 @@ async fn siem_sinks_persist_across_restart_and_deliver_via_bounded_worker_queue(
     let db3 = std::sync::Arc::new(gantry_store::Datastore::open(&db_path).unwrap());
     let mgr3 = SinkManager::with_datastore(Some(db3));
     assert!(mgr3.list_sinks().is_empty());
+}
+
+#[tokio::test]
+async fn audit_entries_are_forwarded_without_what_may_be_classified() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path().join("data"), Default::default()).unwrap();
+    let engine = GantryEngine::new(storage, EngineConfig::default());
+    let add_sink = |name: &str, audit_events| {
+        let path = dir.path().join(name);
+        engine.sinks().add_sink(SinkConfig {
+            id: name.to_string(),
+            name: name.to_string(),
+            enabled: true,
+            audit_events,
+            kind: SinkKind::ElasticEcs {
+                url: None,
+                ndjson_path: Some(path.clone()),
+                index: "gantry".to_string(),
+                api_key: None,
+                min_score: 5000,
+            },
+        });
+        path
+    };
+    let audited = add_sink("audited.ndjson", true);
+    let other = add_sink("other.ndjson", false);
+
+    let detail =
+        json!({ "client_ip": "192.0.2.7", "reason": "invalid_password", "note": "SECRET" });
+    let sign_in = engine
+        .db()
+        .append_audit_log("jo", "auth.login", "jo", "failure", detail)
+        .unwrap();
+    let forwarded = engine
+        .db()
+        .append_audit_log(
+            "sam",
+            "smtp.gateway.forward",
+            "SECRET plan.docx",
+            "success",
+            json!({ "filename": "SECRET plan.docx" }),
+        )
+        .unwrap();
+
+    let mut lines = Vec::new();
+    for _ in 0..200 {
+        let text = tokio::fs::read_to_string(&audited)
+            .await
+            .unwrap_or_default();
+        assert!(!text.contains("SECRET"), "{text}");
+        lines = text.lines().map(str::to_string).collect::<Vec<_>>();
+        if lines.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let documents: Vec<Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(documents.len(), 2);
+    let [first, second] = &documents[..] else {
+        unreachable!()
+    };
+    assert_eq!(first["event"]["action"], "auth.login");
+    assert_eq!(first["event"]["outcome"], "failure");
+    assert_eq!(first["event"]["reason"], "invalid_password");
+    assert_eq!(first["user"]["name"], "jo");
+    assert_eq!(first["source"]["ip"], "192.0.2.7");
+    assert_eq!(first["gantry"]["audit"]["audit_hash"], sign_in.entry_hash);
+    assert_eq!(second["event"]["outcome"], "success");
+    assert_eq!(second["event"]["id"], format!("aud-{}", forwarded.id));
+    assert!(!other.exists());
+
+    let line = format_cef_line(&SinkEvent::from_audit_entry(&sign_in));
+    for part in [
+        "|auth.login|auth.login failure|",
+        " act=auth.login outcome=failure suser=jo duser=jo src=192.0.2.7 reason=invalid_password ",
+        &format!("cs1={} cs1Label=AuditHash", sign_in.entry_hash),
+    ] {
+        assert!(line.contains(part), "{part} is not in {line}");
+    }
 }

@@ -55,9 +55,11 @@ pub fn attempt_controlled_decryption(
         }
     }
 
-    if bytes.starts_with(b"PK\x03\x04") {
+    let preceded = gantry_services::preceded_document(bytes);
+    if bytes.starts_with(b"PK\x03\x04") || preceded.is_zip {
         return try_decrypt_zip(bytes, &candidates);
     }
+    let bytes = preceded.pdf.unwrap_or(bytes);
     if bytes.starts_with(b"%PDF-") {
         return try_decrypt_pdf(bytes, &candidates);
     }
@@ -113,6 +115,8 @@ fn try_decrypt_zip(bytes: &[u8], candidates: &[(String, &'static str)]) -> Decry
         };
     }
 
+    // Why the archive could not be rebuilt with a password that opened its first file.
+    let mut opened_but: Option<String> = None;
     // Council M7: Probe the first encrypted entry cheaply before rebuilding the entire archive.
     for (pw, source) in candidates {
         let probe_ok = match archive.by_index_decrypt(enc_idx, pw.as_bytes()) {
@@ -125,14 +129,27 @@ fn try_decrypt_zip(bytes: &[u8], candidates: &[(String, &'static str)]) -> Decry
         if !probe_ok {
             continue;
         }
-        if let Ok((rebuilt, count)) = decrypt_zip_with_password(bytes, pw.as_bytes()) {
-            return DecryptOutcome::Decrypted {
-                format: "zip".to_string(),
-                password_source: (*source).to_string(),
-                entries_decrypted: count,
-                plaintext_bytes: rebuilt,
-            };
+        match decrypt_zip_with_password(bytes, pw.as_bytes()) {
+            Ok((rebuilt, count)) => {
+                return DecryptOutcome::Decrypted {
+                    format: "zip".to_string(),
+                    password_source: (*source).to_string(),
+                    entries_decrypted: count,
+                    plaintext_bytes: rebuilt,
+                };
+            }
+            Err(e) => opened_but = Some(e.to_string()),
         }
+    }
+
+    if let Some(problem) = opened_but {
+        return DecryptOutcome::FailedClosed {
+            format: "zip".to_string(),
+            reason: format!("Encrypted ZIP archive could not be opened completely: {problem}"),
+            remediation:
+                "Re-package the files without password encryption, or as smaller archives with one password each."
+                    .to_string(),
+        };
     }
 
     DecryptOutcome::FailedClosed {
@@ -149,10 +166,6 @@ fn try_decrypt_zip(bytes: &[u8], candidates: &[(String, &'static str)]) -> Decry
 
 fn decrypt_zip_with_password(bytes: &[u8], password: &[u8]) -> anyhow::Result<(Vec<u8>, usize)> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    if archive.len() > MAX_ARCHIVE_ENTRIES {
-        anyhow::bail!("Encrypted archive exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})");
-    }
-
     let mut out_cursor = Cursor::new(Vec::new());
     let mut decrypted_count = 0usize;
     let mut total_bytes = 0usize;
@@ -160,12 +173,18 @@ fn decrypt_zip_with_password(bytes: &[u8], password: &[u8]) -> anyhow::Result<(V
         let mut writer = ZipWriter::new(&mut out_cursor);
         let opts =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index_decrypt(i, password)?;
+        let count = archive.len();
+        for i in 0..count {
+            let mut entry = archive
+                .by_index_decrypt(i, password)
+                .map_err(|e| anyhow::anyhow!("file {} of {}: {e}", i + 1, count))?;
             let name = entry.name()?.into_owned();
             // Enforce strict Zip-Slip confinement during reassembly
-            if name.starts_with('/') || name.contains("..") || name.contains('\\') {
-                anyhow::bail!("Encrypted archive contains unsafe entry path '{name}'");
+            if name.starts_with('/')
+                || name.contains('\\')
+                || name.split('/').any(|part| part == "..")
+            {
+                anyhow::bail!("it contains the unsafe path '{name}'");
             }
             if entry.is_dir() {
                 continue;
@@ -176,7 +195,10 @@ fn decrypt_zip_with_password(bytes: &[u8], password: &[u8]) -> anyhow::Result<(V
                 .take((remaining + 1) as u64)
                 .read_to_end(&mut buf)?;
             if read_n > remaining {
-                anyhow::bail!("Decrypted archive content exceeds size budget");
+                anyhow::bail!(
+                    "its contents are larger than {} MB",
+                    MAX_DECRYPTED_TOTAL_BYTES / (1024 * 1024)
+                );
             }
             total_bytes += read_n;
             writer.start_file(&name, opts)?;
@@ -358,6 +380,37 @@ mod tests {
             zw.finish().unwrap();
         }
         cur.into_inner()
+    }
+
+    #[test]
+    fn says_what_is_wrong_when_the_password_is_right() {
+        let zip = |files: &[(&str, &str, usize)]| {
+            let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+            for (name, password, size) in files {
+                let options = SimpleFileOptions::default()
+                    .with_aes_encryption(zip::AesMode::Aes256, password);
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(&vec![b'a'; *size]).unwrap();
+            }
+            writer.finish().unwrap().into_inner()
+        };
+        let open = |bytes: &[u8]| attempt_controlled_decryption(bytes, "a.zip", Some("one"), &[]);
+
+        let dots = open(&zip(&[("reports/report..final.txt", "one", 9)]));
+        assert!(matches!(dots, DecryptOutcome::Decrypted { .. }), "{dots:?}");
+        for (files, expected) in [
+            (vec![("../a.txt", "one", 9)], "unsafe path"),
+            (vec![("a", "one", 9), ("b", "two", 9)], "file 2 of 2"),
+            (vec![("a", "one", MAX_DECRYPTED_TOTAL_BYTES + 1)], "64 MB"),
+            (vec![("a", "two", 9)], "candidate password"),
+        ] {
+            match open(&zip(&files)) {
+                DecryptOutcome::FailedClosed { reason, .. } => {
+                    assert!(reason.contains(expected), "{reason}")
+                }
+                other => panic!("{expected}: {other:?}"),
+            }
+        }
     }
 
     #[test]
