@@ -591,6 +591,7 @@ Source: `crates/gantry-core/src/directional.rs` (`validate_callback_url`, `deliv
 
 - Email is sent only if `GANTRY_NOTIFY_SMTP_ADDR` is set and the recipient has an email address. On submission the recipient is the submitting user; on review it is the original submitter.
 - Plain SMTP with `EHLO gantry.local`, 10-second timeouts. No TLS or authentication in the code.
+- With the Australian markings, each message has an `X-Protective-Marking` header and a subject marking, written as the Email Protective Marking Standard has them (for example `SEC=OFFICIAL:Sensitive`). `ORIGIN` is the address in `GANTRY_NOTIFY_SMTP_FROM`, so use one that belongs to your agency. With TLP markings, the subject has the marking and there is no header.
 - Example: `GANTRY_NOTIFY_SMTP_ADDR=mailrelay.corp.internal:25`, `GANTRY_NOTIFY_SMTP_FROM=gantry@agency.gov.au`
 
 ---

@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **`SEC=TOP-SECRET` was read as SECRET.** That is how the government's email marking standard writes it, and lower case was not read at all. Mail so marked was let through to a SECRET system. The standard's other fields are now read too: `NATIONAL-CABINET`, `REL`, codeword, foreign government, and exclusive-for caveats, and the privacy, legal, and secrecy markers. Mail with a codeword, foreign government, or exclusive-for caveat is always held.
+- Markings are found when they are written with hyphens, underscores, or no space, such as `TLP-RED` in a file name, and `//REL FVEY` counts as a releasability caveat.
 - **`GANTRY_REQUIRE_MFA` now checks that a second factor was used to sign in,** not only that the person has one set up. Single sign-on never asked for it.
 - **A file that was rejected in review could be shared externally** if more than 500 newer transfers existed, because only those were checked. A file whose approval was older than that could not be shared, although it should have been. The check now looks up every transfer of the file.
 - **The list of quarantined transfers showed items to people who are not cleared for the marking found inside the file.** Opening one was already refused.
@@ -45,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Emails about transfers use the government's spelling of markings.** Gantry wrote `SEC=OFFICIAL: Sensitive` with a space, which mail systems set up as Microsoft suggests take to be OFFICIAL. The messages also have the date, ID, and encoding headers that they lacked, and file names with accents arrive intact.
 - **The console offers the deployment's own markings everywhere.** Submitting a file, creating a user, and looking up an indicator only offered TLP markings, so with the Australian preset the real names were not shown and `TOP SECRET` could not be chosen.
 - **Looking up an indicator with a restricted marking checks the local badlist.** The page said so, but the lookup was refused before that, so a known bad file was not reported. Nothing is sent to outside services, as before.
 - **The monthly transfer report left out approvals of transfers submitted in an earlier month,** so they were in no report once that month's had been made. A transfer is now in the report of each month in which it was submitted or reviewed. The CSV also says who approved and who rejected, and the highest marking found.

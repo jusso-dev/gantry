@@ -334,6 +334,7 @@ fn inspect(
 
     // 6. Detect caveats (case-sensitive uppercase tokens to avoid HTML `rel=` prose false positives)
     //    and match per-policy dirty words (whitespace-collapsed, case-insensitive).
+    //    The email standard writes them as fields, in any case and with hyphens.
     let known_caveats = [
         "AUSTEO",
         "AGAO",
@@ -348,13 +349,24 @@ fn inspect(
     for seg in &segments {
         let normalized_ws = collapse_whitespace(&seg.text);
         let upper_ws = normalized_ws.to_ascii_uppercase();
+        let without_hyphens = with_spaces_for_hyphens(&normalized_ws);
+        let fields = caveat_fields(&normalized_ws);
+        let has_caveat = |name: &str| {
+            // Case-sensitive uppercase match for known caveats to avoid prose false positives
+            contains_word_token(&normalized_ws, name)
+                || contains_word_token(&without_hyphens, name)
+                || fields.iter().any(|field| field == name)
+        };
 
         for cav in known_caveats {
-            // Case-sensitive uppercase match for known caveats to avoid prose false positives
-            if contains_word_token(&normalized_ws, cav) {
+            if has_caveat(cav) {
                 found_caveats.insert(cav.to_string());
             }
         }
+        if releasable_to_regex().is_match(&normalized_ws) {
+            found_caveats.insert("REL TO".to_string());
+        }
+        found_caveats.extend(fields.iter().cloned());
 
         // Check policy blocked_caveats (case-sensitive uppercase; normalize bare "REL" to "REL TO"
         // unless appearing inside explicit caveat delimiters like "//REL" or "REL TO")
@@ -365,11 +377,12 @@ fn inspect(
             }
             let target_tok = trimmed.to_ascii_uppercase();
             let matched = if target_tok == "REL" {
-                contains_word_token(&normalized_ws, "REL TO")
+                has_caveat("REL TO")
+                    || releasable_to_regex().is_match(&normalized_ws)
                     || normalized_ws.contains("//REL")
                     || normalized_ws.contains("REL/")
             } else {
-                contains_word_token(&normalized_ws, &target_tok)
+                has_caveat(&target_tok)
             };
             if matched {
                 report.blocked_caveat_hits.push(KeywordHit {
@@ -408,6 +421,18 @@ fn inspect(
                 report.exceeds_declared_classification = true;
                 report.hold_reasons.push(format!(
                     "Embedded releasability caveat '{cav}' is missing from declared classification '{declared_classification}'"
+                ));
+            }
+        }
+        // Nobody can declare these, so a person has to look.
+        for cav in &report.detected_caveats {
+            if ["CODEWORD ", "FOREIGN GOVERNMENT ", "EXCLUSIVE FOR "]
+                .iter()
+                .any(|kind| cav.starts_with(kind))
+            {
+                report.exceeds_declared_classification = true;
+                report.hold_reasons.push(format!(
+                    "Embedded caveat '{cav}' limits who may have the file"
                 ));
             }
         }
@@ -1920,9 +1945,10 @@ fn infer_classification_from_label_name(
     label_name: &str,
     markings: &ClassificationEngine,
 ) -> Option<String> {
-    let upper = collapse_whitespace(label_name).to_ascii_uppercase();
+    let upper = with_spaces_for_hyphens(label_name).to_ascii_uppercase();
     let candidates: &[(&str, &str)] = &[
         ("TOP SECRET", "TOP SECRET"),
+        ("TOPSECRET", "TOP SECRET"),
         ("SECRET", "SECRET"),
         ("PROTECTED", "PROTECTED"),
         ("OFFICIAL: SENSITIVE", "OFFICIAL: Sensitive"),
@@ -1966,21 +1992,22 @@ fn compiled_marking_regexes() -> &'static (Regex, Vec<(Regex, &'static str)>) {
     static RE: OnceLock<(Regex, Vec<(Regex, &'static str)>)> = OnceLock::new();
     RE.get_or_init(|| {
         let sec_re = Regex::new(
-            r"(?i)\bSEC\s*=\s*(TOP[\s_]+SECRET|SECRET|PROTECTED|OFFICIAL\s*:\s*SENSITIVE|OFFICIAL|UNOFFICIAL)\b",
+            r"(?i)\bSEC\s*=\s*(TOP[\s_\p{Pd}]*SECRET|SECRET|PROTECTED|OFFICIAL[\s:_\p{Pd}]+SENSITIVE|OFFICIAL|UNOFFICIAL)\b",
         )
         .expect("sec regex");
         // Strict uppercase word-boundary matching so plain banners (`PROTECTED`, `SECRET`,
         // `OFFICIAL`) match inside headers/footers/paragraphs even with trailing whitespace,
         // without triggering on lowercase English prose like "a secret recipe".
         let patterns: &[(&str, &str)] = &[
-            (r"\bTOP\s+SECRET\b", "TOP SECRET"),
+            // The email standard has "TOP-SECRET".
+            (r"\bTOP[\s_\p{Pd}]*SECRET\b", "TOP SECRET"),
             // The colon is often a space or hyphen, and cannot be used in Windows file names.
-            (r"\bOFFICIAL[\s:-]+(?:SENSITIVE|Sensitive)\b", "OFFICIAL: Sensitive"),
-            (r"\bTLP\s*:\s*AMBER\+STRICT\b", "TLP:AMBER+STRICT"),
-            (r"\bTLP\s*:\s*RED\b", "TLP:RED"),
-            (r"\bTLP\s*:\s*AMBER\b", "TLP:AMBER"),
-            (r"\bTLP\s*:\s*GREEN\b", "TLP:GREEN"),
-            (r"\bTLP\s*:\s*CLEAR\b", "TLP:CLEAR"),
+            (r"\bOFFICIAL[\s:_\p{Pd}]+(?:SENSITIVE|Sensitive)\b", "OFFICIAL: Sensitive"),
+            (r"\bTLP[\s:_\p{Pd}]+AMBER[\s+_\p{Pd}]+STRICT\b", "TLP:AMBER+STRICT"),
+            (r"\bTLP[\s:_\p{Pd}]+RED\b", "TLP:RED"),
+            (r"\bTLP[\s:_\p{Pd}]+AMBER\b", "TLP:AMBER"),
+            (r"\bTLP[\s:_\p{Pd}]+GREEN\b", "TLP:GREEN"),
+            (r"\bTLP[\s:_\p{Pd}]+CLEAR\b", "TLP:CLEAR"),
             (r"\bSECRET\b", "SECRET"),
             (r"\bPROTECTED\b", "PROTECTED"),
             (r"\bOFFICIAL\b", "OFFICIAL"),
@@ -2031,6 +2058,55 @@ fn scan_segment_for_markings(
             }
         }
     }
+}
+
+/// "Releasable to" without the "TO": `//REL AUS/GBR`, or followed by countries.
+fn releasable_to_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"//\s*REL\b|\bREL (?:FVEY\b|[A-Z]{3}(?: ?[/,] ?[A-Z]{3})+\b)")
+            .expect("rel regex")
+    })
+}
+
+/// The caveats and information management markers in the fields of the email standard, such as
+/// `CAVEAT=SH:NATIONAL-CABINET` and `ACCESS=Personal-Privacy`, as they are written elsewhere.
+fn caveat_fields(text: &str) -> Vec<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:CAVEAT\s*=\s*(SH|RI|C|FG)\s*:|ACCESS\s*=)\s*([\p{L}\p{N}][^,\]\r\n]{0,80})",
+        )
+        .expect("caveat field regex")
+    });
+    re.captures_iter(text)
+        .filter_map(|cap| {
+            let kind = cap.get(1).map_or("", |m| m.as_str()).to_ascii_uppercase();
+            let value = with_spaces_for_hyphens(&cap[2]).to_ascii_uppercase();
+            match kind.as_str() {
+                "C" => Some(format!("CODEWORD {value}")),
+                "FG" => Some(format!("FOREIGN GOVERNMENT {value}")),
+                "RI" if value.starts_with("REL") => Some("REL TO".to_string()),
+                // `ACCESS=` is also written in program settings, so only what the standard allows.
+                "" => ["LEGAL PRIVILEGE", "LEGISLATIVE SECRECY", "PERSONAL PRIVACY"]
+                    .into_iter()
+                    .find(|marker| value.starts_with(marker))
+                    .map(str::to_string),
+                _ => Some(value),
+            }
+        })
+        .collect()
+}
+
+fn with_spaces_for_hyphens(s: &str) -> String {
+    let spaced: String = s
+        .chars()
+        .map(|c| match c {
+            '-' | '_' | '\u{2010}'..='\u{2015}' => ' ',
+            c => c,
+        })
+        .collect();
+    collapse_whitespace(&spaced)
 }
 
 fn collapse_whitespace(s: &str) -> String {
@@ -2318,6 +2394,111 @@ mod tests {
     fn eml_with(headers: &str, body: &str) -> Vec<u8> {
         format!("From: a@agency.gov.au\r\nTo: b@partner.example\r\n{headers}\r\n\r\n{body}")
             .into_bytes()
+    }
+
+    #[test]
+    fn reads_every_marking_in_the_email_standard() {
+        let mut missed = Vec::new();
+        for (written, marking) in [
+            ("OFFICIAL:Sensitive", "OFFICIAL: Sensitive"),
+            ("OFFICIAL-Sensitive", "OFFICIAL: Sensitive"),
+            ("PROTECTED", "PROTECTED"),
+            ("SECRET", "SECRET"),
+            ("TOP-SECRET", "TOP SECRET"),
+        ] {
+            for headers in [
+                format!("Subject: Brief [SEC={written}]"),
+                format!("Subject: Brief\r\nX-Protective-Marking: VER=2018.4, NS=gov.au, SEC={written}, ORIGIN=a@agency.gov.au"),
+                format!("Subject: Brief [sec={}]", written.to_lowercase()),
+            ] {
+                let report = inspect_eml(&eml_with(&headers, "Hello"));
+                let read = report.highest_detected_marking.as_deref().unwrap_or_default();
+                if !read.eq_ignore_ascii_case(marking) {
+                    missed.push(format!("{headers:?} read as {:?}", report.highest_detected_marking));
+                }
+            }
+        }
+        for (written, caveat) in [
+            ("CAVEAT=SH:CABINET", "CABINET"),
+            ("CAVEAT=SH:NATIONAL-CABINET", "NATIONAL CABINET"),
+            ("CAVEAT=RI:AUSTEO", "AUSTEO"),
+            ("CAVEAT=RI:AGAO", "AGAO"),
+            ("CAVEAT=RI:REL AUS/CAN/GBR/NZL/USA", "REL"),
+            ("ACCESS=Legal-Privilege", "LEGAL PRIVILEGE"),
+            ("ACCESS=Personal-Privacy", "PERSONAL PRIVACY"),
+            ("ACCESS=Legislative-Secrecy", "LEGISLATIVE SECRECY"),
+        ] {
+            let headers = format!("Subject: Brief [SEC=PROTECTED, {written}]");
+            let report = inspect_eml(&eml_with(&headers, "Hello"));
+            if !report.detected_caveats.iter().any(|c| c.contains(caveat)) {
+                missed.push(format!("{written} read as {:?}", report.detected_caveats));
+            }
+        }
+        for (written, caveat) in [
+            ("CAVEAT=C:LOBSTER", "CODEWORD LOBSTER"),
+            ("CAVEAT=FG:USA caveat", "FOREIGN GOVERNMENT USA CAVEAT"),
+            (
+                "CAVEAT=SH:EXCLUSIVE-FOR J Citizen",
+                "EXCLUSIVE FOR J CITIZEN",
+            ),
+        ] {
+            let headers = format!("Subject: Brief [SEC=OFFICIAL, {written}]");
+            let report = inspect_eml(&eml_with(&headers, "Hello"));
+            if !report.hold_reasons.iter().any(|r| r.contains(caveat)) {
+                missed.push(format!("{written} was not held: {:?}", report.hold_reasons));
+            }
+        }
+        assert!(missed.is_empty(), "{}", missed.join("\n"));
+    }
+
+    #[test]
+    fn reads_markings_with_other_punctuation() {
+        let inspect = |name: &str, text: &str, engine: &ClassificationEngine| {
+            let lowest = engine.unrestricted().to_string();
+            inspect_file_markings_and_keywords(
+                text.as_bytes(),
+                name,
+                &lowest,
+                &lowest,
+                &DirectionalPolicy::preset_external_exchange(),
+                engine,
+            )
+        };
+        let tlp = ClassificationEngine::default();
+        for (name, text, engine, marking) in [
+            ("TOP-SECRET plan.txt", "x", &au_engine(), "TOP SECRET"),
+            (
+                "a.txt",
+                "TOP\u{2011}SECRET\n\nPlan",
+                &au_engine(),
+                "TOP SECRET",
+            ),
+            ("a.txt", "TOPSECRET", &au_engine(), "TOP SECRET"),
+            ("TLP-RED report.txt", "x", &tlp, "TLP:RED"),
+            ("TLP_AMBER_STRICT.txt", "x", &tlp, "TLP:AMBER+STRICT"),
+            ("a.txt", "TLP AMBER", &tlp, "TLP:AMBER"),
+        ] {
+            let report = inspect(name, text, engine);
+            assert_eq!(
+                report.highest_detected_marking.as_deref(),
+                Some(marking),
+                "{name}: {text}"
+            );
+        }
+        for text in ["SECRET//REL FVEY", "SECRET//REL AUS/GBR", "REL AUS/CAN/USA"] {
+            let report = inspect("a.txt", text, &au_engine());
+            assert_eq!(report.detected_caveats, ["REL TO"], "{text}");
+        }
+        for harmless in [
+            "ACCESS=read-only",
+            "access = Granted",
+            "rel=\"stylesheet\"",
+            "REL ASE",
+        ] {
+            let report = inspect("a.txt", harmless, &au_engine());
+            assert!(report.detected_caveats.is_empty(), "{harmless}: {report:?}");
+            assert!(report.hold_reasons.is_empty(), "{harmless}: {report:?}");
+        }
     }
 
     #[test]
