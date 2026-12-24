@@ -146,6 +146,8 @@ fn legacy_workbooks_are_read_like_new_ones() {
     let (marking, cards, truncated, reasons) = workbook("PROTECTED", 1.0);
     assert_eq!(marking.as_deref(), Some("PROTECTED"));
     assert_eq!((cards, truncated), (0, false));
+    // Held for the marking, not because the file could not be read.
+    assert!(!reasons.is_empty() && reasons.iter().all(|r| r.contains("'PROTECTED' exceeds")));
     assert_eq!(workbook("Card 4111 1111 1111 1111", 1.0).1, 1);
     assert_eq!(workbook("Card", 4_111_111_111_111_111.0).1, 1);
     assert_eq!(
