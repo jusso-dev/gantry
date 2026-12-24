@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The audit log says what was changed.** Before, it only had that somebody saved a service, a policy, or an account. That a virus scanner was switched off, that a CDR policy now allows macros, or that somebody got the reviewer role could not be seen. Each changed field is now recorded with its value before and after, except for secrets.
+- **The audit log can be read in full on the status page.** A row opens to show its details, older entries can be loaded, and the filter finds actions by how they start. Before, it stopped after 50 entries, and the details were only in the export.
 - **More kinds of projects have a software bill of materials:** those that use Yarn, pnpm, Poetry, uv, PDM, Pipenv, Bundler, NuGet, .NET, or Gradle, and Python packages.
 - **Most public YARA rules can be used.** Hex alternatives, `for` loops, arithmetic, percentages, `@a[2]`, private and global rules, and rules that refer to each other are supported. When a file of rules is imported, each rule brings along the helper rules that it needs, and private rules are no longer reported as if they were detections. A rule that needs something Gantry does not have, such as the `pe` module, is refused with the reason.
 - **`GANTRY_TRUSTED_PROXIES`, for running behind a load balancer or reverse proxy.** Without it, everybody behind the proxy shares one limit on sign-in attempts, so one person guessing passwords could lock out the rest.
@@ -70,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- When there were too many requests from one network address, the console said that Gantry could not be reached. It now says what happened, and it comes back by itself, as it does after the server was restarted.
 - The import hash of Windows programs that import functions by number is the one that other tools have, and such functions are recognised. A program that imports `WSAStartup` by number now counts as one that uses the network.
 - The `ssdeep` hash of about one file in thirty was not the one that other tools have, so it could not be looked up elsewhere. A stored hash is corrected when the file is submitted again.
 - The advisories at `GANTRY_OSV_BUNDLE_PATH` are no longer read and parsed again for every file. If they cannot be read, or OSV.dev cannot be asked, the result says so instead of showing no vulnerabilities.

@@ -6,6 +6,7 @@ use gantry_models::{ServiceParam, ServiceSpec, ServiceStage};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::audit_detail::with_changes;
 use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
@@ -217,6 +218,7 @@ pub async fn update_service(
         .registry()
         .get_spec(&name)?
         .ok_or_else(|| ApiError::NotFound(format!("Service '{name}' not found")))?;
+    let before = spec.clone();
 
     if let Some(enabled) = patch.enabled {
         spec.enabled = enabled;
@@ -278,13 +280,11 @@ pub async fn update_service(
         spec.submission_params = params;
     }
 
+    let detail = with_changes(json!({ "enabled": spec.enabled }), Some(&before), &spec);
     state.engine.registry().update_service_spec(spec)?;
-    let _ = state.db().append_audit_log(
-        &admin.username,
-        "service.update",
-        &name,
-        "success",
-        json!({}),
-    );
+    let _ =
+        state
+            .db()
+            .append_audit_log(&admin.username, "service.update", &name, "success", detail);
     ok(json!({ "success": true }))
 }

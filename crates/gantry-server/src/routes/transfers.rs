@@ -44,6 +44,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::audit_detail::with_changes;
 use crate::auth::{extract_session_cookie, AdminUser, AuthUser, CallerAuth, SESSION_COOKIE_NAME};
 use crate::cdr_sandbox::protect_bytes_with_isolation;
 use crate::client_ip::ClientIp;
@@ -1306,23 +1307,28 @@ pub async fn put_directional_policy(
         .clamp(1, gantry_models::MAX_REQUIRED_APPROVALS);
     policy.updated_at = Utc::now();
 
+    let before = state.db().get_directional_policy(&policy.name)?;
     state.db().put_directional_policy(&policy)?;
     let _ = state.db().append_audit_log(
         &admin.username,
         "directional_policy.save",
         &policy.name,
         "success",
-        json!({
-            "is_builtin": policy.is_builtin,
-            "source_domain": policy.source_domain,
-            "target_domain": policy.target_domain,
-            "allow_low_to_high": policy.allow_low_to_high,
-            "allow_high_to_low": policy.allow_high_to_low,
-            "require_human_approval_high_to_low": policy.require_human_approval_high_to_low,
-            "required_approvals": policy.required_approvals,
-            "require_cdr_before_release": policy.require_cdr_before_release,
-            "require_dlp_clean": policy.require_dlp_clean,
-        }),
+        with_changes(
+            json!({
+                "is_builtin": policy.is_builtin,
+                "source_domain": policy.source_domain,
+                "target_domain": policy.target_domain,
+                "allow_low_to_high": policy.allow_low_to_high,
+                "allow_high_to_low": policy.allow_high_to_low,
+                "require_human_approval_high_to_low": policy.require_human_approval_high_to_low,
+                "required_approvals": policy.required_approvals,
+                "require_cdr_before_release": policy.require_cdr_before_release,
+                "require_dlp_clean": policy.require_dlp_clean,
+            }),
+            before.as_ref(),
+            &policy,
+        ),
     );
 
     ok(policy)
@@ -3808,16 +3814,20 @@ pub async fn put_connector(
         "connector.save",
         &conn.id,
         "success",
-        json!({
-            "name": conn.name,
-            "kind": conn.kind,
-            "enabled": conn.enabled,
-            "watch_subdir": conn.watch_subdir,
-            "output_subdir": conn.output_subdir,
-            "quarantine_subdir": conn.quarantine_subdir,
-            "profile_name": conn.profile_name,
-            "directional_policy_name": conn.directional_policy_name,
-        }),
+        with_changes(
+            json!({
+                "name": conn.name,
+                "kind": conn.kind,
+                "enabled": conn.enabled,
+                "watch_subdir": conn.watch_subdir,
+                "output_subdir": conn.output_subdir,
+                "quarantine_subdir": conn.quarantine_subdir,
+                "profile_name": conn.profile_name,
+                "directional_policy_name": conn.directional_policy_name,
+            }),
+            previous.as_ref(),
+            &conn,
+        ),
     );
 
     ok(conn)
@@ -5325,22 +5335,27 @@ pub async fn put_sso_provider(
     }
 
     p.updated_at = Utc::now();
+    let before = state.db().get_sso_provider(&p.id)?;
     state.db().put_sso_provider(&p)?;
     let _ = state.db().append_audit_log(
         &admin.username,
         "sso.save",
         &p.id,
         "success",
-        json!({
-            "name": p.name,
-            "kind": p.kind,
-            "enabled": p.enabled,
-            "issuer_url": p.issuer_url,
-            "role_mappings": p.role_mappings,
-            "clearance_mappings": p.clearance_mappings,
-            "allow_jit_provisioning": p.allow_jit_provisioning,
-            "enforces_mfa": p.enforces_mfa,
-        }),
+        with_changes(
+            json!({
+                "name": p.name,
+                "kind": p.kind,
+                "enabled": p.enabled,
+                "issuer_url": p.issuer_url,
+                "role_mappings": p.role_mappings,
+                "clearance_mappings": p.clearance_mappings,
+                "allow_jit_provisioning": p.allow_jit_provisioning,
+                "enforces_mfa": p.enforces_mfa,
+            }),
+            before.as_ref(),
+            &p,
+        ),
     );
 
     ok(p)

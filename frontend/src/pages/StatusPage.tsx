@@ -8,15 +8,13 @@ import {
   Lock,
   Plus,
   RefreshCw,
-  Search,
   Send,
   Shield,
   Trash2,
 } from 'lucide-react';
-import { ApiError, systemApi } from '../api/client';
+import { systemApi } from '../api/client';
 import type {
   AddSinkPayload,
-  AuditLogEntry,
   AvEngineSummaryItem,
   AvHealthResponse,
   AvTestResponse,
@@ -28,6 +26,7 @@ import type {
 import { bytesToSize, formatRelativeTime, formatTimestamp, formatUptime } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
+import { AuditLog } from '../components/AuditLog';
 import { CopyButton } from '../components/CopyButton';
 import { Modal } from '../components/Modal';
 
@@ -111,17 +110,6 @@ function formatSinkKind(kind: string): { label: string; badgeClass: string } {
   };
 }
 
-function formatAuditOutcome(outcome: string): string {
-  const norm = outcome.toLowerCase();
-  if (norm === 'ok' || norm === 'success' || norm === 'allowed' || norm === 'created' || norm === 'updated') {
-    return 'border-[var(--verdict-safe-rule)] bg-[var(--verdict-safe-bg)] text-[var(--verdict-safe)]';
-  }
-  if (norm === 'denied' || norm === 'failed' || norm === 'failure' || norm === 'error' || norm === 'blocked') {
-    return 'border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] text-[var(--verdict-critical)]';
-  }
-  return 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]';
-}
-
 export function StatusPage() {
   const { user } = useAuth();
   const isAdmin = Boolean(user?.is_admin);
@@ -137,13 +125,6 @@ export function StatusPage() {
   const [loading, setLoading] = useState(true);
 
   // Security Audit Log state (admin-only)
-  const [auditItems, setAuditItems] = useState<AuditLogEntry[]>([]);
-  const [auditTotal, setAuditTotal] = useState(0);
-  const [auditLoading, setAuditLoading] = useState(false);
-  const [auditActionFilter, setAuditActionFilter] = useState('');
-  const [auditFilter, setAuditFilter] = useState('');
-  const [auditError, setAuditError] = useState<string | null>(null);
-  const [auditRefused, setAuditRefused] = useState(false);
 
   // SIEM Sinks state
   const [sinks, setSinks] = useState<SinkStatus[]>([]);
@@ -249,30 +230,6 @@ export function StatusPage() {
     [isAdmin, toast, loadAvHealth, loadMde]
   );
 
-  const loadAudit = useCallback(async () => {
-    if (!canReadAudit) return;
-    setAuditLoading(true);
-    setAuditError(null);
-    try {
-      const res = await systemApi.audit({ limit: 50, action: auditFilter || undefined });
-      setAuditItems(Array.isArray(res?.items) ? res.items : []);
-      setAuditTotal(typeof res?.total === 'number' ? res.total : res?.items?.length ?? 0);
-      setAuditRefused(false);
-    } catch (err) {
-      setAuditRefused(err instanceof ApiError && err.statusCode === 403);
-      setAuditError(err instanceof Error ? err.message : 'Unable to load security audit log');
-    } finally {
-      setAuditLoading(false);
-    }
-  }, [canReadAudit, auditFilter]);
-
-  /** Setting a new filter reloads the page, and an unchanged one does not. */
-  const applyAuditFilter = () => {
-    const typed = auditActionFilter.trim();
-    if (typed === auditFilter) void loadAudit();
-    else setAuditFilter(typed);
-  };
-
   const refreshAll = useCallback(async () => {
     await Promise.all([
       load(),
@@ -280,9 +237,8 @@ export function StatusPage() {
       loadIcap(),
       loadMde(),
       loadAvHealth(),
-      canReadAudit ? loadAudit() : Promise.resolve(),
     ]);
-  }, [load, loadSinks, loadIcap, loadMde, loadAvHealth, canReadAudit, loadAudit]);
+  }, [load, loadSinks, loadIcap, loadMde, loadAvHealth]);
 
   useEffect(() => {
     void refreshAll();
@@ -1420,127 +1376,7 @@ export function StatusPage() {
       </section>
 
       {/* Security audit log (administrators and auditors) */}
-      {canReadAudit && (
-        <section className="g-surface overflow-hidden">
-          <div className="g-panel-header flex-wrap">
-            <div className="flex items-center gap-2">
-              <h2 className="text-[13px] font-semibold text-[var(--color-ink)]">
-                Security audit log
-              </h2>
-              {!auditRefused && (
-                <span className="text-[11px] tabular-nums text-[var(--color-muted)]">
-                  {auditTotal > auditItems.length
-                    ? `Newest ${auditItems.length} of ${auditTotal.toLocaleString()}`
-                    : `(${auditTotal.toLocaleString()})`}
-                </span>
-              )}
-            </div>
-
-            {!auditRefused && (
-            <div className="flex flex-wrap items-center gap-2">
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  applyAuditFilter();
-                }}
-                className="relative"
-              >
-                <Search
-                  className="w-3 h-3 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--color-muted)] pointer-events-none"
-                  strokeWidth={1.75}
-                />
-                <input
-                  type="text"
-                  value={auditActionFilter}
-                  onChange={(e) => setAuditActionFilter(e.target.value)}
-                  placeholder="Filter action (e.g. auth.login)"
-                  className="g-input h-7 w-full sm:w-52 pl-7 text-[11px]"
-                  aria-label="Filter audit log by action"
-                />
-              </form>
-              <button
-                type="button"
-                onClick={applyAuditFilter}
-                disabled={auditLoading}
-                className="g-btn-secondary h-7 px-2.5 text-[11px]"
-              >
-                <RefreshCw
-                  className={`w-3 h-3 ${auditLoading ? 'animate-spin' : ''}`}
-                  strokeWidth={1.75}
-                />
-                Refresh
-              </button>
-            </div>
-            )}
-          </div>
-
-          {auditRefused ? (
-            <div className="p-5 flex items-center gap-2.5 text-xs text-[var(--color-muted)]">
-              <Lock className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-              <span>
-                Reading the audit log needs the highest clearance as well as the auditor role, because
-                entries can name files of any classification.
-              </span>
-            </div>
-          ) : auditError ? (
-            <div className="px-4 py-6 text-xs text-[var(--verdict-critical)]">{auditError}</div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[580px] text-xs text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-[var(--color-rule)] text-[11px] font-medium text-[var(--color-muted)]">
-                    <th className="px-4 py-2 font-medium">Timestamp</th>
-                    <th className="px-4 py-2 font-medium">Actor</th>
-                    <th className="px-4 py-2 font-medium">Action</th>
-                    <th className="px-4 py-2 font-medium">Target</th>
-                    <th className="px-4 py-2 font-medium text-right">Outcome</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--color-rule)]">
-                  {auditItems.map((entry) => (
-                    <tr key={entry.id} className="g-row-hover">
-                      <td
-                        className="px-4 py-2 align-middle text-[11px] tabular-nums text-[var(--color-muted)] whitespace-nowrap"
-                        title={formatTimestamp(entry.ts)}
-                      >
-                        {formatRelativeTime(entry.ts)}
-                      </td>
-                      <td className="px-4 py-2 align-middle font-semibold text-[var(--color-ink)] whitespace-nowrap">
-                        {entry.actor || 'system'}
-                      </td>
-                      <td className="px-4 py-2 align-middle whitespace-nowrap">
-                        <span className="inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border border-[var(--color-rule-strong)] bg-[var(--color-paper-inset)] text-[10px] font-semibold text-[var(--color-ink-2)]">
-                          {entry.action}
-                        </span>
-                      </td>
-                      <td
-                        className="px-4 py-2 align-middle font-mono text-[11px] text-[var(--color-ink-2)] max-w-xs truncate"
-                        title={entry.target || undefined}
-                      >
-                        {entry.target || '—'}
-                      </td>
-                      <td className="px-4 py-2 align-middle text-right whitespace-nowrap">
-                        <span
-                          className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--radius-xs)] border text-[10px] font-semibold uppercase ${formatAuditOutcome(entry.outcome)}`}
-                        >
-                          {entry.outcome}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
-                  {!auditLoading && auditItems.length === 0 && (
-                    <tr>
-                      <td colSpan={5} className="px-4 py-8 text-center text-[var(--color-muted)]">
-                        No audit events recorded{auditFilter ? ` matching "${auditFilter}"` : ''}.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-      )}
+      {canReadAudit && <AuditLog />}
 
       {/* Add SIEM Sink Modal */}
       <Modal

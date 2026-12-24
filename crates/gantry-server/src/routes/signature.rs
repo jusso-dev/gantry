@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::audit_detail::with_changes;
 use crate::auth::{AdminUser, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
@@ -262,6 +263,7 @@ pub async fn update_signature(
     state
         .ensure_accessible(&user, &sig.classification)
         .map_err(|_| ApiError::NotFound(format!("Signature '{id}' not found")))?;
+    let before = sig.clone();
 
     if let Some(name) = input
         .name
@@ -320,7 +322,11 @@ pub async fn update_signature(
         "signature.update",
         &id,
         "success",
-        json!({ "name": sig.name, "sig_type": sig.sig_type, "classification": sig.classification }),
+        with_changes(
+            json!({ "name": sig.name, "sig_type": sig.sig_type, "classification": sig.classification }),
+            Some(&before),
+            &sig,
+        ),
     );
     ok(json!({ "success": true }))
 }
@@ -350,6 +356,7 @@ pub async fn change_signature_status(
         }
     };
 
+    let before = sig.status;
     sig.status = new_status;
     sig.last_modified = Utc::now();
     state.db().put_signature(&sig)?;
@@ -358,7 +365,7 @@ pub async fn change_signature_status(
         "signature.status",
         &id,
         "success",
-        json!({ "status": status_raw.trim().to_ascii_uppercase() }),
+        json!({ "name": sig.name, "status": sig.status, "status_before": before }),
     );
     ok(json!({ "success": true }))
 }
@@ -383,7 +390,7 @@ pub async fn delete_signature(
         "signature.delete",
         &id,
         "success",
-        json!({}),
+        json!({ "name": sig.name, "source": sig.source, "status": sig.status }),
     );
     ok(json!({ "success": true }))
 }

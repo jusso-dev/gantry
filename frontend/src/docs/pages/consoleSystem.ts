@@ -40,7 +40,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Any other error (network failure, `5xx`)',
-                'A Gantry API unreachable panel with the error message and a Retry connection button, which repeats the `whoami` call.',
+                'A Gantry cannot be reached panel with the error message. It repeats the `whoami` call every 10 seconds, or at Try now. After too many requests from one network address, it says so instead.',
               ],
             },
           ],
@@ -326,7 +326,7 @@ export const PAGES: DocPage[] = [
           headers: ['State', 'What is shown'],
           rows: [
             { cells: ['Loading (initial)', 'Connecting to Gantry…'] },
-            { cells: ['API unreachable', 'Gantry API unreachable, the error message, Retry connection'] },
+            { cells: ['API unreachable', 'Gantry cannot be reached, the error message, Try now'] },
             { cells: ['Unauthenticated', 'Sign-in page'] },
             { cells: ['Permission denied (`/admin/users` as non-admin)', 'Access restricted / `403` / Administrator access required'] },
             { cells: ['Render error', 'Runtime error panel with Return to Dashboard and Reload Page'] },
@@ -591,14 +591,14 @@ export const PAGES: DocPage[] = [
       },
       {
         id: 'flow-unreachable',
-        heading: 'Flow: recover from Gantry API unreachable',
+        heading: 'Flow: recover from Gantry cannot be reached',
         steps: [
           {
             title: 'Check the server',
             body: 'This panel appears instead of the sign-in page when `whoami` fails with anything other than `401` or `403`. Make sure the server is running and reachable.',
           },
           {
-            title: 'Click Retry connection',
+            title: 'Click Try now',
             body: 'If the server responds, the sign-in page or the console appears.',
           },
         ],
@@ -613,7 +613,7 @@ export const PAGES: DocPage[] = [
             { cells: ['Submitting', 'The button reads Signing in… and is disabled'] },
             { cells: ['MFA required', 'Authenticator code field and Verify and sign in'] },
             { cells: ['Error', 'Red box with the message'] },
-            { cells: ['API unreachable', 'Gantry API unreachable'] },
+            { cells: ['API unreachable', 'Gantry cannot be reached'] },
           ],
         },
       },
@@ -1082,12 +1082,13 @@ export const PAGES: DocPage[] = [
         id: 'audit-log',
         heading: 'Security audit log (administrators and auditors)',
         paragraphs: [
-          'The header shows `({total})`, or `Newest 50 of {total}` when there are more, an action filter field (placeholder `Filter action (e.g. auth.login)`) and a Refresh button. The table shows the 50 most recent matching entries, newest first. There is no paging, even when the total is over 50.',
+          'The table shows the 50 most recent matching entries, newest first. Load older entries adds 50 more. Entries that are written in the meantime wait behind Show {n} new entries, so that rows stay in place while you read.',
+          'Click a row to see its details: the exact time, the entry number, and what else was recorded. For a changed setting, that is each field with its value before and after. That a secret changed is shown, but not what it is.',
         ],
         table: {
           headers: ['Column', 'Content'],
           rows: [
-            { cells: ['Timestamp', 'Relative time; absolute time in the tooltip.'] },
+            { cells: ['Time', 'Exact time; relative time in the tooltip.'] },
             { cells: ['Actor', 'Username, or `system`.'] },
             {
               cells: [
@@ -1141,7 +1142,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Audit action filter',
                 'Empty (all actions)',
-                'Press Enter to apply. Matches the action exactly; a trailing `*` makes it a prefix match (for example `auth.*`).',
+                'Applies after a short pause, or at once with Enter. Finds actions that start with the text (for example `auth`).',
               ],
             },
             {
@@ -1419,14 +1420,14 @@ export const PAGES: DocPage[] = [
         steps: [
           { title: 'Scroll to Security audit log', body: 'Only administrators and auditors see this section. An auditor also needs the highest clearance, because entries can name files of any classification.' },
           {
-            title: 'Enter an action filter',
-            body: 'For example `auth.login`, or a prefix with a trailing `*` such as `user.*`.',
+            title: 'Type the start of an action',
+            body: 'For example `auth` or `user.update`. The list follows as you type, and the header says how many match.',
           },
           {
-            title: 'Press Enter or click Refresh',
-            body: 'Success: up to 50 newest matching rows, with the total in the header. No matches: "No audit events recorded matching "{filter}"." Failure: the error message replaces the table.',
+            title: 'Click a row',
+            body: 'It opens and shows what was recorded, and for a setting what was changed from what to what. Load older entries goes further back.',
           },
-          { title: 'Clear the filter', body: 'Empty the field and press Enter to show all actions again.' },
+          { title: 'Clear the filter', body: 'Empty the field to show all actions again.' },
         ],
       },
       {

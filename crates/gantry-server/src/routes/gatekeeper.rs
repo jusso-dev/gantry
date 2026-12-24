@@ -28,6 +28,7 @@ use gantry_store::redact_list_sources;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::audit_detail::with_changes;
 use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::enterprise_auth::ApiRateLimiter;
 use crate::error::{ApiError, ApiResult};
@@ -296,6 +297,7 @@ pub async fn put_profile(
     let existing = state.db().get_gatekeeper_profile(&normalized_name)?;
     let is_new_custom = existing.is_none() && !is_builtin;
     let base = existing
+        .clone()
         .or_else(|| builtin_profile_preset(&normalized_name))
         .unwrap_or_else(GatekeeperProfile::preset_default);
 
@@ -352,10 +354,14 @@ pub async fn put_profile(
         "gatekeeper_profile.save",
         &profile.name,
         "success",
-        json!({
-            "is_builtin": profile.is_builtin,
-            "channel": profile.channel,
-        }),
+        with_changes(
+            json!({
+                "is_builtin": profile.is_builtin,
+                "channel": profile.channel,
+            }),
+            existing.as_ref(),
+            &profile,
+        ),
     );
     ok(profile)
 }
@@ -667,6 +673,7 @@ pub async fn put_dlp_policy(
     policy.name = normalized_name;
 
     let value = serde_json::to_value(&policy)?;
+    let before = state.db().get_dlp_policy_json(&policy.name)?;
     state
         .db()
         .put_dlp_policy_json(&policy.name, is_builtin, &value)?;
@@ -675,11 +682,15 @@ pub async fn put_dlp_policy(
         "dlp_policy.save",
         &policy.name,
         "success",
-        json!({
-            "is_builtin": is_builtin,
-            "enabled": policy.enabled,
-            "custom_rule_count": policy.custom_rules.len(),
-        }),
+        with_changes(
+            json!({
+                "is_builtin": is_builtin,
+                "enabled": policy.enabled,
+                "custom_rule_count": policy.custom_rules.len(),
+            }),
+            before.as_ref(),
+            &value,
+        ),
     );
     ok(policy)
 }

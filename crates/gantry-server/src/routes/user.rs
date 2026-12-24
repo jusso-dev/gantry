@@ -10,6 +10,7 @@ use gantry_store::{hash_password, verify_password, StoreError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::audit_detail::with_changes;
 use crate::auth::{extract_session_cookie, AdminUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
@@ -433,7 +434,7 @@ pub async fn save_user(
             audit_action,
             &updated_user.username,
             "success",
-            json!({
+            with_changes(json!({
                 "is_admin": updated_user.is_admin,
                 "is_active": updated_user.is_active,
                 "classification": updated_user.classification,
@@ -442,7 +443,7 @@ pub async fn save_user(
                 "api_keys_revoked": revoked_credentials,
                 "shares_and_workflows_revoked": revoked_shares_and_workflows,
                 "must_change_password": state.db().is_password_change_due(&updated_user.username)?,
-            }),
+            }), Some(&existing_snapshot), &updated_user),
         );
         return ok(json!({ "success": true }));
     }

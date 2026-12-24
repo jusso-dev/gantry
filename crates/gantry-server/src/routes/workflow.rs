@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::audit_detail::with_changes;
 use crate::auth::{AdminUser, AuthUser};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
@@ -82,6 +83,19 @@ pub struct WorkflowInput {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub origin: Option<String>,
+}
+
+/// For the audit log. A workflow can mark alerts as harmless without anybody looking at them.
+fn what_it_does(wf: &Workflow) -> Value {
+    json!({
+        "name": wf.name,
+        "classification": wf.classification,
+        "enabled": wf.enabled,
+        "query": wf.query,
+        "status": wf.status,
+        "priority": wf.priority,
+        "labels": wf.labels,
+    })
 }
 
 fn parse_optional_priority(val: Option<&str>) -> ApiResult<Option<AlertPriority>> {
@@ -169,7 +183,7 @@ pub async fn create_workflow(
         "workflow.create",
         &workflow_id,
         "success",
-        json!({ "name": wf.name, "classification": wf.classification }),
+        what_it_does(&wf),
     );
     ok(json!({ "workflow_id": workflow_id }))
 }
@@ -188,6 +202,7 @@ pub async fn update_workflow(
     state
         .ensure_accessible(&user, &wf.classification)
         .map_err(|_| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
+    let before = wf.clone();
 
     // Prevent cross-clearance escalation when editing a workflow authored by a higher-clearance
     // creator (`F-3bf5da2b7a`): if the editor's clearance does not dominate the original creator,
@@ -252,7 +267,7 @@ pub async fn update_workflow(
         "workflow.update",
         &id,
         "success",
-        json!({ "name": wf.name, "classification": wf.classification }),
+        with_changes(what_it_does(&wf), Some(&before), &wf),
     );
     ok(json!({ "success": true }))
 }
@@ -272,10 +287,13 @@ pub async fn delete_workflow(
         .map_err(|_| ApiError::NotFound(format!("Workflow '{id}' not found")))?;
 
     state.db().delete_workflow(&id)?;
-    let _ =
-        state
-            .db()
-            .append_audit_log(&user.username, "workflow.delete", &id, "success", json!({}));
+    let _ = state.db().append_audit_log(
+        &user.username,
+        "workflow.delete",
+        &id,
+        "success",
+        what_it_does(&wf),
+    );
     ok(json!({ "success": true }))
 }
 

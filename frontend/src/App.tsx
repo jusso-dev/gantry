@@ -78,7 +78,7 @@ function AdminRoute({ children }: { children: React.ReactNode }) {
 }
 
 function AuthGate() {
-  const { status, user, errorMessage, refresh } = useAuth();
+  const { status, user, errorMessage, isBusy, refresh } = useAuth();
 
   if (status === 'loading') {
     return (
@@ -97,11 +97,17 @@ function AuthGate() {
         <div className="max-w-md w-full g-surface p-6 space-y-4">
           <div className="flex items-center gap-2.5">
             <AlertTriangle className="w-5 h-5 text-[var(--verdict-suspicious)] shrink-0" strokeWidth={1.75} />
-            <h1 className="text-base font-semibold">Gantry API unreachable</h1>
+            <h1 className="text-base font-semibold">
+              {isBusy ? 'Too many requests' : 'Gantry cannot be reached'}
+            </h1>
           </div>
-          <p className="text-xs text-[var(--color-ink-2)] leading-relaxed">{errorMessage}</p>
+          <p role="status" className="text-xs text-[var(--color-ink-2)] leading-relaxed">
+            {isBusy
+              ? 'Gantry had more requests from your network address in the last minute than it allows. It works again shortly, and this page tries again by itself.'
+              : `${errorMessage}. This page tries again by itself.`}
+          </p>
           <button type="button" onClick={() => void refresh()} className="g-btn-primary">
-            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} /> Retry connection
+            <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.75} /> Try now
           </button>
         </div>
       </div>

@@ -390,7 +390,13 @@ pub async fn add_badlist(
         "badlist.upsert",
         &id,
         "success",
-        json!({ "classification": saved.classification, "enabled": saved.enabled }),
+        json!({
+            "classification": saved.classification,
+            "enabled": saved.enabled,
+            "entry_type": saved.entry_type,
+            "tag": saved.tag,
+            "signature": saved.signature,
+        }),
     );
     ok(json!({
         "hash": id,
@@ -565,7 +571,13 @@ pub async fn add_safelist(
         "safelist.upsert",
         &id,
         "success",
-        json!({ "classification": saved.classification, "enabled": saved.enabled }),
+        json!({
+            "classification": saved.classification,
+            "enabled": saved.enabled,
+            "entry_type": saved.entry_type,
+            "tag": saved.tag,
+            "signature": saved.signature,
+        }),
     );
     ok(json!({
         "hash": id,

@@ -3113,7 +3113,7 @@ curl -s -X POST -H "Authorization: Bearer $GANTRY_APIKEY" -H 'Content-Type: appl
 **Behaviour notes:**
 
 - `creator` and `edited_by` are set to the caller. `creation_date` and `last_edit` are set to now. `hit_count` is `0`.
-- Audit log action: `workflow.create` with details `{name, classification}`.
+- Audit log action: `workflow.create` with details `{name, classification, enabled, query, status, priority, labels}`.
 - Workflows that are enabled are evaluated automatically against new alerts in this order:
   1. workflows that set `MALICIOUS`
   2. then `NON-MALICIOUS`
@@ -3156,7 +3156,7 @@ curl -s -X POST -H "Authorization: Bearer $GANTRY_ADMIN_APIKEY" -H 'Content-Type
 
 - If the caller is not the creator, and the caller's clearance does not dominate the creator's classification (or the creator no longer exists), `creator` is re-bound to the caller.
 - `last_edit` is set to now and `edited_by` to the caller.
-- Audit log action: `workflow.update` with details `{name, classification}`.
+- Audit log action: `workflow.update` with the same details as `workflow.create`, and `changes`.
 
 #### `DELETE /api/v4/workflow/{id}`
 
@@ -3170,7 +3170,7 @@ curl -s -X POST -H "Authorization: Bearer $GANTRY_ADMIN_APIKEY" -H 'Content-Type
 
 **Errors:** Common auth errors; 404 `Workflow '<id>' not found`.
 
-**Behaviour notes:** Audit log action: `workflow.delete` with details `{}`.
+**Behaviour notes:** Audit log action: `workflow.delete` with the same details as `workflow.create`.
 
 #### `POST /api/v4/workflow/{id}/run`
 
@@ -3366,7 +3366,7 @@ curl -s -H "Authorization: Bearer $GANTRY_APIKEY" --get \
 - 400 `validate_sink_url` messages, for example `SIEM sink host '<h>' is blocked (cloud metadata / link-local address)`.
 - 422 (plain text) for wrong field types.
 
-**Behaviour notes:** Audit log action: `service.update` with details `{}`.
+**Behaviour notes:** Audit log action: `service.update` with details `{enabled, changes}`.
 
 ---
 
@@ -3492,7 +3492,7 @@ curl -s -X POST -H "Authorization: Bearer $GANTRY_ADMIN_APIKEY" -H 'Content-Type
 
 **Errors:** Common auth errors; 404 `Signature '<id>' not found`; the same validation errors as POST.
 
-**Behaviour notes:** Audit log action: `signature.update` with details `{name, sig_type, classification}`.
+**Behaviour notes:** Audit log action: `signature.update` with details `{name, sig_type, classification, changes}`.
 
 #### `PUT /api/v4/signature/change_status/{id}/{status}`
 
@@ -3517,7 +3517,7 @@ curl -s -X POST -H "Authorization: Bearer $GANTRY_ADMIN_APIKEY" -H 'Content-Type
 - 404 `Signature '<id>' not found`.
 - 400 `Invalid signature status '<UPPERCASED>'; expected DEPLOYED, NOISY, or DISABLED`.
 
-**Behaviour notes:** Sets `last_modified`. Audit log action: `signature.status` with details `{status}`.
+**Behaviour notes:** Sets `last_modified`. Audit log action: `signature.status` with details `{name, status, status_before}`.
 
 #### `DELETE /api/v4/signature/{id}`
 
@@ -3531,7 +3531,7 @@ curl -s -X POST -H "Authorization: Bearer $GANTRY_ADMIN_APIKEY" -H 'Content-Type
 
 **Errors:** Common auth errors; 404 `Signature '<id>' not found`.
 
-**Behaviour notes:** Audit log action: `signature.delete` with details `{}`.
+**Behaviour notes:** Audit log action: `signature.delete` with details `{name, source, status}`.
 
 ---
 
@@ -3855,7 +3855,7 @@ Sources: `crates/gantry-server/src/routes/{cdr,gatekeeper,tip}.rs`, with models 
 - `400 "sys.max_expansion_ratio must be a finite number >= 1.0"`
 - `400 "Invalid CDR policy action '<x>'; expected 'sanitise', 'allow', or 'disallow'"` (from `on_disallowed_member`)
 
-**Behaviour notes:** Writes audit action `cdr.policy.save` with target `<name>`, result `success` and detail `{ "is_builtin": bool }`.
+**Behaviour notes:** Writes audit action `cdr.policy.save` with target `<name>`, result `success` and detail `{ "is_builtin": bool, "changes": {...} }`.
 
 #### `DELETE /api/v4/cdr/policy/{name}`
 **Auth:** `AdminUser`. No MFA check.
@@ -6867,6 +6867,8 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `action` | string | No | none | Exact match. A trailing `*` gives a prefix match (SQL `LIKE 'prefix%'`). Blank is ignored. |
 
 **Response:** `{ items: AuditLogEntry[], total, limit, offset }`. `total` is the count matching the filter.
+
+**What was changed.** When an existing setting is saved, `detail.changes` has each field that is different: `{ "pdf.javascript": { "from": "sanitise", "to": "allow" } }`. For a new one, `detail.created` is `true`. That is so for services, signatures, workflows, CDR, DLP and transfer policies, gatekeeper profiles, connectors, single sign-on providers, and users. Values of secrets, DLP patterns, and dirty words are `[hidden]`. Long values are cut after 200 characters, and an entry lists up to 60 fields (`more_changes` says how many are left).
 **Errors:** 401, or 403 `Administrator or auditor role required` or `The audit log can name files of any classification, so reading it needs {marking} clearance`. Axum 400 (plain text) for a non-numeric `limit` or `offset`.
 
 #### `GET /api/v4/system/audit/verify`

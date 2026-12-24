@@ -124,19 +124,21 @@ Header **Service health** with `{n} services`.
 
 Rows are in server order (alphabetical by service name). Empty state: `No service telemetry reported yet.`
 
-### Security audit log (administrators only)
+### Security audit log (administrators and auditors)
 
-Header **Security audit log** with `({total})`, an action filter field (placeholder `Filter action (e.g. auth.login)`, aria-label `Filter audit log by action`) and a **Refresh** button.
+Header **Security audit log** with how many entries there are, a filter field (placeholder `Action starts with, e.g. auth`) and a **Refresh** button.
 
 | Column | Content |
 | --- | --- |
-| **Timestamp** | Relative time; absolute time in tooltip. |
+| **Time** | Exact time; relative time in tooltip. |
 | **Actor** | Username, or `system`. |
 | **Action** | Action code, for example `auth.login`, `auth.logout`, `auth.apikey.create`, `user.create`, `user.update`, `user.password_change`, `user.delete`, `user.mfa.reset`, `service.update`, `siem.sink.add`, `siem.sink.delete`, `siem.dlq.replay`. |
 | **Target** | Target identifier, or `—`. |
 | **Outcome** | Badge. Green for `ok`, `success`, `allowed`, `created`, `updated`; red for `denied`, `failed`, `failure`, `error`, `blocked`; blue for anything else (for example `mfa_challenge`, `rate_limited`). |
 
-Shows the 50 most recent matching entries, newest first (`ORDER BY id DESC`). There is no paging in the UI even though `({total})` may exceed 50.
+Shows the 50 most recent matching entries, newest first. **Load older entries** adds 50 more. Entries that are written in the meantime wait behind **Show {n} new entries**, so that rows stay in place while somebody reads.
+
+A click on a row shows its details: the time with the time zone, the entry number, and what else was recorded. For a changed setting, that is each field with its value before and after. That a secret changed is shown, but not what it is.
 
 ## Controls reference
 
@@ -154,7 +156,7 @@ Shows the 50 most recent matching entries, newest first (`ORDER BY id DESC`). Th
 | **Add sink** | Button (admins) | — | — | Opens the Add sink dialog. |
 | **Test** | Button (admins) | Shows a spinner while testing; Test and Delete on that row are disabled meanwhile. | — | `POST /api/v4/system/sinks/{id}/test/`. Delivers one synthetic event. Success toast: the server message `Successfully delivered test event to {name} ({target})`. Delivery failure: error toast with the delivery error (the server returns HTTP 200 with `success: false`). Unknown ID: `sink '{id}' not found`. The row's counters reload afterwards. |
 | **Delete** | Button (admins) | Spinner while deleting. | **No confirmation dialog** — the sink is removed on the first click. Failure toast: server message (for example `Sink '{id}' not found`) or `Failed to remove sink {name}`. | `DELETE /api/v4/system/sinks/{id}/`. Removes it from memory and from the persisted `siem_sinks` table. Success toast `Removed sink "{name}"`. Audit action `siem.sink.delete`. |
-| Audit action filter | Text input | Empty (all actions) | Press Enter to apply. The server matches the action **exactly**; a trailing `*` makes it a prefix match (for example `auth.*`) (`crates/gantry-store/src/datastore.rs:6340-6360`). | `GET /api/v4/system/audit/?limit=50&action={value}`. |
+| Audit action filter | Text input | Empty (all actions) | Applies after a short pause, or at once with Enter. Finds actions that start with the text. | `GET /api/v4/system/audit/?limit=50&offset=&action={text}*` |
 | **Refresh** (audit) | Button | Disabled while loading | Failure shows the message inline in the section (or `Unable to load security audit log`). | Reloads the audit log with the current filter. |
 
 ### Add SIEM sink dialog
@@ -310,12 +312,11 @@ Not available in the UI. Use `GET /api/v4/system/sinks/{id}/dlq` to list up to 2
 ### Read and filter the security audit log (administrator)
 
 1. Scroll to **Security audit log**.
-2. Enter an action in the filter field, for example `auth.login`, or a prefix with a trailing `*`, for example `user.*`.
-3. Press Enter (or select **Refresh**).
-   - Success: up to 50 newest matching rows; the header count shows the total matches.
-   - No matches: `No audit events recorded matching "{filter}".`
-   - Failure: the error message is shown in place of the table.
-4. Clear the field and press Enter to show all actions again.
+2. Type the start of an action, for example `auth` or `user.update`. The list follows as you type.
+   - No matches: `No entries with actions starting "{filter}".`
+   - Failure: the error message is shown above the table.
+3. Click a row to see what was changed. **Load older entries** goes further back.
+4. Clear the field to show all actions again.
 
 ### Verify or export the audit log
 
@@ -326,7 +327,7 @@ Not available in the UI. Use `GET /api/v4/system/audit/verify` (hash-chain verif
 | State | What is shown |
 | --- | --- |
 | Loading | The header **Refresh** icon spins. Before the first response the strip shows fallbacks (`ONLINE`, `v0.1.0`, `0s`, `0`, `0 B`, `IN-PROCESS`). The audit **Refresh** button is disabled while the audit log loads. |
-| Empty | `No collection metrics reported yet.`; `No SIEM output sinks configured yet.` (with configuration hint); `No service telemetry reported yet.`; `No audit events recorded.` |
+| Empty | `No collection metrics reported yet.`; `No SIEM output sinks configured yet.` (with configuration hint); `No service telemetry reported yet.`; `No entries yet.` |
 | Error | Status call: toast with server message or `Failed to fetch system status`. Sinks, ICAP and MDE errors are silent and leave the previous data (or the empty/fallback state). Audit errors appear inline in the audit section. |
 | Permission denied | No 403 page. Non-administrators see `Read-only · Admin required to manage sinks`, `Read-only` in the sink **Actions** column, no audit section, and fallback values where the server withholds data (see the access table). |
 

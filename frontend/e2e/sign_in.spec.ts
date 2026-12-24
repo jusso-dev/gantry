@@ -142,3 +142,19 @@ test('the console offers a working single sign-on form, and no SAML or directory
   expect(saved.scopes).toEqual(['openid', 'profile', 'email']);
   expect(saved).not.toHaveProperty('client_secret_env');
 });
+
+test('after too many requests, the page says so and comes back by itself', async ({ page }) => {
+  let isBusy = true;
+  await page.route('**/api/v4/user/whoami/', async (route) => {
+    if (!isBusy) return route.continue();
+    await route.fulfill({
+      status: 429,
+      headers: { 'retry-after': '2' },
+      json: { api_status_code: 429, api_error_message: 'API rate limit exceeded', api_response: null },
+    });
+  });
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Too many requests' })).toBeVisible();
+  isBusy = false;
+  await expect(page.locator('#login-username')).toBeVisible();
+});

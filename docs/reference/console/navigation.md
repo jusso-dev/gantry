@@ -24,7 +24,8 @@ On first load `AuthProvider` calls `GET /api/v4/user/whoami/` (`AuthContext.tsx:
 | Pending | Full-screen spinner with the text **Connecting to Gantry…** |
 | `200` | The signed-in shell (`Layout`) with the requested route. |
 | `401` or `403` | The sign-in page ([login.md](login.md)). The URL is not changed; after sign-in the same URL renders. |
-| Any other error (network failure, `5xx`) | **Gantry API unreachable** panel with the error message and a **Retry connection** button, which repeats the `whoami` call. |
+| Too many requests from this network address (`429`) | **Too many requests** panel. It repeats the `whoami` call when the server says so, or at **Try now**. |
+| Any other error (network failure, `5xx`) | **Gantry cannot be reached** panel with the error message. It repeats the `whoami` call every 10 seconds, or at **Try now**. |
 
 If a page throws while rendering, `ErrorBoundary` replaces it with **Runtime error** / **This view encountered an error** / "Reload the page or return to the overview to continue.", the error message, and two buttons: **Return to Dashboard** and **Reload Page** (`ErrorBoundary.tsx:44-93`).
 
@@ -201,7 +202,7 @@ What happens when the session expires or is revoked (for example after a passwor
 | State | What is shown |
 | --- | --- |
 | Loading (initial) | **Connecting to Gantry…** |
-| Error (API unreachable) | **Gantry API unreachable**, the error message, **Retry connection** |
+| Error (API unreachable) | **Gantry cannot be reached**, the error message, **Try now** |
 | Unauthenticated | Sign-in page |
 | Permission denied (`/admin/users` as non-admin) | **Access restricted** / `403` / **Administrator access required** |
 | Render error | **Runtime error** panel with **Return to Dashboard** and **Reload Page** |

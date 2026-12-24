@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 
+mod audit_detail;
 pub mod auth;
 pub mod cdr_sandbox;
 mod client_ip;

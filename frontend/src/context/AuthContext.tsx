@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { ApiError, SIGN_IN_NEEDED_EVENT, authApi } from '../api/client';
 import type { WhoAmIResponse } from '../api/types';
 import { hasUnreportedInput, msSinceInput, trackInput } from '../lib/activity';
@@ -9,6 +9,8 @@ interface AuthContextValue {
   status: AuthStatus;
   user: WhoAmIResponse | null;
   errorMessage: string | null;
+  /** The server is fine, and only had too many requests from this address. */
+  isBusy: boolean;
   /** Why the person is back at the sign-in page, if they did not sign out themselves. */
   signedOutNotice: string | null;
   refresh: () => Promise<void>;
@@ -20,16 +22,23 @@ interface AuthContextValue {
   logout: () => Promise<void>;
 }
 
+/** After how long to try again when the server cannot be reached. */
+const RETRY_SECS = 10;
+
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [status, setStatus] = useState<AuthStatus>('loading');
   const [user, setUser] = useState<WhoAmIResponse | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  /** Set if the server is fine, and only had too many requests. */
+  const [isBusy, setIsBusy] = useState(false);
   const [signedOutNotice, setSignedOutNotice] = useState<string | null>(null);
   const idleSecs = user && !user.no_auth ? user.session_idle_secs ?? 0 : 0;
 
+  const retry = useRef<number | undefined>(undefined);
   const refresh = useCallback(async () => {
+    window.clearTimeout(retry.current);
     try {
       const me = await authApi.whoami();
       setUser(me);
@@ -43,7 +52,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setStatus('unauthenticated');
       } else {
         setErrorMessage(err instanceof Error ? err.message : 'Unable to reach Gantry API');
+        setIsBusy(err instanceof ApiError && err.statusCode === 429);
         setStatus('error');
+        window.clearTimeout(retry.current);
+        const wait = (err instanceof ApiError && err.retryAfterSecs) || RETRY_SECS;
+        retry.current = window.setTimeout(() => void refresh(), wait * 1000);
       }
     }
   }, []);
@@ -127,7 +140,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ status, user, errorMessage, signedOutNotice, refresh, login, logout }}
+      value={{ status, user, errorMessage, isBusy, signedOutNotice, refresh, login, logout }}
     >
       {children}
     </AuthContext.Provider>

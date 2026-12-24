@@ -46,6 +46,8 @@ export const SIGN_IN_NEEDED_EVENT = 'gantry:sign-in-needed';
 export class ApiError extends Error {
   public readonly statusCode: number;
   public readonly raw?: unknown;
+  /** How long the server asks to wait before the next request. */
+  public retryAfterSecs?: number;
 
   constructor(statusCode: number, message: string, raw?: unknown) {
     super(message);
@@ -139,7 +141,13 @@ export async function apiRequest<T>(url: string, opts: RequestOptions = {}): Pro
   if (envelope && typeof envelope === 'object' && 'api_status_code' in envelope) {
     const code = envelope.api_status_code || res.status;
     if (code < 200 || code >= 300) {
-      throw new ApiError(code, envelope.api_error_message || `Request failed (${code})`, envelope);
+      const error = new ApiError(
+        code,
+        envelope.api_error_message || `Request failed (${code})`,
+        envelope
+      );
+      error.retryAfterSecs = Number(res.headers.get('retry-after')) || undefined;
+      throw error;
     }
     return envelope.api_response;
   }

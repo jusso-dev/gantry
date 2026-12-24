@@ -108,12 +108,12 @@ An administrator first sets up a provider under **Transfers → Folders & identi
 
 You are signed out after 15 minutes without activity, or 24 hours after signing in. The page then says so. An administrator can change the first with `GANTRY_SESSION_IDLE_MINUTES`. Moving the mouse or typing counts as activity, and so does another Gantry tab you are using. A page refreshing itself does not. Anything you had typed but not saved is lost.
 
-### Recover from "Gantry API unreachable"
+### Recover from "Gantry cannot be reached"
 
 This screen appears instead of the sign-in page when `whoami` fails with anything other than 401/403.
 
 1. Check that the server is running and reachable.
-2. Click **Retry connection**.
+2. Click **Try now**.
    - Success: the sign-in page or the console appears.
 
 ## States
@@ -124,7 +124,7 @@ This screen appears instead of the sign-in page when `whoami` fails with anythin
 | Submitting | Button reads **Signing in…** and is disabled |
 | MFA required | **Authenticator code** field and **Verify and sign in** |
 | Error | Red box with the message |
-| API unreachable | **Gantry API unreachable** (from `App.tsx`) |
+| API unreachable | **Gantry cannot be reached** (from `App.tsx`) |
 | Empty / permission denied | Not applicable |
 
 ## Related API endpoints

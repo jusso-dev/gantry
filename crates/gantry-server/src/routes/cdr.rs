@@ -17,6 +17,7 @@ use gantry_models::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::audit_detail::with_changes;
 use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
@@ -515,6 +516,7 @@ pub async fn put_policy(
 
     let existing = state.db().get_cdr_policy(&normalized_name)?;
     let base = existing
+        .clone()
         .or_else(|| builtin_preset(&normalized_name))
         .unwrap_or_else(CdrPolicy::preset_default);
 
@@ -531,7 +533,11 @@ pub async fn put_policy(
         "cdr.policy.save",
         &policy.name,
         "success",
-        json!({ "is_builtin": policy.is_builtin }),
+        with_changes(
+            json!({ "is_builtin": policy.is_builtin }),
+            existing.as_ref(),
+            &policy,
+        ),
     );
     ok(policy_to_json(&policy))
 }
@@ -593,13 +599,14 @@ pub async fn reset_policy(
         ))
     })?;
 
+    let before = state.db().get_cdr_policy(&normalized)?;
     state.db().put_cdr_policy(&preset)?;
     let _ = state.db().append_audit_log(
         &admin.username,
         "cdr.policy.reset",
         &preset.name,
         "success",
-        json!({}),
+        with_changes(json!({}), before.as_ref(), &preset),
     );
     ok(policy_to_json(&preset))
 }
