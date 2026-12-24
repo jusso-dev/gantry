@@ -257,14 +257,14 @@ jobs:
           trap 'docker logs gantry-ci-smoke || true; docker rm -f gantry-ci-smoke >/dev/null 2>&1 || true' EXIT
 
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:18080/readyz | grep -q '"status":"ready"'; then
+            if curl -fsS http://127.0.0.1:18080/readyz | grep '"status":"ready"' > /dev/null; then
               break
             fi
             sleep 1
           done
 
-          curl -fsS http://127.0.0.1:18080/readyz | grep -q '"status":"ready"'
-          curl -fsS http://127.0.0.1:18080/api/v4/openapi.json | grep -q '"openapi":"3.1.0"'
+          curl -fsS http://127.0.0.1:18080/readyz | grep '"status":"ready"' > /dev/null
+          curl -fsS http://127.0.0.1:18080/api/v4/openapi.json | grep '"openapi":"3.1.0"' > /dev/null
 
           HEADERS="$(curl -fsSI http://127.0.0.1:18080/)"
           echo "$HEADERS" | grep -qi "x-content-type-options: nosniff"
@@ -275,7 +275,7 @@ jobs:
           fi
 
           # Verify real Linux kernel seccomp-bpf lockdown & SIGSYS kill probes in Distroless runtime
-          docker exec gantry-ci-smoke /usr/local/bin/gantry --sandbox-selftest | grep -q '"seccomp_supported":true'
+          docker exec gantry-ci-smoke /usr/local/bin/gantry --sandbox-selftest | grep '"seccomp_supported":true' > /dev/null
           for probe in open socket exec; do
             set +e
             docker exec gantry-ci-smoke /usr/local/bin/gantry --sandbox-selftest --sandbox-selftest-probe "$probe" >/dev/null 2>&1
