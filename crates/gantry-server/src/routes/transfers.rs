@@ -22,6 +22,7 @@ use gantry_core::{
     verify_and_unpack_diode_bundle, verify_signed_release_receipt, ContentInspectionReport,
     DecryptOutcome, GatekeeperEvalOutput, ReleaseReceiptManifest, ReleaseScan, ReleaseScanRequest,
     ScanScope, SignedReleaseReceipt, TransferNotificationEvent, TransferNotificationPayload,
+    MAX_DIODE_PAYLOAD_BYTES,
 };
 use gantry_models::{
     check_separation_of_duties, ApiEnvelope, ApprovalDecision, CdrOutcome, CdrPolicy,
@@ -6678,6 +6679,9 @@ pub async fn package_diode_transfer(
         return Err(ApiError::NotFound(format!("Transfer '{tx_id}' not found")));
     };
     state.ensure_accessible(&admin, &item.classification)?;
+    if let Some(ref detected) = item.highest_detected_marking {
+        state.ensure_accessible(&admin, detected)?;
+    }
     if item.status != QuarantineStatus::ApprovedReleased {
         return Err(ApiError::Forbidden(format!(
             "Only approved/released transfers can be packaged for diode transport (status: '{}')",
@@ -6688,6 +6692,14 @@ pub async fn package_diode_transfer(
     let file_bytes = state.filestore().get(&output_sha).await?.ok_or_else(|| {
         ApiError::NotFound("Released file blob not found in filestore".to_string())
     })?;
+
+    // Checked before a number is used, or the receiver would report a bundle missing.
+    if file_bytes.len() > MAX_DIODE_PAYLOAD_BYTES {
+        return Err(ApiError::BadRequest(format!(
+            "The file is larger than {} MB, the most that one diode bundle can carry",
+            MAX_DIODE_PAYLOAD_BYTES / (1024 * 1024)
+        )));
+    }
 
     let seq = state.db().next_diode_send_sequence(&channel_id)?;
     let approvers = item.distinct_approvers();
@@ -6835,6 +6847,17 @@ pub async fn ingest_diode_bundle(
         }
     }
 
+    // Nobody is cleared for a marking that this side does not know, so nobody could see the file.
+    let marking = |raw: &str| {
+        state.markings().normalize_classification(raw, true).map_err(|_| {
+            ApiError::BadRequest(format!(
+                "The bundle is marked '{raw}', which this side does not know. Its sequence number was not used"
+            ))
+        })
+    };
+    let source_classification = marking(&verified.manifest.source_classification)?;
+    let target_classification = marking(&verified.manifest.target_classification)?;
+
     // Resolve configuration before the sequence number is spent: a diode has no return channel, so
     // a mistyped policy name must stay retryable.
     let policy_name = req
@@ -6867,8 +6890,8 @@ pub async fn ingest_diode_bundle(
             verified.payload_bytes.clone(),
             verified.payload_filename.clone(),
             None,
-            verified.manifest.source_classification.clone(),
-            verified.manifest.target_classification.clone(),
+            source_classification.clone(),
+            target_classification.clone(),
             dir_policy.clone(),
         )
         .await?;
@@ -6878,7 +6901,7 @@ pub async fn ingest_diode_bundle(
             bytes: effective_bytes.clone(),
             filename: verified.payload_filename.clone(),
             source: format!("diode:{channel_id}"),
-            classification: verified.manifest.target_classification.clone(),
+            classification: target_classification.clone(),
             actor: admin.username.clone(),
             clearance: None,
             scope: ScanScope::LocalOnly,
@@ -6909,27 +6932,6 @@ pub async fn ingest_diode_bundle(
     }
     let was_decrypted = matches!(dec_outcome, DecryptOutcome::Decrypted { .. });
 
-    // Track monotonic sequence (reject duplicate replays; flag gaps).
-    let seq_check = state
-        .db()
-        .record_diode_receive_sequence(&channel_id, verified.sequence_number)?;
-    if seq_check.duplicate {
-        let _ = state.db().append_audit_log(
-            &admin.username,
-            "diode.ingest",
-            &channel_id,
-            "rejected_duplicate",
-            json!({
-                "sequence_number": verified.sequence_number,
-                "transfer_id": verified.manifest.transfer_id,
-            }),
-        );
-        return Err(ApiError::Conflict(format!(
-            "Duplicate/replayed diode sequence number {} rejected on channel '{}'",
-            verified.sequence_number, channel_id
-        )));
-    }
-
     // Pass-2 content inspection & Gatekeeper verification on the receiving high side.
 
     let profile_name = profile.name.clone();
@@ -6938,7 +6940,7 @@ pub async fn ingest_diode_bundle(
         effective_bytes.clone(),
         verified.payload_filename.clone(),
         scan.score,
-        verified.manifest.target_classification.clone(),
+        target_classification.clone(),
         profile,
         cdr_policy,
         dlp_policy,
@@ -6952,10 +6954,10 @@ pub async fn ingest_diode_bundle(
         &dir_policy,
         &effective_source_classification(
             &state,
-            &verified.manifest.source_classification,
+            &source_classification,
             content_report.highest_detected_marking.as_deref(),
         ),
-        &verified.manifest.target_classification,
+        &target_classification,
         is_cdr_clean_or_sanitized(&gk_eval) && decrypt_err.is_none(),
         is_dlp_blocked(&gk_eval),
     );
@@ -7004,8 +7006,8 @@ pub async fn ingest_diode_bundle(
         file_type: gk_eval.decision.true_type.detected_type.clone(),
         source_domain: verified.manifest.source_domain.clone(),
         target_domain: verified.manifest.target_domain.clone(),
-        classification: verified.manifest.source_classification.clone(),
-        target_classification: verified.manifest.target_classification.clone(),
+        classification: source_classification.clone(),
+        target_classification: target_classification.clone(),
         highest_detected_marking: content_report.highest_detected_marking.clone(),
         direction: TransferDirection::LowToHigh,
         policy_name: dir_policy.name.clone(),
@@ -7035,7 +7037,30 @@ pub async fn ingest_diode_bundle(
         gatekeeper_summary: gatekeeper_summary_json(&gk_eval, &scan, was_decrypted),
         quarantine_file_rel: None,
     };
-    state.db().put_quarantine_item(&item)?;
+
+    // Track monotonic sequence (reject duplicate replays; flag gaps). This comes last, so that a
+    // failure on the way leaves the bundle to be ingested again.
+    let seq_check = state.db().record_diode_receive_sequence(
+        &channel_id,
+        verified.sequence_number,
+        Some(&item),
+    )?;
+    if seq_check.duplicate {
+        let _ = state.db().append_audit_log(
+            &admin.username,
+            "diode.ingest",
+            &channel_id,
+            "rejected_duplicate",
+            json!({
+                "sequence_number": verified.sequence_number,
+                "transfer_id": verified.manifest.transfer_id,
+            }),
+        );
+        return Err(ApiError::Conflict(format!(
+            "Duplicate/replayed diode sequence number {} rejected on channel '{}'",
+            verified.sequence_number, channel_id
+        )));
+    }
 
     let _ = state.db().append_audit_log(
         &admin.username,

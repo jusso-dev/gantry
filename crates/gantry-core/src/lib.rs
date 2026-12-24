@@ -33,6 +33,7 @@ pub use diode::{
     verify_and_unpack_diode_bundle, write_diode_drop_bundle, DiodeFecConfig, DiodeUdpReceiveStats,
     DiodeUdpSendStats, PackedDiodeBundle, VerifiedDiodeBundle, DEFAULT_DIODE_FEC_GROUP_SIZE,
     DIODE_UDP_CHUNK_BYTES, MAX_DIODE_BUNDLE_BYTES, MAX_DIODE_FEC_GROUP_SIZE,
+    MAX_DIODE_PAYLOAD_BYTES,
 };
 pub use directional::{
     deliver_status_callback, evaluate_directional_transfer, hmac_sha256_hex,

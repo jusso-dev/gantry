@@ -1234,6 +1234,7 @@ impl Datastore {
         migrate_sessions_second_factor(&mut conn)?;
         migrate_quarantine_cleaned_up(&conn)?;
         migrate_audit_log_hash_chain(&mut conn)?;
+        migrate_diode_channel_directions(&mut conn)?;
         // Invalidate any legacy unhashed session tokens that are not 64-char SHA-256 hex digests.
         conn.execute("DELETE FROM sessions WHERE length(token) != 64", [])?;
         backfill_api_keys_table(&mut conn)?;
@@ -4712,28 +4713,7 @@ impl Datastore {
     // ------------------------------------------------------------------------
 
     pub fn put_quarantine_item(&self, item: &TransferQuarantineItem) -> StoreResult<()> {
-        let conn = self.conn()?;
-        let data = serde_json::to_string(item)?;
-        conn.execute(
-            "INSERT INTO transfer_quarantine (id, status, submitter, classification, expires_at, created_at, updated_at, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(id) DO UPDATE SET
-                status = excluded.status,
-                expires_at = excluded.expires_at,
-                updated_at = excluded.updated_at,
-                data = excluded.data",
-            params![
-                item.id,
-                item.status.as_str(),
-                item.submitter,
-                item.classification,
-                item.expires_at.map(fmt_dt),
-                fmt_dt(item.created_at),
-                fmt_dt(item.updated_at),
-                data,
-            ],
-        )?;
-        Ok(())
+        put_quarantine_item_on(&*self.conn()?, item)
     }
 
     pub fn get_quarantine_item(&self, id: &str) -> StoreResult<Option<TransferQuarantineItem>> {
@@ -4938,17 +4918,19 @@ impl Datastore {
         tx.execute(
             "INSERT INTO diode_channels (channel_id, direction, last_sequence, duplicate_count, missing_json, seen_json, updated_at)
              VALUES (?1, 'send', 0, 0, '[]', '[]', ?2)
-             ON CONFLICT(channel_id) DO NOTHING",
+             ON CONFLICT(channel_id, direction) DO NOTHING",
             params![channel_id, now],
         )?;
         let cur: i64 = tx.query_row(
-            "SELECT last_sequence FROM diode_channels WHERE channel_id = ?1",
+            "SELECT last_sequence FROM diode_channels
+             WHERE channel_id = ?1 AND direction = 'send'",
             params![channel_id],
             |r| r.get(0),
         )?;
         let next = (cur.max(0) as u64).saturating_add(1);
         tx.execute(
-            "UPDATE diode_channels SET last_sequence = ?1, updated_at = ?2 WHERE channel_id = ?3",
+            "UPDATE diode_channels SET last_sequence = ?1, updated_at = ?2
+             WHERE channel_id = ?3 AND direction = 'send'",
             params![next as i64, now, channel_id],
         )?;
         tx.commit()?;
@@ -4968,11 +4950,12 @@ impl Datastore {
         tx.execute(
             "INSERT INTO diode_channels (channel_id, direction, last_sequence, duplicate_count, missing_json, seen_json, updated_at)
              VALUES (?1, 'receive', 0, 0, '[]', '[]', ?2)
-             ON CONFLICT(channel_id) DO NOTHING",
+             ON CONFLICT(channel_id, direction) DO NOTHING",
             params![channel_id, now],
         )?;
         let (last_seq, missing_json): (i64, String) = tx.query_row(
-            "SELECT last_sequence, missing_json FROM diode_channels WHERE channel_id = ?1",
+            "SELECT last_sequence, missing_json FROM diode_channels
+             WHERE channel_id = ?1 AND direction = 'receive'",
             params![channel_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -4981,7 +4964,8 @@ impl Datastore {
         if sequence_number > last_seq.max(0) as u64 && !missing.contains(&sequence_number) {
             missing.push(sequence_number);
             tx.execute(
-                "UPDATE diode_channels SET missing_json = ?1, updated_at = ?2 WHERE channel_id = ?3",
+                "UPDATE diode_channels SET missing_json = ?1, updated_at = ?2
+                 WHERE channel_id = ?3 AND direction = 'receive'",
                 params![serde_json::to_string(&missing)?, now, channel_id],
             )?;
         }
@@ -4990,11 +4974,13 @@ impl Datastore {
     }
 
     /// Atomically record an incoming high-side diode bundle sequence number, detecting duplicates
-    /// (replay rejection) and missing sequence gaps.
+    /// (replay rejection) and missing sequence gaps. `received` is stored in the same step, because
+    /// a bundle whose number is used but whose file is not listed would be lost.
     pub fn record_diode_receive_sequence(
         &self,
         channel_id: &str,
         sequence_number: u64,
+        received: Option<&TransferQuarantineItem>,
     ) -> StoreResult<DiodeSequenceCheck> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -5002,13 +4988,13 @@ impl Datastore {
         tx.execute(
             "INSERT INTO diode_channels (channel_id, direction, last_sequence, duplicate_count, missing_json, seen_json, updated_at)
              VALUES (?1, 'receive', 0, 0, '[]', '[]', ?2)
-             ON CONFLICT(channel_id) DO NOTHING",
+             ON CONFLICT(channel_id, direction) DO NOTHING",
             params![channel_id, now],
         )?;
         let (last_seq_i64, dup_count_i64, missing_json, seen_json): (i64, i64, String, String) = tx
             .query_row(
                 "SELECT last_sequence, duplicate_count, missing_json, seen_json
-                 FROM diode_channels WHERE channel_id = ?1",
+                 FROM diode_channels WHERE channel_id = ?1 AND direction = 'receive'",
                 params![channel_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )?;
@@ -5022,7 +5008,8 @@ impl Datastore {
         {
             dup_count = dup_count.saturating_add(1);
             tx.execute(
-                "UPDATE diode_channels SET duplicate_count = ?1, updated_at = ?2 WHERE channel_id = ?3",
+                "UPDATE diode_channels SET duplicate_count = ?1, updated_at = ?2
+                 WHERE channel_id = ?3 AND direction = 'receive'",
                 params![dup_count as i64, now, channel_id],
             )?;
             tx.commit()?;
@@ -5066,7 +5053,7 @@ impl Datastore {
         tx.execute(
             "UPDATE diode_channels
              SET last_sequence = ?1, missing_json = ?2, seen_json = ?3, updated_at = ?4
-             WHERE channel_id = ?5",
+             WHERE channel_id = ?5 AND direction = 'receive'",
             params![
                 new_highest as i64,
                 serde_json::to_string(&missing)?,
@@ -5075,6 +5062,9 @@ impl Datastore {
                 channel_id
             ],
         )?;
+        if let Some(item) = received {
+            put_quarantine_item_on(&tx, item)?;
+        }
         tx.commit()?;
 
         Ok(DiodeSequenceCheck {
@@ -5093,7 +5083,7 @@ impl Datastore {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
             "SELECT channel_id, direction, last_sequence, duplicate_count, missing_json, updated_at
-             FROM diode_channels ORDER BY channel_id ASC",
+             FROM diode_channels ORDER BY channel_id, direction",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -8188,6 +8178,72 @@ fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> StoreRe
     Ok(stmt.exists(params![table, column])?)
 }
 
+fn put_quarantine_item_on(
+    conn: &rusqlite::Connection,
+    item: &TransferQuarantineItem,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO transfer_quarantine (id, status, submitter, classification, expires_at, created_at, updated_at, data)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            expires_at = excluded.expires_at,
+            updated_at = excluded.updated_at,
+            data = excluded.data",
+        params![
+            item.id,
+            item.status.as_str(),
+            item.submitter,
+            item.classification,
+            item.expires_at.map(fmt_dt),
+            fmt_dt(item.created_at),
+            fmt_dt(item.updated_at),
+            serde_json::to_string(item)?,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Sending and receiving on a channel of the same name used to share one count.
+fn migrate_diode_channel_directions(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+    let is_done: bool = conn.query_row(
+        "SELECT pk > 0 FROM pragma_table_info('diode_channels') WHERE name = 'direction'",
+        [],
+        |r| r.get(0),
+    )?;
+    if is_done {
+        return Ok(());
+    }
+    // Where one count served both, both go on from it. Starting again at 1 would make the other
+    // side refuse the next bundles as repeats.
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         ALTER TABLE diode_channels RENAME TO diode_channels_shared;
+         CREATE TABLE diode_channels (
+            channel_id TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            last_sequence INTEGER NOT NULL DEFAULT 0,
+            duplicate_count INTEGER NOT NULL DEFAULT 0,
+            missing_json TEXT NOT NULL DEFAULT '[]',
+            seen_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (channel_id, direction)
+         );
+         INSERT INTO diode_channels
+            SELECT channel_id, 'receive', last_sequence, duplicate_count, missing_json, seen_json, updated_at
+            FROM diode_channels_shared
+            WHERE direction = 'receive' OR seen_json <> '[]' OR missing_json <> '[]';
+         INSERT INTO diode_channels
+            SELECT channel_id, 'send', last_sequence, 0, '[]', '[]', updated_at
+            FROM diode_channels_shared shared
+            WHERE direction = 'send' OR EXISTS (
+                SELECT 1 FROM audit_log WHERE action = 'diode.package' AND target = shared.channel_id);
+         DROP TABLE diode_channels_shared;
+         COMMIT;",
+    )?;
+    Ok(())
+}
+
 /// Everything already expired or rejected is gone through once more, because items used to be
 /// missed.
 fn migrate_quarantine_cleaned_up(conn: &rusqlite::Connection) -> StoreResult<()> {
@@ -8925,13 +8981,14 @@ CREATE TABLE IF NOT EXISTS oidc_identities (
 CREATE INDEX IF NOT EXISTS idx_oidc_identities_username ON oidc_identities(username);
 
 CREATE TABLE IF NOT EXISTS diode_channels (
-    channel_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
     direction TEXT NOT NULL,
     last_sequence INTEGER NOT NULL DEFAULT 0,
     duplicate_count INTEGER NOT NULL DEFAULT 0,
     missing_json TEXT NOT NULL DEFAULT '[]',
     seen_json TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (channel_id, direction)
 );
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_log_action ON audit_log(action);

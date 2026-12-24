@@ -6171,7 +6171,7 @@ CSV header: `transfer_id,who_submitted,who_authorised,what_filename,what_file_ty
 | Field | Type | Notes |
 |---|---|---|
 | `channel_id` | string | |
-| `direction` | string | `"send"` or `"receive"`, set when the row is first created |
+| `direction` | string | `"send"` or `"receive"`. A channel ID used for both has a row for each. |
 | `last_sequence` | u64 | Highest allocated (send) or seen (receive) sequence |
 | `duplicate_count` | u64 | |
 | `missing_sequences` | u64[] | Outstanding gaps. At most 1024 recorded per jump and 4096 kept in total. |
@@ -6211,7 +6211,8 @@ A sequence counts as a duplicate if it is in the last 2048 seen, or is ≤ `last
 | 403 | `"Insufficient classification clearance"` |
 | 403 | `"Only approved/released transfers can be packaged for diode transport (status: '<status>')"` |
 | 404 | `"Released file blob not found in filestore"` |
-| 500 | Payload over 32 MiB, or another packing failure (masked) |
+| 400 | `"The file is larger than 31 MB, the most that one diode bundle can carry"`. No sequence number is used. |
+| 500 | Another packing failure (masked) |
 
 **Behaviour notes:** The next send sequence for the channel is allocated atomically before packing. Audit action `diode.package`, target = channel, detail `{transfer_id, sequence_number, bundle_filename, bundle_size, key_id}`.
 
@@ -6257,16 +6258,18 @@ A payload that fails pass 2 still returns HTTP 200, with `accepted:false`.
 | 400 | `"trusted_public_key_pem is required for high-side diode verification"` |
 | 400 | `"Invalid bundle_base64: <err>"` |
 | 403 | `"Diode bundle cryptographic verification failed: <err>"`. For signature, key ID or hash failures, `<err>` is the context text `diode bundle cryptographic verification failed`, because anyhow `Display` prints only the outermost context. Structural errors (size, ZIP, entries, missing manifest or sequence) show their own message. |
+| 400 | `"The bundle is marked '<marking>', which this side does not know. Its sequence number was not used"` |
 | 409 | `"Duplicate/replayed diode sequence number <n> rejected on channel '<id>'"` |
 | 404 | `"Directional policy '<n>' not found"`, `"Gatekeeper profile '<n>' not found"`, CDR or DLP policy not found |
 
 **Behaviour notes:**
-- `pass2_clean` = Gatekeeper allowed, no decrypt error, no content hold reasons, and no block recommendation. Gatekeeper runs with threat score 0 (no malware scan) at the manifest's `target_classification`. The directional policy is used only for content inspection; no directional evaluation is applied.
-- If clean, the Gatekeeper output bytes (or the effective bytes) are stored in the filestore. No quarantine item is created either way.
-- The sequence is recorded before pass 2 and before policy lookup.
+- `pass2_clean` = no malware found, Gatekeeper and the receiving side's directional policy allow it, no approval is needed, and content inspection found nothing.
+- Every bundle becomes a transfer record, `local_transfer_id`. Accepted ones can be downloaded, and held ones reviewed.
+- The sequence number is used in the same step that stores the record. A bundle that fails before that can be ingested again.
 - Audit action `diode.ingest` with outcome:
   - `rejected_signature`, detail `{error}`
   - `rejected_duplicate`, detail `{sequence_number, transfer_id}`
+  - `deferred_scan_unavailable`, detail `{sequence_number, transfer_id, malware_scan}`. The reply is 503.
   - `accepted` or `held_pass2`, detail `{sequence_number, missing_sequences, transfer_id, filename, payload_sha256, pass2_clean}`
 
 ```bash
@@ -8799,10 +8802,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 - `userinfo_endpoint` is validated (`transfers.rs:4817`) but never used.
 - `DirectoryConfig` is stored but nothing reads it for LDAP sync. `bind_password_env` has no `GANTRY_*` namespace restriction (`transfers.rs:5553`), unlike `client_secret_env` and `secret_env`.
 - Receipt and status access uses owner-or-effective-admin with a case-sensitive username comparison (`transfers.rs:5612, 5837`). `caller_can_view_quarantine_item` uses approver/auditor roles and a case-insensitive comparison (`transfers.rs:855-858`). Approvers and auditors therefore get 404 on status and receipt for other users' transfers.
-- `package_diode_transfer` checks clearance only for `classification`, not `highest_detected_marking` (`transfers.rs:6191`). The receipt and status endpoints check both.
-- Diode packaging allocates the sequence before packing (`transfers.rs:6206`). A pack failure, such as a payload over 32 MiB, leaves a gap that the receiver reports as missing.
-- Diode ingest records the sequence before resolving policy and profile and before pass 2 (`transfers.rs:6339-6375`). A 404 from policy lookup, or a pass-2 hold, consumes the sequence, so resending the same bundle gives 409.
-- Diode send and receive share one `diode_channels` row per `channel_id` (`datastore.rs:4678-4720`). Packaging and ingesting the same channel ID on one instance would interfere.
 - In ingest, `payload_sha256` (`stored_sha`) is the hash of `effective_bytes`. When Gatekeeper produces output bytes, the filestore key is the hash of those bytes instead (`transfers.rs:6405-6409`).
 - The ingest error text repeats itself for crypto failures: `"Diode bundle cryptographic verification failed: diode bundle cryptographic verification failed"` (`transfers.rs:6333` with `diode.rs:314`).
 - The structured guard's empty-payload error reads `"Structured payload payload cannot be empty"` (`transfers.rs:748` with `6480`).

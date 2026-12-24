@@ -493,6 +493,16 @@ async fn icap_upload_policy_covers_forms_raw_uploads_and_transfers_marked_outbou
 // ---------------------------------------------------------------------------------------------
 
 fn diode_bundle(key: &AgencySigningKey, seq: u64, name: &str, body: &[u8]) -> String {
+    marked_diode_bundle(key, seq, name, "TLP:AMBER", body)
+}
+
+fn marked_diode_bundle(
+    key: &AgencySigningKey,
+    seq: u64,
+    name: &str,
+    marking: &str,
+    body: &[u8],
+) -> String {
     let manifest = ReleaseReceiptManifest {
         channel_id: None,
         schema_version: "1.0".to_string(),
@@ -505,7 +515,7 @@ fn diode_bundle(key: &AgencySigningKey, seq: u64, name: &str, body: &[u8]) -> St
         source_domain: "low".to_string(),
         target_domain: "high".to_string(),
         source_classification: "TLP:CLEAR".to_string(),
-        target_classification: "TLP:AMBER".to_string(),
+        target_classification: marking.to_string(),
         policy_name: "one-way-low-to-high".to_string(),
         profile_name: "default".to_string(),
         submitter: "sender".to_string(),
@@ -561,6 +571,19 @@ async fn diode_scans_payloads_and_an_engine_outage_does_not_use_up_the_bundle() 
     let (status, reply) = ingest(third).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["api_response"]["accepted"], false, "{reply}");
+
+    // Nobody would be cleared to see a file with a marking that is not known here.
+    let unknown = marked_diode_bundle(&key, 4, "telemetry.html", "COSMIC", page);
+    let (status, reply) = ingest(unknown).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    let fourth = diode_bundle(&key, 4, "telemetry..final.html", page);
+    let (status, reply) = ingest(fourth).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let reply = &reply["api_response"];
+    assert_eq!(reply["sequence"]["accepted"], true, "{reply}");
+    let received = h.quarantine();
+    assert_eq!(received.len(), 4);
+    assert!(received.iter().any(|t| t.id == reply["local_transfer_id"]));
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1607,29 +1607,95 @@ mod tests {
         let db = &storage.db;
         db.defer_diode_receive_sequence("low", 1).unwrap();
         db.defer_diode_receive_sequence("low", 1).unwrap();
-        assert!(db.record_diode_receive_sequence("low", 2).unwrap().accepted);
-        let first = db.record_diode_receive_sequence("low", 1).unwrap();
+        assert!(
+            db.record_diode_receive_sequence("low", 2, None)
+                .unwrap()
+                .accepted
+        );
+        let first = db.record_diode_receive_sequence("low", 1, None).unwrap();
         assert!(first.accepted);
         assert!(first.outstanding_missing_sequences.is_empty());
         // A long outage does not make it forget any.
         for seq in 1..=4_100 {
             db.defer_diode_receive_sequence("outage", seq).unwrap();
         }
-        let newest = db.record_diode_receive_sequence("outage", 4_101).unwrap();
+        let newest = db
+            .record_diode_receive_sequence("outage", 4_101, None)
+            .unwrap();
         assert!(newest.accepted);
-        let last = db.record_diode_receive_sequence("outage", 4_100).unwrap();
+        let last = db
+            .record_diode_receive_sequence("outage", 4_100, None)
+            .unwrap();
         assert!(last.accepted);
 
         // Deferring a used number must not open it again.
         db.defer_diode_receive_sequence("low", 1).unwrap();
         assert!(
-            db.record_diode_receive_sequence("low", 1)
+            db.record_diode_receive_sequence("low", 1, None)
                 .unwrap()
                 .duplicate
         );
 
         // A channel that starts at a higher number does not call the earlier ones missing.
-        let late = db.record_diode_receive_sequence("other", 7).unwrap();
+        let late = db.record_diode_receive_sequence("other", 7, None).unwrap();
         assert!(late.outstanding_missing_sequences.is_empty());
+    }
+
+    #[test]
+    fn sending_and_receiving_on_a_channel_of_one_name_count_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gantry.db");
+        let db = Datastore::open(&path).unwrap();
+        assert_eq!(db.next_diode_send_sequence("north").unwrap(), 1);
+        assert_eq!(db.next_diode_send_sequence("north").unwrap(), 2);
+        let receive = |db: &Datastore, channel: &str, seq| {
+            db.record_diode_receive_sequence(channel, seq, None)
+                .unwrap()
+        };
+        assert!(receive(&db, "north", 1).accepted);
+        assert_eq!(db.next_diode_send_sequence("north").unwrap(), 3);
+        assert!(receive(&db, "north", 2).accepted);
+
+        // One count from an older version goes on in the directions that it was used for.
+        db.append_audit_log(
+            "admin",
+            "diode.package",
+            "both",
+            "success",
+            serde_json::json!({}),
+        )
+        .unwrap();
+        drop(db);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE diode_channels;
+             CREATE TABLE diode_channels (
+                channel_id TEXT PRIMARY KEY, direction TEXT NOT NULL,
+                last_sequence INTEGER NOT NULL DEFAULT 0, duplicate_count INTEGER NOT NULL DEFAULT 0,
+                missing_json TEXT NOT NULL DEFAULT '[]', seen_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL);
+             INSERT INTO diode_channels VALUES
+                ('out', 'send', 5, 0, '[]', '[]', '2026-01-01T00:00:00Z'),
+                ('in', 'receive', 6, 1, '[4]', '[5,6]', '2026-01-01T00:00:00Z'),
+                ('both', 'receive', 7, 0, '[]', '[7]', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+        let db = Datastore::open(&path).unwrap();
+        let channels = db.list_diode_channels().unwrap();
+        let shown: Vec<_> = channels
+            .iter()
+            .map(|c| (c.channel_id.as_str(), c.direction.as_str(), c.last_sequence))
+            .collect();
+        let expected = [
+            ("both", "receive", 7),
+            ("both", "send", 7),
+            ("in", "receive", 6),
+            ("out", "send", 5),
+        ];
+        assert_eq!(shown, expected);
+        assert_eq!(db.next_diode_send_sequence("both").unwrap(), 8);
+        assert!(receive(&db, "in", 4).accepted);
+        assert!(receive(&db, "in", 6).duplicate);
     }
 }

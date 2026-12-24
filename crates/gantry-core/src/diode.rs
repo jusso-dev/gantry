@@ -29,6 +29,8 @@ use crate::signing::{
 
 /// Maximum single diode bundle size accepted over UDP or folder ingest (32 MiB).
 pub const MAX_DIODE_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
+/// Largest file that can be sent, which leaves room in the bundle for the manifest.
+pub const MAX_DIODE_PAYLOAD_BYTES: usize = 31 * 1024 * 1024;
 /// Maximum UDP payload slice per datagram (safe under 1500-byte Ethernet MTU + 24-byte header).
 pub const DIODE_UDP_CHUNK_BYTES: usize = 1200;
 const DIODE_UDP_MAGIC: &[u8; 4] = b"GNTD";
@@ -160,11 +162,10 @@ pub fn pack_diode_bundle(
     if sequence_number == 0 {
         bail!("Diode bundle sequence_number must be >= 1");
     }
-    if file_bytes.len() > MAX_DIODE_BUNDLE_BYTES {
+    if file_bytes.len() > MAX_DIODE_PAYLOAD_BYTES {
         bail!(
-            "Payload ({} bytes) exceeds diode bundle limit ({} bytes)",
+            "Payload ({} bytes) exceeds the limit for one diode bundle ({MAX_DIODE_PAYLOAD_BYTES} bytes)",
             file_bytes.len(),
-            MAX_DIODE_BUNDLE_BYTES
         );
     }
 
@@ -193,6 +194,10 @@ pub fn pack_diode_bundle(
             zw.write_all(detached.as_bytes())?;
         }
         zw.finish()?;
+    }
+    // The receiver would refuse it, and has no way to say so.
+    if cur.get_ref().len() > MAX_DIODE_BUNDLE_BYTES {
+        bail!("Diode bundle is larger than {MAX_DIODE_BUNDLE_BYTES} bytes with its manifest");
     }
 
     let safe_chan: String = channel_id
@@ -258,7 +263,7 @@ pub fn verify_and_unpack_diode_bundle(
             .name()
             .map(|c| c.into_owned())
             .context("invalid UTF-8 entry name in diode bundle")?;
-        if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
+        if name.contains(['/', '\\']) || name == ".." {
             bail!("Unsafe path '{name}' inside diode bundle");
         }
         let mut buf = Vec::new();
@@ -785,6 +790,32 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use serde_json::json;
+
+    #[test]
+    fn whatever_can_be_packed_can_be_received() {
+        let key = AgencySigningKey::generate().unwrap();
+        for name in [
+            "report..final.txt",
+            "..",
+            "a/../b.txt",
+            "отчёт.txt",
+            "x.sig",
+        ] {
+            let manifest = sample_manifest(name, b"data");
+            let packed = pack_diode_bundle(&key, "north", 1, manifest, b"data").unwrap();
+            let received =
+                verify_and_unpack_diode_bundle(&packed.bundle_bytes, key.public_key_pem());
+            assert_eq!(received.unwrap().payload_bytes, b"data", "{name}");
+        }
+        let largest = vec![0u8; MAX_DIODE_PAYLOAD_BYTES];
+        let manifest = sample_manifest("a.bin", &largest);
+        let packed = pack_diode_bundle(&key, "north", 1, manifest.clone(), &largest).unwrap();
+        verify_and_unpack_diode_bundle(&packed.bundle_bytes, key.public_key_pem()).unwrap();
+        // A manifest too big for the room left is refused here, not by the receiver.
+        let mut wordy = manifest;
+        wordy.verdicts = json!("a".repeat(2 * 1024 * 1024));
+        assert!(pack_diode_bundle(&key, "north", 1, wordy, &largest).is_err());
+    }
 
     fn sample_manifest(filename: &str, bytes: &[u8]) -> ReleaseReceiptManifest {
         use sha2::{Digest, Sha256};
