@@ -534,6 +534,8 @@ fn extract_any_file(
         let streams = match streams {
             Ok(streams) => streams,
             Err(reason) => {
+                // It may have been unpacked up to the limit before it failed.
+                *unpack_budget = unpack_budget.saturating_sub(MAX_PLAIN_TEXT_BYTES);
                 warnings.push(format!(
                     "'{filename}' could not be read for marking inspection: {reason}"
                 ));
@@ -542,6 +544,11 @@ fn extract_any_file(
         };
         for stream in streams {
             *unpack_budget = unpack_budget.saturating_sub(stream.bytes.len());
+            if let Some(reason) = &stream.unread {
+                warnings.push(format!(
+                    "'{filename}' could not be read for marking inspection: {reason}"
+                ));
+            }
             // Attachments and embedded documents are whole files in a stream of their own.
             if stream.embedded.is_some() || holds_a_file(&stream.bytes) {
                 extract_inner_file(

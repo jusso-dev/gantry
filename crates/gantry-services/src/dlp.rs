@@ -3124,6 +3124,8 @@ fn scan_ole2(
     let streams = match streams {
         Ok(streams) => streams,
         Err(reason) => {
+            // It may have been unpacked up to the limit before it failed.
+            collector.spend(MAX_ZIP_TOTAL_BYTES);
             collector.record_inspection_failure(
                 name,
                 &format!("Legacy Office file not inspected: {reason}"),
@@ -3135,6 +3137,10 @@ fn scan_ole2(
     for stream in streams {
         collector.spend(stream.bytes.len());
         let path = format!("{name}{}", stream.path);
+        if let Some(reason) = &stream.unread {
+            let reason = format!("Workbook not inspected in full: {reason}");
+            collector.record_inspection_failure(&path, &reason, policy.is_enforcing());
+        }
         let (spans, cap_hit) = scan_text_spans(&stream.text, "", policy, custom_rules);
         if cap_hit {
             collector.record_inspection_failure(

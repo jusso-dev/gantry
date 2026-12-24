@@ -26,6 +26,8 @@ pub struct Ole2Stream {
     pub path: String,
     pub bytes: Vec<u8>,
     pub text: String,
+    /// Why some of the text could not be read, if so.
+    pub unread: Option<String>,
     /// The name of an embedded file. Its text is not searched here, because it can have any format.
     pub embedded: Option<String>,
 }
@@ -73,13 +75,17 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
         } else {
             Vec::new()
         };
-        let mut text = readable_runs(&content);
+        let (mut text, mut unread) = (readable_runs(&content), None);
         // Excel 95 calls it `Book`.
         if name.eq_ignore_ascii_case("Workbook") || name.eq_ignore_ascii_case("Book") {
-            text.push_str(&workbook_text(&content)?);
+            match workbook_text(&content) {
+                Ok(more) => text.push_str(&more),
+                Err(reason) => unread = Some(reason),
+            }
         }
         streams.push(Ole2Stream {
             text,
+            unread,
             path: path.clone(),
             bytes: content,
             embedded: None,
@@ -89,6 +95,7 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
                 path: format!("{path}/{}", file.name),
                 bytes: file.bytes,
                 text: String::new(),
+                unread: None,
                 embedded: Some(file.name),
             });
         }

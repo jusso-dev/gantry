@@ -22,6 +22,14 @@ fn marking(name: &str, bytes: &[u8]) -> (Option<String>, Vec<String>) {
     (report.highest_detected_marking, report.hold_reasons)
 }
 
+/// A workbook that stops in the middle of a sheet, with `text` in a file embedded in it.
+fn damaged_workbook(text: &str) -> Vec<u8> {
+    let start = [0x09, 0x08, 4, 0, 0, 6, 0x10, 0];
+    let sheet = [&start[..], &[0x03, 0x02, 14, 0, 0, 0]].concat();
+    let file = embedded_samples::ole10_native("plan.txt.gz", &embedded_samples::gzip(text));
+    embedded_samples::ole2(&[("/Workbook", &sheet), ("/MBD0001/\u{1}Ole10Native", &file)])
+}
+
 #[tokio::test]
 async fn embedded_files_are_checked_like_any_other() {
     let dir = tempfile::tempdir().unwrap();
@@ -42,8 +50,13 @@ async fn embedded_files_are_checked_like_any_other() {
     };
     let dlp = DlpPolicy::preset_strict();
 
+    let hiding = |text: &str| {
+        let damaged = ("damaged workbook", "a.xls", damaged_workbook(text));
+        samples(text).into_iter().chain([damaged])
+    };
+
     let mut missed = Vec::new();
-    for (how, name, bytes) in samples(EICAR) {
+    for (how, name, bytes) in hiding(EICAR) {
         let outcome = scan(name, bytes).await;
         if outcome.score < 500 {
             missed.push(format!(
@@ -52,13 +65,13 @@ async fn embedded_files_are_checked_like_any_other() {
             ));
         }
     }
-    for (how, name, bytes) in samples("PROTECTED") {
+    for (how, name, bytes) in hiding("PROTECTED") {
         let (found, reasons) = marking(name, &bytes);
         if found.as_deref() != Some("PROTECTED") {
             missed.push(format!("{how}: marking ({found:?}, {reasons:?})"));
         }
     }
-    for (how, name, bytes) in samples("Card 4111 1111 1111 1111") {
+    for (how, name, bytes) in hiding("Card 4111 1111 1111 1111") {
         let report = scan_bytes_dlp(&bytes, "", name, &dlp);
         if !report
             .findings
@@ -150,15 +163,14 @@ fn legacy_workbooks_are_read_like_new_ones() {
     assert!(!reasons.is_empty() && reasons.iter().all(|r| r.contains("'PROTECTED' exceeds")));
     assert_eq!(workbook("Card 4111 1111 1111 1111", 1.0).1, 1);
     assert_eq!(workbook("Card", 4_111_111_111_111_111.0).1, 1);
+    assert_eq!(workbook("Card", 4_300_000_000_000_000_000.0).1, 1);
     assert_eq!(
         workbook("Quarterly figures", 1250.5),
         (None, 0, false, vec![])
     );
 
     // A sheet that stops in the middle is not taken for one that was read.
-    let start = [0x09, 0x08, 4, 0, 0, 6, 0x10, 0];
-    let cut = [&start[..], &[0x03, 0x02, 14, 0, 0, 0]].concat();
-    let (_, _, truncated, reasons) = found(&embedded_samples::ole2(&[("/Workbook", &cut)]));
+    let (_, _, truncated, reasons) = found(&damaged_workbook("Quarterly figures"));
     assert!(truncated && !reasons.is_empty());
 }
 

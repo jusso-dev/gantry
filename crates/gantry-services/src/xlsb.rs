@@ -116,10 +116,10 @@ pub(crate) fn rk_value(rk: u32) -> f64 {
     }
 }
 
-/// As a person would type it. Extreme values get an exponent, because written out in full they have
-/// hundreds of digits.
+/// As a person would type it, up to the 19 digits of the longest card numbers. Extreme values get an
+/// exponent, because written out in full they have hundreds of digits.
 pub(crate) fn number(value: f64) -> String {
-    if value == 0.0 || (1e-6..1e18).contains(&value.abs()) {
+    if value == 0.0 || (1e-6..1e19).contains(&value.abs()) {
         format!("{value}")
     } else {
         format!("{value:e}")
