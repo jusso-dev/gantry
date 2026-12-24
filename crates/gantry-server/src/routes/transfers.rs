@@ -2717,18 +2717,17 @@ pub async fn download_quarantine(
         )));
     };
 
-    let _ = state.db().append_audit_log(
+    state.audit_before_handing_over(
         &user.username,
         "transfer.download",
         &item.id,
-        "success",
         json!({
             "filename": item.filename,
             "blob_sha256": blob_sha,
             "size": bytes.len(),
             "classification": item.target_classification,
         }),
-    );
+    )?;
 
     Ok(build_download_response(bytes, &item.filename))
 }
@@ -3692,11 +3691,10 @@ pub async fn public_share_download(
         .unwrap_or_else(|| format!("{sha}.bin"));
 
     let external_actor = format!("external:{}", share.entity_name);
-    let _ = state.db().append_audit_log(
+    state.audit_before_handing_over(
         &external_actor,
         "share.external_download",
         &share.id,
-        "success",
         json!({
             "entity_name": share.entity_name,
             "sha256": sha,
@@ -3704,7 +3702,7 @@ pub async fn public_share_download(
             "size": bytes.len(),
             "use_count": share.use_count,
         }),
-    );
+    )?;
 
     Ok(build_download_response(bytes, &download_name))
 }
@@ -3941,6 +3939,8 @@ async fn push_connector_release(
     }
 }
 
+const AUDIT_LOG_BROKEN: &str = "Nothing is delivered while the audit log cannot be written to";
+
 /// Deliver a connector transfer that a reviewer has just approved. Automatic releases are
 /// delivered during the sweep; held ones have to be delivered here or they never leave.
 async fn deliver_approved_connector_item(state: &AppState, item: &TransferQuarantineItem) {
@@ -3954,6 +3954,10 @@ async fn deliver_approved_connector_item(state: &AppState, item: &TransferQuaran
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("connector '{conn_id}' no longer exists"))?;
         let blob_sha = authorise_release_blob(state, item).map_err(|e| e.to_string())?;
+        state
+            .db()
+            .ensure_audit_log_works()
+            .map_err(|e| format!("{AUDIT_LOG_BROKEN}: {e}"))?;
         let bytes = state
             .filestore()
             .get(&blob_sha)
@@ -4540,6 +4544,16 @@ async fn sweep_connector_locked(
             && !content_hold_required;
 
         if released {
+            if let Err(err) = state.db().ensure_audit_log_works() {
+                delivery_failed_now += 1;
+                file_results.push(json!({
+                    "filename": orig_name,
+                    "sha256": orig_sha,
+                    "status": "delivery_failed",
+                    "reason": format!("{AUDIT_LOG_BROKEN}: {err}"),
+                }));
+                continue;
+            }
             let out_bytes = gk_eval.output_bytes.as_deref().unwrap_or(&effective_bytes);
             let out_name = format!("{}_{safe_name}", &orig_sha[..8]);
             let remote_push_status =
@@ -6162,11 +6176,10 @@ pub async fn get_transfer_receipt(
     )
     .map_err(|e| ApiError::Internal(format!("Failed signing release receipt: {e}")))?;
 
-    let _ = state.db().append_audit_log(
+    state.audit_before_handing_over(
         &caller.user.username,
         "transfer.receipt.issue",
         &item.id,
-        "success",
         json!({
             "key_id": receipt.key_id,
             "bundle": query.bundle.unwrap_or(false),
@@ -6174,7 +6187,7 @@ pub async fn get_transfer_receipt(
             "cdr_applied": cdr_applied,
             "urgent_override": urgent_override,
         }),
-    );
+    )?;
 
     if query.bundle.unwrap_or(false) {
         let receipt_json = serde_json::to_vec_pretty(&receipt)
@@ -6719,11 +6732,10 @@ pub async fn package_diode_transfer(
     .map_err(|e| ApiError::Internal(format!("Diode bundle pack task failed: {e}")))?
     .map_err(|e| ApiError::Internal(format!("Diode bundle pack error: {e}")))?;
 
-    let _ = state.db().append_audit_log(
+    state.audit_before_handing_over(
         &admin.username,
         "diode.package",
         &channel_id,
-        "success",
         json!({
             "transfer_id": item.id,
             "sequence_number": packed.sequence_number,
@@ -6731,7 +6743,7 @@ pub async fn package_diode_transfer(
             "bundle_size": packed.bundle_bytes.len(),
             "key_id": packed.receipt.key_id,
         }),
-    );
+    )?;
 
     let fec_group_size = req
         .fec_group_size

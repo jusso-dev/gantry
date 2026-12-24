@@ -17,6 +17,7 @@ use rand::Rng;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::datastore::{master_key_used_in, RESTORE_MASTER_KEY};
 use crate::error::{StoreError, StoreResult};
 
 /// Whether this binary was compiled with the AWS-LC FIPS 140-3 cryptographic module (`--features fips`).
@@ -124,6 +125,16 @@ impl AtRestCipher {
         data_dir: &Path,
         auto_create_if_enabled: bool,
     ) -> StoreResult<Option<Self>> {
+        Self::from_env_or_file_with(data_dir, auto_create_if_enabled, false)
+    }
+
+    /// Like `from_env_or_file`, and with `accept_new_key` also creates a key if the data in
+    /// `data_dir` is encrypted with one that is missing.
+    pub fn from_env_or_file_with(
+        data_dir: &Path,
+        auto_create_if_enabled: bool,
+        accept_new_key: bool,
+    ) -> StoreResult<Option<Self>> {
         if let Ok(raw) = std::env::var("GANTRY_MASTER_KEY") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -151,7 +162,7 @@ impl AtRestCipher {
         }
 
         let default_key_path = data_dir.join("gantry.master.key");
-        if default_key_path.exists() {
+        if default_key_path.try_exists()? {
             let content = std::fs::read_to_string(&default_key_path)?;
             return Ok(Some(Self::parse_key_material(&content)?));
         }
@@ -167,6 +178,14 @@ impl AtRestCipher {
             .unwrap_or(false);
 
         if auto_create_if_enabled || env_enabled {
+            if !accept_new_key {
+                if let Some(used) = master_key_used_in(&data_dir.join("gantry.db"))? {
+                    return Err(StoreError::Crypto(format!(
+                        "this data is encrypted with master key '{used}', which is missing: there is no {}. {RESTORE_MASTER_KEY}",
+                        default_key_path.display()
+                    )));
+                }
+            }
             std::fs::create_dir_all(data_dir)?;
             let mut key = Zeroizing::new([0u8; 32]);
             UnwrapErr(SysRng).fill_bytes(&mut *key);
@@ -189,12 +208,17 @@ impl AtRestCipher {
                 f.write_all(b"\n")?;
                 f.sync_all()?;
             }
-            if std::fs::rename(&tmp_path, &default_key_path).is_err() {
-                let _ = std::fs::remove_file(&tmp_path);
-                let content = std::fs::read_to_string(&default_key_path)?;
-                return Ok(Some(Self::parse_key_material(&content)?));
+            // Unlike a rename, a link does not replace a key that another process has just made.
+            let linked = std::fs::hard_link(&tmp_path, &default_key_path);
+            let _ = std::fs::remove_file(&tmp_path);
+            match linked {
+                Ok(()) => return Ok(Some(Self::from_raw_bytes(*key))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let content = std::fs::read_to_string(&default_key_path)?;
+                    return Ok(Some(Self::parse_key_material(&content)?));
+                }
+                Err(e) => return Err(StoreError::Io(e)),
             }
-            return Ok(Some(Self::from_raw_bytes(*key)));
         }
 
         Ok(None)
@@ -333,6 +357,14 @@ impl AtRestCipher {
 /// Returns `true` if `stored` is an `enc:v1:...` encrypted string envelope.
 pub fn is_encrypted_string(stored: &str) -> bool {
     stored.starts_with(STRING_ENVELOPE_PREFIX)
+}
+
+/// The fingerprint of the master key that an `enc:v1:...` envelope was made with.
+pub(crate) fn encrypted_string_key_id(stored: &str) -> Option<&str> {
+    let (key_id, _) = stored
+        .strip_prefix(STRING_ENVELOPE_PREFIX)?
+        .split_once(':')?;
+    Some(key_id)
 }
 
 /// Returns `true` if `stored` begins with the `GNTE1` encrypted blob magic.

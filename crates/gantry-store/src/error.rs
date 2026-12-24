@@ -40,6 +40,9 @@ pub enum StoreError {
 
     #[error("crypto error: {0}")]
     Crypto(String),
+
+    #[error("stored file is damaged: {0}")]
+    Damaged(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;

@@ -234,6 +234,15 @@ pub async fn prometheus_metrics(
     out.push_str("# TYPE gantry_live_ws_subscribers gauge\n");
     out.push_str(&format!("gantry_live_ws_subscribers {live_subs}\n"));
 
+    out.push_str(
+        "# HELP gantry_audit_write_failures_total Audit log entries that could not be written since start-up.\n",
+    );
+    out.push_str("# TYPE gantry_audit_write_failures_total counter\n");
+    out.push_str(&format!(
+        "gantry_audit_write_failures_total {}\n",
+        state.db().audit_write_failures()
+    ));
+
     out.push_str("# HELP gantry_records_total Total stored records per datastore collection.\n");
     out.push_str("# TYPE gantry_records_total gauge\n");
     for (collection, val) in [
@@ -729,6 +738,7 @@ pub async fn system_status(
             "seccomp_supported": crate::seccomp::is_seccomp_supported(),
             "fips_mode": gantry_store::is_fips_mode(),
             "master_key_custody": gantry_store::master_key_custody_source(),
+            "audit_write_failures": state.db().audit_write_failures(),
             "metrics": {
                 "active_submissions": active_submissions,
                 "external_queue_depth": external_queue_depth,

@@ -605,9 +605,10 @@ Under the **Detection** section in the left rail:
 
 - **Liveness:** `GET /healthz` (unauthenticated — wire to container/Kubernetes liveness probe).
 - **Readiness:** `GET /readyz` (unauthenticated — verifies SQLite datastore + filestore accessibility; wire to load balancer & readiness probe).
-- **Prometheus Metrics:** `GET /metrics` — exposes `gantry_uptime_seconds`, `gantry_storage_bytes`, `gantry_queue_depth`, `gantry_active_submissions`, `gantry_external_queue_depth`, `gantry_live_ws_subscribers`, `gantry_records_total{collection=...}`, and `gantry_icap_*` counters. Requires admin auth by default; set `GANTRY_METRICS_PUBLIC=true` only if `/metrics` is restricted to an internal scrape network.
+- **Prometheus Metrics:** `GET /metrics` — exposes `gantry_uptime_seconds`, `gantry_storage_bytes`, `gantry_queue_depth`, `gantry_active_submissions`, `gantry_external_queue_depth`, `gantry_live_ws_subscribers`, `gantry_audit_write_failures_total`, `gantry_records_total{collection=...}`, and `gantry_icap_*` counters. Requires admin auth by default; set `GANTRY_METRICS_PUBLIC=true` only if `/metrics` is restricted to an internal scrape network.
 - **JSON Logging:** Set `GANTRY_LOG_FORMAT=json` and `GANTRY_LOG_LEVEL=info` (or fine-grained `RUST_LOG=info,gantry_server=debug`) for log shippers. `RUST_LOG` takes precedence when set, and the container image and compose file always set it, so in Docker change `RUST_LOG` rather than `GANTRY_LOG_LEVEL`.
 - **Security Audit Log:** Inspect logins, MFA events, user/role changes, policy edits, quarantine decisions, and feed imports on **System → Status** (`/status`) or via `GET /api/v4/system/audit?limit=50&action=auth.login` (administrators, and auditors with the highest clearance).
+- **When the audit log cannot be written to,** for example because the disk is full, downloads of released files, shared files, and files with a restricted marking are refused with `503`, and connectors and the email gateway stop delivering. This ends by itself once an entry can be written again; that entry is `audit.restored` and says how many are missing. Set an alert on `gantry_audit_write_failures_total`. The server log has the actor, action, and target of each missing entry.
 
 ### 2. Safe Backup & Restore
 

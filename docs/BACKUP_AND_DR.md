@@ -157,5 +157,5 @@ gantry --sandbox-selftest
 
 - **Copying a live `gantry.db` with `cp`/`tar`:** Can corrupt the restored DB or drop recent WAL transactions. Always use `sqlite3 .backup` or stop the service first.
 - **Leaving stale `-wal`/`-shm` files on restore:** Always delete `gantry.db-wal` and `gantry.db-shm` before restoring `gantry.db`.
-- **Forgetting `gantry.master.key`:** If `GANTRY_ENCRYPT_AT_REST=true` was enabled, restoring `gantry.db` and `filestore/` without the exact original 256-bit master key will prevent decrypting `user_mfa`, `siem_sinks`, `sso_providers`, `tip_connectors`, and stored file blobs.
+- **Forgetting `gantry.master.key`:** If `GANTRY_ENCRYPT_AT_REST=true` was enabled, restoring `gantry.db` and `filestore/` without the exact original 256-bit master key will prevent decrypting `user_mfa`, `siem_sinks`, `sso_providers`, `tip_connectors`, and stored file blobs. Gantry refuses to start in that case and names the key it needs, rather than making a new one.
 - **Bundling private keys inside unencrypted backups:** Keep `gantry.master.key` and `agency_signing_key.pem` in separate secret storage from your database/filestore backups.

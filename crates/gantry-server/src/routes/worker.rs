@@ -385,13 +385,12 @@ pub async fn get_worker_file(
             "File blob '{sha_lower}' not found"
         )));
     };
-    let _ = state.db().append_audit_log(
+    state.audit_before_handing_over(
         "external_worker",
         "worker.file.download",
         &sha_lower,
-        "success",
         json!({ "task_id": task_id, "bytes": bytes.len() }),
-    );
+    )?;
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(

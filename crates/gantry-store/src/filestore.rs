@@ -505,6 +505,30 @@ fn content_matches_key(key: &str, bytes: &[u8]) -> bool {
     hex::encode(Sha256::digest(bytes)).eq_ignore_ascii_case(key.trim())
 }
 
+/// Check content against its key. Large files are hashed away from the async workers.
+async fn verify_content(key: &str, bytes: Vec<u8>) -> StoreResult<Vec<u8>> {
+    const INLINE_LIMIT: usize = 1024 * 1024;
+    let (bytes, matches) = if bytes.len() <= INLINE_LIMIT {
+        let matches = content_matches_key(key, &bytes);
+        (bytes, matches)
+    } else {
+        let key = key.to_string();
+        tokio::task::spawn_blocking(move || {
+            let matches = content_matches_key(&key, &bytes);
+            (bytes, matches)
+        })
+        .await
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
+    };
+    if matches {
+        Ok(bytes)
+    } else {
+        Err(StoreError::Damaged(format!(
+            "the copy of '{key}' on disk no longer has that SHA-256 digest"
+        )))
+    }
+}
+
 #[async_trait]
 impl BlobStore for LocalFileStore {
     async fn put(&self, sha256: &str, data: &[u8]) -> StoreResult<()> {
@@ -512,9 +536,12 @@ impl BlobStore for LocalFileStore {
         self.note_put(sha256);
         let target = self.shard_path(sha256)?;
 
-        // Deduplication: skip rewrite if already stored on disk.
-        if fs::try_exists(&target).await? {
-            return Ok(());
+        // Deduplication: skip rewrite if already stored on disk. A copy of another length was cut
+        // short, and this one can replace it.
+        match self.size(sha256).await? {
+            Some(stored) if stored == data.len() as u64 => return Ok(()),
+            Some(_) if !content_matches_key(sha256, data) => return Ok(()),
+            _ => {}
         }
 
         let parent = target.parent().ok_or_else(|| {
@@ -586,17 +613,21 @@ impl BlobStore for LocalFileStore {
         match fs::read(&path).await {
             Ok(bytes) => {
                 if is_encrypted_blob(&bytes) {
-                    let Some(ref cipher) = self.cipher else {
-                        // A user's own file may start with the same marker. If it hashes to its
-                        // key, it is that file and not ciphertext.
-                        if content_matches_key(sha256, &bytes) {
-                            return Ok(Some(bytes));
-                        }
-                        return Err(StoreError::Crypto(
+                    let opened = match self.cipher {
+                        // The key is part of what is authenticated, so this checks the content too.
+                        Some(ref cipher) => cipher.decrypt_blob(sha256, &bytes),
+                        None => Err(StoreError::Crypto(
                             "encrypted GNTE1 blob cannot be read without master key".to_string(),
-                        ));
+                        )),
                     };
-                    Ok(Some(cipher.decrypt_blob(sha256, &bytes)?))
+                    // A user's own file may start with the same marker. If it hashes to its key, it
+                    // is that file and not ciphertext.
+                    match opened {
+                        Err(_) if content_matches_key(sha256, &bytes) => Ok(Some(bytes)),
+                        opened => opened.map(Some),
+                    }
+                } else if Self::is_sharded_sha256(sha256) {
+                    verify_content(sha256, bytes).await.map(Some)
                 } else {
                     Ok(Some(bytes))
                 }

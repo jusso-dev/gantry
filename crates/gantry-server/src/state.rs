@@ -333,6 +333,25 @@ impl AppState {
         gantry_services::external_intel::is_restricted_for_egress(classification, self.markings())
     }
 
+    /// Record that content is being handed over. Fails if that cannot be recorded, so nothing
+    /// leaves without a trace.
+    pub fn audit_before_handing_over(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        detail: serde_json::Value,
+    ) -> Result<(), ApiError> {
+        self.db()
+            .append_audit_log(actor, action, target, "success", detail)
+            .map(|_| ())
+            .map_err(|_| {
+                ApiError::ServiceUnavailable(
+                    "The file was not handed over, because that could not be recorded in the audit log. Ask an administrator to check the server's disk and log".to_string(),
+                )
+            })
+    }
+
     /// Normalize a classification string (falling back to unrestricted when empty),
     /// and verify that `user` is cleared for the resulting classification.
     pub fn normalize_and_check_classification(

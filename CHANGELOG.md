@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **A file could be handed over without a record of it** if the audit log could not be written to, for example because the disk was full, and nothing said so. Downloads of released, shared, and restricted files are now refused in that case, and connectors and the email gateway stop delivering until it works again. The status page, the server log, and the metric `gantry_audit_write_failures_total` show how many entries are missing.
+- **A released file that was changed on the server's disk after it was approved could still be downloaded.** Files are now checked against their SHA-256 digest each time they are read, and a damaged one is refused.
+- **If the master key file was missing, Gantry made a new one without a word.** Everything encrypted before could then not be read, and new data was encrypted with a second key. It now stops and names the key that it needs. `--accept-new-master-key` is for when that key is lost for good.
 - **A web page could run script after it was cleaned** if the browser read it in the Japanese character set ISO-2022-JP, where an escape character changes what the characters after it mean. Control characters are now removed from pages, SVG pictures, and HTML email. ICAP refuses pages whose header declares a character set that Gantry does not read, and corrects the header when it converts one.
 - **Markdown files could keep HTML that runs script,** such as links split over two lines, buttons with a script address, and SVG animations. That matters in programs that show HTML in Markdown as it is. Every tag is now read the way a browser reads it, and tags that could run something are shown as text.
 - Text that turns into a web page or an email once its control characters are removed, such as `<scr` and `ipt>` with a zero byte between them, is now cleaned as one.
@@ -61,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- A stored file that was cut short, for example by a power failure, is replaced when the same file is submitted again. Before, it stayed damaged.
 - **Text from Windows programs is no longer refused.** Text, CSV, HTML, XML, JSON, calendar, and contact files in UTF-16 or Windows-1252 are converted to UTF-8. Excel and browsers now show the accents in them correctly. Other character sets are still refused, because a wrong guess would change the text.
 - **ICAP: answers from web services in JSON were blocked** unless their address ended in `.json`. They are now rebuilt like other JSON. So are GeoJSON, JSON-LD, HAR, and web manifest files.
 - A file password that was too long, or had an accented letter in the `X-File-Password` header, was ignored without a word, and the file was reported as locked. Accents now work, and a password over 256 bytes is refused with a message.

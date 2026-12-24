@@ -364,6 +364,7 @@ Source: `crates/gantry-store/src/crypto.rs`, `crates/gantry-store/src/datastore.
 | `--encrypt-at-rest` | `GANTRY_ENCRYPT_AT_REST` | Flag / `true`, `false` | `false` | Create a master key if none is found, enabling AES-256-GCM encryption of selected database secrets and filestore blobs. |
 | (none) | `GANTRY_MASTER_KEY` | 64 hex characters, or standard base64 of 32 bytes | Unset | Master key value. |
 | (none) | `GANTRY_MASTER_KEY_FILE` | Path to a file containing the key in either format | Unset | Master key file. |
+| `--accept-new-master-key` | `GANTRY_ACCEPT_NEW_MASTER_KEY` | Flag / `true`, `false` | `false` | Start although the data is encrypted with another master key, or with one that is missing. Only for when that key is lost for good. |
 | (none) | `GANTRY_SIGNING_KEY_PEM` | Ed25519 private key, PKCS#8 PEM text | Unset | Agency signing key value. |
 | (none) | `GANTRY_SIGNING_KEY_FILE` | Path to a PKCS#8 PEM file | Unset | Agency signing key file. |
 
@@ -374,7 +375,7 @@ At start-up Gantry looks for a master key in this order and uses the first one f
 1. `GANTRY_MASTER_KEY` (if non-empty after trimming).
 2. `GANTRY_MASTER_KEY_FILE` (if non-empty). Read errors stop start-up.
 3. `<data-dir>/gantry.master.key`, if the file exists.
-4. If none of the above, and `--encrypt-at-rest` (or `GANTRY_ENCRYPT_AT_REST=true`) is on, a new random 256-bit key is written to `<data-dir>/gantry.master.key` as hex, mode `0600`, via a temporary file `.gantry.master.key.<uuid>.tmp` and an atomic rename.
+4. If none of the above, and `--encrypt-at-rest` (or `GANTRY_ENCRYPT_AT_REST=true`) is on, a new random 256-bit key is written to `<data-dir>/gantry.master.key` as hex, mode `0600`, via a temporary file `.gantry.master.key.<uuid>.tmp`. If the data in the directory is already encrypted with a key, start-up stops instead.
 5. Otherwise, encryption is off.
 
 Important consequences:
@@ -402,6 +403,8 @@ The flag help text and `docs/BACKUP_AND_DR.md` list only `user_mfa`, `siem_sinks
 
 ### Losing or changing the master key
 
+- **Gantry does not start with another key, or without one.** It remembers the fingerprint of the key that the data is encrypted with, and stops with `this data is encrypted with master key '<id>'`. Restore that key.
+- **If the key is lost for good,** start once with `--accept-new-master-key`. The audit log and transfer records can still be read. What was encrypted cannot: people have to set up their second factor again, and single sign-on, SIEM sinks, and threat intelligence connectors have to be added again.
 - **Not recoverable.** Encrypted values and blobs cannot be read without the original key. Reads fail with `encrypted secret column (...) cannot be read without master key`, `encrypted GNTE1 blob cannot be read without master key`, or `at-rest key_id mismatch (stored '<id>', active '<id>')`.
 - Keep the key separate from database and filestore backups (see `docs/BACKUP_AND_DR.md`).
 
@@ -1195,7 +1198,7 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `GANTRY_DANGERZONE_CMD` | 14 |
 | `GANTRY_ELASTIC_URL`, `GANTRY_ELASTIC_NDJSON_PATH`, `GANTRY_ELASTIC_INDEX`, `GANTRY_ELASTIC_API_KEY` | 15 |
 | `GANTRY_ICAP_AV_ENDPOINTS`, `GANTRY_ICAP_AV_FAIL_CLOSED`, `GANTRY_ICAP_AV_MIN_CONSENSUS` | 12 |
-| `GANTRY_MASTER_KEY`, `GANTRY_MASTER_KEY_FILE` | 6 |
+| `GANTRY_MASTER_KEY`, `GANTRY_MASTER_KEY_FILE`, `GANTRY_ACCEPT_NEW_MASTER_KEY` | 6 |
 | `GANTRY_MDE_LOCAL_CMD`, `GANTRY_MDE_LOCAL_FAIL_CLOSED`, `GANTRY_MDE_LOCAL_TIMEOUT_SECS` | 12 |
 | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET`, `GANTRY_MDE_API_URL`, `GANTRY_MDE_TOKEN_URL` | 13, 15 |
 | `GANTRY_MDE_INDICATOR_PUSH`, `GANTRY_MDE_INDICATOR_ACTION`, `GANTRY_MDE_INDICATOR_EXPIRATION_DAYS`, `GANTRY_MDE_INDICATOR_MIN_SCORE` | 15 |

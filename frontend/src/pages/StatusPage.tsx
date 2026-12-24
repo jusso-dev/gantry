@@ -482,6 +482,19 @@ export function StatusPage() {
         </button>
       </div>
 
+      {!!status?.audit_write_failures && (
+        <p
+          role="alert"
+          className="g-surface px-4 py-2.5 text-xs text-[var(--verdict-critical)] border-[var(--verdict-critical)]"
+        >
+          {status.audit_write_failures === 1
+            ? 'An entry is missing from the audit log because it could not be written.'
+            : `${status.audit_write_failures.toLocaleString()} entries are missing from the audit log because they could not be written.`}{' '}
+          Check that the server&apos;s disk is not full. The server log says what each entry was
+          about. While this lasts, files are not released.
+        </p>
+      )}
+
       {/* Horizontal System Telemetry Strip */}
       <div className="g-surface grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">
         <div className="px-4 py-3">

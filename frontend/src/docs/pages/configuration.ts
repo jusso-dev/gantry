@@ -181,6 +181,7 @@ gantry`,
         heading: 'Encryption at rest and signing keys',
         table: t(FLAG_HEADERS, [
           ['`--encrypt-at-rest`', '`GANTRY_ENCRYPT_AT_REST`', 'Flag / `true`, `false`', '`false`', 'Create a master key if none is found, enabling AES-256-GCM encryption of selected database secrets and filestore blobs.'],
+          ['`--accept-new-master-key`', '`GANTRY_ACCEPT_NEW_MASTER_KEY`', 'Flag / `true`, `false`', '`false`', 'Start although the data is encrypted with another master key, or with one that is missing. Only for when that key is lost for good.'],
           ['(none)', '`GANTRY_MASTER_KEY`', '64 hex characters, or standard base64 of 32 bytes', 'Unset', 'Master key value.'],
           ['(none)', '`GANTRY_MASTER_KEY_FILE`', 'Path to a file containing the key in either format', 'Unset', 'Master key file.'],
           ['(none)', '`GANTRY_SIGNING_KEY_PEM`', 'Ed25519 private key, PKCS#8 PEM text', 'Unset', 'Agency signing key value.'],
@@ -202,13 +203,14 @@ GANTRY_MASTER_KEY_FILE=/run/secrets/gantry_master_key`,
           { title: '`<data-dir>/gantry.master.key`', body: 'Used if the file exists.' },
           {
             title: 'Generate a new key',
-            body: 'Only if `--encrypt-at-rest` (or `GANTRY_ENCRYPT_AT_REST=true`) is on: a random 256-bit key is written to `<data-dir>/gantry.master.key` as hex, mode `0600`, via a temporary file `.gantry.master.key.<uuid>.tmp` and an atomic rename.',
+            body: 'Only if `--encrypt-at-rest` (or `GANTRY_ENCRYPT_AT_REST=true`) is on: a random 256-bit key is written to `<data-dir>/gantry.master.key` as hex, mode `0600`, via a temporary file `.gantry.master.key.<uuid>.tmp`. If the data is already encrypted with a key, start-up stops instead.',
           },
           { title: 'Otherwise, encryption is off', body: 'No key was found and generation was not requested.' },
         ],
         bullets: [
           'Encrypted when a key is active (new writes only): TOTP MFA secrets (`user_mfa`), SSO/OIDC provider records (`sso_providers`), SIEM sink configurations (`siem_sinks`), threat intelligence platform connectors (`tip_connectors`), and file content in `filestore/` (`GNTE1` envelope bound to the file’s SHA-256).',
           'Existing plaintext values and blobs stay readable after encryption is enabled; they are not re-encrypted. No key rotation or re-encryption command exists.',
+          'Gantry does not start if the data is encrypted with another key, or with one that is missing. The message names the key it needs. If that key is lost for good, start once with `--accept-new-master-key` (`GANTRY_ACCEPT_NEW_MASTER_KEY=true`); what was encrypted with it stays unreadable.',
           'An invalid key stops start-up with `failed initializing AES-256-GCM at-rest encryption key`. When enabled, the start-up log shows `key_id=<16 hex chars>`, a non-secret fingerprint.',
         ],
         callout: {

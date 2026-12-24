@@ -211,17 +211,16 @@ pub async fn get_file_hex(
     };
 
     if state.is_restricted_classification(&file_info.classification) {
-        let _ = state.db().append_audit_log(
+        state.audit_before_handing_over(
             &user.username,
             "file.hex.restricted",
             &sha_lower,
-            "success",
             json!({
                 "classification": file_info.classification,
                 "offset": query.offset,
                 "length": bytes.len(),
             }),
-        );
+        )?;
     }
 
     let mut hex_lines = Vec::new();
@@ -302,17 +301,16 @@ pub async fn get_file_strings(
 
     let scanned_bytes = bytes.len();
     if state.is_restricted_classification(&file_info.classification) {
-        let _ = state.db().append_audit_log(
+        state.audit_before_handing_over(
             &user.username,
             "file.strings.restricted",
             &sha_lower,
-            "success",
             json!({
                 "classification": file_info.classification,
                 "scanned_bytes": scanned_bytes,
                 "total_size": total_size,
             }),
-        );
+        )?;
     }
 
     let min_len = query.min_len.unwrap_or(4).clamp(2, 128);
@@ -453,17 +451,16 @@ pub async fn download_file(
         .to_ascii_lowercase();
 
     if state.is_restricted_classification(&file_info.classification) {
-        let _ = state.db().append_audit_log(
+        state.audit_before_handing_over(
             &user.username,
             "file.download.restricted",
             &sha_lower,
-            "success",
             json!({
                 "classification": file_info.classification,
                 "encoding": encoding,
                 "size": bytes.len(),
             }),
-        );
+        )?;
     }
 
     let safe_name = sanitize_download_name(query.name.as_deref().unwrap_or(&sha_lower));
@@ -736,13 +733,12 @@ pub(crate) async fn run_file_cdr(
     state.ensure_accessible_or_not_found(user, &file_info.classification, &resource)?;
 
     if state.is_restricted_classification(&file_info.classification) {
-        let _ = state.db().append_audit_log(
+        state.audit_before_handing_over(
             &user.username,
             "file.disarm.restricted",
             &sha_lower,
-            "success",
             json!({ "classification": file_info.classification }),
-        );
+        )?;
     }
 
     let Some(bytes) = state.filestore().get(&sha_lower).await? else {

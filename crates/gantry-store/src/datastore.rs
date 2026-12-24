@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::crypto::{is_encrypted_string, AtRestCipher};
+use crate::crypto::{encrypted_string_key_id, is_encrypted_string, AtRestCipher};
 use crate::error::{StoreError, StoreResult};
 use crate::query::{
     compile_ast, compile_sort, parse_query, FieldDef, FieldType, QueryAst, SqlValue, TableSchema,
@@ -1100,6 +1101,9 @@ pub struct Datastore {
     pool: Pool<SqliteConnectionManager>,
     cipher: Option<AtRestCipher>,
     audit_listener: RwLock<Option<AuditListener>>,
+    audit_write_failures: AtomicU64,
+    /// The newest audit entry could not be written.
+    audit_broken: AtomicBool,
 }
 
 type AuditListener = Box<dyn Fn(&AuditLogEntry) + Send + Sync>;
@@ -1155,6 +1159,8 @@ impl Datastore {
             pool,
             cipher,
             audit_listener: RwLock::default(),
+            audit_write_failures: AtomicU64::new(0),
+            audit_broken: AtomicBool::new(false),
         };
         store.run_migrations()?;
         restrict_sqlite_files_0600(path);
@@ -1208,6 +1214,8 @@ impl Datastore {
             pool,
             cipher: None,
             audit_listener: RwLock::default(),
+            audit_write_failures: AtomicU64::new(0),
+            audit_broken: AtomicBool::new(false),
         };
         store.run_migrations()?;
         Ok(store)
@@ -1239,6 +1247,8 @@ impl Datastore {
             pool,
             cipher: None,
             audit_listener: RwLock::default(),
+            audit_write_failures: AtomicU64::new(0),
+            audit_broken: AtomicBool::new(false),
         })
     }
 
@@ -1285,6 +1295,37 @@ impl Datastore {
             )
             .optional()?;
         Ok(val)
+    }
+
+    /// Remember which master key this data is encrypted with, and refuse to go on with another one
+    /// or none. Going on would leave the old data unreadable and encrypt new data with a second key.
+    ///
+    /// `accept_new_key` is for when the old key is lost for good.
+    pub fn verify_or_store_master_key(&self, accept_new_key: bool) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let used = master_key_used(&conn)?;
+        let active = self.encryption_key_id();
+        match (used.as_deref(), active) {
+            (Some(used), Some(active)) if used == active => {}
+            (Some(used), active) if !accept_new_key => {
+                let given = match active {
+                    Some(active) => format!("the key given now is '{active}'"),
+                    None => "no key is given now".to_string(),
+                };
+                return Err(StoreError::Crypto(format!(
+                    "this data is encrypted with master key '{used}', and {given}. {RESTORE_MASTER_KEY}"
+                )));
+            }
+            _ => {}
+        }
+        if used.as_deref() != active {
+            conn.execute(
+                "INSERT INTO system_meta (key, value, updated_at) VALUES ('master_key_id', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![active.unwrap_or(""), fmt_dt(Utc::now())],
+            )?;
+        }
+        Ok(())
     }
 
     /// Persist the active classification preset in `system_meta` on first initialization and
@@ -6580,7 +6621,44 @@ impl Datastore {
     // ------------------------------------------------------------------------
 
     /// Append an immutable, SHA-256 hash-chained security audit event to `audit_log`.
+    ///
+    /// Most callers have already done what they record and carry on if this fails, so a failure is
+    /// also written to the server log and counted.
     pub fn append_audit_log(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        outcome: &str,
+        detail: serde_json::Value,
+    ) -> StoreResult<AuditLogEntry> {
+        let written = self.write_audit_entry(actor, action, target, outcome, detail);
+        if let Err(error) = &written {
+            self.audit_write_failures.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(actor, action, target, outcome, %error, "could not write to the audit log");
+        }
+        self.audit_broken.store(written.is_err(), Ordering::Relaxed);
+        written
+    }
+
+    /// Check before an automatic release that it can be recorded. This only has work to do if the
+    /// newest entry could not be written. Then it writes one, which says how many are missing.
+    pub fn ensure_audit_log_works(&self) -> StoreResult<()> {
+        if !self.audit_broken.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let missing = serde_json::json!({ "entries_missing": self.audit_write_failures() });
+        self.write_audit_entry("system", "audit.restored", "audit_log", "success", missing)?;
+        self.audit_broken.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// How many audit entries could not be written since start-up.
+    pub fn audit_write_failures(&self) -> u64 {
+        self.audit_write_failures.load(Ordering::Relaxed)
+    }
+
+    fn write_audit_entry(
         &self,
         actor: &str,
         action: &str,
@@ -7920,6 +7998,61 @@ impl Datastore {
 // ============================================================================
 // Internal Helpers
 // ============================================================================
+
+pub(crate) const RESTORE_MASTER_KEY: &str = "Restore that key. If it is lost for good, start once \
+    with --accept-new-master-key; what was encrypted with it then stays unreadable";
+
+/// The master key that the data in the database at `path` is encrypted with, if there is any.
+pub(crate) fn master_key_used_in(path: &Path) -> StoreResult<Option<String>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    master_key_used(&*Datastore::open_read_only(path)?.conn()?)
+}
+
+fn master_key_used(conn: &rusqlite::Connection) -> StoreResult<Option<String>> {
+    if conn.table_exists(None, "system_meta")? {
+        let recorded: Option<String> = conn
+            .query_row(
+                "SELECT value FROM system_meta WHERE key = 'master_key_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        // Empty if somebody chose to go on without a key.
+        if let Some(id) = recorded {
+            return Ok(Some(id).filter(|id| !id.is_empty()));
+        }
+    }
+    // Versions before 0.1.0 did not record the key, but each encrypted value names it.
+    for (table, query) in [
+        (
+            "user_mfa",
+            "SELECT secret_b32 FROM user_mfa WHERE secret_b32 LIKE 'enc:v1:%' LIMIT 1",
+        ),
+        (
+            "sso_providers",
+            "SELECT data FROM sso_providers WHERE data LIKE 'enc:v1:%' LIMIT 1",
+        ),
+        (
+            "siem_sinks",
+            "SELECT config_json FROM siem_sinks WHERE config_json LIKE 'enc:v1:%' LIMIT 1",
+        ),
+        (
+            "tip_connectors",
+            "SELECT config_json FROM tip_connectors WHERE config_json LIKE 'enc:v1:%' LIMIT 1",
+        ),
+    ] {
+        if !conn.table_exists(None, table)? {
+            continue;
+        }
+        let value: Option<String> = conn.query_row(query, [], |r| r.get(0)).optional()?;
+        if let Some(id) = value.as_deref().and_then(encrypted_string_key_id) {
+            return Ok(Some(id.to_string()));
+        }
+    }
+    Ok(None)
+}
 
 fn fmt_dt(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)

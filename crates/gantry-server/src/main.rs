@@ -149,9 +149,15 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         })?;
     let markings = ClassificationEngine::new(markings_def)
         .context("failed to initialize classification engine")?;
-    let at_rest_cipher =
-        gantry_store::AtRestCipher::from_env_or_file(&cfg.data_dir, cfg.encrypt_at_rest)
-            .context("failed initializing AES-256-GCM at-rest encryption key")?;
+    if cfg.accept_new_master_key {
+        warn!("--accept-new-master-key is set; remove it once Gantry has started");
+    }
+    let at_rest_cipher = gantry_store::AtRestCipher::from_env_or_file_with(
+        &cfg.data_dir,
+        cfg.encrypt_at_rest,
+        cfg.accept_new_master_key,
+    )
+    .context("failed initializing AES-256-GCM at-rest encryption key")?;
     if let Some(ref c) = at_rest_cipher {
         info!(
             key_id = %c.key_id(),
@@ -161,6 +167,10 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     let storage = Storage::open_with_cipher(&cfg.data_dir, markings, at_rest_cipher)
         .with_context(|| format!("failed to open Gantry storage at {:?}", cfg.data_dir))?;
 
+    storage
+        .db
+        .verify_or_store_master_key(cfg.accept_new_master_key)
+        .context("refusing to start with a different master key")?;
     storage
         .db
         .verify_or_store_classification_preset(&cfg.classification_preset)

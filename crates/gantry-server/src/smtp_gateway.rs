@@ -865,6 +865,10 @@ async fn process_and_relay_message(
         .upstream
         .as_deref()
         .context("no SMTP upstream is configured, so the message cannot be delivered")?;
+    storage
+        .db
+        .ensure_audit_log_works()
+        .context("the audit log cannot be written to, so no mail is delivered")?;
     forward_smtp_message(upstream, sender, recipients, &rebuilt_msg).await?;
 
     let _ = storage.db.append_audit_log(
@@ -1515,6 +1519,25 @@ mod tests {
             true
         );
 
+        // Nor is mail delivered while the audit log cannot be written to. The message that finds
+        // this out has gone already.
+        let disk = rusqlite::Connection::open(dir.path().join("gantry.db")).unwrap();
+        disk.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON audit_log
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+        let _ = engine
+            .db()
+            .append_audit_log("jo", "test", "", "success", json!({}));
+        let reply = send(clean.clone()).await;
+        assert!(reply.starts_with("451 "), "{reply}");
+        assert_eq!(delivered.lock().await.len(), 1);
+        disk.execute_batch("DROP TRIGGER full").unwrap();
+        let reply = send(clean.clone()).await;
+        assert!(reply.starts_with("250 "), "{reply}");
+        assert_eq!(delivered.lock().await.len(), 2);
+
         // With antivirus down, the sender keeps the message and retries.
         engine
             .registry()
@@ -1529,7 +1552,7 @@ mod tests {
             .registry()
             .register_native(Arc::new(ClamAvService::new()));
         assert!(send(clean).await.starts_with("250 "));
-        assert_eq!(delivered.lock().await.len(), 2);
+        assert_eq!(delivered.lock().await.len(), 3);
 
         // The second of two identical attachments has a name that is on the badlist.
         let now = Utc::now();

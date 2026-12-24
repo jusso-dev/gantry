@@ -32,6 +32,11 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_ENCRYPT_AT_REST", default_value_t = false)]
     pub encrypt_at_rest: bool,
 
+    /// Start although the data is encrypted with another master key, or with one that is missing.
+    /// What was encrypted with it stays unreadable. Only for when that key is lost for good.
+    #[arg(long, env = "GANTRY_ACCEPT_NEW_MASTER_KEY", default_value_t = false)]
+    pub accept_new_master_key: bool,
+
     /// Enforce org-wide MFA for sensitive transfer approvals and admin policy mutations (ISM-0421).
     #[arg(long, env = "GANTRY_REQUIRE_MFA", default_value_t = false)]
     pub require_mfa: bool,

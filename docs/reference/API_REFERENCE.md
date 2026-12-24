@@ -6695,6 +6695,7 @@ curl -fsS -o /dev/null -w '%{http_code}\n' https://gantry.example/readyz
 | `gantry_active_submissions` | gauge | none | Currently executing submissions |
 | `gantry_external_queue_depth` | gauge | none | External worker tasks queued or awaiting completion (`ExternalTaskQueue::queue_depth` = in-flight map size) |
 | `gantry_live_ws_subscribers` | gauge | none | Live WebSocket event subscribers |
+| `gantry_audit_write_failures_total` | counter | none | Audit log entries that could not be written since start-up |
 | `gantry_records_total` | gauge | `collection` = `submissions`, `files`, `results`, `errors`, `alerts`, `workflows`, `services`, `heuristics`, `signatures`, `badlist`, `safelist`, `users`, `sessions`, `ontologies` | Row counts per table |
 | `gantry_icap_requests_total` | counter | none | ICAP requests handled |
 | `gantry_icap_outcomes_total` | counter | `outcome` = `clean`, `sanitised`, `disallowed`, `error` | ICAP outcomes |
@@ -6737,6 +6738,7 @@ curl -fsS https://gantry.example/metrics
 | `uptime_secs` | integer | |
 | `sandbox_mode` | string | `"disabled (in-process)"`, `"out-of-process (seccomp-bpf + setrlimit + cleared-env)"` (Linux x86_64/aarch64) or `"out-of-process (setrlimit + cleared-env)"` |
 | `seccomp_supported` | bool | |
+| `audit_write_failures` | integer | Audit log entries that could not be written since start-up |
 | `metrics` | object | `{ active_submissions, external_queue_depth, live_subscribers, active_submission_channels }` |
 | `services_summary` | array | `{ name, stage, category, enabled, version, is_external, runs, errors, avg_ms }` |
 | `queue_depth` | integer | |

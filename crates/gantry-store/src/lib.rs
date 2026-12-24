@@ -152,9 +152,15 @@ mod tests {
         SubmissionEvent, SubmissionFile, SubmissionParams, SubmissionState, SubmissionTimes,
         TagEntry, Verdict, Workflow,
     };
+    use serde_json::json;
     use tempfile::tempdir;
 
     use super::*;
+
+    fn sha256_of(data: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(data))
+    }
 
     fn sample_sha256(fill: char) -> String {
         std::iter::repeat_n(fill, 64).collect()
@@ -290,11 +296,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = LocalFileStore::new(dir.path()).unwrap();
 
-        let sha = "cb3f7b1900000000000000000000000000000000000000000000000000000001";
+        let sha = "aafbd8f2ef77417b407d9cb8e0715d733f7040e4591b1dfa89fc78cbdf03500a";
         let payload = b"0123456789ABCDEFHelloGantryWorld!";
 
-        // Verify exact 4-level sharded path: {root}/c/b/3/f/{sha}
-        let expected_path = dir.path().join("c").join("b").join("3").join("f").join(sha);
+        // Verify exact 4-level sharded path: {root}/a/a/f/b/{sha}
+        let expected_path = dir.path().join("a").join("a").join("f").join("b").join(sha);
         assert_eq!(store.shard_path(sha).unwrap(), expected_path);
 
         assert!(!store.exists(sha).await.unwrap());
@@ -331,7 +337,7 @@ mod tests {
         // Delete removes blob and cleans up empty shard dirs up to (but not including) root
         assert!(store.delete(sha).await.unwrap());
         assert!(!store.exists(sha).await.unwrap());
-        assert!(!dir.path().join("c").exists());
+        assert!(!dir.path().join("a").exists());
         assert!(dir.path().exists());
         assert_eq!(store.total_bytes().await.unwrap(), 0);
         assert!(!store.delete(sha).await.unwrap());
@@ -1741,5 +1747,135 @@ mod tests {
         assert_eq!(db.next_diode_send_sequence("both").unwrap(), 8);
         assert!(receive(&db, "in", 4).accepted);
         assert!(receive(&db, "in", 6).duplicate);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changed_on_disk_is_not_handed_out() {
+        let dir = tempdir().unwrap();
+        let store = LocalFileStore::new(dir.path()).unwrap();
+        let data = b"Approved for release".to_vec();
+        let sha = sha256_of(&data);
+        store.put(&sha, &data).await.unwrap();
+        let path = store.shard_path(&sha).unwrap();
+
+        std::fs::write(&path, b"Approved for releasE").unwrap();
+        assert!(matches!(store.get(&sha).await, Err(StoreError::Damaged(_))));
+
+        // One that was cut short is replaced when the same file arrives again.
+        std::fs::write(&path, b"Appr").unwrap();
+        assert!(store.get(&sha).await.is_err());
+        store.put(&sha, &data).await.unwrap();
+        assert_eq!(store.get(&sha).await.unwrap(), Some(data));
+
+        // Large files are checked on another thread.
+        let large = vec![7u8; 3 * 1024 * 1024];
+        let sha = sha256_of(&large);
+        store.put(&sha, &large).await.unwrap();
+        assert_eq!(store.get(&sha).await.unwrap(), Some(large.clone()));
+        std::fs::write(store.shard_path(&sha).unwrap(), &large[1..]).unwrap();
+        assert!(store.get(&sha).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_looks_encrypted_can_be_read_after_encryption_is_turned_on() {
+        let dir = tempdir().unwrap();
+        let data = [b"GNTE1".as_slice(), &[1; 64]].concat();
+        let sha = sha256_of(&data);
+        let plain = LocalFileStore::new(dir.path()).unwrap();
+        plain.put(&sha, &data).await.unwrap();
+        let encrypting =
+            LocalFileStore::new_with_cipher(dir.path(), Some(AtRestCipher::generate())).unwrap();
+        assert_eq!(encrypting.get(&sha).await.unwrap(), Some(data));
+    }
+
+    #[test]
+    fn data_is_only_opened_with_the_key_it_was_encrypted_with() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("gantry.db");
+        let open = |cipher: Option<&AtRestCipher>| {
+            Datastore::open_with_cipher(&path, cipher.cloned()).unwrap()
+        };
+        let (first, second) = (AtRestCipher::generate(), AtRestCipher::generate());
+
+        // Encryption can be turned on later.
+        open(None).verify_or_store_master_key(false).unwrap();
+        open(Some(&first))
+            .verify_or_store_master_key(false)
+            .unwrap();
+        open(Some(&first))
+            .verify_or_store_master_key(false)
+            .unwrap();
+
+        for wrong in [None, Some(&second)] {
+            let refused = open(wrong).verify_or_store_master_key(false).unwrap_err();
+            assert!(refused.to_string().contains(first.key_id()), "{refused}");
+        }
+        // A missing key file is not replaced.
+        assert!(AtRestCipher::from_env_or_file(dir.path(), true).is_err());
+        assert!(!dir.path().join("gantry.master.key").exists());
+
+        open(Some(&second))
+            .verify_or_store_master_key(true)
+            .unwrap();
+        open(Some(&second))
+            .verify_or_store_master_key(false)
+            .unwrap();
+        open(None).verify_or_store_master_key(true).unwrap();
+        open(None).verify_or_store_master_key(false).unwrap();
+        let created = AtRestCipher::from_env_or_file(dir.path(), true).unwrap();
+        assert!(created.is_some());
+    }
+
+    #[test]
+    fn the_key_of_data_from_before_it_was_recorded_is_found_in_the_data() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("gantry.db");
+        let cipher = AtRestCipher::generate();
+        let sink = SiemSinkRow {
+            id: "siem".to_string(),
+            name: "SIEM".to_string(),
+            kind: "webhook".to_string(),
+            enabled: true,
+            config_json: "{}".to_string(),
+            updated_at: Utc::now(),
+        };
+        Datastore::open_with_cipher(&path, Some(cipher.clone()))
+            .unwrap()
+            .put_siem_sink(&sink)
+            .unwrap();
+        let refused = Datastore::open_with_cipher(&path, None)
+            .unwrap()
+            .verify_or_store_master_key(false)
+            .unwrap_err();
+        assert!(refused.to_string().contains(cipher.key_id()), "{refused}");
+    }
+
+    #[test]
+    fn audit_entries_that_could_not_be_written_are_counted_and_reported_afterwards() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("gantry.db");
+        let db = Datastore::open(&path).unwrap();
+        let write = || db.append_audit_log("jo", "transfer.download", "tx-1", "success", json!({}));
+        let disk = rusqlite::Connection::open(&path).unwrap();
+        write().unwrap();
+        db.ensure_audit_log_works().unwrap();
+        assert_eq!(db.list_audit_logs(10, 0, None).unwrap().0.len(), 1);
+
+        disk.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON audit_log
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+        assert!(write().is_err() && write().is_err());
+        assert!(db.ensure_audit_log_works().is_err());
+        assert_eq!(db.audit_write_failures(), 2);
+
+        disk.execute_batch("DROP TRIGGER full").unwrap();
+        db.ensure_audit_log_works().unwrap();
+        db.ensure_audit_log_works().unwrap();
+        let (entries, _) = db.list_audit_logs(10, 0, None).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].action, "audit.restored");
+        assert_eq!(entries[0].detail["entries_missing"], 2);
     }
 }
