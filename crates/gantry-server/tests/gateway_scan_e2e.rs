@@ -909,3 +909,31 @@ async fn scheduler_runs_connectors_unattended_without_repeating_or_taking_partia
     let count = |id: &str| entries.iter().filter(|e| e.target == id).count();
     assert_eq!((count("kept"), count("broken")), (1, 1));
 }
+
+/// Empty files are common in drop folders, as markers, and are never taken.
+#[tokio::test]
+async fn files_that_cannot_be_taken_do_not_block_the_ones_after_them() {
+    let h = Harness::new();
+    h.save_connector("drop", json!({ "delete_source_after_ingest": true }))
+        .await;
+    let inbox = h.transfer_dir("drop_in");
+    for n in 0..70 {
+        std::fs::write(inbox.join(format!("a{n:02}.done")), b"").unwrap();
+    }
+    std::fs::write(inbox.join("report.txt"), b"quarterly figures").unwrap();
+    for _ in 0..3 {
+        h.run_connector("drop").await;
+    }
+    assert!(
+        !inbox.join("report.txt").exists(),
+        "it was reached and taken"
+    );
+    assert_eq!(h.connector("drop").files_processed, 1);
+
+    // One that could not be read is tried again, however many others there are.
+    std::fs::write(inbox.join("a65.done"), b"no longer empty").unwrap();
+    for _ in 0..3 {
+        h.run_connector("drop").await;
+    }
+    assert_eq!(h.connector("drop").files_processed, 2);
+}

@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path as StdPath, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, FromRequestParts, Multipart, Path, Query, Request, State};
@@ -361,6 +361,34 @@ impl Drop for IdempotencyClaimGuard {
                 );
             }
         }
+    }
+}
+
+/// Files each connector tried to take and could not, and in what order. They go to the back of the
+/// queue, or enough of them would block everything that sorts after them for good.
+static NOT_TAKEN: LazyLock<Mutex<HashMap<String, HashMap<PathBuf, u64>>>> =
+    LazyLock::new(Mutex::default);
+
+/// Pick the files for one sweep: new ones by name, then those that failed before, longest ago first.
+fn take_turns(connector_id: &str, mut waiting: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut not_taken = NOT_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let failed = not_taken.entry(connector_id.to_string()).or_default();
+    let present: HashSet<&PathBuf> = waiting.iter().collect();
+    failed.retain(|path, _| present.contains(path));
+    waiting.sort_by_cached_key(|path| (failed.get(path).copied().unwrap_or(0), path.clone()));
+    waiting.truncate(MAX_CONNECTOR_SWEEP_FILES);
+    // Assume the worst of each. `taken` corrects this for the ones that work out.
+    let last = failed.values().copied().max().unwrap_or(0);
+    for (n, path) in waiting.iter().enumerate() {
+        failed.insert(path.clone(), last + 1 + n as u64);
+    }
+    waiting
+}
+
+fn taken(connector_id: &str, path: &StdPath) {
+    let mut not_taken = NOT_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(failed) = not_taken.get_mut(connector_id) {
+        failed.remove(path);
     }
 }
 
@@ -4228,8 +4256,7 @@ async fn sweep_connector_locked(
         }
         candidates.push(path);
     }
-    candidates.sort();
-    candidates.truncate(MAX_CONNECTOR_SWEEP_FILES);
+    let candidates = take_turns(&conn.id, candidates);
 
     let connector_actor = format!("connector:{}", conn.id);
     let mut processed_now = 0u64;
@@ -4675,6 +4702,7 @@ async fn sweep_connector_locked(
                 .db()
                 .record_connector_object(&conn.id, &orig_name, &version)?;
         }
+        taken(&conn.id, &path);
         processed_now += 1;
     }
 
