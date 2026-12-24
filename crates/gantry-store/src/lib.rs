@@ -7,6 +7,7 @@ pub mod error;
 pub mod events;
 pub mod filestore;
 pub mod query;
+mod query_dates;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -1877,5 +1878,80 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].action, "audit.restored");
         assert_eq!(entries[0].detail["entries_missing"], 2);
+    }
+
+    #[test]
+    fn a_search_understands_dates_and_text_with_colons() {
+        let db = Datastore::in_memory().unwrap();
+        for (sid, day, description, classification) in [
+            (
+                "s23",
+                "2026-12-23T23:59:59.5Z",
+                "Invoice to pay",
+                "OFFICIAL",
+            ),
+            (
+                "s24",
+                "2026-12-24T18:00:00Z",
+                "From 2001:db8::1",
+                "OFFICIAL: Sensitive",
+            ),
+            ("s25", "2026-12-25T00:00:00Z", r"In C:\Users\jo", "SECRET"),
+        ] {
+            let sha = sample_sha256('1');
+            let state = SubmissionState::Completed;
+            let mut sub = sample_submission(sid, state, 0, classification, description, &sha);
+            sub.times.submitted = day.parse().unwrap();
+            db.put_submission(&sub).unwrap();
+        }
+        let find = |query: &str| {
+            let sort = Some("created asc");
+            let found = db.search_submissions(query, 0, 10, sort, None, None);
+            found.map(|r| r.items.into_iter().map(|s| s.sid).collect::<Vec<_>>())
+        };
+        for (query, expected) in [
+            // The last day of a range is part of it.
+            ("created:[2026-12-23 TO 2026-12-24]", &["s23", "s24"][..]),
+            ("created:{2026-12-23 TO 2026-12-25}", &["s24"]),
+            ("created:>2026-12-24", &["s25"]),
+            ("created:>=2026-12-24", &["s24", "s25"]),
+            ("created:<2026-12-24", &["s23"]),
+            ("created:<=2026-12-24", &["s23", "s24"]),
+            ("created:2026-12-24", &["s24"]),
+            ("created:2026-12", &["s23", "s24", "s25"]),
+            ("created:2026-12-2*", &["s23", "s24", "s25"]),
+            ("created:\"2026-12-24 18:00\"", &["s24"]),
+            ("created:2026-12-24T18:00:00Z", &["s24"]),
+            (
+                "created:[2026-12-25T00:00+11:00 TO 2026-12-25T10:59+11:00]",
+                &["s24"],
+            ),
+            ("NOT created:2026-12-24", &["s23", "s25"]),
+            ("created:<now-1000y", &[]),
+            ("invoice to pay", &["s23"]),
+            ("description:to", &["s23"]),
+            ("OFFICIAL: Sensitive", &["s24"]),
+            ("classification:official:sensitive", &["s24"]),
+            (
+                "classification:(OFFICIAL OR OFFICIAL: Sensitive)",
+                &["s23", "s24"],
+            ),
+            ("2001:db8::1", &["s24"]),
+            (r"C:\Users", &["s25"]),
+        ] {
+            assert_eq!(find(query).unwrap(), expected, "{query}");
+        }
+        let unknown = find("created:>yesterday").unwrap_err().to_string();
+        assert!(unknown.contains("2026-12-24T09:30"), "{unknown}");
+    }
+
+    #[test]
+    fn a_search_of_everything_reports_a_query_that_no_index_understands() {
+        let db = Datastore::in_memory().unwrap();
+        let find = |query: &str| db.search_index("all", query, 0, 10, None, None, None);
+        assert!(find("owner:(jo").is_err());
+        assert!(find("\"open").is_err());
+        // Only some indexes have a number called `score`.
+        assert_eq!(find("score:high").unwrap().total, 0);
     }
 }

@@ -76,7 +76,7 @@ Clicking a facet value adds `<facet>:"<value>"` to the query (joined with `AND`)
 | **Safelist** | `safelist` | `updated DESC` |
 | **Workflows** | `workflow` | `last_edit DESC` |
 
-On **All**, an index whose query fails (for example a range on a field that index does not have) is skipped without an error (`datastore.rs:6799-6804`). The total is the sum of the per-index totals.
+On **All**, an index in which the query makes no sense, for example because the field is a number there, is left out. If that is so for all of them, the message is shown. The total is the sum of the per-index totals.
 
 ## Query syntax
 
@@ -91,6 +91,7 @@ Parsed by `crates/gantry-store/src/query.rs` and compiled to parameterised SQL.
 | `field:val*`, `field:v?l` | Wildcards: `*` is any run of characters, `?` is one character. |
 | `field:>=500`, `>`, `<`, `<=` | Comparison. |
 | `field:[a TO b]`, `field:{a TO b}`, `field:[a TO *]` | Inclusive `[ ]` or exclusive `{ }` range; `*` leaves an end open. |
+| `created:2026-12-24`, `created:[2026-12-01 TO 2026-12-24]`, `created:>now-7d` | Dates, in UTC. A day means all of it, so this range includes the 24th. `now` can be moved by `h`, `d`, `w`, `M` (months), and `y`. |
 | `_exists_:field` | Field is present and not empty. |
 | `AND`, `OR`, `NOT`, `-term`, `( … )` | Boolean logic. Adjacent clauses with no operator are joined with `AND`. Keywords are case-insensitive. |
 | `dotted.path:value` on a field not in the tables below | Falls back to the stored JSON at that path. Dotted alphanumeric paths only, e.g. `al.yara:*`, `params.submitter:alice`. Equality on such a path is a **substring** match. |

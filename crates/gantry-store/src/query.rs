@@ -1,7 +1,9 @@
 use rusqlite::types::{ToSqlOutput, Value as RusqliteValue};
 use rusqlite::ToSql;
 
+use crate::datastore::fmt_dt;
 use crate::error::{StoreError, StoreResult};
+use crate::query_dates::date_span;
 
 /// Typed bind parameter produced by `compile_query`.
 #[derive(Debug, Clone, PartialEq)]
@@ -365,6 +367,13 @@ fn tokenize(input: &str) -> StoreResult<Vec<Token>> {
             _ => {}
         }
 
+        if let Some((literal, length)) = literal_with_colon(&chars[i..], expect_field_value) {
+            tokens.push(Token::Word(literal));
+            i += length;
+            expect_field_value = false;
+            continue;
+        }
+
         // Read a word/field token up to whitespace or structural delimiters.
         let start = i;
         let mut pushed_field_prefix = false;
@@ -375,12 +384,9 @@ fn tokenize(input: &str) -> StoreResult<Vec<Token>> {
             }
             if !expect_field_value && ch == ':' {
                 let candidate: String = chars[start..i].iter().collect();
-                // Check for URLs (http://, https://) or bare TLP markings (TLP:CLEAR, etc.)
+                // Check for URLs or bare TLP markings (TLP:CLEAR, etc.)
                 let rest: String = chars[i + 1..].iter().take(16).collect();
-                let is_url_scheme = (candidate.eq_ignore_ascii_case("http")
-                    || candidate.eq_ignore_ascii_case("https")
-                    || candidate.eq_ignore_ascii_case("ftp"))
-                    && rest.starts_with("//");
+                let is_url_scheme = rest.starts_with("//");
                 let is_tlp_literal = candidate.eq_ignore_ascii_case("tlp")
                     && !rest.is_empty()
                     && matches!(
@@ -443,6 +449,61 @@ fn tokenize(input: &str) -> StoreResult<Vec<Token>> {
     }
 
     Ok(tokens)
+}
+
+/// Text at the start of `rest` that has a colon but is not `field:value`, and its length: an IPv6 or
+/// MAC address, a Windows path, a time, or the marking `OFFICIAL: Sensitive`.
+fn literal_with_colon(rest: &[char], is_field_value: bool) -> Option<(String, usize)> {
+    let is_end =
+        |c: &char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"');
+    let word_len = |from: usize| {
+        rest[from..]
+            .iter()
+            .position(is_end)
+            .unwrap_or(rest.len() - from)
+    };
+    let starts_with = |from: usize, text: &str| {
+        rest.len() >= from + text.len()
+            && rest[from..]
+                .iter()
+                .zip(text.chars())
+                .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+    };
+
+    const FIRST: &str = "OFFICIAL:";
+    const SECOND: &str = "Sensitive";
+    if starts_with(0, FIRST) {
+        let spaces = rest[FIRST.len()..]
+            .iter()
+            .take_while(|c| **c == ' ')
+            .count();
+        let second = FIRST.len() + spaces;
+        if starts_with(second, SECOND) {
+            let end = second + word_len(second);
+            let after: String = rest[second + SECOND.len()..end].iter().collect();
+            return Some((format!("{FIRST} {SECOND}{after}"), end));
+        }
+    }
+    if is_field_value {
+        return None;
+    }
+
+    let length = word_len(0);
+    let word: String = rest[..length].iter().collect();
+    let address = word.split('/').next().unwrap_or("");
+    let is_mac = |address: &str| {
+        address.split(':').count() == 6
+            && address
+                .split(':')
+                .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let is_windows_path = word.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && word.get(1..3) == Some(":\\");
+    let is_literal = is_windows_path
+        || is_mac(address)
+        || address.parse::<std::net::Ipv6Addr>().is_ok()
+        || (word.contains(':') && date_span(&word, chrono::Utc::now()).is_some());
+    is_literal.then_some((word, length))
 }
 
 fn is_valid_field_token(s: &str) -> bool {
@@ -586,6 +647,14 @@ impl Parser {
                     })
                 }
             }
+            // Outside a range, "to" is a word like any other.
+            Token::To => Ok(match default_field {
+                Some(field) => parse_scalar_field_match(field.to_string(), "to".into(), false),
+                None => QueryAst::BareTerm {
+                    value: "to".to_string(),
+                    quoted: false,
+                },
+            }),
             Token::Word(val) => {
                 if val == "*" && default_field.is_none() {
                     Ok(QueryAst::MatchAll)
@@ -819,7 +888,7 @@ fn emit_sql_depth(
             if value == "*" {
                 return Ok("1 = 1".to_string());
             }
-            let pattern = format!("%{}%", wildcard_to_like(value));
+            let pattern = format!("%{}%", wildcard_to_like(&as_in_json(value)));
             params.push(SqlValue::Text(pattern));
             Ok(format!(
                 "LOWER({}) LIKE LOWER(?) ESCAPE '\\'",
@@ -856,7 +925,8 @@ fn emit_sql_depth(
                 emit_json_field_match(schema.fulltext_column, field, *op, value, params)
             } else {
                 // Unknown non-JSON-path field: safely fall back to searching fulltext data.
-                let pattern = format!("%{}%", escape_like(&format!("{field}:{value}")));
+                let text = as_in_json(&format!("{field}:{value}"));
+                let pattern = format!("%{}%", escape_like(&text));
                 params.push(SqlValue::Text(pattern));
                 Ok(format!(
                     "LOWER({}) LIKE LOWER(?) ESCAPE '\\'",
@@ -974,25 +1044,42 @@ fn emit_indexed_field_match(
             params.push(SqlValue::Integer(if b { 1 } else { 0 }));
             Ok(format!("{col} = ?"))
         }
-        FieldType::Date => match op {
-            CompareOp::Eq => {
-                if has_wildcard(value) {
-                    params.push(SqlValue::Text(wildcard_to_like(value)));
-                    Ok(format!("{col} LIKE ? ESCAPE '\\'"))
-                } else if value.len() < 20 {
-                    // Date prefix like `2026-12-17`
-                    params.push(SqlValue::Text(format!("{}%", escape_like(value))));
-                    Ok(format!("{col} LIKE ? ESCAPE '\\'"))
-                } else {
-                    params.push(SqlValue::Text(value.to_string()));
-                    Ok(format!("{col} = ?"))
+        FieldType::Date => {
+            if op == CompareOp::Eq && has_wildcard(value) {
+                params.push(SqlValue::Text(wildcard_to_like(value)));
+                return Ok(format!("{col} LIKE ? ESCAPE '\\'"));
+            }
+            let (start, end) = date_span(value, chrono::Utc::now()).ok_or_else(|| {
+                StoreError::InvalidQuery(format!(
+                    "expected a date for field '{col}', such as 2026-12-24, 2026-12-24T09:30, or now-7d, got {value:?}"
+                ))
+            })?;
+            // Stored dates all have the same length, so they compare as text.
+            let mut bound = |date| params.push(SqlValue::Text(fmt_dt(date)));
+            Ok(match op {
+                CompareOp::Eq => {
+                    bound(start);
+                    bound(end);
+                    format!("{col} >= ? AND {col} < ?")
                 }
-            }
-            _ => {
-                params.push(SqlValue::Text(value.to_string()));
-                Ok(format!("{col} {} ?", cmp_sql(op)))
-            }
-        },
+                CompareOp::Gt => {
+                    bound(end);
+                    format!("{col} >= ?")
+                }
+                CompareOp::Gte => {
+                    bound(start);
+                    format!("{col} >= ?")
+                }
+                CompareOp::Lt => {
+                    bound(start);
+                    format!("{col} < ?")
+                }
+                CompareOp::Lte => {
+                    bound(end);
+                    format!("{col} < ?")
+                }
+            })
+        }
         FieldType::TokenList => {
             if value == "*" {
                 return Ok(format!("({col} IS NOT NULL AND TRIM({col}) != '')"));
@@ -1094,6 +1181,12 @@ fn parse_bool(s: &str) -> Option<bool> {
 
 fn has_wildcard(s: &str) -> bool {
     s.contains('*') || s.contains('?')
+}
+
+/// How `text` is written inside a JSON string, where a backslash is doubled, for example.
+fn as_in_json(text: &str) -> String {
+    let quoted = serde_json::Value::from(text).to_string();
+    quoted[1..quoted.len() - 1].to_string()
 }
 
 fn escape_like(s: &str) -> String {

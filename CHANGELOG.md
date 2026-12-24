@@ -64,6 +64,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Searching by date left out most of the last day.** `created:[2026-12-01 TO 2026-12-24]` stopped at the start of the 24th, and `created:>2026-12-24` included that day. A date now stands for the whole day, month, or year. Times can be used in ranges without quotes, a time zone can be given, and `created:>now-7d` works. Something that is not a date is now an error instead of finding nothing.
+- Searches for `OFFICIAL: Sensitive`, an IPv6 or MAC address, a Windows path, or a phrase with the word "to" now work. They found nothing or were refused.
+- **Search → All** shows a mistake in the query. Before, it said that nothing matched.
+- Searches of analysis results no longer load every match into memory at once, and lists are counted and sorted without reading each record.
 - A stored file that was cut short, for example by a power failure, is replaced when the same file is submitted again. Before, it stayed damaged.
 - **Text from Windows programs is no longer refused.** Text, CSV, HTML, XML, JSON, calendar, and contact files in UTF-16 or Windows-1252 are converted to UTF-8. Excel and browsers now show the accents in them correctly. Other character sets are still refused, because a wrong guess would change the text.
 - **ICAP: answers from web services in JSON were blocked** unless their address ended in `.json`. They are now rebuilt like other JSON. So are GeoJSON, JSON-LD, HAR, and web manifest files.

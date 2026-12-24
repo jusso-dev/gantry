@@ -7315,12 +7315,19 @@ impl Datastore {
         let mut total = 0u64;
 
         let cap = (offset.saturating_add(rows)).clamp(50, 10_000);
+        let mut first_error = None;
         for schema in target_schemas {
+            // A field can have another type in another index, so a value that does not suit one of
+            // them only rules that one out.
             let res: SearchResult<serde_json::Value> =
                 match self.search_typed(schema, query, 0, cap, None, user_classification, markings)
                 {
                     Ok(r) => r,
-                    Err(_) => continue,
+                    Err(err @ StoreError::InvalidQuery(_)) => {
+                        first_error.get_or_insert(err);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
                 };
             index_facets.insert(schema.index_name.to_string(), res.total);
             total = total.saturating_add(res.total);
@@ -7333,6 +7340,10 @@ impl Datastore {
                 }
                 all_items.push(item);
             }
+        }
+
+        if let Some(err) = first_error.filter(|_| index_facets.is_empty()) {
+            return Err(err);
         }
 
         let start = (offset as usize).min(all_items.len());
@@ -7418,29 +7429,44 @@ impl Datastore {
         let is_match_all = matches!(ast, QueryAst::MatchAll);
         let has_not = ast_contains_not(&ast);
 
-        if !needs_nested_redaction {
+        // Rows are sorted and counted without their documents, which can be large. Only those that
+        // are needed are read.
+        let mut document_stmt = conn.prepare(&format!(
+            "SELECT data FROM {} WHERE rowid = ?",
+            schema.table
+        ))?;
+        let mut read_document =
+            |rowid: i64| document_stmt.query_row([rowid], |row| row.get::<_, String>(0));
+        let mut may_see = HashMap::new();
+        let mut may_see = |classification: &str| match may_see.get(classification) {
+            Some(allowed) => *allowed,
+            None => {
+                let allowed = is_accessible_row(classification, user_classification, markings);
+                may_see.insert(classification.to_string(), allowed);
+                allowed
+            }
+        };
+        let end = offset.saturating_add(rows);
+
+        if !needs_nested_redaction || is_match_all {
             let param_refs: Vec<&dyn ToSql> =
                 compiled.params.iter().map(|p| p as &dyn ToSql).collect();
-            let sql = format!(
-                "SELECT classification, data FROM {} WHERE {} ORDER BY {}",
+            let mut stmt = conn.prepare(&format!(
+                "SELECT rowid, classification FROM {} WHERE {} ORDER BY {}",
                 schema.table, compiled.where_sql, order_by
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let mapped = stmt.query_map(param_refs.as_slice(), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
+            ))?;
+            let mut found = stmt.query(param_refs.as_slice())?;
 
             let mut total = 0u64;
             let mut items = Vec::new();
-            let end = offset.saturating_add(rows);
-
-            for r in mapped {
-                let (c12n, data) = r?;
-                if !is_accessible_row(&c12n, user_classification, markings) {
+            while let Some(row) = found.next()? {
+                if !may_see(row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?) {
                     continue;
                 }
                 if total >= offset && total < end {
-                    items.push(serde_json::from_str(&data)?);
+                    let data = read_document(row.get(0)?)?;
+                    let (visible, _) = redact_document(schema, data, user_c, engine)?;
+                    items.push(serde_json::from_str(&visible)?);
                 }
                 total += 1;
             }
@@ -7465,43 +7491,22 @@ impl Datastore {
         } else {
             "id"
         };
-        let candidates: Vec<(String, String)> = {
-            let (select_sql, bind_params): (String, Vec<&dyn ToSql>) = if has_not {
-                (
-                    format!(
-                        "SELECT {pk_col}, classification, data FROM {} ORDER BY {}",
-                        schema.table, order_by
-                    ),
-                    Vec::new(),
-                )
-            } else {
-                (
-                    format!(
-                        "SELECT {pk_col}, classification, data FROM {} WHERE {} ORDER BY {}",
-                        schema.table, compiled.where_sql, order_by
-                    ),
-                    compiled.params.iter().map(|p| p as &dyn ToSql).collect(),
-                )
-            };
-            let mut stmt = conn.prepare(&select_sql)?;
-            let mapped = stmt.query_map(bind_params.as_slice(), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            let mut out = Vec::new();
-            for r in mapped {
-                let (pk, c12n, data) = r?;
-                if is_accessible_row(&c12n, user_classification, markings) {
-                    out.push((pk, data));
-                }
-            }
-            out
+        // With NOT, a match in hidden text can keep a row out, so every row has to be looked at.
+        let (condition, bind_params): (&str, Vec<&dyn ToSql>) = if has_not {
+            ("1 = 1", Vec::new())
+        } else {
+            (
+                &compiled.where_sql,
+                compiled.params.iter().map(|p| p as &dyn ToSql).collect(),
+            )
         };
+        let mut candidates_stmt = conn.prepare(&format!(
+            "SELECT rowid, {pk_col}, classification FROM {} WHERE {condition} ORDER BY {order_by}",
+            schema.table
+        ))?;
+        let mut candidates = candidates_stmt.query(bind_params.as_slice())?;
 
-        let verify_sql = if !is_match_all {
+        let verify_sql = {
             let projection = match schema.index_name {
                 "result" => {
                     "SELECT key, sha256, service_name, service_version, score, classification, created, expiry_ts, ? AS data FROM results WHERE key = ?"
@@ -7514,66 +7519,29 @@ impl Datastore {
                 }
                 _ => unreachable!(),
             };
-            Some(format!(
+            format!(
                 "SELECT 1 FROM ({projection}) WHERE ({})",
                 compiled.where_sql
-            ))
-        } else {
-            None
+            )
         };
-        let mut verify_stmt = verify_sql
-            .as_deref()
-            .map(|sql| conn.prepare(sql))
-            .transpose()?;
+        let mut verify_stmt = conn.prepare(&verify_sql)?;
 
         let mut total = 0u64;
         let mut items = Vec::new();
-        let end = offset.saturating_add(rows);
 
-        for (pk, raw_data) in candidates {
-            let (final_json, was_redacted) = match schema.index_name {
-                "result" => {
-                    let mut res: AnalysisResult = serde_json::from_str(&raw_data)?;
-                    let redacted = redact_analysis_result(&mut res, user_c, engine);
-                    if redacted {
-                        (serde_json::to_string(&res)?, true)
-                    } else {
-                        (raw_data, false)
-                    }
-                }
-                "badlist" => {
-                    let mut entry: BadlistEntry = serde_json::from_str(&raw_data)?;
-                    let redacted = redact_list_sources(&mut entry.sources, user_c, engine);
-                    if redacted {
-                        (serde_json::to_string(&entry)?, true)
-                    } else {
-                        (raw_data, false)
-                    }
-                }
-                "safelist" => {
-                    let mut entry: SafelistEntry = serde_json::from_str(&raw_data)?;
-                    let redacted = redact_list_sources(&mut entry.sources, user_c, engine);
-                    if redacted {
-                        (serde_json::to_string(&entry)?, true)
-                    } else {
-                        (raw_data, false)
-                    }
-                }
-                _ => (raw_data, false),
-            };
+        while let Some(row) = candidates.next()? {
+            if !may_see(row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?) {
+                continue;
+            }
+            let (final_json, was_redacted) =
+                redact_document(schema, read_document(row.get(0)?)?, user_c, engine)?;
 
-            if let Some(ref mut vstmt) = verify_stmt {
-                if was_redacted || has_not {
-                    let mut vparams: Vec<SqlValue> = Vec::with_capacity(2 + compiled.params.len());
-                    vparams.push(SqlValue::Text(final_json.clone()));
-                    vparams.push(SqlValue::Text(pk));
-                    vparams.extend(compiled.params.iter().cloned());
-                    let vrefs: Vec<&dyn ToSql> = vparams.iter().map(|p| p as &dyn ToSql).collect();
-                    let matched: Option<i64> =
-                        vstmt.query_row(vrefs.as_slice(), |r| r.get(0)).optional()?;
-                    if matched.is_none() {
-                        continue;
-                    }
+            if was_redacted || has_not {
+                let pk: String = row.get(1)?;
+                let mut vparams: Vec<&dyn ToSql> = vec![&final_json, &pk];
+                vparams.extend(compiled.params.iter().map(|p| p as &dyn ToSql));
+                if !verify_stmt.exists(vparams.as_slice())? {
+                    continue;
                 }
             }
 
@@ -8054,7 +8022,7 @@ fn master_key_used(conn: &rusqlite::Connection) -> StoreResult<Option<String>> {
     Ok(None)
 }
 
-fn fmt_dt(dt: DateTime<Utc>) -> String {
+pub(crate) fn fmt_dt(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
@@ -8111,6 +8079,37 @@ fn default_pspf_engine() -> &'static ClassificationEngine {
     ENGINE.get_or_init(|| {
         ClassificationEngine::new(gantry_markings::au_pspf_ism_config())
             .expect("built-in AU PSPF/ISM config must be valid")
+    })
+}
+
+/// Take out the parts of a stored document that this person may not see. Says whether there were any.
+fn redact_document(
+    schema: &TableSchema,
+    data: String,
+    user_c12n: &str,
+    markings: &ClassificationEngine,
+) -> StoreResult<(String, bool)> {
+    let redacted = match schema.index_name {
+        "result" => {
+            let mut result: AnalysisResult = serde_json::from_str(&data)?;
+            redact_analysis_result(&mut result, user_c12n, markings)
+                .then(|| serde_json::to_string(&result))
+        }
+        "badlist" => {
+            let mut entry: BadlistEntry = serde_json::from_str(&data)?;
+            redact_list_sources(&mut entry.sources, user_c12n, markings)
+                .then(|| serde_json::to_string(&entry))
+        }
+        "safelist" => {
+            let mut entry: SafelistEntry = serde_json::from_str(&data)?;
+            redact_list_sources(&mut entry.sources, user_c12n, markings)
+                .then(|| serde_json::to_string(&entry))
+        }
+        _ => None,
+    };
+    Ok(match redacted.transpose()? {
+        Some(visible) => (visible, true),
+        None => (data, false),
     })
 }
 

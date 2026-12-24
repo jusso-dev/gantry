@@ -2265,7 +2265,7 @@ An empty query, `*`, or `*:*` matches every row.
 
 - Write `field:value` or `field:"quoted value"`. Inside quotes, `\` escapes the next character.
 - Field names may only contain `[A-Za-z0-9_.-]`.
-- `http:`, `https:` and `ftp:` followed by `//` are not read as field prefixes.
+- Text with a colon is not read as a field if `//` follows it, or if it is an IPv6 or MAC address, a Windows path such as `C:\Users`, a date with a time, or the marking `OFFICIAL: Sensitive`.
 - `TLP:<CLEAR|WHITE|GREEN|AMBER|AMBER+STRICT|RED|C|W|G|A|A+S|R>` is not read as a field prefix.
 
 **Comparisons**
@@ -2306,7 +2306,14 @@ Boosts (`^`), fuzzy matching (`~`), proximity, and regex (`/.../`) are not suppo
 | `list` (token list; alert `labels_text`) | Labels are stored as `" l1 l2 "`. A value matches a whole space-delimited token, case-insensitive, wildcards allowed. `*` means at least one label. |
 | `integer` / `float` | The value must parse. If not, 400 `expected integer value for field '<col>', got "<v>"` or `expected numeric value ...`. |
 | `boolean` | Accepts `true`/`1`/`yes` or `false`/`0`/`no`. Anything else gives 400 `expected boolean value ...`. |
-| `date` | An equality value shorter than 20 characters is a prefix match, so `ts:2026-12-17` works. Otherwise it is exact equality. Comparisons and ranges compare text lexicographically against RFC 3339 strings. |
+| `date` | See **Dates** below. Anything that is not a date gives 400 `expected a date for field '<col>' ...`. |
+
+**Dates**
+
+- Write as much as is needed: `2026`, `2026-12`, `2026-12-24`, `2026-12-24T09`, `2026-12-24T09:30`, or `2026-12-24T09:30:05`. The value stands for all of that year, day, or minute. So `created:2026-12-24` finds the whole day, `[2026-12-01 TO 2026-12-24]` includes the 24th, and `>2026-12-24` starts on the 25th.
+- Dates are in UTC unless a time zone follows the time: `2026-12-24T09:30+11:00`.
+- `now` can be moved with `s`, `m` (minutes), `h`, `d`, `w`, `M` (months), and `y`: `created:>now-7d`. `/d` stands for the whole day, so `created:now-1d/d` is yesterday.
+- With a wildcard, such as `2026-12-2*`, the value is compared as text.
 
 **Non-indexed fields** whose names are safe JSON paths (dotted segments matching `[A-Za-z_][A-Za-z0-9_]*`):
 
@@ -3244,7 +3251,7 @@ curl -s -X POST -H "Authorization: Bearer $GANTRY_ADMIN_APIKEY" -H 'Content-Type
 
 - Common auth errors.
 - 400 `unknown search index: "<index>"`.
-- 400 query-parser messages. These are not returned for `all` (see below).
+- 400 query-parser messages. For `all`, only if no index understands the query (see below).
 
 **Behaviour notes:**
 
@@ -3259,7 +3266,7 @@ curl -s -X POST -H "Authorization: Bearer $GANTRY_ADMIN_APIKEY" -H 'Content-Type
   - The combined list is concatenated and then sliced by `offset` and `rows`.
   - `total` is the sum of the per-index totals.
   - `facets` is `{ "index": { "<index_name>": <total>, ... } }`.
-  - If one index fails (for example on an invalid query), it is skipped silently.
+  - An index in which the query makes no sense, for example because the field is a number there, is left out. If that is so for all of them, the first message is returned with 400.
 
 ```bash
 curl -s -H "Authorization: Bearer $GANTRY_APIKEY" --get \
