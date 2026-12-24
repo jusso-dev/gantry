@@ -19,8 +19,9 @@ use gantry_models::User;
 use gantry_server::{build_router, AppState};
 use gantry_store::{hash_password, Storage};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -41,7 +42,7 @@ struct MockIdpState {
 
 fn random_signing_key() -> SigningKey {
     let mut seed = [0u8; ed25519_dalek::SECRET_KEY_LENGTH];
-    OsRng.fill_bytes(&mut seed);
+    UnwrapErr(SysRng).fill_bytes(&mut seed);
     SigningKey::from_bytes(&seed)
 }
 
@@ -70,7 +71,7 @@ impl MockIdpState {
         let mut header = Header::new(alg);
         header.kid = Some(self.kid.clone());
         if alg == Algorithm::HS256 {
-            let key = EncodingKey::from_secret(b"attacker-hmac-secret");
+            let key = EncodingKey::from_secret(b"attacker-hmac-secret").expect("hs256 key");
             return jsonwebtoken::encode(&header, claims, &key).expect("hs256 encode");
         }
         let pem = if *self.override_wrong_key.lock().unwrap() {

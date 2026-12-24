@@ -18,8 +18,9 @@ use gantry_models::{
 };
 use r2d2::{Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use rusqlite::{params, OptionalExtension, ToSql};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1050,7 +1051,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

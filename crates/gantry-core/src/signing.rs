@@ -12,8 +12,9 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -39,7 +40,7 @@ impl AgencySigningKey {
     pub fn generate() -> Result<Self> {
         // ed25519-dalek 3 uses rand_core 0.10; seed from the workspace OS CSPRNG directly.
         let mut seed = zeroize::Zeroizing::new([0u8; ed25519_dalek::SECRET_KEY_LENGTH]);
-        OsRng.fill_bytes(seed.as_mut());
+        UnwrapErr(SysRng).fill_bytes(seed.as_mut());
         Self::from_signing_key(SigningKey::from_bytes(&seed))
     }
 
