@@ -4,6 +4,7 @@ use axum::extract::{Path, State};
 use axum::http::{header::COOKIE, HeaderMap};
 use axum::Json;
 use chrono::Utc;
+use gantry_markings::ClassificationEngine;
 use gantry_models::{User, UserSettings};
 use gantry_store::{hash_password, verify_password, StoreError};
 use serde::Deserialize;
@@ -22,6 +23,37 @@ static ADMIN_CHANGE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new
 fn clamp_user_settings(mut settings: UserSettings) -> UserSettings {
     settings.ttl = settings.ttl.clamp(1, 365);
     settings
+}
+
+/// Whether somebody can now do or see less than before.
+pub(crate) fn access_was_reduced(
+    before: &User,
+    after: &User,
+    markings: &ClassificationEngine,
+) -> bool {
+    let deactivated = before.is_active && !after.is_active;
+    let admin_removed = before.is_admin && !after.is_admin;
+    let roles_removed = before.roles.iter().any(|r| !after.roles.contains(r));
+    let clearance_lowered = before.classification != after.classification
+        && !markings
+            .is_accessible(&after.classification, &before.classification)
+            .unwrap_or(false);
+    deactivated || admin_removed || roles_removed || clearance_lowered
+}
+
+/// End everything that would go on working with the access somebody had before: API keys, other
+/// sessions, share links, and workflows. API keys are also cleared where the account is changed.
+pub(crate) fn revoke_what_they_set_up(
+    state: &AppState,
+    username: &str,
+    keep_session: Option<&str>,
+) {
+    let _ = state.db().revoke_all_user_api_keys(username);
+    let _ = state
+        .db()
+        .delete_user_sessions_except(username, keep_session);
+    let _ = state.db().revoke_shares_for_creator(username);
+    disable_workflows_for_user(state, username);
 }
 
 fn disable_workflows_for_user(state: &AppState, username: &str) {
@@ -289,10 +321,7 @@ pub async fn save_user(
                     }
                 }
 
-                let was_active = u.is_active;
-                let was_admin = u.is_admin;
-                let prev_roles = u.roles.clone();
-                let prev_classification = u.classification.clone();
+                let before = u.clone();
 
                 if let Some(name) = req_name {
                     u.name = name;
@@ -327,20 +356,7 @@ pub async fn save_user(
                     u.settings = settings;
                 }
 
-                let deactivated = was_active && !u.is_active;
-                let admin_removed = was_admin && !u.is_admin;
-                let roles_removed = prev_roles.iter().any(|r| !u.roles.contains(r));
-                let clearance_lowered = prev_classification != u.classification
-                    && !markings
-                        .is_accessible(&u.classification, &prev_classification)
-                        .unwrap_or(false);
-
-                if deactivated
-                    || password_changed
-                    || admin_removed
-                    || roles_removed
-                    || clearance_lowered
-                {
+                if password_changed || access_was_reduced(&before, u, &markings) {
                     // Clear API keys inside the same IMMEDIATE transaction so pre-existing keys
                     // cannot survive deactivation, password reset, demotion, or clearance downgrade.
                     u.api_keys.clear();
@@ -377,12 +393,7 @@ pub async fn save_user(
             None
         };
         if revoked_credentials {
-            let _ = state.db().revoke_all_user_api_keys(&updated_user.username);
-            let _ = state
-                .db()
-                .delete_user_sessions_except(&updated_user.username, keep_session.as_deref());
-            let _ = state.db().revoke_shares_for_creator(&updated_user.username);
-            disable_workflows_for_user(&state, &updated_user.username);
+            revoke_what_they_set_up(&state, &updated_user.username, keep_session.as_deref());
         }
 
         let audit_action = if password_changed {

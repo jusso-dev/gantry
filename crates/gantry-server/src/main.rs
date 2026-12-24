@@ -14,7 +14,7 @@ use gantry_server::{
     run_healthcheck, seccomp, serve_icap_with_options, serve_smtp_gateway,
     spawn_connector_scheduler, AppState, IcapMetrics, IcapOptions, IcapRuntimeConfig,
     IcapUploadPolicy, RustlsTcpListener, ServerConfig, SmtpGatewayConfig, SmtpGatewayMetrics,
-    TlsPeerAddr,
+    TlsPeerAddr, TrustedProxies,
 };
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
 use gantry_services::{
@@ -520,6 +520,9 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     };
     let effective_cookie_secure = cfg.cookie_secure || http_tls_acceptor.is_some();
 
+    let trusted_proxies = TrustedProxies::parse(cfg.trusted_proxies.as_deref().unwrap_or(""))
+        .context("invalid --trusted-proxies")?;
+
     let state = AppState::new(
         engine.clone(),
         cfg.no_auth,
@@ -535,7 +538,8 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     .with_runtime_flags(cfg.cdr_sandbox, cfg.metrics_public)
     .with_enterprise_controls(cfg.api_rate_limit_rpm, cfg.callback_secret.clone())
     .with_defence_auth_policy(cfg.require_mfa, cfg.ism_password_policy)
-    .with_session_idle_minutes(cfg.session_idle_minutes);
+    .with_session_idle_minutes(cfg.session_idle_minutes)
+    .with_trusted_proxies(trusted_proxies);
     let app = build_router(state.clone());
 
     let listener = TcpListener::bind(&cfg.bind)

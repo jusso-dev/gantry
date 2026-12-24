@@ -883,3 +883,128 @@ async fn an_open_page_does_not_keep_a_session_alive() {
         assert!(session.unwrap().is_none(), "{name} restarted the clock");
     }
 }
+
+async fn sign_in(
+    app: &Router,
+    idp: &MockIdpState,
+    claims: Value,
+) -> (StatusCode, HeaderMap, Value) {
+    let (state, nonce, binding, _) = start_auth_flow(app, "agency").await;
+    let mut all = json!({
+        "iss": idp.issuer, "aud": "gantry", "nonce": nonce, "exp": Utc::now().timestamp() + 600,
+    });
+    all.as_object_mut()
+        .unwrap()
+        .extend(claims.as_object().unwrap().clone());
+    *idp.next_claims.lock().unwrap() = all;
+    let request = Request::builder()
+        .uri(format!("/api/v4/auth/oidc/callback?code=c&state={state}"))
+        .header(header::COOKIE, format!("gantry_oidc_binding={binding}"))
+        .header(header::ACCEPT, "application/json")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    send(app, request).await
+}
+
+/// What an administrator taking access away does here, losing a group at the provider does too.
+#[tokio::test]
+async fn losing_a_group_revokes_what_was_set_up_with_it() {
+    let (issuer, idp) = start_mock_idp().await;
+    let (_dir, app, admin) = setup_gantry_app().await;
+    let provider = json!({
+        "id": "agency", "name": "Agency", "issuer_url": issuer, "client_id": "gantry",
+        "enabled": true, "allow_jit_provisioning": true,
+        "redirect_uri": "http://127.0.0.1:8080/api/v4/auth/oidc/callback",
+        "role_mappings": { "Admins": ["admin", "user"], "Staff": ["user"] },
+        "clearance_mappings": { "Cleared": "PROTECTED" },
+    });
+    let uri = "/api/v4/auth/sso/providers/agency";
+    assert_eq!(
+        send(&app, put_json(uri, &admin, &provider)).await.0,
+        StatusCode::OK
+    );
+
+    let jo = |groups: Value| json!({ "sub": "jo", "preferred_username": "jo@agency.gov.au", "groups": groups });
+    let cookie_of = |headers: &HeaderMap| {
+        let cookies = headers.get_all(header::SET_COOKIE).iter();
+        let mut cookies = cookies.filter_map(|c| c.to_str().ok()?.split(';').next());
+        cookies
+            .find(|c| c.starts_with("gantry_session="))
+            .unwrap()
+            .to_string()
+    };
+    let whoami = |name: header::HeaderName, value: String| {
+        let request = Request::builder()
+            .uri("/api/v4/user/whoami")
+            .header(name, value);
+        send(&app, request.body(axum::body::Body::empty()).unwrap())
+    };
+
+    let (status, headers, _) = sign_in(&app, &idp, jo(json!(["Admins", "Cleared"]))).await;
+    assert_eq!(status, StatusCode::OK);
+    let old_session = cookie_of(&headers);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v4/auth/apikey")
+        .header(header::COOKIE, &old_session)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            json!({ "name": "script", "acl": ["R"] }).to_string(),
+        ))
+        .unwrap();
+    let (status, _, reply) = send(&app, request).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let key = format!(
+        "Bearer {}",
+        reply["api_response"]["apikey"].as_str().unwrap()
+    );
+    assert_eq!(
+        whoami(header::AUTHORIZATION, key.clone()).await.0,
+        StatusCode::OK
+    );
+
+    // Signing in again with the same groups changes nothing.
+    sign_in(&app, &idp, jo(json!(["Admins", "Cleared"]))).await;
+    assert_eq!(
+        whoami(header::AUTHORIZATION, key.clone()).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        whoami(header::COOKIE, old_session.clone()).await.0,
+        StatusCode::OK
+    );
+
+    let (status, headers, body) = sign_in(&app, &idp, jo(json!(["Staff"]))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["api_response"]["is_admin"], false);
+    assert_eq!(
+        whoami(header::AUTHORIZATION, key).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        whoami(header::COOKIE, old_session).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        whoami(header::COOKIE, cookie_of(&headers)).await.0,
+        StatusCode::OK
+    );
+
+    // A disabled account stays disabled.
+    let uri = "/api/v4/user/jo@agency.gov.au";
+    let (status, _, reply) = send(&app, {
+        let mut request = put_json(uri, &admin, &json!({ "is_active": false }));
+        *request.method_mut() = axum::http::Method::POST;
+        request
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    for _ in 0..2 {
+        let (status, _, _) = sign_in(&app, &idp, jo(json!(["Admins"]))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    // Somebody else whose name comes out the same does not get the account.
+    let other = json!({ "sub": "other", "preferred_username": "JO@agency.gov.au" });
+    assert_eq!(sign_in(&app, &idp, other).await.0, StatusCode::FORBIDDEN);
+}

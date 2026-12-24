@@ -256,6 +256,7 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 | `--metrics-public` | `GANTRY_METRICS_PUBLIC` | Flag / `true`, `false` | `false` | Allow unauthenticated `GET /metrics`. |
 | `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | Unsigned 32-bit integer | `600` | Requests per minute per client IP. `0` disables rate limiting. |
 | `--require-mfa` | `GANTRY_REQUIRE_MFA` | Flag / `true`, `false` | `false` | Require active TOTP MFA before reviewing quarantined transfers. |
+| `--trusted-proxies` | `GANTRY_TRUSTED_PROXIES` | Addresses and CIDR ranges, comma-separated | Unset | Load balancers and reverse proxies whose `X-Forwarded-For` header is believed. |
 | `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | Minutes | `15` | Sign people out after this long without activity. `0` sets no limit. |
 | `--ocr-models` | `GANTRY_OCR_MODELS` | Folder | Unset (`/usr/share/gantry/ocr` in the container) | Read the text in pictures and scanned pages, using the models in this folder. |
 | `--ocr-seconds` | `GANTRY_OCR_SECONDS` | Seconds | `30` | Time allowed for the pictures in one file. |
@@ -299,6 +300,16 @@ Source: `crates/gantry-server/src/lib.rs`, `crates/gantry-server/src/auth.rs`, `
 - Fixed 60-second window. Over-limit requests get HTTP 429 with `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`, `X-RateLimit-Reset` and `Retry-After`. Allowed requests also carry the rate-limit headers.
 - `/healthz` is not rate limited. `/readyz` is, which matters if a load balancer probes it often.
 - Example: `GANTRY_API_RATE_LIMIT_RPM=0` (disable, for example behind a proxy that already rate limits)
+
+### `--trusted-proxies` / `GANTRY_TRUSTED_PROXIES`
+
+**Set this if anything sits between your users and Gantry,** such as a load balancer, an ingress controller, or a reverse proxy. Limits on sign-in attempts (60 every 5 minutes) and requests (`--api-rate-limit-rpm`) are counted for each address. Behind a proxy, every request comes from the proxy, so without this setting everybody shares one count, and one person guessing passwords locks out the rest.
+
+- Give the addresses that the proxy connects to Gantry from, for example `10.20.0.0/16`. In Kubernetes that is usually the pod network of the ingress controller. To find out, sign in with this unset and look at `client_ip` in the audit log: that is the proxy's address.
+- The header is ignored from every other address, because anyone can send it. For the same reason, a range that covers every address is refused.
+- The proxy must add to `X-Forwarded-For` or replace it. Most do by default.
+- IPv6 addresses are counted by /64 network, since one connection can have a whole /64 to itself.
+- The address also appears as `client_ip` in the audit log for sign-ins.
 
 ### `--session-idle-minutes` / `GANTRY_SESSION_IDLE_MINUTES`
 

@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`GANTRY_TRUSTED_PROXIES`, for running behind a load balancer or reverse proxy.** Without it, everybody behind the proxy shares one limit on sign-in attempts, so one person guessing passwords could lock out the rest.
+- Sign-ins are recorded in the audit log with the address they came from.
+
+### Security
+- **Losing a group at the identity provider now revokes what was set up with it.** API keys, share links, workflows, and other sessions went on working, although they end when an administrator takes the same access away in Gantry.
+- A single sign-on that was already under way could enable an account that an administrator was disabling, and two people whose names come out the same could get one account by signing in for the first time together.
+- Sign-in attempts from IPv6 are counted by network. One connection has enough addresses to use a new one each time.
+- No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.
+
+### Fixed
+- **Connectors stopped for good after 32 files that could not be taken,** such as empty marker files in a watched folder, or objects that are too large or not readable on a server. They now wait behind the others.
+- A connector whose sweep crashed did not run again until a restart.
+
 ## [0.1.0] - 2026-12-24
 
 The first published version. The upgrade notes are for people who built Gantry from source before this.

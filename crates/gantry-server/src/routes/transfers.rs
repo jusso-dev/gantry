@@ -33,7 +33,7 @@ use gantry_models::{
 use gantry_services::dlp::DlpPolicy;
 use gantry_store::{
     hash_password, verify_password, BlobStore, Datastore, IdempotencyRecord, OidcStateFull,
-    UserMfaRecord,
+    SsoAccount, StoreError, UserMfaRecord,
 };
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -45,10 +45,13 @@ use uuid::Uuid;
 
 use crate::auth::{extract_session_cookie, AdminUser, AuthUser, CallerAuth, SESSION_COOKIE_NAME};
 use crate::cdr_sandbox::protect_bytes_with_isolation;
+use crate::client_ip::ClientIp;
 use crate::connector_pull::{pull_remote_files, TEMP_PREFIX};
 use crate::enterprise_auth;
 use crate::error::{ApiError, ApiResult};
 use crate::response::{ok, ApiJson};
+use crate::routes::auth::MaybeClientIp;
+use crate::routes::user::{access_was_reduced, revoke_what_they_set_up};
 use crate::state::AppState;
 
 const BUILTIN_DIRECTIONAL_POLICY_NAMES: [&str; 3] = [
@@ -5481,10 +5484,11 @@ fn sanitize_oidc_audit_fragment(raw: &str) -> String {
 pub async fn oidc_callback(
     State(state): State<AppState>,
     Query(query): Query<OidcCallbackQuery>,
+    MaybeClientIp(client): MaybeClientIp,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let in_browser = accepts(&headers, "text/html");
-    let result = complete_oidc_login(state, query, headers).await;
+    let result = complete_oidc_login(state, query, client, headers).await;
     let location = match &result {
         Err(ApiError::Forbidden(_)) if in_browser => "/?sso_error=no_account",
         Err(_) if in_browser => "/?sso_error=failed",
@@ -5506,21 +5510,33 @@ pub async fn oidc_callback(
 async fn complete_oidc_login(
     state: AppState,
     query: OidcCallbackQuery,
+    client: Option<ClientIp>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
+    let audit = |who: &str, action: &str, provider: &str, outcome: &str, mut detail: Value| {
+        detail["client_ip"] = json!(client.map(|c| c.0));
+        let _ = state
+            .db()
+            .append_audit_log(who, action, provider, outcome, detail);
+    };
+    // The person is told only that it failed. An administrator can find out why.
+    let refuse = |provider: &str, detail: Value| {
+        audit(
+            "anonymous",
+            "auth.oidc.callback",
+            provider,
+            "failure",
+            detail,
+        );
+        ApiError::Unauthorized("OIDC authentication failed".to_string())
+    };
     if let Some(ref err_code) = query.error {
         let code_clean = sanitize_oidc_audit_fragment(err_code);
         let desc_clean =
             sanitize_oidc_audit_fragment(query.error_description.as_deref().unwrap_or(""));
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             "oidc",
-            "failure",
             json!({ "error": code_clean, "error_description": desc_clean }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     }
 
@@ -5539,15 +5555,9 @@ async fn complete_oidc_login(
 
     // 1. Atomically consume single-use state token (also verifies provider enabled & unchanged).
     let Some(state_rec) = state.db().consume_oidc_state_full(state_token)? else {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             "oidc",
-            "failure",
             json!({ "reason": "invalid_or_expired_state" }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     };
 
@@ -5557,40 +5567,22 @@ async fn complete_oidc_login(
         .as_deref()
         .filter(|s| !s.is_empty())
     else {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             &state_rec.provider_id,
-            "failure",
             json!({ "reason": "state_missing_browser_binding_hash" }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     };
     let Some(cookie_val) = extract_cookie_value(&headers, OIDC_BINDING_COOKIE_NAME) else {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             &state_rec.provider_id,
-            "failure",
             json!({ "reason": "missing_browser_binding_cookie" }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     };
     let actual_hash = sha256_hex(cookie_val.as_bytes());
     if !constant_time_str_eq(&actual_hash, expected_hash) {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             &state_rec.provider_id,
-            "failure",
             json!({ "reason": "mismatched_browser_binding_cookie" }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     }
 
@@ -5621,14 +5613,10 @@ async fn complete_oidc_login(
             .get(http, &provider.issuer_url, state.oidc_allow_loopback)
             .await
             .map_err(|e| {
-                let _ = state.db().append_audit_log(
-                    "anonymous",
-                    "auth.oidc.callback",
+                refuse(
                     &provider.id,
-                    "failure",
                     json!({ "reason": "discovery_failed", "detail": e.to_string() }),
-                );
-                ApiError::Unauthorized("OIDC authentication failed".to_string())
+                )
             })?;
         if token_endpoint.is_none() {
             token_endpoint = doc.token_endpoint;
@@ -5648,25 +5636,17 @@ async fn complete_oidc_login(
         state.oidc_allow_loopback,
     )
     .map_err(|e| {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        refuse(
             &provider.id,
-            "failure",
             json!({ "reason": "invalid_token_endpoint", "detail": e.to_string() }),
-        );
-        ApiError::Unauthorized("OIDC authentication failed".to_string())
+        )
     })?;
     enterprise_auth::validate_oidc_url_with_mode(&jwks_url, "jwks_uri", state.oidc_allow_loopback)
         .map_err(|e| {
-            let _ = state.db().append_audit_log(
-                "anonymous",
-                "auth.oidc.callback",
+            refuse(
                 &provider.id,
-                "failure",
                 json!({ "reason": "invalid_jwks_uri", "detail": e.to_string() }),
-            );
-            ApiError::Unauthorized("OIDC authentication failed".to_string())
+            )
         })?;
 
     let redirect_uri = state_rec
@@ -5699,39 +5679,27 @@ async fn complete_oidc_login(
         .send()
         .await
         .map_err(|e| {
-            let _ = state.db().append_audit_log(
-                "anonymous",
-                "auth.oidc.callback",
+            refuse(
                 &provider.id,
-                "failure",
                 json!({ "reason": "token_exchange_network_error", "detail": e.to_string() }),
-            );
-            ApiError::Unauthorized("OIDC authentication failed".to_string())
+            )
         })?;
     let token_status = token_http.status();
     let token_bytes =
         enterprise_auth::read_capped_bytes(token_http, 512 * 1024, "OIDC token response")
             .await
             .map_err(|e| {
-                let _ = state.db().append_audit_log(
-                    "anonymous",
-                    "auth.oidc.callback",
+                refuse(
                     &provider.id,
-                    "failure",
                     json!({ "reason": "token_response_read_error", "detail": e.to_string() }),
-                );
-                ApiError::Unauthorized("OIDC authentication failed".to_string())
+                )
             })?;
     let token_resp: enterprise_auth::OidcTokenResponse = serde_json::from_slice(&token_bytes)
         .map_err(|e| {
-            let _ = state.db().append_audit_log(
-                "anonymous",
-                "auth.oidc.callback",
+            refuse(
                 &provider.id,
-                "failure",
                 json!({ "reason": "token_response_json_error", "detail": e.to_string() }),
-            );
-            ApiError::Unauthorized("OIDC authentication failed".to_string())
+            )
         })?;
     if !token_status.is_success() || token_resp.error.is_some() {
         let err_msg = sanitize_oidc_audit_fragment(
@@ -5740,40 +5708,24 @@ async fn complete_oidc_login(
                 .as_deref()
                 .unwrap_or(&format!("HTTP {token_status}")),
         );
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        return Err(refuse(
             &provider.id,
-            "failure",
             json!({ "reason": "token_exchange_rejected", "error": err_msg }),
-        );
-        return Err(ApiError::Unauthorized(
-            "OIDC authentication failed".to_string(),
         ));
     }
-    let id_token = token_resp.id_token.as_deref().ok_or_else(|| {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
-            &provider.id,
-            "failure",
-            json!({ "reason": "missing_id_token" }),
-        );
-        ApiError::Unauthorized("OIDC authentication failed".to_string())
-    })?;
+    let id_token = token_resp
+        .id_token
+        .as_deref()
+        .ok_or_else(|| refuse(&provider.id, json!({ "reason": "missing_id_token" })))?;
 
     // 5. Fetch JWKS and verify ID token signature, expiry, issuer, audience, and nonce.
     let jwks = enterprise_auth::fetch_oidc_jwks(http, &jwks_url, state.oidc_allow_loopback)
         .await
         .map_err(|e| {
-            let _ = state.db().append_audit_log(
-                "anonymous",
-                "auth.oidc.callback",
+            refuse(
                 &provider.id,
-                "failure",
                 json!({ "reason": "jwks_fetch_failed", "detail": e.to_string() }),
-            );
-            ApiError::Unauthorized("OIDC authentication failed".to_string())
+            )
         })?;
 
     let verified = enterprise_auth::verify_oidc_id_token(
@@ -5786,14 +5738,10 @@ async fn complete_oidc_login(
         &provider.allowed_tenant_ids,
     )
     .map_err(|e| {
-        let _ = state.db().append_audit_log(
-            "anonymous",
-            "auth.oidc.callback",
+        refuse(
             &provider.id,
-            "failure",
             json!({ "reason": "id_token_validation_failed", "detail": e.to_string() }),
-        );
-        ApiError::Unauthorized("OIDC authentication failed".to_string())
+        )
     })?;
 
     // 6. Map external IdP groups/roles to Gantry roles and security clearance.
@@ -5817,140 +5765,143 @@ async fn complete_oidc_login(
 
     // 7. Resolve user strictly via durable `(provider_id, issuer, subject)` identity binding
     //    (Council C1: NEVER auto-link to an existing unlinked local account by username/email!).
+    let deny = |who: &str, detail: Value, message: &str| {
+        audit(who, "auth.oidc.login", &provider.id, "failure", detail);
+        ApiError::Forbidden(message.to_string())
+    };
     let linked_username =
         state
             .db()
             .get_oidc_identity(&provider.id, &verified.issuer, &verified.subject)?;
-    let user_record = match linked_username {
-        Some(uname) => {
-            let Some(mut u) = state.db().get_user(&uname)? else {
-                let _ = state.db().append_audit_log(
-                    &uname,
-                    "auth.oidc.login",
-                    &provider.id,
-                    "failure",
-                    json!({ "reason": "linked_user_missing", "sub": verified.subject }),
-                );
-                return Err(ApiError::Forbidden(
-                    "Linked user account no longer exists".to_string(),
-                ));
-            };
-            if !u.is_active {
-                let _ = state.db().append_audit_log(
-                    &u.username,
-                    "auth.oidc.login",
-                    &provider.id,
-                    "failure",
-                    json!({ "reason": "account_disabled" }),
-                );
-                return Err(ApiError::Forbidden("Account is disabled".to_string()));
-            }
-            if !verified.email.is_empty() {
-                u.email = Some(verified.email.clone());
-            }
-            u.name = verified.display_name.clone();
-            u.groups = verified.groups.clone();
-            if !provider.role_mappings.is_empty() {
-                u.roles = mapped_roles.clone();
-                u.is_admin = is_admin;
-            }
-            if !provider.clearance_mappings.is_empty() {
-                u.classification = normalized_clearance.clone();
-            }
-            u.last_login = Some(Utc::now());
-            state.db().put_user(&u)?;
-            u
-        }
+    let (linked_username, new_user) = match linked_username {
+        Some(username) => (Some(username), None),
         None => {
             if !provider.allow_jit_provisioning {
-                let _ = state.db().append_audit_log(
+                return Err(deny(
                     &verified.username,
-                    "auth.oidc.login",
-                    &provider.id,
-                    "failure",
                     json!({ "reason": "jit_provisioning_disabled", "sub": verified.subject }),
-                );
-                return Err(ApiError::Forbidden(
-                    "User account is not linked to this SSO identity and just-in-time provisioning is disabled"
-                        .to_string(),
+                    "User account is not linked to this SSO identity and just-in-time provisioning is disabled",
                 ));
             }
-            // Refuse to collide with or hijack any existing local/other-IdP account (including `admin`).
-            // SSO names are lowercased, and ownership checks ignore case, so `alice` must not be
-            // created beside a local `Alice`. A deleted name stays retired here as it does locally.
-            let name_taken = state.db().is_username_deleted(&verified.username)?
-                || state
-                    .db()
-                    .list_users()?
-                    .iter()
-                    .any(|u| u.username.eq_ignore_ascii_case(&verified.username));
-            if name_taken || verified.username.eq_ignore_ascii_case("admin") {
-                let _ = state.db().append_audit_log(
-                    &verified.username,
-                    "auth.oidc.login",
-                    &provider.id,
-                    "failure",
-                    json!({
-                        "reason": "local_account_collision_blocked",
-                        "issuer": verified.issuer,
-                        "sub": verified.subject,
-                    }),
-                );
-                return Err(ApiError::Forbidden(
-                    "SSO username collides with an existing local account; automatic linking is prohibited"
-                        .to_string(),
-                ));
-            }
-            // Generate an unguessable random password hash so SSO-provisioned accounts
-            // cannot be logged into with a blank/known local password.
-            let random_secret = format!(
+            // An unguessable password, so that nobody can sign in to the account with a local one.
+            let password = format!(
                 "{}{}",
                 enterprise_auth::generate_state_token(),
                 enterprise_auth::generate_state_token()
             );
-            let pw_hash = hash_password(&random_secret)
+            let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
+                .await
+                .map_err(|e| ApiError::Internal(format!("Password hash task failed: {e}")))?
                 .map_err(|e| ApiError::Internal(format!("Password hash error: {e}")))?;
             let now = Utc::now();
-            let u = gantry_models::User {
+            let user = gantry_models::User {
                 username: verified.username.clone(),
                 name: verified.display_name.clone(),
-                email: if verified.email.is_empty() {
-                    None
-                } else {
-                    Some(verified.email.clone())
-                },
+                email: Some(verified.email.clone()).filter(|email| !email.is_empty()),
                 classification: normalized_clearance.clone(),
                 roles: mapped_roles.clone(),
                 is_admin,
                 is_active: true,
-                password_hash: pw_hash,
+                password_hash,
                 api_keys: BTreeMap::new(),
                 settings: gantry_models::UserSettings::default(),
                 groups: verified.groups.clone(),
                 created: now,
                 last_login: Some(now),
             };
-            state.db().put_user(&u)?;
-            state.db().put_oidc_identity(
-                &provider.id,
-                &verified.issuer,
-                &verified.subject,
-                &u.username,
-            )?;
-            u
+            // Refuse to collide with or hijack any existing local/other-IdP account, including one
+            // called `admin` that does not exist at the moment.
+            let account = if verified.username.eq_ignore_ascii_case("admin") {
+                SsoAccount::NameTaken
+            } else {
+                state.db().create_sso_user(
+                    &user,
+                    &provider.id,
+                    &verified.issuer,
+                    &verified.subject,
+                )?
+            };
+            match account {
+                SsoAccount::Created => (None, Some(user)),
+                SsoAccount::AlreadyLinked(username) => (Some(username), None),
+                SsoAccount::NameTaken => {
+                    return Err(deny(
+                        &verified.username,
+                        json!({
+                            "reason": "local_account_collision_blocked",
+                            "issuer": verified.issuer,
+                            "sub": verified.subject,
+                        }),
+                        "SSO username collides with an existing local account; automatic linking is prohibited",
+                    ));
+                }
+            }
         }
     };
+    let mut access_reduced = false;
+    let user_record = match (linked_username, new_user) {
+        (None, Some(user)) => user,
+        (username, _) => {
+            let username = username.unwrap_or_default();
+            // One step, so that this cannot undo an administrator disabling the account meanwhile.
+            let mut is_disabled = false;
+            let updated = state.db().update_existing_user_atomic(&username, |u| {
+                if !u.is_active {
+                    is_disabled = true;
+                    return Err(StoreError::InvalidKey("account_inactive".to_string()));
+                }
+                let before = u.clone();
+                if !verified.email.is_empty() {
+                    u.email = Some(verified.email.clone());
+                }
+                u.name = verified.display_name.clone();
+                u.groups = verified.groups.clone();
+                if !provider.role_mappings.is_empty() {
+                    u.roles = mapped_roles.clone();
+                    u.is_admin = is_admin;
+                }
+                if !provider.clearance_mappings.is_empty() {
+                    u.classification = normalized_clearance.clone();
+                }
+                u.last_login = Some(Utc::now());
+                access_reduced = access_was_reduced(&before, u, state.markings());
+                if access_reduced {
+                    u.api_keys.clear();
+                }
+                Ok(())
+            });
+            if is_disabled {
+                return Err(deny(
+                    &username,
+                    json!({ "reason": "account_disabled" }),
+                    "Account is disabled",
+                ));
+            }
+            updated?.ok_or_else(|| {
+                deny(
+                    &username,
+                    json!({ "reason": "linked_user_missing", "sub": verified.subject }),
+                    "Linked user account no longer exists",
+                )
+            })?
+        }
+    };
+    // Losing a group at the identity provider has the same effect as an administrator taking the
+    // access away here.
+    if access_reduced {
+        revoke_what_they_set_up(&state, &user_record.username, None);
+    }
 
     // 8. Issue hashed Gantry session cookie & clear single-use binding cookie.
     let session = state
         .db()
         .create_session(&user_record.username, state.session_duration_secs)?;
-    let _ = state.db().append_audit_log(
+    audit(
         &user_record.username,
         "auth.oidc.login",
         &provider.id,
         "success",
-        json!({
+        json!({ "access_reduced": access_reduced,
             "issuer": verified.issuer,
             "subject": verified.subject,
             "is_admin": user_record.is_admin,

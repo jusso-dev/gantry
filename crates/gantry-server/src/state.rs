@@ -10,6 +10,7 @@ use gantry_store::{Datastore, EventHub, LocalFileStore, Storage};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
+use crate::client_ip::TrustedProxies;
 use crate::enterprise_auth::{ApiRateLimiter, OidcDiscoveryCache};
 use crate::error::ApiError;
 use crate::icap::{IcapMetrics, IcapStatus, IcapUploadPolicy};
@@ -64,6 +65,7 @@ pub struct AppState {
     pub icap_metrics: Arc<IcapMetrics>,
     pub icap_config: IcapRuntimeConfig,
     pub cors_origins: Vec<String>,
+    pub trusted_proxies: Arc<TrustedProxies>,
     pub service_api_key: Option<String>,
     pub cookie_secure: bool,
     pub cdr_sandbox: bool,
@@ -118,6 +120,7 @@ impl AppState {
             icap_metrics: Arc::new(IcapMetrics::new()),
             icap_config: IcapRuntimeConfig::default(),
             cors_origins: Vec::new(),
+            trusted_proxies: Arc::default(),
             service_api_key: None,
             cookie_secure: false,
             cdr_sandbox: true,
@@ -154,6 +157,11 @@ impl AppState {
     ) -> Self {
         self.require_mfa = self.require_mfa || require_mfa;
         self.ism_password_policy = self.ism_password_policy || ism_password_policy;
+        self
+    }
+
+    pub fn with_trusted_proxies(mut self, proxies: TrustedProxies) -> Self {
+        self.trusted_proxies = Arc::new(proxies);
         self
     }
 

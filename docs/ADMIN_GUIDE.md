@@ -679,7 +679,7 @@ curl -fsS http://127.0.0.1:8080/readyz
 | `--icap-upload-policy` | `GANTRY_ICAP_UPLOAD_POLICY` | *(not checked)* | Transfer policy whose markings, caveats, dirty words, and DLP rules apply to files leaving through ICAP |
 | `--icap-upload-classification` | `GANTRY_ICAP_UPLOAD_CLASSIFICATION` | *(lowest level)* | Classification of where ICAP uploads go; files marked higher are blocked |
 | `--alert-threshold` | `GANTRY_ALERT_THRESHOLD` | `500` | Minimum submission score that auto-generates an alert |
-| `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | `600` | API requests per minute per client (TCP peer) IP (`0` disables) |
+| `--api-rate-limit-rpm` | `GANTRY_API_RATE_LIMIT_RPM` | `600` | API requests per minute per client address (`0` disables). Behind a proxy, also set `--trusted-proxies` |
 | `--callback-secret` | `GANTRY_CALLBACK_SECRET` | *(unsigned)* | HMAC-SHA256 signing secret for transfer status webhooks |
 | *(env only)* | `GANTRY_CALLBACK_ALLOWED_HOSTS` | *(none — fails closed)* | Comma-separated HTTPS host allowlist for transfer status callbacks |
 | `--metrics-public` | `GANTRY_METRICS_PUBLIC` | `false` | Expose Prometheus `/metrics` without admin authentication |
@@ -688,6 +688,7 @@ curl -fsS http://127.0.0.1:8080/readyz
 | `--static-dir` | `GANTRY_STATIC_DIR` | *(embedded)* | Override embedded React SPA with a local directory |
 | *(env only)* | `GANTRY_OSV_BUNDLE_PATH` / `GANTRY_OSV_ONLINE` | *(unset / `false`)* | Offline OSV JSON advisory bundle path / opt-in online OSV.dev lookup |
 | *(env only)* | `GANTRY_SIEM_ALLOW_RESTRICTED` | `false` | Permit SIEM export of `TLP:AMBER+STRICT`/`TLP:RED` or AU PSPF `PROTECTED`+ events |
+| `--trusted-proxies` | `GANTRY_TRUSTED_PROXIES` | *(none)* | Addresses of the load balancers or reverse proxies in front of Gantry. Set this if there are any, or everybody shares one sign-in limit |
 | `--session-idle-minutes` | `GANTRY_SESSION_IDLE_MINUTES` | `15` | Minutes without activity before a person is signed out (`0` disables) |
 | `--ocr-models` | `GANTRY_OCR_MODELS` | *(off; on in the container)* | Folder with the text recognition models, which turns on reading of pictures and scanned pages |
 | `--ocr-seconds` | `GANTRY_OCR_SECONDS` | `30` | Seconds allowed for reading the pictures in one file; a file that needs longer is held |

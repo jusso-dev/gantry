@@ -32,6 +32,16 @@ use crate::query::{
     compile_ast, compile_sort, parse_query, FieldDef, FieldType, QueryAst, SqlValue, TableSchema,
 };
 
+/// What became of a first sign-in through an identity provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SsoAccount {
+    Created,
+    /// The same person signed in at the same moment, or before.
+    AlreadyLinked(String),
+    /// Somebody else has, or had, the name.
+    NameTaken,
+}
+
 /// Authenticated browser/API session record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
@@ -3380,6 +3390,68 @@ impl Datastore {
     fn write_user(&self, user: &User, upsert: bool) -> StoreResult<()> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::write_user_in_tx(&tx, user, upsert)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Create an account for somebody signing in through an identity provider for the first time,
+    /// and tie it to their identity there.
+    ///
+    /// The checks and the writes are one step. Otherwise two people whose names come out the same
+    /// could sign in together and share an account.
+    pub fn create_sso_user(
+        &self,
+        user: &User,
+        provider_id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> StoreResult<SsoAccount> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let linked: Option<String> = tx
+            .query_row(
+                "SELECT username FROM oidc_identities
+                 WHERE provider_id = ?1 AND issuer = ?2 AND subject = ?3",
+                params![provider_id, issuer, subject],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(username) = linked {
+            return Ok(SsoAccount::AlreadyLinked(username));
+        }
+        // Ownership checks ignore case, so `alice` must not be created beside a local `Alice`. A
+        // deleted name stays retired.
+        let taken: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE LOWER(username) = LOWER(?1))
+                 OR EXISTS(SELECT 1 FROM deleted_usernames WHERE LOWER(username) = LOWER(?1))",
+            params![user.username],
+            |r| r.get(0),
+        )?;
+        if taken != 0 {
+            return Ok(SsoAccount::NameTaken);
+        }
+        Self::write_user_in_tx(&tx, user, false)?;
+        tx.execute(
+            "INSERT INTO oidc_identities (provider_id, issuer, subject, username, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                provider_id,
+                issuer,
+                subject,
+                user.username,
+                fmt_dt(Utc::now())
+            ],
+        )?;
+        tx.commit()?;
+        Ok(SsoAccount::Created)
+    }
+
+    fn write_user_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        user: &User,
+        upsert: bool,
+    ) -> StoreResult<()> {
         if !upsert {
             let exists: i64 = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
@@ -3453,8 +3525,6 @@ impl Datastore {
                 ],
             )?;
         }
-
-        tx.commit()?;
         Ok(())
     }
 
@@ -4757,24 +4827,6 @@ impl Datastore {
             )
             .optional()?;
         Ok(uname)
-    }
-
-    /// Bind an external OIDC `(provider_id, issuer, subject)` identity to a Gantry username.
-    pub fn put_oidc_identity(
-        &self,
-        provider_id: &str,
-        issuer: &str,
-        subject: &str,
-        username: &str,
-    ) -> StoreResult<()> {
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO oidc_identities (provider_id, issuer, subject, username, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(provider_id, issuer, subject) DO NOTHING",
-            params![provider_id, issuer, subject, username, fmt_dt(Utc::now())],
-        )?;
-        Ok(())
     }
 
     /// Atomically allocate the next monotonic outbound sequence number (`>= 1`) for a diode channel.

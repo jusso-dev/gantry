@@ -22,10 +22,10 @@ pub use datastore::{
     redact_list_sources, schema_for_index, search_fields_metadata, verify_password,
     AlertStatistics, AuditChainVerification, AuditLogEntry, Datastore, DiodeChannelState,
     DiodeSequenceCheck, ExpiryReport, HashSearchResult, IdempotencyRecord, LabelCount,
-    OidcStateFull, OidcStateRecord, Session, SiemDlqEntry, SiemSinkRow, SubmissionFileEdge,
-    SystemCounts, TipConnectorRow, UserMfaRecord, ALERTS_SCHEMA, AUDIT_GENESIS_HASH,
-    BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA, RESULTS_SCHEMA,
-    SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
+    OidcStateFull, OidcStateRecord, Session, SiemDlqEntry, SiemSinkRow, SsoAccount,
+    SubmissionFileEdge, SystemCounts, TipConnectorRow, UserMfaRecord, ALERTS_SCHEMA,
+    AUDIT_GENESIS_HASH, BADLIST_SCHEMA, ERRORS_SCHEMA, FILES_SCHEMA, HEURISTICS_SCHEMA,
+    RESULTS_SCHEMA, SAFELIST_SCHEMA, SIGNATURES_SCHEMA, SUBMISSIONS_SCHEMA, WORKFLOWS_SCHEMA,
 };
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;
@@ -1285,6 +1285,39 @@ mod tests {
         assert!(matches!(err, StoreError::Conflict(_)), "{err}");
         assert!(db.find_user_by_api_key("first-raw-key").unwrap().is_some());
         assert!(db.find_user_by_api_key("second-raw-key").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_first_sign_in_never_takes_over_an_account() {
+        let db = Datastore::in_memory().unwrap();
+        db.seed_default_admin("password", "TLP:RED").unwrap();
+        let named = |username: &str| gantry_models::User {
+            username: username.to_string(),
+            is_admin: false,
+            ..db.get_user("admin").unwrap().unwrap()
+        };
+        let first = |name: &str, subject: &str| {
+            db.create_sso_user(&named(name), "agency", "https://idp", subject)
+                .unwrap()
+        };
+        assert_eq!(first("jo", "1"), SsoAccount::Created);
+        assert_eq!(
+            first("jo2", "1"),
+            SsoAccount::AlreadyLinked("jo".to_string())
+        );
+        assert_eq!(first("JO", "2"), SsoAccount::NameTaken);
+        assert_eq!(first("Admin", "3"), SsoAccount::NameTaken);
+        assert!(db.delete_user("jo").unwrap());
+        assert_eq!(
+            first("Jo", "4"),
+            SsoAccount::NameTaken,
+            "deleted names stay retired"
+        );
+        assert!(db.get_user("admin").unwrap().unwrap().is_admin);
+        assert!(db
+            .get_oidc_identity("agency", "https://idp", "2")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
