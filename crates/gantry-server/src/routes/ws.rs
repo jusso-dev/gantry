@@ -148,7 +148,11 @@ fn revalidate_ws_user(state: &AppState, cred: &WsCredential) -> Option<(User, bo
             Some((live, true))
         }
         WsCredential::SessionCookie(token) => {
-            let session = state.db().get_session(token).ok().flatten()?;
+            let session = state
+                .db()
+                .get_active_session(token, state.session_idle_secs, false)
+                .ok()
+                .flatten()?;
             let user = state.db().get_user(&session.username).ok().flatten()?;
             if !user.is_active {
                 return None;

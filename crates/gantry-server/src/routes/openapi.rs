@@ -378,7 +378,7 @@ fn transfer_share_and_identity_paths() -> Value {
         "/api/v4/auth/sso/providers": {
             "get": {
                 "tags": ["Authentication & Users"],
-                "summary": "List enabled OIDC/SAML SSO providers (minimal public view; full config for Admin)",
+                "summary": "List enabled OIDC SSO providers (minimal public view; full config for Admin)",
                 "security": [],
                 "responses": { "200": { "description": "Provider list" } }
             }
@@ -386,13 +386,13 @@ fn transfer_share_and_identity_paths() -> Value {
         "/api/v4/auth/sso/providers/{id}": {
             "put": {
                 "tags": ["Authentication & Users"],
-                "summary": "Create or update an OIDC/SAML SSO provider (Admin only)",
+                "summary": "Create or update an OIDC SSO provider (Admin only)",
                 "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
                 "responses": { "200": { "description": "Saved SsoProviderConfig" } }
             },
             "delete": {
                 "tags": ["Authentication & Users"],
-                "summary": "Delete an OIDC/SAML SSO provider (Admin only)",
+                "summary": "Delete an OIDC SSO provider (Admin only)",
                 "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
                 "responses": { "200": { "description": "Deletion result" } }
             }
@@ -540,13 +540,13 @@ fn transfer_share_and_identity_paths() -> Value {
         "/api/v4/auth/directory": {
             "get": {
                 "tags": ["Authentication & Users"],
-                "summary": "Get AD/LDAP directory sync configuration (Admin only)",
+                "summary": "Get saved AD/LDAP directory settings, which are not in use (Admin only)",
                 "responses": { "200": { "description": "DirectoryConfig" } }
             },
             "put": {
                 "tags": ["Authentication & Users"],
-                "summary": "Save TLS-only AD/LDAP directory sync configuration (Admin only)",
-                "responses": { "200": { "description": "Saved DirectoryConfig" }, "400": { "description": "Plaintext LDAP rejected or missing host" } }
+                "summary": "Save AD/LDAP directory settings for later; synchronization cannot be enabled yet (Admin only)",
+                "responses": { "200": { "description": "Saved DirectoryConfig" }, "400": { "description": "Plaintext LDAP rejected, or an attempt to enable synchronization" } }
             }
         }
     })

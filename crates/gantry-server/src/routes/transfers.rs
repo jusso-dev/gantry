@@ -5084,6 +5084,11 @@ pub async fn mfa_disable(
     ok_no_store(MfaStatusResponse::default())
 }
 
+/// Earlier versions let an administrator save a SAML provider, which was never able to sign anyone in.
+fn can_sign_in_with(provider: &SsoProviderConfig) -> bool {
+    provider.enabled && provider.kind != "saml"
+}
+
 /// `GET /api/v4/auth/sso/providers` — List configured SSO providers.
 ///
 /// Council M7 & M4: Unauthenticated or non-admin callers only receive `{id, name, kind}` for
@@ -5101,7 +5106,7 @@ pub async fn list_sso_providers(
     let providers = state.db().list_sso_providers()?;
     let items: Vec<Value> = providers
         .into_iter()
-        .filter(|p| is_admin || p.enabled)
+        .filter(|p| is_admin || can_sign_in_with(p))
         .map(|mut p| {
             if is_admin {
                 p.client_secret_env = None;
@@ -5143,9 +5148,15 @@ pub async fn put_sso_provider(
     if p.kind.is_empty() {
         p.kind = "oidc".to_string();
     }
-    if !matches!(p.kind.as_str(), "oidc" | "oauth2" | "saml") {
+    if p.kind == "saml" {
         return Err(ApiError::BadRequest(
-            "SSO provider kind must be one of: oidc, oauth2, saml".to_string(),
+            "SAML sign-in is not available. Connect the identity provider with OpenID Connect (kind 'oidc')"
+                .to_string(),
+        ));
+    }
+    if !matches!(p.kind.as_str(), "oidc" | "oauth2") {
+        return Err(ApiError::BadRequest(
+            "SSO provider kind must be one of: oidc, oauth2".to_string(),
         ));
     }
     p.issuer_url = p.issuer_url.trim().to_string();
@@ -5155,6 +5166,13 @@ pub async fn put_sso_provider(
     p.token_endpoint = non_empty(p.token_endpoint);
     p.jwks_uri = non_empty(p.jwks_uri);
     p.userinfo_endpoint = non_empty(p.userinfo_endpoint);
+    // The list of providers leaves this out, so a caller that edits one may not know it.
+    if p.client_secret_env.is_none() {
+        p.client_secret_env = state
+            .db()
+            .get_sso_provider(&p.id)?
+            .and_then(|saved| saved.client_secret_env);
+    }
     p.client_secret_env = non_empty(p.client_secret_env);
     if let Some(ref secret_env) = p.client_secret_env {
         if !enterprise_auth::is_allowed_oidc_secret_env(secret_env) {
@@ -5260,7 +5278,11 @@ pub async fn oidc_authorize(
     let trimmed = id.trim();
     // F-b8cf32ac17: Unify missing and disabled provider responses to identical 404 Not Found
     // so unauthenticated callers cannot enumerate disabled SSO providers.
-    let Some(provider) = state.db().get_sso_provider(trimmed)?.filter(|p| p.enabled) else {
+    let Some(provider) = state
+        .db()
+        .get_sso_provider(trimmed)?
+        .filter(can_sign_in_with)
+    else {
         return Err(ApiError::NotFound(format!(
             "SSO provider '{trimmed}' not found"
         )));
@@ -5273,6 +5295,36 @@ pub async fn oidc_authorize(
             "Too many pending OIDC authorization requests; please retry shortly".to_string(),
         ));
     }
+
+    // Every provider has its own path for this: Entra ID, Okta, and Keycloak all differ.
+    let authorization_endpoint = match provider.authorization_endpoint.clone() {
+        Some(endpoint) => endpoint,
+        None => state
+            .oidc_discovery
+            .get(
+                &state.oidc_http,
+                &provider.issuer_url,
+                state.oidc_allow_loopback,
+            )
+            .await
+            .and_then(|doc| {
+                doc.authorization_endpoint
+                    .ok_or_else(|| anyhow::anyhow!("no authorization_endpoint in discovery document"))
+            })
+            .map_err(|e| {
+                let _ = state.db().append_audit_log(
+                    "anonymous",
+                    "auth.oidc.authorize",
+                    &provider.id,
+                    "failure",
+                    json!({ "reason": "discovery_failed", "detail": e.to_string() }),
+                );
+                ApiError::ServiceUnavailable(
+                    "The identity provider could not be reached. Try again, or ask an administrator to check its issuer URL"
+                        .to_string(),
+                )
+            })?,
+    };
 
     let (code_verifier, code_challenge) = enterprise_auth::generate_pkce_pair();
     let state_token = enterprise_auth::generate_state_token();
@@ -5289,7 +5341,7 @@ pub async fn oidc_authorize(
 
     let base_authorize_url = enterprise_auth::build_oidc_authorize_url_with_mode(
         &provider.issuer_url,
-        provider.authorization_endpoint.as_deref(),
+        Some(&authorization_endpoint),
         &provider.client_id,
         redirect_uri,
         &provider.scopes,
@@ -5376,6 +5428,17 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+fn accepts(headers: &HeaderMap, media_type: &str) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains(media_type))
+}
+
+fn sanitize_oidc_audit_fragment(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(128).collect()
+}
+
 /// `GET /api/v4/auth/oidc/callback` (alias `/api/v4/auth/sso/callback`) —
 /// Complete OIDC Authorization Code + PKCE (`S256`) login:
 /// 1. Atomically consume single-use state token and verify per-browser binding cookie (anti-CSRF).
@@ -5384,13 +5447,37 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
 ///    (asymmetric signature, `exp`/`nbf`, `iss`, `aud`/`azp`, and `nonce`).
 /// 4. Map external IdP groups/roles to Gantry roles and security clearance (Entra ID & Okta).
 /// 5. Provision or update the user, create a hashed session, set `gantry_session`, and log audit event.
-fn sanitize_oidc_audit_fragment(raw: &str) -> String {
-    raw.chars().filter(|c| !c.is_control()).take(128).collect()
-}
-
+///
+/// The identity provider sends the person's browser here, so a failure returns them to the sign-in
+/// page with a reason they can act on. The details are in the audit log.
 pub async fn oidc_callback(
     State(state): State<AppState>,
     Query(query): Query<OidcCallbackQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let in_browser = accepts(&headers, "text/html");
+    let result = complete_oidc_login(state, query, headers).await;
+    let location = match &result {
+        Err(ApiError::Forbidden(_)) if in_browser => "/?sso_error=no_account",
+        Err(_) if in_browser => "/?sso_error=failed",
+        _ => return result,
+    };
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = StatusCode::FOUND;
+    resp.headers_mut().insert(
+        axum::http::header::LOCATION,
+        HeaderValue::from_static(location),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+async fn complete_oidc_login(
+    state: AppState,
+    query: OidcCallbackQuery,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     if let Some(ref err_code) = query.error {
@@ -5488,7 +5575,7 @@ pub async fn oidc_callback(
     let Some(provider) = state
         .db()
         .get_sso_provider(&state_rec.provider_id)?
-        .filter(|p| p.enabled)
+        .filter(can_sign_in_with)
     else {
         return Err(ApiError::Unauthorized(
             "OIDC authentication failed".to_string(),
@@ -5501,35 +5588,20 @@ pub async fn oidc_callback(
     let mut token_endpoint = provider.token_endpoint.clone();
     let mut jwks_uri = provider.jwks_uri.clone();
     if token_endpoint.is_none() || jwks_uri.is_none() {
-        let doc = enterprise_auth::discover_oidc_metadata(
-            http,
-            &provider.issuer_url,
-            state.oidc_allow_loopback,
-        )
-        .await
-        .map_err(|e| {
-            let _ = state.db().append_audit_log(
-                "anonymous",
-                "auth.oidc.callback",
-                &provider.id,
-                "failure",
-                json!({ "reason": "discovery_failed", "detail": e.to_string() }),
-            );
-            ApiError::Unauthorized("OIDC authentication failed".to_string())
-        })?;
-        // Verify discovered issuer matches configured issuer_url (prevents discovery hijacking).
-        enterprise_auth::verify_discovered_issuer(&provider.issuer_url, &doc.issuer).map_err(
-            |e| {
+        let doc = state
+            .oidc_discovery
+            .get(http, &provider.issuer_url, state.oidc_allow_loopback)
+            .await
+            .map_err(|e| {
                 let _ = state.db().append_audit_log(
                     "anonymous",
                     "auth.oidc.callback",
                     &provider.id,
                     "failure",
-                    json!({ "reason": "discovered_issuer_mismatch", "detail": e.to_string() }),
+                    json!({ "reason": "discovery_failed", "detail": e.to_string() }),
                 );
                 ApiError::Unauthorized("OIDC authentication failed".to_string())
-            },
-        )?;
+            })?;
         if token_endpoint.is_none() {
             token_endpoint = doc.token_endpoint;
         }
@@ -5872,12 +5944,7 @@ pub async fn oidc_callback(
         "{OIDC_BINDING_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}"
     );
 
-    let wants_json = headers
-        .get(axum::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| a.contains("application/json"));
-
-    let mut resp = if wants_json {
+    let mut resp = if accepts(&headers, "application/json") {
         ok_no_store(json!({
             "authenticated": true,
             "provider_id": provider.id,
@@ -5914,7 +5981,9 @@ pub async fn get_directory_config(
     State(state): State<AppState>,
     AdminUser(_admin): AdminUser,
 ) -> ApiResult<ApiJson<DirectoryConfig>> {
-    let cfg = state.db().get_directory_config()?;
+    let mut cfg = state.db().get_directory_config()?;
+    // Nothing reads these settings yet, whatever an earlier version saved.
+    cfg.enabled = false;
     ok(cfg)
 }
 
@@ -5940,9 +6009,10 @@ pub async fn put_directory_config(
     cfg.bind_password_env = non_empty(cfg.bind_password_env);
     cfg.sync_interval_mins = cfg.sync_interval_mins.clamp(1, 1440);
 
-    if cfg.enabled && cfg.host.is_empty() {
+    if cfg.enabled {
         return Err(ApiError::BadRequest(
-            "Directory host is required when directory synchronization is enabled".to_string(),
+            "Directory synchronization is not available. Use an OpenID Connect provider, which can map directory groups to roles and clearances"
+                .to_string(),
         ));
     }
 

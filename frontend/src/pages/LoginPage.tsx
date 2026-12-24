@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertCircle, Moon, Sun } from 'lucide-react';
-import { ApiError } from '../api/client';
+import { AlertCircle, Info, Moon, Sun } from 'lucide-react';
+import { ApiError, authApi } from '../api/client';
+import type { SsoProviderSummary } from '../api/types';
 import { useAuth } from '../context/AuthContext';
 import { useTheme } from '../context/ThemeContext';
 
@@ -16,8 +17,25 @@ function isMfaRequiredError(err: unknown): boolean {
   return false;
 }
 
+const SSO_ERRORS: Record<string, string> = {
+  no_account:
+    'Your organisation signed you in, but you cannot use Gantry yet. Ask a Gantry administrator to give you access.',
+  failed: 'Single sign-on did not work. Try again, or ask a Gantry administrator to check the audit log.',
+};
+
+/** The reason a single sign-on attempt sent the person back here, which is then removed from the address. */
+function takeSsoError(): string | null {
+  const params = new URLSearchParams(window.location.search);
+  const code = params.get('sso_error');
+  if (!code) return null;
+  params.delete('sso_error');
+  const rest = params.toString();
+  window.history.replaceState(null, '', window.location.pathname + (rest ? `?${rest}` : ''));
+  return SSO_ERRORS[code] ?? SSO_ERRORS.failed;
+}
+
 export function LoginPage() {
-  const { login } = useAuth();
+  const { login, signedOutNotice } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
@@ -26,6 +44,27 @@ export function LoginPage() {
   const [mfaCode, setMfaCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [ssoProviders, setSsoProviders] = useState<SsoProviderSummary[]>([]);
+  const [startingSso, setStartingSso] = useState<string | null>(null);
+
+  useEffect(() => {
+    const ssoError = takeSsoError();
+    if (ssoError) setError(ssoError);
+    // Without the list, people can still sign in with a password.
+    authApi.ssoProviders().then(setSsoProviders, () => undefined);
+  }, []);
+
+  const handleSso = async (id: string) => {
+    setStartingSso(id);
+    setError(null);
+    try {
+      const { authorize_url } = await authApi.startSso(id);
+      window.location.assign(authorize_url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Single sign-on could not be started');
+      setStartingSso(null);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -104,9 +143,22 @@ export function LoginPage() {
             </p>
           </div>
 
+          {signedOutNotice && !error && (
+            <div
+              role="status"
+              className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] px-3 py-2.5 text-xs text-[var(--verdict-info)]"
+            >
+              <Info className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
+              <span>{signedOutNotice}</span>
+            </div>
+          )}
+
           <form onSubmit={handleSubmit} className="space-y-4">
             {error && (
-              <div className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] px-3 py-2.5 text-xs text-[var(--verdict-critical)]">
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--verdict-critical-rule)] bg-[var(--verdict-critical-bg)] px-3 py-2.5 text-xs text-[var(--verdict-critical)]"
+              >
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
                 <span>{error}</span>
               </div>
@@ -204,6 +256,29 @@ export function LoginPage() {
                   : 'Sign in'}
             </button>
           </form>
+
+          {ssoProviders.length > 0 && (
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-3 text-[11px] text-[var(--color-muted)]">
+                <span className="h-px flex-1 bg-[var(--color-rule)]" />
+                or
+                <span className="h-px flex-1 bg-[var(--color-rule)]" />
+              </div>
+              {ssoProviders.map((provider) => (
+                <button
+                  key={provider.id}
+                  type="button"
+                  onClick={() => void handleSso(provider.id)}
+                  disabled={startingSso !== null}
+                  className="g-btn-secondary w-full"
+                >
+                  {startingSso === provider.id
+                    ? `Opening ${provider.name}…`
+                    : `Continue with ${provider.name}`}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--color-muted)] leading-relaxed">

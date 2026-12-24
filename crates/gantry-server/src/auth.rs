@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use axum::extract::FromRequestParts;
-use axum::http::header::{AUTHORIZATION, COOKIE};
+use axum::http::header::{AUTHORIZATION, COOKIE, UPGRADE};
 use axum::http::request::Parts;
-use axum::http::Method;
+use axum::http::{HeaderMap, Method};
 use chrono::Utc;
 use gantry_models::{ApiKeyRecord, User, UserSettings};
 
@@ -12,6 +12,8 @@ use crate::state::AppState;
 
 /// Name of the HTTP-only session cookie set by `POST /api/v4/auth/login/`.
 pub const SESSION_COOKIE_NAME: &str = "gantry_session";
+/// Sent by the console on requests that a page makes by itself, such as a timed refresh.
+pub const BACKGROUND_HEADER: &str = "x-gantry-background";
 
 /// Authenticated user extracted from `--no-auth`, `X-User`/`X-Apikey`,
 /// `Authorization: Bearer <apikey>`, or the `gantry_session` cookie.
@@ -140,6 +142,12 @@ pub fn extract_session_cookie(cookie_header: &str) -> Option<String> {
     None
 }
 
+/// Whether a person is likely behind this request, rather than an open page refreshing itself or
+/// reconnecting its live updates.
+fn made_by_a_person(headers: &HeaderMap) -> bool {
+    !headers.contains_key(BACKGROUND_HEADER) && !headers.contains_key(UPGRADE)
+}
+
 fn fallback_admin_user(classification: &str) -> User {
     User {
         username: "admin".to_string(),
@@ -246,7 +254,15 @@ impl FromRequestParts<AppState> for AuthUser {
         for cookie_val in parts.headers.get_all(COOKIE) {
             if let Ok(raw) = cookie_val.to_str() {
                 if let Some(token) = extract_session_cookie(raw) {
-                    if let Some(session) = state.db().get_session(&token).map_err(ApiError::from)? {
+                    let session = state
+                        .db()
+                        .get_active_session(
+                            &token,
+                            state.session_idle_secs,
+                            made_by_a_person(&parts.headers),
+                        )
+                        .map_err(ApiError::from)?;
+                    if let Some(session) = session {
                         if let Some(user) = state
                             .db()
                             .get_user(&session.username)

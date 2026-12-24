@@ -526,7 +526,8 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     )
     .with_runtime_flags(cfg.cdr_sandbox, cfg.metrics_public)
     .with_enterprise_controls(cfg.api_rate_limit_rpm, cfg.callback_secret.clone())
-    .with_defence_auth_policy(cfg.require_mfa, cfg.ism_password_policy);
+    .with_defence_auth_policy(cfg.require_mfa, cfg.ism_password_policy)
+    .with_session_idle_minutes(cfg.session_idle_minutes);
     let app = build_router(state.clone());
 
     let listener = TcpListener::bind(&cfg.bind)

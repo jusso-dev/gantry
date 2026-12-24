@@ -86,6 +86,14 @@ export interface WhoAmIResponse {
   classification_definition?: ClassificationDefinition;
   system_config?: Record<string, unknown>;
   no_auth?: boolean;
+  /** Seconds without activity before the server ends the session. 0 means no limit. */
+  session_idle_secs?: number;
+}
+
+export interface SsoProviderSummary {
+  id: string;
+  name: string;
+  kind: string;
 }
 
 export interface LoginResponse {

@@ -1288,6 +1288,51 @@ mod tests {
     }
 
     #[test]
+    fn a_session_ends_when_nobody_uses_it() {
+        let db = Datastore::in_memory().unwrap();
+        let session = |minutes_ago: i64| {
+            let session = Session {
+                token: format!("token-{minutes_ago}"),
+                username: "alice".to_string(),
+                created_at: Utc::now() - Duration::minutes(minutes_ago),
+                expires_at: Utc::now() + Duration::hours(8),
+            };
+            db.put_session(&session).unwrap();
+            session.token
+        };
+        let limit = 15 * 60;
+
+        // A page that refreshes itself can use the session, but does not keep it alive.
+        let open = session(14);
+        assert!(db
+            .get_active_session(&open, limit, false)
+            .unwrap()
+            .is_some());
+        assert!(db
+            .get_active_session(&open, 13 * 60, false)
+            .unwrap()
+            .is_none());
+        assert!(db.get_session(&open).unwrap().is_none(), "it is deleted");
+
+        // A person does.
+        let used = session(14);
+        assert!(db.get_active_session(&used, limit, true).unwrap().is_some());
+        assert!(db.get_active_session(&used, 60, false).unwrap().is_some());
+
+        // Coming back too late does not revive it.
+        let left = session(16);
+        assert!(db.get_active_session(&left, limit, true).unwrap().is_none());
+        assert!(db.get_active_session(&left, limit, true).unwrap().is_none());
+
+        // No limit.
+        let unlimited = session(600);
+        assert!(db
+            .get_active_session(&unlimited, 0, false)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
     fn hashed_sessions_indexed_api_keys_debounced_last_used_audit_log_and_siem_sinks() {
         let db = Datastore::in_memory().unwrap();
 

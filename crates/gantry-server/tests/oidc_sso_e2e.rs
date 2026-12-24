@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Form, State as AxumState};
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -100,7 +100,7 @@ async fn start_mock_idp() -> (String, MockIdpState) {
             get(|AxumState(s): AxumState<MockIdpState>| async move {
                 Json(json!({
                     "issuer": s.issuer,
-                    "authorization_endpoint": format!("{}/authorize", s.issuer),
+                    "authorization_endpoint": format!("{}/oauth2/v2.0/authorize", s.issuer),
                     "token_endpoint": format!("{}/token", s.issuer),
                     "jwks_uri": format!("{}/jwks", s.issuer),
                 }))
@@ -237,6 +237,10 @@ async fn start_auth_flow(app: &Router, provider_id: &str) -> (String, String, St
         .as_str()
         .unwrap()
         .to_string();
+    assert!(
+        auth_url.contains("/oauth2/v2.0/authorize?"),
+        "the address comes from the provider, not from its issuer URL: {auth_url}"
+    );
     let state = v["api_response"]["state"].as_str().unwrap().to_string();
     let nonce = extract_query_param(&auth_url, "nonce").expect("nonce param");
     let challenge = extract_query_param(&auth_url, "code_challenge").expect("code_challenge");
@@ -724,4 +728,158 @@ async fn oidc_entra_id_and_okta_full_pkce_flow_and_failure_modes() {
     assert_eq!(okta_cb.status(), StatusCode::FOUND);
     assert_eq!(okta_cb.headers().get(header::LOCATION).unwrap(), "/");
     assert!(extract_set_cookie(&okta_cb, "gantry_session").is_some());
+}
+
+async fn send(app: &Router, request: Request<axum::body::Body>) -> (StatusCode, HeaderMap, Value) {
+    let resp = app.clone().oneshot(request).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    (
+        status,
+        headers,
+        serde_json::from_slice(&body).unwrap_or(Value::Null),
+    )
+}
+
+fn put_json(uri: &str, cookie: &str, body: &Value) -> Request<axum::body::Body> {
+    Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn get_as_browser(uri: &str, cookie: &str) -> Request<axum::body::Body> {
+    Request::builder()
+        .uri(uri)
+        .header(header::COOKIE, cookie)
+        .header(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+/// The identity provider sends a browser to the callback, so a person sees whatever it returns.
+#[tokio::test]
+async fn a_failed_sign_in_returns_the_browser_to_the_sign_in_page() {
+    let (issuer, idp) = start_mock_idp().await;
+    let (_dir, app, admin) = setup_gantry_app().await;
+    let provider = json!({
+        "id": "agency", "name": "Agency", "issuer_url": issuer, "client_id": "gantry", "enabled": true,
+        "redirect_uri": "http://127.0.0.1:8080/api/v4/auth/oidc/callback",
+    });
+    let (status, _, _) = send(
+        &app,
+        put_json("/api/v4/auth/sso/providers/agency", &admin, &provider),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, headers, _) = send(
+        &app,
+        get_as_browser("/api/v4/auth/oidc/callback?error=access_denied", ""),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers[header::LOCATION], "/?sso_error=failed");
+
+    // The provider accepted this person, but they have no Gantry account and cannot create one.
+    let (state, nonce, binding, _) = start_auth_flow(&app, "agency").await;
+    *idp.next_claims.lock().unwrap() = json!({
+        "iss": issuer, "sub": "stranger", "aud": "gantry", "nonce": nonce,
+        "exp": Utc::now().timestamp() + 600, "preferred_username": "stranger@agency.gov.au",
+    });
+    let (status, headers, _) = send(
+        &app,
+        get_as_browser(
+            &format!("/api/v4/auth/oidc/callback?code=c&state={state}"),
+            &format!("gantry_oidc_binding={binding}"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers[header::LOCATION], "/?sso_error=no_account");
+    assert!(!headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|c| c.to_str().unwrap().starts_with("gantry_session=")));
+}
+
+#[tokio::test]
+async fn saml_and_directory_sync_cannot_be_turned_on() {
+    let (issuer, _idp) = start_mock_idp().await;
+    let (_dir, app, admin) = setup_gantry_app().await;
+
+    let saml = json!({ "id": "old", "name": "Old", "kind": "saml", "issuer_url": issuer, "client_id": "x", "enabled": true });
+    let (status, _, body) = send(
+        &app,
+        put_json("/api/v4/auth/sso/providers/old", &admin, &saml),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["api_error_message"]
+        .as_str()
+        .unwrap()
+        .contains("OpenID Connect"));
+
+    let mut directory = json!({ "enabled": true, "protocol": "ldaps", "host": "dc.agency.gov.au" });
+    let (status, _, _) = send(&app, put_json("/api/v4/auth/directory", &admin, &directory)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    directory["enabled"] = json!(false);
+    let (status, _, _) = send(&app, put_json("/api/v4/auth/directory", &admin, &directory)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_open_page_does_not_keep_a_session_alive() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(
+        dir.path(),
+        ClassificationEngine::new(au_pspf_ism_config()).unwrap(),
+    )
+    .unwrap();
+    let engine = GantryEngine::new(storage, EngineConfig::default());
+    engine.bootstrap().unwrap();
+    engine
+        .db()
+        .seed_default_admin("AdminPass!2026", "TOP SECRET")
+        .unwrap();
+    let app = build_router(AppState::new(engine.clone(), false, None, 500));
+    let whoami = |token: &str, header_name: Option<&'static str>| {
+        let mut request = Request::builder()
+            .uri("/api/v4/user/whoami")
+            .header(header::COOKIE, format!("gantry_session={token}"));
+        if let Some(name) = header_name {
+            request = request.header(name, "1");
+        }
+        request.body(axum::body::Body::empty()).unwrap()
+    };
+    let session_left_for = |minutes: i64| {
+        let session = gantry_store::Session {
+            token: format!("token-{minutes}-{}", rand::random::<u64>()),
+            username: "admin".to_string(),
+            created_at: Utc::now() - chrono::Duration::minutes(minutes),
+            expires_at: Utc::now() + chrono::Duration::hours(8),
+        };
+        engine.db().put_session(&session).unwrap();
+        session.token
+    };
+
+    let (status, _, body) = send(&app, whoami(&session_left_for(14), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["api_response"]["session_idle_secs"], 900);
+    let (status, _, _) = send(&app, whoami(&session_left_for(16), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Neither a timed refresh nor a live-update connection counts as somebody being there.
+    for name in ["x-gantry-background", "upgrade"] {
+        let token = session_left_for(14);
+        let (status, _, _) = send(&app, whoami(&token, Some(name))).await;
+        assert_eq!(status, StatusCode::OK);
+        let session = engine.db().get_active_session(&token, 13 * 60, false);
+        assert!(session.unwrap().is_none(), "{name} restarted the clock");
+    }
 }
