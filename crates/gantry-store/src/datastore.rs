@@ -1222,6 +1222,7 @@ impl Datastore {
         migrate_access_lvl_columns(&mut conn)?;
         migrate_oidc_states_columns(&mut conn)?;
         migrate_sessions_last_active(&mut conn)?;
+        migrate_quarantine_cleaned_up(&conn)?;
         migrate_audit_log_hash_chain(&mut conn)?;
         // Invalidate any legacy unhashed session tokens that are not 64-char SHA-256 hex digests.
         conn.execute("DELETE FROM sessions WHERE length(token) != 64", [])?;
@@ -5069,6 +5070,30 @@ impl Datastore {
         Ok(changed == 1)
     }
 
+    /// Expired and rejected items whose files and share links have not been removed yet, longest ago
+    /// first.
+    pub fn quarantine_items_to_clean_up(
+        &self,
+        limit: usize,
+    ) -> StoreResult<Vec<TransferQuarantineItem>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT data FROM transfer_quarantine
+             WHERE status IN ('expired', 'rejected') AND cleaned_up = 0
+             ORDER BY updated_at LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+        rows.map(|data| Ok(serde_json::from_str(&data?)?)).collect()
+    }
+
+    pub fn mark_quarantine_item_cleaned_up(&self, id: &str) -> StoreResult<()> {
+        self.conn()?.execute(
+            "UPDATE transfer_quarantine SET cleaned_up = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     pub fn expire_quarantine_items(&self) -> StoreResult<u64> {
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -8079,14 +8104,25 @@ fn migrate_oidc_states_columns(conn: &mut rusqlite::Connection) -> StoreResult<(
     Ok(())
 }
 
+fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> StoreResult<bool> {
+    let mut stmt = conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
+    Ok(stmt.exists(params![table, column])?)
+}
+
+/// Everything already expired or rejected is gone through once more, because items used to be
+/// missed.
+fn migrate_quarantine_cleaned_up(conn: &rusqlite::Connection) -> StoreResult<()> {
+    if !has_column(conn, "transfer_quarantine", "cleaned_up")? {
+        conn.execute(
+            "ALTER TABLE transfer_quarantine ADD COLUMN cleaned_up INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn migrate_sessions_last_active(conn: &mut rusqlite::Connection) -> StoreResult<()> {
-    let present = conn
-        .prepare("PRAGMA table_info(sessions)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .any(|col| col == "last_active_at");
-    if !present {
+    if !has_column(conn, "sessions", "last_active_at")? {
         conn.execute("ALTER TABLE sessions ADD COLUMN last_active_at TEXT", [])?;
         // Count from the upgrade, so that people who are signed in are not all signed out by it.
         conn.execute(
@@ -8848,7 +8884,8 @@ CREATE TABLE IF NOT EXISTS transfer_quarantine (
     expires_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    data TEXT NOT NULL
+    data TEXT NOT NULL,
+    cleaned_up INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_quarantine_status ON transfer_quarantine(status);
 CREATE INDEX IF NOT EXISTS idx_quarantine_created ON transfer_quarantine(created_at DESC);
