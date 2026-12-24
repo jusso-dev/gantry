@@ -6849,7 +6849,7 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `entry_hash` | string | |
 
 #### `GET /api/v4/system/audit`
-**Auth:** `AdminUser`. The `auditor` role (`caller_can_audit`, `routes/transfers.rs:851`) is **not** accepted.
+**Auth:** `AuditReader`: an administrator, or a user with the `auditor` role and the highest clearance, because entries can name files of any classification.
 **Purpose:** Page through the audit log, newest first.
 **Query parameters:**
 
@@ -6860,10 +6860,10 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `action` | string | No | none | Exact match. A trailing `*` gives a prefix match (SQL `LIKE 'prefix%'`). Blank is ignored. |
 
 **Response:** `{ items: AuditLogEntry[], total, limit, offset }`. `total` is the count matching the filter.
-**Errors:** Standard `AdminUser` errors. Axum 400 (plain text) for a non-numeric `limit` or `offset`.
+**Errors:** 401, or 403 `Administrator or auditor role required` or `The audit log can name files of any classification, so reading it needs {marking} clearance`. Axum 400 (plain text) for a non-numeric `limit` or `offset`.
 
 #### `GET /api/v4/system/audit/verify`
-**Auth:** `AdminUser`.
+**Auth:** `AuditReader`: an administrator, or a user with the `auditor` role and the highest clearance, because entries can name files of any classification.
 **Purpose:** Walk the whole hash chain and report integrity.
 **Response:**
 
@@ -6878,10 +6878,10 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `public_key_pem` | string | Server Ed25519 SPKI public key |
 | `key_id` | string | 16-hex-character key identifier |
 
-**Errors:** Standard `AdminUser` errors. 500 `Internal server error`.
+**Errors:** 401, or 403 `Administrator or auditor role required` or `The audit log can name files of any classification, so reading it needs {marking} clearance`. 500 `Internal server error`.
 
 #### `GET /api/v4/system/audit/export`
-**Auth:** `AdminUser`. The `auditor` role is not accepted.
+**Auth:** `AuditReader`: an administrator, or a user with the `auditor` role and the highest clearance, because entries can name files of any classification.
 **Purpose:** Export audit entries in ascending `id` order as JSON or CSV text, with chain verification status and an optional Ed25519 signature.
 **Query parameters:**
 
@@ -6893,6 +6893,7 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `from` | string | No | none | RFC 3339. Inclusive lower bound on `ts`. Blank is ignored. |
 | `to` | string | No | none | RFC 3339. Inclusive upper bound on `ts`. Blank is ignored. |
 | `limit` | u64 | No | `10000` | Clamped to 1–50 000 |
+| `after_id` | i64 | No | `0` | Only entries with a higher `id`. Use `next_after_id` from an export that was cut short. |
 
 **Response:** The export is returned **inside the envelope**. There is no file download and no `Content-Disposition` header. `api_response` contains:
 
@@ -6902,11 +6903,13 @@ Audit entries are append-only and SHA-256 hash-chained. Each `entry_hash` is com
 | `content_type` | string | `application/json` or `text/csv` (describes `payload` only) |
 | `chain_verification` | object | `{ valid, total_entries, verified_entries, head_hash, first_broken_id, error }` for the whole chain |
 | `count` | integer | Entries exported |
+| `truncated` | bool | `true` if more entries match than `limit` allowed. The oldest come first, so the newest are missing. |
+| `next_after_id` | integer or null | When `truncated`, the `after_id` that continues the export |
 | `payload` | string | See below |
 | `signature` | object or null | When `sign=true`: `{ algorithm: "Ed25519", key_id, public_key_pem, signature_b64 }`. The signature covers the exact UTF-8 bytes of `payload`. |
 
 The `payload` string takes one of two forms:
-- **JSON:** `{"exported_at": <RFC 3339>, "chain_valid": bool, "head_hash": "…", "total_exported": n, "entries": [AuditLogEntry…]}`
+- **JSON:** `{"exported_at": <RFC 3339>, "chain_valid": bool, "head_hash": "…", "total_exported": n, "truncated": bool, "next_after_id": id or null, "entries": [AuditLogEntry…]}`
 - **CSV:** header `id,ts,actor,action,target,outcome,prev_hash,entry_hash,detail_json`, then one row per entry.
   - `ts` and `detail_json` use the raw stored strings.
   - Fields beginning with `=`, `+`, `-`, `@`, tab or CR get a leading `'` to neutralise spreadsheet formula injection.

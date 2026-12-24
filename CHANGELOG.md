@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`GANTRY_TRUSTED_PROXIES`, for running behind a load balancer or reverse proxy.** Without it, everybody behind the proxy shares one limit on sign-in attempts, so one person guessing passwords could lock out the rest.
 - Sign-ins are recorded in the audit log with the address they came from.
+- **Auditors can read, verify, and export the audit log.** They need the highest clearance as well as the `auditor` role, because entries can name files of any classification. Before, only administrators could.
 
 ### Security
 - **A file that was rejected in review could be shared externally** if more than 500 newer transfers existed, because only those were checked. A file whose approval was older than that could not be shared, although it should have been. The check now looks up every transfer of the file.
@@ -22,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - No more than four files have their pictures read at once, so that a burst of large scans cannot exhaust the server's memory.
 
 ### Fixed
+- **An audit log export left out the newest entries without saying so** once there were more than its limit (10,000 unless asked for more). It now says that it was cut short, in the signed part too when it is JSON, and how to get the rest.
 - **Connectors stopped for good after 32 files that could not be taken,** such as empty marker files in a watched folder, or objects that are too large or not readable on a server. They now wait behind the others.
 - A connector whose sweep crashed did not run again until a restart.
 - People could not see their own transfers, and reviewers missed older ones still waiting, if there were 100 newer ones. The console now shows everything waiting, and can load older transfers.

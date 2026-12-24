@@ -196,7 +196,7 @@ Gantry enforces role-based access control and **Separation of Duties** across cr
 | :--- | :--- | :--- |
 | `is_admin: true` *(the `administration` role is a label only)* | Platform administrator | Full configuration, user management, SIEM sinks, threat feed imports, connectors, urgent overrides |
 | `approver` | Cross-domain release officer | View quarantine queue and `approve` / `remediate` / `reject` quarantined transfers |
-| `auditor` | Compliance & security auditor | Inspect compliance/quarantine records and audit trails without release authority |
+| `auditor` | Compliance & security auditor | Inspect compliance/quarantine records without release authority. With the highest clearance, also read, verify, and export the audit log |
 | `submitter` | Transfer / file submitter | Label only; no handler checks it. Any signed-in user can submit files and initiate cross-domain transfers |
 | `user` | Standard analyst | Triage submissions, alerts, Clean File CDR, and own items within clearance |
 

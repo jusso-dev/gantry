@@ -6683,59 +6683,48 @@ impl Datastore {
         })
     }
 
-    /// Export audit log entries in ascending chronological (`id ASC`) order with optional
-    /// RFC 3339 date range (`from_ts`..=`to_ts`) and exact or prefix `action` filter.
+    /// Audit log entries after `after_id`, oldest first, and whether there are more than `limit`.
     pub fn export_audit_logs_ordered(
         &self,
+        after_id: i64,
         from_ts: Option<&str>,
         to_ts: Option<&str>,
         action_filter: Option<&str>,
         limit: u64,
-    ) -> StoreResult<Vec<AuditLogEntry>> {
+    ) -> StoreResult<(Vec<AuditLogEntry>, bool)> {
         let conn = self.conn()?;
-        let limit_i64 = limit.clamp(1, 50_000) as i64;
+        let limit = limit.clamp(1, 50_000) as usize;
         let mut stmt = conn.prepare(
             "SELECT id, ts, actor, action, target, outcome, detail_json, prev_hash, entry_hash
              FROM audit_log
+             WHERE id > ?1
              ORDER BY id ASC",
         )?;
-        let mapped = stmt.query_map([], row_to_audit_entry)?;
-        let from_dt = from_ts
-            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-            .map(|dt| dt.with_timezone(&Utc));
-        let to_dt = to_ts
-            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-            .map(|dt| dt.with_timezone(&Utc));
-        let filter = action_filter.map(str::trim).filter(|s| !s.is_empty());
+        let parse = |ts: Option<&str>| {
+            ts.and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+        };
+        let (from, to) = (parse(from_ts), parse(to_ts));
+        let action = action_filter.map(str::trim).filter(|s| !s.is_empty());
 
         let mut out = Vec::new();
-        for r in mapped {
-            let entry = r?;
-            if let Some(f) = from_dt {
-                if entry.ts < f {
-                    continue;
-                }
+        for entry in stmt.query_map(params![after_id], row_to_audit_entry)? {
+            let entry = entry?;
+            let in_range =
+                from.is_none_or(|from| entry.ts >= from) && to.is_none_or(|to| entry.ts <= to);
+            let is_wanted = action.is_none_or(|action| match action.strip_suffix('*') {
+                Some(prefix) => entry.action.starts_with(prefix),
+                None => entry.action == action,
+            });
+            if !(in_range && is_wanted) {
+                continue;
             }
-            if let Some(t) = to_dt {
-                if entry.ts > t {
-                    continue;
-                }
-            }
-            if let Some(act) = filter {
-                if let Some(prefix) = act.strip_suffix('*') {
-                    if !entry.action.starts_with(prefix) {
-                        continue;
-                    }
-                } else if entry.action != act {
-                    continue;
-                }
+            if out.len() == limit {
+                return Ok((out, true));
             }
             out.push(entry);
-            if out.len() as i64 >= limit_i64 {
-                break;
-            }
         }
-        Ok(out)
+        Ok((out, false))
     }
 
     /// List security audit log entries ordered newest-first, with optional exact or prefix `action` filter.

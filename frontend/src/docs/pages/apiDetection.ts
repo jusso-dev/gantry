@@ -243,7 +243,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Role `auditor`',
-                'May see all quarantine items and all shares. Not accepted by the `/api/v4/system/audit*` endpoints, which are admin-only.',
+                'May see all quarantine items and all shares. With the highest clearance, may also read, verify and export the audit log.',
               ],
             },
           ],
@@ -1106,7 +1106,7 @@ curl -sS -H "Authorization: Bearer $GANTRY_APIKEY" "$GANTRY/api/v4/alert?rows=10
                 'GET',
                 '`/api/v4/system/audit`, `/system/audit/verify`, `/system/audit/export`',
                 'Page through the audit log, verify the hash chain, or export as JSON or CSV with an optional Ed25519 signature.',
-                'Admin',
+                'Admin, or auditor with the highest clearance',
               ],
             },
             {

@@ -125,6 +125,8 @@ function formatAuditOutcome(outcome: string): string {
 export function StatusPage() {
   const { user } = useAuth();
   const isAdmin = Boolean(user?.is_admin);
+  const canReadAudit =
+    isAdmin || (user?.roles ?? []).some((role) => role.toLowerCase() === 'auditor');
   const toast = useToast();
   const [status, setStatus] = useState<SystemStatusResponse | null>(null);
   const [icap, setIcap] = useState<IcapStatus | null>(null);
@@ -246,7 +248,7 @@ export function StatusPage() {
 
   const loadAudit = useCallback(
     async (actionOverride?: string) => {
-      if (!isAdmin) return;
+      if (!canReadAudit) return;
       setAuditLoading(true);
       setAuditError(null);
       const filterVal = (actionOverride ?? auditActionFilter).trim();
@@ -263,7 +265,7 @@ export function StatusPage() {
         setAuditLoading(false);
       }
     },
-    [isAdmin, auditActionFilter]
+    [canReadAudit, auditActionFilter]
   );
 
   const refreshAll = useCallback(async () => {
@@ -273,9 +275,9 @@ export function StatusPage() {
       loadIcap(),
       loadMde(),
       loadAvHealth(),
-      isAdmin ? loadAudit() : Promise.resolve(),
+      canReadAudit ? loadAudit() : Promise.resolve(),
     ]);
-  }, [load, loadSinks, loadIcap, loadMde, loadAvHealth, isAdmin, loadAudit]);
+  }, [load, loadSinks, loadIcap, loadMde, loadAvHealth, canReadAudit, loadAudit]);
 
   useEffect(() => {
     void refreshAll();
@@ -1393,8 +1395,8 @@ export function StatusPage() {
         </div>
       </section>
 
-      {/* Security Audit Log (Admin-only) */}
-      {isAdmin && (
+      {/* Security audit log (administrators and auditors) */}
+      {canReadAudit && (
         <section className="g-surface overflow-hidden">
           <div className="g-panel-header flex-wrap">
             <div className="flex items-center gap-2">

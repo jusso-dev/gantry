@@ -5,13 +5,14 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::http::header::CONTENT_TYPE;
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use gantry_core::{
     CoreError, MdeIndicatorAction, SinkConfig, SinkKind, SinkStatus, SyslogProtocol,
 };
-use gantry_models::{ServiceStage, API_SERVER_VERSION};
+use gantry_models::{ServiceStage, User, API_SERVER_VERSION};
 use gantry_services::{check_mde_local_health, mde_cloud_status};
 use gantry_store::BlobStore;
 use serde::Deserialize;
@@ -21,6 +22,7 @@ use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
 use crate::icap::IcapStatus;
 use crate::response::{ok, ApiJson};
+use crate::routes::transfers::caller_can_audit;
 use crate::state::AppState;
 
 const STORAGE_BYTES_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -366,10 +368,39 @@ pub struct AuditLogQuery {
     pub action: Option<String>,
 }
 
-/// `GET /api/v4/system/audit` (Admin only — immutable security audit log)
+/// Somebody who may read the audit log: an administrator, or an auditor with the highest clearance.
+/// The log can name files of any classification, and what an auditor sees is not filtered.
+pub struct AuditReader(pub User);
+
+impl FromRequestParts<AppState> for AuditReader {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let caller = CallerAuth::from_request_parts(parts, state).await?;
+        if !caller.is_effective_admin() {
+            if !caller_can_audit(&caller) {
+                return Err(ApiError::Forbidden(
+                    "Administrator or auditor role required".to_string(),
+                ));
+            }
+            let highest = state.markings().restricted();
+            if state.ensure_accessible(&caller.user, highest).is_err() {
+                return Err(ApiError::Forbidden(format!(
+                    "The audit log can name files of any classification, so reading it needs {highest} clearance"
+                )));
+            }
+        }
+        Ok(Self(caller.user))
+    }
+}
+
+/// `GET /api/v4/system/audit` (administrators and auditors — immutable security audit log)
 pub async fn list_audit_logs(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AuditReader(_reader): AuditReader,
     Query(query): Query<AuditLogQuery>,
 ) -> ApiResult<ApiJson<Value>> {
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
@@ -386,10 +417,10 @@ pub async fn list_audit_logs(
 }
 
 /// `GET /api/v4/system/audit/verify` — Walk the entire SHA-256 `audit_log` hash chain and report
-/// integrity status and the first broken entry (if any) (Admin only).
+/// integrity status and the first broken entry (if any) (administrators and auditors).
 pub async fn verify_audit_logs(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AuditReader(_reader): AuditReader,
 ) -> ApiResult<ApiJson<Value>> {
     let db = state.db().clone();
     let report = tokio::task::spawn_blocking(move || db.verify_audit_chain())
@@ -421,6 +452,9 @@ pub struct AuditExportQuery {
     pub to: Option<String>,
     #[serde(default)]
     pub limit: Option<u64>,
+    /// Continue after this entry, from `next_after_id` of an export that was cut short.
+    #[serde(default)]
+    pub after_id: Option<i64>,
 }
 
 /// Neutralise spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`) and quote CSV fields.
@@ -437,10 +471,10 @@ fn csv_escape_field(s: &str) -> String {
 }
 
 /// `GET /api/v4/system/audit/export` — Export ordered tamper-evident audit log records (`json` or `csv`)
-/// with chain verification status and optional Ed25519 digital signature (`sign=true`) (Admin only).
+/// with chain verification status and optional Ed25519 digital signature (`sign=true`) (administrators and auditors).
 pub async fn export_audit_logs(
     State(state): State<AppState>,
-    AdminUser(admin): AdminUser,
+    AuditReader(reader): AuditReader,
     Query(query): Query<AuditExportQuery>,
 ) -> ApiResult<ApiJson<Value>> {
     let format = query
@@ -475,18 +509,22 @@ pub async fn export_audit_logs(
     let action_opt = query.action.clone();
     let db = state.db().clone();
 
-    let (verification, entries) = tokio::task::spawn_blocking(move || {
+    let after_id = query.after_id.unwrap_or(0);
+    let (verification, (entries, truncated)) = tokio::task::spawn_blocking(move || {
         let verification = db.verify_audit_chain()?;
-        let entries = db.export_audit_logs_ordered(
+        let exported = db.export_audit_logs_ordered(
+            after_id,
             from_opt.as_deref(),
             to_opt.as_deref(),
             action_opt.as_deref(),
             limit,
         )?;
-        Ok::<_, gantry_store::StoreError>((verification, entries))
+        Ok::<_, gantry_store::StoreError>((verification, exported))
     })
     .await
     .map_err(|e| ApiError::Internal(format!("Audit export task failed: {e}")))??;
+
+    let next_after_id = entries.last().filter(|_| truncated).map(|e| e.id);
 
     let (content_type, payload_text) = if format == "csv" {
         let mut csv =
@@ -522,6 +560,8 @@ pub async fn export_audit_logs(
             "chain_valid": verification.valid,
             "head_hash": verification.head_hash,
             "total_exported": entries.len(),
+            "truncated": truncated,
+            "next_after_id": next_after_id,
             "entries": entries,
         });
         (
@@ -544,12 +584,13 @@ pub async fn export_audit_logs(
     };
 
     let _ = state.db().append_audit_log(
-        &admin.username,
+        &reader.username,
         "system.audit.export",
         &format,
         "success",
         json!({
             "count": entries.len(),
+            "truncated": truncated,
             "signed": sign,
             "chain_valid": verification.valid,
         }),
@@ -560,6 +601,8 @@ pub async fn export_audit_logs(
         "content_type": content_type,
         "chain_verification": verification,
         "count": entries.len(),
+        "truncated": truncated,
+        "next_after_id": next_after_id,
         "payload": payload_text,
         "signature": signature_obj,
     }))
