@@ -2,13 +2,12 @@
 
 use axum::extract::{Request, State};
 use serde::Deserialize;
-use serde_json::json;
 
-use crate::auth::AuthUser;
-use crate::error::ApiResult;
+use crate::auth::CallerAuth;
+use crate::error::{ApiError, ApiResult};
 use crate::request::{check_size, OtherBody, Upload};
 use crate::response::{ok, ApiJson};
-use crate::safe_text::{stored_file, text_of, Source, TextOfFile, Wanted};
+use crate::safe_text::{note_reading, stored_file, text_of, Source, TextOfFile, Wanted};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -29,17 +28,28 @@ struct TextSettings {
 /// `POST /api/v4/text` — What a person sees of a file, without sensitive data, for an assistant.
 pub async fn read_text(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
     req: Request,
 ) -> ApiResult<ApiJson<TextOfFile>> {
     let mut sent = Upload::<TextSettings>::read(req, &state, OtherBody::JsonOrFile).await?;
     let source = match sent.settings.sha256.take() {
         Some(sha256) if sent.files.is_empty() => {
-            stored_file(&state, &user.classification, &sha256, sent.name.take()).await?
+            // Sending a file takes `W`. To get one that is here is another matter.
+            if !caller.allows_acl("R") {
+                let why = "API key lacks required 'R' ACL to read a stored file";
+                return Err(ApiError::Forbidden(why.to_string()));
+            }
+            stored_file(
+                &state,
+                &caller.user.classification,
+                &sha256,
+                sent.name.take(),
+            )
+            .await?
         }
         Some(_) => {
             let why = "Send either a file or the `sha256` of one that Gantry has, not both.";
-            return Err(crate::error::ApiError::BadRequest(why.to_string()));
+            return Err(ApiError::BadRequest(why.to_string()));
         }
         None => {
             let (settings, file) = sent.one_file()?;
@@ -62,14 +72,9 @@ pub async fn read_text(
         highest: settings.highest,
         offset: settings.offset,
         limit: settings.limit,
+        must_black_out: false,
     };
     let text = text_of(&state, source, wanted).await?;
-    let blacked_out: usize = text.redacted.iter().map(|r| r.count).sum();
-    let detail =
-        json!({ "marking": text.marking, "orders": text.orders.len(), "redacted": blacked_out });
-    let _ =
-        state
-            .db()
-            .append_audit_log(&user.username, "text.read", &text.sha256, "success", detail);
+    note_reading(&state, &caller.user.username, "text.read", &text)?;
     ok(text)
 }

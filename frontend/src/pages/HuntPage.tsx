@@ -71,6 +71,11 @@ export function HuntPage() {
     return { rule: rule ?? '', signature, days: kept.days ?? 30 };
   });
   useEffect(() => keepHuntDraft(username, draft), [username, draft]);
+  // Else a reload would bring back the rules as they were handed over, in place of what was typed since.
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (handedOver) navigate({ search: window.location.search }, { replace: true, state: null });
+  }, [handedOver, navigate]);
 
   const [startError, setStartError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);

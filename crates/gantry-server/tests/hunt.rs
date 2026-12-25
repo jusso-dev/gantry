@@ -385,3 +385,51 @@ fn sha256(content: &str) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(content))
 }
+
+/// Of a large archive, only some files are kept as files of their own.
+#[tokio::test]
+async fn files_in_a_submitted_archive_that_were_not_taken_out_are_searched() {
+    use std::io::Write;
+    let server = Server::new();
+    let (ada, bob) = (server.person("ada", true), server.person("bob", false));
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for number in 0..60 {
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(format!("{number}.txt"), options).unwrap();
+        let text = if number == 57 {
+            "see updates.cobalt.example"
+        } else {
+            "nothing"
+        };
+        zip.write_all(format!("{text} {number}").repeat(9).as_bytes())
+            .unwrap();
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let content = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+    let body = json!({
+        "content_base64": content, "filename": "all.zip", "params": { "classification": "TLP:CLEAR" },
+    });
+    let (status, reply) = server.call(&ada, "post", "/api/v4/submit", &body).await;
+    assert_eq!(status, 200, "{reply}");
+    let (id, found) = hunt(&server, &bob, json!({ "rule": RULE })).await;
+    let archive = found["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "all.zip");
+    let is_found = archive.is_some_and(|archive| archive["rules"][0]["inside"] == "57.txt");
+    assert!(is_found || names(&found).contains(&"57.txt"), "{found}");
+
+    // Somebody submits the same file with a higher marking. What the hunt found is not shown any more.
+    for item in found["items"].as_array().unwrap() {
+        let sha256 = item["sha256"].as_str().unwrap();
+        let mut file = server.engine.db().get_file(sha256).unwrap().unwrap();
+        file.classification = "TLP:RED".to_string();
+        server.engine.db().put_file(&file).unwrap();
+    }
+    let (_, now) = call(&server, &bob, "get", &format!("/{id}"), &Value::Null).await;
+    assert_eq!(
+        (names(&now), now["withheld"].as_u64()),
+        (vec![], found["found"].as_u64())
+    );
+}

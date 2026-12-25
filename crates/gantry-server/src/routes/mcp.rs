@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auth::CallerAuth;
-use crate::safe_text::{stored_file, text_of, Wanted};
+use crate::safe_text::{note_reading, stored_file, text_of, Wanted};
 use crate::state::{AppState, SecondFactorFor};
 
 /// The protocol version to speak with new clients, and the one for all others.
@@ -1013,29 +1013,22 @@ async fn dispatch_tool(
             let text = |name: &str| args.get(name).and_then(Value::as_str).map(str::to_string);
             let number = |name: &str| args.get(name).and_then(Value::as_u64).map(|n| n as usize);
             let sha256 = text("sha256").ok_or("Missing required argument 'sha256'")?;
-            // It is for people to turn that off.
-            if text("policy").is_some_and(|policy| policy.trim().eq_ignore_ascii_case("none")) {
-                return Err("Sensitive data is always blacked out here".to_string());
-            }
+
             let wanted = Wanted {
                 policy: text("policy"),
                 highest: text("highest"),
                 offset: number("offset").unwrap_or(0),
                 limit: Some(number("limit").unwrap_or(20_000).clamp(1, 100_000)),
+                // It is for people to turn that off.
+                must_black_out: true,
             };
             let source = stored_file(state, &user.classification, &sha256, None).await;
             let source = source.map_err(|e| e.to_string())?;
             let read = text_of(state, source, wanted)
                 .await
                 .map_err(|e| e.to_string())?;
-            let detail = json!({ "marking": read.marking, "orders": read.orders.len() });
-            let _ = state.db().append_audit_log(
-                &user.username,
-                "mcp.read_file_text",
-                &read.sha256,
-                "success",
-                detail,
-            );
+            note_reading(state, &user.username, "mcp.read_file_text", &read)
+                .map_err(|e| e.to_string())?;
             serde_json::to_value(read).map_err(|e| e.to_string())
         }
         "scan_dlp" => {

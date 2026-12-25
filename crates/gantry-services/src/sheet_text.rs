@@ -14,6 +14,8 @@ use crate::xml_text::decode_xml_part;
 
 /// Cells that are read at most, from all sheets.
 const MOST_CELLS: usize = 1_000_000;
+/// Bytes of text in all cells. Many cells can have the same long one.
+const MOST_TEXT: usize = 32 * 1024 * 1024;
 /// Columns that a sheet can have.
 const COLUMNS: usize = 16_384;
 
@@ -68,6 +70,8 @@ enum Form {
     Plain,
     Date,
     Time,
+    /// Hours that go on after 24.
+    Hours,
     Percent,
 }
 
@@ -75,19 +79,27 @@ pub(crate) type Zip<'a> = ZipArchive<Cursor<&'a [u8]>>;
 
 /// `None` if this is no workbook.
 pub(crate) fn read_workbook(zip: &mut Zip, mut left: u64) -> Option<Workbook> {
+    let has_missed = std::cell::Cell::new(false);
     let mut part = |name: &str| {
         let entry = zip.by_name(name).ok()?;
+        has_missed.set(true);
         if entry.size() > left {
             return None;
         }
         let mut content = Vec::new();
         entry.take(left).read_to_end(&mut content).ok()?;
         left -= content.len() as u64;
-        decode_xml_part(&content).ok()
+        let xml = decode_xml_part(&content).ok()?;
+        has_missed.set(false);
+        Some(xml)
     };
     let workbook = part("xl/workbook.xml")?;
     let relations = relations(&part("xl/_rels/workbook.xml.rels")?);
     let strings = part("xl/sharedStrings.xml").map_or_else(Vec::new, |xml| strings(&xml));
+    let mut out = Workbook {
+        is_cut: has_missed.get(),
+        ..Workbook::default()
+    };
     let (styles, has_white_conditions) =
         part("xl/styles.xml").map_or_else(Default::default, |xml| styles(&xml));
     let mut is_from_1904 = false;
@@ -95,8 +107,8 @@ pub(crate) fn read_workbook(zip: &mut Zip, mut left: u64) -> Option<Workbook> {
         let start = (e.local_name().as_ref() == "workbookPr").then(|| value_of(e, "date1904"));
         is_from_1904 |= matches!(start.flatten().as_deref(), Some("1" | "true"));
     });
-    let mut out = Workbook::default();
     let mut cells = 0;
+    let mut text_left = MOST_TEXT;
     each_element(&workbook, |e| {
         if e.local_name().as_ref() != "sheet" {
             return;
@@ -124,6 +136,7 @@ pub(crate) fn read_workbook(zip: &mut Zip, mut left: u64) -> Option<Workbook> {
                     styles: &styles,
                     seen: &mut out.seen,
                     cells: &mut cells,
+                    text_left: &mut text_left,
                 };
                 out.is_cut |= !reading.read(&xml, &mut sheet);
             }
@@ -215,7 +228,8 @@ fn styles(xml: &str) -> (Vec<Style>, bool) {
                 let form = match (format, id.parse()) {
                     (Some(code), _) => form_of(code),
                     (None, Ok(14..=17 | 22 | 27..=36 | 50..=58)) => Form::Date,
-                    (None, Ok(18..=21 | 45..=47)) => Form::Time,
+                    (None, Ok(46)) => Form::Hours,
+                    (None, Ok(18..=21 | 45 | 47)) => Form::Time,
                     (None, Ok(9 | 10)) => Form::Percent,
                     _ => Form::Plain,
                 };
@@ -259,6 +273,7 @@ fn form_of(code: &str) -> Form {
     match () {
         () if signs.contains("general") => Form::Plain,
         () if signs.contains(['d', 'y']) => Form::Date,
+        () if code.to_ascii_lowercase().contains("[h") => Form::Hours,
         () if signs.contains(['h', 's']) => Form::Time,
         () if signs.contains('%') => Form::Percent,
         () => Form::Plain,
@@ -287,6 +302,7 @@ fn strings(xml: &str) -> Vec<Vec<Passage>> {
     let mut all: Vec<Vec<Passage>> = Vec::new();
     let mut look = Look::default();
     let mut in_text = false;
+    let mut in_sounds = false;
     let mut reader = Reader::from_str(xml);
     loop {
         match reader.read_event() {
@@ -294,7 +310,8 @@ fn strings(xml: &str) -> Vec<Vec<Passage>> {
                 "si" => all.push(Vec::new()),
                 "r" => look = Look::default(),
                 // How to say it is not shown in the cell.
-                "rPh" => in_text = false,
+                "rPh" => in_sounds = true,
+                "t" if in_sounds => {}
                 "t" => {
                     in_text = true;
                     if let Some(string) = all.last_mut() {
@@ -310,6 +327,7 @@ fn strings(xml: &str) -> Vec<Vec<Passage>> {
             },
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 "t" => in_text = false,
+                "rPh" => in_sounds = false,
                 "r" | "si" => look = Look::default(),
                 _ => {}
             },
@@ -331,6 +349,7 @@ pub(crate) fn string_pieces(xml: &str, seen: &HashSet<(usize, usize)>) -> Vec<Pi
     // The number of the string, and of the passage in it, each from 1.
     let (mut string, mut passage) = (0_usize, 0_usize);
     let mut in_text = false;
+    let mut in_sounds = false;
     let mut reader = Reader::from_str(xml);
     let mut end = 0;
     loop {
@@ -347,11 +366,14 @@ pub(crate) fn string_pieces(xml: &str, seen: &HashSet<(usize, usize)>) -> Vec<Pi
                         is_hidden: false,
                     });
                 }
+                "rPh" => in_sounds = true,
+                "t" if in_sounds => {}
                 "t" => (passage, in_text) = (passage + 1, true),
                 _ => {}
             },
             Ok(Event::Empty(e)) if e.local_name().as_ref() == "si" => string += 1,
             Ok(Event::End(e)) if e.local_name().as_ref() == "t" => in_text = false,
+            Ok(Event::End(e)) if e.local_name().as_ref() == "rPh" => in_sounds = false,
             Ok(Event::Eof) | Err(_) => return pieces,
             Ok(event) if in_text && string > 0 => {
                 if let Some(text) = text_of(&event) {
@@ -388,6 +410,7 @@ struct Reading<'a> {
     styles: &'a [Style],
     seen: &'a mut HashSet<(usize, usize)>,
     cells: &'a mut usize,
+    text_left: &'a mut usize,
 }
 
 impl Reading<'_> {
@@ -404,6 +427,7 @@ impl Reading<'_> {
         let mut value: Option<String> = None;
         // Letters in the cell itself can have looks of their own.
         let mut run = Look::default();
+        let mut in_sounds = false;
         let mut hidden_inline = String::new();
         let mut merged = Vec::new();
         let mut numbers: Vec<usize> = Vec::new();
@@ -451,9 +475,10 @@ impl Reading<'_> {
                         };
                         cell = Some((empty, value_of(&e, "t").unwrap_or_default(), style));
                     }
+                    "rPh" => in_sounds = true,
+                    "t" if in_sounds => {}
                     "v" | "t" if cell.is_some() => value = Some(value.take().unwrap_or_default()),
                     "r" => run = Look::default(),
-                    "rPh" => value = None,
                     _ => run.follow_excel(&e),
                 },
                 Ok(Event::Empty(e)) if e.local_name().as_ref() == "mergeCell" => {
@@ -465,6 +490,7 @@ impl Reading<'_> {
                     );
                 }
                 Ok(Event::Empty(e)) if cell.is_some() => run.follow_excel(&e),
+                Ok(Event::End(e)) if e.local_name().as_ref() == "rPh" => in_sounds = false,
                 Ok(Event::End(e)) if e.local_name().as_ref() == "c" => {
                     run = Look::default();
                     let hidden = std::mem::take(&mut hidden_inline);
@@ -476,7 +502,12 @@ impl Reading<'_> {
                     });
                     let filled = filled.filter(|c| !(c.shown.is_empty() && c.hidden.is_empty()));
                     if let (Some(row), Some(cell)) = (sheet.rows.last_mut(), filled) {
+                        let length = cell.shown.len() + cell.hidden.len();
                         row.push(cell);
+                        match self.text_left.checked_sub(length) {
+                            Some(left) => *self.text_left = left,
+                            None => return false,
+                        }
                     }
                 }
                 Ok(Event::Eof) => {
@@ -484,7 +515,8 @@ impl Reading<'_> {
                 }
                 Err(_) => return false,
                 Ok(event) => {
-                    if let (Some(value), Some(text)) = (&mut value, text_of(&event)) {
+                    let text = text_of(&event).filter(|_| !in_sounds);
+                    if let (Some(value), Some(text)) = (&mut value, text) {
                         if run.is_unseen() && run != Look::default() {
                             hidden_inline.push_str(&text);
                         } else {
@@ -504,6 +536,11 @@ impl Reading<'_> {
             let index = value.trim().parse::<usize>().unwrap_or(usize::MAX);
             let passages = self.strings.get(index).map_or(&[][..], Vec::as_slice);
             for (number, passage) in passages.iter().enumerate() {
+                // The cell after this one is not read any more.
+                if passage.text.len() > *self.text_left {
+                    cell.hidden = "…".repeat(self.text_left.div_ceil(3) + 1);
+                    break;
+                }
                 if style.look.then(passage.look).is_unseen() {
                     cell.hidden.push_str(&passage.text);
                 } else {
@@ -591,11 +628,17 @@ fn written(number: &str, form: Form, is_from_1904: bool) -> Option<String> {
             let percent = (value * 1e8).round() / 1e6;
             Some(format!("{percent}%"))
         }
-        Form::Time => {
-            let minutes = (value.fract().abs() * 1440.0).round() as i64;
-            let days = value.trunc() as i64;
-            Some(format!("{}:{:02}", days * 24 + minutes / 60, minutes % 60))
+        Form::Time | Form::Hours if (0.0..1e7).contains(&value) => {
+            // A date can have a time, and then only that is shown.
+            let days = if form == Form::Time {
+                value.fract()
+            } else {
+                value
+            };
+            let minutes = (days * 1440.0).round() as i64;
+            Some(format!("{}:{:02}", minutes / 60, minutes % 60))
         }
+        Form::Time | Form::Hours => None,
         Form::Date => {
             let days = value + if is_from_1904 { 1462.0 } else { 0.0 };
             if !(1.0..2_958_466.0).contains(&days) {
@@ -641,6 +684,9 @@ mod tests {
             ),
             ("-3", "d/m", None),
             ("0.75", "h:mm", Some("18:00")),
+            ("46382.75", "h:mm", Some("18:00")),
+            ("1.5", "[h]:mm", Some("36:00")),
+            ("-0.5", "h:mm", None),
             ("0.15", "0%", Some("15%")),
             ("0.0725", "0.00%", Some("7.25%")),
             ("12", "#,##0 \"days\"", None),

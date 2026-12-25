@@ -428,6 +428,9 @@ impl Walk<'_> {
                 tag_end(self.source.as_bytes(), end + at + 2)
             });
         }
+        // The rules in another file are not here to be read.
+        self.out.is_unsure |=
+            name == "link" && value("rel").to_ascii_lowercase().contains("stylesheet");
         if name == "input" {
             let kind = value("type").to_ascii_lowercase();
             let text = match kind.as_str() {
@@ -758,15 +761,47 @@ struct StyleSheet {
 
 impl StyleSheet {
     fn of(source: &str) -> Self {
+        /// What is in these is text, or only for programs.
+        const NO_TAGS_IN: [&str; 8] = [
+            "script", "textarea", "title", "template", "noscript", "xmp", "iframe", "noframes",
+        ];
         let mut sheet = Self::default();
         let mut at = 0;
-        while let Some(next) = find_ignoring_case(&source[at..], "<style") {
-            let from = at + next;
-            let Some(start) = source[from..].find('>').map(|end| from + end + 1) else {
-                break;
+        while let Some(next) = source[at..].find('<') {
+            at += next;
+            let rest = &source[at..];
+            if let Some(comment) = rest.strip_prefix("<!--") {
+                at += comment.find("-->").map_or(rest.len(), |end| end + 7);
+                continue;
+            }
+            let name: String = rest[1..]
+                .chars()
+                .take(10)
+                .take_while(char::is_ascii_alphanumeric)
+                .collect();
+            let name = name.to_ascii_lowercase();
+            if name != "style" && !NO_TAGS_IN.contains(&name.as_str()) {
+                at += 1;
+                continue;
+            }
+            let Some(tag) = parse_start_tag(source, at).filter(|tag| tag.end > at) else {
+                at += 1;
+                continue;
             };
-            at = find_ignoring_case(&source[start..], "</style")
+            let start = tag.end;
+            let close = format!("</{name}");
+            at = find_ignoring_case(&source[start..], &close)
                 .map_or(source.len(), |end| start + end);
+            if name != "style" {
+                continue;
+            }
+            let value = |name: &str| {
+                decoded(attribute(&tag, name).unwrap_or_default()).to_ascii_lowercase()
+            };
+            let (media, kind) = (value("media"), value("type"));
+            if !is_for_a_screen(&media) || !(kind.is_empty() || kind == "text/css") {
+                continue;
+            }
             let mut css = String::with_capacity(at - start);
             for (number, part) in source[start..at].split("/*").enumerate() {
                 let part = if number == 0 {

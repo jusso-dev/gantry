@@ -116,19 +116,21 @@ async fn go_through(
 ) -> Result<()> {
     let ruleset = tokio::task::spawn_blocking(move || CompiledYaraRuleset::compile(rules)).await?;
     let ruleset = Arc::new(ruleset);
-    let files = {
+    let (files, is_capped) = {
         let (state, caller, days) = (state.clone(), caller.clone(), hunt.days);
         tokio::task::spawn_blocking(move || files_for(&state, &caller, days)).await??
     };
-    hunt.is_capped = files.len() == MOST_FILES;
+    hunt.is_capped = is_capped;
+    let searched: HashSet<String> = files.iter().map(|file| file.sha256.clone()).collect();
+    let searched = Arc::new(searched);
     hunt.files = files.len() as u64;
     let work = files.into_iter().map(|file| {
-        let ruleset = Arc::clone(&ruleset);
+        let (ruleset, searched) = (Arc::clone(&ruleset), Arc::clone(&searched));
         async move {
             if turn.is_stopped() {
                 return Ok(None);
             }
-            look_at(state, &ruleset, file).await.map(Some)
+            look_at(state, &ruleset, &searched, file).await.map(Some)
         }
     });
     let mut results = stream::iter(work).buffered(AT_ONCE);
@@ -165,22 +167,29 @@ async fn go_through(
     Ok(())
 }
 
-/// The latest files that `caller` may see, each once.
-fn files_for(state: &AppState, caller: &CallerAuth, days: u32) -> StoreResult<Vec<StoredFile>> {
+/// The latest files that `caller` may see, each once, and whether there are more.
+fn files_for(
+    state: &AppState,
+    caller: &CallerAuth,
+    days: u32,
+) -> StoreResult<(Vec<StoredFile>, bool)> {
     let since = Utc::now() - chrono::Duration::days(i64::from(days));
-    let mut files = state.db().submitted_files(since, MOST_FILES)?;
     let is_accessible = |marking: &str| state.ensure_accessible(&caller.user, marking).is_ok();
-    files.retain(|file| is_accessible(&file.classification));
+    let mut files = state
+        .db()
+        .submitted_files(since, MOST_FILES, is_accessible)?;
     let is_visible = |item: &_| can_see_transfer(state, caller, item);
     let transferred = state
         .db()
         .transferred_files(since, MOST_FILES, is_visible)?;
+    let mut is_capped = files.len() == MOST_FILES || transferred.len() == MOST_FILES;
     files.extend(transferred);
     files.sort_by_key(|file| std::cmp::Reverse(file.at));
     let mut known = HashSet::new();
     files.retain(|file| known.insert(file.sha256.clone()));
+    is_capped |= files.len() > MOST_FILES;
     files.truncate(MOST_FILES);
-    Ok(files)
+    Ok((files, is_capped))
 }
 
 enum Looked {
@@ -193,6 +202,7 @@ enum Looked {
 async fn look_at(
     state: &AppState,
     ruleset: &Arc<CompiledYaraRuleset>,
+    searched: &Arc<HashSet<String>>,
     file: StoredFile,
 ) -> Result<Looked> {
     // The clean-up can remove it any time.
@@ -213,9 +223,8 @@ async fn look_at(
     };
     let ruleset = Arc::clone(ruleset);
     let name = file.name.clone().unwrap_or_else(|| file.sha256.clone());
-    // What was in a submission is there as files of their own. Transfers are kept as they came.
-    let deepest = if file.sid.is_none() { DEEPEST } else { 0 };
-    let scan = tokio::task::spawn_blocking(move || search(&ruleset, &name, bytes, deepest));
+    let searched = Arc::clone(searched);
+    let scan = tokio::task::spawn_blocking(move || search(&ruleset, &searched, &name, bytes));
     let (rules, is_sure) = scan.await.context("a rule could not be applied")?;
     if rules.is_empty() {
         return Ok(Looked::Nothing { size, is_sure });
@@ -232,12 +241,13 @@ async fn look_at(
     }))
 }
 
-/// The rules that match a file, or one in it, and whether everything was looked at.
+/// The rules that match a file, or one in it, and whether everything was looked at. Files in it that are
+/// `searched` as files of their own are passed over: most of those that a submission had in it are.
 fn search(
     ruleset: &CompiledYaraRuleset,
+    searched: &HashSet<String>,
     name: &str,
     file: Vec<u8>,
-    deepest: usize,
 ) -> (Vec<HuntRule>, bool) {
     let started = Instant::now();
     let mut rules = Vec::new();
@@ -259,13 +269,17 @@ fn search(
             inside_sha256: sha256.clone(),
             ..in_short(m, &file)
         }));
-        if depth == deepest {
+        if depth == DEEPEST {
+            is_sure = false;
             continue;
         }
         let (files, is_complete) = files_inside(&name, &file);
         is_sure &= is_complete;
         // The first one is looked at first.
-        waiting.extend(files.into_iter().rev().map(|(name, file)| {
+        let files = files.into_iter().rev();
+        let files =
+            files.filter(|(_, file)| !searched.contains(&hex::encode(Sha256::digest(file))));
+        waiting.extend(files.map(|(name, file)| {
             let path = match &inside {
                 Some(outer) => format!("{outer} › {name}"),
                 None => name.clone(),

@@ -315,16 +315,29 @@ impl SafeText {
     }
 
     fn read_zip(&mut self, file: &[u8], kind: &str) -> Result<(), String> {
+        let mut left = Left {
+            bytes: MAX_UNPACKED as u64,
+            has_missed: false,
+        };
+        let result = self.read_parts(file, kind, &mut left);
+        if left.has_missed {
+            let why = "Some parts of the file, because of the size, or because they are damaged";
+            self.not_read.push(why.to_string());
+        }
+        result
+    }
+
+    fn read_parts(&mut self, file: &[u8], kind: &str, left: &mut Left) -> Result<(), String> {
         let mut zip = open_zip_validated(file).map_err(|_| "The file is damaged".to_string())?;
         let styles = zip_styles(&mut zip);
-        let mut left = MAX_UNPACKED as u64;
+
         let has = |zip: &Zip, start: &str| {
             zip.file_names()
                 .any(|n| n.is_ok_and(|n| n.starts_with(start)))
         };
-        if let Some(document) = part_of(&mut zip, "word/document.xml", &mut left) {
+        if let Some(document) = part_of(&mut zip, "word/document.xml", left) {
             self.show("", &document, &styles);
-            let relations = part_of(&mut zip, "word/_rels/document.xml.rels", &mut left);
+            let relations = part_of(&mut zip, "word/_rels/document.xml.rels", left);
             let relations = relations
                 .map(|xml| relations_of(&xml, ""))
                 .unwrap_or_default();
@@ -336,7 +349,7 @@ impl SafeText {
                     .any(|k| n.contains(k))
             });
             for name in others {
-                let part = part_of(&mut zip, &name, &mut left);
+                let part = part_of(&mut zip, &name, left);
                 let short = name.trim_start_matches("word/");
                 if (name.contains("header") || name.contains("footer")) && !used.contains(short) {
                     let part = shown_in(&part.unwrap_or_default(), &styles, true);
@@ -350,13 +363,13 @@ impl SafeText {
                 };
                 self.show(title, &part.unwrap_or_default(), &styles);
             }
-            let comments = part_of(&mut zip, "word/comments.xml", &mut left);
+            let comments = part_of(&mut zip, "word/comments.xml", left);
             self.leave_out(
                 "comments",
                 &shown_in(&comments.unwrap_or_default(), &styles, true).shown,
             );
             for name in names(&zip, "word/diagrams/data", ".xml") {
-                let diagram = part_of(&mut zip, &name, &mut left).unwrap_or_default();
+                let diagram = part_of(&mut zip, &name, left).unwrap_or_default();
                 self.show("In a diagram:", &diagram, &styles);
             }
             for (is_there, what) in [
@@ -381,8 +394,8 @@ impl SafeText {
             }
             return Ok(());
         }
-        if let Some(show) = part_of(&mut zip, "ppt/presentation.xml", &mut left) {
-            let relations = part_of(&mut zip, "ppt/_rels/presentation.xml.rels", &mut left);
+        if let Some(show) = part_of(&mut zip, "ppt/presentation.xml", left) {
+            let relations = part_of(&mut zip, "ppt/_rels/presentation.xml.rels", left);
             let relations = relations
                 .map(|xml| relations_of(&xml, "ppt/"))
                 .unwrap_or_default();
@@ -398,12 +411,14 @@ impl SafeText {
                 let path = relations.get(&id).cloned();
                 unlisted.retain(|name| Some(name) != path.as_ref());
                 // What a slide has from its layout, and that from its master.
-                let mut next = self.behind(&mut zip, path.as_deref(), "slideLayouts/", &mut left);
+                let mut next = self.behind(&mut zip, path.as_deref(), "slideLayouts/", left);
                 styles.ground = None;
-                while let Some(name) = next {
+                // A layout, and a master behind it.
+                for _ in 0..2 {
+                    let Some(name) = next.take() else { break };
                     if !behind.contains_key(&name) {
-                        let part = part_of(&mut zip, &name, &mut left).unwrap_or_default();
-                        let master = self.behind(&mut zip, Some(&name), "slideMasters/", &mut left);
+                        let part = part_of(&mut zip, &name, left).unwrap_or_default();
+                        let master = self.behind(&mut zip, Some(&name), "slideMasters/", left);
                         // A master has layouts, and none behind it.
                         let master = master.filter(|_| name.contains("slideLayouts/"));
                         let text = without_placeholders(&part);
@@ -413,7 +428,7 @@ impl SafeText {
                     styles.ground = styles.ground.or(*ground);
                     next = master.clone();
                 }
-                let slide = path.and_then(|path| part_of(&mut zip, &path, &mut left));
+                let slide = path.and_then(|path| part_of(&mut zip, &path, left));
                 let Some(slide) = slide else {
                     self.not_read.push(format!("Slide {number}"));
                     continue;
@@ -428,20 +443,20 @@ impl SafeText {
                 self.show("On several slides:", &text, &styles);
             }
             for name in names(&zip, "ppt/diagrams/data", ".xml") {
-                let diagram = part_of(&mut zip, &name, &mut left).unwrap_or_default();
+                let diagram = part_of(&mut zip, &name, left).unwrap_or_default();
                 self.show("In a diagram:", &diagram, &styles);
             }
             if has(&zip, "ppt/charts/") {
                 self.not_read.push(CHARTS.to_string());
             }
             for name in unlisted {
-                let slide = part_of(&mut zip, &name, &mut left).unwrap_or_default();
+                let slide = part_of(&mut zip, &name, left).unwrap_or_default();
                 let found = shown_in(&slide, &styles, true);
                 let text = found.shown + " " + &found.hidden;
                 self.leave_out("slides that the presentation does not show", &text);
             }
             for name in names(&zip, "ppt/notesSlides/", ".xml") {
-                let notes = part_of(&mut zip, &name, &mut left).unwrap_or_default();
+                let notes = part_of(&mut zip, &name, left).unwrap_or_default();
                 self.leave_out(
                     "notes of the speaker",
                     &shown_in(&notes, &styles, true).shown,
@@ -452,18 +467,18 @@ impl SafeText {
             }
             return Ok(());
         }
-        if let Some(workbook) = read_workbook(&mut zip, left) {
+        if let Some(workbook) = read_workbook(&mut zip, left.bytes) {
             self.read_sheets(&workbook);
             if workbook.has_conditions {
                 let why = "Whether a condition makes some letters white";
                 self.not_read.push(why.to_string());
             }
             for name in names(&zip, "xl/drawings/", ".xml") {
-                let drawing = part_of(&mut zip, &name, &mut left).unwrap_or_default();
+                let drawing = part_of(&mut zip, &name, left).unwrap_or_default();
                 self.show("In shapes:", &drawing, &styles);
             }
             for name in names(&zip, "xl/comments", ".xml") {
-                let comments = part_of(&mut zip, &name, &mut left).unwrap_or_default();
+                let comments = part_of(&mut zip, &name, left).unwrap_or_default();
                 self.leave_out("comments", &shown_in(&comments, &styles, true).shown);
             }
             if has(&zip, "xl/charts/") || has(&zip, "xl/media/") {
@@ -472,9 +487,9 @@ impl SafeText {
             }
             return Ok(());
         }
-        if let Some(content) = part_of(&mut zip, "content.xml", &mut left) {
+        if let Some(content) = part_of(&mut zip, "content.xml", left) {
             self.show("", &content, &styles);
-            if let Some(pages) = part_of(&mut zip, "styles.xml", &mut left) {
+            if let Some(pages) = part_of(&mut zip, "styles.xml", left) {
                 let masters = pages
                     .find("<office:master-styles")
                     .map_or("", |at| &pages[at..]);
@@ -501,7 +516,7 @@ impl SafeText {
         zip: &mut Zip,
         name: Option<&str>,
         kind: &str,
-        left: &mut u64,
+        left: &mut Left,
     ) -> Option<String> {
         let (folder, name) = name?.rsplit_once('/')?;
         let relations = part_of(zip, &format!("{folder}/_rels/{name}.rels"), left)?;
@@ -582,15 +597,27 @@ fn shown_headers(mail: &[u8]) -> String {
     lines.join("\n")
 }
 
-fn part_of(zip: &mut Zip, name: &str, left: &mut u64) -> Option<String> {
+/// How much may still be unpacked, and whether something was not.
+struct Left {
+    bytes: u64,
+    has_missed: bool,
+}
+
+/// The text of a part. `None` if it is not there, or if it cannot be read, which is noted.
+fn part_of(zip: &mut Zip, name: &str, left: &mut Left) -> Option<String> {
     let entry = zip.by_name(name).ok()?;
-    if entry.size() > *left {
-        return None;
-    }
-    let mut content = Vec::new();
-    entry.take(*left).read_to_end(&mut content).ok()?;
-    *left -= content.len() as u64;
-    decode_xml_part(&content).ok()
+    let read = || {
+        if entry.size() > left.bytes {
+            return None;
+        }
+        let mut content = Vec::new();
+        entry.take(left.bytes).read_to_end(&mut content).ok()?;
+        left.bytes -= content.len() as u64;
+        decode_xml_part(&content).ok()
+    };
+    let part = read();
+    left.has_missed |= part.is_none();
+    part
 }
 
 /// The parts whose names start and end like this, in the order of their numbers.

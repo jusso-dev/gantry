@@ -39,20 +39,22 @@ impl Datastore {
         Ok(conn.query_row(sql, [sha256], |r| r.get(0)).optional()?)
     }
 
-    /// The files that came in with submissions since then, latest first. What was in them is there too.
+    /// The files that came in with submissions since then and that somebody may see, by their marking,
+    /// latest first. What was in them is there too.
     pub fn submitted_files(
         &self,
         since: DateTime<Utc>,
         most: usize,
+        is_visible: impl Fn(&str) -> bool,
     ) -> StoreResult<Vec<StoredFile>> {
         let conn = self.conn()?;
         let mut query = conn.prepare(
             "SELECT f.sha256, e.name, f.classification, f.seen_last, e.sid
              FROM files f LEFT JOIN submission_files e
                 ON e.rowid = (SELECT MAX(rowid) FROM submission_files WHERE sha256 = f.sha256)
-             WHERE f.seen_last >= ?1 ORDER BY f.seen_last DESC LIMIT ?2",
+             WHERE f.seen_last >= ?1 ORDER BY f.seen_last DESC",
         )?;
-        let rows = query.query_map(params![fmt_dt(since), most as i64], |r| {
+        let rows = query.query_map([fmt_dt(since)], |r| {
             Ok(StoredFile {
                 sha256: r.get(0)?,
                 name: r.get(1)?,
@@ -62,7 +64,17 @@ impl Datastore {
                 transfer_id: None,
             })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let mut files = Vec::new();
+        for file in rows {
+            let file: StoredFile = file?;
+            if is_visible(&file.classification) {
+                files.push(file);
+            }
+            if files.len() == most {
+                break;
+            }
+        }
+        Ok(files)
     }
 
     /// The files of the transfers since then that somebody may see, latest first, as they came in.

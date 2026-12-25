@@ -979,3 +979,78 @@ fn nothing_hidden_gets_through_without_a_word() {
     }
     assert!(count > 130, "{count}");
 }
+
+#[test]
+fn rules_that_do_not_count_hide_and_show_nothing() {
+    let page = |head: &str| format!("<html>{head}<p>Seen</p><p class=x>words</p></html>");
+    let hide = "<style>.x{display:none}</style>";
+    for (head, wanted) in [
+        (hide.to_string(), "Seen"),
+        (
+            format!("{hide}<!--<style>.x{{display:block}}</style>-->"),
+            "Seen",
+        ),
+        (
+            format!("{hide}<script>'<style>.x{{display:block}}</style>'</script>"),
+            "Seen",
+        ),
+        (
+            format!("{hide}<style media=print>.x{{display:block}}</style>"),
+            "Seen",
+        ),
+        (
+            "<style media='print'>.x{display:none}</style>".to_string(),
+            "Seen\nwords",
+        ),
+        (
+            "<style>@media print{.x{display:none}}</style>".to_string(),
+            "Seen\nwords",
+        ),
+    ] {
+        let found = safe_text(page(&head).as_bytes(), "a.html").unwrap();
+        assert_eq!(found.text.replace("\n\n", "\n"), wanted, "{head}");
+    }
+    let linked = page("<link rel=stylesheet href=a.css>");
+    assert_eq!(
+        safe_text(linked.as_bytes(), "a.html")
+            .unwrap()
+            .not_read
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn how_to_say_a_name_is_not_in_the_cell() {
+    let name = "Tanaka</t></si><si><t>山田</t><rPh sb=\"0\" eb=\"2\"><t>ヤマダ</t></rPh><r><t>さん";
+    let book = xlsx(&[], name);
+    let text = safe("a.xlsx", &book).0;
+    assert!(!text.contains("ヤマダ"), "{text}");
+}
+
+/// A layout that names itself as its own master, once and for all.
+#[test]
+fn a_presentation_that_goes_round_in_circles_ends() {
+    let relations = |target: &str| format!("<R><Relationship Id=\"r\" Target=\"{target}\"/></R>");
+    let layout = "../slideLayouts/slideMasters/x.xml";
+    let slide = "<p:sld xmlns:p=\"p\" xmlns:a=\"a\"><p:sp><a:p><a:r><a:t>Plan</a:t></a:r></a:p></p:sp></p:sld>";
+    let bytes = zip(&[
+        ("[Content_Types].xml", SLIDES),
+        (
+            "ppt/presentation.xml",
+            "<p:presentation xmlns:p=\"p\" xmlns:r=\"r\"><p:sldId r:id=\"r\"/></p:presentation>",
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            &relations("slides/s.xml"),
+        ),
+        ("ppt/slides/s.xml", slide),
+        ("ppt/slides/_rels/s.xml.rels", &relations(layout)),
+        ("ppt/slideLayouts/slideMasters/x.xml", "<p:sldLayout/>"),
+        (
+            "ppt/slideLayouts/slideMasters/_rels/x.xml.rels",
+            &relations(layout),
+        ),
+    ]);
+    assert!(safe("a.pptx", &bytes).0.starts_with("Slide 1:\nPlan"));
+}

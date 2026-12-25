@@ -105,6 +105,43 @@ async fn hidden_text_and_sensitive_data_do_not_get_to_an_assistant() {
     );
     let (is_error, _) = tool(&server, &ada, json!({ "sha256": sha256, "policy": "none" })).await;
     assert!(is_error, "an assistant cannot turn that off");
+    // This one only reports what it finds.
+    let (is_error, why) = tool(
+        &server,
+        &ada,
+        json!({ "sha256": sha256, "policy": "default" }),
+    )
+    .await;
+    assert!(is_error && why.contains("always blacked out"), "{why}");
+    let (_, found) = ask(
+        &server,
+        &ada,
+        json!({ "sha256": sha256, "policy": "default" }),
+    )
+    .await;
+    assert_eq!(found["redacted"], json!([]), "nothing was blacked out");
+    assert!(found["text"].as_str().unwrap().contains("123 456 782"));
+
+    // A key that can only send files gets none back.
+    for (acl, status) in [("W", 403), ("R", 403)] {
+        let key = json!({ "name": acl, "acl": [acl] });
+        let (_, reply) = server.call(&ada, "post", "/api/v4/auth/apikey", &key).await;
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let key = reply["api_response"]["apikey"].as_str().unwrap();
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v4/text")
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {key}"))
+            .body(axum::body::Body::from(
+                json!({ "sha256": sha256 }).to_string(),
+            ))
+            .unwrap();
+        let reply = tower::ServiceExt::oneshot(server.app.clone(), request)
+            .await
+            .unwrap();
+        assert_eq!(reply.status().as_u16(), status, "{acl}");
+    }
     let (is_error, _) = tool(&server, &bob, json!({ "sha256": sha256 })).await;
     assert!(is_error);
 }

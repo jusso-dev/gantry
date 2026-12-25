@@ -173,24 +173,34 @@ fn no_repetitive_document_takes_long() {
         }
         zip.finish().unwrap().into_inner()
     };
-    let pdf = |content: String| {
+    let pdf_with = |content: String, function: &str, widths: String| {
         use lopdf::{dictionary, Document, Object, Stream};
         let mut doc = Document::with_version("1.5");
         let font =
             dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" };
         // A form that draws the next one several times, and so on.
-        let mut next = doc.add_object(Stream::new(
-            dictionary! { "Subtype" => "Form" },
-            b"BT (x) Tj ET".to_vec(),
-        ));
+        let form = dictionary! { "Subtype" => "Form" };
+        let mut next = doc.add_object(Stream::new(form, b"BT (x) Tj ET".to_vec()));
+        // Functions that are made of themselves.
+        let circle = doc.new_object_id();
+        let functions = vec![Object::Reference(circle); 1000];
+        doc.objects
+            .insert(circle, dictionary! { "Functions" => functions }.into());
+        let widths = widths.split(' ').filter_map(|n| n.parse::<i64>().ok());
+        let inner =
+            doc.add_object(dictionary! { "W" => widths.map(Object::from).collect::<Vec<_>>() });
+        let wide = dictionary! { "Type" => "Font", "Subtype" => "Type0", "DescendantFonts" => vec![inner.into()] };
         for _ in 0..7 {
             let forms = dictionary! { "XObject" => dictionary! { "X" => next } };
             let settings = dictionary! { "Subtype" => "Form", "Resources" => forms };
             next = doc.add_object(Stream::new(settings, b"/X Do ".repeat(40)));
         }
         let resources = dictionary! {
-            "Font" => dictionary! { "F" => font }, "XObject" => dictionary! { "X" => next },
+            "Font" => dictionary! { "F" => font, "W" => wide },
+            "XObject" => dictionary! { "X" => next },
+            "Shading" => dictionary! { "S" => dictionary! { "Function" => circle } },
         };
+        let content = format!("{function} {content}");
         let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
         let pages = doc.new_object_id();
         let page = doc.add_object(dictionary! {
@@ -205,6 +215,7 @@ fn no_repetitive_document_takes_long() {
         doc.save_to(&mut out).unwrap();
         out
     };
+    let pdf = |content: String| pdf_with(content, "", String::new());
     let page = |css: String, body: String| format!("<html><style>{css}</style>{body}").into_bytes();
     let classes: String = (0..40_000).map(|n| format!("c{n} ")).collect();
     let rows = |cells: &str| -> String {
@@ -228,6 +239,17 @@ fn no_repetitive_document_takes_long() {
             (
                 "xl/_rels/workbook.xml.rels",
                 "<R><Relationship Id=\"r\" Target=\"s.xml\"/></R>".into(),
+            ),
+            (
+                "xl/sharedStrings.xml",
+                format!(
+                    "<sst><si><t>{}</t></si></sst>",
+                    if rest == "long" {
+                        "words ".repeat(200_000)
+                    } else {
+                        String::new()
+                    }
+                ),
             ),
             (
                 "xl/s.xml",
@@ -303,6 +325,25 @@ fn no_repetitive_document_takes_long() {
             )),
         ),
         ("forms in forms", "a.pdf", pdf("/X Do ".repeat(100))),
+        (
+            "functions in functions",
+            "a.pdf",
+            pdf("/S sh ".repeat(20_000)),
+        ),
+        (
+            "widths again and again",
+            "a.pdf",
+            pdf_with(
+                text.to_string(),
+                "BT /W 9 Tf (ab) Tj ET",
+                "0 65535 1 ".repeat(20_000),
+            ),
+        ),
+        (
+            "the same long text in many cells",
+            "a.xlsx",
+            sheet(rows("<c r=\"A#\" t=\"s\"><v>0</v></c>"), "long".to_string()),
+        ),
         (
             "merged cells",
             "a.xlsx",

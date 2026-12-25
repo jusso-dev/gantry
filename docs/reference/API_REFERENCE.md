@@ -6496,7 +6496,7 @@ curl -sS -X POST "https://gantry.example/api/v4/hunt" \
 ### Text of a file
 
 #### `POST /api/v4/text`
-**Auth:** `AuthUser`. API keys need ACL `W`; an agent with `R` uses the MCP tool `read_file_text`.
+**Auth:** `CallerAuth`. API keys need ACL `W`, and `R` too for a file that Gantry has. An agent with only `R` uses the MCP tool `read_file_text`.
 **Purpose:** The text of a file as a person sees it, for an assistant or another program. [Text for an AI](../AI_TEXT.md) explains what is left out and how. A file that is sent is not kept.
 **Body:** a form, JSON, or the bare file, like other routes that take a file, or `sha256` of a file that Gantry has. And
 - `policy` (string, default `redact`): the DLP policy that says what is blacked out; `none` leaves everything in
@@ -8025,7 +8025,7 @@ A restricted file writes an audit entry `mcp.scan_dlp.restricted`.
 |---|---|---|---|---|
 | `sha256` | string | Yes | none | |
 | `highest` | string | No | none | Files with a higher marking are refused |
-| `policy` | string | No | `"redact"` | DLP policy. `none` is refused here. |
+| `policy` | string | No | `"redact"` | DLP policy. Only those that black out or block every kind of sensitive data are possible here. |
 | `offset` | integer | No | 0 | Characters to pass over |
 | `limit` | integer | No | 20000 | 1 to 100000 characters |
 

@@ -3,10 +3,11 @@
 
 use gantry_core::marking_detector::inspect_file_markings_and_keywords;
 use gantry_services::ai_instructions;
-use gantry_services::dlp::{redact_bytes_dlp, DlpPolicy};
+use gantry_services::dlp::{redact_bytes_dlp, DlpAction, DlpCategory, DlpPolicy};
 use gantry_services::{safe_text, LeftOut};
 use gantry_store::BlobStore;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::error::{ApiError, ApiResult};
@@ -28,6 +29,9 @@ pub(crate) struct Wanted {
     /// The highest marking that the reader of the text may have.
     #[serde(default)]
     pub highest: Option<String>,
+    /// Whether the policy must leave no kind of sensitive data in the text.
+    #[serde(skip)]
+    pub must_black_out: bool,
     /// Characters to pass over, for the next part of a long text.
     #[serde(default)]
     pub offset: usize,
@@ -114,6 +118,11 @@ pub(crate) async fn text_of(
         Some(name) if !name.is_empty() => Some(dlp_policy(state.db(), name)?),
         _ => Some(dlp_policy(state.db(), DEFAULT_POLICY)?),
     };
+    if wanted.must_black_out && !policy.as_ref().is_some_and(blacks_out_everything) {
+        let why =
+            "Sensitive data is always blacked out here, and this DLP policy leaves some of it in";
+        return Err(ApiError::Forbidden(why.to_string()));
+    }
     let highest = wanted
         .highest
         .as_deref()
@@ -175,6 +184,39 @@ pub(crate) async fn text_of(
         .map_err(|err| ApiError::Internal(format!("The text could not be read: {err}")))?
 }
 
+fn blacks_out_everything(policy: &DlpPolicy) -> bool {
+    let kinds = [
+        DlpCategory::Secret,
+        DlpCategory::Financial,
+        DlpCategory::GovernmentId,
+        DlpCategory::Pii,
+    ];
+    let mut actions = kinds.iter().map(|kind| policy.action_for_category(*kind));
+    policy.enabled && actions.all(|action| matches!(action, DlpAction::Redact | DlpAction::Block))
+}
+
+/// Note that somebody gets the text of a file. If the file is marked so that this has to be noted, and it
+/// cannot be, they do not get it.
+pub(crate) fn note_reading(
+    state: &AppState,
+    who: &str,
+    action: &str,
+    text: &TextOfFile,
+) -> ApiResult<()> {
+    let blacked_out: usize = text.redacted.iter().map(|r| r.count).sum();
+    let detail =
+        json!({ "marking": text.marking, "orders": text.orders.len(), "redacted": blacked_out });
+    let is_restricted = text
+        .marking
+        .as_deref()
+        .is_some_and(|marking| state.is_restricted_classification(marking));
+    let noted = state.audit_before_handing_over(who, action, &text.sha256, detail);
+    if is_restricted {
+        noted?;
+    }
+    Ok(())
+}
+
 /// The text with sensitive data blacked out. If that does not work, there is no text.
 fn without_sensitive_data(
     text: String,
@@ -203,11 +245,9 @@ fn without_sensitive_data(
         );
     }
     let mut redacted: Vec<Redacted> = Vec::new();
-    for finding in report.findings {
-        // Those that are only reported are still in the text.
-        if cleaned == text {
-            break;
-        }
+    // Those that are only reported are still in the text.
+    let findings = report.findings.into_iter();
+    for finding in findings.filter(|finding| finding.action_taken == DlpAction::Redact) {
         match redacted
             .iter_mut()
             .find(|known| known.what == finding.rule_name)

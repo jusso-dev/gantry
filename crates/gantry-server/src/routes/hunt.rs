@@ -127,16 +127,24 @@ pub async fn get_hunt(
     let mut withheld = 0;
     for file in std::mem::take(&mut hunt.matches) {
         // Rights may have changed since, and administrators open the hunts of others.
-        let marking = state.ensure_accessible(&caller.user, &file.classification);
+        let mut markings = vec![file.classification.clone()];
+        if file.sid.is_some() {
+            // Somebody may have submitted it with a higher one.
+            let now = state.db().get_file(&file.sha256)?;
+            markings.extend(now.map(|file| file.classification));
+        }
+        let mut markings = markings.iter();
+        let is_cleared = markings.all(|m| state.ensure_accessible(&caller.user, m).is_ok());
         let transfer = match &file.transfer_id {
             Some(id) => state.db().get_quarantine_item(id)?,
             None => None,
         };
         let is_hidden = match &transfer {
             Some(item) => !can_see_transfer(&state, &caller, item),
-            None => file.transfer_id.is_some() && !is_reviewer,
+            // Without the transfer, nobody can say who may see it.
+            None => file.transfer_id.is_some(),
         };
-        if marking.is_err() || is_hidden {
+        if !is_cleared || is_hidden {
             withheld += 1;
             continue;
         }

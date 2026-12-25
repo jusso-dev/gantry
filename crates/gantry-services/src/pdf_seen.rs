@@ -728,10 +728,16 @@ impl Widths {
             let list = inner.get_deref(b"W", doc).and_then(Object::as_array);
             let mut list = list.map_or(&[][..], Vec::as_slice).iter();
             // `7 [500 400]` is for the codes 7 and 8, and `7 9 500` for all from 7 to 9.
+            // Each letter counts, however often its width is given.
+            let mut left = 200_000_usize;
             while let (Some(first), Some(next)) = (list.next(), list.next()) {
+                if left == 0 {
+                    break;
+                }
                 let first = first.as_i64().unwrap_or(0).clamp(0, 0xFFFF) as u16;
                 match doc.dereference(next).map(|(_, next)| next) {
                     Ok(Object::Array(each)) => {
+                        left = left.saturating_sub(each.len());
                         for (code, width) in (first..=0xFFFF).zip(each) {
                             let width = width.as_float().unwrap_or(0.0) / 1000.0;
                             widths.by_code.insert(code, width);
@@ -741,6 +747,7 @@ impl Widths {
                         let last = last.as_i64().unwrap_or(0).clamp(0, 0xFFFF) as u16;
                         let width = list.next().and_then(|width| width.as_float().ok());
                         let width = width.unwrap_or(0.0) / 1000.0;
+                        left = left.saturating_sub(usize::from(last.saturating_sub(first)));
                         widths
                             .by_code
                             .extend((first..=last).map(|code| (code, width)));
@@ -793,6 +800,9 @@ struct Letter {
 struct Known {
     widths: HashMap<*const Dictionary, Widths>,
     instructions: usize,
+    /// How much of what is behind them pictures hide, and how much of their masks may be read.
+    solidity: HashMap<*const Stream, f32>,
+    mask_bytes: usize,
     hidden_layers: HashSet<ObjectId>,
 }
 
@@ -861,11 +871,9 @@ impl<'a> Reader<'a> {
                     .dereference(layers)
                     .ok()
                     .and_then(|(_, l)| l.as_array().ok());
-                let mut layers = layers
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|l| l.as_reference().ok())
-                    .peekable();
+                // More than a few at once are not worth the time for each passage.
+                let layers = layers.into_iter().flatten().take(64);
+                let mut layers = layers.filter_map(|l| l.as_reference().ok()).peekable();
                 layers.peek().is_some() && layers.all(|id| hidden.contains(&id))
             }
             Err(_) => false,
@@ -879,6 +887,8 @@ impl<'a> Reader<'a> {
         let mut known = Known {
             widths: HashMap::new(),
             instructions: 0,
+            solidity: HashMap::new(),
+            mask_bytes: 128 * 1024 * 1024,
             hidden_layers: self.hidden_layers(),
         };
         let mut drawn = Vec::new();
@@ -988,7 +998,13 @@ impl<'a> Reader<'a> {
     }
 
     /// The colour of a shading, or of a pattern of one, on average.
-    fn average_colour(&self, object: &Object, depth: usize) -> Colour {
+    fn average_colour(&self, object: &Object, depth: usize, looks: &mut usize) -> Colour {
+        // Functions can name each other, and themselves.
+        const MOST_FUNCTIONS: usize = 32;
+        *looks += 1;
+        if *looks > MOST_INSTRUCTIONS {
+            return None;
+        }
         let dict = match object {
             Object::Dictionary(dict) => dict,
             Object::Stream(stream) => &stream.dict,
@@ -1002,12 +1018,12 @@ impl<'a> Reader<'a> {
         if let (Some(from), Some(to)) = (end(b"C0"), end(b"C1")) {
             return Some(std::array::from_fn(|part| (from[part] + to[part]) / 2.0));
         }
-        if depth > 4 {
+        if depth > 2 {
             return None;
         }
         for key in [&b"Shading"[..], b"Function"] {
             if let Ok(inner) = dict.get_deref(key, self.doc) {
-                return self.average_colour(inner, depth + 1);
+                return self.average_colour(inner, depth + 1, looks);
             }
         }
         let parts = dict
@@ -1015,9 +1031,9 @@ impl<'a> Reader<'a> {
             .ok()?
             .as_array()
             .ok()?;
-        let parts = parts.iter().filter_map(|part| {
+        let parts = parts.iter().take(MOST_FUNCTIONS).filter_map(|part| {
             let (_, part) = self.doc.dereference(part).ok()?;
-            self.average_colour(part, depth + 1)
+            self.average_colour(part, depth + 1, looks)
         });
         let parts: Vec<[f32; 3]> = parts.collect();
         let count = parts.len() as f32;
@@ -1225,6 +1241,10 @@ impl<'a> Reader<'a> {
         let was_off = state.is_off;
         let mut marks: Vec<bool> = Vec::new();
         for (index, operation) in content.operations.iter().enumerate() {
+            if known.instructions > MOST_INSTRUCTIONS {
+                page.is_cut = true;
+                return;
+            }
             let operands = &operation.operands;
             let number = |i: usize| {
                 operands
@@ -1286,7 +1306,8 @@ impl<'a> Reader<'a> {
                         Ok(b"Image") => {
                             let is_stencil = drawn.dict.get(b"ImageMask").and_then(Object::as_bool);
                             let colour = state.fill.filter(|_| is_stencil.unwrap_or(false));
-                            let opacity = state.opacity * self.solidity(drawn);
+                            let solidity = self.solidity(drawn, known);
+                            let opacity = state.opacity * solidity;
                             let place = moved(state.matrix, [0.0, 0.0, 1.0, 1.0]);
                             page.paint(place, colour, opacity, &state);
                         }
@@ -1296,7 +1317,9 @@ impl<'a> Reader<'a> {
                 "sh" => {
                     let shading =
                         name().and_then(|name| self.resource(resources, b"Shading", name));
-                    let colour = shading.and_then(|shading| self.average_colour(shading, 0));
+                    let colour = shading.and_then(|shading| {
+                        self.average_colour(shading, 0, &mut known.instructions)
+                    });
                     let place = state.clip.as_ref().map(|clip| clip.shape.clone());
                     let place = place.or(page.edges.map(Shape::of_box));
                     page.paint(place, colour, state.opacity, &state);
@@ -1304,7 +1327,9 @@ impl<'a> Reader<'a> {
                 "scn" | "SCN" if operands.last().is_some_and(|n| n.as_name().is_ok()) => {
                     let name = operands.last().and_then(|n| n.as_name().ok());
                     let pattern = name.and_then(|name| self.resource(resources, b"Pattern", name));
-                    let colour = pattern.and_then(|pattern| self.average_colour(pattern, 0));
+                    let colour = pattern.and_then(|pattern| {
+                        self.average_colour(pattern, 0, &mut known.instructions)
+                    });
                     *(if operator == "scn" {
                         &mut state.fill
                     } else {
@@ -1437,15 +1462,26 @@ impl<'a> Reader<'a> {
     }
 
     /// How much of what is behind a picture is hidden by it, from 0 to 1.
-    fn solidity(&self, picture: &'a Stream) -> f32 {
+    fn solidity(&self, picture: &'a Stream, known: &mut Known) -> f32 {
+        let key = std::ptr::from_ref(picture);
+        if let Some(solidity) = known.solidity.get(&key) {
+            return *solidity;
+        }
+        let solidity = self.judge_mask(picture, &mut known.mask_bytes);
+        known.solidity.insert(key, solidity);
+        solidity
+    }
+
+    fn judge_mask(&self, picture: &'a Stream, left: &mut usize) -> f32 {
         const MOST: usize = 32 * 1024 * 1024;
-        let average = |mask: &Stream, turned: bool| {
+        let mut average = |mask: &Stream, turned: bool| {
             let bits = mask
                 .dict
                 .get(b"BitsPerComponent")
                 .and_then(Object::as_i64)
                 .unwrap_or(1);
-            let data = plain_content(mask, MOST).filter(|data| !data.is_empty())?;
+            let data = plain_content(mask, MOST.min(*left)).filter(|data| !data.is_empty())?;
+            *left = left.saturating_sub(data.len());
             let share = match bits {
                 8 => data
                     .iter()

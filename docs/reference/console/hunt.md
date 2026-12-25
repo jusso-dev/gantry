@@ -10,7 +10,7 @@ For everybody who can sign in. A hunt only looks at files that whoever starts it
 
 ## What is searched
 
-- Files of submissions, with the files that were taken out of archives and documents.
+- Files of submissions, with the files in archives and documents.
 - Files of transfers, as they came in. Archives, documents, and mails are opened for it, up to five levels deep.
 
 Gantry searches the latest files first, up to 200,000. It does not go through [storage](storage.md) in the cloud, and not through files whose contents have been deleted since.
