@@ -93,6 +93,8 @@ The API does the same; see [Storage scans](reference/API_REFERENCE.md#storage-sc
 
 Other tags stay as they are. Both clouds allow ten on a file; if there is no room for two more, Gantry leaves the file untagged and says so.
 
+It does not work the other way round: in both clouds, somebody who writes tags on a file replaces all that it has, and the verdict is gone. The file can then not be read by others until it is scanned again (**Rescan everything**). So set other tags when a file is uploaded, not later.
+
 A new file, or a new version of one, has no tag until it is scanned. So let people read only what is tagged `clean`, and nothing is read before Gantry has seen it.
 
 **Nobody else may write these tags,** or whoever uploads malware can also call it clean.
