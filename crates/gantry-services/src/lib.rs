@@ -1,4 +1,5 @@
 pub mod binary_inspector;
+mod bitcoin;
 pub mod cdr;
 pub mod characterize;
 pub mod clamav;

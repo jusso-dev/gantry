@@ -120,6 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- Random letters and digits, such as those of an attachment, are no longer reported as Bitcoin addresses. Real ones have a checksum, which is verified.
 - A request with several files is refused where only one is taken. Before, the others were left out without a word.
 - Errors in JSON and in addresses look like all other errors, and name the field.
 - **Syncs with threat intelligence platforms were incomplete:** only the first page of a TAXII collection, always the same 2,000 attributes of MISP, and the newest 500 indicators of OpenCTI. All pages are fetched now, and a sync that was interrupted goes on where it stopped.

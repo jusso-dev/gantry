@@ -12,8 +12,24 @@ pub const NAMES: [&str; 27] = [
     "a.bat", "a.txt", "a.json", "a.lnk", "a.url", "a.iso", "a.one",
 ];
 
+/// Let the QR library panic, which the code that calls it expects. Any other panic still ends the
+/// run.
+pub fn let_qr_library_panic() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let end_the_run = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let place = info.location().map(|l| l.file()).unwrap_or_default();
+            if !place.contains("/rqrr-") {
+                end_the_run(info);
+            }
+        }));
+    });
+}
+
 /// Split fuzzer input into a file name and the file's content.
 pub fn named_file(data: &[u8]) -> Option<(&'static str, &[u8])> {
+    let_qr_library_panic();
     let (first, content) = data.split_first()?;
     Some((NAMES[usize::from(*first) % NAMES.len()], content))
 }

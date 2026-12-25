@@ -8,6 +8,7 @@ use gantry_models::{ServiceSpec, ServiceStage};
 use regex::Regex;
 use serde::Serialize;
 
+use crate::bitcoin;
 use crate::sdk::{
     heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
     ServiceOutput, ServiceRequest,
@@ -576,10 +577,7 @@ fn scan_iocs_in_text(text: &str, source: &str, iocs: &mut IocCollector) {
                 break;
             }
             let val = m.as_str();
-            // Require a mix of digits and letters to reduce false positives on random tokens
-            let has_digit = val.bytes().any(|b| b.is_ascii_digit());
-            let has_alpha = val.bytes().any(|b| b.is_ascii_alphabetic());
-            if has_digit && has_alpha && iocs.crypto_wallets.insert(val.to_string()) {
+            if bitcoin::is_address(val) && iocs.crypto_wallets.insert(val.to_string()) {
                 push_ioc_row(iocs, "btc_wallet", val.to_string(), source);
             }
         }

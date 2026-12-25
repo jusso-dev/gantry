@@ -310,6 +310,18 @@ fn what_a_code_says_is_checked_for_sensitive_data() {
     }
 }
 
+/// The library that reads the codes stops with a panic at this one.
+#[test]
+fn a_code_that_cannot_be_read_is_reported_and_taken_out() {
+    let drawn = include_bytes!("fixtures/qr_library_panic.txt");
+    let output = as_text(&read("note.txt", drawn));
+    assert!(output.contains("could not be read"), "{output}");
+    let mut policy = CdrPolicy::preset_default();
+    policy.image.qr_codes = PolicyAction::Sanitise;
+    let (report, output) = protect_bytes(drawn, "", "note.txt", &policy);
+    assert_eq!((report.outcome, output), (CdrOutcome::Disallowed, None));
+}
+
 /// Writes the files above to where the fuzzer starts from. The first byte stands for the name, in
 /// the order of `NAMES` in `fuzz/src/lib.rs`.
 #[test]

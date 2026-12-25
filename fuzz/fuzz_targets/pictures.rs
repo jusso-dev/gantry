@@ -10,6 +10,7 @@ use libfuzzer_sys::fuzz_target;
 use lopdf::{dictionary, Dictionary, Document, Object, Stream};
 
 fuzz_target!(|data: &[u8]| {
+    gantry_fuzz::let_qr_library_panic();
     static START: Once = Once::new();
     START.call_once(|| enable_without_models(Duration::from_secs(5)));
     let Some((&[kind, a, b, c, d, e], rest)) = data.split_first_chunk::<6>() else {

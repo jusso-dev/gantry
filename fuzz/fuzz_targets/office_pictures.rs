@@ -10,6 +10,7 @@ use gantry_services::{read_ole2, rtf_objects};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    gantry_fuzz::let_qr_library_panic();
     static START: Once = Once::new();
     START.call_once(|| enable_without_models(Duration::from_secs(5)));
     let Some((kind, rest)) = data.split_first() else {

@@ -53,6 +53,15 @@ impl QrCodes {
         format!("QR code: {}", texts.join(", "))
     }
 
+    /// Add the codes of another picture, whose places mean nothing here.
+    fn join(&mut self, other: Self) {
+        let texts = other.texts.into_iter().map(Some);
+        for text in texts.chain(std::iter::repeat_n(None, other.unreadable)) {
+            let apart = 2 * self.places.len() as i64;
+            self.add(text, [apart, 0, apart + 1, 1]);
+        }
+    }
+
     fn add(&mut self, text: Option<String>, place: Edges) {
         let known = self.places.iter().position(|p| overlaps(p, &place));
         match (text, known) {
@@ -135,16 +144,39 @@ pub fn in_picture(picture: &GrayImage) -> QrCodes {
 
 fn look(picture: &GrayImage, scale: f64, found: &mut QrCodes) {
     let (width, height) = picture.dimensions();
-    let mut prepared =
-        PreparedImage::prepare_from_greyscale(width as usize, height as usize, |x, y| {
-            picture.get_pixel(x as u32, y as u32).0[0]
+    let codes = unless_it_panics(|| {
+        let mut prepared =
+            PreparedImage::prepare_from_greyscale(width as usize, height as usize, |x, y| {
+                picture.get_pixel(x as u32, y as u32).0[0]
+            });
+        let grids = prepared.detect_grids().into_iter().take(MAX_CODES);
+        let codes = grids.map(|grid| {
+            let text = unless_it_panics(|| {
+                let mut raw = Vec::new();
+                let is_read = grid.decode_to(&mut raw).is_ok();
+                is_read.then(|| String::from_utf8_lossy(&raw).into_owned())
+            });
+            (text.flatten(), edges(&grid.bounds, scale))
         });
-    for grid in prepared.detect_grids().into_iter().take(MAX_CODES) {
-        let mut raw = Vec::new();
-        let is_read = grid.decode_to(&mut raw).is_ok();
-        let text = is_read.then(|| String::from_utf8_lossy(&raw).into_owned());
-        found.add(text, edges(&grid.bounds, scale));
+        codes.collect::<Vec<_>>()
+    });
+    // There may be a code that a phone can read, so nothing in the picture can be relied on.
+    let whole = [
+        Point { x: 0, y: 0 },
+        Point {
+            x: width as i32,
+            y: height as i32,
+        },
+    ];
+    let whole = edges(&[whole[0], whole[1], whole[0], whole[1]], scale);
+    for (text, place) in codes.unwrap_or_else(|| vec![(None, whole)]) {
+        found.add(text, place);
     }
+}
+
+/// The library stops with a panic at some distorted pictures.
+fn unless_it_panics<T>(read: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).ok()
 }
 
 fn edges(corners: &[Point; 4], scale: f64) -> Edges {
@@ -198,9 +230,7 @@ pub fn in_text(text: &str) -> QrCodes {
         if drawing.len() * 2 + 1 >= MIN_MODULES {
             for picture in [painted(&drawing, 16), painted(&drawing, 8)] {
                 let codes = in_picture(&picture);
-                for text in codes.texts {
-                    found.add(Some(text), [found.places.len() as i64 * 2, 0, 0, 0]);
-                }
+                found.join(codes);
             }
         }
         drawing.clear();
@@ -359,8 +389,8 @@ pub fn in_html(source: &str) -> QrCodes {
     let shapes = has_shapes.then(|| painted_squares(&svg_squares::operations(source)));
     let drawn = tables.into_iter().chain(shapes.flatten());
     let drawn = drawn.map(|picture| in_picture(&picture));
-    for text in shown.into_iter().chain(drawn).flat_map(|codes| codes.texts) {
-        found.add(Some(text), [found.places.len() as i64 * 2, 0, 0, 0]);
+    for codes in shown.into_iter().chain(drawn) {
+        found.join(codes);
     }
     found
 }
