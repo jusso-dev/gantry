@@ -2298,6 +2298,7 @@ impl Dispatcher {
                         "One or more extracted IOC tags matched an enabled badlist entry."
                             .to_string(),
                     ),
+                    signature_id: None,
                 });
                 sections.push(sec);
             }
@@ -2446,6 +2447,7 @@ impl Dispatcher {
         })
     }
 
+    /// Count what matched, for each heuristic and signature that may say so.
     fn update_heuristic_stats(
         &self,
         parent_c12n: &str,
@@ -2461,34 +2463,45 @@ impl Dispatcher {
 
             if let Some(ref h) = sec.heuristic {
                 if let Ok(Some(mut def)) = self.storage.db.get_heuristic(&h.heur_id) {
-                    let allowed = if self.storage.markings.enforce() {
-                        let def_c12n = if def.classification.trim().is_empty() {
-                            self.storage.markings.unrestricted()
-                        } else {
-                            def.classification.as_str()
-                        };
-                        self.storage
-                            .markings
-                            .document_dominates(def_c12n, &effective_sec_c12n)
-                            .unwrap_or(false)
-                            && self
-                                .storage
-                                .markings
-                                .is_accessible(def_c12n, &effective_sec_c12n)
-                                .unwrap_or(false)
-                    } else {
-                        true
-                    };
-                    if allowed {
+                    if self.may_count_for(&def.classification, &effective_sec_c12n) {
                         def.stats.record_hit(h.score, now);
                         let _ = self.storage.db.put_heuristic(&def);
                     }
+                }
+                if let Some(ref id) = h.signature_id {
+                    self.count_signature(id, h.score, &effective_sec_c12n, now);
                 }
             }
             if !sec.subsections.is_empty() {
                 self.update_heuristic_stats(&effective_sec_c12n, &sec.subsections, now);
             }
         }
+    }
+
+    fn count_signature(&self, id: &str, score: i32, c12n: &str, now: DateTime<Utc>) {
+        let may_count = |marking: &str| self.may_count_for(marking, c12n);
+        let counted = self
+            .storage
+            .db
+            .record_signature_hit(id, score, now, may_count);
+        if let Err(err) = counted {
+            warn!(error = %err, signature = id, "failed counting a match");
+        }
+    }
+
+    /// Whether those who see something with the marking `own` may know of a match with `c12n`.
+    fn may_count_for(&self, own: &str, c12n: &str) -> bool {
+        let markings = &self.storage.markings;
+        if !markings.enforce() {
+            return true;
+        }
+        let own = if own.trim().is_empty() {
+            markings.unrestricted()
+        } else {
+            own
+        };
+        markings.document_dominates(own, c12n).unwrap_or(false)
+            && markings.is_accessible(own, c12n).unwrap_or(false)
     }
 
     // =========================================================================

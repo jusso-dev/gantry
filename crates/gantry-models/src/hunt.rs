@@ -70,6 +70,8 @@ pub struct HuntRule {
     /// The file in the archive or document that the rule matched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inside: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside_sha256: Option<String>,
     pub strings: Vec<HuntString>,
 }
 

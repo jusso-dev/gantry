@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use gantry_markings::{ClassificationEngine, Preset};
 use gantry_models::{
-    ServiceSpec, ServiceStage, Signature, SignatureStatus, Stats, DEFAULT_CLASSIFICATION,
+    SectionHeuristic, ServiceSpec, ServiceStage, Signature, SignatureStatus, Stats,
+    DEFAULT_CLASSIFICATION,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -218,6 +219,8 @@ pub fn compute_signatures_fingerprint(signatures: &[Signature]) -> u64 {
 
 #[derive(Debug, Clone)]
 struct CompiledSignatureMeta {
+    /// `None` for rules that are no signature.
+    id: Option<String>,
     source: String,
     classification: String,
     description: Option<String>,
@@ -226,6 +229,7 @@ struct CompiledSignatureMeta {
 impl Default for CompiledSignatureMeta {
     fn default() -> Self {
         Self {
+            id: None,
             source: "yara".to_string(),
             classification: DEFAULT_CLASSIFICATION.to_string(),
             description: None,
@@ -287,6 +291,7 @@ impl CompiledYaraRuleset {
                 }
             };
             let meta = CompiledSignatureMeta {
+                id: Some(sig.id.clone()),
                 source: sig.source.clone(),
                 classification: sig.classification.clone(),
                 description: sig.description.clone(),
@@ -1146,14 +1151,17 @@ impl GantryService for YaraScannerService {
             let mut sec = SectionBuilder::new(format!("YARA Match: {}", hit.rule.name))
                 .table(&rows)
                 .classification(sig_meta.classification)
-                .heuristic(section_heuristic(
-                    "YARA-1",
-                    "YARA Signature Match",
-                    score,
-                    &attack_refs,
-                    sigs,
-                    description,
-                ))
+                .heuristic(SectionHeuristic {
+                    signature_id: sig_meta.id,
+                    ..section_heuristic(
+                        "YARA-1",
+                        "YARA Signature Match",
+                        score,
+                        &attack_refs,
+                        sigs,
+                        description,
+                    )
+                })
                 .tag("file.rule.yara", sig_tag);
 
             let implant = meta_str(&hit.rule.meta, &["implant", "malware_family", "family"])

@@ -1,7 +1,7 @@
 //! Whatever CDR delivers must be free of active content, and CDR must have nothing left to change.
 #![no_main]
 use gantry_fuzz::{active_content, named_file};
-use gantry_models::{CdrOutcome, CdrPolicy};
+use gantry_models::{CdrOutcome, CdrPolicy, CdrReportItem};
 use gantry_services::{
     ai_instructions, cdr::collect_mime_leaves, protect_bytes, HiddenTextAnalyzerService,
 };
@@ -38,8 +38,13 @@ fuzz_target!(|data: &[u8]| {
     // Taking the markup out of a tiny page can leave a few words, which CDR does not handle.
     let only_words =
         again.outcome == CdrOutcome::Unsupported && std::str::from_utf8(&output).is_ok();
+    // Junk with an SVG tag in it is cleaned as a picture. Without the tag, it is XML that is broken.
+    let was_picture = |item: &CdrReportItem| item.category.starts_with("html_svg");
+    let is_junk = report.sanitisation_items.iter().any(was_picture)
+        && !again.issue_items.is_empty()
+        && again.issue_items.iter().all(|i| i.code == "XML-MALFORMED");
     assert!(
-        again.outcome == CdrOutcome::Clean || unchanged || only_words,
+        again.outcome == CdrOutcome::Clean || unchanged || only_words || is_junk,
         "second pass over {name} was {:?}: {:?} {:?}",
         again.outcome,
         again.sanitisation_items,

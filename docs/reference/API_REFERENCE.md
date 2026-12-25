@@ -6481,7 +6481,7 @@ curl -sS -X POST "https://gantry.example/api/v4/hunt" \
 #### `GET /api/v4/hunt/{id}`
 **Auth:** `AuthUser`.
 **Response:** a `Hunt` with
-- `items`: the first 500 matches: `{ sha256, name, size, classification, at, rules, sid, transfer_id, transfer_status, went_out }[]`. `rules` has `{ name, inside, strings: { id, offset, before, snippet, after }[] }[]`, where `inside` is the file in the archive or document that matched. A match has the ID of a submission, or the ID and status of a transfer. `went_out` says how often the file went out, and is only there for approvers, auditors, and administrators.
+- `items`: the first 500 matches: `{ sha256, name, size, classification, at, rules, sid, transfer_id, transfer_status, went_out }[]`. `rules` has `{ name, inside, inside_sha256, strings: { id, offset, before, snippet, after }[] }[]`, where `inside` is the file in the archive or document that matched. A match has the ID of a submission, or the ID and status of a transfer. `went_out` is `{ sha256, with_it, unknown, without_it }`: how often what matched went out, on its own or in others, by what the receivers got. It is only there for approvers, auditors, and administrators, once the hunt is over.
 - `withheld`: matches that the caller may not see
 
 #### `POST /api/v4/hunt/{id}/stop`

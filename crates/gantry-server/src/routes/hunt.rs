@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use crate::auth::CallerAuth;
 use crate::error::{ApiError, ApiResult};
+use crate::look_back::{went_out, WentOut};
 use crate::request::{Json, Query};
 use crate::response::{ok, ApiJson};
 use crate::routes::signature::checked_yara;
@@ -40,9 +41,10 @@ pub struct HuntOverview {
 pub struct Found {
     #[serde(flatten)]
     file: HuntMatch,
-    /// How often the file went out, on its own or in others. Only for those who may look back.
+    /// How often what matched went out, on its own or in others. Only for those who may look back, and
+    /// once the hunt is over.
     #[serde(skip_serializing_if = "Option::is_none")]
-    went_out: Option<u64>,
+    went_out: Option<WentOut>,
     /// How the transfer stands that the file came with.
     #[serde(skip_serializing_if = "Option::is_none")]
     transfer_status: Option<QuarantineStatus>,
@@ -120,6 +122,7 @@ pub async fn get_hunt(
 ) -> ApiResult<ApiJson<HuntAndMatches>> {
     let mut hunt = find(&state, &caller, &id)?;
     let is_reviewer = caller_can_approve(&caller) || caller_can_audit(&caller);
+    let is_running = state.hunts.has(&hunt.id);
     let mut items = Vec::new();
     let mut withheld = 0;
     for file in std::mem::take(&mut hunt.matches) {
@@ -137,8 +140,8 @@ pub async fn get_hunt(
             withheld += 1;
             continue;
         }
-        let went_out = match is_reviewer {
-            true => Some(state.db().times_it_went_out(&file.sha256)?),
+        let went_out = match is_reviewer && !is_running {
+            true => Some(how_it_went_out(&state, &file)?),
             false => None,
         };
         items.push(Found {
@@ -152,6 +155,27 @@ pub async fn get_hunt(
         items,
         withheld,
     })
+}
+
+/// How the file went out, or the one in it that matched, if that is worse. An archive that was packed
+/// again is another file, but may still have what matched in it.
+fn how_it_went_out(state: &AppState, file: &HuntMatch) -> ApiResult<WentOut> {
+    let mut hashes: Vec<&str> = file
+        .rules
+        .iter()
+        .map(|rule| rule.inside_sha256.as_deref().unwrap_or(&file.sha256))
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    let mut worst = WentOut::default();
+    for sha256 in hashes {
+        let found = went_out(state.db(), sha256)?;
+        let badness = |w: &WentOut| (w.with_it, w.unknown, w.without_it);
+        if worst.sha256.is_empty() || badness(&found) > badness(&worst) {
+            worst = found;
+        }
+    }
+    Ok(worst)
 }
 
 /// `POST /api/v4/hunt/{id}/stop` — Stop a hunt. What it has found stays.

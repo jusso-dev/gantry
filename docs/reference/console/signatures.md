@@ -29,7 +29,7 @@ At most 100 rows, newest first (`last_modified DESC`). There is no paging and no
 | **Rule name** | Name, with the description below if set |
 | **Source** | `source` |
 | **Type** | `sig_type`, else `type`, else `yara` |
-| **Hits** | `stats.count`, or `0` |
+| **Hits** | How many times a rule of the signature matched (`stats.count`). Matches in files that are marked higher than the signature are not counted, and neither are results from the cache. |
 | **Modified** | Relative time of `last_modified` |
 | **Actions** | Try on stored files (crosshair, opens [Hunt](hunt.md) with the rule), edit (pencil, tooltip `Edit YARA rule`) and delete (bin, tooltip `Delete signature`) |
 

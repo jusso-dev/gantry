@@ -15,6 +15,7 @@ use gantry_models::{
 use gantry_services::cdr::extract_mime_parts;
 use gantry_store::{Datastore, LookBackMatch, StoreResult};
 use md5::Md5;
+use serde::Serialize;
 use serde_json::json;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -185,6 +186,35 @@ pub(crate) fn deliveries(
         all.push((passage, received));
     }
     Ok((all, times))
+}
+
+/// How often a file went out, on its own or in others, by what the receivers got of it.
+#[derive(Debug, Default, Clone, Serialize)]
+pub(crate) struct WentOut {
+    pub sha256: String,
+    /// They got the file.
+    pub with_it: u64,
+    /// They got a changed copy, and it is not known what is in it.
+    pub unknown: u64,
+    /// They got a changed copy without the file.
+    pub without_it: u64,
+}
+
+pub(crate) fn went_out(db: &Datastore, sha256: &str) -> StoreResult<WentOut> {
+    let mut found = WentOut {
+        sha256: sha256.to_string(),
+        ..WentOut::default()
+    };
+    for (outer, file, _) in db.files_that_went_out_with(sha256)? {
+        for (_, received) in deliveries(db, &outer, &file)?.0 {
+            match received {
+                Received::AsItWas | Received::StillInside => found.with_it += 1,
+                Received::Unknown => found.unknown += 1,
+                Received::Cleaned => found.without_it += 1,
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Who got a file, those with the worst of it first.

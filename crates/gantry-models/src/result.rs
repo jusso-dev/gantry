@@ -63,6 +63,9 @@ pub struct SectionHeuristic {
     pub attack_ids: Vec<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// The ID of the signature that matched, if it was one of Gantry's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_id: Option<String>,
 }
 
 /// Structured analysis section emitted by a service.
@@ -301,6 +304,7 @@ mod tests {
             signatures: BTreeMap::new(),
             attack_ids: Vec::new(),
             description: None,
+            signature_id: None,
         }
     }
 

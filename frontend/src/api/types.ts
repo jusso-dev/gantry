@@ -801,6 +801,14 @@ export interface HuntString {
   after: string;
 }
 
+/** How often a file went out, on its own or in others, by what the receivers got of it. */
+export interface WentOut {
+  sha256: string;
+  with_it: number;
+  unknown: number;
+  without_it: number;
+}
+
 export interface HuntMatch {
   sha256: string;
   name: string;
@@ -808,11 +816,11 @@ export interface HuntMatch {
   classification: string;
   at: string;
   /** `inside` is the file in the archive or document that matched. */
-  rules: Array<{ name: string; inside?: string; strings: HuntString[] }>;
+  rules: Array<{ name: string; inside?: string; inside_sha256?: string; strings: HuntString[] }>;
   sid: string | null;
   transfer_id: string | null;
-  /** How often the file went out. Only for reviewers. */
-  went_out?: number;
+  /** How often what matched went out. Only for reviewers, once the hunt is over. */
+  went_out?: WentOut;
   transfer_status?: string;
 }
 

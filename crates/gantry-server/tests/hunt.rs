@@ -92,7 +92,7 @@ async fn a_rule_finds_files_that_came_in_before_it_was_written() {
     let items = found["items"].as_array().unwrap();
     let first = items.iter().find(|i| i["name"] == "a.txt").unwrap();
     assert_eq!(
-        (&first["sid"], &first["went_out"]),
+        (&first["sid"], &first["went_out"]["with_it"]),
         (&json!(sid), &json!(0))
     );
     let string = &first["rules"][0]["strings"][0];
@@ -182,7 +182,11 @@ async fn a_rule_finds_files_that_were_transferred_and_says_if_they_went_out() {
         let item = items.iter().find(|i| i["name"] == name).unwrap();
         assert_eq!((&item["transfer_id"], &item["sid"]), (&id, &Value::Null));
         assert_eq!(is_released, name == "out.txt");
-        assert_eq!(item["went_out"], u64::from(is_released), "{item}");
+        assert_eq!(
+            item["went_out"]["with_it"],
+            u64::from(is_released),
+            "{item}"
+        );
     }
 }
 
@@ -248,15 +252,17 @@ async fn files_in_a_transferred_archive_are_searched() {
     use std::io::Write;
     let server = Server::new();
     let ada = server.person("ada", true);
-    let zip = |name: &str, content: &[u8]| {
+    let zip = |files: &[(&str, &[u8])]| {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default();
-        zip.start_file(name, options).unwrap();
-        zip.write_all(content).unwrap();
+        for (name, content) in files {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(content).unwrap();
+        }
         zip.finish().unwrap().into_inner()
     };
     let text = "see updates.cobalt.example. ".repeat(20);
-    let bytes = zip("inner.zip", &zip("notes/list.txt", text.as_bytes()));
+    let bytes = zip(&[("inner.zip", &zip(&[("notes/list.txt", text.as_bytes())]))]);
     let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     server.state.filestore().put(&sha256, &bytes).await.unwrap();
     let body = json!({
@@ -295,6 +301,31 @@ async fn files_in_a_transferred_archive_are_searched() {
     db.put_quarantine_item(&item).unwrap();
     let (_, found) = hunt(&server, &ada, json!({ "rule": RULE })).await;
     assert_eq!((&found["found"], &found["unsure"]), (&json!(0), &json!(1)));
+
+    // Cleaning packs an archive again, so another file goes out, with the same list in it.
+    let page = b"<html><body>Lists<script>run()</script></body></html>";
+    let sent = zip(&[("list.txt", text.as_bytes()), ("page.html", page)]);
+    let sent = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sent);
+    let body = json!({
+        "filename": "sent.zip", "content_base64": sent, "policy": "one-way-low-to-high",
+        "classification": "TLP:CLEAR", "target_classification": "TLP:GREEN",
+    });
+    let (status, reply) = server
+        .call(&ada, "post", "/api/v4/transfer/submit", &body)
+        .await;
+    assert_eq!(status, 200, "{reply}");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let transfer = &reply["api_response"]["transfer"];
+    assert_eq!(transfer["status"], "approved_released", "{transfer}");
+    assert_ne!(transfer["clean_sha256"], transfer["sha256"]);
+    let (_, found) = hunt(&server, &ada, json!({ "rule": RULE })).await;
+    assert_eq!(names(&found), ["sent.zip"]);
+    let went_out = &found["items"][0]["went_out"];
+    assert_eq!(went_out["with_it"], 1, "{went_out}");
+    assert_eq!(
+        went_out["sha256"],
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&text))
+    );
 }
 
 #[tokio::test]

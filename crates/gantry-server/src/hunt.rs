@@ -11,6 +11,7 @@ use gantry_models::{Hunt, HuntMatch, HuntRule, HuntString};
 use gantry_services::{files_inside, CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule};
 use gantry_store::{BlobStore, StoreResult, StoredFile};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::auth::CallerAuth;
@@ -251,7 +252,13 @@ fn search(
         seen += 1;
         let (matches, doubts) = ruleset.scan_and_doubts(&file);
         is_sure &= doubts.is_empty();
-        rules.extend(matches.iter().map(|m| in_short(m, &file, inside.clone())));
+        let sha256 = inside.as_ref().filter(|_| !matches.is_empty());
+        let sha256 = sha256.map(|_| hex::encode(Sha256::digest(&file)));
+        rules.extend(matches.iter().map(|m| HuntRule {
+            inside: inside.clone(),
+            inside_sha256: sha256.clone(),
+            ..in_short(m, &file)
+        }));
         if depth == deepest {
             continue;
         }
@@ -270,11 +277,12 @@ fn search(
     (rules, is_sure)
 }
 
-fn in_short(found: &RuleMatch, file: &[u8], inside: Option<String>) -> HuntRule {
+fn in_short(found: &RuleMatch, file: &[u8]) -> HuntRule {
     let strings = found.matches.iter().take(MOST_STRINGS);
     HuntRule {
         name: found.rule.name.clone(),
-        inside,
+        inside: None,
+        inside_sha256: None,
         strings: strings.map(|s| quote(s, file)).collect(),
     }
 }

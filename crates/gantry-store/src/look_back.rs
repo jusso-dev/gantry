@@ -359,19 +359,6 @@ impl Datastore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// How often a file went out, as it was, on its own or in others.
-    pub fn times_it_went_out(&self, sha256: &str) -> StoreResult<u64> {
-        let conn = self.conn()?;
-        let mut query = conn.prepare_cached(
-            "WITH outer(sha256) AS (SELECT lower(?1)
-                UNION SELECT outer_sha256 FROM file_contents WHERE sha256 = lower(?1))
-             SELECT (SELECT COUNT(*) FROM passages WHERE clean_sha256 IN outer)
-                + (SELECT COUNT(*) FROM passages WHERE sha256 IN outer AND clean_sha256 IS NULL)",
-        )?;
-        let count: i64 = query.query_row([sha256], |r| r.get(0))?;
-        Ok(count as u64)
-    }
-
     /// `false` if this was found before.
     pub fn add_look_back_finding(&self, finding: &LookBackFinding) -> StoreResult<bool> {
         let conn = self.conn()?;

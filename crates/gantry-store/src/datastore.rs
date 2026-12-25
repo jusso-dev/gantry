@@ -3007,6 +3007,36 @@ impl Datastore {
     }
 
     /// Return all `DEPLOYED` signatures (optionally filtered by `sig_type`, e.g. `Some("yara")`).
+    /// Count a match of a signature, if it is there and `may_count` for its marking.
+    pub fn record_signature_hit(
+        &self,
+        id: &str,
+        score: i32,
+        at: DateTime<Utc>,
+        may_count: impl Fn(&str) -> bool,
+    ) -> StoreResult<()> {
+        let mut conn = self.conn()?;
+        // Several files can match at the same time, and somebody may be editing the signature.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let sql = "SELECT data FROM signatures WHERE id = ?1";
+        let data: Option<String> = tx.query_row(sql, [id], |r| r.get(0)).optional()?;
+        let Some(data) = data else {
+            return Ok(());
+        };
+        let mut signature: Signature = serde_json::from_str(&data)?;
+        if !may_count(&signature.classification) {
+            return Ok(());
+        }
+        signature.stats.record_hit(score, at);
+        let data = serde_json::to_string(&signature)?;
+        tx.execute(
+            "UPDATE signatures SET data = ?2 WHERE id = ?1",
+            params![id, data],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_deployed_signatures(&self, sig_type: Option<&str>) -> StoreResult<Vec<Signature>> {
         let conn = self.conn()?;
         let mut out = Vec::new();

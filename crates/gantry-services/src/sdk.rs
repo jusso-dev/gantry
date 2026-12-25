@@ -689,6 +689,7 @@ pub(crate) fn section_heuristic(
         signatures,
         attack_ids: attack_ids.iter().map(|s| (*s).to_string()).collect(),
         description: Some(description.into()),
+        signature_id: None,
     }
 }
 

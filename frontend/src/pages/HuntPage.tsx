@@ -3,7 +3,7 @@ import type { FormEvent, RefObject } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { ChevronRight, Loader2 } from 'lucide-react';
 import { apiRequest } from '../api/client';
-import type { Hunt, HuntAndMatches, HuntMatch } from '../api/types';
+import type { Hunt, HuntAndMatches, HuntMatch, WentOut } from '../api/types';
 import { ClassificationBadge } from '../components/ClassificationBadge';
 import { CopyButton } from '../components/CopyButton';
 import { Field, FormError } from '../components/Field';
@@ -565,8 +565,27 @@ const TRANSFER_STATES: Record<string, string> = {
   expired: 'expired',
 };
 
+const times = (n: number) => (n === 1 ? 'once' : `${count(n)} times`);
+
+function HowItWentOut({ went }: { went: WentOut }) {
+  if (went.with_it + went.unknown === 0) {
+    if (went.without_it === 0) return null;
+    return <p className="text-xs text-[var(--color-ink-2)]">Only cleaned copies went out, without this file.</p>;
+  }
+  const isBad = went.with_it > 0;
+  return (
+    <p className={`text-xs font-medium ${isBad ? 'text-[var(--verdict-critical)]' : 'text-[var(--verdict-suspicious)]'}`}>
+      {isBad
+        ? `It went out ${times(went.with_it)}.`
+        : `A changed copy went out ${times(went.unknown)}, and it is not known what is in it.`}{' '}
+      <Link to={`/look-back?check=${went.sha256}#check-hashes`} className="underline underline-offset-2">
+        See who got it
+      </Link>
+    </p>
+  );
+}
+
 function Match({ item, isOneRule }: { item: HuntMatch; isOneRule: boolean }) {
-  const went = item.went_out ?? 0;
   const page = item.sid
     ? `/submission/${encodeURIComponent(item.sid)}/${item.sha256}`
     : item.transfer_id && item.transfer_status
@@ -587,14 +606,7 @@ function Match({ item, isOneRule }: { item: HuntMatch; isOneRule: boolean }) {
           item.name
         )}
       </h3>
-      {went > 0 && (
-        <p className="text-xs font-medium text-[var(--verdict-critical)]">
-          It went out {went === 1 ? 'once' : `${count(went)} times`}.{' '}
-          <Link to={`/look-back?check=${item.sha256}#check-hashes`} className="underline underline-offset-2">
-            See who got it
-          </Link>
-        </p>
-      )}
+      {item.went_out && <HowItWentOut went={item.went_out} />}
       {item.rules.map((rule, at) => (
         <div key={at} className="text-xs text-[var(--color-ink-2)] [overflow-wrap:anywhere]">
           {(!isOneRule || rule.inside) && (

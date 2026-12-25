@@ -230,6 +230,7 @@ mod tests {
             signatures: BTreeMap::new(),
             attack_ids: vec!["T1027".to_string()],
             description: None,
+            signature_id: None,
         });
         let mut child = ResultSection::new("Child");
         child.heuristic = Some(SectionHeuristic {
@@ -239,6 +240,7 @@ mod tests {
             signatures: BTreeMap::new(),
             attack_ids: vec![],
             description: None,
+            signature_id: None,
         });
         root.subsections.push(child);
 

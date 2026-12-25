@@ -129,6 +129,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **The Signatures page counts matches.** The **Hits** column always said 0.
 - **S3 and Azure objects whose names start with a slash can be pulled.** Connectors asked for the name without it, which is another object. "Folders" with something in them are not passed over any more.
 - Azure connectors send the ETag of a file they delete in the form that the standard has.
 - Forms with an error message do not jump to it with every letter that is typed.

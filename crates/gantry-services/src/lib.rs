@@ -1439,6 +1439,7 @@ mod tests {
                 signatures: BTreeMap::new(),
                 attack_ids: vec!["T1027".to_string()],
                 description: None,
+                signature_id: None,
             })
             .tag("file.behavior", "nested")
             .build();

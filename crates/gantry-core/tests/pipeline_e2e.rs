@@ -789,6 +789,7 @@ async fn e2e_bootstrap_preserves_overrides_external_worker_and_housekeeping() {
                 signatures: BTreeMap::new(),
                 attack_ids: vec!["T1059".to_string()],
                 description: Some("Flagged by external worker".to_string()),
+                signature_id: None,
             });
 
             worker_queue

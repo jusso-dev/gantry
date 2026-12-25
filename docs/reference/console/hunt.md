@@ -38,7 +38,7 @@ The first line says how many files match, and of how many. If something was not 
 
 Each match has its name, what the rule matched on with the text around it, its marking, and where it came from. The name leads to the submission or the transfer. If the rule matched a file in an archive, its name is there too. Up to 500 matches are listed, with five strings for each rule.
 
-**It went out once** is for approvers, auditors, and administrators. **See who got it** asks [Look back](look-back.md).
+**It went out once** is for approvers, auditors, and administrators. It means what matched: if that was a file in an archive, it also counts archives that Gantry cleaned and packed again. **See who got it** asks [Look back](look-back.md).
 
 - **Copy hashes** copies the SHA-256 of all matches that are listed, to put them on the badlist or to send them to somebody.
 - **Edit and hunt again** puts the rules into the form.

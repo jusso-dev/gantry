@@ -151,3 +151,31 @@ async fn a_file_is_analysed_as_what_it_is_called_now() {
     let later = submit(&engine, "jo", "TLP:CLEAR", "invoice", script).await;
     assert_eq!(services(&engine, &later).1, "code/batch");
 }
+
+#[tokio::test]
+async fn matches_are_counted_for_the_signature_that_they_are_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(dir.path());
+    let mut rule = engine.db().get_deployed_signatures(None).unwrap().remove(0);
+    let edited = rule.last_modified;
+    rule.id = "loader".to_string();
+    rule.data = r#"rule Loader { strings: $a = "loader-4471" condition: $a }
+        rule Second_Stage { strings: $a = "stage-4471" condition: $a }"#
+        .to_string();
+    rule.classification = "TLP:CLEAR".to_string();
+    engine.db().put_signature(&rule).unwrap();
+    let hits = || engine.db().get_signature("loader").unwrap().unwrap();
+    assert_eq!(hits().stats.count, 0);
+
+    submit(&engine, "jo", "TLP:CLEAR", "a.txt", b"loader-4471").await;
+    submit(&engine, "jo", "TLP:CLEAR", "b.txt", b"nothing").await;
+    assert_eq!(hits().stats.count, 1);
+    let both = b"loader-4471 and stage-4471";
+    submit(&engine, "jo", "TLP:CLEAR", "c.txt", both).await;
+    assert_eq!(hits().stats.count, 3);
+    // Those who see the signature must not learn that something they may not see matched.
+    submit(&engine, "boss", "TLP:RED", "d.txt", b"loader-4471 again").await;
+    let now = hits();
+    assert_eq!(now.stats.count, 3);
+    assert_eq!((now.last_modified, now.data), (edited, rule.data));
+}
