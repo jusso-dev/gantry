@@ -47,7 +47,8 @@ test('a rule is tried on stored files, and then saved as a signature', async ({ 
 
   // A transfer is opened on its page, and what went out leads to who got it. What was typed stays.
   await found.getByRole('link', { name: out }).click();
-  await expect(page.getByRole('heading', { name: out })).toBeVisible();
+  await expect(page).toHaveURL(/\/transfers\?id=/);
+  await expect(page.getByRole('button', { name: out, pressed: true })).toBeVisible();
   await page.goBack();
   await found.getByRole('link', { name: 'See who got it' }).click();
   await expect(page.getByText('1 receiver got the file: Partner agency')).toBeVisible();
