@@ -299,6 +299,13 @@ const CDR_CATALOGUE: &[CdrCatalogueEntry] = &[
         risk_level: "high",
         description: "Image dimension or pixel budget limit exceeded",
     },
+    CdrCatalogueEntry {
+        id: 4005,
+        code: "IMG-QRCODE",
+        category: "image.qr_codes",
+        risk_level: "medium",
+        description: "QR code in a picture, or drawn on a page",
+    },
     // Archive (5001..=5019)
     CdrCatalogueEntry {
         id: 5001,
@@ -782,6 +789,10 @@ pub struct ImagePolicyRules {
     pub metadata: PolicyAction,
     #[serde(default = "default_sanitise")]
     pub trailing_data: PolicyAction,
+    /// `Sanitise` paints over them. Tickets and invoices need theirs, so they stay unless somebody
+    /// decides otherwise.
+    #[serde(default = "default_allow")]
+    pub qr_codes: PolicyAction,
 }
 
 impl Default for ImagePolicyRules {
@@ -789,6 +800,7 @@ impl Default for ImagePolicyRules {
         Self {
             metadata: PolicyAction::Sanitise,
             trailing_data: PolicyAction::Sanitise,
+            qr_codes: PolicyAction::Allow,
         }
     }
 }
@@ -958,6 +970,7 @@ impl CdrPolicy {
             image: ImagePolicyRules {
                 metadata: PolicyAction::Sanitise,
                 trailing_data: PolicyAction::Disallow,
+                qr_codes: PolicyAction::Sanitise,
             },
             archive: ArchivePolicyRules {
                 recursive_cdr: true,
@@ -1023,6 +1036,7 @@ impl CdrPolicy {
             image: ImagePolicyRules {
                 metadata: PolicyAction::Allow,
                 trailing_data: PolicyAction::Sanitise,
+                qr_codes: PolicyAction::Allow,
             },
             archive: ArchivePolicyRules {
                 recursive_cdr: true,

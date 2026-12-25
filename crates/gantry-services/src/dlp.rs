@@ -25,6 +25,7 @@ use crate::ole2_text::{read_ole2, wide_runs};
 use crate::pdf_extras::{attached_files, pdf_attachments};
 use crate::pdf_text::pdf_shown_text;
 use crate::picture_text;
+use crate::qr_codes;
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
@@ -3475,7 +3476,9 @@ fn other_readings(source: &str) -> Vec<String> {
     let shown = displayed_text(cleaned.as_deref().unwrap_or(source)).or(cleaned);
     let plain = with_plain_letters(shown.as_deref().unwrap_or(source));
     let whole = whole_card_lines(source);
-    shown.into_iter().chain(plain).chain(whole).collect()
+    let codes = qr_codes::said_in(source);
+    let readings = shown.into_iter().chain(plain).chain(whole);
+    readings.chain(codes).collect()
 }
 
 /// Whether `text` has anything to redact, as it stands or as a reader sees it. Run on redacted
@@ -3605,7 +3608,10 @@ fn scan_picture(
         scan_picture(name, &picture, policy, custom_rules, collector);
     }
     let picture = match text {
-        Some(text) => picture_text::PictureText { text, unread: None },
+        Some(text) => picture_text::PictureText {
+            text,
+            ..Default::default()
+        },
         None => match picture_text::read_picture(bytes, name) {
             Some(picture) => picture,
             None => return,

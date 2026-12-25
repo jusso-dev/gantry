@@ -250,7 +250,7 @@ export const PAGES: DocPage[] = [
           },
           {
             title: 'Inspect the file',
-            body: 'On `Analysis Results`, expand each service card (for example `YaraScanner`, `FrankenStrings`, `BinaryInspector`, `ScriptDocAnalyzer`, `ProactiveDlp`, `VulnSbom`, `CdrSanitizer`). Use `Hex Viewer` and `Strings Viewer` for low-level detail and `Errors` for service failures.',
+            body: 'On `Analysis Results`, expand each service card (for example `YaraScanner`, `FrankenStrings`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `ProactiveDlp`, `VulnSbom`, `CdrSanitizer`). Use `Hex Viewer` and `Strings Viewer` for low-level detail and `Errors` for service failures.',
           },
           {
             title: 'Download or act on the file',

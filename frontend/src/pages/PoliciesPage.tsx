@@ -238,6 +238,12 @@ const IMAGE_RULES: Array<RuleDefinition<keyof ImagePolicy>> = [
     description: 'Appended bytes after image terminators (JPEG EOI, PNG IEND, GIF trailer) used to hide payloads.',
     risk: 'High',
   },
+  {
+    key: 'qr_codes',
+    label: 'QR Codes',
+    description: 'Codes in pictures, PDFs, and Office documents. People open their links on a phone, without seeing where they lead. Sanitise paints over them.',
+    risk: 'Medium',
+  },
 ];
 
 function normalizeOnDisallowedMember(raw: string): ArchiveDisallowedAction {

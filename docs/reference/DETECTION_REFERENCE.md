@@ -208,9 +208,9 @@ With `deep_scan`, the file is not dropped. Every other service still runs and it
 
 ## 5. Service reference
 
-Source: `builtin_services()` in `crates/gantry-services/src/lib.rs` line 87, which returns **18** services, and each service's `spec()`.
+Source: `builtin_services()` in `crates/gantry-services/src/lib.rs` line 87, which returns **19** services, and each service's `spec()`.
 
-All built-in services are native (in-process); none is an "external worker" in the Assemblyline sense. When the server runs with `GANTRY_CDR_SANDBOX=true` (the default), `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `ProactiveDlp`, `VulnSbom` and `CdrSanitizer` are executed in a resource-limited child process. Their specs and scoring are unchanged.
+All built-in services are native (in-process); none is an "external worker" in the Assemblyline sense. When the server runs with `GANTRY_CDR_SANDBOX=true` (the default), `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `ProactiveDlp`, `VulnSbom` and `CdrSanitizer` are executed in a resource-limited child process. Their specs and scoring are unchanged.
 
 | # | Service | Stage | Accepts (regex on file type) | Rejects | Timeout (s) | What it does | Can score | External dependency |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -221,17 +221,18 @@ All built-in services are native (in-process); none is an "external worker" in t
 | 5 | `FrankenStrings` | CORE | `.*` | `empty\|metadata/.*` | 45 | Extracts ASCII and UTF-16LE strings, IOCs (URLs, public IPv4, domains, e-mails, registry keys, paths, wallets), PowerShell `-EncodedCommand` and Base64 payloads, single-byte XOR strings. | Yes: `FS-1..4` | None |
 | 6 | `YaraScanner` | CORE | `.*` | `empty\|metadata/.*` | 30 | Pure-Rust YARA engine running every `DEPLOYED` YARA signature visible at the submission's classification. | Yes: `YARA-1` (rule score), `YARA-2` (0) | None |
 | 7 | `ScriptDocAnalyzer` | CORE | `code/.*\|document/pdf\|document/office/.*\|document/odt/.*\|image/svg\|text/.*\|archive/apk\|archive/jar\|archive/zip` | `empty\|metadata/.*` | 45 | PDF active-content keywords, HTML/JavaScript obfuscation, script execution patterns, Office/ODF/RTF macro and DDE indicators. | Yes: `SCR-1..6` | None |
-| 8 | `ProactiveDlp` | CORE | `.*` | `empty\|image/.*\|audio/.*\|video/.*` | 15 | Secrets, financial identifiers, government IDs, PII and custom rules, with checksum and context validation. | Yes: `DLP-1..3` | None |
-| 9 | `VulnSbom` | CORE | `.*` | `empty\|image/.*\|audio/.*\|video/.*` | 20 | Builds a CycloneDX 1.5 SBOM from manifests, archives and PE version info, and matches components to advisories. | Yes: `VULN-1`, `VULN-2`; `VULN-3` is 0 | Optional: `GANTRY_OSV_BUNDLE_PATH` (offline bundle), `GANTRY_OSV_ONLINE=true` (OSV.dev) |
-| 10 | `ClamAV` | CORE | `.*` | `empty` | 30 | Streams the file to `clamd` over TCP (`zINSTREAM`). | Yes: `CLAMAV-1`, `CLAMAV-2` | `GANTRY_CLAMD_ADDR` or `CLAMD_ADDR` |
-| 11 | `IcapMultiAv` | CORE | `.*` | `empty` | 45 | Sends the file to one or more RFC 3507 ICAP antivirus servers in parallel and applies a consensus quorum. | Yes: `ICAPAV-1..3` | `GANTRY_ICAP_AV_ENDPOINTS` |
-| 12 | `MetaDefenderCore` | CORE | `.*` | `empty` | 45 | Submits the file to an on-premises OPSWAT MetaDefender Core and applies a consensus quorum. | Yes: `MDCORE-1..3` | `GANTRY_METADEFENDER_CORE_URL` |
-| 13 | `MicrosoftDefender` | CORE | `.*` | `empty` | 45 | Runs the local Microsoft Defender command-line scanner (`mdatp` or `MpCmdRun`). | Yes: `MDE-1`, `MDE-2` | `GANTRY_MDE_LOCAL_CMD` |
-| 14 | `MetaDefender` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against OPSWAT MetaDefender Cloud v4. | Yes: `MD-1`, `MD-2` | `GANTRY_METADEFENDER_API_KEY` (or service param `api_key`) |
-| 15 | `VirusTotal` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against VirusTotal v3. | Yes: `VT-1`, `VT-2` | `GANTRY_VT_API_KEY` (or service param `api_key`) |
-| 16 | `CapeSandbox` | SECONDARY | `.*` | `empty` | 120 | Looks up (optionally submits) the file in a CAPEv2 sandbox and maps its `malscore`. | Yes: `CAPE-1`, `CAPE-2` | `GANTRY_CAPE_URL` (or service param `url`) |
-| 17 | `MicrosoftDefenderCloud` | SECONDARY | `.*` | `empty\|metadata/.*` | 20 | Hash lookup against the Microsoft Defender for Endpoint API plus tenant prevalence. | Yes: `MDE-CLOUD-1..3` | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET` |
-| 18 | `CdrSanitizer` | POST | `document/office/.*\|document/odt/.*\|document/pdf\|document/rtf\|document/email\|text/csv\|code/html\|image/svg.*\|image/jpeg\|image/png\|image/gif\|image/bmp\|image/webp\|archive/zip\|archive/apk\|archive/jar` | `empty\|metadata/.*` | 60 | Content disarm and reconstruction under the built-in `default` CDR policy; scores what it had to remove. | Yes: `CDR-1..3` |4) |
+| 8 | `QrCodeReader` | CORE | `image/.*\|document/.*\|text/.*\|code/(html\|xml\|hta)\|meta/.*` | `empty\|metadata/.*` | 45 | Reads QR codes and reports where they lead. | Yes: `QR-1..3` | None |
+| 9 | `ProactiveDlp` | CORE | `.*` | `empty\|image/.*\|audio/.*\|video/.*` | 15 | Secrets, financial identifiers, government IDs, PII and custom rules, with checksum and context validation. | Yes: `DLP-1..3` | None |
+| 10 | `VulnSbom` | CORE | `.*` | `empty\|image/.*\|audio/.*\|video/.*` | 20 | Builds a CycloneDX 1.5 SBOM from manifests, archives and PE version info, and matches components to advisories. | Yes: `VULN-1`, `VULN-2`; `VULN-3` is 0 | Optional: `GANTRY_OSV_BUNDLE_PATH` (offline bundle), `GANTRY_OSV_ONLINE=true` (OSV.dev) |
+| 11 | `ClamAV` | CORE | `.*` | `empty` | 30 | Streams the file to `clamd` over TCP (`zINSTREAM`). | Yes: `CLAMAV-1`, `CLAMAV-2` | `GANTRY_CLAMD_ADDR` or `CLAMD_ADDR` |
+| 12 | `IcapMultiAv` | CORE | `.*` | `empty` | 45 | Sends the file to one or more RFC 3507 ICAP antivirus servers in parallel and applies a consensus quorum. | Yes: `ICAPAV-1..3` | `GANTRY_ICAP_AV_ENDPOINTS` |
+| 13 | `MetaDefenderCore` | CORE | `.*` | `empty` | 45 | Submits the file to an on-premises OPSWAT MetaDefender Core and applies a consensus quorum. | Yes: `MDCORE-1..3` | `GANTRY_METADEFENDER_CORE_URL` |
+| 14 | `MicrosoftDefender` | CORE | `.*` | `empty` | 45 | Runs the local Microsoft Defender command-line scanner (`mdatp` or `MpCmdRun`). | Yes: `MDE-1`, `MDE-2` | `GANTRY_MDE_LOCAL_CMD` |
+| 15 | `MetaDefender` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against OPSWAT MetaDefender Cloud v4. | Yes: `MD-1`, `MD-2` | `GANTRY_METADEFENDER_API_KEY` (or service param `api_key`) |
+| 16 | `VirusTotal` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against VirusTotal v3. | Yes: `VT-1`, `VT-2` | `GANTRY_VT_API_KEY` (or service param `api_key`) |
+| 17 | `CapeSandbox` | SECONDARY | `.*` | `empty` | 120 | Looks up (optionally submits) the file in a CAPEv2 sandbox and maps its `malscore`. | Yes: `CAPE-1`, `CAPE-2` | `GANTRY_CAPE_URL` (or service param `url`) |
+| 18 | `MicrosoftDefenderCloud` | SECONDARY | `.*` | `empty\|metadata/.*` | 20 | Hash lookup against the Microsoft Defender for Endpoint API plus tenant prevalence. | Yes: `MDE-CLOUD-1..3` | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET` |
+| 19 | `CdrSanitizer` | POST | `document/office/.*\|document/odt/.*\|document/pdf\|document/rtf\|document/email\|text/csv\|code/html\|image/svg.*\|image/jpeg\|image/png\|image/gif\|image/bmp\|image/webp\|archive/zip\|archive/apk\|archive/jar` | `empty\|metadata/.*` | 60 | Content disarm and reconstruction under the built-in `default` CDR policy; scores what it had to remove. | Yes: `CDR-1..3` |4) |
 
 Notes:
 
@@ -243,7 +244,7 @@ Notes:
 
 ## 6. Heuristic reference
 
-This section lists all **50 heuristics registered by the 18 services**, plus **`BL-TAG`**, which the dispatcher adds and which is not registered as a definition. Scores shown are what the service emits. The "Cap" column is the registered `max_score`; the dispatcher caps a section score at that value. For every built-in heuristic the emitted score already equals the cap, except `EXT-3` (250, cap 500) and `YARA-1` (rule-defined, cap 2000).
+This section lists all **53 heuristics registered by the 19 services**, plus **`BL-TAG`**, which the dispatcher adds and which is not registered as a definition. Scores shown are what the service emits. The "Cap" column is the registered `max_score`; the dispatcher caps a section score at that value. For every built-in heuristic the emitted score already equals the cap, except `EXT-3` (250, cap 500) and `YARA-1` (rule-defined, cap 2000).
 
 The "Signature keys" column lists the keys the heuristic records in its `signatures` map. These are the names to use for a `signature` safelist entry (section 10.3).
 
@@ -277,6 +278,9 @@ The heuristic definitions also carry a `filetype` field. It is descriptive only;
 | `SCR-4` | Office Macro / DDE Indicators | ScriptDocAnalyzer | 500 | 500 | T1566.001 | indicator labels, see 6.8 |
 | `SCR-5` | PDF Link to a Network Share | ScriptDocAnalyzer | 500 | 500 | T1187 | `network_share` |
 | `SCR-6` | Shortcut That Runs a Command or Opens a Remote File | ScriptDocAnalyzer | 500 | 500 | T1204.002, T1187 | `runs_command`, `network_share`, `hidden_command`, `appended_data`, `gives_drives` |
+| `QR-1` | QR Code With a Link | QrCodeReader | 50 | 50 | T1204.001 | — |
+| `QR-2` | QR Code That Hides Where It Leads | QrCodeReader | 250 | 250 | T1204.001, T1027 | `forwarded`, `by_number`, `looks_like_another`, `with_user_name`, `names_a_person`, `not_a_web_address` |
+| `QR-3` | Email With a QR Code That Has a Link | QrCodeReader | 200 | 200 | T1566.002 | — |
 | `DLP-1` | Proactive DLP: Secrets / Credentials Detected | ProactiveDlp | 450 | 450 | T1552.001 | DLP rule IDs (secret category) |
 | `DLP-2` | Proactive DLP: Regulated PII / Financial Data Detected | ProactiveDlp | 300 | 300 | T1005 | DLP rule IDs (financial, government ID, PII) |
 | `DLP-3` | Proactive DLP: Custom Policy Match | ProactiveDlp | 200 | 200 | T1005 | custom rule IDs and `DLP-INSPECTION-LIMIT` |
@@ -403,7 +407,25 @@ Source: `crates/gantry-services/src/script_doc.rs`. The service picks **one** pa
 | `SCR-5` | A link, an action or a file reference in a PDF leads to a network share: `\\server\share`, `//server/share` or `file://server/share`. Opening one tells that server who the user is. Web addresses that a PDF links to are tagged `network.static.uri` and shares `network.static.unc_path`, also if they are in compressed parts. |
 | `SCR-6` | **Windows shortcuts (`.lnk`):** the target is a program that runs commands (`cmd`, `powershell`, `mshta`, `rundll32`, and about 30 more) and is given one; a path or the icon is on a network share; the command is longer than the 260 characters that Windows shows, or padded with 32 or more blanks; or 512 bytes or more follow the end. **By name:** `.url`, `.scf`, `.theme`, `desktop.ini`, `autorun.inf`, `.library-ms`, `.searchConnector-ms`, `.settingcontent-ms`, `.asx`, and `.jnlp` files that lead to a share, start a program, or hand a link to one; and `.rdp` files that give the other computer the local drives. Windows asks for some of these paths as soon as the folder is opened. |
 
-### 6.9 ProactiveDlp (`DLP-*`)
+### 6.9 QrCodeReader (`QR-*`)
+
+A code sends people to a website on a phone that nothing protects, and they cannot see where it leads before they scan it.
+
+**Where codes are found:** in pictures (PNG, JPEG, GIF, BMP, WebP, TIFF, ICO, TGA, PNM, QOI), of any size, turned, and light on dark; in the pictures of PDFs, Office, OpenDocument, and RTF files, web pages, and emails with their attachments; and drawn without a picture: with rectangles or thick lines on a PDF page or in an SVG drawing, with characters such as `█▀▄` or `##`, and with the cells of a table in a web page or email.
+
+**What is not read:** codes that are blurred so much that their squares run together, codes drawn with curves, such as those made of round dots, and other kinds, such as Data Matrix and Aztec. One that looks like a QR code and cannot be read is listed as such.
+
+| Heuristic | When |
+| --- | --- |
+| `QR-1` | A code has a web address, and nothing below applies. |
+| `QR-2` | The address goes through a link shortener or a website that sends people on (`forwarded`), names a computer by its number (`by_number`), has letters that look like others (`looks_like_another`), has a name before an `@` (`with_user_name`), or holds somebody's email address, also in Base64 (`names_a_person`). Or the code opens an app or a script (`not_a_web_address`). It replaces `QR-1`. |
+| `QR-3` | An email, or a file attached to it, has a code with a web address. It is added to the others. |
+
+Wi-Fi passwords, authenticator secrets, payments, and contacts are listed and do not score. Addresses become `network.static.uri` tags, so the badlist and threat feeds apply to them.
+
+What a code says is also checked for markings, caveats, dirty words, and sensitive data, like other text in pictures, but without needing the models for that.
+
+### 6.10 ProactiveDlp (`DLP-*`)
 
 Source: `crates/gantry-services/src/dlp.rs` (`build_dlp_service_output`, line 3503). See section 8 for rules.
 
@@ -413,7 +435,7 @@ Source: `crates/gantry-services/src/dlp.rs` (`build_dlp_service_output`, line 35
 
 Findings with action `allow` are discarded and never score. Severity and the action taken (detect, redact, block) do not change the score.
 
-### 6.10 VulnSbom (`VULN-*`)
+### 6.11 VulnSbom (`VULN-*`)
 
 Source: `crates/gantry-services/src/sbom_vuln.rs`.
 
@@ -424,15 +446,15 @@ Source: `crates/gantry-services/src/sbom_vuln.rs`.
 - With the sandbox on, the worker lists the components, and the server looks them up. If the bundle cannot be read or OSV.dev cannot be asked, the result says so.
 - `VULN-3` (0) marks the SBOM section.
 
-### 6.11 External engines
+### 6.12 External engines
 
 `CLAMAV-*`, `ICAPAV-*`, `MDCORE-*`, `MDE-*`, `MD-*`, `VT-*`, `CAPE-*` and `MDE-CLOUD-*` are described in section 11.
 
-### 6.12 CdrSanitizer (`CDR-*`)
+### 6.13 CdrSanitizer (`CDR-*`)
 
 See section 9. Each of `CDR-1`, `CDR-2` and `CDR-3` fires at most once per file, whatever the number of items.
 
-### 6.13 `BL-TAG` (dispatcher)
+### 6.14 `BL-TAG` (dispatcher)
 
 Added by the dispatcher after any service's result contains a tag whose `(tag type, value)` matches an enabled, unexpired, visible badlist tag entry. Scores +1000, cannot be cancelled by any safelist, and is added **once per service result** that carried such a tag. If FrankenStrings and ScriptDocAnalyzer both tag the same badlisted URL on one file, that file receives 2000 from `BL-TAG`.
 
@@ -605,6 +627,7 @@ Sources: `crates/gantry-models/src/cdr.rs` (catalogue and policy), `crates/gantr
 
 - **PDFs:** external links (`PDF-URI`) are `CDR-2` items. `/Info` metadata (`PDF-META`), internal links and the page to show first (`PDF-GOTO`), signatures (`PDF-SIG`), unreachable objects or incremental updates (`PDF-PRUNE`), and re-encoded pictures (`PDF-IMAGE`) are listed in the table but do not score, unless they could not be made safe.
 - **OOXML:** external links (`OOXML-EXTREL`), hidden data and field codes are `CDR-2` items. Document properties (`OOXML-META`), comments, tracked changes, custom XML, internal links, fonts, pictures and signatures are listed but do not score.
+- **QR codes** stay, and `IMG-QRCODE` lists what they say. `strict` paints over them.
 - **Images:** metadata (`IMG-METADATA`, `IMG-EXIF`, `IMG-COM`) and saving the picture again (`IMG-REENCODE`) are listed but do not score.
 - **Web pages, drawings, and email:** style sheets (`HTML-LINK`, `HTML-STYLE` for `<style>`), the standard document type of SVG (`SVG-DOCTYPE`), and mail headers that show the route of a message (`EML-HEADER`) do not score. Scripts, event handlers, frames, and forwarding to another page do. In an email, what is found in the body or an attachment scores under its own code.
 - **Text formats:** comments, and writing XML, JSON, and text in a uniform way (`XML-COMMENT`, `XML-CANON`, `JSON-CANON`, `TXT-REBUILT`) do not score.
@@ -620,7 +643,7 @@ Other presets (`strict`, `permissive`) exist, but the pipeline service always us
 - A chart or table inside an OpenDocument file is rebuilt like the document around it. Other embedded objects are removed, and nothing in the document points to them any more.
 - Fields, such as a page number, a date, or the title on a cover page, are kept as the text that they show. Fields that load something or start a program (`DDE`, `LINK`, `INCLUDETEXT`, `INCLUDEPICTURE`) are removed in RTF files together with their text.
 
-### 9.3 Permanent catalogue (64 items)
+### 9.3 Permanent catalogue (65 items)
 
 The catalogue gives each finding a permanent numeric ID. The "Scores as" column shows how the code maps to a heuristic in the service.
 
@@ -665,6 +688,7 @@ The catalogue gives each finding a permanent numeric ID. The "Scores as" column 
 | 4002 | `IMG-TRAILING` | image.trailing_data | high | Trailing polyglot data appended after image EOF or IEND marker | CDR-1; none if it is only zeros |
 | 4003 | `IMG-REENCODE` | image.structure | low | Image pixel buffer decoded and cleanly re-encoded | None; CDR-2 if it was blocked |
 | 4004 | `IMG-DIMLIMIT` | image.structure | high | A picture is over 52 megapixels or 16,384 pixels on a side, or its pixels take more than 200 MiB | CDR-1 |
+| 4005 | `IMG-QRCODE` | image.qr_codes | medium | QR code in a picture, or drawn on a page | None |
 | 5001 | `ARCH-ZIPSLIP-NORM` | archive.unsafe_entry_paths | high | Unsafe archive entry path (Zip Slip) normalised | CDR-1 |
 | 5002 | `ARCH-ZIPSLIP-DENY` | archive.unsafe_entry_paths | high | Unsafe archive entry path (Zip Slip) disallowed | CDR-1 |
 | 5003 | `ARCH-EXEC` | archive.strip_executables | high | Executable archive member stripped or blocked | CDR-1 |

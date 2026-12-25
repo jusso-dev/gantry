@@ -1258,7 +1258,8 @@ fn component_schemas() -> Value {
                     "type": "object",
                     "properties": {
                         "metadata": { "$ref": "#/components/schemas/PolicyAction" },
-                        "trailing_data": { "$ref": "#/components/schemas/PolicyAction" }
+                        "trailing_data": { "$ref": "#/components/schemas/PolicyAction" },
+                        "qr_codes": { "$ref": "#/components/schemas/PolicyAction" }
                     }
                 },
                 "archive": {

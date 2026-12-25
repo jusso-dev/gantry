@@ -38,7 +38,7 @@ Verify these five items before exposing Gantry to users or network traffic:
 
 ### 2. Kernel-Enforced Parser & CDR Sandboxing (`seccomp-bpf` + `setrlimit`, On by Default)
 - `--cdr-sandbox` (`GANTRY_CDR_SANDBOX=true`) is **enabled by default** in both `ServerConfig` and Docker.
-- When enabled, Deep CDR (`gantry --cdr-worker`) **and** all 5 untrusted triage parsers (`Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `ProactiveDlp`, `VulnSbom` via `gantry --parser-worker`) run in short-lived child processes with:
+- When enabled, Deep CDR (`gantry --cdr-worker`) **and** all 6 untrusted triage parsers (`Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `ProactiveDlp`, `VulnSbom` via `gantry --parser-worker`) run in short-lived child processes with:
   - **Cleared environment:** Zero secrets, API keys, or callback tokens inherited from the parent server.
   - **OS `setrlimit` caps:** `RLIMIT_CORE=0`, `RLIMIT_CPU = timeout_secs + 5s`, `RLIMIT_NOFILE=64`, Linux `RLIMIT_AS=512 MiB`, bounded concurrency semaphores, and strict parent wall-clock `kill_on_drop(true)`.
   - **Linux `seccomp-bpf` syscall lockdown (`x86_64` & `aarch64`):** `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`, and a strict BPF filter installed after stdin is closed — allowing only pure-compute heap allocation (with `W^X`, blocking `PROT_EXEC`) and already-open stdio writes, and killing the worker (`SECCOMP_RET_KILL_PROCESS` / `SIGSYS`) on any `open`/`openat`, `socket`/`connect`, or `execve`/`fork`/`clone` call.
@@ -292,7 +292,7 @@ Every rule across all five format groups accepts one of three dispositions:
 | :--- | :--- |
 | **PDF** | `javascript`, `actions` (`/OpenAction`, `/AA`, `/Launch`), `acroform` (AcroForm/XFA), `embedded_files`, `external_links`, `internal_hyperlinks`, `embedded_images`, `digital_signatures`, `value_outside_reasonable_limits`, `metadata` |
 | **Office / OOXML** | `macros` (`vbaProject.bin`), `activex`, `embedded_files` (OLE), `external_links` (remote templates), `internal_hyperlinks`, `dde`, `field_codes`, `embedded_images`, `embedded_fonts`, `review_comments`, `tracked_changes`, `hidden_data`, `digital_signatures`, `metadata` |
-| **Images** | `metadata` (EXIF/XMP/ICC/PNG text chunks), `trailing_data` (polyglot bytes past EOI/IEND) — full pixel decode & re-encode for JPEG, PNG, GIF, BMP, WebP |
+| **Images** | `metadata` (EXIF/XMP/ICC/PNG text chunks), `trailing_data` (polyglot bytes past EOI/IEND), `qr_codes` (painted over with `sanitise`; also in PDFs, Office documents, and web pages) — full pixel decode & re-encode for JPEG, PNG, GIF, BMP, WebP |
 | **HTML / SVG** | `scripts`, `embedded_objects` (`<iframe>`/`<object>`/`<embed>`), `event_handlers` (`onload`/`onerror`), `external_uris` (`javascript:`/`data:`), `xml_entities` (DOCTYPE/XXE) |
 | **Archives (ZIP)** | `recursive`, `max_depth`, `max_files`, `executables`, `unsafe_entry_paths` (Zip Slip), `on_disallowed_member` (`sanitise` = remove the member, `disallow` = reject the whole archive, `allow` = pass through), `max_uncompressed_bytes`, `max_nested_archives`, `write_manifest` (`manifest.json`), `write_placeholders` (`.txt` notices for removed members) |
 
@@ -515,7 +515,7 @@ For automated pipeline callers invoking `POST /api/v4/transfer/submit`:
 
 ### 1. Enabling External Scanners, Microsoft Defender for Endpoint (MDE) & Pixel CDR (`/manage/services`)
 
-All 18 built-in services register automatically on startup. External connectors safely no-op until their environment variable is configured. Open **Detection → Services** (`/manage/services`) to toggle services, adjust timeouts/stages, or inspect parameters.
+All 19 built-in services register automatically on startup. External connectors safely no-op until their environment variable is configured. Open **Detection → Services** (`/manage/services`) to toggle services, adjust timeouts/stages, or inspect parameters.
 
 ![Built-in and External Analysis Services](assets/screenshots/05-services.png)
 
@@ -697,7 +697,7 @@ Report the spill through your agency's incident process before you start. It may
 | `--smtp-upstream-tls` | `GANTRY_SMTP_UPSTREAM_TLS` | `false` | Pass mail on only encrypted, to a server with a trusted certificate. For incoming mail, see `--smtp-tls-cert` in the [configuration reference](reference/CONFIGURATION.md#10-built-in-smtp-email-gateway) |
 | `--no-auth` | `GANTRY_NO_AUTH` | `false` | Local single-user lab mode (**never enable in production**) |
 | `--classification-preset` | `GANTRY_CLASSIFICATION_PRESET` | `tlp` | Classification scheme: `tlp` (TLP 2.0) or `au_pspf_ism` (`au-pspf-ism`) |
-| `--cdr-sandbox` | `GANTRY_CDR_SANDBOX` | `true` | Isolate Deep CDR (`--cdr-worker`) and all 5 untrusted triage parsers (`--parser-worker`) with Linux `seccomp-bpf` + `setrlimit` + cleared env |
+| `--cdr-sandbox` | `GANTRY_CDR_SANDBOX` | `true` | Isolate Deep CDR (`--cdr-worker`) and all 6 untrusted triage parsers (`--parser-worker`) with Linux `seccomp-bpf` + `setrlimit` + cleared env |
 | `--cookie-secure` | `GANTRY_COOKIE_SECURE` | `false` | Force `Secure` flag on `gantry_session` cookie (auto-on under `X-Forwarded-Proto: https`) |
 | `--cors-origins` | `GANTRY_CORS_ORIGINS` | *(same-origin)* | Comma-separated allowed CORS / CSRF origins |
 | `--service-api-key` | `GANTRY_SERVICE_API_KEY` | *(admin only)* | Shared secret for external workers calling `/api/v1/service/*` |

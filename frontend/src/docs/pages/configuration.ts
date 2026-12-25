@@ -243,7 +243,7 @@ GANTRY_MASTER_KEY_FILE=/run/secrets/gantry_master_key`,
           ['`--sandbox-selftest-probe` (hidden)', '(none)', '`open`, `socket` or `exec`', 'Unset', 'Forbidden action to attempt during the self-test.'],
         ]),
         bullets: [
-          'On (default): CDR (`gantry --cdr-worker`) and the `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `ProactiveDlp` and `VulnSbom` services (`gantry --parser-worker`) run in child processes of the same binary. On Linux x86_64 and aarch64 the children apply `setrlimit` limits and a seccomp-bpf filter; on other platforms only the resource limits apply. The start-up log field `sandbox_mode` reports which.',
+          'On (default): CDR (`gantry --cdr-worker`) and the `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `ProactiveDlp` and `VulnSbom` services (`gantry --parser-worker`) run in child processes of the same binary. On Linux x86_64 and aarch64 the children apply `setrlimit` limits and a seccomp-bpf filter; on other platforms only the resource limits apply. The start-up log field `sandbox_mode` reports which.',
           'Off: parsing runs inside the server process (`sandbox_mode="disabled (in-process)"`). Use `GANTRY_CDR_SANDBOX=false`, for development only.',
           'The setting also covers CDR in the ICAP server, the SMTP gateway, Gatekeeper evaluation, the `/api/v4/file/disarm` routes and MCP tools.',
           'Up to 8 CDR workers run at once. If none frees up within `min(timeout, 10)` seconds, the file fails closed with item `SYS-SANDBOX-BUSY`.',

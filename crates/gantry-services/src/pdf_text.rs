@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Encoding, Object};
 
+use crate::pdf_squares::painted_squares;
 use crate::picture_text::InlinePictures;
 
 /// Glyphs that cannot be read before the text as a whole counts as unread. Bullets and other
@@ -192,6 +193,9 @@ impl<'a> Reader<'a> {
             self.incomplete = true;
             return;
         };
+        self.inline_pictures
+            .drawn
+            .extend(painted_squares(&content.operations));
         let mut font = None;
         let mut pen = Pen {
             size: 1.0,

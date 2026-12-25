@@ -108,7 +108,7 @@ fn read_streams(bytes: &[u8], max_bytes: usize) -> Result<Vec<Ole2Stream>, Strin
                     bytes,
                 }),
         );
-        let is_picture = picture_text::is_enabled() && picture_text::is_picture(&content, "");
+        let is_picture = picture_text::is_picture(&content, "");
         if name.starts_with(ATTACHMENT) && (is_picture || read_drawing(&content).is_some()) {
             embedded = Some(name.to_string());
         }

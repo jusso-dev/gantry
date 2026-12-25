@@ -182,6 +182,7 @@ Subtitle: "Binary segment reconstruction stripping metadata chunks and appended 
 | --- | --- | --- | --- |
 | `EXIF / XMP / Text Metadata` | `images.metadata` (saved as both `images` and `image`) | Low | s / s / a |
 | `Trailing Polyglot Data` | `images.trailing_data` | High | s / d / s |
+| `QR Codes` | `images.qr_codes` | Medium | a / s / a |
 
 ### `Archives (ZIP)`
 

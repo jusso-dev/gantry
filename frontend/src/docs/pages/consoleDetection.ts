@@ -195,6 +195,7 @@ export const PAGES: DocPage[] = [
             { cells: ['`XML Entities / DTD`', '`html_svg.xml_entities`', 'High', 's / d / s'] },
             { cells: ['`EXIF / XMP / Text Metadata` (Images)', '`images.metadata` (saved as `images` and `image`)', 'Low', 's / s / a'] },
             { cells: ['`Trailing Polyglot Data` (Images)', '`images.trailing_data`', 'High', 's / d / s'] },
+            { cells: ['`QR Codes` (Images)', '`images.qr_codes`', 'Medium', 'a / s / a'] },
           ],
         },
       },

@@ -225,6 +225,8 @@ struct ImagePolicyInput {
     metadata: Option<PolicyAction>,
     #[serde(default)]
     trailing_data: Option<PolicyAction>,
+    #[serde(default)]
+    qr_codes: Option<PolicyAction>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -384,6 +386,7 @@ fn merge_policy_input(
         Some(i) => ImagePolicyRules {
             metadata: i.metadata.unwrap_or(base.image.metadata),
             trailing_data: i.trailing_data.unwrap_or(base.image.trailing_data),
+            qr_codes: i.qr_codes.unwrap_or(base.image.qr_codes),
         },
         None => base.image,
     };

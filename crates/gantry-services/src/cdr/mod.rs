@@ -26,6 +26,7 @@ pub use email::{
     collect_mime_leaves, decode_encoded_words, extract_mime_parts, replace_mime_leaves,
     LeafReplacement, MimeLeaf, MimePart, MimePartKind,
 };
+pub(crate) use html_svg::{parse_start_tag, ParsedStartTag};
 pub use watermark::{apply_image_watermark, apply_pdf_watermark};
 
 use std::collections::BTreeMap;
@@ -319,6 +320,15 @@ impl ReportCollector {
                 1,
             ),
         );
+    }
+
+    /// Tell which QR codes were left in a picture inside a document.
+    pub(crate) fn note_allowed_qr_codes(&mut self, picture: &CdrAnalysisReport, place: &str) {
+        for item in picture.allowed_items.iter().filter(|i| i.item_id == 4005) {
+            let mut item = item.clone();
+            item.location = format!("{place}::{}", item.location);
+            Self::push_capped(&mut self.allowed_items, item);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1049,8 +1059,18 @@ pub(crate) fn protect_bytes_with_budget(
         && report.outcome == CdrOutcome::Sanitised
         && out.as_deref().is_some_and(is_script)
         && !is_script(bytes);
+    // One in a picture can be painted over, but not one that is made of text or table cells.
+    let has_drawn_code = policy.image.qr_codes != PolicyAction::Allow
+        && matches!(report.engine.as_str(), "text-cdr" | "html-svg-cdr")
+        && out.as_deref().is_some_and(|out| {
+            let page = String::from_utf8_lossy(out);
+            !crate::qr_codes::in_html(&page).is_empty()
+        });
     let why = if !released {
         return (report, out);
+    } else if has_drawn_code {
+        "Rejected QR code: it is drawn with characters or table cells, so it cannot be painted over"
+            .to_string()
     } else if became_pdf {
         "Rejected cross-format polyglot: the cleaned content could also be read as a PDF"
             .to_string()

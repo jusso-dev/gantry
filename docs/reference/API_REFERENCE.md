@@ -4729,6 +4729,7 @@ There are 41 switches. Preset values:
 | `html_svg.xml_entities` | sanitise | disallow | sanitise |
 | `image.metadata` | sanitise | sanitise | allow |
 | `image.trailing_data` | sanitise | disallow | sanitise |
+| `image.qr_codes` | allow | sanitise | allow |
 | `archive.recursive_cdr` (bool) | true | true | true |
 | `archive.max_depth` (u32) | 3 | 3 | 3 |
 | `archive.max_files` (usize) | 64 | 64 | 64 |
@@ -4855,6 +4856,7 @@ Reserved ranges: 1001–1029 PDF; 2001–2029 OOXML; 3001–3019 HTML/SVG; 4001�
 | 4002 | IMG-TRAILING | image.trailing_data | high |
 | 4003 | IMG-REENCODE | image.structure | low |
 | 4004 | IMG-DIMLIMIT | image.structure | high |
+| 4005 | IMG-QRCODE | image.qr_codes | medium |
 | 5001 | ARCH-ZIPSLIP-NORM | archive.unsafe_entry_paths | high |
 | 5002 | ARCH-ZIPSLIP-DENY | archive.unsafe_entry_paths | high |
 | 5003 | ARCH-EXEC | archive.strip_executables | high |

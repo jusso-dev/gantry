@@ -3955,6 +3955,7 @@ pub(crate) fn protect_ooxml_with_budget(
                             policy,
                             started,
                         );
+                        collector.note_allowed_qr_codes(&img_rep, &name);
                         match img_rep.outcome {
                             CdrOutcome::Disallowed => {
                                 collector.record_issue(

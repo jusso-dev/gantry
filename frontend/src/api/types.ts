@@ -684,6 +684,7 @@ export interface HtmlSvgPolicy {
 export interface ImagePolicy {
   metadata: PolicyAction;
   trailing_data: PolicyAction;
+  qr_codes: PolicyAction;
 }
 
 export type ArchiveDisallowedAction = PolicyAction;

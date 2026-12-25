@@ -1,5 +1,6 @@
 use std::io::{Cursor, Read, Write};
 
+use base64::Engine as _;
 use gantry_models::{
     lookup_cdr_id, ArchiveManifest, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode,
 };
@@ -1184,4 +1185,55 @@ fn text_does_not_turn_into_a_script() {
     let (report, output) = clean("Meet\u{200B}ing\u{1B}[0m notes\n");
     assert_eq!(report.outcome, CdrOutcome::Sanitised);
     assert_eq!(output.unwrap(), b"Meeting notes\n");
+}
+
+/// They used to be passed on as they were.
+#[test]
+fn pictures_written_into_a_page_are_cleaned_like_others() {
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let dirty = [make_dirty_real_png(), b"HIDDEN-PAYLOAD".to_vec()].concat();
+    let page = format!(
+        "<html><body><p>Hello</p><img alt=a src=\"da\nta:image/png;base64,{}\">\
+         <a href='data:image/jpeg;base64,{}'>b</a><img src=\"data:image/gif;base64,{}\">\
+         <img src=\"https://example.com/logo.png\"></body></html>",
+        encode(&dirty),
+        encode(&make_dirty_real_jpeg()),
+        encode(b"GIF89a and nothing that a decoder could use"),
+    );
+    let policy = CdrPolicy::preset_default();
+    let (report, output) = protect_bytes(page.as_bytes(), "", "page.html", &policy);
+    assert_eq!(report.outcome, CdrOutcome::Sanitised);
+    let codes: Vec<&str> = report
+        .sanitisation_items
+        .iter()
+        .map(|i| i.code.as_str())
+        .collect();
+    assert!(codes.contains(&"IMG-TRAILING"), "{codes:?}");
+    assert!(codes.contains(&"IMG-CORRUPT"), "{codes:?}");
+
+    let output = String::from_utf8(output.unwrap()).unwrap();
+    assert!(output.contains("https://example.com/logo.png"));
+    assert_eq!(output.matches("\"#disarmed\"").count(), 1);
+    let pictures: Vec<_> = output.split("base64,").skip(1).collect();
+    assert_eq!(pictures.len(), 2);
+    for picture in pictures {
+        let picture = picture.split('"').next().unwrap();
+        let picture = base64::engine::general_purpose::STANDARD
+            .decode(picture)
+            .unwrap();
+        assert!(image::load_from_memory(&picture).is_ok());
+        assert!(!String::from_utf8_lossy(&picture).contains("HIDDEN-PAYLOAD"));
+    }
+    let (again, _) = protect_bytes(output.as_bytes(), "", "page.html", &policy);
+    assert_eq!(
+        again.outcome,
+        CdrOutcome::Clean,
+        "{:?}",
+        again.sanitisation_items
+    );
+
+    // Where a policy refuses such pictures, the page is refused.
+    let strict = CdrPolicy::preset_strict();
+    let (report, _) = protect_bytes(page.as_bytes(), "", "page.html", &strict);
+    assert_eq!(report.outcome, CdrOutcome::Disallowed);
 }

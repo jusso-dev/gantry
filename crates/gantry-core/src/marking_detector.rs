@@ -27,8 +27,8 @@ use gantry_services::pdf_extras::{pdf_attachments, pdf_notes};
 use gantry_services::xml_text::decode_xml_part;
 use gantry_services::{
     decode_encoded_words, displayed_text, extract_mime_parts, holds_encrypted_text, pdf_shown_text,
-    picture_text, preceded_document, read_ole2, rtf_objects, unpack_compressed, wide_runs,
-    with_plain_letters, without_invisible_characters, MimePartKind, Preceded,
+    picture_text, preceded_document, qr_codes, read_ole2, rtf_objects, unpack_compressed,
+    wide_runs, with_plain_letters, without_invisible_characters, MimePartKind, Preceded,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -279,6 +279,12 @@ fn inspect(
         }
         if let Some(text) = without_invisible_characters(&segments[i].text) {
             segments[i].text = text;
+        }
+        if let Some(text) = qr_codes::said_in(&segments[i].text) {
+            segments.push(ExtractedSegment {
+                source: segments[i].source.clone(),
+                text,
+            });
         }
         if let Some(text) = displayed_text(&segments[i].text) {
             segments.push(ExtractedSegment {

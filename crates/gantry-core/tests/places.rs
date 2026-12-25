@@ -8,7 +8,10 @@ use gantry_core::marking_detector::inspect_file_markings_and_keywords;
 use gantry_markings::{au_pspf_ism_config, ClassificationEngine};
 use gantry_models::DirectionalPolicy;
 use gantry_services::dlp::{redact_bytes_dlp, scan_bytes_dlp, DlpPolicy};
+use image::{ImageFormat, Luma};
 use lopdf::{dictionary, Dictionary, Document, Object, Stream, StringFormat};
+use qrcode::render::{svg, unicode::Dense1x2};
+use qrcode::{Color, QrCode};
 
 /// A part of an Office file, where `@` is the word, and `@1` and `@2` are its halves.
 const OFFICE: &[(&str, &str, &str, &str)] = &[
@@ -567,7 +570,58 @@ fn places(word: &str) -> Vec<(String, Vec<u8>)> {
             }
         }
     }
+    all.extend(qr_codes(word));
     all
+}
+
+/// `word` in a QR code, which a phone reads out as text.
+fn qr_codes(word: &str) -> Vec<(String, Vec<u8>)> {
+    let code = QrCode::new(format!("{word} - see the attached")).unwrap();
+    let mut png = Cursor::new(Vec::new());
+    let picture = code.render::<Luma<u8>>().module_dimensions(3, 3).build();
+    picture.write_to(&mut png, ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let docx = zip(
+        "",
+        &[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("word/document.xml", b"<x><w:t>Hello</w:t></x>"),
+            ("word/media/image1.png", &png),
+        ],
+    );
+    let width = code.width();
+    let is_dark = |i: &usize| code[(i % width, i / width)] == Color::Dark;
+    let squares: String = (0..width * width)
+        .filter(is_dark)
+        .map(|i| format!("{} {} 2 2 re f\n", i % width * 2, 400 - i / width * 2))
+        .collect();
+    let page = pdf(|doc, page, _| {
+        let squares = Stream::new(Dictionary::new(), squares.into_bytes());
+        page.set("Contents", doc.add_object(squares));
+    });
+    let cells: String = (0..width * width)
+        .map(|i| {
+            let row = if i % width == 0 { "<tr>" } else { "" };
+            let colour = if is_dark(&i) { "#000" } else { "#fff" };
+            format!("{row}<td bgcolor={colour}></td>")
+        })
+        .collect();
+    let drawn = code.render::<Dense1x2>().build();
+    let svg = code.render::<svg::Color>().build();
+    vec![
+        ("a.png: QR code".to_string(), png),
+        ("a.docx: QR code in a picture".to_string(), docx),
+        ("a.pdf: QR code drawn with squares".to_string(), page),
+        ("a.svg: QR code".to_string(), svg.into_bytes()),
+        (
+            "a.txt: QR code drawn with characters".to_string(),
+            drawn.into_bytes(),
+        ),
+        (
+            "a.html: QR code drawn with a table".to_string(),
+            format!("<html><table>{cells}</table></html>").into_bytes(),
+        ),
+    ]
 }
 
 fn name_of(place: &str) -> &str {

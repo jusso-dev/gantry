@@ -718,6 +718,7 @@ pub(crate) fn protect_epub_with_budget(
                 policy,
                 started,
             );
+            collector.note_allowed_qr_codes(&img_rep, &name);
             if img_rep.outcome == CdrOutcome::Disallowed {
                 collector.record_issue(
                     4004,

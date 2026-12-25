@@ -6,6 +6,10 @@ use flate2::read::{DeflateDecoder, ZlibDecoder};
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
+use crate::pdf_text::pdf_shown_text;
+use crate::picture_text::{pdf_picture, read_pdf_pictures};
+use crate::qr_codes;
+
 use super::image::{protect_image, SupportedImageFormat};
 use super::{is_timed_out, make_item, sha256_hex, ReportCollector, MIN_EXPANSION_FLOOR_BYTES};
 
@@ -1465,6 +1469,15 @@ fn protect_pdf_lopdf(
                     policy,
                     started,
                 );
+                collector.note_allowed_qr_codes(&img_rep, &img_loc);
+                for mut item in img_rep
+                    .sanitisation_items
+                    .into_iter()
+                    .filter(|i| i.item_id == 4005)
+                {
+                    item.location = img_loc.clone();
+                    collector.push_sanitisation_item(item);
+                }
                 if img_rep.outcome == CdrOutcome::Disallowed || img_out.is_none() {
                     collector.record_issue(
                         1009,
@@ -1547,6 +1560,21 @@ fn protect_pdf_lopdf(
         }
     }
 
+    if collector.disallowed {
+        return disallowed_pdf_result(
+            collector,
+            policy,
+            file_type,
+            original_filename,
+            safe_name,
+            original_bytes.len(),
+            original_sha256,
+            detection_method,
+            started,
+        );
+    }
+
+    clean_qr_codes(doc, &image_obj_ids, policy, &mut collector);
     if collector.disallowed {
         return disallowed_pdf_result(
             collector,
@@ -2722,6 +2750,80 @@ fn sanitize_lopdf_dict(
     if let Ok(Object::Dictionary(names_dict)) = dict.get(b"Names") {
         if names_dict.is_empty() {
             dict.remove(b"Names");
+        }
+    }
+}
+
+/// Paint over QR codes in pictures that are stored as plain pixels. Those in JPEG pictures are gone
+/// by now. One that is drawn from within a page cannot be painted over, so the file is refused.
+fn clean_qr_codes(
+    doc: &mut Document,
+    pictures: &BTreeSet<ObjectId>,
+    policy: &CdrPolicy,
+    collector: &mut ReportCollector,
+) {
+    let action = policy.image.qr_codes;
+    let mut report = |action, place: String, what: String| {
+        let code = ("IMG-QRCODE", "image.qr_codes");
+        collector.apply(action, 4005, code.0, code.1, place, what, "medium")
+    };
+    for id in pictures {
+        let Ok(stream) = doc.get_object(*id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let filters = stream.dict.get_deref(b"Filter", doc).ok();
+        let is_jpeg = filters.is_some_and(|f| format!("{f:?}").contains("DCT"));
+        if is_jpeg {
+            continue;
+        }
+        let Ok(Some((picture, _))) = pdf_picture(doc, stream, false) else {
+            continue;
+        };
+        let codes = qr_codes::in_picture(&picture);
+        let place = format!("pdf/obj/{}_{}", id.0, id.1);
+        if codes.is_empty() || !report(action, place.clone(), codes.describe()) {
+            continue;
+        }
+        let mut picture = image::DynamicImage::ImageLuma8(picture);
+        if !qr_codes::cover(&mut picture, &codes) {
+            let what = "A QR code could not be painted over".to_string();
+            report(PolicyAction::Disallow, place, what);
+            return;
+        }
+        if let Some(Object::Stream(stream)) = doc.objects.get_mut(id) {
+            for old in [
+                "Filter",
+                "DecodeParms",
+                "Decode",
+                "ImageMask",
+                "Mask",
+                "Intent",
+            ] {
+                stream.dict.remove(old.as_bytes());
+            }
+            stream
+                .dict
+                .set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+            stream.dict.set("BitsPerComponent", Object::Integer(8));
+            stream.set_plain_content(picture.into_luma8().into_raw());
+            let _ = stream.compress();
+        }
+    }
+    if action == PolicyAction::Allow {
+        return;
+    }
+    let shown = pdf_shown_text(
+        doc,
+        usize::try_from(policy.sys.max_stream_bytes).unwrap_or(usize::MAX),
+    );
+    if let Some(left) = read_pdf_pictures(doc, &shown.inline_pictures) {
+        if !left.codes.is_empty() || left.unreadable_codes > 0 {
+            let what = "A QR code that is drawn from within a page cannot be painted over";
+            report(
+                PolicyAction::Disallow,
+                "pdf/page".to_string(),
+                what.to_string(),
+            );
         }
     }
 }

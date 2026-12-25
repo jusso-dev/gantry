@@ -149,3 +149,10 @@ bench = false
 
 [profile.release]
 debug = 1
+
+[[bin]]
+name = "qr_codes"
+path = "fuzz_targets/qr_codes.rs"
+test = false
+doc = false
+bench = false

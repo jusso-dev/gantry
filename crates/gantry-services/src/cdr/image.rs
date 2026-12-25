@@ -1,3 +1,5 @@
+use crate::picture_text::to_grey;
+use crate::qr_codes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::time::Instant;
@@ -457,6 +459,52 @@ pub(crate) fn protect_image(
     if let Some(orient) = exif_orientation {
         if orient != image::metadata::Orientation::NoTransforms {
             dyn_img.apply_orientation(orient);
+        }
+    }
+
+    let codes = qr_codes::in_picture(&to_grey(dyn_img.clone()));
+    if !codes.is_empty() {
+        let is_covered = collector.apply(
+            policy.image.qr_codes,
+            4005,
+            "IMG-QRCODE",
+            "image.qr_codes",
+            format.mime(),
+            codes.describe(),
+            "medium",
+        );
+        if is_covered && !qr_codes::cover(&mut dyn_img, &codes) {
+            collector.record_issue(
+                4005,
+                "IMG-QRCODE",
+                "image.qr_codes",
+                format.mime(),
+                "A QR code could not be painted over",
+                "high",
+                ProcessingResultCode::BlockedByCdr,
+            );
+        }
+        if collector.disallowed {
+            return (
+                collector.into_report(
+                    CdrOutcome::Disallowed,
+                    policy,
+                    "image-cdr",
+                    file_type,
+                    original_filename,
+                    safe_name.to_string(),
+                    format.mime().to_string(),
+                    bytes.len(),
+                    0,
+                    original_sha256,
+                    String::new(),
+                    detection_method,
+                    started,
+                    Vec::new(),
+                    None,
+                ),
+                None,
+            );
         }
     }
 

@@ -6,7 +6,6 @@
 use std::io::Read;
 use std::ops::Range;
 
-use crate::picture_text;
 use crate::xls::record;
 
 /// The types of a stored picture (MS-ODRAW 2.2.23): JPEG, PNG, bitmap, TIFF, and JPEG for print.
@@ -87,7 +86,7 @@ fn stored_picture(data: &[u8]) -> Option<(Option<Vec<u8>>, usize)> {
         BITMAP => bitmap_file(picture)?,
         _ => return None,
     };
-    Some((picture_text::is_enabled().then_some(picture), end))
+    Some((Some(picture), end))
 }
 
 /// A drawing, which is nearly always compressed.
@@ -253,7 +252,6 @@ fn rtf_picture(text: &[u8]) -> Result<(Option<Vec<u8>>, usize), String> {
         _ if data.is_empty() => None,
         Kind::Drawing => Some(data),
         Kind::Other => None,
-        _ if !picture_text::is_enabled() => None,
         Kind::File => Some(data),
         Kind::Bitmap => bitmap_file(&data),
     };
@@ -267,7 +265,7 @@ mod tests {
     const PICTURE: &[u8] = b"\x89PNG and the rest";
 
     fn start() {
-        picture_text::enable_without_models(std::time::Duration::from_secs(5));
+        crate::picture_text::enable_without_models(std::time::Duration::from_secs(5));
     }
 
     fn stored(options: u16, kind: u16, picture: &[u8]) -> Vec<u8> {

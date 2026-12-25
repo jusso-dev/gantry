@@ -1,15 +1,15 @@
 //! Reads the text in pictures and scanned pages, so that a marking or a card number in a scan is
 //! checked like any other.
 //!
-//! It is off until [`enable`] is given the folder that holds the two models. It reads English
-//! letters, and it makes mistakes: a clean result means that nothing was seen, not that nothing is
+//! QR codes are always read. Words are not until [`enable`] is given the folder that holds the two
+//! models. They are for English letters, and make mistakes: a clean result means that nothing was seen, not that nothing is
 //! there. What could not be read at all is reported in [`PictureText::unread`].
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cdr::{detect_picture_format, PictureFormat};
 use crate::pdf_strips::strips;
+use crate::qr_codes::{self, QrCodes};
 
 pub const DETECTION_MODEL: &str = "text-detection.onnx";
 pub const RECOGNITION_MODEL: &str = "text-recognition.onnx";
@@ -45,14 +46,27 @@ pub struct PictureText {
     pub text: String,
     /// Why some of it could not be read.
     pub unread: Option<String>,
+    /// What the QR codes say. It is in `text` as well.
+    pub codes: Vec<String>,
+    /// How many look like QR codes and could not be read.
+    pub unreadable_codes: usize,
 }
 
 impl PictureText {
     fn unread(reason: impl Into<String>) -> Self {
         Self {
-            text: String::new(),
             unread: Some(reason.into()),
+            ..Self::default()
         }
+    }
+
+    fn add_codes(&mut self, codes: QrCodes) {
+        for text in &codes.texts {
+            self.text.push_str(text);
+            self.text.push('\n');
+        }
+        self.codes.extend(codes.texts);
+        self.unreadable_codes += codes.unreadable;
     }
 
     fn add(&mut self, other: Self) {
@@ -61,6 +75,8 @@ impl PictureText {
         if self.unread.is_none() {
             self.unread = other.unread;
         }
+        self.codes.extend(other.codes);
+        self.unreadable_codes += other.unreadable_codes;
     }
 }
 
@@ -125,6 +141,14 @@ struct Recent {
 
 static READER: OnceLock<Reader> = OnceLock::new();
 
+/// The one to use while reading words is off.
+static CODE_READER: LazyLock<Reader> =
+    LazyLock::new(|| Reader::new(None, Duration::from_secs(30), 2));
+
+fn reader() -> &'static Reader {
+    READER.get().unwrap_or_else(|| &CODE_READER)
+}
+
 /// Load the models in `folder` and read pictures from now on, for at most `time_per_file` each file.
 pub fn enable(folder: &Path, time_per_file: Duration) -> Result<()> {
     let load = |name: &str| {
@@ -151,15 +175,12 @@ pub fn enable_without_models(time_per_file: Duration) {
 
 fn start(engine: Option<OcrEngine>, time_per_file: Duration) {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let _ = READER.set(Reader {
-        engine,
-        turns: Turns::new((cores / 4).clamp(1, 4)),
-        time_per_file,
-        recent: Mutex::default(),
-    });
+    let at_once = (cores / 4).clamp(1, 4);
+    let _ = READER.set(Reader::new(engine, time_per_file, at_once));
 }
 
-pub fn is_enabled() -> bool {
+/// Whether words are read. If not, nobody expects to hear that a picture could not be.
+fn is_enabled() -> bool {
     READER.get().is_some()
 }
 
@@ -182,8 +203,8 @@ impl FileTimer {
     #[must_use]
     pub fn at_most(limit: Duration) -> Self {
         let is_outermost = DEADLINE.get().is_none();
-        if let (true, Some(reader)) = (is_outermost, READER.get()) {
-            DEADLINE.set(Some(Instant::now() + reader.time_per_file.min(limit)));
+        if is_outermost {
+            DEADLINE.set(Some(Instant::now() + reader().time_per_file.min(limit)));
         }
         Self { is_outermost }
     }
@@ -235,20 +256,27 @@ fn picture_format(bytes: &[u8], name: &str) -> Option<PictureFormat> {
     detect_picture_format(bytes, file_type).map(|(format, _)| format)
 }
 
-/// Read a picture file. Returns `None` if this is off, or if `bytes` is not a kind of picture that
-/// can be read.
+/// Read a picture file. Returns `None` if `bytes` is not a kind of picture that can be read.
 pub fn read_picture(bytes: &[u8], name: &str) -> Option<PictureText> {
-    let reader = READER.get()?;
     let format = picture_format(bytes, name)?;
     if PASS_OVER.get() {
         return Some(PictureText::default());
     }
+    let mut found = read_format(bytes, format);
+    if !is_enabled() {
+        found.unread = None;
+    }
+    Some(found)
+}
+
+fn read_format(bytes: &[u8], format: PictureFormat) -> PictureText {
+    let reader = reader();
     let _timer = FileTimer::start();
     let Some(_turn) = reader.turns.wait() else {
-        return Some(PictureText::unread(OUT_OF_TIME));
+        return PictureText::unread(OUT_OF_TIME);
     };
     let cursor = Cursor::new(bytes);
-    Some(match format {
+    match format {
         PictureFormat::Tiff => reader.read_tiff(bytes),
         PictureFormat::Gif => reader.read_animation(bytes, format, GifDecoder::new(cursor)),
         PictureFormat::Png => match PngDecoder::with_limits(cursor, decode_limits()) {
@@ -262,17 +290,38 @@ pub fn read_picture(bytes: &[u8], name: &str) -> Option<PictureText> {
             _ => reader.read_still(bytes, format),
         },
         _ => reader.read_still(bytes, format),
-    })
+    }
 }
 
 /// Read every picture in a PDF, which is all there is in a scanned one. `inline` holds those drawn
-/// from within a page. Returns `None` if this is off or there are no pictures.
+/// from within a page. Returns `None` if there are none.
 pub fn read_pdf_pictures(doc: &Document, inline: &InlinePictures) -> Option<PictureText> {
-    let reader = READER.get().filter(|_| !PASS_OVER.get())?;
+    if PASS_OVER.get() {
+        return None;
+    }
+    let mut found = read_all_in_pdf(doc, inline)?;
+    if !is_enabled() {
+        found.unread = None;
+    }
+    Some(found)
+}
+
+fn read_all_in_pdf(doc: &Document, inline: &InlinePictures) -> Option<PictureText> {
+    let reader = reader();
     let _timer = FileTimer::start();
     let mut all: Option<PictureText> = inline.unread.then(|| {
         PictureText::unread("a picture drawn within a page of the PDF could not be opened")
     });
+    for drawn in &inline.drawn {
+        if out_of_time() {
+            break;
+        }
+        let codes = qr_codes::in_picture(drawn);
+        if !codes.is_empty() {
+            all.get_or_insert_with(PictureText::default)
+                .add_codes(codes);
+        }
+    }
     // Most PDFs have none, and need not wait for the ones that do.
     if inline.pictures.is_empty() && stored_pictures(doc).next().is_none() {
         return all;
@@ -319,6 +368,16 @@ fn decode_limits() -> Limits {
 }
 
 impl Reader {
+    /// A sandboxed worker may not open files, so nothing here may ask how many processors there are.
+    fn new(engine: Option<OcrEngine>, time_per_file: Duration, at_once: usize) -> Self {
+        Self {
+            engine,
+            turns: Turns::new(at_once),
+            time_per_file,
+            recent: Mutex::default(),
+        }
+    }
+
     fn read_still(&self, bytes: &[u8], format: PictureFormat) -> PictureText {
         match decode(bytes, format) {
             Ok(picture) => self.read(&picture),
@@ -394,7 +453,9 @@ impl Reader {
         if let Some(found) = recent().results.get(&key).cloned() {
             return (*found).clone();
         }
-        let found = self.read_any_way_up(picture);
+        let codes = qr_codes::in_picture(picture);
+        let mut found = self.read_any_way_up(picture);
+        found.add_codes(codes);
         // One that ran out of time may be read in full when it is not behind others.
         if found.unread.as_deref() != Some(OUT_OF_TIME) {
             let mut recent = recent();
@@ -417,7 +478,8 @@ impl Reader {
     /// Read a picture, turning it if it does not make sense the way up it is.
     fn read_any_way_up(&self, picture: &GrayImage) -> PictureText {
         let (width, height) = picture.dimensions();
-        if width.max(height) < MIN_WIDTH || width.min(height) < MIN_HEIGHT {
+        let is_too_small = width.max(height) < MIN_WIDTH || width.min(height) < MIN_HEIGHT;
+        if is_too_small || self.engine.is_none() {
             return PictureText::default();
         }
         let picture = resized(picture);
@@ -561,7 +623,7 @@ fn decode(bytes: &[u8], format: PictureFormat) -> Result<GrayImage, String> {
     Ok(to_grey(picture))
 }
 
-fn to_grey(picture: DynamicImage) -> GrayImage {
+pub(crate) fn to_grey(picture: DynamicImage) -> GrayImage {
     if !picture.color().has_alpha() {
         return picture.into_luma8();
     }
@@ -612,6 +674,8 @@ fn tiff_pages(bytes: &[u8]) -> (Vec<[u8; 4]>, bool) {
 #[derive(Debug, Default)]
 pub struct InlinePictures {
     pub pictures: Vec<lopdf::Stream>,
+    /// Many small rectangles, which can form a QR code.
+    pub(crate) drawn: Vec<GrayImage>,
     /// Whether there was one that could not be separated from the page.
     pub unread: bool,
 }
@@ -663,7 +727,7 @@ fn joined_strips(doc: &Document, strips: &[ObjectId]) -> Option<GrayImage> {
 
 /// Decode a picture in a PDF. Also returns why, if part of it is missing. Returns `None` if it is too
 /// small to hold any writing, unless it is a strip of something larger.
-fn pdf_picture(
+pub(crate) fn pdf_picture(
     doc: &Document,
     stream: &lopdf::Stream,
     is_strip: bool,

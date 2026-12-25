@@ -20,16 +20,20 @@ pub mod office_text;
 pub mod ole2_text;
 pub mod outbound_proxy;
 pub mod pdf_extras;
+mod pdf_squares;
 mod pdf_strips;
 pub mod pdf_text;
 mod pe_ordinals;
 pub mod picture_text;
+mod qr_code_reader;
+pub mod qr_codes;
 pub mod safelist_badlist;
 pub mod sbom_vuln;
 pub mod script_doc;
 pub mod sdk;
 pub mod settings;
 mod shortcuts;
+mod svg_squares;
 pub mod threat_feeds;
 pub mod tip;
 mod versions;
@@ -93,6 +97,7 @@ pub use metadefender_core::{
 };
 pub use ole2_text::{read_ole2, wide_runs, Ole2Stream};
 pub use pdf_text::{pdf_shown_text, PdfText, ShownText};
+pub use qr_code_reader::QrCodeReaderService;
 pub use safelist_badlist::SafelistBadlistService;
 pub use sbom_vuln::{
     add_configured_advisories, assess_bytes_sbom_vuln, build_cyclonedx_sbom, compare_versions,
@@ -125,7 +130,7 @@ pub use yara_scanner::{
     StringMatch, YaraRule, YaraScannerService,
 };
 
-/// Instantiate all 17 built-in pure-Rust Gantry analysis services in pipeline stage order.
+/// Instantiate all built-in pure-Rust Gantry analysis services in pipeline stage order.
 pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
     vec![
         // Filter
@@ -138,6 +143,7 @@ pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
         Arc::new(FrankenStringsService::new()),
         Arc::new(YaraScannerService::new()),
         Arc::new(ScriptDocAnalyzerService::new()),
+        Arc::new(QrCodeReaderService::new()),
         Arc::new(ProactiveDlpService::new()),
         Arc::new(VulnSbomService::new()),
         Arc::new(ClamAvService::new()),
@@ -401,7 +407,7 @@ mod tests {
     #[test]
     fn builtin_services_and_signatures_are_well_formed() {
         let services = builtin_services();
-        assert_eq!(services.len(), 18);
+        assert_eq!(services.len(), 19);
 
         let mut names = std::collections::BTreeSet::new();
         for svc in &services {

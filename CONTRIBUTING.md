@@ -145,6 +145,7 @@ cargo build --release --bin gantry
 | `email` | Replacing attachments leaves the rest of a message as it was |
 | `markings` | A protective marking is found whatever surrounds it, or the file is held |
 | `dlp` | Nothing that should be redacted is left in redacted output |
+| `qr_codes` | Once a policy has taken QR codes out, none is left |
 | `icap` | Rebuilding an upload form does not change its parts |
 | `fuzz_*` | One file format or parser each: no crashes, and a refused file is never returned |
 | `scan`, `unpack` | Reading, unpacking, and decrypting never crash, and unsigned diode bundles are refused |
@@ -153,6 +154,7 @@ cargo build --release --bin gantry
 rustup toolchain install nightly
 cargo install cargo-fuzz
 python3 fuzz/make_seeds.py
+cargo test -p gantry-services --test qr_codes -- --ignored
 mkdir -p fuzz/corpus/markings
 cargo +nightly fuzz run markings fuzz/corpus/markings fuzz/seeds/markings -- -max_total_time=300
 ```

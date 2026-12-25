@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **QR codes are read, wherever they are:** in pictures, PDFs, Office documents, web pages, emails, and their attachments, and also when they are drawn with rectangles, text characters, or the cells of a table, so that there is no picture to look at. Gantry reports where each one leads, and warns about links that hide it and about emails that ask people to scan one.
+- **What a QR code says is checked for markings and sensitive data.** A code can carry text out in what looks like a decoration.
+- **A CDR policy can paint over QR codes** (**QR Codes** under **Images**). The built-in `strict` policy of new installations does, and the others keep them.
 - **DLP policies can be made and changed in the console,** with rules for your own patterns. A pattern with a mistake is refused, with the reason next to it.
 - **Gatekeeper profiles can leave it to the DLP policy what happens,** with **As the DLP policy says**. Before, a profile used one action for everything, so a policy that blocks keys and reports email addresses could not be used as written. DLP and CDR policies are now chosen from lists.
 - **OpenCTI, MISP, and TAXII servers can be connected in the console, and are synced by themselves** as often as you choose. Failures are shown with the connection.
@@ -39,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **Pictures written into web pages and HTML email as `data:` addresses are cleaned like all others.** They were passed on as they were, with whatever was hidden in them.
 - **A setting that Gantry does not know is refused,** in JSON, in forms, in the address, and in the arguments of MCP tools. Before, it was ignored without a word: a file that was sent with `clasification=SECRET` was kept with the default marking, and a policy with `min_approvals` had the usual number of approvals. The same goes for values that cannot be read, and for settings that are given twice with different values.
 - **`/submit` ignored a marking that was sent as a form field of its own,** such as `curl -F classification=SECRET`, and one in the address. Both count now.
 - **Text can no longer turn into a script when it is cleaned.** Colour codes between the letters hid it from the checks. It ran only if somebody renamed the file.
@@ -236,6 +240,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The first published version. The upgrade notes are for people who built Gantry from source before this.
 
 ### Upgrade notes
+- **The built-in `strict` CDR policy of existing installations keeps QR codes.** To paint over them, set **QR Codes** to **Sanitise**, or reset the policy.
 - **Requests with a misspelt or unknown setting get a 400.** They were accepted before, without the setting. Check scripts that call the API. Errors in JSON are 400 now, not 422.
 - **Sync each threat intelligence platform once from the start,** with `POST /api/v4/intel/tip/{id}/sync?full=true`. Earlier syncs left out indicators (see Fixed).
 - **Files are held if a DLP policy has a blocking or redacting rule that cannot be used.** Such rules were skipped before without a word. The message names the rule; correct it under **Gatekeeper → DLP**.

@@ -94,8 +94,8 @@ pub fn active_content(name: &str, bytes: &[u8], depth: u32) -> Option<String> {
     if named(&[".svg", ".xml", ".xhtml"]) {
         return active_xml(bytes);
     }
-    // Word shows markup in an RTF file as text.
-    if named(&[".rtf"]) {
+    // Word shows markup in an RTF file as text, and so does whatever opens a text file.
+    if named(&[".rtf", ".txt"]) {
         return None;
     }
     if named(&[".html", ".htm"]) || has(&["<html", "<!doctype html"]) && !named(&[".json"]) {

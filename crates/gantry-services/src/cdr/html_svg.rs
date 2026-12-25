@@ -2,11 +2,15 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 use regex::Regex;
 
+use super::image::{detect_image_format, protect_image};
 use super::text_encoding::{decode_utf16_strict, detect_bomless_utf16};
 use super::{is_timed_out, sha256_hex, ReportCollector};
+use crate::data_uri::data_uris;
 
 const MAX_SANITISE_PASSES: usize = 16;
 
@@ -456,24 +460,24 @@ fn is_event_handler_attr_local_name(local: &str) -> bool {
 
 /// Parsed attribute inside an HTML/SVG opening tag, retaining exact byte spans so
 /// attribute stripping/rewriting never desyncs quotes or alters unrelated attributes.
-struct ParsedAttr<'a> {
+pub(crate) struct ParsedAttr<'a> {
     /// Byte offset where the separator immediately before this attribute begins.
     sep_start: usize,
     /// Byte offset immediately after this attribute (including its value and closing quote if any).
     end: usize,
-    name: &'a str,
+    pub(crate) name: &'a str,
     /// Offset immediately after `=` and any whitespace before value (used when rewriting URI values).
     name_eq_end: usize,
-    value: Option<&'a str>,
+    pub(crate) value: Option<&'a str>,
     is_quoted: bool,
 }
 
-struct ParsedStartTag<'a> {
-    local_name: String,
-    attrs: Vec<ParsedAttr<'a>>,
+pub(crate) struct ParsedStartTag<'a> {
+    pub(crate) local_name: String,
+    pub(crate) attrs: Vec<ParsedAttr<'a>>,
     self_closing: bool,
     /// Byte offset immediately after the closing `>` (or end of input if unclosed).
-    end: usize,
+    pub(crate) end: usize,
     /// True if an unquoted `<` aborted this tag early before `>` was reached.
     aborted_at_lt: bool,
     /// Stray punctuation was skipped between attributes, where parsers disagree.
@@ -514,7 +518,7 @@ fn is_tag_name_char(b: u8) -> bool {
 /// Parse an HTML/SVG start tag beginning at `start` (where `src.as_bytes()[start] == b'<'`).
 /// Tracks single- and double-quoted attribute values faithfully, accepts `/` and `` ` `` inside
 /// unquoted attribute values per HTML5, and supports arbitrary XML 1.0 NCName prefixes.
-fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
+pub(crate) fn parse_start_tag(src: &str, start: usize) -> Option<ParsedStartTag<'_>> {
     let bytes = src.as_bytes();
     if start + 1 >= bytes.len() || bytes[start] != b'<' {
         return None;
@@ -1488,6 +1492,116 @@ fn sanitize_pass(
     Ok((out, c))
 }
 
+/// Clean the pictures that are written into a page as `data:` addresses, like any other picture.
+/// Returns the page with the cleaned ones, or `None` if it has none.
+fn clean_written_pictures(
+    page: &str,
+    policy: &CdrPolicy,
+    started: Instant,
+    collector: &mut ReportCollector,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(next) = page[at..].find('<') {
+        at += next;
+        let Some(tag) = parse_start_tag(page, at) else {
+            at += 1;
+            continue;
+        };
+        at = tag.end.max(at + 1);
+        for attr in &tag.attrs {
+            let local = xml_local_name(attr.name);
+            let Some(value) = attr.value.filter(|_| is_uri_attr_local_name(&local)) else {
+                continue;
+            };
+            let has_data = if local == "srcset" {
+                normalize_uri_for_scheme_check(value).contains("data:")
+            } else {
+                normalize_uri_for_scheme_check(value).starts_with("data:")
+            };
+            if !has_data {
+                continue;
+            }
+            // Browsers leave these out of an address.
+            let address = decode_html_entities(value).replace(['\t', '\n', '\r'], "");
+            let limit = usize::try_from(policy.sys.max_stream_bytes).unwrap_or(usize::MAX);
+            let picture = match data_uris(&address, limit).as_deref() {
+                Ok([]) => continue,
+                Ok([picture]) => clean_written_picture(picture, policy, started, collector),
+                _ => None,
+            };
+            if collector.disallowed {
+                return None;
+            }
+            let picture = picture.unwrap_or_else(|| {
+                collector.apply(
+                    PolicyAction::Sanitise,
+                    4004,
+                    "IMG-CORRUPT",
+                    "image.structure",
+                    format!("{} attribute", attr.name),
+                    "Removed a picture written into the page that could not be cleaned",
+                    "medium",
+                );
+                "#disarmed".to_string()
+            });
+            out.push_str(&page[copied..attr.name_eq_end]);
+            out.push('"');
+            out.push_str(&picture);
+            out.push('"');
+            copied = attr.end;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&page[copied..]);
+    Some(out)
+}
+
+/// The new address of a picture, or `None` if it cannot be cleaned.
+fn clean_written_picture(
+    picture: &[u8],
+    policy: &CdrPolicy,
+    started: Instant,
+    collector: &mut ReportCollector,
+) -> Option<String> {
+    let (format, how) = detect_image_format(picture, "")?;
+    let (report, cleaned) = protect_image(
+        picture,
+        format,
+        how,
+        format.mime(),
+        "picture",
+        "picture",
+        &sha256_hex(picture),
+        policy,
+        started,
+    );
+    const PLACE: &str = "picture in the page";
+    collector.note_allowed_qr_codes(&report, PLACE);
+    if report.outcome == CdrOutcome::Disallowed {
+        let rules = &policy.image;
+        let may_refuse = [rules.metadata, rules.trailing_data, rules.qr_codes];
+        if may_refuse.contains(&PolicyAction::Disallow) {
+            for mut item in report.issue_items {
+                item.location = PLACE.to_string();
+                collector.push_issue_item(item);
+            }
+            collector.disallowed = true;
+        }
+        return None;
+    }
+    for mut item in report.sanitisation_items {
+        item.location = PLACE.to_string();
+        collector.push_sanitisation_item(item);
+        collector.modified = true;
+    }
+    let cleaned = STANDARD.encode(cleaned?);
+    Some(format!("data:{};base64,{cleaned}", format.mime()))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn protect_html_svg(
     bytes: &[u8],
@@ -2049,6 +2163,14 @@ pub(crate) fn protect_html_svg(
         );
     }
 
+    let with_pictures = if collector.disallowed {
+        None
+    } else {
+        clean_written_pictures(&cur, policy, started, &mut collector)
+    };
+    let has_pictures = with_pictures.is_some();
+    cur = with_pictures.unwrap_or(cur);
+
     if collector.disallowed {
         return (
             collector.into_report(
@@ -2072,7 +2194,8 @@ pub(crate) fn protect_html_svg(
         );
     }
 
-    let (outcome, out_bytes, sanitized_sha256) = if collector.modified || was_utf16 {
+    let (outcome, out_bytes, sanitized_sha256) = if collector.modified || was_utf16 || has_pictures
+    {
         // The mark tells browsers that a page is UTF-8 when it does not say so itself.
         const MARK: &str = "\u{feff}";
         if !is_svg && bytes.starts_with(MARK.as_bytes()) && !cur.is_ascii() {
