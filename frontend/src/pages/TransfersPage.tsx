@@ -4686,6 +4686,15 @@ function IdentityAndConnectorsTab({
 // Main Unified Workbench Page
 // ============================================================================
 
+/** The transfer that a link names, if it is still there and the user may see it. */
+async function loadLinkedTransfer(id: string): Promise<unknown[]> {
+  try {
+    return [await apiRequest<unknown>(`/api/v4/transfer/quarantine/${encodeURIComponent(id)}`)];
+  } catch {
+    return [];
+  }
+}
+
 export function TransfersPage() {
   const { user } = useAuth();
   const isAdmin = Boolean(user?.is_admin);
@@ -4699,7 +4708,9 @@ export function TransfersPage() {
   const [activeTab, setActiveTab] = useState<TransfersWorkbenchTab>(
     searchParams.get('tab') === 'identity' ? 'identity' : 'quarantine'
   );
-  const [selectedQuarantineId, setSelectedQuarantineId] = useState<string | null>(null);
+  // Another page can link to a transfer, which may be too old for the list.
+  const linkedId = searchParams.get('id');
+  const [selectedQuarantineId, setSelectedQuarantineId] = useState<string | null>(linkedId);
 
   const [quarantineItems, setQuarantineItems] = useState<TransferQuarantineItem[]>([]);
   const [loadingQuarantine, setLoadingQuarantine] = useState(false);
@@ -4726,11 +4737,12 @@ export function TransfersPage() {
       // As many as were shown, so that a refresh does not take older ones away.
       const limit = Math.min(500, newestShown.current);
       // Everything still waiting is loaded, however long ago it arrived.
-      const [waiting, recent] = await Promise.all([
+      const [waiting, recent, linked] = await Promise.all([
         apiRequest<unknown>('/api/v4/transfer/quarantine?status=pending_review&limit=500'),
         apiRequest<unknown>(`/api/v4/transfer/quarantine?limit=${limit}`),
+        linkedId ? loadLinkedTransfer(linkedId) : [],
       ]);
-      setQuarantineItems(mergeQuarantineItems([waiting, recent, reviewed ? [reviewed] : []]));
+      setQuarantineItems(mergeQuarantineItems([waiting, recent, linked, reviewed ? [reviewed] : []]));
       const hasMore = asBoolean(asRecord(recent).has_more, false);
       setOlderFrom(hasMore ? extractRawList(recent).length : null);
       setLoadError(null);
@@ -4739,7 +4751,7 @@ export function TransfersPage() {
     } finally {
       setLoadingQuarantine(false);
     }
-  }, []);
+  }, [linkedId]);
 
   const loadOlderQuarantine = useCallback(async () => {
     const shown = new Set(quarantineItems.map((item) => item.id));

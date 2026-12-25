@@ -323,6 +323,40 @@ fn transfer_share_and_identity_paths() -> Value {
                 "responses": { "200": { "description": "The finding" }, "404": { "description": "No such finding, or it is above the caller's clearance" } }
             }
         },
+        "/api/v4/hunt": {
+            "get": {
+                "tags": ["Hunt"],
+                "summary": "The latest hunts of the caller, or of everybody for administrators",
+                "responses": { "200": { "description": "`items` and `total`" } }
+            },
+            "post": {
+                "tags": ["Hunt"],
+                "summary": "Look for files that match YARA rules, among those that Gantry still has and the caller may see",
+                "responses": { "200": { "description": "The hunt, which goes on in the background" }, "400": { "description": "A rule has a mistake" }, "409": { "description": "Another hunt is going on" } }
+            }
+        },
+        "/api/v4/hunt/{id}": {
+            "get": {
+                "tags": ["Hunt"],
+                "summary": "A hunt, and what it has found so far",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "The hunt with `items` and `withheld`" }, "404": { "description": "No such hunt, or it is somebody else's" } }
+            },
+            "delete": {
+                "tags": ["Hunt"],
+                "summary": "Forget a hunt and what it found",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "Deleted" }, "404": { "description": "No such hunt, or it is somebody else's" } }
+            }
+        },
+        "/api/v4/hunt/{id}/stop": {
+            "post": {
+                "tags": ["Hunt"],
+                "summary": "Stop a hunt. What it has found stays",
+                "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "responses": { "200": { "description": "It stops after the files in hand" }, "409": { "description": "The hunt is over" } }
+            }
+        },
         "/api/v4/storage": {
             "get": {
                 "tags": ["Storage Scans"],

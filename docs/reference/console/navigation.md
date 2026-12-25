@@ -38,7 +38,7 @@ All routes from `App.tsx:109-158`, in source order.
 | `/` | Overview (`DashboardPage`) | signed in | [dashboard.md](dashboard.md) |
 | `/clean` | Clean file | signed in | [clean-file.md](clean-file.md) |
 | `/gatekeeper` | Gatekeeper | signed in | [gatekeeper.md](gatekeeper.md) |
-| `/transfers` | Transfers | signed in | [transfers.md](transfers.md) |
+| `/transfers` (optional `?id=<transfer_id>`) | Transfers | signed in | [transfers.md](transfers.md) |
 | `/submit` | Submit | signed in | [submit.md](submit.md) |
 | `/submissions` | Submissions | signed in | [submissions.md](submissions.md) |
 | `/storage` | Storage | signed in | [storage.md](storage.md) |
@@ -46,12 +46,13 @@ All routes from `App.tsx:109-158`, in source order.
 | `/submission/:sid/:sha256` | Submission detail, file pre-selected | signed in | [submission-detail.md](submission-detail.md) |
 | `/submission/detail/:sid` | Alias of `/submission/:sid` | signed in | [submission-detail.md](submission-detail.md) |
 | `/submission/detail/:sid/:sha256` | Alias of `/submission/:sid/:sha256` | signed in | [submission-detail.md](submission-detail.md) |
-| `/look-back` | Look back | signed in; its content only for approvers, auditors, and administrators | [look-back.md](look-back.md) |
+| `/look-back` (optional `?check=<hash>`) | Look back | signed in; its content only for approvers, auditors, and administrators | [look-back.md](look-back.md) |
 | `/alerts` (optional `?id=<alert_id>`) | Alerts | signed in | [alerts.md](alerts.md) |
 | `/search` (optional `?q=…&index=…`) | Search | signed in | [search.md](search.md) |
 | `/manage/policies` | Policies | signed in | [policies.md](policies.md) |
 | `/manage/services` | Services | signed in | [services.md](services.md) |
 | `/manage/signatures` | Signatures | signed in | [signatures.md](signatures.md) |
+| `/hunt` (optional `?id=<hunt_id>`) | Hunt | signed in | [hunt.md](hunt.md) |
 | `/manage/heuristics` | Heuristics | signed in | [heuristics.md](heuristics.md) |
 | `/manage/workflows` | Workflows | signed in | [workflows.md](workflows.md) |
 | `/manage/badlist` | Badlist (`ListsPage kind="badlist"`) | signed in | [lists.md](lists.md) |
@@ -90,6 +91,7 @@ The rail is full height. At the top is the brand row: the Gantry logo and the wo
 | | **Search** | `/search` | everyone |
 | **Detection** | **Services** | `/manage/services` | everyone |
 | | **Signatures** | `/manage/signatures` | everyone |
+| | **Hunt** | `/hunt` | everyone |
 | | **Heuristics** | `/manage/heuristics` | everyone |
 | | **Workflows** | `/manage/workflows` | everyone |
 | | **Badlist** | `/manage/badlist` | everyone |

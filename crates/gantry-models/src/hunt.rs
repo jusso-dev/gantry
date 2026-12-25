@@ -32,7 +32,10 @@ pub struct Hunt {
     /// Files whose contents are not stored any more.
     #[serde(default)]
     pub gone: u64,
-    /// Files that may match although they were not found, because they are large or took too long.
+    /// Files that were not searched, because they are too large or damaged.
+    #[serde(default)]
+    pub unread: u64,
+    /// Files that were searched only in part, and may match although nothing was found.
     #[serde(default)]
     pub unsure: u64,
     #[serde(default)]
@@ -64,6 +67,9 @@ pub struct HuntMatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HuntRule {
     pub name: String,
+    /// The file in the archive or document that the rule matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<String>,
     pub strings: Vec<HuntString>,
 }
 
@@ -71,5 +77,10 @@ pub struct HuntRule {
 pub struct HuntString {
     pub id: String,
     pub offset: u64,
+    /// What matched, and the text around it, if it is text.
     pub snippet: String,
+    #[serde(default)]
+    pub before: String,
+    #[serde(default)]
+    pub after: String,
 }

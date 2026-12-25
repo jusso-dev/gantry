@@ -7,13 +7,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::{stream, StreamExt};
-use gantry_models::{Hunt, HuntMatch, HuntRule, HuntString, User};
-use gantry_services::{CompiledYaraRuleset, RuleMatch, YaraRule};
-use gantry_store::{BlobStore, StoredFile};
+use gantry_models::{Hunt, HuntMatch, HuntRule, HuntString};
+use gantry_services::{files_inside, CompiledYaraRuleset, RuleMatch, StringMatch, YaraRule};
+use gantry_store::{BlobStore, StoreResult, StoredFile};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::auth::CallerAuth;
 use crate::error::{ApiError, ApiResult};
+use crate::routes::transfers::can_see_transfer;
 use crate::state::AppState;
 use crate::turns::Turn;
 
@@ -22,16 +24,24 @@ const MOST_FILES: usize = 200_000;
 /// Files that are read at the same time. Files that come in are more urgent, so this is not much.
 const AT_ONCE: usize = 2;
 /// Larger files are left out, so that one hunt cannot take all of the memory.
-const MOST_BYTES: u64 = 64 * 1024 * 1024;
+const MOST_BYTES: u64 = 128 * 1024 * 1024;
+/// How far to look into a file: how deep, at how many files, and for how long.
+const DEEPEST: usize = 5;
+const MOST_INSIDE: usize = 2000;
+const LONGEST: Duration = Duration::from_secs(60);
 /// Matches that are kept with all details.
 const MOST_MATCHES: usize = 500;
 const MOST_STRINGS: usize = 5;
+const MOST_RULES: usize = 20;
+/// Bytes of a match that are quoted, and before and after it.
+const MOST_SHOWN: usize = 120;
+const AROUND: usize = 40;
 const SAVE_EVERY: Duration = Duration::from_secs(1);
 
-/// Search the files that `user` may see. Only one hunt goes on at a time, because each reads everything.
+/// Search the files that `caller` may see. Only one hunt goes on at a time, because each reads everything.
 pub(crate) fn start(
     state: &AppState,
-    user: &User,
+    caller: &CallerAuth,
     rules: Vec<YaraRule>,
     rule: String,
     days: u32,
@@ -50,7 +60,7 @@ pub(crate) fn start(
         name: names.join(", ").chars().take(200).collect(),
         rule,
         days,
-        by: user.username.clone(),
+        by: caller.user.username.clone(),
         started_at: Utc::now(),
         finished_at: None,
         is_stopped: false,
@@ -59,25 +69,26 @@ pub(crate) fn start(
         seen: 0,
         is_capped: false,
         gone: 0,
+        unread: 0,
         unsure: 0,
         bytes: 0,
         found: 0,
         matches: Vec::new(),
     };
     state.db().put_hunt(&hunt)?;
-    let (state, user, going) = (state.clone(), user.clone(), hunt.clone());
-    tokio::spawn(async move { keep_record(&state, &user, rules, going, &turn).await });
+    let (state, caller, going) = (state.clone(), caller.clone(), hunt.clone());
+    tokio::spawn(async move { keep_record(&state, &caller, rules, going, &turn).await });
     Ok(hunt)
 }
 
 async fn keep_record(
     state: &AppState,
-    user: &User,
+    caller: &CallerAuth,
     rules: Vec<YaraRule>,
     mut hunt: Hunt,
     turn: &Turn,
 ) {
-    let outcome = go_through(state, user, rules, &mut hunt, turn).await;
+    let outcome = go_through(state, caller, rules, &mut hunt, turn).await;
     hunt.finished_at = Some(Utc::now());
     hunt.is_stopped = turn.is_stopped();
     hunt.error = outcome.err().map(|err| format!("{err:#}"));
@@ -97,19 +108,18 @@ async fn keep_record(
 
 async fn go_through(
     state: &AppState,
-    user: &User,
+    caller: &CallerAuth,
     rules: Vec<YaraRule>,
     hunt: &mut Hunt,
     turn: &Turn,
 ) -> Result<()> {
     let ruleset = tokio::task::spawn_blocking(move || CompiledYaraRuleset::compile(rules)).await?;
     let ruleset = Arc::new(ruleset);
-    let since = Utc::now() - chrono::Duration::days(i64::from(hunt.days));
-    let mut files = state.db().files_to_hunt(since, MOST_FILES)?;
+    let files = {
+        let (state, caller, days) = (state.clone(), caller.clone(), hunt.days);
+        tokio::task::spawn_blocking(move || files_for(&state, &caller, days)).await??
+    };
     hunt.is_capped = files.len() == MOST_FILES;
-    files.retain(|file| state.ensure_accessible(user, &file.classification).is_ok());
-    let mut known = HashSet::new();
-    files.retain(|file| known.insert(file.sha256.clone()));
     hunt.files = files.len() as u64;
     let work = files.into_iter().map(|file| {
         let ruleset = Arc::clone(&ruleset);
@@ -130,7 +140,7 @@ async fn go_through(
         hunt.seen += 1;
         match looked {
             Looked::Gone => hunt.gone += 1,
-            Looked::NotRead => hunt.unsure += 1,
+            Looked::NotRead => hunt.unread += 1,
             Looked::Nothing { size, is_sure } => {
                 hunt.bytes += size;
                 hunt.unsure += u64::from(!is_sure);
@@ -152,6 +162,24 @@ async fn go_through(
         }
     }
     Ok(())
+}
+
+/// The latest files that `caller` may see, each once.
+fn files_for(state: &AppState, caller: &CallerAuth, days: u32) -> StoreResult<Vec<StoredFile>> {
+    let since = Utc::now() - chrono::Duration::days(i64::from(days));
+    let mut files = state.db().submitted_files(since, MOST_FILES)?;
+    let is_accessible = |marking: &str| state.ensure_accessible(&caller.user, marking).is_ok();
+    files.retain(|file| is_accessible(&file.classification));
+    let is_visible = |item: &_| can_see_transfer(state, caller, item);
+    let transferred = state
+        .db()
+        .transferred_files(since, MOST_FILES, is_visible)?;
+    files.extend(transferred);
+    files.sort_by_key(|file| std::cmp::Reverse(file.at));
+    let mut known = HashSet::new();
+    files.retain(|file| known.insert(file.sha256.clone()));
+    files.truncate(MOST_FILES);
+    Ok(files)
 }
 
 enum Looked {
@@ -183,10 +211,12 @@ async fn look_at(
         }
     };
     let ruleset = Arc::clone(ruleset);
-    let scan = tokio::task::spawn_blocking(move || ruleset.scan_and_doubts(&bytes));
-    let (matches, doubts) = scan.await.context("a rule could not be applied")?;
-    if matches.is_empty() {
-        let is_sure = doubts.is_empty();
+    let name = file.name.clone().unwrap_or_else(|| file.sha256.clone());
+    // What was in a submission is there as files of their own. Transfers are kept as they came.
+    let deepest = if file.sid.is_none() { DEEPEST } else { 0 };
+    let scan = tokio::task::spawn_blocking(move || search(&ruleset, &name, bytes, deepest));
+    let (rules, is_sure) = scan.await.context("a rule could not be applied")?;
+    if rules.is_empty() {
         return Ok(Looked::Nothing { size, is_sure });
     }
     Ok(Looked::Found(HuntMatch {
@@ -195,22 +225,176 @@ async fn look_at(
         size,
         classification: file.classification,
         at: file.at,
-        rules: matches.iter().map(in_short).collect(),
+        rules,
         sid: file.sid,
         transfer_id: file.transfer_id,
     }))
 }
 
-fn in_short(found: &RuleMatch) -> HuntRule {
+/// The rules that match a file, or one in it, and whether everything was looked at.
+fn search(
+    ruleset: &CompiledYaraRuleset,
+    name: &str,
+    file: Vec<u8>,
+    deepest: usize,
+) -> (Vec<HuntRule>, bool) {
+    let started = Instant::now();
+    let mut rules = Vec::new();
+    let mut is_sure = true;
+    let mut seen = 0;
+    let mut waiting = vec![(name.to_string(), None, file, 0)];
+    while let Some((name, inside, file, depth)) = waiting.pop() {
+        if seen == MOST_INSIDE || started.elapsed() > LONGEST || rules.len() >= MOST_RULES {
+            is_sure = false;
+            break;
+        }
+        seen += 1;
+        let (matches, doubts) = ruleset.scan_and_doubts(&file);
+        is_sure &= doubts.is_empty();
+        rules.extend(matches.iter().map(|m| in_short(m, &file, inside.clone())));
+        if depth == deepest {
+            continue;
+        }
+        let (files, is_complete) = files_inside(&name, &file);
+        is_sure &= is_complete;
+        // The first one is looked at first.
+        waiting.extend(files.into_iter().rev().map(|(name, file)| {
+            let path = match &inside {
+                Some(outer) => format!("{outer} › {name}"),
+                None => name.clone(),
+            };
+            (name, Some(path), file, depth + 1)
+        }));
+    }
+    rules.truncate(MOST_RULES);
+    (rules, is_sure)
+}
+
+fn in_short(found: &RuleMatch, file: &[u8], inside: Option<String>) -> HuntRule {
     let strings = found.matches.iter().take(MOST_STRINGS);
     HuntRule {
         name: found.rule.name.clone(),
-        strings: strings
-            .map(|s| HuntString {
-                id: s.id.clone(),
-                offset: s.offset as u64,
-                snippet: s.snippet.chars().take(120).collect(),
-            })
-            .collect(),
+        inside,
+        strings: strings.map(|s| quote(s, file)).collect(),
+    }
+}
+
+/// What matched, with the text around it if there is some.
+fn quote(found: &StringMatch, file: &[u8]) -> HuntString {
+    let end = found.offset.saturating_add(found.length).min(file.len());
+    let matched = &file[found.offset.min(end)..end];
+    let is_wide = is_wide(matched);
+    let around = if is_wide { 2 * AROUND } else { AROUND };
+    let text = |from: usize, to: usize| as_text(&file[from..to], is_wide);
+    let shown = matched.len().min(MOST_SHOWN);
+    let snippet = as_text(&matched[..shown], is_wide).map(|mut text| {
+        if shown < matched.len() {
+            text.push('…');
+        }
+        text
+    });
+    let is_text = snippet.is_some();
+    HuntString {
+        id: found.id.clone(),
+        offset: found.offset as u64,
+        snippet: snippet.unwrap_or_else(|| found.snippet.clone()),
+        before: text(found.offset.saturating_sub(around), found.offset)
+            .filter(|_| is_text)
+            .unwrap_or_default(),
+        after: text(end, end.saturating_add(around).min(file.len()))
+            .filter(|_| is_text)
+            .unwrap_or_default(),
+    }
+}
+
+/// Whether each second byte is empty, as in the text of Windows programs.
+fn is_wide(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && bytes.len().is_multiple_of(2)
+        && bytes.iter().skip(1).step_by(2).all(|b| *b == 0)
+}
+
+/// `None` if these bytes are no text.
+fn as_text(bytes: &[u8], is_wide: bool) -> Option<String> {
+    let text = if is_wide {
+        // A match can begin at any byte, but then the ones around it are in step with it.
+        let units = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes([b[0], b[1]]));
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or('\u{FFFD}'))
+            .collect()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    // Letters that were cut in half are at the ends.
+    let text = text.trim_matches('\u{FFFD}');
+    let is_odd = |c: char| c == '\u{FFFD}' || (c.is_control() && !c.is_whitespace());
+    let odd = text.chars().filter(|c| is_odd(*c)).count();
+    if odd * 10 > text.chars().count() {
+        return None;
+    }
+    let shown = text.chars().map(|c| {
+        if is_odd(c) {
+            '.'
+        } else if c.is_whitespace() {
+            ' '
+        } else {
+            c
+        }
+    });
+    Some(shown.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quoted(file: &[u8], matched: &[u8]) -> [String; 3] {
+        let offset = file
+            .windows(matched.len())
+            .position(|w| w == matched)
+            .unwrap();
+        let found = StringMatch {
+            id: "$a".to_string(),
+            offset,
+            length: matched.len(),
+            snippet: "in hex".to_string(),
+        };
+        let quote = quote(&found, file);
+        [quote.before, quote.snippet, quote.after]
+    }
+
+    #[test]
+    fn a_match_is_quoted_with_the_text_around_it() {
+        let file = "Größe: siehe\nhttps://bad.example/x für mehr".as_bytes();
+        assert_eq!(
+            quoted(file, b"bad.example"),
+            ["Größe: siehe https://", "bad.example", "/x für mehr"]
+        );
+        // The umlaut is cut in half 40 bytes before the match.
+        let long = format!("{}ü{}bad.example", "x".repeat(50), "y".repeat(39));
+        assert_eq!(quoted(long.as_bytes(), b"bad.example")[0], "y".repeat(39));
+        let wide: Vec<u8> = "open bad.example now"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let host: Vec<u8> = "bad.example"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(quoted(&wide, &host), ["open ", "bad.example", " now"]);
+        let mut odd = vec![0x7F];
+        odd.extend(&wide);
+        assert_eq!(quoted(&odd, &host)[1..], ["bad.example", " now"]);
+        let binary = [&[1, 2, 3, 4, 5, 6][..], b"bad.example", &[0, 1, 2, 0xFF]].concat();
+        assert_eq!(quoted(&binary, b"bad.example"), ["", "bad.example", ""]);
+        assert_eq!(quoted(&binary, &[2, 3, 4]), ["", "in hex", ""]);
+        assert_eq!(
+            quoted(&[b'a'; 500], &[b'a'; 300])[1].chars().count(),
+            MOST_SHOWN + 1
+        );
     }
 }

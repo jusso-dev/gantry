@@ -34,7 +34,7 @@ test('a file that went out and got on the badlist later is reported, and dealt w
   await check.getByRole('button', { name: 'Check hashes' }).click();
   await expect(check.getByText(/^1 of 2 hashes \(2 MD5\) went out since/)).toBeVisible();
   await expect(check.getByText(/Not checked, because they look cut off: a{50}/)).toBeVisible();
-  await expect(check.getByText('1 receiver got the malicious file: Partner agency')).toBeVisible();
+  await expect(check.getByText('1 receiver got the file: Partner agency')).toBeVisible();
 
   const listed = await page.request.post('/api/v4/badlist', {
     headers,

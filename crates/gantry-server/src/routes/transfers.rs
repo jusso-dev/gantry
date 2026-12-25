@@ -735,6 +735,23 @@ fn caller_can_view_quarantine_item(caller: &CallerAuth, item: &TransferQuarantin
         || item.submitter.eq_ignore_ascii_case(&caller.user.username)
 }
 
+/// Whether a transfer is listed for `caller`: for reviewers, and whoever sent it, within all markings.
+pub(crate) fn can_see_transfer(
+    state: &AppState,
+    caller: &CallerAuth,
+    item: &TransferQuarantineItem,
+) -> bool {
+    [
+        Some(item.classification.as_str()),
+        Some(item.target_classification.as_str()).filter(|c| !c.trim().is_empty()),
+        item.highest_detected_marking.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|marking| state.ensure_accessible(&caller.user, marking).is_ok())
+        && caller_can_view_quarantine_item(caller, item)
+}
+
 fn compute_transfer_request_hash(parts: &[&str]) -> String {
     let mut hasher = Sha256::new();
     for (idx, part) in parts.iter().enumerate() {
@@ -2006,20 +2023,8 @@ pub(crate) fn visible_quarantine_items(
     offset: usize,
     limit: usize,
 ) -> ApiResult<(Vec<TransferQuarantineItem>, bool)> {
-    let user = &caller.user;
     let sees_all = caller_can_approve(caller) || caller_can_audit(caller);
-    let submitter = (!sees_all).then_some(user.username.as_str());
-    let is_visible = |item: &TransferQuarantineItem| {
-        [
-            Some(item.classification.as_str()),
-            Some(item.target_classification.as_str()).filter(|c| !c.trim().is_empty()),
-            item.highest_detected_marking.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .all(|marking| state.ensure_accessible(user, marking).is_ok())
-            && caller_can_view_quarantine_item(caller, item)
-    };
+    let submitter = (!sees_all).then_some(caller.user.username.as_str());
 
     let mut visible = Vec::new();
     let mut to_skip = offset;
@@ -2028,7 +2033,10 @@ pub(crate) fn visible_quarantine_items(
         let (page, next) = state
             .db()
             .quarantine_page(status, submitter, position.as_ref(), 500)?;
-        for item in page.into_iter().filter(is_visible) {
+        let shown = page
+            .into_iter()
+            .filter(|item| can_see_transfer(state, caller, item));
+        for item in shown {
             if to_skip > 0 {
                 to_skip -= 1;
             } else if visible.len() == limit {

@@ -186,6 +186,117 @@ async fn a_rule_finds_files_that_were_transferred_and_says_if_they_went_out() {
     }
 }
 
+/// The Transfers page shows people only what they sent themselves. A hunt must not show them more.
+#[tokio::test]
+async fn a_hunt_does_not_show_the_transfers_of_others() {
+    let server = Server::new();
+    let (ada, bob) = (server.person("ada", true), server.person("bob", false));
+    let eve = server.person("eve", false);
+    let send = async |who: &str, name: &str| {
+        let body = json!({
+            "filename": name, "content": format!("{name}: updates.cobalt.example"),
+            "policy": "one-way-low-to-high", "classification": "TLP:CLEAR",
+            "target_classification": "TLP:CLEAR", "target_domain": "Partner agency",
+        });
+        let (status, reply) = server
+            .call(who, "post", "/api/v4/transfer/submit", &body)
+            .await;
+        assert_eq!(status, 200, "{reply}");
+    };
+    send(&bob, "from bob.txt").await;
+    send(&eve, "from eve.txt").await;
+    let (_, found) = hunt(&server, &bob, json!({ "rule": RULE })).await;
+    assert_eq!(
+        (names(&found), &found["files"]),
+        (vec!["from bob.txt"], &json!(1))
+    );
+
+    // An approver sees all of them, until that role is taken away.
+    let role = |roles: &[&str]| {
+        let mut user = server.engine.db().get_user("bob").unwrap().unwrap();
+        user.roles = roles.iter().map(|r| r.to_string()).collect();
+        server.engine.db().put_user(&user).unwrap();
+    };
+    role(&["user", "approver"]);
+    let (id, found) = hunt(&server, &bob, json!({ "rule": RULE })).await;
+    assert_eq!(names(&found), ["from bob.txt", "from eve.txt"]);
+    assert_eq!(found["items"][0]["transfer_status"], "approved_released");
+    role(&["user"]);
+    let (_, found) = call(&server, &bob, "get", &format!("/{id}"), &Value::Null).await;
+    assert_eq!(
+        (names(&found), &found["withheld"]),
+        (vec!["from bob.txt"], &json!(1))
+    );
+
+    // What Gantry found in the file counts too, and not only what the sender said about it.
+    send(&ada, "from ada.txt").await;
+    role(&["user", "approver"]);
+    let db = server.engine.db();
+    let mut items = db.list_quarantine_items(None, 10).unwrap();
+    let item = items
+        .iter_mut()
+        .find(|item| item.filename == "from ada.txt")
+        .unwrap();
+    item.highest_detected_marking = Some("TLP:RED".to_string());
+    db.put_quarantine_item(item).unwrap();
+    let (_, found) = hunt(&server, &bob, json!({ "rule": RULE })).await;
+    assert_eq!(names(&found), ["from bob.txt", "from eve.txt"]);
+}
+
+#[tokio::test]
+async fn files_in_a_transferred_archive_are_searched() {
+    use std::io::Write;
+    let server = Server::new();
+    let ada = server.person("ada", true);
+    let zip = |name: &str, content: &[u8]| {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(name, options).unwrap();
+        zip.write_all(content).unwrap();
+        zip.finish().unwrap().into_inner()
+    };
+    let text = "see updates.cobalt.example. ".repeat(20);
+    let bytes = zip("inner.zip", &zip("notes/list.txt", text.as_bytes()));
+    let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    server.state.filestore().put(&sha256, &bytes).await.unwrap();
+    let body = json!({
+        "filename": "a.txt", "content": "nothing", "policy": "one-way-low-to-high",
+        "classification": "TLP:CLEAR", "target_classification": "TLP:CLEAR",
+    });
+    let (status, _) = server
+        .call(&ada, "post", "/api/v4/transfer/submit", &body)
+        .await;
+    assert_eq!(status, 200);
+    let db = server.engine.db();
+    let mut item = db.list_quarantine_items(None, 10).unwrap().remove(0);
+    item.filename = "outer.zip".to_string();
+    item.sha256 = sha256;
+    db.put_quarantine_item(&item).unwrap();
+    let (_, found) = hunt(&server, &ada, json!({ "rule": RULE })).await;
+    assert_eq!(names(&found), ["outer.zip"]);
+    let rule = &found["items"][0]["rules"][0];
+    assert_eq!(rule["inside"], "inner.zip › notes_list.txt", "{rule}");
+    assert_eq!(
+        rule["strings"][1]["before"],
+        "see updates.cobalt.example. see "
+    );
+    assert_eq!((&found["unsure"], &found["seen"]), (&json!(0), &json!(1)));
+
+    // Nobody can say what is in an archive with a password.
+    let mut locked = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    let options = options.with_aes_encryption(zip::AesMode::Aes256, "not in any list");
+    locked.start_file("list.txt", options).unwrap();
+    locked.write_all(text.as_bytes()).unwrap();
+    let locked = locked.finish().unwrap().into_inner();
+    item.sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&locked));
+    let store = server.state.filestore();
+    store.put(&item.sha256, &locked).await.unwrap();
+    db.put_quarantine_item(&item).unwrap();
+    let (_, found) = hunt(&server, &ada, json!({ "rule": RULE })).await;
+    assert_eq!((&found["found"], &found["unsure"]), (&json!(0), &json!(1)));
+}
+
 #[tokio::test]
 async fn a_hunt_says_what_it_did_not_look_at() {
     let server = Server::new();

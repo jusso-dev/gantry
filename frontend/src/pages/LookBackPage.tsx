@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import type {
@@ -34,12 +35,15 @@ const CHANNELS: Record<string, string> = {
   share: 'Share',
 };
 
-const RECEIVED: Record<Passage['received'], string> = {
-  as_it_was: 'The malicious file',
-  still_inside: 'A copy that still has the malicious file in it',
+/** What the file is called. One that somebody only asks about need not be malicious. */
+type Called = 'malicious file' | 'file';
+
+const whatTheyGot = (called: Called): Record<Passage['received'], string> => ({
+  as_it_was: `The ${called}`,
+  still_inside: `A copy that still has the ${called} in it`,
   unknown: 'A copy, and it is not known what is in it',
-  cleaned: 'A cleaned copy without the malicious file',
-};
+  cleaned: `A cleaned copy without the ${called}`,
+});
 
 type Outcome = 'got-it' | 'unknown' | 'cleaned';
 
@@ -90,7 +94,7 @@ function detailsOf(finding: LookBackFinding): string {
       (p) =>
         `- ${formatTimestamp(p.at)}, from ${p.sender} to ${p.receiver || 'somebody'} (${
           CHANNELS[p.channel] ?? p.channel
-        }${p.transfer_id ? ` ${p.transfer_id}` : ''}): ${RECEIVED[p.received]}`
+        }${p.transfer_id ? ` ${p.transfer_id}` : ''}): ${whatTheyGot('malicious file')[p.received]}`
     ),
   ];
   const more = finding.times - finding.passages.length;
@@ -267,7 +271,7 @@ function WhyEmpty({ overview, dealtWith }: { overview: LookBackOverview; dealtWi
 }
 
 /** What happened, in one or two sentences. */
-function Outcomes({ who }: { who: WhoGotIt }) {
+function Outcomes({ who, called = 'malicious file' }: { who: WhoGotIt; called?: Called }) {
   const of = (wanted: (r: Receiver) => boolean) => who.receivers.filter(wanted);
   const bad = of(gotIt);
   const unknown = of((r) => r.received === 'unknown');
@@ -276,7 +280,7 @@ function Outcomes({ who }: { who: WhoGotIt }) {
     <div className="space-y-0.5 text-xs [overflow-wrap:anywhere]">
       {bad.length > 0 && (
         <p className="font-medium text-[var(--verdict-critical)]">
-          {plural(bad.length, 'receiver', 'receivers')} got the malicious file: {names(bad)}
+          {plural(bad.length, 'receiver', 'receivers')} got the {called}: {names(bad)}
         </p>
       )}
       {unknown.length > 0 && (
@@ -363,7 +367,17 @@ function Finding({ finding, onReview }: { finding: LookBackFinding; onReview: ()
 }
 
 /** Each time that a file went out. Many of them are only shown if somebody asks for them. */
-function Deliveries({ who, name, isOpen }: { who: WhoGotIt; name: string; isOpen: boolean }) {
+function Deliveries({
+  who,
+  name,
+  isOpen,
+  called = 'malicious file',
+}: {
+  who: WhoGotIt;
+  name: string;
+  isOpen: boolean;
+  called?: Called;
+}) {
   const { passages, times } = who;
   if (passages.length === 0) return null;
   const isPartial = times > passages.length + who.withheld;
@@ -395,7 +409,7 @@ function Deliveries({ who, name, isOpen }: { who: WhoGotIt; name: string; isOpen
                     { as_it_was: 'text-[var(--verdict-critical)]', still_inside: 'text-[var(--verdict-critical)]', unknown: 'text-[var(--verdict-suspicious)]', cleaned: 'text-[var(--color-ink-2)]' }[p.received]
                   }`}
                 >
-                  {RECEIVED[p.received]}
+                  {whatTheyGot(called)[p.received]}
                 </td>
                 <td className="block sm:table-cell sm:px-3 sm:py-1.5 sm:whitespace-nowrap tabular-nums text-[var(--color-ink-2)]">
                   {formatTimestamp(p.at)}
@@ -444,13 +458,15 @@ interface Checked {
 }
 
 function CheckHashes() {
-  const [text, setText] = useState('');
+  // Another page can ask about a file.
+  const [searchParams] = useSearchParams();
+  const asked = searchParams.get('check') ?? '';
+  const [text, setText] = useState(asked);
   const [checked, setChecked] = useState<Checked | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const check = async (event: FormEvent) => {
-    event.preventDefault();
+  const check = useCallback(async (text: string) => {
     setError(null);
     setChecked(null);
     const { hashes, broken } = hashesIn(text);
@@ -477,19 +493,31 @@ function CheckHashes() {
     } finally {
       setBusy(false);
     }
-  };
+  }, []);
+
+  const section = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!asked) return;
+    void check(asked).then(() => section.current?.scrollIntoView({ block: 'start' }));
+  }, [asked, check]);
 
   const found = Object.entries(checked?.answer.items ?? {})
     .flatMap(([hash, files]) => files.map((file) => ({ hash, ...file })))
     .sort(byOutcome);
   return (
-    <section id="check-hashes" className="g-surface overflow-hidden scroll-mt-20" aria-labelledby="check-title">
+    <section ref={section} id="check-hashes" className="g-surface overflow-hidden scroll-mt-20" aria-labelledby="check-title">
       <div className="g-panel-header">
         <h2 id="check-title" className="text-[13px] font-semibold text-[var(--color-ink)]">
           Did these files go out?
         </h2>
       </div>
-      <form onSubmit={(e) => void check(e)} className="p-4 space-y-3">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void check(text);
+        }}
+        className="p-4 space-y-3"
+      >
         <Field
           label="Text with hashes"
           hint="Paste an advisory as it is. Gantry picks out up to 1,000 SHA-256, SHA-1, and MD5 hashes, and finds files in archives and mails too."
@@ -533,9 +561,9 @@ function CheckHashes() {
                   <span className="font-normal text-[var(--color-ink-2)]"> in {file.outer_name}</span>
                 )}
               </h3>
-              <Outcomes who={file} />
+              <Outcomes who={file} called="file" />
               <p className="font-mono text-[11px] text-[var(--color-muted)] break-all">{file.hash}</p>
-              <Deliveries who={file} name={file.name} isOpen={false} />
+              <Deliveries who={file} name={file.name} isOpen={false} called="file" />
             </li>
           ))}
         </ul>

@@ -530,6 +530,11 @@ All of them but `/submit` take one file at a time, and refuse a request that has
 | 180 | GET | `/api/v4/look-back/open` | Approver, auditor, or admin | Look back |
 | 181 | POST | `/api/v4/look-back/ask` | Approver, auditor, or admin | Look back |
 | 182 | POST | `/api/v4/look-back/{id}` | Approver, auditor, or admin | Look back |
+| 183 | GET | `/api/v4/hunt` | User | Hunt |
+| 184 | POST | `/api/v4/hunt` | User | Hunt |
+| 185 | GET | `/api/v4/hunt/{id}` | User | Hunt |
+| 186 | DELETE | `/api/v4/hunt/{id}` | User | Hunt |
+| 187 | POST | `/api/v4/hunt/{id}/stop` | User | Hunt |
 
 ---
 
@@ -6447,6 +6452,46 @@ curl -sS -X POST "https://gantry.example/api/v4/look-back/ask" \
 
 **Audit actions:** `lookback.finding`, `lookback.review`, and `lookback.ask`.
 
+### Hunt
+
+YARA rules, tried on the files that Gantry still has. [Hunt](console/hunt.md) explains what is searched. Everybody sees their own hunts, and administrators see all. Any other ID gives `404 "Hunt '<id>' not found"`.
+
+#### `POST /api/v4/hunt`
+**Auth:** `AuthUser`. API keys need ACL `W`.
+**Purpose:** Starts a hunt through the files that the caller may see: within their clearance, and of transfers only their own, unless they are an approver, auditor, or administrator.
+**Body:** `{ "rule": string, "days"?: number }`. `rule` is the source of one or more rules, checked like a signature. `days` is from 1 to 3650, and 30 if it is missing.
+**Response:** a `Hunt`.
+**Errors:** `400` with what is wrong with the rules; `409` while another hunt runs; `413` for more than 256 KiB.
+
+A `Hunt` has
+- `id`, `name` (the names of the rules), `rule`, `days`, `by`, `started_at`, `finished_at`
+- `is_running`, `is_stopped`, and `error`. If it does not run and has no `finished_at`, Gantry was restarted.
+- `files`: files to look at; `seen`: files so far; `bytes`; `found`: files that match
+- `gone`: files whose contents are not stored any more; `unread`: files that have more than 128 MiB or are damaged; `unsure`: files that were searched only in part, because of their size, a password, or the time it takes; `is_capped`: whether there were more than 200,000 files
+
+```bash
+curl -sS -X POST "https://gantry.example/api/v4/hunt" \
+  -H "X-API-Key: $GANTRY_API_KEY" -H "Content-Type: application/json" \
+  -d '{"rule":"rule Beacon { strings: $h = \"updates.example.com\" condition: $h }","days":90}'
+```
+
+#### `GET /api/v4/hunt`
+**Auth:** `AuthUser`. **Query:** `mine` (bool): only the caller's own hunts, also for administrators. **Response:** `{ items: Hunt[], total }`, the latest 50.
+
+#### `GET /api/v4/hunt/{id}`
+**Auth:** `AuthUser`.
+**Response:** a `Hunt` with
+- `items`: the first 500 matches: `{ sha256, name, size, classification, at, rules, sid, transfer_id, transfer_status, went_out }[]`. `rules` has `{ name, inside, strings: { id, offset, before, snippet, after }[] }[]`, where `inside` is the file in the archive or document that matched. A match has the ID of a submission, or the ID and status of a transfer. `went_out` says how often the file went out, and is only there for approvers, auditors, and administrators.
+- `withheld`: matches that the caller may not see
+
+#### `POST /api/v4/hunt/{id}/stop`
+**Auth:** `AuthUser`. API keys need ACL `W`. **Response:** `{ stopping: true, id }`. **Errors:** `409 "This hunt is over"`.
+
+#### `DELETE /api/v4/hunt/{id}`
+**Auth:** `AuthUser`. API keys need ACL `W`. **Response:** `{ deleted: true, id }`. Stops the hunt if it runs.
+
+**Audit actions:** `hunt.start`, `hunt.end`, and `hunt.delete`.
+
 ### Storage scans
 
 Stores in the cloud whose files are scanned where they are. The [guide](../STORAGE_SCANNING.md) has the permissions that Gantry needs, and what the tags are good for. Everybody sees the stores whose highest marking is within their clearance. Settings and runs are for administrators.
@@ -8202,7 +8247,7 @@ ws.onclose = (e) => console.log("closed", e.code); // 1005: the server sends no 
 
 **Errors:** only the global middleware errors (429, 408). The handler itself cannot fail.
 
-**Spec coverage against the router.** The router has 149 `.route(` calls with 149 unique paths and 182 path+method pairs (routes/mod.rs:35-440).
+**Spec coverage against the router.** The router has 152 `.route(` calls with 152 unique paths and 187 path+method pairs (routes/mod.rs:35-440).
 
 - **Spec paths that do not exist in the router:** none.
 - **HTTP-method mismatches on the 105 shared paths:** none. Every method listed in the spec matches the router.

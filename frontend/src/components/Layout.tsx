@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
+  Crosshair,
   Database,
   FileCheck2,
   FileSearch,
@@ -79,6 +80,7 @@ const NAV_SECTIONS: NavSection[] = [
     items: [
       { to: '/manage/services', label: 'Services', icon: Cpu },
       { to: '/manage/signatures', label: 'Signatures', icon: FileSearch },
+      { to: '/hunt', label: 'Hunt', icon: Crosshair },
       { to: '/manage/heuristics', label: 'Heuristics', icon: ShieldAlert },
       { to: '/manage/workflows', label: 'Workflows', icon: GitBranch },
       { to: '/manage/badlist', label: 'Badlist', icon: ShieldBan },

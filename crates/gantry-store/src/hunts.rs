@@ -1,7 +1,7 @@
 //! Searches through stored files, and which files there are to search.
 
 use chrono::{DateTime, Duration, Utc};
-use gantry_models::Hunt;
+use gantry_models::{Hunt, TransferQuarantineItem};
 use rusqlite::{params, OptionalExtension};
 
 use crate::datastore::{fmt_dt, parse_dt, Datastore};
@@ -32,21 +32,18 @@ pub struct StoredFile {
 }
 
 impl Datastore {
-    /// The files that came in since then with a submission or a transfer, latest first. One that came
-    /// with both is there twice, because they can be marked differently.
-    pub fn files_to_hunt(&self, since: DateTime<Utc>, most: usize) -> StoreResult<Vec<StoredFile>> {
+    /// The files that came in with submissions since then, latest first. What was in them is there too.
+    pub fn submitted_files(
+        &self,
+        since: DateTime<Utc>,
+        most: usize,
+    ) -> StoreResult<Vec<StoredFile>> {
         let conn = self.conn()?;
         let mut query = conn.prepare(
-            "SELECT f.sha256, e.name, f.classification, f.seen_last AS at, e.sid,
-                NULL AS transfer_id
+            "SELECT f.sha256, e.name, f.classification, f.seen_last, e.sid
              FROM files f LEFT JOIN submission_files e
                 ON e.rowid = (SELECT MAX(rowid) FROM submission_files WHERE sha256 = f.sha256)
-             WHERE f.seen_last >= ?1
-             UNION ALL
-             SELECT lower(json_extract(data, '$.sha256')), json_extract(data, '$.filename'),
-                classification, created_at, NULL, id
-             FROM transfer_quarantine WHERE created_at >= ?1 AND json_valid(data)
-             ORDER BY at DESC LIMIT ?2",
+             WHERE f.seen_last >= ?1 ORDER BY f.seen_last DESC LIMIT ?2",
         )?;
         let rows = query.query_map(params![fmt_dt(since), most as i64], |r| {
             Ok(StoredFile {
@@ -55,10 +52,43 @@ impl Datastore {
                 classification: r.get(2)?,
                 at: parse_dt(&r.get::<_, String>(3)?).unwrap_or_default(),
                 sid: r.get(4)?,
-                transfer_id: r.get(5)?,
+                transfer_id: None,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The files of the transfers since then that somebody may see, latest first, as they came in.
+    pub fn transferred_files(
+        &self,
+        since: DateTime<Utc>,
+        most: usize,
+        is_visible: impl Fn(&TransferQuarantineItem) -> bool,
+    ) -> StoreResult<Vec<StoredFile>> {
+        let conn = self.conn()?;
+        let mut query = conn.prepare(
+            "SELECT data FROM transfer_quarantine WHERE created_at >= ?1 ORDER BY created_at DESC",
+        )?;
+        let mut rows = query.query([fmt_dt(since)])?;
+        let mut files = Vec::new();
+        while let Some(row) = rows.next()? {
+            let item: TransferQuarantineItem = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            if !is_visible(&item) {
+                continue;
+            }
+            files.push(StoredFile {
+                sha256: item.sha256.to_ascii_lowercase(),
+                name: Some(item.filename),
+                classification: item.classification,
+                at: item.created_at,
+                sid: None,
+                transfer_id: Some(item.id),
+            });
+            if files.len() == most {
+                break;
+            }
+        }
+        Ok(files)
     }
 
     pub fn put_hunt(&self, hunt: &Hunt) -> StoreResult<()> {

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { Crosshair, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { signatureApi } from '../api/client';
 import type { Signature, SignatureStatus } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
+import type { RuleHandover, SignatureDraft } from '../lib/huntDraft';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { ConfirmModal, Modal } from '../components/Modal';
@@ -81,6 +83,24 @@ export function SignaturesPage() {
     setData(DEFAULT_YARA);
     setModalOpen(true);
   };
+
+  // Rules can be tried on stored files before they are saved, and nothing typed here gets lost.
+  const navigate = useNavigate();
+  const fromHunt = useLocation().state as RuleHandover | null;
+  useEffect(() => {
+    if (!fromHunt?.signature || !isAdmin) return;
+    const { rule, signature } = fromHunt;
+    setEditId(signature.id);
+    setName(signature.name);
+    setSource(signature.source);
+    setStatus(signature.status);
+    setDescription(signature.description);
+    setData(rule);
+    setModalOpen(true);
+    navigate('.', { replace: true });
+  }, [fromHunt, isAdmin, navigate]);
+  const hunt = (rule: string, signature: SignatureDraft) =>
+    navigate('/hunt', { state: { rule, signature } satisfies RuleHandover });
 
   const openEdit = (sig: Signature) => {
     setEditId(sig.id);
@@ -240,7 +260,7 @@ export function SignaturesPage() {
                       {sig.name}
                     </div>
                     {sig.description && (
-                      <div className="text-[11px] text-[var(--color-muted)] truncate max-w-[260px] lg:max-w-md mt-0.5">
+                      <div className="text-[11px] text-[var(--color-muted)] truncate max-w-[260px] xl:max-w-sm 2xl:max-w-md mt-0.5">
                         {sig.description}
                       </div>
                     )}
@@ -260,6 +280,23 @@ export function SignaturesPage() {
                   {isAdmin && (
                   <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          hunt(sig.data, {
+                            id: sig.id,
+                            name: sig.name,
+                            source: sig.source || 'custom',
+                            status: sig.status || 'DEPLOYED',
+                            description: sig.description || '',
+                          })
+                        }
+                        className="g-btn-ghost h-7! w-7! p-0!"
+                        title="Try on stored files"
+                        aria-label={`Try ${sig.name} on stored files`}
+                      >
+                        <Crosshair className="w-3.5 h-3.5" strokeWidth={1.75} />
+                      </button>
                       <button
                         type="button"
                         onClick={() => openEdit(sig)}
@@ -308,6 +345,14 @@ export function SignaturesPage() {
         maxWidth="max-w-2xl"
         footer={
           <>
+            <button
+              type="button"
+              disabled={!data.trim()}
+              onClick={() => hunt(data, { id: editId, name, source, status, description })}
+              className="g-btn-ghost mr-auto"
+            >
+              Try on stored files
+            </button>
             <button
               type="button"
               onClick={() => setModalOpen(false)}

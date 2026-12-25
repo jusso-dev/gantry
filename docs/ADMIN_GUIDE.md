@@ -479,6 +479,10 @@ Connectors pick up files automatically and put each one through decryption, mark
 
 Gantry remembers for a year what went out through transfers, mail, the web gateway, and shares. When a hash of such a file, or of a file in it, gets on the badlist, it shows up under **Look back** with everybody who got it, and approvers, auditors, and administrators get a mail (`GANTRY_NOTIFY_SMTP_ADDR`). The same page checks whether the files in an advisory went out. See [Look back](reference/console/look-back.md).
 
+### Trying a rule on files that came before
+
+A new YARA signature only looks at new files. **Hunt** runs a rule over the files of submissions and transfers that Gantry still has, and says which match, on what, and whether they went out. Use it before a rule is deployed too: it shows how many harmless files the rule would catch. How far back it can look depends on how long submissions are kept. See [Hunt](reference/console/hunt.md).
+
 ### Scanning storage in the cloud
 
 Gantry can also scan the files in S3 buckets and Azure containers where they are, find malware and files that are marked too high for the store, and write the verdict on each as a tag. Open **Storage** and click **Add store**. [Scanning files where they are stored](STORAGE_SCANNING.md) has the permissions to set up in the cloud, and policies that let people read only clean files.

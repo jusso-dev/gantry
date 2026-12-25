@@ -31,7 +31,7 @@ At most 100 rows, newest first (`last_modified DESC`). There is no paging and no
 | **Type** | `sig_type`, else `type`, else `yara` |
 | **Hits** | `stats.count`, or `0` |
 | **Modified** | Relative time of `last_modified` |
-| **Actions** | Edit (pencil, tooltip `Edit YARA rule`) and delete (bin, tooltip `Delete signature`) |
+| **Actions** | Try on stored files (crosshair, opens [Hunt](hunt.md) with the rule), edit (pencil, tooltip `Edit YARA rule`) and delete (bin, tooltip `Delete signature`) |
 
 ### Create / Edit dialog
 

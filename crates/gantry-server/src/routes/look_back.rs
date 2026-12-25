@@ -4,18 +4,16 @@ use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
 use chrono::{DateTime, Utc};
-use gantry_models::{
-    user_can_approve, user_can_audit, LookBackFinding, LookBackReview, Passage, Received, Receiver,
-    User,
-};
+use gantry_models::{LookBackFinding, LookBackReview, Passage, Received, Receiver, User};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::auth::AuthUser;
+use crate::auth::CallerAuth;
 use crate::error::{ApiError, ApiResult};
 use crate::look_back::{deliveries, receivers};
 use crate::request::Json;
 use crate::response::{ok, ApiJson};
+use crate::routes::transfers::{caller_can_approve, caller_can_audit};
 use crate::state::AppState;
 
 const MOST_FINDINGS: usize = 500;
@@ -24,8 +22,8 @@ const MOST_HASHES: usize = 1000;
 const MAX_NOTE_CHARS: usize = 2000;
 
 /// The record names senders, receivers, and files of everybody, as the quarantine does.
-fn ensure_reviewer(user: &User) -> ApiResult<()> {
-    if user_can_approve(user) || user_can_audit(user) {
+fn ensure_reviewer(caller: &CallerAuth) -> ApiResult<()> {
+    if caller_can_approve(caller) || caller_can_audit(caller) {
         return Ok(());
     }
     let why = "Only approvers, auditors, and administrators can look back at what went out";
@@ -126,31 +124,33 @@ fn open_findings(state: &AppState, user: &User) -> ApiResult<OpenFindings> {
 /// `GET /api/v4/look-back/open` — How many findings wait for somebody.
 pub async fn count_open(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<OpenFindings>> {
-    ensure_reviewer(&user)?;
-    ok(open_findings(&state, &user)?)
+    ensure_reviewer(&caller)?;
+    let user = &caller.user;
+    ok(open_findings(&state, user)?)
 }
 
 /// `GET /api/v4/look-back` — Files that went out and are known as malicious now, open ones first.
 pub async fn list_findings(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
 ) -> ApiResult<ApiJson<LookBackOverview>> {
-    ensure_reviewer(&user)?;
+    ensure_reviewer(&caller)?;
+    let user = &caller.user;
     let mut items = Vec::new();
     for finding in state.db().list_look_back_findings(MOST_FINDINGS)? {
         if state
-            .ensure_accessible(&user, &finding.classification)
+            .ensure_accessible(user, &finding.classification)
             .is_ok()
         {
-            let who = who_got_it(&state, &user, &finding.outer_sha256, &finding.sha256)?;
+            let who = who_got_it(&state, user, &finding.outer_sha256, &finding.sha256)?;
             items.push(FindingAndReceivers { finding, who });
         }
     }
     ok(LookBackOverview {
         items,
-        open: open_findings(&state, &user)?,
+        open: open_findings(&state, user)?,
         record: record(&state)?,
     })
 }
@@ -167,14 +167,15 @@ pub struct CloseRequest {
 /// `POST /api/v4/look-back/{id}` — Say that a finding was dealt with, or open it again.
 pub async fn close_finding(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
     Path(id): Path<String>,
     Json(request): Json<CloseRequest>,
 ) -> ApiResult<ApiJson<LookBackFinding>> {
-    ensure_reviewer(&user)?;
+    ensure_reviewer(&caller)?;
+    let user = &caller.user;
     let missing = || ApiError::NotFound(format!("Finding '{id}' not found"));
     let mut finding = state.db().get_look_back_finding(&id)?.ok_or_else(missing)?;
-    let may_see = state.ensure_accessible(&user, &finding.classification);
+    let may_see = state.ensure_accessible(user, &finding.classification);
     may_see.map_err(|_| missing())?;
     let note = request.note.map(|n| n.trim().to_string());
     let note = note.filter(|n| !n.is_empty());
@@ -235,10 +236,11 @@ pub struct Answer {
 /// `POST /api/v4/look-back/ask` — Whether files with these hashes went out, on their own or in others.
 pub async fn ask(
     State(state): State<AppState>,
-    AuthUser(user): AuthUser,
+    caller: CallerAuth,
     Json(request): Json<AskRequest>,
 ) -> ApiResult<ApiJson<Answer>> {
-    ensure_reviewer(&user)?;
+    ensure_reviewer(&caller)?;
+    let user = &caller.user;
     let mut hashes = Vec::new();
     let mut not_hashes = Vec::new();
     for text in request
@@ -265,7 +267,7 @@ pub async fn ask(
     for hash in &hashes {
         let mut files = Vec::new();
         for (sha256, bad, name) in state.db().files_that_went_out_with(hash)? {
-            let who = who_got_it(&state, &user, &sha256, &bad)?;
+            let who = who_got_it(&state, user, &sha256, &bad)?;
             if let Some(latest) = who.passages.first() {
                 files.push(FileThatWentOut {
                     outer_name: latest.passage.name.clone(),

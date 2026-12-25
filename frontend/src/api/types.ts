@@ -793,6 +793,60 @@ export interface LookBackOverview {
   record: LookBackRecord;
 }
 
+export interface HuntString {
+  id: string;
+  offset: number;
+  snippet: string;
+  before: string;
+  after: string;
+}
+
+export interface HuntMatch {
+  sha256: string;
+  name: string;
+  size: number;
+  classification: string;
+  at: string;
+  /** `inside` is the file in the archive or document that matched. */
+  rules: Array<{ name: string; inside?: string; strings: HuntString[] }>;
+  sid: string | null;
+  transfer_id: string | null;
+  /** How often the file went out. Only for reviewers. */
+  went_out?: number;
+  transfer_status?: string;
+}
+
+/** A search with YARA rules through stored files. */
+export interface Hunt {
+  id: string;
+  name: string;
+  rule: string;
+  days: number;
+  by: string;
+  started_at: string;
+  finished_at: string | null;
+  is_running: boolean;
+  is_stopped: boolean;
+  error: string | null;
+  files: number;
+  seen: number;
+  is_capped: boolean;
+  /** Files whose contents are not stored any more. */
+  gone: number;
+  /** Files that are too large or damaged. */
+  unread: number;
+  /** Files that were searched only in part. */
+  unsure: number;
+  bytes: number;
+  found: number;
+}
+
+export interface HuntAndMatches extends Hunt {
+  items: HuntMatch[];
+  /** Matches that the caller may not see. */
+  withheld: number;
+}
+
 export interface LookBackAnswer {
   items: Record<string, Array<WhoGotIt & { sha256: string; name: string; outer_name: string }>>;
   asked: number;

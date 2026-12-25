@@ -26,6 +26,8 @@ const SERVICE_VERSION: &str = "0.1.0";
 
 /// Default maximum number of children extracted from a single container.
 const DEFAULT_MAX_EXTRACTED: usize = 50;
+/// Files that are taken out of one file at most, whatever the settings say.
+const MOST_INSIDE: usize = 500;
 /// Maximum individual extracted file size (25 MiB) to guard against archive bombs.
 const MAX_MEMBER_SIZE: usize = 25 * 1024 * 1024;
 /// Maximum aggregate extracted / decompressed bytes per container (100 MiB).
@@ -1387,7 +1389,7 @@ impl ExtractService {
             file_type: req.file_info.file_type.clone(),
             max_extracted: req
                 .param_usize("max_extracted", DEFAULT_MAX_EXTRACTED)
-                .clamp(1, 500),
+                .clamp(1, MOST_INSIDE),
             can_extract_more: req.can_extract_more(),
             passwords: collect_passwords(req),
         };
@@ -1472,7 +1474,7 @@ impl GantryService for ExtractService {
             file_type: req.file_info.file_type.clone(),
             max_extracted: req
                 .param_usize("max_extracted", DEFAULT_MAX_EXTRACTED)
-                .clamp(1, 500),
+                .clamp(1, MOST_INSIDE),
             can_extract_more: req.can_extract_more(),
             passwords: collect_passwords(req),
         };
@@ -1481,6 +1483,27 @@ impl GantryService for ExtractService {
             .await
             .map_err(|e| anyhow::anyhow!("Extract worker task failed: {e}"))
     }
+}
+
+/// The files in an archive, document, or mail with their names, and whether those are all. What is in
+/// them is not taken out.
+pub fn files_inside(name: &str, bytes: &[u8]) -> (Vec<(String, Vec<u8>)>, bool) {
+    let params = ExtractParams {
+        file_name: name.to_string(),
+        file_type: identify_bytes_with_name(bytes, Some(name)).file_type,
+        max_extracted: MOST_INSIDE,
+        can_extract_more: true,
+        passwords: DEFAULT_PASSWORDS.iter().map(|p| p.to_string()).collect(),
+    };
+    let out = run_extract_blocking(bytes, &params);
+    let mut heuristics = out.sections.iter().filter_map(|s| s.heuristic.as_ref());
+    let is_bomb = heuristics.any(|h| h.heur_id == "EXT-2");
+    let is_complete = !is_bomb
+        && !out
+            .temp_data_updates
+            .contains_key(crate::SCAN_INCOMPLETE_KEY);
+    let files = out.extracted.into_iter().map(|file| (file.name, file.data));
+    (files.collect(), is_complete)
 }
 
 fn run_extract_blocking(data: &[u8], params: &ExtractParams) -> ServiceOutput {
