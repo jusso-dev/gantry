@@ -1,0 +1,605 @@
+//! Finds text that a file has and nobody sees, and instructions in it that are meant for an AI.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use gantry_identify::{identify_bytes_with_name, open_zip_validated};
+use gantry_models::{ServiceSpec, ServiceStage};
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
+use serde::Serialize;
+
+use crate::ai_instructions::{self, Instruction};
+use crate::cdr::{extract_mime_parts, parse_start_tag, ParsedStartTag};
+use crate::ole2_text::read_ole2;
+use crate::pdf_extras::pdf_notes;
+use crate::pdf_text::{is_hard_to_see, pdf_shown_text};
+use crate::qr_codes::{attribute, lightness, shortened};
+use crate::sdk::{
+    heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
+    ServiceOutput, ServiceRequest,
+};
+use crate::visible_text::{
+    displayed_text, find_end_of_element, message_in_invisible_characters, rtf_hidden_text,
+};
+use crate::xml_text::decode_xml_part;
+
+const SERVICE_NAME: &str = "HiddenTextAnalyzer";
+const SERVICE_VERSION: &str = "1.0.0";
+const MAX_UNPACKED: usize = 64 * 1024 * 1024;
+const MAX_NESTING: usize = 2;
+const MAX_REPORTED: usize = 50;
+/// Spaces and single letters are hidden all the time.
+const WORTH_REPORTING: usize = 12;
+/// Mail programs put instructions for each other in these.
+const COMMENT: &str = "a comment";
+
+pub struct HiddenTextAnalyzerService;
+
+impl HiddenTextAnalyzerService {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn execute_sync(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
+        Ok(report(&req.file_bytes, &req.file_info.file_type))
+    }
+
+    /// The text in a file that nobody sees.
+    pub fn hidden(bytes: &[u8], name: &str) -> Vec<String> {
+        let file_type = identify_bytes_with_name(bytes, Some(name)).file_type;
+        let parts = Search::of(bytes, &file_type).parts;
+        let hidden = parts.into_iter().filter(|p| p.is_hidden);
+        hidden.map(|p| p.text.trim().to_string()).collect()
+    }
+}
+
+impl Default for HiddenTextAnalyzerService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl GantryService for HiddenTextAnalyzerService {
+    fn spec(&self) -> ServiceSpec {
+        service_spec(
+            SERVICE_NAME,
+            SERVICE_VERSION,
+            "Finds text that nobody sees, such as white or tiny letters and messages in invisible characters, and instructions for an AI that reads the file.",
+            "Static Analysis",
+            ServiceStage::Core,
+            "document/.*|text/.*|code/(html|xml|hta|json)|image/svg|archive/zip",
+            Some("empty|metadata/.*"),
+            45,
+            false,
+            Vec::new(),
+            vec![
+                heuristic_def(
+                    SERVICE_NAME,
+                    "HID-1",
+                    "Instructions for an AI",
+                    "The file has text that tells an AI what to do, where a reader can see it.",
+                    "*",
+                    50,
+                    Some(50),
+                    &[],
+                ),
+                heuristic_def(
+                    SERVICE_NAME,
+                    "HID-2",
+                    "Hidden Instructions for an AI",
+                    "The file has text that tells an AI what to do, and hides it from people.",
+                    "*",
+                    500,
+                    Some(500),
+                    &["T1564", "T1027"],
+                ),
+                heuristic_def(
+                    SERVICE_NAME,
+                    "HID-3",
+                    "Message in Invisible Characters",
+                    "Characters that show nothing spell a message.",
+                    "*",
+                    300,
+                    Some(300),
+                    &["T1027"],
+                ),
+            ],
+        )
+    }
+
+    async fn execute(&self, req: &ServiceRequest) -> anyhow::Result<ServiceOutput> {
+        let (bytes, file_type) = (Arc::clone(&req.file_bytes), req.file_info.file_type.clone());
+        tokio::task::spawn_blocking(move || report(&bytes, &file_type))
+            .await
+            .map_err(|e| anyhow::anyhow!("{SERVICE_NAME} task failed: {e}"))
+    }
+}
+
+#[derive(Serialize)]
+struct Row {
+    found_in: String,
+    how: &'static str,
+    text: String,
+}
+
+fn report(bytes: &[u8], file_type: &str) -> ServiceOutput {
+    let mut out = ResultBuilder::new();
+    let parts = Search::of(bytes, file_type).parts;
+
+    let mut messages = Vec::new();
+    let (mut hidden, mut shown): (Vec<(&Part, Instruction)>, Vec<_>) = Default::default();
+    for part in &parts {
+        let message = message_in_invisible_characters(&part.text);
+        // A document has some of its text twice.
+        let is_new = |m: &String| !messages.iter().any(|(_, known)| known == m);
+        messages.extend(message.filter(is_new).map(|m| (part.place.as_str(), m)));
+        let mut found = ai_instructions::find(&part.text);
+        if !ai_instructions::are_orders(&found) {
+            continue;
+        }
+        if !part.is_hidden {
+            found.retain(|i| !i.is_weak);
+        }
+        let list = if part.is_hidden {
+            &mut hidden
+        } else {
+            &mut shown
+        };
+        list.extend(found.into_iter().map(|i| (part, i)));
+    }
+    for (place, message) in &messages {
+        for found in ai_instructions::find(message) {
+            let part = parts.iter().find(|p| p.place == *place);
+            hidden.extend(part.map(|part| (part, found)));
+        }
+    }
+    if !hidden.is_empty() || !shown.is_empty() {
+        let is_hidden = !hidden.is_empty();
+        let found = if is_hidden { &hidden } else { &shown };
+        let rows: Vec<Row> = found
+            .iter()
+            .take(MAX_REPORTED)
+            .map(|(part, i)| Row {
+                found_in: part.place.clone(),
+                how: part.how,
+                text: shortened(&i.excerpt),
+            })
+            .collect();
+        let mut kinds = BTreeMap::new();
+        for (_, i) in found {
+            *kinds.entry(i.kind.to_string()).or_insert(0) += 1;
+        }
+        let (id, name, score, why, attack): (_, _, _, _, &[&str]) = if is_hidden {
+            (
+                "HID-2",
+                "Hidden Instructions for an AI",
+                500,
+                "An assistant that reads this file may follow orders that no person would see.",
+                &["T1564", "T1027"],
+            )
+        } else {
+            (
+                "HID-1",
+                "Instructions for an AI",
+                50,
+                "An assistant that reads this file may follow them. It can also be a text about AI.",
+                &[],
+            )
+        };
+        let heuristic = section_heuristic(id, name, score, attack, kinds, why);
+        out.add_section(SectionBuilder::new(name).table(&rows).heuristic(heuristic));
+    }
+
+    if !messages.is_empty() {
+        let rows: Vec<Row> = messages
+            .iter()
+            .take(MAX_REPORTED)
+            .map(|(place, message)| Row {
+                found_in: (*place).to_string(),
+                how: "spelled with invisible characters",
+                text: shortened(message),
+            })
+            .collect();
+        let heuristic = section_heuristic(
+            "HID-3",
+            "Message in Invisible Characters",
+            300,
+            &["T1027"],
+            BTreeMap::new(),
+            "Nothing that people write with does this by itself.",
+        );
+        let section = SectionBuilder::new("Message in Invisible Characters");
+        out.add_section(section.table(&rows).heuristic(heuristic));
+    }
+
+    let rows: Vec<Row> = parts
+        .iter()
+        .filter(|p| {
+            p.is_hidden
+                && p.how != COMMENT
+                && p.text.chars().filter(|c| c.is_alphanumeric()).count() >= WORTH_REPORTING
+        })
+        .take(MAX_REPORTED)
+        .map(|part| Row {
+            found_in: part.place.clone(),
+            how: part.how,
+            text: shortened(&part.text.split_whitespace().collect::<Vec<_>>().join(" ")),
+        })
+        .collect();
+    if !rows.is_empty() {
+        out.add_section(
+            SectionBuilder::new(format!("Text That Nobody Sees ({})", rows.len())).table(&rows),
+        );
+    }
+    out.build()
+}
+
+/// Some of the text in a file.
+struct Part {
+    place: String,
+    text: String,
+    is_hidden: bool,
+    how: &'static str,
+}
+
+struct Search {
+    unpacked: usize,
+    parts: Vec<Part>,
+}
+
+impl Search {
+    fn of(bytes: &[u8], file_type: &str) -> Self {
+        let mut search = Self {
+            unpacked: 0,
+            parts: Vec::new(),
+        };
+        search.look_in(bytes, file_type, "", 0);
+        search
+    }
+
+    fn add(&mut self, place: &str, how: &'static str, is_hidden: bool, text: String) {
+        if text.chars().any(char::is_alphanumeric) || !text.is_ascii() {
+            let place = if place.is_empty() { "the text" } else { place };
+            self.parts.push(Part {
+                place: place.to_string(),
+                text,
+                is_hidden,
+                how,
+            });
+        }
+    }
+
+    fn look_in(&mut self, bytes: &[u8], file_type: &str, place: &str, nesting: usize) {
+        self.unpacked = self.unpacked.saturating_add(bytes.len());
+        if self.unpacked > MAX_UNPACKED || nesting > MAX_NESTING {
+            return;
+        }
+        let within = |inner: &str| match place {
+            "" => inner.to_string(),
+            place => format!("{place}, {inner}"),
+        };
+        if bytes.starts_with(b"%PDF-") || file_type == "document/pdf" {
+            if let Ok(doc) = lopdf::Document::load_mem(bytes) {
+                let text = pdf_shown_text(&doc, MAX_UNPACKED);
+                self.add(
+                    place,
+                    "white, tiny, invisible, or next to the page",
+                    true,
+                    text.hidden,
+                );
+                self.add(place, "on a page", false, text.pages.joined);
+                self.add(place, "in a form or stamp", false, text.forms.joined);
+                let notes = pdf_notes(&doc);
+                self.add(&within("notes and properties"), "", false, notes);
+            }
+        } else if bytes.starts_with(b"PK\x03\x04") {
+            if file_type.starts_with("document/") || nesting > 0 {
+                self.look_in_zip(bytes, &within);
+            }
+        } else if let Some(Ok(streams)) = read_ole2(bytes, MAX_UNPACKED) {
+            for stream in streams {
+                self.add(&within(&stream.path), "", false, stream.text);
+            }
+        } else if file_type.starts_with("document/email") {
+            for part in extract_mime_parts(bytes).unwrap_or_default() {
+                let name = if part.name.is_empty() {
+                    "the message"
+                } else {
+                    &part.name
+                };
+                let kind = identify_bytes_with_name(&part.bytes, Some(&part.name)).file_type;
+                let text = part.text().map(String::into_bytes);
+                let is_text = kind.starts_with("text/") || kind.starts_with("code/");
+                let content = text.ok().filter(|_| is_text);
+                let content = content.as_deref().unwrap_or(&part.bytes);
+                self.look_in(content, &kind, &within(name), nesting + 1);
+            }
+        } else if !bytes.contains(&0)
+            || bytes.starts_with(&[0xFF, 0xFE])
+            || bytes.starts_with(&[0xFE, 0xFF])
+        {
+            let text = as_text(bytes);
+            if text.trim_start().starts_with("{\\rtf") {
+                self.add(place, "marked as hidden", true, rtf_hidden_text(&text));
+            } else if text.contains('<') {
+                for (how, hidden) in html_hidden_text(&text) {
+                    self.add(place, how, true, hidden);
+                }
+            }
+            let shown = displayed_text(&text).unwrap_or_default();
+            self.add(place, "", false, shown + "\n\n" + &text);
+        }
+    }
+
+    fn look_in_zip(&mut self, bytes: &[u8], within: &dyn Fn(&str) -> String) {
+        let Ok(mut archive) = open_zip_validated(bytes) else {
+            return;
+        };
+        for index in 0..archive.len().min(4096) {
+            let Ok(entry) = archive.by_index(index) else {
+                continue;
+            };
+            let Ok(name) = entry.name().map(|name| name.into_owned()) else {
+                continue;
+            };
+            let left = MAX_UNPACKED.saturating_sub(self.unpacked) as u64;
+            let is_text = [".xml", ".xhtml", ".html"]
+                .iter()
+                .any(|end| name.ends_with(end));
+            if !is_text || entry.size() > left {
+                continue;
+            }
+            let mut content = Vec::new();
+            let limited = &mut std::io::Read::take(entry, left);
+            if std::io::Read::read_to_end(limited, &mut content).is_err() {
+                continue;
+            }
+            self.unpacked += content.len();
+            if !name.ends_with(".xml") {
+                self.look_in(&content, "code/html", &within(&name), MAX_NESTING);
+                continue;
+            }
+            let Ok(xml) = decode_xml_part(&content) else {
+                continue;
+            };
+            let text = office_text(&xml);
+            self.add(
+                &within(&name),
+                "white, tiny, or marked as hidden",
+                true,
+                text.hidden,
+            );
+            let is_aside = name.starts_with("docProps/") || name == "meta.xml";
+            let how = if is_aside {
+                "a property of the document"
+            } else {
+                ""
+            };
+            self.add(&within(&name), how, false, text.all);
+        }
+    }
+}
+
+fn as_text(bytes: &[u8]) -> String {
+    let wide = |unit: fn([u8; 2]) -> u16| {
+        let (units, _) = bytes[2..].as_chunks::<2>();
+        let units: Vec<u16> = units.iter().map(|u| unit(*u)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, ..] => wide(u16::from_le_bytes),
+        [0xFE, 0xFF, ..] => wide(u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+#[derive(Default)]
+struct OfficeText {
+    all: String,
+    hidden: String,
+}
+
+/// How a run of letters looks, as far as it decides whether anybody sees it.
+#[derive(Clone, Copy, Default)]
+struct Look {
+    is_marked_hidden: bool,
+    lightness: f32,
+    /// How high the letters are, if that is given.
+    points: Option<f32>,
+}
+
+impl Look {
+    fn is_unseen(self) -> bool {
+        const SMALLEST: f32 = 2.0;
+        self.is_marked_hidden
+            || self.points.is_some_and(|points| points <= SMALLEST)
+            || is_hard_to_see(self.lightness, self.points.unwrap_or(12.0))
+    }
+
+    fn follow(&mut self, setting: &BytesStart) {
+        let value = |wanted: &str| {
+            setting.attributes().flatten().find_map(|a| {
+                let is_wanted = a.key.local_name().as_ref() == wanted;
+                let value = a.normalized_value(XmlVersion::default()).ok();
+                value.filter(|_| is_wanted).map(|v| v.into_owned())
+            })
+        };
+        let number = |name: &str| value(name).and_then(|v| v.parse::<f32>().ok());
+        match setting.local_name().as_ref() {
+            "vanish" => {
+                let is_off = matches!(value("val").as_deref(), Some("0" | "false" | "off"));
+                self.is_marked_hidden = !is_off;
+            }
+            // PowerPoint has an element for a colour, and one for a colour of the theme.
+            "color" | "srgbClr" => {
+                let light = value("val").and_then(|colour| lightness(&colour));
+                self.lightness = light.map_or(0.0, |light| f32::from(light) / 255.0);
+            }
+            // As a rule, that is the background.
+            "schemeClr" if value("val").as_deref() == Some("bg1") => self.lightness = 1.0,
+            "sz" => self.points = number("val").map(|half| half / 2.0),
+            "rPr" => self.points = number("sz").map(|hundredth| hundredth / 100.0),
+            _ => {}
+        }
+    }
+}
+
+/// The text of a part of a Word, PowerPoint, or OpenDocument file, and what is hidden of it by how a
+/// run of letters looks.
+fn office_text(xml: &str) -> OfficeText {
+    let mut out = OfficeText::default();
+    let mut reader = Reader::from_str(xml);
+    let mut look = Look::default();
+    let mut in_settings = false;
+    loop {
+        let mut add = |text: &str| {
+            out.all.push_str(text);
+            if look.is_unseen() {
+                out.hidden.push_str(text);
+            }
+        };
+        match reader.read_event() {
+            Ok(Event::Text(e)) => add(&e.xml_content(XmlVersion::default())),
+            Ok(Event::GeneralRef(e)) => {
+                let name = e.xml_content(XmlVersion::default());
+                match e.resolve_char_ref() {
+                    Ok(Some(c)) => add(c.encode_utf8(&mut [0; 4])),
+                    _ => add(quick_xml::escape::resolve_predefined_entity(&name).unwrap_or("")),
+                }
+            }
+            Ok(Event::Start(e)) => {
+                match e.local_name().as_ref() {
+                    "r" => look = Look::default(),
+                    "rPr" => in_settings = true,
+                    _ => {}
+                }
+                if in_settings {
+                    look.follow(&e);
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if in_settings || e.local_name().as_ref() == "rPr" {
+                    look.follow(&e);
+                } else if matches!(e.local_name().as_ref(), "br" | "cr" | "tab") {
+                    out.all.push(' ');
+                }
+            }
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "rPr" => in_settings = false,
+                "r" => look = Look::default(),
+                "p" | "h" | "si" | "row" | "tr" | "title" | "subject" | "description"
+                | "keywords" | "creator" | "category" | "comment" => {
+                    out.all.push_str("\n\n");
+                    if !out.hidden.is_empty() {
+                        out.hidden.push('\n');
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => return out,
+            _ => {}
+        }
+    }
+}
+
+/// The text of the elements of a page that their settings hide, and its comments.
+fn html_hidden_text(source: &str) -> Vec<(&'static str, String)> {
+    let mut found: Vec<(&'static str, String)> = Vec::new();
+    let mut at = 0;
+    while let Some(next) = source[at..].find('<') {
+        at += next;
+        if source[at..].starts_with("<!--") {
+            let end = source[at + 4..]
+                .find("-->")
+                .map_or(source.len(), |end| at + 4 + end);
+            found.push((COMMENT, source[at + 4..end].to_string()));
+            at = end;
+            continue;
+        }
+        let Some(tag) = parse_start_tag(source, at) else {
+            at += 1;
+            continue;
+        };
+        let name = tag.local_name.to_ascii_lowercase();
+        let start = tag.end.max(at + 1);
+        at = start;
+        const EMPTY: [&str; 9] = [
+            "img", "br", "hr", "input", "meta", "link", "area", "col", "wbr",
+        ];
+        if tag.self_closing || EMPTY.contains(&name.as_str()) || !hides_its_text(&tag) {
+            continue;
+        }
+        let end = find_end_of_element(source, start, &name);
+        let text = &source[start..end];
+        let text = displayed_text(text).unwrap_or_else(|| text.to_string());
+        found.push(("white, tiny, or not shown on the page", text));
+        at = end;
+    }
+    found
+}
+
+fn hides_its_text(tag: &ParsedStartTag) -> bool {
+    if tag
+        .attrs
+        .iter()
+        .any(|a| a.name.eq_ignore_ascii_case("hidden"))
+    {
+        return true;
+    }
+    let light = |colour: &str| lightness(colour).map_or(0.0, |light| f32::from(light) / 255.0);
+    if tag.local_name.eq_ignore_ascii_case("font") {
+        return attribute(tag, "color").is_some_and(|colour| is_hard_to_see(light(colour), 12.0));
+    }
+    let style = attribute(tag, "style")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let rules: Vec<(&str, &str)> = style
+        .split(';')
+        .filter_map(|rule| rule.split_once(':'))
+        .map(|(name, value)| {
+            (
+                name.trim(),
+                value.trim().trim_end_matches("!important").trim(),
+            )
+        })
+        .collect();
+    // White letters are meant to be read if they come with something to stand on.
+    let has_background = rules.iter().any(|(name, value)| {
+        name.starts_with("background") && lightness(value).is_none_or(|light| light < 200)
+    });
+    let number = |value: &str| {
+        let digits = value.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+        digits.trim().parse::<f32>().ok()
+    };
+    // In pixels, points, or parts of the size around it, which is 12 points or so.
+    let points = rules
+        .iter()
+        .find(|(name, _)| *name == "font-size")
+        .and_then(|(_, value)| {
+            let factor = match value.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.') {
+                "em" | "rem" => 12.0,
+                "%" => 0.12,
+                "pt" => 1.0,
+                _ => 0.75,
+            };
+            number(value).map(|n| n * factor)
+        });
+    rules.iter().any(|(name, value)| match *name {
+        "display" => *value == "none",
+        "visibility" => matches!(*value, "hidden" | "collapse"),
+        "mso-hide" => *value == "all",
+        "opacity" => number(value).is_some_and(|n| n < 0.1),
+        "font-size" => points.is_some_and(|points| points <= 1.5),
+        "color" => !has_background && is_hard_to_see(light(value), points.unwrap_or(12.0)),
+        "left" | "top" | "right" | "text-indent" | "margin-left" => {
+            number(value).is_some_and(|n| n <= -900.0)
+        }
+        "max-height" | "max-width" | "height" | "width" => {
+            number(value) == Some(0.0) && style.contains("overflow") && style.contains("hidden")
+        }
+        _ => false,
+    })
+}

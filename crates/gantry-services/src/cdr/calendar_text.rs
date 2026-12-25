@@ -7,6 +7,7 @@ use std::time::Instant;
 use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, PolicyAction, ProcessingResultCode};
 
 use super::{file_name, make_item, markdown, sha256_hex, ReportCollector};
+use crate::visible_text::is_invisible;
 
 pub(crate) fn looks_like_ics(bytes: &[u8], file_type: &str, lower_name: &str) -> bool {
     if file_type == "text/calendar" || lower_name.ends_with(".ics") || lower_name.ends_with(".ical")
@@ -55,15 +56,17 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
-/// True for zero-width / invisible covert-channel & Unicode Tag block characters (`U+E0000..=U+E007F`).
+/// Whether nobody sees `c`, so that it can hide something. A soft hyphen shows at the end of a line,
+/// and the selectors for emoji and for Mongolian letters change what comes before them.
 fn is_invisible_stego_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}'..='\u{200D}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{FEFF}'
-            | '\u{E0000}'..='\u{E007F}'
-    )
+    is_invisible(c)
+        && !is_bidi_control(c)
+        && !is_variation_selector(c)
+        && !matches!(c, '\0' | '\u{AD}' | '\u{180B}'..='\u{180F}')
+}
+
+fn is_variation_selector(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
 /// Strip ANSI/VT100 CSI (`ESC [ ...`), OSC (`ESC ] ... BEL/ST`), and raw dangerous control chars.
@@ -133,7 +136,10 @@ fn strip_ansi_and_invisible(input: &str) -> (String, u32, u32, u32) {
             i += 1;
             continue;
         }
-        if is_invisible_stego_char(ch) {
+        // One after another selects nothing, but a row of them can hold a message.
+        let is_extra =
+            is_variation_selector(ch) && out.chars().next_back().is_none_or(is_variation_selector);
+        if is_invisible_stego_char(ch) || is_extra {
             invisible_count += 1;
             i += 1;
             continue;

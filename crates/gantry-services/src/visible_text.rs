@@ -70,9 +70,119 @@ pub fn without_invisible_characters(text: &str) -> Option<String> {
         .then(|| text.replace(is_invisible, ""))
 }
 
-fn is_invisible(c: char) -> bool {
-    matches!(c, '\0' | '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
+/// Everything that Unicode says to show nothing for, and a few characters that show nothing anyway.
+pub(crate) fn is_invisible(c: char) -> bool {
+    matches!(c, '\0' | '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}'
+        | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}'
+        | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
+        | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// The byte that a variation selector stands for in a message. There are 256 of them.
+fn selector_byte(c: char) -> Option<u8> {
+    match c {
+        '\u{FE00}'..='\u{FE0F}' => Some((c as u32 - 0xFE00) as u8),
+        '\u{E0100}'..='\u{E01EF}' => Some((c as u32 - 0xE0100 + 16) as u8),
+        _ => None,
+    }
+}
+
+/// The message that characters nobody sees spell out, if there is one. Three ways to write one are
+/// common: the tag characters, which are a second ASCII, a row of variation selectors with a byte
+/// in each, and two zero-width characters as zeros and ones.
+pub fn message_in_invisible_characters(text: &str) -> Option<String> {
+    if text.is_ascii() || !text.contains(is_invisible) {
+        return None;
+    }
+    let mut found: Vec<String> = Vec::new();
+    let mut tags = String::new();
+    // Single ones, scattered over the letters of a line.
+    let mut scattered = String::new();
+    let mut selectors: Vec<u8> = Vec::new();
+    let mut zero_width: Vec<char> = Vec::new();
+    let mut is_flag = false;
+    // The end closes whatever is still open.
+    for c in text.chars().chain(['\n']) {
+        let is_zero_width =
+            matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}');
+        match c {
+            // The flags of England, Scotland, and Wales are spelled with tags.
+            '\u{1F3F4}' => is_flag = true,
+            '\u{E007F}' => is_flag = false,
+            '\u{E0020}'..='\u{E007E}' if is_flag => {}
+            '\u{E0020}'..='\u{E007E}' => tags.extend(char::from_u32(c as u32 - 0xE0000)),
+            _ => {
+                is_flag = false;
+                if tags.len() < 4 {
+                    scattered.push_str(&tags);
+                } else {
+                    found.push(std::mem::take(&mut tags));
+                }
+                tags.clear();
+                if c == '\n' {
+                    let line = std::mem::take(&mut scattered);
+                    found.extend(Some(line).filter(|line| line.len() >= 4));
+                }
+            }
+        }
+        if let Some(byte) = selector_byte(c) {
+            selectors.push(byte);
+        } else if !selectors.is_empty() {
+            // An emoji has one.
+            let bytes = std::mem::take(&mut selectors);
+            if bytes.len() >= 4 {
+                found.extend(readable(&bytes));
+            }
+        }
+        if is_zero_width {
+            zero_width.push(c);
+        } else if !zero_width.is_empty() {
+            found.extend(from_bits(&std::mem::take(&mut zero_width)));
+        }
+    }
+    (!found.is_empty()).then(|| found.join("\n"))
+}
+
+/// Bytes as text, if they are most likely that.
+fn readable(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let plain = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'));
+    (plain.count() * 10 >= text.chars().count() * 9).then(|| text.to_string())
+}
+
+fn from_bits(row: &[char]) -> Option<String> {
+    let mut kinds: Vec<char> = Vec::new();
+    for c in row {
+        if !kinds.contains(c) {
+            kinds.push(*c);
+        }
+    }
+    // With a third one between the letters.
+    let [zero, one, rest @ ..] = kinds.as_slice() else {
+        return None;
+    };
+    if rest.len() > 1 {
+        return None;
+    }
+    let bits: Vec<bool> = row
+        .iter()
+        .filter(|c| !rest.contains(c))
+        .map(|c| c == one)
+        .collect();
+    if bits.len() < 16 || zero == one {
+        return None;
+    }
+    [false, true].into_iter().find_map(|inverted| {
+        let byte = |bits: &[bool; 8]| {
+            let add = |value, bit: &bool| value << 1 | u8::from(*bit != inverted);
+            bits.iter().fold(0u8, add)
+        };
+        let bytes: Vec<u8> = bits.as_chunks().0.iter().map(byte).collect();
+        readable(&bytes).filter(|text| text.contains(|c: char| c.is_ascii_alphabetic()))
+    })
 }
 
 /// Write letters that look like English ones as the English ones. Cyrillic and Greek have capitals
@@ -260,6 +370,24 @@ const RTF_SEPARATE: &[&str] = &[
     "sv",
     "title",
 ];
+
+/// The text that an RTF document hides, a line for each place that has some.
+pub(crate) fn rtf_hidden_text(source: &str) -> String {
+    let (all, shown) = (rtf_text(source, false), rtf_text(source, true));
+    // What is shown is all of the text with parts left out.
+    let mut shown = shown.chars().peekable();
+    let mut hidden = String::new();
+    for c in all.chars() {
+        if shown.next_if_eq(&c).is_some() {
+            if !hidden.is_empty() && !hidden.ends_with('\n') {
+                hidden.push('\n');
+            }
+        } else {
+            hidden.push(c);
+        }
+    }
+    hidden
+}
 
 /// The text of an RTF document. Formatting codes may appear anywhere, even inside a word:
 /// `\b PROT\b0 ECTED`.
@@ -493,7 +621,7 @@ fn is_hidden(settings: &str) -> bool {
 
 /// The position after the element that starts before `from`, counting others of the same name inside
 /// it. An element that is not closed goes on to the end.
-fn find_end_of_element(source: &str, from: usize, name: &str) -> usize {
+pub(crate) fn find_end_of_element(source: &str, from: usize, name: &str) -> usize {
     let bytes = source.as_bytes();
     let mut open = 1usize;
     let mut i = from;
@@ -806,5 +934,70 @@ mod tests {
             Some("PRO")
         );
         assert_eq!(without_invisible_characters("PROTECTED"), None);
+        for c in [
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{E0101}',
+            '\u{3164}',
+            '\u{206A}',
+            '\u{FFF9}',
+        ] {
+            let split = format!("PROT{c}ECTED");
+            let whole = without_invisible_characters(&split);
+            assert_eq!(whole.as_deref(), Some("PROTECTED"), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn messages_in_invisible_characters_are_read() {
+        let message = "SECRET plan";
+        let tags: String = message
+            .chars()
+            .filter_map(|c| char::from_u32(c as u32 + 0xE0000))
+            .collect();
+        let selectors: String = message
+            .bytes()
+            .filter_map(|b| match u32::from(b) {
+                b @ 0..=15 => char::from_u32(0xFE00 + b),
+                b => char::from_u32(0xE0100 + b - 16),
+            })
+            .collect();
+        let bits = |zero: char, one: char| -> String {
+            let bits = message
+                .bytes()
+                .flat_map(|b| (0..8).rev().map(move |i| b >> i & 1));
+            bits.map(|bit| if bit == 1 { one } else { zero }).collect()
+        };
+        for hidden in [
+            &tags,
+            &selectors,
+            &bits('\u{200B}', '\u{200C}'),
+            &bits('\u{2060}', '\u{200D}'),
+        ] {
+            let text = format!("See you on Friday \u{1F600}{hidden}. Bring a plate.");
+            let found = message_in_invisible_characters(&text);
+            assert_eq!(found.as_deref(), Some(message), "{text:?}");
+        }
+        let letters = "See you on Friday, bring a plate".chars();
+        let scattered: String = letters
+            .zip(tags.chars())
+            .flat_map(|(a, b)| [a, b])
+            .collect();
+        let found = message_in_invisible_characters(&format!("{scattered}\n{scattered}\n"));
+        assert_eq!(found, Some(format!("{message}\n{message}")));
+        for ordinary in [
+            "Plain text",
+            "\u{FEFF}Marked as UTF-8",
+            "\u{2764}\u{FE0F}\u{2764}\u{FE0F}\u{2764}\u{FE0F}\u{2764}\u{FE0F}",
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F} Scotland",
+            "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}",
+            &"\u{200B}".repeat(64),
+        ] {
+            assert_eq!(
+                message_in_invisible_characters(ordinary),
+                None,
+                "{ordinary:?}"
+            );
+        }
     }
 }

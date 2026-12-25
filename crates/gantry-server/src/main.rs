@@ -19,8 +19,8 @@ use gantry_server::{
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
 use gantry_services::outbound_proxy::use_outbound_proxy;
 use gantry_services::{
-    BinaryInspectorService, ExtractService, ProactiveDlpService, QrCodeReaderService,
-    ScriptDocAnalyzerService, VulnSbomService,
+    BinaryInspectorService, ExtractService, HiddenTextAnalyzerService, ProactiveDlpService,
+    QrCodeReaderService, ScriptDocAnalyzerService, VulnSbomService,
 };
 use gantry_store::{DataDirLock, Storage};
 use rand::rand_core::UnwrapErr;
@@ -121,7 +121,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Isolated untrusted-file parser worker mode (`Extract`, `BinaryInspector`,
-    // `ScriptDocAnalyzer`, `QrCodeReader`, `ProactiveDlp`, `VulnSbom`).
+    // `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ProactiveDlp`, `VulnSbom`).
     if cfg.parser_worker {
         return cdr_sandbox::run_parser_worker_stdio();
     }
@@ -441,6 +441,9 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         )));
         reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
             QrCodeReaderService::new(),
+        )));
+        reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
+            HiddenTextAnalyzerService::new(),
         )));
         reg.register_native(Arc::new(cdr_sandbox::SandboxedParserService::new(
             ProactiveDlpService::new(),

@@ -475,7 +475,7 @@ pub(crate) struct ParsedAttr<'a> {
 pub(crate) struct ParsedStartTag<'a> {
     pub(crate) local_name: String,
     pub(crate) attrs: Vec<ParsedAttr<'a>>,
-    self_closing: bool,
+    pub(crate) self_closing: bool,
     /// Byte offset immediately after the closing `>` (or end of input if unclosed).
     pub(crate) end: usize,
     /// True if an unquoted `<` aborted this tag early before `>` was reached.

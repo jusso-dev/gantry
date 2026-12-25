@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Hidden instructions for an AI are found** in PDFs, Office files, web pages, and emails. Assistants that summarise documents or sort applications read white and tiny letters that no person sees, and may do what they say. The scanner also lists all other text that nobody sees, and reads messages that are spelled with invisible characters.
 - **QR codes are read, wherever they are:** in pictures, PDFs, Office documents, web pages, emails, and their attachments, and also when they are drawn with rectangles, text characters, or the cells of a table, so that there is no picture to look at. Gantry reports where each one leads, and warns about links that hide it and about emails that ask people to scan one.
 - **What a QR code says is checked for markings and sensitive data.** A code can carry text out in what looks like a decoration.
 - **A CDR policy can paint over QR codes** (**QR Codes** under **Images**). The built-in `strict` policy of new installations does, and the others keep them.
@@ -42,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **Words split by newer kinds of invisible characters are recognised.** Tag characters, further variation selectors, and fillers in the middle of `PROTECTED` or of a card number hid it from the checks. A marking that is spelled entirely with invisible characters is found as well.
+- **Sensitive data in Word files, PDFs, and older Office files is found if it is split by invisible characters or written in other letters,** such as wide digits. This was only so for text files and web pages.
 - **Pictures written into web pages and HTML email as `data:` addresses are cleaned like all others.** They were passed on as they were, with whatever was hidden in them.
 - **A setting that Gantry does not know is refused,** in JSON, in forms, in the address, and in the arguments of MCP tools. Before, it was ignored without a word: a file that was sent with `clasification=SECRET` was kept with the default marking, and a policy with `min_approvals` had the usual number of approvals. The same goes for values that cannot be read, and for settings that are given twice with different values.
 - **`/submit` ignored a marking that was sent as a form field of its own,** such as `curl -F classification=SECRET`, and one in the address. Both count now.
@@ -120,6 +123,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- Gantry starts on slow or busy disks. It opened all its connections to the database at once, and they waited for each other.
 - Random letters and digits, such as those of an attachment, are no longer reported as Bitcoin addresses. Real ones have a checksum, which is verified.
 - A request with several files is refused where only one is taken. Before, the others were left out without a word.
 - Errors in JSON and in addresses look like all other errors, and name the field.

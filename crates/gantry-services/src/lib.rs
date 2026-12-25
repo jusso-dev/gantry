@@ -1,3 +1,4 @@
+pub mod ai_instructions;
 pub mod binary_inspector;
 mod bitcoin;
 pub mod cdr;
@@ -11,6 +12,7 @@ pub mod embedded;
 pub mod external_intel;
 pub mod extract;
 pub mod frankenstrings;
+mod hidden_text;
 pub mod icap_av;
 mod lockfiles;
 pub mod mde;
@@ -81,6 +83,7 @@ pub use embedded::{rtf_objects, EmbeddedFile};
 pub use external_intel::{is_tlp_red, CapeSandboxService, MetaDefenderService, VirusTotalService};
 pub use extract::{holds_encrypted_text, unpack_compressed, ExtractService};
 pub use frankenstrings::FrankenStringsService;
+pub use hidden_text::HiddenTextAnalyzerService;
 pub use icap_av::{
     check_icap_av_health, extract_icap_threat, parse_icap_av_endpoints, probe_icap_av_endpoint,
     scan_icap_av_endpoint, IcapAvEndpoint, IcapAvEngineHealth, IcapAvHealthSnapshot,
@@ -124,7 +127,10 @@ pub use tip::{
     TipPushResult, TipResume, TipSyncSummary, TipTestResult, STIX_TLP_AMBER_ID,
     STIX_TLP_AMBER_STRICT_ID, STIX_TLP_CLEAR_ID, STIX_TLP_GREEN_ID, STIX_TLP_RED_ID,
 };
-pub use visible_text::{displayed_text, with_plain_letters, without_invisible_characters};
+pub use visible_text::{
+    displayed_text, message_in_invisible_characters, with_plain_letters,
+    without_invisible_characters,
+};
 pub use yara_scanner::{
     check_rule, check_rules, compute_signatures_fingerprint, default_signatures, evaluate_rule,
     parse_yara_rules, superseded_builtin_signature_bodies, CompiledYaraRuleset, RuleMatch,
@@ -145,6 +151,7 @@ pub fn builtin_services() -> Vec<Arc<dyn GantryService>> {
         Arc::new(YaraScannerService::new()),
         Arc::new(ScriptDocAnalyzerService::new()),
         Arc::new(QrCodeReaderService::new()),
+        Arc::new(HiddenTextAnalyzerService::new()),
         Arc::new(ProactiveDlpService::new()),
         Arc::new(VulnSbomService::new()),
         Arc::new(ClamAvService::new()),
@@ -408,7 +415,7 @@ mod tests {
     #[test]
     fn builtin_services_and_signatures_are_well_formed() {
         let services = builtin_services();
-        assert_eq!(services.len(), 19);
+        assert_eq!(services.len(), 20);
 
         let mut names = std::collections::BTreeSet::new();
         for svc in &services {

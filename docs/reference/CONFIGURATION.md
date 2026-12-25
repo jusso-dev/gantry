@@ -472,7 +472,7 @@ Source: `crates/gantry-server/src/cdr_sandbox.rs`, `crates/gantry-server/src/sec
 
 ### `--cdr-sandbox` / `GANTRY_CDR_SANDBOX`
 
-- On (default): CDR (`gantry --cdr-worker`) and the `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `ProactiveDlp` and `VulnSbom` services (`gantry --parser-worker`) run in child processes of the same binary. On Linux x86_64 and aarch64 the children apply `setrlimit` limits and a seccomp-bpf filter; on other platforms only the resource limits apply. The start-up log field `sandbox_mode` reports which.
+- On (default): CDR (`gantry --cdr-worker`) and the `Extract`, `BinaryInspector`, `ScriptDocAnalyzer`, `QrCodeReader`, `HiddenTextAnalyzer`, `ProactiveDlp` and `VulnSbom` services (`gantry --parser-worker`) run in child processes of the same binary. On Linux x86_64 and aarch64 the children apply `setrlimit` limits and a seccomp-bpf filter; on other platforms only the resource limits apply. The start-up log field `sandbox_mode` reports which.
 - Off: parsing runs inside the server process. The start-up log shows `sandbox_mode="disabled (in-process)"`.
 - To turn it off: `--cdr-sandbox=false` or `GANTRY_CDR_SANDBOX=false`.
 - The setting also applies to CDR in the ICAP server, the SMTP gateway, Gatekeeper evaluation, the `/api/v4/file/disarm` routes and MCP tools.

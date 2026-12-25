@@ -30,7 +30,10 @@ use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
 };
-use crate::visible_text::{displayed_text, with_plain_letters, without_invisible_characters};
+use crate::visible_text::{
+    displayed_text, message_in_invisible_characters, with_plain_letters,
+    without_invisible_characters,
+};
 use crate::xlsb;
 use crate::xml_text::check_xml_part;
 
@@ -2376,6 +2379,12 @@ fn extract_pdf_text(bytes: &[u8]) -> PdfExtraction {
         extracted = extract_printable_runs(capped_working, MAX_PDF_TEXT_BYTES);
     }
 
+    let readings = [&extracted, &joined].map(|text| letters_as_shown(text));
+    for reading in readings.iter().flatten() {
+        joined.push('\n');
+        joined.push_str(reading);
+    }
+
     PdfExtraction {
         attachments,
         text: extracted,
@@ -2526,23 +2535,24 @@ fn scan_xml_element_attributes(
     has_redact
 }
 
-/// Scan an XML document's coalesced text/CDATA runs, attributes, and comments for DLP matches
-/// without modifying it. Coalesces adjacent text across inline runs (e.g. `<w:t>`), comments,
-/// and CDATA so split secrets cannot evade inspection.
-/// Scan a Word part again without the text that Word hides, which can break up a number. Returns
+/// Scan an Office part again as a reader sees it: without the text that Word hides and characters
+/// that show nothing, which can break up a number, and with what those characters spell. Returns
 /// whether that finds something to redact.
-fn scan_without_hidden_runs(
+fn scan_xml_as_shown(
     xml: &str,
     location: &str,
     policy: &DlpPolicy,
     custom_rules: &[CompiledCustomRule<'_>],
     collector: &mut FindingCollector,
 ) -> bool {
-    let Some(shown) = without_hidden_runs(xml) else {
+    let shown = without_hidden_runs(xml);
+    // Characters can be written as numbers.
+    if shown.is_none() && xml.is_ascii() && !xml.contains("&#") {
         return false;
-    };
+    }
     let mut again = FindingCollector::new("");
-    scan_xml_text_nodes(&shown, location, policy, custom_rules, &mut again);
+    let shown = shown.as_deref().unwrap_or(xml);
+    scan_xml_text(shown, true, location, policy, custom_rules, &mut again);
     let mut redact = false;
     for (key, finding) in again.by_key {
         redact |= finding.action_taken == DlpAction::Redact;
@@ -2553,8 +2563,22 @@ fn scan_without_hidden_runs(
     redact
 }
 
+/// Scan an XML document's coalesced text/CDATA runs, attributes, and comments for DLP matches
+/// without modifying it. Coalesces adjacent text across inline runs (e.g. `<w:t>`), comments,
+/// and CDATA so split secrets cannot evade inspection.
 fn scan_xml_text_nodes(
     xml: &str,
+    location: &str,
+    policy: &DlpPolicy,
+    custom_rules: &[CompiledCustomRule<'_>],
+    collector: &mut FindingCollector,
+) {
+    scan_xml_text(xml, false, location, policy, custom_rules, collector);
+}
+
+fn scan_xml_text(
+    xml: &str,
+    as_shown: bool,
     location: &str,
     policy: &DlpPolicy,
     custom_rules: &[CompiledCustomRule<'_>],
@@ -2571,16 +2595,23 @@ fn scan_xml_text_nodes(
             if pending.is_empty() {
                 return;
             }
-            let (spans, cap_hit) = scan_text_spans(pending, prev_ctx, policy, custom_rules);
-            if cap_hit {
-                collector.record_inspection_failure(
-                    location,
-                    "DLP span match cap exceeded in XML text",
-                    policy.is_enforcing(),
-                );
-            }
-            if !spans.is_empty() {
-                collector.record_spans(location, &spans);
+            let others = if as_shown {
+                letters_as_shown(pending)
+            } else {
+                Vec::new()
+            };
+            for text in std::iter::once(&*pending).chain(&others) {
+                let (spans, cap_hit) = scan_text_spans(text, prev_ctx, policy, custom_rules);
+                if cap_hit {
+                    collector.record_inspection_failure(
+                        location,
+                        "DLP span match cap exceeded in XML text",
+                        policy.is_enforcing(),
+                    );
+                }
+                if !spans.is_empty() {
+                    collector.record_spans(location, &spans);
+                }
             }
             append_context_tail(prev_ctx, pending);
             pending.clear();
@@ -3320,15 +3351,18 @@ fn scan_ole2(
             let reason = format!("Workbook not inspected in full: {reason}");
             collector.record_inspection_failure(&path, &reason, policy.is_enforcing());
         }
-        let (spans, cap_hit) = scan_text_spans(&stream.text, "", policy, custom_rules);
-        if cap_hit {
-            collector.record_inspection_failure(
-                &path,
-                "DLP span match cap exceeded",
-                policy.is_enforcing(),
-            );
+        let readings = letters_as_shown(&stream.text);
+        for text in std::iter::once(&stream.text).chain(&readings) {
+            let (spans, cap_hit) = scan_text_spans(text, "", policy, custom_rules);
+            if cap_hit {
+                collector.record_inspection_failure(
+                    &path,
+                    "DLP span match cap exceeded",
+                    policy.is_enforcing(),
+                );
+            }
+            collector.record_spans(&path, &spans);
         }
-        collector.record_spans(&path, &spans);
         // Attachments and embedded documents are whole files in a stream of their own. The rest are
         // parts of this document, whose text was scanned above.
         let kind = identify_bytes_with_name(&stream.bytes, None).file_type;
@@ -3475,10 +3509,19 @@ fn other_readings(source: &str) -> Vec<String> {
     let cleaned = without_invisible_characters(source);
     let shown = displayed_text(cleaned.as_deref().unwrap_or(source)).or(cleaned);
     let plain = with_plain_letters(shown.as_deref().unwrap_or(source));
-    let whole = whole_card_lines(source);
-    let codes = qr_codes::said_in(source);
-    let readings = shown.into_iter().chain(plain).chain(whole);
-    readings.chain(codes).collect()
+    let mut readings: Vec<String> = shown.into_iter().chain(plain).collect();
+    readings.extend(whole_card_lines(source));
+    readings.extend(qr_codes::said_in(source));
+    readings.extend(message_in_invisible_characters(source));
+    readings
+}
+
+/// The same for text that has no markup of its own.
+fn letters_as_shown(source: &str) -> Vec<String> {
+    let cleaned = without_invisible_characters(source);
+    let plain = with_plain_letters(cleaned.as_deref().unwrap_or(source));
+    let message = message_in_invisible_characters(source);
+    cleaned.into_iter().chain(plain).chain(message).collect()
 }
 
 /// Whether `text` has anything to redact, as it stands or as a reader sees it. Run on redacted
@@ -3655,7 +3698,7 @@ fn scan_zip_member_bytes(
         }
         let (xml_str, _) = decode_text_with_encoding(buf);
         scan_xml_text_nodes(&xml_str, name, policy, custom_rules, collector);
-        scan_without_hidden_runs(&xml_str, name, policy, custom_rules, collector);
+        scan_xml_as_shown(&xml_str, name, policy, custom_rules, collector);
         scan_page_headers(name, &xml_str, policy, custom_rules, collector);
     } else if looks_like_pdf(buf, "", name) {
         let pdf = extract_pdf_text(buf);
@@ -4092,7 +4135,7 @@ pub fn redact_bytes_dlp(
                             } else {
                                 buf
                             };
-                            any_unredacted_sensitive |= scan_without_hidden_runs(
+                            any_unredacted_sensitive |= scan_xml_as_shown(
                                 &decode_text_with_encoding(&rewritten).0,
                                 &name,
                                 policy,

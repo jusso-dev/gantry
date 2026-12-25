@@ -1165,6 +1165,9 @@ impl Datastore {
         });
         let pool = Pool::builder()
             .max_size(16)
+            // The others are opened when they are needed. All at once they wait for each other to
+            // set up a new file, which took too long on a busy machine.
+            .min_idle(Some(1))
             .connection_timeout(Duration::from_secs(10))
             .build(manager)?;
         restrict_sqlite_files_0600(path);

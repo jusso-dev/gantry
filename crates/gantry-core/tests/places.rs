@@ -571,6 +571,56 @@ fn places(word: &str) -> Vec<(String, Vec<u8>)> {
         }
     }
     all.extend(qr_codes(word));
+    all.extend(invisible_characters(word));
+    all
+}
+
+/// `word` with characters in it that nobody sees, and spelled with such characters.
+fn invisible_characters(word: &str) -> Vec<(String, Vec<u8>)> {
+    let (start, end) = word.split_at(word.len() / 2);
+    let tags: String = word
+        .chars()
+        .filter_map(|c| char::from_u32(c as u32 + 0xE0000))
+        .collect();
+    let wide_letters: String = word
+        .chars()
+        .filter_map(|c| match c {
+            '!'..='~' => char::from_u32(c as u32 + 0xFEE0),
+            c => Some(c),
+        })
+        .collect();
+    let docx = |text: &str| {
+        let body = format!("<x><w:t>{text}</w:t></x>");
+        let parts: [(&str, &[u8]); 2] = [
+            ("[Content_Types].xml", b"<Types/>"),
+            ("word/document.xml", body.as_bytes()),
+        ];
+        zip("", &parts)
+    };
+    let mut all = Vec::new();
+    for (how, text) in [
+        ("split by a tag", format!("{start}\u{E0041}{end}")),
+        ("split by a selector", format!("{start}\u{E0101}{end}")),
+        ("split by a filler", format!("{start}\u{3164}{end}")),
+        ("spelled with tags", format!("See you on Friday{tags}.")),
+        ("in wide letters", wide_letters),
+    ] {
+        let page = format!("<html><p>{text}</p></html>");
+        all.push((format!("a.txt: {how}"), text.clone().into_bytes()));
+        all.push((format!("a.html: {how}"), page.into_bytes()));
+        all.push((format!("a.docx: {how}"), docx(&text)));
+        let note = pdf(|doc, page, _| {
+            let note = dictionary! { "Subtype" => "Text", "Contents" => wide(&text) };
+            page.set("Annots", vec![doc.add_object(note).into()]);
+        });
+        all.push((format!("a.pdf: {how}, in a note"), note));
+        let mail = format!(
+            "Subject: x\r\nFrom: a@example.test\r\nContent-Type: text/plain; charset=utf-8\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            STANDARD.encode(&text)
+        );
+        all.push((format!("a.eml: {how}"), mail.into_bytes()));
+    }
     all
 }
 

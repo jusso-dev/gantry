@@ -3166,7 +3166,12 @@ fn is_valid_sha256(s: &str) -> bool {
 fn is_sync_cpu_bound_native_service(service_name: &str) -> bool {
     matches!(
         service_name,
-        "Characterize" | "ScriptDocAnalyzer" | "QrCodeReader" | "ProactiveDlp" | "CdrSanitizer"
+        "Characterize"
+            | "ScriptDocAnalyzer"
+            | "QrCodeReader"
+            | "HiddenTextAnalyzer"
+            | "ProactiveDlp"
+            | "CdrSanitizer"
     )
 }
 

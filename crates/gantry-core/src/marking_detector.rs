@@ -26,9 +26,10 @@ use gantry_services::office_text::{
 use gantry_services::pdf_extras::{pdf_attachments, pdf_notes};
 use gantry_services::xml_text::decode_xml_part;
 use gantry_services::{
-    decode_encoded_words, displayed_text, extract_mime_parts, holds_encrypted_text, pdf_shown_text,
-    picture_text, preceded_document, qr_codes, read_ole2, rtf_objects, unpack_compressed,
-    wide_runs, with_plain_letters, without_invisible_characters, MimePartKind, Preceded,
+    decode_encoded_words, displayed_text, extract_mime_parts, holds_encrypted_text,
+    message_in_invisible_characters, pdf_shown_text, picture_text, preceded_document, qr_codes,
+    read_ole2, rtf_objects, unpack_compressed, wide_runs, with_plain_letters,
+    without_invisible_characters, MimePartKind, Preceded,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -275,6 +276,12 @@ fn inspect(
             segments.push(ExtractedSegment {
                 source: segments[i].source.clone(),
                 text: shown.chars().rev().collect(),
+            });
+        }
+        if let Some(text) = message_in_invisible_characters(&segments[i].text) {
+            segments.push(ExtractedSegment {
+                source: segments[i].source.clone(),
+                text,
             });
         }
         if let Some(text) = without_invisible_characters(&segments[i].text) {
