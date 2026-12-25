@@ -10,6 +10,8 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
+use crate::outbound_proxy::{self, leads_through_proxy};
+
 /// Metadata services outside 169.254.0.0/16: Alibaba, AWS, Google, and Oracle.
 const METADATA_V4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
 const METADATA_V6: [Ipv6Addr; 3] = [
@@ -174,15 +176,21 @@ pub fn extra_authorities() -> Option<&'static [u8]> {
     EXTRA_AUTHORITIES.get().map(|a| a.pem.as_slice())
 }
 
-/// Every HTTPS client starts here, so that all of them trust the same authorities.
+/// Every HTTPS client starts here, so that all of them trust the same authorities and use the same
+/// way out.
 pub fn http_client() -> reqwest::ClientBuilder {
     let extra = EXTRA_AUTHORITIES.get().map(|a| a.certificates.as_slice());
     let builder = reqwest::Client::builder();
-    extra
-        .unwrap_or_default()
-        .iter()
-        .cloned()
-        .fold(builder, reqwest::ClientBuilder::add_root_certificate)
+    extra.unwrap_or_default().iter().cloned().fold(
+        outbound_proxy::configure(builder),
+        reqwest::ClientBuilder::add_root_certificate,
+    )
+}
+
+/// Like `http_client`, for clients that connect to addresses that were checked before. A proxy that
+/// only the system knows of would lead elsewhere.
+pub fn pinned_http_client() -> reqwest::ClientBuilder {
+    outbound_proxy::ignore_system_proxy(http_client())
 }
 
 /// A client for a server that the operator set up, on their own network or elsewhere, and whether it
@@ -202,6 +210,12 @@ pub async fn client_for(
     if name.is_empty() || is_metadata_host(name) {
         bail!("Gantry does not connect to '{host}' (SSRF policy)");
     }
+    let base = http_client()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if leads_through_proxy(name) {
+        return Ok((base.build()?, false));
+    }
     let port = url.port_or_known_default().unwrap_or(443);
     let lookup = tokio::net::lookup_host((name, port));
     let found: Vec<SocketAddr> = tokio::time::timeout(Duration::from_secs(5), lookup)
@@ -212,13 +226,11 @@ pub async fn client_for(
     ensure!(!found.is_empty(), "the name '{host}' has no address");
     check_resolved(host, &found).map_err(|why| anyhow::anyhow!("{why} (SSRF policy)"))?;
     let is_own = found.iter().all(|addr| is_own_network(addr.ip()));
-    let client = http_client()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .resolve_to_addrs(host, &found)
-        .build()?;
-    Ok((client, is_own))
+    let base = match is_own {
+        true => outbound_proxy::ignore_system_proxy(base),
+        false => base,
+    };
+    Ok((base.resolve_to_addrs(host, &found).build()?, is_own))
 }
 
 /// Looks names up as usual, and refuses any that lead to an address that is never a server

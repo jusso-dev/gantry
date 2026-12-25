@@ -6,7 +6,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use gantry_markings::ClassificationEngine;
 use gantry_models::transfer::{DirectionalEvalResult, DirectionalPolicy, TransferDirection};
-use gantry_services::net_guard::{http_client, is_metadata_host, is_never_a_server};
+use gantry_services::net_guard::{is_metadata_host, is_never_a_server, pinned_http_client};
+use gantry_services::outbound_proxy::leads_through_proxy;
 use reqwest::redirect::Policy as RedirectPolicy;
 use tracing::{debug, warn};
 use vstd::prelude::*;
@@ -877,8 +878,29 @@ pub fn validate_callback_url(callback_url: &str) -> Result<(reqwest::Url, String
     Ok((parsed, host, port))
 }
 
+/// The addresses of `host`, if all of them may get callbacks. The client then connects to these and
+/// to no others, so that a changed name cannot lead elsewhere.
+async fn callback_addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let lookup = tokio::net::lookup_host((host.trim_matches(['[', ']']), port));
+    let found: Vec<SocketAddr> = tokio::time::timeout(Duration::from_secs(5), lookup)
+        .await
+        .map_err(|_| anyhow!("DNS lookup timed out for callback host '{host}'"))?
+        .with_context(|| format!("failed resolving callback host '{host}'"))?
+        .collect();
+    if found.is_empty() {
+        bail!("callback host '{host}' resolved to no IP addresses");
+    }
+    if let Some(addr) = found.iter().find(|a| is_no_callback_address(a.ip())) {
+        bail!(
+            "callback host '{host}' leads to {}, which gets no callbacks",
+            addr.ip()
+        );
+    }
+    Ok(found)
+}
+
 /// Deliver a transfer status webhook callback with strict SSRF + DNS-pinning validation,
-/// `.no_proxy()`, no redirects, timestamped RFC 2104 HMAC-SHA256 signing (`X-Gantry-Timestamp` +
+/// no redirects, timestamped RFC 2104 HMAC-SHA256 signing (`X-Gantry-Timestamp` +
 /// `X-Gantry-Signature-256` over `{timestamp}.{body}`), non-2xx failure detection, and
 /// bounded exponential-backoff retries (Council C2, M6, F-0ae7ec4120).
 pub async fn deliver_status_callback(
@@ -889,38 +911,18 @@ pub async fn deliver_status_callback(
     let (parsed, host, port) = validate_callback_url(callback_url)?;
     let safe_url = redact_callback_url(&parsed);
 
-    // Resolve DNS once with a bounded timeout, verify every returned IP, and pin all validated addresses in reqwest with `.no_proxy()` so neither DNS rebinding nor
-    // ambient proxy env vars can pivot to an internal/non-global endpoint.
-    let resolved: Vec<SocketAddr> = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host.as_str(), port)),
-    )
-    .await
-    .map_err(|_| anyhow!("DNS lookup timed out for callback host '{host}'"))?
-    .with_context(|| format!("failed resolving callback host '{host}'"))?
-    .collect();
-    if resolved.is_empty() {
-        bail!("callback host '{host}' resolved to no IP addresses");
+    let mut client = pinned_http_client()
+        .timeout(Duration::from_secs(CALLBACK_TIMEOUT_SECS))
+        .redirect(RedirectPolicy::none());
+    if !leads_through_proxy(&host) {
+        client = client.resolve_to_addrs(&host, &callback_addresses(&host, port).await?);
     }
-    for addr in &resolved {
-        if is_no_callback_address(addr.ip()) {
-            bail!(
-                "callback host '{host}' leads to {}, which gets no callbacks",
-                addr.ip()
-            );
-        }
-    }
+    let client = client
+        .build()
+        .context("failed to construct callback HTTP client")?;
 
     let body =
         serde_json::to_vec(payload).context("failed to serialize status callback payload")?;
-
-    let client = http_client()
-        .timeout(Duration::from_secs(CALLBACK_TIMEOUT_SECS))
-        .no_proxy()
-        .redirect(RedirectPolicy::none())
-        .resolve_to_addrs(&host, &resolved)
-        .build()
-        .context("failed to construct callback HTTP client")?;
 
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 1..=CALLBACK_MAX_ATTEMPTS {

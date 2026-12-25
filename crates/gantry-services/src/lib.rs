@@ -18,6 +18,7 @@ pub mod net_guard;
 mod office_pictures;
 pub mod office_text;
 pub mod ole2_text;
+pub mod outbound_proxy;
 pub mod pdf_extras;
 mod pdf_strips;
 pub mod pdf_text;

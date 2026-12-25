@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::net_guard::{
-    client_for, http_client, is_metadata_host, is_non_global, is_special_purpose,
+    client_for, is_metadata_host, is_non_global, is_special_purpose, pinned_http_client,
 };
+use crate::outbound_proxy::leads_through_proxy;
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
@@ -125,7 +126,7 @@ pub(crate) fn validate_external_url(raw_url: &str) -> anyhow::Result<reqwest::Ur
     Ok(parsed)
 }
 
-/// Build an SSRF-hardened, DNS-pinned `reqwest::Client` with `.no_proxy()` and disabled redirects.
+/// Build an SSRF-hardened, DNS-pinned `reqwest::Client` with disabled redirects.
 ///
 /// - When `require_https_and_public` is `true`, requires `https://` and blocks ALL non-global IPs
 ///   (including loopback literals and `localhost`).
@@ -163,10 +164,9 @@ pub(crate) async fn build_pinned_http_client(
         bail!("external endpoint host '{raw_host}' is not permitted");
     }
 
-    let mut builder = http_client()
+    let mut builder = pinned_http_client()
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy();
+        .redirect(reqwest::redirect::Policy::none());
 
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
         if require_https_and_public && is_non_global(ip) {
@@ -177,7 +177,7 @@ pub(crate) async fn build_pinned_http_client(
         {
             bail!("external endpoint IP '{ip}' is blocked by SSRF policy");
         }
-    } else {
+    } else if !leads_through_proxy(&host_clean) {
         let resolved: Vec<SocketAddr> = tokio::time::timeout(
             DNS_LOOKUP_TIMEOUT,
             tokio::net::lookup_host((host_clean.as_str(), port)),

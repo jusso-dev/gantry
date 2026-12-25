@@ -1,13 +1,16 @@
 //! What an organisation runs itself can be used: its certificates, its sandbox, and its webhooks.
 
+#[path = "support/certificates.rs"]
+mod certificates;
+
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::routing::{any, get};
 use axum::Router;
+use certificates::Certificate;
 use gantry_core::{validate_callback_url, GantryEngine};
 use gantry_models::{SubmissionFull, SubmissionParams};
 use gantry_server::{load_http_tls_acceptor, RustlsTcpListener};
@@ -17,38 +20,11 @@ use gantry_store::Storage;
 use serde_json::json;
 use tokio::net::TcpListener;
 
-fn openssl(dir: &Path, arguments: &str) {
-    let made = Command::new("openssl")
-        .current_dir(dir)
-        .args(arguments.split(' '))
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
-}
-
 #[tokio::test]
 async fn certificates_from_the_own_authority_are_trusted() {
     let dir = tempfile::tempdir().unwrap();
-    let key = "-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes";
-    openssl(
-        dir.path(),
-        &format!("req -x509 {key} -days 2 -subj /CN=Agency-CA -keyout ca.key -out ca.pem"),
-    );
-    openssl(
-        dir.path(),
-        &format!("req {key} -subj /CN=localhost -keyout s.key -out s.csr"),
-    );
-    std::fs::write(
-        dir.path().join("ext"),
-        "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE",
-    )
-    .unwrap();
-    openssl(
-        dir.path(),
-        "x509 -req -in s.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out s.pem",
-    );
-    let file = |name: &str| dir.path().join(name);
-    let acceptor = load_http_tls_acceptor(&file("s.pem"), &file("s.key"), None).unwrap();
+    let made = Certificate::new(dir.path(), "agency", &["localhost"]);
+    let acceptor = load_http_tls_acceptor(&made.chain, &made.key, None).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let app = Router::new().route("/", get(|| async { "hello" }));
@@ -62,7 +38,7 @@ async fn certificates_from_the_own_authority_are_trusted() {
     assert!(ask().await.is_err());
 
     assert!(trust_authorities(b"no certificate".to_vec()).is_err());
-    let authority = std::fs::read(file("ca.pem")).unwrap();
+    let authority = std::fs::read(&made.authority).unwrap();
     assert_eq!(trust_authorities(authority).unwrap(), 1);
     assert_eq!(ask().await.unwrap().text().await.unwrap(), "hello");
     let (client, is_own_network) = client_for(&url, Duration::from_secs(5)).await.unwrap();

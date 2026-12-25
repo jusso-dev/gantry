@@ -33,6 +33,16 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_EXTRA_CA_FILE")]
     pub extra_ca_file: Option<PathBuf>,
 
+    /// Web proxy for connections to the outside, for example `http://proxy.agency.gov.au:8080`.
+    /// Private and loopback addresses are always connected to directly.
+    #[arg(long, env = "GANTRY_OUTBOUND_PROXY")]
+    pub outbound_proxy: Option<String>,
+
+    /// Hosts, domains, and networks to connect to without `--outbound-proxy`, separated by commas,
+    /// for example `.agency.gov.au,10.0.0.0/8`.
+    #[arg(long, env = "GANTRY_OUTBOUND_PROXY_EXCEPT")]
+    pub outbound_proxy_except: Option<String>,
+
     /// Enable AES-256-GCM application-level encryption at rest for SQLite secrets (`user_mfa`,
     /// `siem_sinks`, `sso_providers`, `tip_connectors`) and sharded filestore blobs (ISM-0459 / ISM-1080).
     #[arg(long, env = "GANTRY_ENCRYPT_AT_REST", default_value_t = false)]

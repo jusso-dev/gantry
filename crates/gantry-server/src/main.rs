@@ -17,6 +17,7 @@ use gantry_server::{
     SmtpTls, TlsPeerAddr, TrustedProxies,
 };
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
+use gantry_services::outbound_proxy::use_outbound_proxy;
 use gantry_services::{
     BinaryInspectorService, ExtractService, ProactiveDlpService, ScriptDocAnalyzerService,
     VulnSbomService,
@@ -270,6 +271,13 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             .and_then(gantry_services::net_guard::trust_authorities)
             .with_context(|| format!("--extra-ca-file {} cannot be used", path.display()))?;
         info!("{count} more certificate authorities are trusted");
+    }
+    if let Some(proxy) = &cfg.outbound_proxy {
+        let except = cfg.outbound_proxy_except.as_deref().unwrap_or_default();
+        use_outbound_proxy(proxy, except).context("--outbound-proxy cannot be used")?;
+        info!("connections to the outside go through a proxy");
+    } else if cfg.outbound_proxy_except.is_some() {
+        anyhow::bail!("--outbound-proxy-except needs --outbound-proxy");
     }
     let preset = Preset::from_name(&cfg.classification_preset).ok_or_else(|| {
         anyhow::anyhow!(

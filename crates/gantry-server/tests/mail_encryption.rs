@@ -1,9 +1,12 @@
 //! The mail gateway encrypts on both sides, and nothing gets through if it cannot.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+#[path = "support/certificates.rs"]
+mod certificates;
+
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use certificates::Certificate;
 use gantry_core::{GantryEngine, MailServer};
 use gantry_server::{
     load_smtp_tls_acceptor, serve_smtp_gateway, SmtpGatewayConfig, SmtpGatewayMetrics, SmtpTls,
@@ -12,45 +15,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 const MESSAGE: &str = "From: a@x.test\r\nTo: b@y.test\r\nSubject: t\r\n\r\nhello\r\n.";
-
-fn openssl(dir: &Path, arguments: &str) {
-    let made = Command::new("openssl")
-        .current_dir(dir)
-        .args(arguments.split(' '))
-        .output()
-        .unwrap();
-    assert!(
-        made.status.success(),
-        "{}",
-        String::from_utf8_lossy(&made.stderr)
-    );
-}
-
-/// An authority, and a certificate from it for `localhost`.
-fn certificate(dir: &Path, name: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let key = "-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes";
-    std::fs::write(
-        dir.join("names"),
-        "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE",
-    )
-    .unwrap();
-    openssl(
-        dir,
-        &format!(
-            "req -x509 {key} -days 2 -subj /CN={name}-CA -keyout {name}-ca.key -out {name}-ca.pem"
-        ),
-    );
-    openssl(
-        dir,
-        &format!("req {key} -subj /CN=localhost -keyout {name}.key -out {name}.csr"),
-    );
-    openssl(
-        dir,
-        &format!("x509 -req -in {name}.csr -CA {name}-ca.pem -CAkey {name}-ca.key -CAcreateserial -days 2 -extfile names -out {name}.pem"),
-    );
-    let file = |suffix: &str| dir.join(format!("{name}{suffix}"));
-    (file("-ca.pem"), file(".pem"), file(".key"))
-}
 
 /// A mail server that takes everything. `extra` follows its reply to STARTTLS.
 async fn mailbox(extra: Option<&'static str>) -> (u16, Arc<Mutex<Vec<String>>>) {
@@ -166,10 +130,10 @@ async fn send(port: u16) -> String {
 #[tokio::test]
 async fn mail_is_encrypted_between_two_gateways() {
     let dir = tempfile::tempdir().unwrap();
-    let (ca, cert, key) = certificate(dir.path(), "good");
-    let (other_ca, ..) = certificate(dir.path(), "other");
+    let good = Certificate::new(dir.path(), "good", &["localhost"]);
+    let other = Certificate::new(dir.path(), "other", &["localhost"]);
     let tls = SmtpTls {
-        acceptor: load_smtp_tls_acceptor(&cert, &key).unwrap(),
+        acceptor: load_smtp_tls_acceptor(&good.chain, &good.key).unwrap(),
         required: true,
     };
     let (mailbox_port, mails) = mailbox(None).await;
@@ -182,7 +146,7 @@ async fn mail_is_encrypted_between_two_gateways() {
     let to_inner = |host: &str, ca: &Path| {
         MailServer::encrypted_with(format!("{host}:{}", inner.port), Some(ca)).unwrap()
     };
-    let outer = gateway(to_inner("localhost", &ca), None).await;
+    let outer = gateway(to_inner("localhost", &good.authority), None).await;
     let accepted = send(outer.port).await;
     assert!(accepted.starts_with("250 "), "{accepted}");
     let mail = mails.lock().unwrap().pop().unwrap();
@@ -193,9 +157,10 @@ async fn mail_is_encrypted_between_two_gateways() {
     // Another authority, another name, no encryption at all, and a server that has to be told that
     // encryption is needed: the sender has to try again, and nothing is sent.
     for upstream in [
-        to_inner("localhost", &other_ca),
-        to_inner("127.0.0.1", &ca),
-        MailServer::encrypted_with(format!("localhost:{mailbox_port}"), Some(&ca)).unwrap(),
+        to_inner("localhost", &other.authority),
+        to_inner("127.0.0.1", &good.authority),
+        MailServer::encrypted_with(format!("localhost:{mailbox_port}"), Some(&good.authority))
+            .unwrap(),
         MailServer::plain(format!("127.0.0.1:{}", inner.port)),
     ] {
         let shown = format!("{upstream:?}");
@@ -209,14 +174,15 @@ async fn mail_is_encrypted_between_two_gateways() {
 #[tokio::test]
 async fn nothing_from_before_the_encryption_counts() {
     let dir = tempfile::tempdir().unwrap();
-    let (ca, cert, key) = certificate(dir.path(), "good");
+    let good = Certificate::new(dir.path(), "good", &["localhost"]);
     let tls = SmtpTls {
-        acceptor: load_smtp_tls_acceptor(&cert, &key).unwrap(),
+        acceptor: load_smtp_tls_acceptor(&good.chain, &good.key).unwrap(),
         required: false,
     };
     // The reply to STARTTLS has more in it, which somebody in between could have added.
     let (port, mails) = mailbox(Some("250 trust me\r\n")).await;
-    let upstream = MailServer::encrypted_with(format!("localhost:{port}"), Some(&ca)).unwrap();
+    let upstream =
+        MailServer::encrypted_with(format!("localhost:{port}"), Some(&good.authority)).unwrap();
     let gateway = gateway(upstream, Some(tls)).await;
     let reply = send(gateway.port).await;
     assert!(reply.starts_with("451 4.4.1"), "{reply}");

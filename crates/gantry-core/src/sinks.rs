@@ -15,7 +15,8 @@ use gantry_models::{
     Submission, TransferQuarantineItem, Verdict,
 };
 use gantry_services::external_intel::{is_restricted_for_egress, is_tlp_red};
-use gantry_services::net_guard::{http_client, is_metadata_host, is_special_purpose};
+use gantry_services::net_guard::{is_metadata_host, is_special_purpose, pinned_http_client};
+use gantry_services::outbound_proxy::leads_through_proxy;
 use gantry_services::settings;
 use gantry_store::{AuditLogEntry, Datastore, EventHub, SiemSinkRow};
 use parking_lot::{Mutex, RwLock};
@@ -3638,7 +3639,7 @@ fn validate_mde_api_url(raw: &str, allow_test_loopback: bool) -> CoreResult<()> 
 }
 
 /// Build an SSRF-hardened, DNS-pinned outbound HTTP client for a validated sink URL with
-/// `.no_proxy()`, disabled redirects, full RFC 6890 IP filtering, and `resolve_to_addrs`
+/// disabled redirects, full RFC 6890 IP filtering, and `resolve_to_addrs`
 /// (`F-a8ad450e8b`).
 async fn build_pinned_sink_http_client(
     target_url: &str,
@@ -3656,9 +3657,8 @@ async fn build_pinned_sink_http_client(
         .port_or_known_default()
         .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
 
-    let mut builder = http_client()
+    let mut builder = pinned_http_client()
         .timeout(Duration::from_secs(DEFAULT_SINK_HTTP_TIMEOUT_SECS))
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("Gantry/{}", env!("CARGO_PKG_VERSION")));
 
@@ -3668,7 +3668,7 @@ async fn build_pinned_sink_http_client(
                 "SIEM sink IP '{ip}' is blocked (non-global / special-purpose address)"
             )));
         }
-    } else {
+    } else if !leads_through_proxy(bare_host) {
         let resolved: Vec<SocketAddr> = tokio::time::timeout(
             Duration::from_secs(SINK_DNS_LOOKUP_TIMEOUT_SECS),
             tokio::net::lookup_host((host_lower.as_str(), port)),

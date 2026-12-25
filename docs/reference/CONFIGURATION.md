@@ -87,6 +87,8 @@ Source: `crates/gantry-server/src/config.rs`, `crates/gantry-server/src/main.rs`
 | `--log-level` | `GANTRY_LOG_LEVEL` | `tracing` filter directive | `info` | Log filter used only when `RUST_LOG` is unset or invalid. |
 | `--log-format` | `GANTRY_LOG_FORMAT` | `pretty` or `json` | `pretty` | Log output format. |
 | `--extra-ca-file` | `GANTRY_EXTRA_CA_FILE` | Path to PEM | Unset (public authorities only) | PEM file with certificate authorities to trust as well as the public ones, wherever Gantry connects to with TLS. |
+| `--outbound-proxy` | `GANTRY_OUTBOUND_PROXY` | `http://[user:password@]host:port` | Unset (direct) | Web proxy for connections to the outside. |
+| `--outbound-proxy-except` | `GANTRY_OUTBOUND_PROXY_EXCEPT` | Hosts, domains, and networks, comma-separated | Unset | What to connect to without the proxy, for example `.agency.gov.au,203.0.113.0/24`. |
 | `--classification-preset` | `GANTRY_CLASSIFICATION_PRESET` | `tlp`, `tlp2`, `default`, `au_pspf_ism`, `au-pspf-ism`, `pspf`, `ism`, `au` (case-insensitive) | `tlp` | Classification marking scheme. |
 
 ### `--bind` / `GANTRY_BIND`
@@ -157,6 +159,16 @@ See §3 for the full first-boot rules. Summary:
 - The file can have several certificates. Gantry does not start if one of them cannot be used.
 - Certificates still have to be valid for the name of the server. There is no setting that turns the check off.
 - Example: `GANTRY_EXTRA_CA_FILE=/etc/gantry/tls/agency-ca.pem`
+
+### `--outbound-proxy` / `GANTRY_OUTBOUND_PROXY`
+
+- **Set this if servers in your network cannot reach the internet directly.** It counts for VirusTotal, MetaDefender Cloud, Microsoft Defender, online vulnerability lookups, SIEM sinks, single sign-on, threat intelligence platforms, storage connectors, and webhooks.
+- **List your own servers in `GANTRY_OUTBOUND_PROXY_EXCEPT`** if you connect to them by name. A name counts as outside unless it is listed, and is not looked up, because the internal name servers may not know it. Private and loopback addresses that are given as numbers are always connected to directly.
+- An entry such as `agency.gov.au` covers that host and everything below it. A network counts for addresses given as numbers, not for names.
+- What is reached through the proxy counts as outside, so files with restricted markings are not sent there, even if the server is yours.
+- Percent-encode special characters in the password (`@` is `%40`). Prefer the environment variable: other users of the machine can see the command line.
+- SFTP, SMB, mail, syslog, ClamAV, and ICAP connections do not use it.
+- Example: `GANTRY_OUTBOUND_PROXY=http://proxy.agency.gov.au:8080`, `GANTRY_OUTBOUND_PROXY_EXCEPT=.agency.gov.au`
 
 ### `--classification-preset` / `GANTRY_CLASSIFICATION_PRESET`
 
@@ -910,7 +922,7 @@ Examples: `GANTRY_OIDC_CLIENT_SECRET=...`, `GANTRY_MFT_S3_SECRET=...`, `GANTRY_M
 | `PATH` | Tools for connectors (`sftp`, `smbclient`) and Defender; passed to sandbox workers | Normal search path. |
 | `TMPDIR`, `TEMP`, `TMP` | Standard library temporary directory; passed to CDR workers | Location of temporary files (for example SMB connector credential files and CDR work directories). |
 
-Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`): callback delivery, SIEM sinks and external intelligence clients explicitly disable proxies. Gantry has no proxy configuration for these paths. Behaviour for other outbound HTTP clients is not specified in code.
+`HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` are not dependable: some connections use them and others ignore them on purpose. Set `GANTRY_OUTBOUND_PROXY` (§2) instead; then all of them are ignored.
 
 ---
 
@@ -1202,6 +1214,8 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `--data-dir` / `GANTRY_DATA_DIR` | 2, 18 |
 | `--encrypt-at-rest` / `GANTRY_ENCRYPT_AT_REST` | 6 |
 | `--extra-ca-file` / `GANTRY_EXTRA_CA_FILE` | 2 |
+| `--outbound-proxy` / `GANTRY_OUTBOUND_PROXY` | 2 |
+| `--outbound-proxy-except` / `GANTRY_OUTBOUND_PROXY_EXCEPT` | 2 |
 | `--healthcheck` | 8 |
 | `--help`, `--version` | 8 |
 | `--icap-bind` / `GANTRY_ICAP_BIND` | 9 |

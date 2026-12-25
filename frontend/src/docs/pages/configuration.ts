@@ -59,6 +59,8 @@ export const PAGES: DocPage[] = [
           ['`--log-level`', '`GANTRY_LOG_LEVEL`', '`tracing` filter directive', '`info`', 'Log filter used only when `RUST_LOG` is unset or invalid.'],
           ['`--log-format`', '`GANTRY_LOG_FORMAT`', '`pretty` or `json`', '`pretty`', 'Log output format. `json` writes JSON lines. Any other value stops start-up.'],
           ['`--extra-ca-file`', '`GANTRY_EXTRA_CA_FILE`', 'Path to PEM', 'Unset (public authorities only)', 'PEM file with certificate authorities to trust as well as the public ones, wherever Gantry connects to with TLS. Set this if servers in your organisation have certificates from your own authority.'],
+          ['`--outbound-proxy`', '`GANTRY_OUTBOUND_PROXY`', '`http://[user:password@]host:port`', 'Unset (direct)', 'Web proxy for connections to the outside.'],
+          ['`--outbound-proxy-except`', '`GANTRY_OUTBOUND_PROXY_EXCEPT`', 'Hosts, domains, and networks, comma-separated', 'Unset', 'What to connect to without the proxy, for example `.agency.gov.au,203.0.113.0/24`.'],
           ['`--classification-preset`', '`GANTRY_CLASSIFICATION_PRESET`', '`tlp`, `tlp2`, `default`, `au_pspf_ism`, `au-pspf-ism`, `pspf`, `ism`, `au` (case-insensitive)', '`tlp`', 'Classification marking scheme: FIRST TLP 2.0 (`tlp`, `tlp2`, `default`) or Australian Government PSPF/ISM (the others).'],
         ]),
       },
@@ -68,6 +70,7 @@ export const PAGES: DocPage[] = [
         bullets: [
           '`--bind`: Gantry treats the address as loopback if it parses as a loopback IP, or starts with `localhost:`, `127.` or `[::1]:`. `0.0.0.0` and `[::]` are not loopback. Non-loopback binds change the first-boot rules and trigger a start-up warning with `--no-auth`. The container image sets `GANTRY_BIND=0.0.0.0:8080`. On a single host behind a reverse proxy, keep the loopback default so traffic cannot bypass the proxy.',
           '`--no-auth` on a non-loopback address logs `SECURITY WARNING: --no-auth is enabled on a non-loopback address; all network callers have full administrator privileges!` and still starts. With `--require-mfa`, the MFA check on transfer reviews is skipped. Never use it on a network-reachable address.',
+          '`--outbound-proxy`: set it if servers in your network cannot reach the internet directly. List your own servers in `--outbound-proxy-except` if you connect to them by name: a name counts as outside unless it is listed. Private and loopback addresses given as numbers are always connected to directly. What is reached through the proxy counts as outside, so files with restricted markings are not sent there. SFTP, SMB, mail, syslog, ClamAV, and ICAP do not use it.',
           '`--static-dir`: paths containing `..` or absolute components are rejected. Unknown paths not starting with `assets/` fall back to `index.html`; missing `assets/...` files return 404. If `index.html` is missing, requests return `Gantry frontend index.html not found in --static-dir`.',
           '`--log-level` and `RUST_LOG`: if `RUST_LOG` is set and valid, `GANTRY_LOG_LEVEL` is ignored. An invalid `GANTRY_LOG_LEVEL` stops start-up. The container image and `docker-compose.yml` set `RUST_LOG`, so `GANTRY_LOG_LEVEL` has no effect there unless you change that.',
           '`--classification-preset`: an unknown value stops start-up with `unknown GANTRY_CLASSIFICATION_PRESET \'<value>\'; expected one of: tlp, au_pspf_ism`. The scheme is stored on first start. If a later start names the other one and classified rows exist, Gantry refuses to start (`classification preset mismatch: ...`). All spellings of a scheme count as the same.',
@@ -931,7 +934,7 @@ GANTRY_SYSLOG_CA_PEM="$(cat /etc/gantry/siem-ca.pem)"`,
           ],
         ),
         bullets: [
-          'Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`): callback delivery, SIEM sinks and external intelligence clients explicitly disable proxies, and Gantry has no proxy configuration for these paths. Behaviour for other outbound HTTP clients is not specified in code.',
+          '`HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` are not dependable: some connections use them and others ignore them on purpose. Set `GANTRY_OUTBOUND_PROXY` instead; then all of them are ignored.',
         ],
       },
       {
