@@ -259,7 +259,10 @@ impl GantryEngine {
                 ));
                 scan.retryable = matches!(
                     err,
-                    CoreError::Timeout | CoreError::Service(_) | CoreError::Store(_)
+                    CoreError::Timeout
+                        | CoreError::Busy(_)
+                        | CoreError::Service(_)
+                        | CoreError::Store(_)
                 );
                 scan
             }

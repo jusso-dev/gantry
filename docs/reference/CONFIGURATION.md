@@ -835,7 +835,7 @@ Example: `GANTRY_SYSLOG_ADDR=tls://siem.corp.internal:6514` with `GANTRY_SYSLOG_
 
 ### Microsoft Defender for Endpoint indicators
 
-Pushes SHA-256 indicators to Defender for files that meet the minimum score.
+Pushes SHA-256 indicators to Defender for files that meet the minimum score. Only files that analysis found malicious are pushed. A transfer that a reviewer rejects, or a file that a rebuild policy does not allow, is not, and neither is a file on the safelist or one whose alert was marked as not malicious.
 
 | Environment variable | Type / values | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -847,7 +847,7 @@ Pushes SHA-256 indicators to Defender for files that meet the minimum score.
 | `GANTRY_MDE_INDICATOR_EXPIRATION_DAYS` | Unsigned integer | `90` | Indicator lifetime. |
 | `GANTRY_MDE_INDICATOR_MIN_SCORE` | Signed integer | `GANTRY_SIEM_MIN_SCORE` if set, else `500` | Minimum score to push. |
 
-Delivery limits for all sinks (fixed): 256-event queue per sink, 2 retries, 15-second HTTP timeout. Failed events go to a dead-letter queue viewable at `GET /api/v4/system/sinks/{id}/dlq`.
+Delivery limits for all sinks (fixed): 256-event queue per sink, 2 retries, 15-second HTTP timeout. Events that could not be delivered are kept, also across a restart, and sent again every 30 seconds, less often (up to every 15 minutes) to a receiver that stays down. Each sink keeps its newest 5,000. **Status** shows how many are waiting, and `GET /api/v4/system/sinks/{id}/dlq` lists them.
 
 ---
 

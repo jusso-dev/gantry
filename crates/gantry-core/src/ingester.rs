@@ -304,8 +304,8 @@ impl GantryEngine {
         let mut current = self.active_submissions.load(Ordering::Acquire);
         loop {
             if current >= cap {
-                return Err(CoreError::Service(format!(
-                    "submission queue is full ({current}/{cap}); retry later"
+                return Err(CoreError::Busy(format!(
+                    "Gantry is busy: {current} of {cap} places in the queue are taken. Try again in a few seconds."
                 )));
             }
             match self.active_submissions.compare_exchange_weak(

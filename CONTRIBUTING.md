@@ -297,7 +297,7 @@ npm ci
 npm audit --audit-level=high
 # Verify air-gap safety (zero external Google Fonts references)
 ! grep -rnE "fonts\.googleapis\.com|fonts\.gstatic\.com" index.html src/
-npx tsc --noEmit
+npm run typecheck
 npm run build
 ```
 
@@ -365,7 +365,7 @@ The compose file binds `0.0.0.0` inside the container, so a fresh volume refuses
 - [ ] `node .github/pdd-kit/trust-gate.mjs verus --crate <crate>` ends with `trust account: justified` for all verified crates (`gantry-markings`, `gantry-models`, `gantry-store`, `gantry-core`) if modified (see [docs/ASSURANCE.md](docs/ASSURANCE.md)).
 - [ ] `cargo test --workspace` passes with new unit/integration tests covering your changes (including Pass-1/Pass-2 idempotency tests for CDR changes).
 - [ ] `cargo audit --deny warnings` and `npm audit --audit-level=high` report zero unaddressed advisories.
-- [ ] `npx tsc --noEmit` and `npm run build` succeed in `frontend/` if UI files were modified (with zero external CDN/font dependencies).
+- [ ] `npm run typecheck` and `npm run build` succeed in `frontend/` if UI files were modified (with zero external CDN/font dependencies).
 - [ ] REST endpoints conform to the Assemblyline v4 JSON envelope (`api_response`, `api_error_message`, `api_server_version`, `api_status_code`), update `openapi.rs` when adding/changing routes, and enforce classification access checks (`gantry-markings`).
 - [ ] **Threat model updated:** If this PR modifies authentication, RBAC, classification markings, CDR parsers/rebuilders, storage paths, external connectors, ICAP/REST/MCP/WS endpoints, or container defaults, review and update [THREAT_MODEL.md](THREAT_MODEL.md) (and run an adversarial abuse-case check).
 - [ ] User-facing changes are noted under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md) where appropriate.

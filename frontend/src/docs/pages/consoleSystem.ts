@@ -1037,7 +1037,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Type',
-                '`CEF Syslog`, `Sentinel Webhook`, `Elastic ECS`, `MDE Indicators` or `Generic Webhook`. Any other kind (for example `splunk_hec`) is labelled `Generic Webhook`.',
+                '`CEF Syslog`, `Splunk`, `Sentinel Webhook`, `Elastic ECS`, `MDE Indicators` or `Generic Webhook`.',
               ],
             },
             {
@@ -1050,7 +1050,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Sent / errors',
-                '`{sent} / {errors}` (errors red when above 0), plus the time of the last send.',
+                '`{sent} / {errors}` (errors red when above 0), plus the time of the last send. `{n} waiting` counts events that could not be delivered yet; Gantry keeps sending them until they arrive. `{n} withheld (marking)` counts events that were not sent because their marking may not leave Gantry.',
               ],
             },
             {
@@ -1134,8 +1134,8 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Delete',
-                'Administrators; no confirmation',
-                'Calls `DELETE /api/v4/system/sinks/{id}/` on the first click. Removes the sink from memory and the database and writes `siem.sink.delete` to the audit log.',
+                'Administrators; asks first',
+                'Calls `DELETE /api/v4/system/sinks/{id}/` once confirmed. Removes the sink, its secret and the events that still wait for it, and writes `siem.sink.delete` to the audit log.',
               ],
             },
             {
@@ -1155,9 +1155,9 @@ export const PAGES: DocPage[] = [
           ],
         },
         callout: {
-          tone: 'warn',
-          title: 'Delete has no confirmation',
-          body: 'Clicking Delete on a sink removes it at once. Sinks defined by environment variables (IDs starting `env-`) can be deleted, but they are rebuilt from the environment at start-up and are likely to reappear after a restart.',
+          tone: 'info',
+          title: 'Sinks from the environment come back',
+          body: 'Sinks defined by environment variables (IDs starting `env-`) can be deleted, but they are rebuilt from the environment at start-up and are likely to reappear after a restart.',
         },
       },
       {
@@ -1173,7 +1173,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Sink Type',
                 '`CEF Syslog` (default), `Sentinel Webhook`, `Elastic ECS`, `Generic Webhook`, `MDE Indicators`',
-                'Sets the kind (`cef_syslog`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook`, `mde_indicators`). Switching type keeps values already typed into shared fields.',
+                'Sets the kind (`cef_syslog`, `splunk_hec`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook`, `mde_indicators`). Switching type keeps values already typed into shared fields.',
               ],
             },
             {
@@ -1186,7 +1186,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Minimum Score Threshold',
-                '`500`; hint "0 = all scans · 500 = suspicious & above · 1000 = malicious only"',
+                '`500`; hint "0 = all scans · 100 = suspicious and above · 500 = malicious and above"',
                 'Events below this score are not sent. Negative or blank becomes `0`. For MDE Indicators, `0` is sent as `500`.',
               ],
             },
@@ -1207,8 +1207,8 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'Protocol',
-                '`UDP` (default), `TCP`',
-                'TLS syslog is supported by the API (`tls`, with `ca_cert_pem`) but not offered here.',
+                '`TLS` (default), `TCP`, `UDP`',
+                'The dialog warns that TCP and UDP are not encrypted.',
               ],
             },
             {
@@ -1218,7 +1218,45 @@ export const PAGES: DocPage[] = [
                 'Blank: `Syslog host is required`. Whitespace, `/`, `\\`, `@`, `?` or `#`: `cef_syslog host contains forbidden characters`. Cloud metadata, link-local and other non-global special-purpose addresses are blocked. Loopback and private (RFC 1918) addresses are allowed.',
               ],
             },
-            { cells: ['Port', 'Required; `514`; 1–65535', 'Out-of-range values are clamped; blank becomes `514`.'] },
+            {
+              cells: [
+                'Port',
+                'Required; `6514` for TLS, otherwise `514`; 1–65535',
+                'Out-of-range values are clamped; blank becomes the default.',
+              ],
+            },
+            {
+              cells: [
+                'CA Certificate (PEM)',
+                'TLS only; required',
+                'The authority that issued the certificate of the syslog server. Nothing is sent to a server that cannot be verified with it. Click Test on the new sink to check it.',
+              ],
+            },
+            {
+              cells: [
+                'Name in the Certificate (optional)',
+                'TLS only; empty',
+                'Only needed if the certificate has another name than Syslog Host / IP.',
+              ],
+            },
+          ],
+        },
+      },
+      {
+        id: 'add-sink-splunk',
+        heading: 'Add sink dialog: Splunk fields',
+        table: {
+          headers: ['Field', 'Values / default', 'Validation and effect'],
+          rows: [
+            {
+              cells: [
+                'Splunk URL',
+                'Required; placeholder `https://splunk.internal:8088`',
+                'Blank: `Splunk URL is required`. `/services/collector/event` is added if the URL does not have it.',
+              ],
+            },
+            { cells: ['Index (optional)', 'Empty', 'Blank uses the default index of the token.'] },
+            { cells: ['HEC Token', 'Required', 'Stored server-side and redacted in responses.'] },
           ],
         },
       },
@@ -1294,6 +1332,9 @@ export const PAGES: DocPage[] = [
       {
         id: 'add-sink-mde',
         heading: 'Add sink dialog: MDE Indicators fields',
+        paragraphs: [
+          'Only files that analysis found malicious are pushed. A transfer that a reviewer rejects, or a file that a rebuild policy does not allow, is not, and neither is a file on the safelist or one whose alert was marked as not malicious.',
+        ],
         table: {
           headers: ['Field', 'Values / default', 'Validation and effect'],
           rows: [
@@ -1339,7 +1380,7 @@ export const PAGES: DocPage[] = [
         callout: {
           tone: 'info',
           title: 'API-only sink options',
-          body: 'The API also accepts `token_url` for MDE and a sixth kind, `splunk_hec` (fields `url`, `hec_token`, `index`, `sourcetype`, `source`). The dialog offers neither.',
+          body: 'The API also accepts `token_url` for MDE, and `sourcetype` and `source` for Splunk.',
         },
       },
       {
@@ -1385,12 +1426,12 @@ export const PAGES: DocPage[] = [
           { title: 'Click Add sink', body: 'The Add SIEM / Telemetry Output Sink dialog opens.' },
           {
             title: 'Choose the Sink Type',
-            body: 'CEF Syslog, Sentinel Webhook, Elastic ECS, Generic Webhook or MDE Indicators.',
+            body: 'CEF Syslog, Splunk, Sentinel Webhook, Elastic ECS, Generic Webhook or MDE Indicators.',
           },
           { title: 'Enter a Display Name', body: 'Required for every type.' },
           {
             title: 'Fill in the type’s fields',
-            body: 'CEF Syslog: Protocol, Syslog Host / IP and Port. Sentinel: Target Webhook URL and optional Bearer Token. Elastic: URL or NDJSON file name, Index / Data Stream Name and optional API key. Generic Webhook: URL and optional Secret Header Value. MDE: Geo Endpoint, Tenant ID, Client ID, either the secret env var name (set that variable on the server) or an inline secret, Indicator Action and Expiration (days).',
+            body: 'CEF Syslog: Protocol, Syslog Host / IP, Port and, for TLS, the CA certificate. Splunk: URL and HEC Token. Sentinel: Target Webhook URL and optional Bearer Token. Elastic: URL or NDJSON file name, Index / Data Stream Name and optional API key. Generic Webhook: URL and optional Secret Header Value. MDE: Geo Endpoint, Tenant ID, Client ID, either the secret env var name (set that variable on the server) or an inline secret, Indicator Action and Expiration (days).',
           },
           { title: 'Set the Minimum Score Threshold', body: 'Default `500`.' },
           { title: 'Tick Also send the audit log if you want it', body: 'Sends who signed in, changed a setting or reviewed a transfer, whatever the minimum score. File names and other details stay in Gantry. Not available for Defender.' },
@@ -1409,8 +1450,8 @@ export const PAGES: DocPage[] = [
             body: 'Success: toast `Successfully delivered test event to {name} ({target})`; Sent increases and the last-sent time updates. Failure: an error toast with the delivery error (the server returns HTTP 200 with `success: false`); errors increases and `Last error: …` appears under the name. Unknown sink: `sink \'{id}\' not found`.',
           },
           {
-            title: 'Click Delete on the row',
-            body: 'There is no confirmation. Success: toast `Removed sink "{name}"` and the row disappears. Failure: a toast with the server message, or `Failed to remove sink {name}`.',
+            title: 'Click Delete on the row, then Delete sink',
+            body: 'Success: toast `Removed sink "{name}"` and the row disappears. Failure: a toast with the server message, or `Failed to remove sink {name}`.',
           },
         ],
       },
@@ -1434,7 +1475,7 @@ export const PAGES: DocPage[] = [
         id: 'api-only',
         heading: 'Tasks without console controls',
         bullets: [
-          'Dead-letter queue: `GET /api/v4/system/sinks/{id}/dlq` lists up to 200 failed events and `POST /api/v4/system/sinks/{id}/dlq/replay` replays up to 200 (administrators; writes `siem.dlq.replay`).',
+          'Undelivered events are sent again by themselves. `GET /api/v4/system/sinks/{id}/dlq` lists up to 200 of them, and `POST /api/v4/system/sinks/{id}/dlq/replay` sends up to 200 at once (administrators; writes `siem.dlq.replay`).',
           'Audit integrity and export: `GET /api/v4/system/audit/verify` checks the hash chain; `GET /api/v4/system/audit/export?format=json|csv` exports up to 50,000 entries, with optional RFC 3339 `from` and `to`. If `truncated` is true there are more: ask again with `after_id` set to `next_after_id` (administrators and auditors).',
         ],
       },

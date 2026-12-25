@@ -206,11 +206,13 @@ Handler errors (`ApiError`, `crates/gantry-server/src/error.rs`) use the same en
 | `Conflict` | 409 |
 | `PayloadTooLarge` | 413 |
 | `TooManyRequests` | 429 |
+| `ServiceUnavailable` | 503, with `Retry-After: 5` |
+| `Timeout` | 504 |
 | `Internal` | 500 |
 
-- For any 5xx, `api_error_message` is replaced with `Internal server error`. The real message is only logged.
+- For a 500, `api_error_message` is replaced with `Internal server error`. The real message is only logged.
 - Store errors map as: `NotFound` → 404; `InvalidQuery`, `InvalidIndex`, `InvalidKey` → 400; anything else → 500.
-- Engine errors map as: `ClassificationDenied` → 403; `NotFound` → 404; `InvalidInput`, `Workflow`, `Markings` → 400; `FileTooLarge` → 413 `File size <n> bytes exceeds maximum allowed <max> bytes`; anything else (including queue-full and timeouts) → 500.
+- Engine errors map as: `ClassificationDenied` → 403; `NotFound` → 404; `InvalidInput`, `Workflow`, `Markings` → 400; `FileTooLarge` → 413 `File size <n> bytes exceeds maximum allowed <max> bytes`; `Busy` (the submission queue is full) → 503; `Timeout` → 504; anything else → 500.
 - `serde_json` errors raised inside a handler → 400 `Invalid JSON payload: <detail>`.
 
 **Extractor rejections are not enveloped.** No custom rejection handler is registered. When axum's own `Json<T>`, `Query<T>`, `Path<T>`, `Multipart` or `WebSocketUpgrade` extractors reject a request, the response is axum's default plain-text body:
@@ -1432,7 +1434,8 @@ After merging, the server always sets `submitter` to the caller's username and `
 | 413 | `Multipart '<label>' field exceeds maximum allowed size (<n> bytes)` |
 | 413 | `params.initial_data exceeds maximum size (16384 bytes)` |
 | 413 | `File size <n> bytes exceeds maximum allowed 104857600 bytes` (not raised when an admin sets `ignore_size`) |
-| 500 | `Internal server error` (includes a full submission queue: at least 64 queued, i.e. `max(16*4, 64)`) |
+| 503 | `Gantry is busy: <n> of <n> places in the queue are taken. Try again in a few seconds.` with `Retry-After: 5`. There are `max(16*4, 64)` places. |
+| 500 | `Internal server error` |
 
 **Behaviour notes**
 
@@ -1587,7 +1590,9 @@ The HTTP status is 200 even when Gatekeeper blocks the file.
 | 408 | `Request timed out` (global 120 s limit) |
 | 413 | `Multipart '<label>' field exceeds maximum allowed size (<n> bytes)` |
 | 413 | `File size <n> bytes exceeds maximum allowed 104857600 bytes` |
-| 500 | `Internal server error` (scan timeout, full queue, CDR task failure, corrupted DLP policy) |
+| 503 | `Gantry is busy: <n> of <n> places in the queue are taken. Try again in a few seconds.` with `Retry-After: 5` |
+| 504 | `The scan did not finish in time. Try again, or allow it more time.` |
+| 500 | `Internal server error` (CDR task failure, corrupted DLP policy) |
 
 **Behaviour notes**
 
@@ -6706,10 +6711,11 @@ curl -fsS -o /dev/null -w '%{http_code}\n' https://gantry.example/readyz
 | `gantry_records_total` | gauge | `collection` = `submissions`, `files`, `results`, `errors`, `alerts`, `workflows`, `services`, `heuristics`, `signatures`, `badlist`, `safelist`, `users`, `sessions`, `ontologies` | Row counts per table |
 | `gantry_icap_requests_total` | counter | none | ICAP requests handled |
 | `gantry_icap_outcomes_total` | counter | `outcome` = `clean`, `sanitised`, `disallowed`, `error` | ICAP outcomes |
-| `gantry_siem_sink_events_total` | counter | `sink_id`, `kind`, `status` = `sent`, `error`, `dropped` | Per configured sink. Label values have `\` and `"` escaped. |
+| `gantry_siem_sink_events_total` | counter | `sink_id`, `kind`, `status` = `sent`, `error`, `dropped`, `withheld` | Per configured sink. Label values have `\` and `"` escaped. |
 | `gantry_mde_local_configured` | gauge | none | `1` if `GANTRY_MDE_LOCAL_CMD` is set |
 | `gantry_mde_local_healthy` | gauge | none | `1` if the local Defender health probe passed (probe result cached 30 s) |
 | `gantry_mde_cloud_configured` | gauge | none | `1` if `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID` and `GANTRY_MDE_CLIENT_SECRET` are all set |
+| `gantry_siem_sink_events_waiting` | gauge | `sink_id` | Events that wait to be delivered again |
 | `gantry_mde_indicator_sinks_total` | gauge | none | Count of **enabled** `mde_indicators` sinks |
 
 **Errors:**
@@ -6962,6 +6968,8 @@ jq -r '.api_response.signature.signature_b64' export.json
 | `dropped_count` | u64 | In-memory counter |
 | `retried_count` | u64 | In-memory counter |
 | `dead_letter_count` | u64 | In-memory counter |
+| `withheld_count` | u64 | In-memory counter: events not sent because their marking may not leave Gantry |
+| `waiting_count` | u64 | Events that could not be delivered and are waiting to be sent again |
 | `last_sent` | datetime or null | |
 | `last_error` | string or null | |
 
@@ -7049,7 +7057,7 @@ The host must not contain control characters, whitespace, `/`, `\`, `@`, `?` or 
 | `url` | string | One of `url` or `target` | — | Validated |
 | `secret_header` | string | No | — | `"Header-Name: value"` sends that header. A value with no colon is sent as `X-Gantry-Secret: <value>`. Redacted. |
 
-**Kind `mde_indicators`** — pushes Microsoft Defender for Endpoint threat indicators.
+**Kind `mde_indicators`** — pushes Microsoft Defender for Endpoint threat indicators. Only files that analysis found malicious are pushed. A transfer that a reviewer rejects, or a file that a rebuild policy does not allow, is not, and neither is a file on the safelist or one whose alert was marked as not malicious.
 
 | Name | Type | Required | Default | Notes |
 |---|---|---|---|---|
@@ -7178,25 +7186,26 @@ curl -fsS -X POST https://gantry.example/api/v4/system/sinks \
 **Path parameters:** `id` (string, required).
 **Response:** `{ sink_id, total, entries }`.
 - `total` is the total number of dead-letter rows for the sink.
-- `entries` holds up to 200 rows, oldest first. Each row: `{ id, sink_id, event_id, event_type, event_json (string, the full serialised sink event), attempts, last_error, created_at, updated_at }`.
+- `entries` holds up to 200 rows, the least tried first and then the oldest. Each row: `{ id, sink_id, event_id, event_type, event_json (string, the full serialised sink event), attempts, last_error, created_at, updated_at }`.
 
 **Errors:** 404 `Sink '{id}' not found` if the sink is not registered in memory. 500 `Internal server error`.
 **Behaviour notes:** No audit entry is written.
 
 #### `POST /api/v4/system/sinks/{id}/dlq/replay`
 **Auth:** `AdminUser`.
-**Purpose:** Re-deliver up to 200 of the oldest dead-lettered events.
+**Purpose:** Deliver up to 200 undelivered events now. Gantry also does this by itself: see [Configuration](CONFIGURATION.md#15-siem-and-telemetry-output-sinks).
 **Path parameters:** `id` (string, required).
 **Request body:** None.
-**Response:** `SiemDlqReplaySummary`: `{ sink_id, attempted, succeeded, failed, remaining }`, where `remaining` is the row count after the replay.
+**Response:** `SiemDlqReplaySummary`: `{ sink_id, attempted, succeeded, failed, withdrawn, remaining }`. `remaining` is the row count after the replay. `withdrawn` counts Defender indicators that were deleted unsent, because the file has been cleared since or was never a detection.
 **Errors:**
 - 404 `SIEM sink '{id}' not found`
 - 400 `DLQ replay failed: {core error}`, e.g. `DLQ replay failed: invalid input: SIEM DLQ replay requires a persistent datastore`
 
 **Behaviour notes:**
 - Delivered rows are deleted. Failed or corrupt rows record the error and stay in the queue.
+- Stops after three failures in a row.
 - Delivery calls the delivery function directly, without checking `enabled` or `min_score`.
-- Appends audit entry `siem.dlq.replay` with outcome `success` even when some deliveries failed. Detail is `{attempted, succeeded, failed, remaining}`.
+- Appends audit entry `siem.dlq.replay` with outcome `success`, `partial` or `failure`. Detail is `{attempted, succeeded, failed, remaining}`.
 
 ---
 
@@ -8658,7 +8667,6 @@ These were found while reading the handlers. Each item gives a file and line ref
 - **User settings not applied by `/submit`.** `UserSettings.description` and `UserSettings.services` are not applied (`submit.rs:250-265`).
 - **Ingest classification default.** Ingest defaults to the unrestricted marking, not `user.settings.classification` (`ingest.rs:464-465`).
 - **Ingest timeout above the request timeout.** Ingest allows `timeout` up to 300 s (`ingest.rs:21`), but the global middleware cuts `/api/` requests at 120 s (`lib.rs:200`), so values over about 120 return a 408.
-- **Queue-full and scan-timeout status.** Both surface as 500 `Internal server error` rather than 429/503/504, because `CoreError::Service` and `CoreError::Timeout` map to `Internal` (`ingester.rs:304`, `error.rs:91`).
 - **Oversized multipart file part.** It is reported as 400 `Failed reading file bytes: ...`, not 413 (`submit.rs:474-477`).
 - **`name` on a sha256 submission.** It only changes the description; the root file is named by its sha256 (`ingester.rs:571`, `submit.rs:516-525`).
 - **Inconsistent sha256 validation.** `/file/info`, `/file/result` and `/file/disarm*` do not validate the path sha256, while `/file/hex`, `/file/strings` and `/file/download` do (`file.rs:36-61, 730`).

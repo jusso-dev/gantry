@@ -275,6 +275,8 @@ For high-throughput inline email gateways, ICAP proxies, and Zeek/Suricata netwo
 - **`elastic_ecs`:** Emits Elastic Common Schema **ECS 8.11.0** documents to local NDJSON files (`GANTRY_ELASTIC_NDJSON_PATH`) and/or Elasticsearch/OpenSearch `_bulk` HTTP endpoints (`GANTRY_ELASTIC_URL`, `GANTRY_ELASTIC_INDEX` (default `logs-gantry.triage-default`), `GANTRY_ELASTIC_API_KEY`).
 - **`generic_webhook`:** Posts normalized `SinkEvent` JSON with optional `X-Gantry-Secret` or custom `Header: Value` auth (`GANTRY_WEBHOOK_URL`, `GANTRY_WEBHOOK_SECRET`) for SOAR, Slack, Teams, or Sentinel Logic Apps.
 
+Events that could not be delivered are kept, also across a restart, and sent again every 30 seconds, less often (up to every 15 minutes) to a receiver that stays down. Each sink keeps its newest 5,000.
+
 Sinks are auto-loaded from environment variables on startup and can be added, inspected, connectivity-tested, and deleted live via `/api/v4/system/sinks/` or the Status page. Sensitive credentials (`bearer_token`, `api_key`, `secret_header`) are always redacted (`[REDACTED]`) in API responses and logs.
 
 ---

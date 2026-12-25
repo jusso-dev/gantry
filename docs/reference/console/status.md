@@ -84,10 +84,10 @@ Header **SIEM / Sentinel output sinks**, description `Forward verdicts and alert
 | Column | Content |
 | --- | --- |
 | **Sink** | Dot (green `Enabled` / grey `Disabled` tooltip), sink name, and `Last error: {message}` in red when the last delivery failed. |
-| **Type** | Badge: `CEF Syslog`, `Sentinel Webhook`, `Elastic ECS`, `MDE Indicators`, or `Generic Webhook`. Any other kind (for example `splunk_hec`, which can be configured by environment variable or API) is labelled `Generic Webhook` (`StatusPage.tsx:78-109`). |
+| **Type** | Badge: `CEF Syslog`, `Splunk`, `Sentinel Webhook`, `Elastic ECS`, `MDE Indicators`, or `Generic Webhook`. |
 | **Target** | Display target from the server (for syslog `udp://host:port`; Elastic URL with ` (index=…)`; secrets redacted). Truncated; full value in tooltip. |
 | **Min score** | `≥ {min_score}` |
-| **Sent / errors** | `{sent} / {errors}` (errors red when above 0), plus relative time of the last send (for example `2 minutes ago`) when present. |
+| **Sent / errors** | `{sent} / {errors}` (errors red when above 0), plus relative time of the last send (for example `2 minutes ago`) when present. `{n} waiting`: events that could not be delivered yet; Gantry keeps sending them until they arrive. `{n} withheld (marking)`: events that were not sent because their marking may not leave Gantry. |
 | **Actions** | Administrators: **Test** (tooltip `Send synthetic test event to this sink`) and **Delete** (tooltip `Delete sink`). Others: `Read-only`. |
 
 There is no sort, filter or pagination. Sinks created from environment variables appear with IDs such as `env-cef-syslog`, `env-sentinel-webhook`, `env-elastic-ecs`, `env-generic-webhook`, `env-splunk-hec`, `env-mde-indicators`.
@@ -155,7 +155,7 @@ A click on a row shows its details: the time with the time zone, the entry numbe
 | **Copy URL** (MCP) | Button | — | — | Copies `{origin}/api/v4/mcp`. |
 | **Add sink** | Button (admins) | — | — | Opens the Add sink dialog. |
 | **Test** | Button (admins) | Shows a spinner while testing; Test and Delete on that row are disabled meanwhile. | — | `POST /api/v4/system/sinks/{id}/test/`. Delivers one synthetic event. Success toast: the server message `Successfully delivered test event to {name} ({target})`. Delivery failure: error toast with the delivery error (the server returns HTTP 200 with `success: false`). Unknown ID: `sink '{id}' not found`. The row's counters reload afterwards. |
-| **Delete** | Button (admins) | Spinner while deleting. | **No confirmation dialog** — the sink is removed on the first click. Failure toast: server message (for example `Sink '{id}' not found`) or `Failed to remove sink {name}`. | `DELETE /api/v4/system/sinks/{id}/`. Removes it from memory and from the persisted `siem_sinks` table. Success toast `Removed sink "{name}"`. Audit action `siem.sink.delete`. |
+| **Delete** | Button (admins) | Spinner while deleting. | Asks first (**Delete this sink?**). Failure toast: server message (for example `Sink '{id}' not found`) or `Failed to remove sink {name}`. | `DELETE /api/v4/system/sinks/{id}/`. Removes it from memory and from the persisted `siem_sinks` table. Success toast `Removed sink "{name}"`. Audit action `siem.sink.delete`. |
 | Audit action filter | Text input | Empty (all actions) | Applies after a short pause, or at once with Enter. Finds actions that start with the text. | `GET /api/v4/system/audit/?limit=50&offset=&action={text}*` |
 | **Refresh** (audit) | Button | Disabled while loading | Failure shows the message inline in the section (or `Unable to load security audit log`). | Reloads the audit log with the current filter. |
 
@@ -167,9 +167,9 @@ Common fields:
 
 | Control | Type | Values / default | Validation and errors | Effect / API call |
 | --- | --- | --- | --- | --- |
-| **Sink Type** | Five option tiles | `CEF Syslog` (`RFC 5424 + CEF v0 (Sentinel / QRadar / Splunk)`), `Sentinel Webhook` (`Azure Monitor DCE/DCR JSON ingestion`), `Elastic ECS` (`ECS 8.11 Elasticsearch _bulk or NDJSON file`), `Generic Webhook` (`JSON POST for SOAR / Slack / Teams / Logic Apps`), `MDE Indicators` (`Closed-loop SHA-256 block/audit push to Microsoft Defender`). Default `CEF Syslog`. | — | Sets `kind`: `cef_syslog`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook`, `mde_indicators`. Switching type keeps already-typed values in shared fields. |
-| **Display Name** | Text (required) | Empty. Placeholder varies by type: `e.g. Microsoft Sentinel AMA Syslog`, `e.g. Azure Monitor Sentinel DCR`, `e.g. SOC Elastic ECS Cluster`, `e.g. AU Government MDE Auto-Block`, `e.g. SOAR Triage Webhook`. | Browser `required`; client toast `Sink name is required`; server `Sink 'name' is required`. | `name` |
-| **Minimum Score Threshold** | Number, `min=0`, `max=10000` | `500`. Hint: `0 = all scans · 500 = suspicious & above · 1000 = malicious only` | Negative values clamp to `0`; blank becomes `0`. The max is a browser hint only. | `min_score`. Events below the threshold are not sent. For MDE, a value of `0` is sent as `500` (`StatusPage.tsx:339`). |
+| **Sink Type** | Six option tiles | `CEF Syslog` (`RFC 5424 + CEF v0 (Sentinel / QRadar / Splunk)`), `Splunk` (`HTTP Event Collector (HEC)`), `Sentinel Webhook` (`Azure Monitor DCE/DCR JSON ingestion`), `Elastic ECS` (`ECS 8.11 Elasticsearch _bulk or NDJSON file`), `Generic Webhook` (`JSON POST for SOAR / Slack / Teams / Logic Apps`), `MDE Indicators` (`Closed-loop SHA-256 block/audit push to Microsoft Defender`). Default `CEF Syslog`. | — | Sets `kind`: `cef_syslog`, `splunk_hec`, `sentinel_webhook`, `elastic_ecs`, `generic_webhook`, `mde_indicators`. Switching type keeps already-typed values in shared fields. |
+| **Display Name** | Text (required) | Empty. Placeholder varies by type: `e.g. Microsoft Sentinel AMA Syslog`, `e.g. SOC Splunk`, `e.g. Azure Monitor Sentinel DCR`, `e.g. SOC Elastic ECS Cluster`, `e.g. AU Government MDE Auto-Block`, `e.g. SOAR Triage Webhook`. | Browser `required`; client toast `Sink name is required`; server `Sink 'name' is required`. | `name` |
+| **Minimum Score Threshold** | Number, `min=0`, `max=10000` | `500`. Hint: `0 = all scans · 100 = suspicious and above · 500 = malicious and above` | Negative values clamp to `0`; blank becomes `0`. The max is a browser hint only. | `min_score`. Events below the threshold are not sent. For MDE, a value of `0` is sent as `500` (`StatusPage.tsx:339`). |
 
 All sinks are created with `enabled: true`. There is no edit or enable/disable control; to change a sink, delete it and add it again.
 
@@ -177,9 +177,19 @@ Fields for **CEF Syslog**:
 
 | Control | Type | Values / default | Validation and errors | Effect |
 | --- | --- | --- | --- | --- |
-| **Protocol** | Select | `UDP` (default), `TCP` | — | `protocol`. TLS syslog (`tls`, requiring `ca_cert_pem`) is supported by the API but not offered in the UI. |
+| **Protocol** | Select | `TLS` (default), `TCP`, `UDP` | — | `protocol`. The dialog warns that `TCP` and `UDP` are not encrypted. |
 | **Syslog Host / IP** | Text (required) | `127.0.0.1`; placeholder `10.0.10.25` | Client: `Syslog host is required`. Server: `cef_syslog host contains forbidden characters` (whitespace, `/`, `\`, `@`, `?`, `#`), and the outbound host checks (`SIEM sink host '{host}' is blocked (cloud metadata / link-local address)` or `… (cloud metadata / non-global special-purpose IP)`). Loopback and private (RFC 1918) addresses are allowed. | `host`; also `target` = `{protocol}://{host}:{port}` |
-| **Port** | Number, `min=1`, `max=65535` (required) | `514` | Out-of-range values are clamped to 1–65535; blank becomes `514`. | `port` |
+| **Port** | Number, `min=1`, `max=65535` (required) | `6514` for TLS, otherwise `514` | Out-of-range values are clamped to 1–65535; blank becomes the default. Follows the protocol until you change it. | `port` |
+| **CA Certificate (PEM)** | Text area (required), TLS only | Empty; placeholder `-----BEGIN CERTIFICATE-----` | Server, when delivering: `invalid syslog TLS ca_cert_pem: …`. Select **Test** to check it. | `ca_cert_pem`. The authority that issued the collector's certificate. Nothing is sent to a collector that cannot be verified with it. |
+| **Name in the Certificate (optional)** | Text, TLS only | Empty | — | `tls_server_name`, if the certificate has another name than **Syslog Host / IP**. |
+
+Fields for **Splunk**:
+
+| Control | Type | Values / default | Validation and errors | Effect |
+| --- | --- | --- | --- | --- |
+| **Splunk URL** | Text (required) | Empty; placeholder `https://splunk.internal:8088` | Client: `Splunk URL is required`. Server: URL validator messages as for Sentinel. | `url` and `target`. `/services/collector/event` is added if the URL does not have it. |
+| **Index (optional)** | Text | Empty: the default index of the token | — | `index` |
+| **HEC Token** | Password (required) | Empty | — | `hec_token` |
 
 Fields for **Sentinel Webhook**:
 
@@ -192,7 +202,7 @@ Fields for **Elastic ECS**:
 
 | Control | Type | Values / default | Validation and errors | Effect |
 | --- | --- | --- | --- | --- |
-| **Elasticsearch URL or Local NDJSON Path** | Text (required) | Empty; placeholder `https://elastic.internal:9200 or /var/log/gantry-ecs.ndjson` | Client: `Elasticsearch URL or NDJSON path is required`. A value starting `http://` or `https://` is sent as `url` (URL validator applies); anything else as `ndjson_path`, which the server confines: `elastic_ecs ndjson_path must not contain '..' path traversal components`, `elastic_ecs ndjson_path must end with '.ndjson', '.jsonl', or '.log'`, `elastic_ecs ndjson_path cannot target the SQLite database`, `elastic_ecs ndjson_path must reside inside Gantry's data directory ({dir})`, `elastic_ecs ndjson_path must not target a symlink`. A bare filename is written to `{data_dir}/sinks/{name}`. The placeholder's `/var/log/gantry-ecs.ndjson` is rejected unless `/var/log` is inside the data directory. | `url` or `ndjson_path`, plus `target` |
+| **Elasticsearch URL or Local NDJSON Path** | Text (required) | Empty; placeholder `https://elastic.internal:9200 or gantry-ecs.ndjson` | Client: `Elasticsearch URL or NDJSON path is required`. A value starting `http://` or `https://` is sent as `url` (URL validator applies); anything else as `ndjson_path`, which the server confines: `elastic_ecs ndjson_path must not contain '..' path traversal components`, `elastic_ecs ndjson_path must end with '.ndjson', '.jsonl', or '.log'`, `elastic_ecs ndjson_path cannot target the SQLite database`, `elastic_ecs ndjson_path must reside inside Gantry's data directory ({dir})`, `elastic_ecs ndjson_path must not target a symlink`. A bare filename is written to `{data_dir}/sinks/{name}`. | `url` or `ndjson_path`, plus `target` |
 | **Index / Data Stream Name** | Text | `gantry-events` | Blank becomes `gantry-events` in the client. | `index` |
 | **Elastic API Key (optional)** | Password | Empty | — | `api_key` |
 
@@ -215,7 +225,9 @@ Fields for **MDE Indicators**:
 | **Indicator Action** | Select | `Block (prevent execution)` (default), `BlockAndRemediate (block + quarantine)`, `Warn (user bypass allowed)`, `Audit (log alert only)` | Server rejects any other value: `Invalid MDE indicator action '{x}'; expected Audit, Warn, Block, or BlockAndRemediate`. | `action` |
 | **Expiration (days)** | Number, `min=1`, `max=3650` | `90` | Client clamps to 1–3650; blank becomes `90`. Server also clamps. | `expiration_days` — lifetime of each pushed indicator. |
 
-The API also accepts `token_url` for MDE and a sixth kind, `splunk_hec` (fields `url`, `hec_token`, `index`, `sourcetype`, `source`), neither of which the UI offers (`system.rs:1004-1018`).
+Only files that analysis found malicious are pushed. A transfer that a reviewer rejects, or a file that a rebuild policy does not allow, is not, and neither is a file on the safelist or one whose alert was marked as not malicious.
+
+The API also accepts `token_url` for MDE, and `sourcetype` and `source` for Splunk, which the UI does not offer.
 
 Regardless of sink type, the server drops events marked `TLP:AMBER+STRICT` / `TLP:RED` (and `PROTECTED` and above under the AU PSPF/ISM preset) unless `GANTRY_SIEM_ALLOW_RESTRICTED=true` (`crates/gantry-core/src/sinks.rs:3851-3880`).
 
@@ -300,14 +312,14 @@ Regardless of sink type, the server drops events marked `TLP:AMBER+STRICT` / `TL
 
 ### Delete a sink (administrator)
 
-1. Select **Delete** on the row. There is no confirmation.
+1. Select **Delete** on the row, then **Delete sink** to confirm. Events that still wait to be delivered to it are deleted too.
    - Success: toast `Removed sink "{name}"`; the row disappears.
    - Failure: toast with the server message.
 2. Environment-defined sinks (IDs starting `env-`) can be deleted, but behaviour unclear from source: they are rebuilt from environment variables at start-up, so they are likely to reappear after a restart.
 
-### Inspect or replay the dead-letter queue
+### Events that could not be delivered
 
-Not available in the UI. Use `GET /api/v4/system/sinks/{id}/dlq` to list up to 200 dead-lettered events and `POST /api/v4/system/sinks/{id}/dlq/replay` to replay up to 200 (administrators only). Replay writes a `siem.dlq.replay` audit entry.
+Events that could not be delivered are kept, also across a restart, and sent again every 30 seconds, less often (up to every 15 minutes) to a receiver that stays down. Each sink keeps its newest 5,000. The table shows how many are waiting. To look at them, or to send them at once, use `GET /api/v4/system/sinks/{id}/dlq` to list up to 200 dead-lettered events and `POST /api/v4/system/sinks/{id}/dlq/replay` to replay up to 200 (administrators only). Replay writes a `siem.dlq.replay` audit entry.
 
 ### Read and filter the security audit log (administrator)
 

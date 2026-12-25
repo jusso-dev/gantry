@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Syslog over TLS and Splunk sinks can be added on the status page.** Before, that took the API or environment variables. TLS is the default, and the form says that UDP and TCP are not encrypted. Deleting a sink asks first.
 - **Windows shortcuts are analysed** (`SCR-6`). Gantry shows what a `.lnk` file runs, and flags those that start a command, hide part of it, carry a program behind their end, or lead to a network share. The same goes for `.url`, `.library-ms`, `.scf`, `desktop.ini`, `.rdp`, and similar small files, some of which give a password hash away as soon as somebody opens the folder.
 - **ISO disk images and OneNote notebooks are unpacked**, and the files in them are scanned. Windows does not warn about files that come out of either, so malware is often sent in them.
 - **The audit log says what was changed.** Before, it only had that somebody saved a service, a policy, or an account. That a virus scanner was switched off, that a CDR policy now allows macros, or that somebody got the reviewer role could not be seen. Each changed field is now recorded with its value before and after, except for secrets.
@@ -24,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **Defender could be told to block files that are not malicious.** With a sink that sends indicators to Microsoft Defender, the file of a transfer that a reviewer rejected, or that a rebuild policy did not allow, was blocked on every computer of the organisation. Only files that analysis found malicious are sent now. An indicator that could not be delivered is no longer sent later if the file has been put on the safelist, or its alert marked as not malicious, in the meantime.
+- A syslog server given by name is no longer sent anything if the name leads to a cloud metadata service or another special address, and control characters in file names no longer reach syslog.
 - **A cleaned email could start with its text instead of its headers**, if all of its headers were ones that are removed. Some mail programs then read the first lines of the text as headers, which could turn text that was checked as such into a web page with scripts.
 - **The names of people who changed a table, a section, or the end of a paragraph stayed in Word files** that went through the rebuild with "accept tracked changes". These records are now removed too.
 - **Disk images and other containers that Gantry cannot open counted as fully scanned.** ISO, VHD, WIM, RPM, OneNote, Outlook data files, and about 30 more are now recognised, and a scan of one is incomplete. The same goes for a TAR archive that is damaged halfway.
@@ -82,6 +85,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **Events that could not be delivered to a SIEM waited until an administrator sent them again through the API.** Gantry now does this itself once the receiver is back. Events that are still queued when Gantry stops are kept, and one sink that is down can no longer push out the events of the others.
+- **A sink did not say that it withholds events** because their marking may not leave Gantry, so it seemed to work while nothing arrived. The status page and `/metrics` now count them, and those that wait to be delivered.
+- **A full queue was reported as an internal server error.** The answer is now 503 with `Retry-After`, and says that Gantry is busy. A scan that takes longer than the caller allows gives 504.
+- Syslog over UDP works with servers that have an IPv6 address.
+- The hint for the minimum score of a sink had the wrong numbers: suspicious starts at 100, and malicious at 500.
 - **Changes to what a service scans were lost at the next start of the server.** The file types that a built-in service accepts and rejects, its stage, and its description went back to the defaults. They are kept now, also after an upgrade.
 - **File names keep their letters.** `Résumé (final).docx` was downloaded as `R_sum___final_.docx`, and attachments in rebuilt emails and the names in rebuild reports were changed in the same way. Only what is dangerous in a name is replaced now. Connectors to other servers still send plain letters, with `e` for `é`.
 - **What is left of a removed formula no longer upsets Excel.** Cells that share a removed formula, and formulas in rules, data validation, table columns, and charts, are now treated like those in cells.

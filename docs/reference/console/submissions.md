@@ -78,7 +78,7 @@ Query examples, from the submission index fields: `owner:alice`, `max_score:>=50
    - Success: toast `Resubmitted as <new sid>`, and the new submission opens. The new submission reuses the original root files and parameters, with the resubmitting user as submitter and the original SID as parent (`psid`).
    - Original files no longer stored: toast `blob for root file '<sha>' is no longer present in filestore`.
    - Not cleared for it: toast `Submission '<sid>' not found`.
-   - Pipeline full: toast `submission queue is full (<n>/<cap>); retry later`.
+   - Pipeline full: toast `Gantry is busy: <n> of <cap> places in the queue are taken. Try again in a few seconds.`.
 
 ### Delete a submission
 

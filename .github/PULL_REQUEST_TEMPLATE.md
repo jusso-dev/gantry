@@ -19,7 +19,7 @@ Fixes #<!-- issue number if applicable -->
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace` (including new unit/integration or CDR idempotency tests)
-- [ ] `npx tsc --noEmit && npm run build` in `frontend/` (if UI changed; zero external CDN/font references)
+- [ ] `npm run typecheck && npm run build` in `frontend/` (if UI changed; zero external CDN/font references)
 - [ ] `cargo audit` / `npm audit --audit-level=high` (if dependencies changed)
 
 ## Security & Architecture Checklist

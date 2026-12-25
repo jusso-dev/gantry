@@ -52,7 +52,7 @@ jobs:
           fi
 
       - name: Type-check
-        run: npx tsc --noEmit
+        run: npm run typecheck
 
       - name: Build production bundle
         run: npm run build

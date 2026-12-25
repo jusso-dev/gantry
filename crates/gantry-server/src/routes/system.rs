@@ -309,7 +309,7 @@ pub async fn prometheus_metrics(
 
     out.push_str("# HELP gantry_siem_sink_events_total SIEM sink delivery counters.\n");
     out.push_str("# TYPE gantry_siem_sink_events_total counter\n");
-    for s in sinks {
+    for s in &sinks {
         let id_esc = s.id.replace('\\', "\\\\").replace('"', "\\\"");
         let kind_esc = s.kind.replace('\\', "\\\\").replace('"', "\\\"");
         out.push_str(&format!(
@@ -323,6 +323,21 @@ pub async fn prometheus_metrics(
         out.push_str(&format!(
             "gantry_siem_sink_events_total{{sink_id=\"{id_esc}\",kind=\"{kind_esc}\",status=\"dropped\"}} {}\n",
             s.dropped_count
+        ));
+        out.push_str(&format!(
+            "gantry_siem_sink_events_total{{sink_id=\"{id_esc}\",kind=\"{kind_esc}\",status=\"withheld\"}} {}\n",
+            s.withheld_count
+        ));
+    }
+    out.push_str(
+        "# HELP gantry_siem_sink_events_waiting SIEM events that wait to be delivered again.\n",
+    );
+    out.push_str("# TYPE gantry_siem_sink_events_waiting gauge\n");
+    for s in &sinks {
+        let id_esc = s.id.replace('\\', "\\\\").replace('"', "\\\"");
+        out.push_str(&format!(
+            "gantry_siem_sink_events_waiting{{sink_id=\"{id_esc}\"}} {}\n",
+            s.waiting_count
         ));
     }
 

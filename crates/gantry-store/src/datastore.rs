@@ -7052,8 +7052,10 @@ impl Datastore {
         Ok(())
     }
 
-    /// Persist a dead-lettered SIEM event into SQLite (`siem_dlq`) with a bounded 5,000-row cap
-    /// so SIEM telemetry is never silently lost across collector outages or restarts.
+    /// Keep an event that could not be delivered to a sink until it can be.
+    ///
+    /// Each sink keeps its newest 5,000, so that one that is never coming back cannot push out the
+    /// events of the others.
     pub fn enqueue_siem_dlq(
         &self,
         sink_id: &str,
@@ -7071,18 +7073,19 @@ impl Datastore {
             params![sink_id, event_id, event_type, event_json, last_error, now],
         )?;
         let id = tx.last_insert_rowid();
-        // Enforce bounded retention (max 5,000 DLQ entries) by pruning oldest rows.
         tx.execute(
             "DELETE FROM siem_dlq WHERE id IN (
-                SELECT id FROM siem_dlq ORDER BY id DESC LIMIT -1 OFFSET 5000
+                SELECT id FROM siem_dlq WHERE sink_id = ?1 ORDER BY id DESC LIMIT -1 OFFSET 5000
              )",
-            [],
+            params![sink_id],
         )?;
         tx.commit()?;
         Ok(id)
     }
 
-    /// List dead-lettered SIEM events for a sink (oldest first for ordered replay).
+    /// List the undelivered events of a sink: the least tried first, and then the oldest.
+    ///
+    /// An event that the receiver keeps refusing therefore does not hold up the rest.
     pub fn list_siem_dlq(&self, sink_id: &str, limit: usize) -> StoreResult<Vec<SiemDlqEntry>> {
         let conn = self.conn()?;
         let cap = limit.clamp(1, 500) as i64;
@@ -7090,7 +7093,7 @@ impl Datastore {
             "SELECT id, sink_id, event_id, event_type, event_json, attempts, last_error, created_at, updated_at
              FROM siem_dlq
              WHERE sink_id = ?1
-             ORDER BY id ASC
+             ORDER BY attempts ASC, id ASC
              LIMIT ?2",
         )?;
         let mapped = stmt.query_map(params![sink_id, cap], |r| {
@@ -7152,9 +7155,10 @@ impl Datastore {
         Ok(())
     }
 
-    /// Delete a persisted SIEM sink row by `id`.
+    /// Delete a persisted SIEM sink by `id`, with the events that were waiting for it.
     pub fn delete_siem_sink(&self, id: &str) -> StoreResult<bool> {
         let conn = self.conn()?;
+        conn.execute("DELETE FROM siem_dlq WHERE sink_id = ?1", params![id])?;
         let deleted = conn.execute("DELETE FROM siem_sinks WHERE id = ?1", params![id])?;
         Ok(deleted > 0)
     }

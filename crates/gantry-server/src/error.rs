@@ -1,4 +1,4 @@
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use gantry_core::CoreError;
@@ -31,9 +31,14 @@ pub enum ApiError {
     #[error("{0}")]
     TooManyRequests(String),
 
-    /// A dependency is down. The request was not processed and can be sent again unchanged.
+    /// A dependency is down, or the queue is full. The request was not processed and can be sent
+    /// again unchanged.
     #[error("{0}")]
     ServiceUnavailable(String),
+
+    /// The work took longer than the caller wanted to wait.
+    #[error("{0}")]
+    Timeout(String),
 
     #[error("{0}")]
     Internal(String),
@@ -50,6 +55,7 @@ impl ApiError {
             ApiError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             ApiError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -66,7 +72,13 @@ impl IntoResponse for ApiError {
             message
         };
         let envelope = ApiEnvelope::error(status.as_u16(), client_message);
-        (status, Json(envelope)).into_response()
+        let mut response = (status, Json(envelope)).into_response();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        }
+        response
     }
 }
 
@@ -94,6 +106,10 @@ impl From<CoreError> for ApiError {
             )),
             CoreError::Markings(e) => ApiError::BadRequest(e.to_string()),
             CoreError::Store(e) => e.into(),
+            CoreError::Busy(m) => ApiError::ServiceUnavailable(m),
+            CoreError::Timeout => ApiError::Timeout(
+                "The scan did not finish in time. Try again, or allow it more time.".to_string(),
+            ),
             other => ApiError::Internal(other.to_string()),
         }
     }

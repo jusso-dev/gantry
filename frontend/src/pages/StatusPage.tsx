@@ -23,15 +23,18 @@ import type {
   SinkStatus,
   SystemStatusResponse,
 } from '../api/types';
-import { bytesToSize, formatRelativeTime, formatTimestamp, formatUptime } from '../lib/format';
+import { bytesToSize, formatRelativeTime, formatUptime } from '../lib/format';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { AuditLog } from '../components/AuditLog';
 import { CopyButton } from '../components/CopyButton';
-import { Modal } from '../components/Modal';
+import { ConfirmModal, Modal } from '../components/Modal';
+
+type SyslogProtocol = 'udp' | 'tcp' | 'tls';
 
 type UiSinkKind =
   | 'cef_syslog'
+  | 'splunk_hec'
   | 'sentinel_webhook'
   | 'elastic_ecs'
   | 'generic_webhook'
@@ -45,6 +48,8 @@ const MDE_REGIONS = [
   { label: 'United States (us.api.security.microsoft.com)', url: 'https://us.api.security.microsoft.com' },
 ];
 
+const SYSLOG_PORTS: Record<SyslogProtocol, number> = { tls: 6514, tcp: 514, udp: 514 };
+
 const SINK_TYPE_OPTIONS: Array<{
   value: UiSinkKind;
   label: string;
@@ -54,6 +59,11 @@ const SINK_TYPE_OPTIONS: Array<{
     value: 'cef_syslog',
     label: 'CEF Syslog',
     subtitle: 'RFC 5424 + CEF v0 (Sentinel / QRadar / Splunk)',
+  },
+  {
+    value: 'splunk_hec',
+    label: 'Splunk',
+    subtitle: 'HTTP Event Collector (HEC)',
   },
   {
     value: 'sentinel_webhook',
@@ -88,6 +98,12 @@ function formatSinkKind(kind: string): { label: string; badgeClass: string } {
   if (norm.includes('cef') || norm.includes('syslog')) {
     return {
       label: 'CEF Syslog',
+      badgeClass: 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]',
+    };
+  }
+  if (norm.includes('splunk')) {
+    return {
+      label: 'Splunk',
       badgeClass: 'border-[var(--verdict-info-rule)] bg-[var(--verdict-info-bg)] text-[var(--verdict-info)]',
     };
   }
@@ -131,6 +147,7 @@ export function StatusPage() {
   const [sinksLoading, setSinksLoading] = useState(true);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [sinkToDelete, setSinkToDelete] = useState<SinkStatus | null>(null);
 
   // Add Sink modal state
   const [addOpen, setAddOpen] = useState(false);
@@ -138,8 +155,10 @@ export function StatusPage() {
   const [sinkKind, setSinkKind] = useState<UiSinkKind>('cef_syslog');
   const [sinkName, setSinkName] = useState('');
   const [syslogHost, setSyslogHost] = useState('127.0.0.1');
-  const [syslogPort, setSyslogPort] = useState(514);
-  const [syslogProto, setSyslogProto] = useState<'udp' | 'tcp'>('udp');
+  const [syslogPort, setSyslogPort] = useState(6514);
+  const [syslogProto, setSyslogProto] = useState<SyslogProtocol>('tls');
+  const [syslogCa, setSyslogCa] = useState('');
+  const [syslogServerName, setSyslogServerName] = useState('');
   const [sinkTarget, setSinkTarget] = useState('');
   const [sinkIndex, setSinkIndex] = useState('gantry-events');
   const [sinkSecret, setSinkSecret] = useState('');
@@ -250,8 +269,10 @@ export function StatusPage() {
     setSinkKind('cef_syslog');
     setSinkName('');
     setSyslogHost('127.0.0.1');
-    setSyslogPort(514);
-    setSyslogProto('udp');
+    setSyslogPort(6514);
+    setSyslogProto('tls');
+    setSyslogCa('');
+    setSyslogServerName('');
     setSinkTarget('');
     setSinkIndex('gantry-events');
     setSinkSecret('');
@@ -277,7 +298,7 @@ export function StatusPage() {
     let payload: AddSinkPayload;
     if (sinkKind === 'cef_syslog') {
       const host = syslogHost.trim();
-      const port = Math.max(1, Math.min(65535, Number(syslogPort) || 514));
+      const port = Math.max(1, Math.min(65535, Number(syslogPort) || SYSLOG_PORTS[syslogProto]));
       if (!host) {
         toast.error('Syslog host is required');
         return;
@@ -289,6 +310,25 @@ export function StatusPage() {
         host,
         port,
         protocol: syslogProto,
+        ...(syslogProto === 'tls'
+          ? { ca_cert_pem: syslogCa.trim(), tls_server_name: syslogServerName.trim() || undefined }
+          : {}),
+        min_score: Number(sinkMinScore) || 0,
+        enabled: true,
+      };
+    } else if (sinkKind === 'splunk_hec') {
+      const url = sinkTarget.trim();
+      if (!url) {
+        toast.error('Splunk URL is required');
+        return;
+      }
+      payload = {
+        name: trimmedName,
+        kind: 'splunk_hec',
+        target: url,
+        url,
+        ...(sinkSecret.trim() ? { hec_token: sinkSecret.trim() } : {}),
+        ...(sinkIndex.trim() ? { index: sinkIndex.trim() } : {}),
         min_score: Number(sinkMinScore) || 0,
         enabled: true,
       };
@@ -398,8 +438,9 @@ export function StatusPage() {
     }
   };
 
-  const handleDeleteSink = async (sink: SinkStatus) => {
-    if (!isAdmin) return;
+  const handleDeleteSink = async () => {
+    const sink = sinkToDelete;
+    if (!isAdmin || !sink) return;
     setDeletingId(sink.id);
     try {
       await systemApi.deleteSink(sink.id);
@@ -409,6 +450,7 @@ export function StatusPage() {
       toast.error(err instanceof Error ? err.message : `Failed to remove sink ${sink.name}`);
     } finally {
       setDeletingId(null);
+      setSinkToDelete(null);
     }
   };
 
@@ -1116,6 +1158,22 @@ export function StatusPage() {
                           {formatRelativeTime(sink.last_sent)}
                         </div>
                       )}
+                      {(sink.waiting_count ?? 0) > 0 && (
+                        <div
+                          className="text-[10px] tabular-nums text-[var(--verdict-suspicious)] mt-0.5"
+                          title="These events could not be delivered. Gantry keeps sending them again until they arrive."
+                        >
+                          {sink.waiting_count?.toLocaleString()} waiting
+                        </div>
+                      )}
+                      {(sink.withheld_count ?? 0) > 0 && (
+                        <div
+                          className="text-[10px] tabular-nums text-[var(--color-muted)] mt-0.5"
+                          title="These events have a marking that may not leave Gantry, so they were not sent."
+                        >
+                          {sink.withheld_count?.toLocaleString()} withheld (marking)
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 align-middle text-right whitespace-nowrap">
                       {isAdmin ? (
@@ -1137,7 +1195,7 @@ export function StatusPage() {
                           <button
                             type="button"
                             disabled={isDeleting || isTesting}
-                            onClick={() => void handleDeleteSink(sink)}
+                            onClick={() => setSinkToDelete(sink)}
                             className="g-btn-danger h-7! px-2.5! text-[11px]!"
                             title="Delete sink"
                           >
@@ -1424,7 +1482,11 @@ export function StatusPage() {
                   <button
                     key={opt.value}
                     type="button"
-                    onClick={() => setSinkKind(opt.value)}
+                    aria-pressed={selected}
+                    onClick={() => {
+                      setSinkKind(opt.value);
+                      setSinkIndex(opt.value === 'elastic_ecs' ? 'gantry-events' : '');
+                    }}
                     className={`text-left p-2.5 rounded-[var(--radius-sm)] border cursor-pointer transition-colors duration-[140ms] ${
                       selected
                         ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
@@ -1454,6 +1516,8 @@ export function StatusPage() {
               placeholder={
                 sinkKind === 'cef_syslog'
                   ? 'e.g. Microsoft Sentinel AMA Syslog'
+                  : sinkKind === 'splunk_hec'
+                  ? 'e.g. SOC Splunk'
                   : sinkKind === 'sentinel_webhook'
                   ? 'e.g. Azure Monitor Sentinel DCR'
                   : sinkKind === 'elastic_ecs'
@@ -1475,11 +1539,18 @@ export function StatusPage() {
                 </label>
                 <select
                   value={syslogProto}
-                  onChange={(e) => setSyslogProto(e.target.value === 'tcp' ? 'tcp' : 'udp')}
+                  onChange={(e) => {
+                    const protocol = e.target.value as SyslogProtocol;
+                    if (syslogPort === SYSLOG_PORTS[syslogProto]) {
+                      setSyslogPort(SYSLOG_PORTS[protocol]);
+                    }
+                    setSyslogProto(protocol);
+                  }}
                   className="g-input"
                 >
-                  <option value="udp">UDP</option>
+                  <option value="tls">TLS</option>
                   <option value="tcp">TCP</option>
+                  <option value="udp">UDP</option>
                 </select>
               </div>
               <div className="col-span-6">
@@ -1505,10 +1576,50 @@ export function StatusPage() {
                   max={65535}
                   required
                   value={syslogPort}
-                  onChange={(e) => setSyslogPort(Number(e.target.value) || 514)}
+                  onChange={(e) => setSyslogPort(Number(e.target.value) || SYSLOG_PORTS[syslogProto])}
                   className="g-input tabular-nums"
                 />
               </div>
+              {syslogProto === 'tls' ? (
+                <>
+                  <div className="col-span-12">
+                    <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                      CA Certificate (PEM)
+                    </label>
+                    <textarea
+                      required
+                      rows={4}
+                      value={syslogCa}
+                      onChange={(e) => setSyslogCa(e.target.value)}
+                      placeholder="-----BEGIN CERTIFICATE-----"
+                      spellCheck={false}
+                      aria-describedby="sink-ca-help"
+                      className="g-input h-auto! py-2! font-mono text-[11px]"
+                    />
+                    <p id="sink-ca-help" className="mt-0.5 text-[11px] text-[var(--color-muted)]">
+                      The authority that issued the certificate of your syslog server. Gantry sends
+                      nothing to a server that it cannot verify with it.
+                    </p>
+                  </div>
+                  <div className="col-span-12">
+                    <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
+                      Name in the Certificate (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={syslogServerName}
+                      onChange={(e) => setSyslogServerName(e.target.value)}
+                      placeholder="Only if it differs from the host above"
+                      className="g-input font-mono"
+                    />
+                  </div>
+                </>
+              ) : (
+                <p className="col-span-12 text-[11px] text-[var(--verdict-suspicious)]">
+                  {syslogProto.toUpperCase()} syslog is not encrypted. Anyone on the network path can read
+                  file names, verdicts, and account names.
+                </p>
+              )}
             </div>
           ) : sinkKind === 'mde_indicators' ? (
             <div className="space-y-3">
@@ -1623,6 +1734,8 @@ export function StatusPage() {
                 <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
                   {sinkKind === 'elastic_ecs'
                     ? 'Elasticsearch URL or Local NDJSON Path'
+                    : sinkKind === 'splunk_hec'
+                    ? 'Splunk URL'
                     : 'Target Webhook URL'}
                 </label>
                 <input
@@ -1634,23 +1747,27 @@ export function StatusPage() {
                     sinkKind === 'sentinel_webhook'
                       ? 'https://<dce>.ingest.monitor.azure.com/dataCollectionRules/.../streams/Custom-GantryAlerts_CL?api-version=2023-01-01'
                       : sinkKind === 'elastic_ecs'
-                      ? 'https://elastic.internal:9200 or /var/log/gantry-ecs.ndjson'
+                      ? 'https://elastic.internal:9200 or gantry-ecs.ndjson'
+                      : sinkKind === 'splunk_hec'
+                      ? 'https://splunk.internal:8088'
                       : 'https://soar.internal/hooks/gantry'
                   }
                   className="g-input font-mono"
                 />
               </div>
 
-              {sinkKind === 'elastic_ecs' && (
+              {(sinkKind === 'elastic_ecs' || sinkKind === 'splunk_hec') && (
                 <div>
                   <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
-                    Index / Data Stream Name
+                    {sinkKind === 'splunk_hec' ? 'Index (optional)' : 'Index / Data Stream Name'}
                   </label>
                   <input
                     type="text"
                     value={sinkIndex}
                     onChange={(e) => setSinkIndex(e.target.value)}
-                    placeholder="gantry-events"
+                    placeholder={
+                      sinkKind === 'splunk_hec' ? 'The default index of the token' : 'gantry-events'
+                    }
                     className="g-input"
                   />
                 </div>
@@ -1660,12 +1777,15 @@ export function StatusPage() {
                 <label className="block text-xs font-medium text-[var(--color-ink-2)] mb-1">
                   {sinkKind === 'sentinel_webhook'
                     ? 'Bearer Token (optional)'
+                    : sinkKind === 'splunk_hec'
+                    ? 'HEC Token'
                     : sinkKind === 'elastic_ecs'
                     ? 'Elastic API Key (optional)'
                     : 'Secret Header Value (optional)'}
                 </label>
                 <input
                   type="password"
+                  required={sinkKind === 'splunk_hec'}
                   value={sinkSecret}
                   onChange={(e) => setSinkSecret(e.target.value)}
                   placeholder="Stored server-side and redacted in API responses"
@@ -1690,7 +1810,7 @@ export function StatusPage() {
                 className="g-input w-28! tabular-nums"
               />
               <span className="text-[11px] text-[var(--color-muted)]">
-                0 = all scans · 500 = suspicious & above · 1000 = malicious only
+                0 = all scans · 100 = suspicious and above · 500 = malicious and above
               </span>
             </div>
           </div>
@@ -1716,6 +1836,25 @@ export function StatusPage() {
           )}
         </form>
       </Modal>
+
+      <ConfirmModal
+        open={sinkToDelete !== null}
+        onClose={() => setSinkToDelete(null)}
+        onConfirm={handleDeleteSink}
+        busy={deletingId !== null}
+        title="Delete this sink?"
+        confirmLabel="Delete sink"
+        message={
+          <>
+            Gantry stops sending events to <strong>{sinkToDelete?.name}</strong>.{' '}
+            {sinkToDelete?.id.startsWith('env-')
+              ? 'It is set up in the environment of the server, so it comes back when Gantry restarts.'
+              : 'Its settings and secret are deleted and cannot be shown again.'}
+            {(sinkToDelete?.waiting_count ?? 0) > 0 &&
+              ` Undelivered events that will be lost: ${sinkToDelete?.waiting_count?.toLocaleString()}.`}
+          </>
+        }
+      />
     </div>
   );
 }

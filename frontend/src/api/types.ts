@@ -891,6 +891,7 @@ export interface AvTestResponse {
 
 export type SinkKind =
   | 'cef_syslog'
+  | 'splunk_hec'
   | 'sentinel_webhook'
   | 'elastic_ecs'
   | 'generic_webhook'
@@ -907,6 +908,8 @@ export interface SinkStatus {
   audit_events?: boolean;
   sent_count: number;
   error_count: number;
+  waiting_count?: number;
+  withheld_count?: number;
   last_sent?: string | null;
   last_error?: string | null;
 }
@@ -920,7 +923,10 @@ export interface AddSinkPayload {
   audit_events?: boolean;
   host?: string;
   port?: number;
-  protocol?: 'udp' | 'tcp';
+  protocol?: 'udp' | 'tcp' | 'tls';
+  ca_cert_pem?: string;
+  tls_server_name?: string;
+  hec_token?: string;
   url?: string;
   bearer_token?: string;
   secret_header?: string;

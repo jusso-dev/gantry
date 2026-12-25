@@ -28,6 +28,10 @@ pub enum CoreError {
     #[error("service error: {0}")]
     Service(String),
 
+    /// There is no room for more work now. The same request can be sent again later.
+    #[error("{0}")]
+    Busy(String),
+
     #[error("workflow error: {0}")]
     Workflow(String),
 
