@@ -1055,8 +1055,10 @@ pub(crate) fn protect_bytes_with_budget(
         )
     };
     let (mut report, mut out) = clean(bytes, file_type);
-    // Cleaning shows the text that Word hides, and then it is too late to tell which it was.
-    if out.is_some() && report.engine == "ooxml-cdr" {
+    // Cleaning shows the text that Word hides, and what the style sheet of a page does, and then it is too
+    // late to tell which it was.
+    let engines = ["ooxml-cdr", "odf-cdr", "epub-cdr", "html-svg-cdr"];
+    if out.is_some() && engines.contains(&report.engine.as_str()) {
         match without_orders(bytes, &report.engine, file_type, filename, policy) {
             Ok(None) => {}
             Ok(Some((bytes, item))) => {

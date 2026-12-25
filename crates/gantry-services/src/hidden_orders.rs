@@ -15,9 +15,12 @@ use zip::{CompressionMethod, ZipWriter};
 use crate::ai_instructions::{are_orders, find};
 use crate::cdr::{collect_mime_leaves, replace_mime_leaves};
 use crate::hidden_text::{
-    as_text, has_text, html_hidden_text, office_text, rtf_pieces, Piece, Search, MAX_UNPACKED,
+    as_text, has_text, html_hidden_text, office_text, rtf_pieces, zip_styles, Piece, Search,
+    MAX_UNPACKED,
 };
 use crate::pdf_text::without_hidden_text;
+use crate::sheet_text::{read_workbook, string_pieces, Workbook};
+use crate::text_looks::Styles;
 use crate::visible_text::{
     character_reference, displayed_text, is_invisible, message_in_invisible_characters,
 };
@@ -177,6 +180,8 @@ fn without_message(source: String, shown: &str) -> String {
 
 fn rewritten_zip(bytes: &[u8], extent: Extent) -> Option<Vec<u8>> {
     let mut archive = open_zip_validated(bytes).ok()?;
+    let styles = zip_styles(&mut archive);
+    let workbook = read_workbook(&mut archive, MAX_UNPACKED as u64);
     let mut out = ZipWriter::new(Cursor::new(Vec::new()));
     let mut left = MAX_UNPACKED as u64;
     for index in 0..archive.len() {
@@ -189,7 +194,7 @@ fn rewritten_zip(bytes: &[u8], extent: Extent) -> Option<Vec<u8>> {
             limited.read_to_end(&mut content).ok()?;
         }
         drop(entry);
-        if let Some(new) = rewritten_part(&name, &content, extent)? {
+        if let Some(new) = rewritten_part(&name, &content, &styles, workbook.as_ref(), extent)? {
             let options =
                 SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             out.start_file(name, options).ok()?;
@@ -202,7 +207,13 @@ fn rewritten_zip(bytes: &[u8], extent: Extent) -> Option<Vec<u8>> {
 }
 
 /// The new text of a part of a ZIP file, if it changes. Fails if it cannot be read or changed.
-fn rewritten_part(name: &str, content: &[u8], extent: Extent) -> Option<Option<String>> {
+fn rewritten_part(
+    name: &str,
+    content: &[u8],
+    styles: &Styles,
+    workbook: Option<&Workbook>,
+    extent: Extent,
+) -> Option<Option<String>> {
     if content.is_empty() {
         return Some(None);
     }
@@ -212,8 +223,12 @@ fn rewritten_part(name: &str, content: &[u8], extent: Extent) -> Option<Option<S
         return Some(Some(new).filter(|new| *new != page));
     }
     let xml = decode_xml_part(content).ok()?;
-    let text = office_text(&xml);
-    let new = without_message(without(&xml, &unwanted(&text.pieces, extent)), &text.all);
+    let text = office_text(&xml, styles);
+    let pieces = match workbook.filter(|_| name == "xl/sharedStrings.xml") {
+        Some(workbook) => string_pieces(&xml, &workbook.seen),
+        None => text.pieces,
+    };
+    let new = without_message(without(&xml, &unwanted(&pieces, extent)), &text.all);
     if new == xml {
         return Some(None);
     }

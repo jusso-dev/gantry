@@ -12,6 +12,8 @@ use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 use unicode_security::confusable_detection::skeleton;
 
+use crate::text_looks::Look;
+
 /// Elements that start a new line. The rest run on, so text either side of them forms one word.
 const LINE_ELEMENTS: &[&str] = &[
     "address",
@@ -391,16 +393,38 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
     #[derive(Clone, Copy)]
     struct Group {
         is_data: bool,
-        is_hidden: bool,
+        look: Look,
+        /// What the paragraph is painted on.
+        paragraph: Option<f32>,
+        is_in_table: bool,
         is_separate: bool,
         /// How many characters after `\u` repeat it for programs that do not know Unicode.
         repeats: usize,
     }
     let mut group = Group {
         is_data: false,
-        is_hidden: false,
+        look: Look::default(),
+        paragraph: None,
+        is_in_table: false,
         is_separate: false,
         repeats: 1,
+    };
+    let colours = rtf_colours(source);
+    let colour = |number: Option<i32>| {
+        let colour = usize::try_from(number.unwrap_or(0)).ok();
+        colour.and_then(|n| colours.get(n)).copied().flatten()
+    };
+    // What the cells of the row are painted on, and which cell this is.
+    let mut row: Vec<Option<f32>> = Vec::new();
+    let (mut next_cell, mut cell) = (None, 0);
+    let is_hidden = |group: &Group, row: &[Option<f32>], cell: usize| {
+        let cell = row
+            .get(cell)
+            .copied()
+            .flatten()
+            .filter(|_| group.is_in_table);
+        let ground = group.look.ground.or(group.paragraph).or(cell);
+        group.look.on(ground).is_unseen()
     };
     let mut outer = Vec::new();
     let mut to_skip = 0;
@@ -436,6 +460,11 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
                         "par" | "line" | "sect" | "page" | "column" | "row" | "cell"
                         | "nestcell" | "nestrow" => {
                             is_break = true;
+                            match word {
+                                "cell" => cell += 1,
+                                "row" => cell = 0,
+                                _ => {}
+                            }
                             '\n'
                         }
                         "tab" | "emspace" | "enspace" | "qmspace" => ' ',
@@ -447,7 +476,7 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
                             let code = number.unwrap_or(0).rem_euclid(0x10000) as u32;
                             if !group.is_data {
                                 let c = char::from_u32(code).unwrap_or('\0');
-                                visit(start..i, c, group.is_hidden);
+                                visit(start..i, c, is_hidden(&group, &row, cell));
                             }
                             continue;
                         }
@@ -455,12 +484,25 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
                             group.repeats = number.unwrap_or(1).clamp(0, 16) as usize;
                             continue;
                         }
-                        "v" => {
-                            group.is_hidden = number != Some(0);
-                            continue;
-                        }
-                        "plain" => {
-                            group.is_hidden = false;
+                        "v" | "plain" | "cf" | "fs" | "highlight" | "cb" | "chcbpat" | "cbpat"
+                        | "pard" | "intbl" | "trowd" | "clcbpat" | "cellx" => {
+                            let look = &mut group.look;
+                            match word {
+                                "v" => look.is_marked_hidden = Some(number != Some(0)),
+                                "plain" => *look = Look::default(),
+                                "cf" => look.lightness = colour(number),
+                                "fs" => look.points = number.map(|half| half as f32 / 2.0),
+                                "cbpat" => group.paragraph = colour(number),
+                                "pard" => (group.paragraph, group.is_in_table) = (None, false),
+                                "intbl" => group.is_in_table = true,
+                                "trowd" => {
+                                    row.clear();
+                                    cell = 0;
+                                }
+                                "clcbpat" => next_cell = colour(number),
+                                "cellx" => row.push(next_cell.take()),
+                                _ => look.ground = colour(number),
+                            }
                             continue;
                         }
                         "bin" => {
@@ -505,9 +547,29 @@ pub(crate) fn rtf_letters(source: &str, mut visit: impl FnMut(Range<usize>, char
         if !group.is_data {
             let shown = if is_repeated { '\0' } else { shown };
             let start = if is_break { i } else { start };
-            visit(start..i, shown, group.is_hidden);
+            visit(start..i, shown, is_hidden(&group, &row, cell));
         }
     }
+}
+
+/// How light the colours of an RTF document are, by their numbers. The first is what the reader uses
+/// by itself.
+fn rtf_colours(source: &str) -> Vec<Option<f32>> {
+    let table = source.find("\\colortbl").map(|at| &source[at + 9..]);
+    let table = table.and_then(|table| table.split('}').next());
+    let entries = table.unwrap_or_default().split(';').take(1024);
+    let part = |entry: &str, name: &str| {
+        let digits = entry.split(name).nth(1)?;
+        let end = digits.find(|c: char| !c.is_ascii_digit());
+        digits[..end.unwrap_or(digits.len())].parse::<f32>().ok()
+    };
+    entries
+        .map(|entry| {
+            let red = part(entry, "\\red")?;
+            let (green, blue) = (part(entry, "\\green")?, part(entry, "\\blue")?);
+            Some((red * 0.299 + green * 0.587 + blue * 0.114) / 255.0)
+        })
+        .collect()
 }
 
 /// Read a control word such as `fs24 ` at `start`. Returns its name, its number, and where it ends,

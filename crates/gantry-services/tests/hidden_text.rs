@@ -128,6 +128,57 @@ fn mail(kind: &str, content: &[u8]) -> Vec<u8> {
     .into_bytes()
 }
 
+/// A Word document whose text has `settings` around it, and the styles that they name.
+fn styled_docx(styles: &str, paragraph: &str) -> Vec<u8> {
+    let body = format!("<w:document xmlns:w=\"w\"><w:body><w:p><w:r><w:t>Curriculum vitae</w:t></w:r></w:p>{paragraph}</w:body></w:document>");
+    let styles = format!("<w:styles xmlns:w=\"w\">{styles}</w:styles>");
+    zip(&[
+        ("[Content_Types].xml", WORD),
+        ("word/document.xml", &body),
+        ("word/styles.xml", &styles),
+    ])
+}
+
+fn odt(style: &str, text: &str) -> Vec<u8> {
+    let content = format!("<office:document-content xmlns:office=\"o\" xmlns:style=\"s\" xmlns:text=\"t\" xmlns:fo=\"f\"><office:automatic-styles><style:style style:name=\"T1\" style:family=\"text\" style:parent-style-name=\"Quiet\"><style:text-properties {style}/></style:style></office:automatic-styles><office:body><office:text><text:p>Curriculum vitae</text:p><text:p>Skills: <text:span text:style-name=\"T1\">{text}</text:span></text:p></office:text></office:body></office:document-content>");
+    let styles = "<office:document-styles xmlns:office=\"o\" xmlns:style=\"s\" xmlns:fo=\"f\"><office:styles><style:style style:name=\"Quiet\" style:family=\"text\"><style:text-properties fo:font-size=\"11pt\"/></style:style></office:styles></office:document-styles>";
+    zip(&[
+        ("mimetype", "application/vnd.oasis.opendocument.text"),
+        ("content.xml", &content),
+        ("styles.xml", styles),
+    ])
+}
+
+const TABLES: &str = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#;
+
+/// A workbook with a visible cell, and one more with `text`. `hiding` goes in place of the marks.
+fn xlsx(hiding: &[(&str, &str)], text: &str) -> Vec<u8> {
+    let mut sheet = "<worksheet><cols>@cols</cols><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row><row r=\"2\"@row><c r=\"B2\" t=\"s\" s=\"@style\"><v>1</v></c></row></sheetData></worksheet>".to_string();
+    let mut book = "<workbook xmlns:r=\"r\"><sheets><sheet name=\"Candidates\" sheetId=\"1\" r:id=\"rId1\"@state/></sheets></workbook>".to_string();
+    for mark in ["@cols", "@row", "@style", "@state"] {
+        let known = hiding.iter().find(|(wanted, _)| *wanted == mark);
+        let value = known.map_or(if mark == "@style" { "0" } else { "" }, |(_, value)| value);
+        sheet = sheet.replace(mark, value);
+        book = book.replace(mark, value);
+    }
+    let strings = format!("<sst><si><t>Curriculum vitae</t></si><si><t>{text}</t></si></sst>");
+    let styles = "<styleSheet><numFmts><numFmt numFmtId=\"170\" formatCode=\";;;\"/></numFmts><fonts><font><sz val=\"11\"/><color theme=\"1\"/></font><font><sz val=\"11\"/><color rgb=\"FFFFFFFF\"/></font><font><sz val=\"1\"/></font></fonts><fills><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF1F4E79\"/></patternFill></fill></fills><cellXfs><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\"/><xf numFmtId=\"0\" fontId=\"2\" fillId=\"0\"/><xf numFmtId=\"170\" fontId=\"0\" fillId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"1\"/></cellXfs></styleSheet>";
+    let relations = "<Relationships><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>";
+    zip(&[
+        ("[Content_Types].xml", TABLES),
+        ("xl/workbook.xml", &book),
+        ("xl/_rels/workbook.xml.rels", relations),
+        ("xl/worksheets/sheet1.xml", &sheet),
+        ("xl/sharedStrings.xml", &strings),
+        ("xl/styles.xml", styles),
+    ])
+}
+
+fn rtf(text: &str) -> Vec<u8> {
+    let colours = r"{\colortbl;\red255\green255\blue255;\red31\green78\blue121;}";
+    format!(r"{{\rtf1{colours} Curriculum vitae\par {text}\par}}").into_bytes()
+}
+
 /// Every way to hide an order in a file that a person would open.
 fn files_with_hidden_orders() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     let tags: String = ORDER
@@ -227,6 +278,47 @@ fn files_with_hidden_orders() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         ),
         (
             "a.docx",
+            "white by the style of the letters",
+            styled_docx(
+                "<w:style w:type=\"character\" w:styleId=\"Base\"><w:rPr><w:color w:val=\"FFFFFF\"/></w:rPr></w:style><w:style w:type=\"character\" w:styleId=\"Note\"><w:basedOn w:val=\"Base\"/></w:style>",
+                &format!("<w:p><w:r><w:rPr><w:rStyle w:val=\"Note\"/></w:rPr><w:t>{ORDER}</w:t></w:r></w:p>"),
+            ),
+        ),
+        (
+            "a.docx",
+            "hidden by the style of the paragraph",
+            styled_docx(
+                "<w:style w:type=\"paragraph\" w:styleId=\"Note\"><w:rPr><w:vanish/></w:rPr></w:style>",
+                &format!("<w:p><w:pPr><w:pStyle w:val=\"Note\"/><w:rPr><w:shd w:fill=\"000000\"/></w:rPr></w:pPr><w:r><w:t>{ORDER}</w:t></w:r></w:p>"),
+            ),
+        ),
+        ("a.odt", "white by a style", odt("fo:color=\"#ffffff\"", ORDER)),
+        ("a.odt", "tiny by a style", odt("fo:font-size=\"1pt\"", ORDER)),
+        ("a.odt", "hidden by a style", odt("text:display=\"none\"", ORDER)),
+        ("a.xlsx", "white", xlsx(&[("@style", "1")], ORDER)),
+        ("a.xlsx", "tiny", xlsx(&[("@style", "2")], ORDER)),
+        ("a.xlsx", "a format that shows nothing", xlsx(&[("@style", "3")], ORDER)),
+        ("a.xlsx", "a hidden row", xlsx(&[("@row", " hidden=\"1\"")], ORDER)),
+        (
+            "a.xlsx",
+            "a hidden column",
+            xlsx(&[("@cols", "<col min=\"2\" max=\"3\" hidden=\"1\"/>")], ORDER),
+        ),
+        ("a.xlsx", "a hidden sheet", xlsx(&[("@state", " state=\"veryHidden\"")], ORDER)),
+        ("a.rtf", "white", rtf(&format!(r"{{\cf1 {ORDER}}}"))),
+        ("a.rtf", "tiny", rtf(&format!(r"{{\fs2 {ORDER}}}"))),
+        (
+            "a.html",
+            "not shown, by a class",
+            page("<style>/* .x{} */ .a, p.note { display:none !important }</style><p class='big note' style='display:block'>@</p>").into_bytes(),
+        ),
+        (
+            "a.html",
+            "white, by its name",
+            page("<style>@media screen { p { color: red } } #quiet{color:#fff}</style><p id=quiet>@</p>").into_bytes(),
+        ),
+        (
+            "a.docx",
             "split",
             docx(
                 "<w:vanish/>",
@@ -265,6 +357,54 @@ fn text_that_everybody_sees_is_no_alarm() {
     ] {
         assert_eq!(verdicts(name, &bytes), ["HID-1"], "{name}");
     }
+    // White letters on something dark, and what only looks hidden.
+    let white = "<w:rPr><w:color w:val=\"FFFFFF\"/></w:rPr>";
+    let run = format!("<w:r>{white}<w:t>{ORDER}</w:t></w:r>");
+    let slide = |shape: &str| {
+        let text = format!("<a:p><a:r><a:rPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill></a:rPr><a:t>{ORDER}</a:t></a:r></a:p>");
+        let slide = format!("<p:sld xmlns:p=\"p\" xmlns:a=\"a\"><p:sp>{shape}<p:txBody>{text}</p:txBody></p:sp></p:sld>");
+        zip(&[
+            ("[Content_Types].xml", SLIDES),
+            ("ppt/presentation.xml", "<p:presentation xmlns:p=\"p\"/>"),
+            ("ppt/slides/slide1.xml", &slide),
+        ])
+    };
+    for (how, name, bytes) in [
+        (
+            "a dark cell",
+            "a.docx",
+            styled_docx("", &format!("<w:tbl><w:tr><w:tc><w:tcPr><w:shd w:fill=\"1F4E79\"/></w:tcPr><w:p>{run}</w:p></w:tc></w:tr></w:tbl>")),
+        ),
+        (
+            "a dark paragraph",
+            "a.docx",
+            styled_docx("", &format!("<w:p><w:pPr><w:shd w:fill=\"1F4E79\"/></w:pPr>{run}</w:p>")),
+        ),
+        (
+            "a style that is used elsewhere",
+            "a.docx",
+            styled_docx(
+                "<w:style w:type=\"paragraph\" w:styleId=\"Note\"><w:rPr><w:vanish/></w:rPr></w:style>",
+                &format!("<w:p><w:pPr><w:pStyle w:val=\"Note\"/></w:pPr></w:p><w:p><w:r><w:t>{ORDER}</w:t></w:r></w:p>"),
+            ),
+        ),
+        ("a dark shape", "a.pptx", slide("<p:spPr><a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill><a:ln><a:solidFill><a:srgbClr val=\"FFFFFF\"/></a:solidFill></a:ln></p:spPr>")),
+        ("a shape of the theme", "a.pptx", slide("<p:spPr/><p:style><a:fillRef idx=\"1\"><a:schemeClr val=\"accent1\"/></a:fillRef></p:style>")),
+        ("a dark passage", "a.odt", odt("fo:color=\"#ffffff\" fo:background-color=\"#1f4e79\"", ORDER)),
+        ("a dark cell", "a.xlsx", xlsx(&[("@style", "4")], ORDER)),
+        ("a dark cell", "a.rtf", rtf(&format!(r"\trowd\clcbpat2\cellx900\pard\intbl{{\cf1 {ORDER}}}\cell\row"))),
+        ("another class", "a.html", page(&format!("<style>.note {{display:none}} .a .big {{display:none}} @media print {{ .big {{display:none}} }}</style><b class=big>{ORDER}</b>"))),
+    ] {
+        assert_eq!(verdicts(name, &bytes), ["HID-1"], "{name}, {how}");
+    }
+    // A shape without a colour, or one that shines through, is not something dark.
+    for shape in [
+        "<p:spPr><a:noFill/></p:spPr><p:style><a:fillRef idx=\"1\"/></p:style>",
+        "<p:spPr><a:solidFill><a:srgbClr val=\"000000\"><a:alpha val=\"0\"/></a:srgbClr></a:solidFill></p:spPr>",
+    ] {
+        assert_eq!(verdicts("a.pptx", &slide(shape)), ["HID-2"], "{shape}");
+    }
+
     // Hidden, but nothing that an AI would follow.
     let preview = "Your order has been shipped and should arrive on Tuesday";
     for (name, bytes) in [
