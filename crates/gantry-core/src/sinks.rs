@@ -15,7 +15,7 @@ use gantry_models::{
     Submission, TransferQuarantineItem, Verdict,
 };
 use gantry_services::external_intel::{is_restricted_for_egress, is_tlp_red};
-use gantry_services::net_guard::{is_metadata_host, is_special_purpose};
+use gantry_services::net_guard::{http_client, is_metadata_host, is_special_purpose};
 use gantry_store::{AuditLogEntry, Datastore, EventHub, SiemSinkRow};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -3660,7 +3660,7 @@ async fn build_pinned_sink_http_client(
         .port_or_known_default()
         .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
 
-    let mut builder = reqwest::Client::builder()
+    let mut builder = http_client()
         .timeout(Duration::from_secs(DEFAULT_SINK_HTTP_TIMEOUT_SECS))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

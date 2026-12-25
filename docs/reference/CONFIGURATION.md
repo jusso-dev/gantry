@@ -23,7 +23,7 @@ All paths in "Source" notes are relative to the repository root.
 11. [Transfer callbacks and notifications](#11-transfer-callbacks-and-notifications)
 12. [Local and on-premises antivirus engines](#12-local-and-on-premises-antivirus-engines)
 13. [Cloud and external intelligence services](#13-cloud-and-external-intelligence-services)
-14. [SBOM, vulnerability and CDR extras](#14-sbom-vulnerability-and-cdr-extras)
+14. [SBOM and vulnerability extras](#14-sbom-and-vulnerability-extras)
 15. [SIEM and telemetry output sinks](#15-siem-and-telemetry-output-sinks)
 16. [Secrets referenced by name (`*_env` fields)](#16-secrets-referenced-by-name-_env-fields)
 17. [Standard and third-party environment variables](#17-standard-and-third-party-environment-variables)
@@ -86,6 +86,7 @@ Source: `crates/gantry-server/src/config.rs`, `crates/gantry-server/src/main.rs`
 | `--alert-threshold` | `GANTRY_ALERT_THRESHOLD` | Signed 32-bit integer | `500` | Minimum submission `max_score` that automatically creates an alert. |
 | `--log-level` | `GANTRY_LOG_LEVEL` | `tracing` filter directive | `info` | Log filter used only when `RUST_LOG` is unset or invalid. |
 | `--log-format` | `GANTRY_LOG_FORMAT` | `pretty` or `json` | `pretty` | Log output format. |
+| `--extra-ca-file` | `GANTRY_EXTRA_CA_FILE` | Path to PEM | Unset (public authorities only) | PEM file with certificate authorities to trust as well as the public ones, wherever Gantry connects to with TLS. |
 | `--classification-preset` | `GANTRY_CLASSIFICATION_PRESET` | `tlp`, `tlp2`, `default`, `au_pspf_ism`, `au-pspf-ism`, `pspf`, `ism`, `au` (case-insensitive) | `tlp` | Classification marking scheme. |
 
 ### `--bind` / `GANTRY_BIND`
@@ -148,6 +149,14 @@ See §3 for the full first-boot rules. Summary:
 
 - `pretty` or `json` (JSON lines). Any other value stops start-up.
 - Example: `GANTRY_LOG_FORMAT=json`
+
+### `--extra-ca-file` / `GANTRY_EXTRA_CA_FILE`
+
+- **Set this if servers in your organisation have certificates from your own authority.** Without it, Gantry connects only to servers with a certificate from a public authority.
+- It counts for SIEM sinks, single sign-on, threat intelligence platforms, MetaDefender Core, CAPE, S3 and other storage connectors, webhooks, and the mail servers of the gateway and of notifications (unless they have their own `..._CA` setting). TLS syslog has its own setting, `ca_cert_pem`.
+- The file can have several certificates. Gantry does not start if one of them cannot be used.
+- Certificates still have to be valid for the name of the server. There is no setting that turns the check off.
+- Example: `GANTRY_EXTRA_CA_FILE=/etc/gantry/tls/agency-ca.pem`
 
 ### `--classification-preset` / `GANTRY_CLASSIFICATION_PRESET`
 
@@ -605,7 +614,7 @@ Source: `crates/gantry-core/src/directional.rs` (`validate_callback_url`, `deliv
 
 - Read each time a callback URL is validated. Entries are trimmed, lower-cased and stripped of a trailing dot; the URL host must match one exactly (no wildcards).
 - **If unset or empty, every callback fails**: `transfer callbacks require GANTRY_CALLBACK_ALLOWED_HOSTS to be configured by an administrator`.
-- Other checks always apply: the URL must be `https://`, must not contain credentials or a trailing-dot host, and must not be `localhost`, `*.localhost`, `*.local`, `*.internal` or a cloud metadata name. Every resolved IP must be globally routable. Delivery pins the resolved addresses, ignores proxy environment variables, and does not follow redirects.
+- Other checks always apply: the URL must be `https://`, must not contain credentials or a trailing-dot host, and must not lead to this machine or to a cloud metadata service. Hosts on private networks are fine, because an administrator has to list each one. Delivery pins the resolved addresses, ignores proxy environment variables, and does not follow redirects.
 - Example: `GANTRY_CALLBACK_ALLOWED_HOSTS=soar.agency.gov.au,workflow.agency.gov.au`
 
 ### `GANTRY_NOTIFY_WEBHOOK_URL`
@@ -751,13 +760,17 @@ Same precedence rules as MetaDefender Cloud (`api_key`, `base_url` service param
 
 - Precedence: environment variable, then service parameter (`url`, `token`). The `url` parameter is used only when no token is configured in the environment.
 - `submit_on_miss` is a service parameter only (default `false`).
+- **Your own CAPE server can be on a private network.** Then it also gets files with restricted markings, because they do not leave the organisation. A CAPE server on a public address does not.
+- A file that CAPE is still running is shown as such. Submit it again later to see the report.
 - Example: `GANTRY_CAPE_URL=http://127.0.0.1:8000`, `GANTRY_CAPE_TOKEN=...`
 
-URL rules for all three: `http` or `https` only; cloud metadata, link-local, private, ULA, CGNAT and other non-global IP literals are refused, except loopback IP literals.
+URL rules: `http` or `https` only. Cloud metadata and link-local addresses are always refused. MetaDefender Cloud and VirusTotal have to be on public or loopback addresses.
+
+If one of these services cannot be asked, does not accept the key, or has reached its limit, the submission shows an error for it. "Nothing found" means that it was asked and does not know the file.
 
 ---
 
-## 14. SBOM, vulnerability and CDR extras
+## 14. SBOM and vulnerability extras
 
 Source: `crates/gantry-services/src/sbom_vuln.rs`, `crates/gantry-services/src/cdr/mod.rs`, `crates/gantry-server/src/cdr_sandbox.rs`.
 
@@ -765,7 +778,6 @@ Source: `crates/gantry-services/src/sbom_vuln.rs`, `crates/gantry-services/src/c
 | :--- | :--- | :--- | :--- |
 | `GANTRY_OSV_BUNDLE_PATH` | Path to an OSV JSON file (object or array) | Unset | Offline vulnerability advisories. |
 | `GANTRY_OSV_ONLINE` | `true` (case-insensitive) only | Unset (`false`) | Allow online lookups at `https://api.osv.dev` (`/v1/querybatch` and `/v1/vulns/<id>`). |
-| `GANTRY_DANGERZONE_CMD` | Path or command name | Unset | Dangerzone pixel-CDR hook. See note: no effect in the running server. |
 
 ### `GANTRY_OSV_BUNDLE_PATH`
 
@@ -780,11 +792,6 @@ Source: `crates/gantry-services/src/sbom_vuln.rs`, `crates/gantry-services/src/c
 - Only the exact value `true` (any case) enables it. `1` or `yes` do not.
 - Up to 100 components per lookup, and up to 200 advisories. Everything but Windows programs is asked about. Skipped for restricted classifications. Runs in the server process, outside the sandbox.
 - Do not set in air-gapped deployments.
-
-### `GANTRY_DANGERZONE_CMD`
-
-- The hook is called only from `disarm_bytes` in `crates/gantry-services/src/cdr/mod.rs`. In this source tree, `disarm_bytes` is called only from tests. The `CdrSanitizer` service, `/api/v4/file/disarm` routes, ICAP, SMTP and MCP paths all use `protect_bytes` / `protect_bytes_with_isolation`, which do not call the hook. **Setting this variable has no effect on the running server.** `README.md`, `docs/ADMIN_GUIDE.md`, `docs/api-contract.md` and `docs/ARCHITECTURE.md` describe it as active.
-- If it were called: the command is resolved as a path or via `PATH`, applies to PDF and OOXML inputs, and produces `<name>.safe.pdf`.
 
 ---
 
@@ -899,7 +906,7 @@ Examples: `GANTRY_OIDC_CLIENT_SECRET=...`, `GANTRY_MFT_S3_SECRET=...`, `GANTRY_M
 | :--- | :--- | :--- |
 | `RUST_LOG` | Server log set-up; passed to sandbox workers | Overrides `GANTRY_LOG_LEVEL` when valid (see §2). |
 | `HOSTNAME` | SIEM sinks | Fallback for `GANTRY_SINK_HOSTNAME`. |
-| `PATH` | `GANTRY_DANGERZONE_CMD` resolution; passed to sandbox workers | Normal search path. |
+| `PATH` | Tools for connectors (`sftp`, `smbclient`) and Defender; passed to sandbox workers | Normal search path. |
 | `TMPDIR`, `TEMP`, `TMP` | Standard library temporary directory; passed to CDR workers | Location of temporary files (for example SMB connector credential files and CDR work directories). |
 
 Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`): callback delivery, SIEM sinks and external intelligence clients explicitly disable proxies. Gantry has no proxy configuration for these paths. Behaviour for other outbound HTTP clients is not specified in code.
@@ -1193,6 +1200,7 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `--cors-origins` / `GANTRY_CORS_ORIGINS` | 5 |
 | `--data-dir` / `GANTRY_DATA_DIR` | 2, 18 |
 | `--encrypt-at-rest` / `GANTRY_ENCRYPT_AT_REST` | 6 |
+| `--extra-ca-file` / `GANTRY_EXTRA_CA_FILE` | 2 |
 | `--healthcheck` | 8 |
 | `--help`, `--version` | 8 |
 | `--icap-bind` / `GANTRY_ICAP_BIND` | 9 |
@@ -1228,7 +1236,6 @@ Counts: 35 server flags (30 with environment variables; 4 hidden internal flags)
 | `GANTRY_CALLBACK_ALLOWED_HOSTS` | 11 |
 | `GANTRY_CAPE_URL`, `GANTRY_CAPE_TOKEN` | 13 |
 | `GANTRY_CLAMD_ADDR`, `CLAMD_ADDR`, `GANTRY_CLAMAV_FAIL_CLOSED` | 12 |
-| `GANTRY_DANGERZONE_CMD` | 14 |
 | `GANTRY_ELASTIC_URL`, `GANTRY_ELASTIC_NDJSON_PATH`, `GANTRY_ELASTIC_INDEX`, `GANTRY_ELASTIC_API_KEY` | 15 |
 | `GANTRY_ICAP_AV_ENDPOINTS`, `GANTRY_ICAP_AV_FAIL_CLOSED`, `GANTRY_ICAP_AV_MIN_CONSENSUS` | 12 |
 | `GANTRY_MASTER_KEY`, `GANTRY_MASTER_KEY_FILE`, `GANTRY_ACCEPT_NEW_MASTER_KEY` | 6 |

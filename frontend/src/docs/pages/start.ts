@@ -306,7 +306,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'CDR (sanitisation)',
                 'Fail-closed pure-Rust rebuilders for PDF, Office (OOXML, legacy OLE2, Visio), OpenDocument, RTF, email, CSV, HTML, SVG, images and archives, run in sandboxed worker processes',
-                'None needed. (`GANTRY_DANGERZONE_CMD` exists as a setting but currently has no effect.)',
+                'None needed.',
               ],
               actionLabel: 'Clean file',
               actionTo: '/clean',

@@ -7,10 +7,10 @@
 //! availability enforcement (`fail_closed`).
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail};
+use anyhow::anyhow;
 use async_trait::async_trait;
 use gantry_models::{ServiceParamType, ServiceSpec, ServiceStage};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::external_intel::is_tlp_red;
-use crate::net_guard::{is_metadata_host, is_special_purpose};
+use crate::net_guard::{client_for, is_own_network};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
@@ -27,8 +27,6 @@ use crate::sdk::{
 const SERVICE_NAME: &str = "MetaDefenderCore";
 const SERVICE_VERSION: &str = "0.1.0";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_POLL_ATTEMPTS: usize = 30;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_ENGINE_ROWS: usize = 128;
@@ -95,82 +93,10 @@ fn env_bool(key: &str) -> Option<bool> {
     })
 }
 
-fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => v6.is_loopback(),
-    }
-}
-
-async fn build_validated_client(base_url: &str) -> anyhow::Result<(reqwest::Client, bool)> {
-    let parsed = reqwest::Url::parse(base_url)
-        .map_err(|e| anyhow!("invalid MetaDefender Core URL '{base_url}': {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        bail!(
-            "MetaDefender Core URL scheme '{}' is not allowed",
-            parsed.scheme()
-        );
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow!("MetaDefender Core URL missing host"))?;
-    let host_clean = host
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if is_metadata_host(&host_clean) {
-        bail!("MetaDefender Core host '{host}' is blocked by SSRF policy");
-    }
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| anyhow!("MetaDefender Core URL missing port"))?;
-
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        DNS_LOOKUP_TIMEOUT,
-        tokio::net::lookup_host((host_clean.as_str(), port)),
-    )
-    .await
-    .map_err(|_| anyhow!("timed out resolving MetaDefender Core host '{host}'"))?
-    .map_err(|e| anyhow!("failed resolving MetaDefender Core host '{host}': {e}"))?
-    .collect();
-    if addrs.is_empty() {
-        bail!("MetaDefender Core host '{host}' resolved to no addresses");
-    }
-
-    let mut all_local_or_private = true;
-    for sa in &addrs {
-        if is_special_purpose(sa.ip()) {
-            bail!(
-                "MetaDefender Core IP '{}' is blocked by SSRF policy",
-                sa.ip()
-            );
-        }
-        if !is_private_or_loopback_ip(sa.ip()) {
-            all_local_or_private = false;
-        }
-    }
-
-    let mut builder = reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Gantry/0.1 MetaDefenderCore-Orchestrator");
-    builder = builder.resolve_to_addrs(host, &addrs);
-    let client = builder.build()?;
-    Ok((client, all_local_or_private))
-}
-
 async fn read_json_bounded(resp: reqwest::Response) -> anyhow::Result<Value> {
-    if let Some(cl) = resp.content_length() {
-        if cl > MAX_HTTP_RESPONSE_BYTES as u64 {
-            bail!("MetaDefender Core response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit");
-        }
-    }
-    let bytes = resp.bytes().await?;
-    if bytes.len() > MAX_HTTP_RESPONSE_BYTES {
-        bail!("MetaDefender Core response body exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit");
-    }
-    let val: Value = serde_json::from_slice(&bytes)?;
-    Ok(val)
+    crate::external_intel::read_json_bounded(resp)
+        .await
+        .ok_or_else(|| anyhow!("MetaDefender Core sent an answer that is too large or not JSON"))
 }
 
 /// Probe on-premises MetaDefender Core `/stat/engines` to report engine pool availability and
@@ -182,7 +108,7 @@ pub async fn check_metadefender_core_health(
     min_consensus: u32,
 ) -> MetaDefenderCoreHealthSnapshot {
     let trimmed = base_url.trim().trim_end_matches('/').to_string();
-    let (client, _) = match build_validated_client(&trimmed).await {
+    let (client, _) = match client_for(&trimmed, HTTP_TIMEOUT).await {
         Ok(res) => res,
         Err(err) => {
             return MetaDefenderCoreHealthSnapshot {
@@ -526,7 +452,7 @@ impl GantryService for MetaDefenderCoreService {
             u.host_str()
                 .map(|h| h.trim_matches(['[', ']']))
                 .and_then(|h| h.parse::<IpAddr>().ok())
-                .is_some_and(|ip| !is_private_or_loopback_ip(ip))
+                .is_some_and(|ip| !is_own_network(ip))
         });
         if is_public && is_tlp_red(classification) {
             return Some(ScanEngineAvailability::Withheld(
@@ -556,7 +482,7 @@ impl GantryService for MetaDefenderCoreService {
             }
         };
 
-        let (client, is_local_or_private) = match build_validated_client(&base_url).await {
+        let (client, is_local_or_private) = match client_for(&base_url, HTTP_TIMEOUT).await {
             Ok(res) => res,
             Err(err) => {
                 if err.to_string().contains("SSRF") {

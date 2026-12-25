@@ -206,8 +206,8 @@ async fn ssrf_redirects_disabled_response_capped_tlp_and_metadata_blocked() {
 
     let md = MetaDefenderService::with_config("secret-api-key", &redirect_url);
     let req_clear = make_service_request("a.bin", b"hello".to_vec(), DEFAULT_CLASSIFICATION);
-    let out_redir = md.execute(&req_clear).await.unwrap();
-    assert!(out_redir.sections.is_empty());
+    let refused = md.execute(&req_clear).await.unwrap_err();
+    assert!(refused.to_string().contains("HTTP 302"), "{refused}");
     assert_eq!(
         target_hits.load(Ordering::SeqCst),
         0,
@@ -229,8 +229,8 @@ async fn ssrf_redirects_disabled_response_capped_tlp_and_metadata_blocked() {
         }
     });
     let vt_big = VirusTotalService::with_config("vt-key", &big_url);
-    let out_big = vt_big.execute(&req_clear).await.unwrap();
-    assert!(out_big.sections.is_empty());
+    let refused = vt_big.execute(&req_clear).await.unwrap_err();
+    assert!(refused.to_string().contains("too large"), "{refused}");
 
     // 1d. Cloud metadata endpoints and non-HTTP schemes rejected by external services
     let md_meta = MetaDefenderService::with_config("k", "http://169.254.169.254");

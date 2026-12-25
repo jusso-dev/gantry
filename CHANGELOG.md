@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`GANTRY_EXTRA_CA_FILE`: trust your own certificate authority.** Gantry only trusted public ones, so a SIEM, sign-in server, MISP, or webhook with a certificate from the organisation's own authority could not be used.
 - **The master key can be changed.** `gantry --change-master-key <FILE>` encrypts all stored files and secrets again with another key, also those from before encryption was turned on. It can be interrupted and goes on where it stopped. Gantry has to be stopped for it, and a running one is noticed.
 - **The MCP server keeps to the current protocol** (2025-06-18, and 2024-11-05 for older clients). It agrees on a version with the client, does not answer notifications, and says which tools change something. Agents are offered only the tools that their key allows, and are told to treat text from files as data.
 - **The mail gateway can encrypt.** Senders can use STARTTLS when it has a certificate, or have to with `GANTRY_SMTP_REQUIRE_TLS`. With `GANTRY_SMTP_UPSTREAM_TLS`, mail is passed on only encrypted and only to a server with a trusted certificate. Notification emails have the same setting (`GANTRY_NOTIFY_SMTP_TLS`). The status page shows what is on.
@@ -101,6 +102,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **A CAPE sandbox on a private network can be used.** Only loopback and public addresses were allowed, although CAPE is something that people run themselves. On a private network, it also gets files with restricted markings.
+- **Webhooks for transfers can go to hosts on a private network** if an administrator lists them in `GANTRY_CALLBACK_ALLOWED_HOSTS`.
+- **VirusTotal, MetaDefender, and CAPE say when they could not be asked.** An expired key, a used-up limit, or an outage looked the same as "nothing found".
+- A report of CAPE is shown when it is ready. The note that the file had been sent was kept as its result, so later submissions never asked for the report.
 - **The health check of the container failed when Gantry used its own TLS certificate,** so an orchestrator would restart it again and again. `gantry --healthcheck` now asks through a socket in the data directory. That works with any address, certificate, or client certificates.
 - `--classification-preset` on the command line now applies everywhere. Results from external workers were checked against the TLP scheme unless the environment variable was set as well. All spellings of a scheme (`au`, `au_pspf_ism`) count as the same.
 - Switches take `1`, `yes`, and `on` as well as `true`, and can be turned off on the command line (`--cdr-sandbox=false`). An empty `GANTRY_*` variable counts as not set. A mistyped log format or log level stops Gantry instead of being ignored.
@@ -210,6 +215,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 The first published version. The upgrade notes are for people who built Gantry from source before this.
 
 ### Upgrade notes
+- **Set `GANTRY_SMTP_CLASSIFICATION` if you use the mail gateway,** for example to `PROTECTED`. Without it, mail that is marked higher than the lowest level is held, as before.
+- **Submissions show an error if VirusTotal, MetaDefender, or CAPE could not be asked.** Such failures were invisible before, so errors may appear that are not new. Check the key and the limit of the service.
+- `GANTRY_DANGERZONE_CMD` is gone. It never had an effect.
 - **People are signed out after 15 minutes without activity.** Set `GANTRY_SESSION_IDLE_MINUTES` to change this, or to `0` to turn it off. Scripts that use a session cookie are affected if they pause for longer; API keys are not.
 - **SAML providers and directory synchronization can no longer be turned on.** Neither ever worked. A SAML provider saved earlier is ignored.
 - **In the container, pictures and scanned pages are now read,** so more files will be held for markings and sensitive data, and scanned documents take longer to check: about a second or two a page. A file with more than 30 seconds of pictures is held (`GANTRY_OCR_SECONDS`). Leave `GANTRY_OCR_MODELS` empty to turn it off.

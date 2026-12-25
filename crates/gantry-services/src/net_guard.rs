@@ -4,7 +4,10 @@
 //! those is a cloud metadata service, which hands out credentials to anything that asks.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::OnceLock;
+use std::time::Duration;
 
+use anyhow::{bail, ensure, Context};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 /// Metadata services outside 169.254.0.0/16: Alibaba, AWS, Google, and Oracle.
@@ -123,6 +126,99 @@ pub fn is_non_global(ip: IpAddr) -> bool {
             IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
             IpAddr::V6(v6) => v6.is_loopback(),
         }
+}
+
+/// Whether `ip` is on this machine or on a private network, so that what is sent there does not
+/// leave the organisation.
+pub fn is_own_network(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_own_network(IpAddr::V4(v4)),
+            None => {
+                let is_unique_local = (v6.segments()[0] & 0xfe00) == 0xfc00;
+                v6.is_loopback() || (is_unique_local && !METADATA_V6.contains(&v6))
+            }
+        },
+    }
+}
+
+struct Authorities {
+    pem: Vec<u8>,
+    certificates: Vec<reqwest::Certificate>,
+}
+
+static EXTRA_AUTHORITIES: OnceLock<Authorities> = OnceLock::new();
+
+/// Trust the certificate authorities in `pem` as well as the public ones, wherever Gantry connects
+/// to with TLS. Call it before the first connection. Returns how many there are.
+pub fn trust_authorities(pem: Vec<u8>) -> anyhow::Result<usize> {
+    let certificates = reqwest::Certificate::from_pem_bundle(&pem)?;
+    ensure!(!certificates.is_empty(), "there is no certificate in it");
+    let mut trial = reqwest::Client::builder();
+    for certificate in &certificates {
+        trial = trial.add_root_certificate(certificate.clone());
+    }
+    trial.build().context("a certificate cannot be used")?;
+    let count = certificates.len();
+    let authorities = Authorities { pem, certificates };
+    ensure!(
+        EXTRA_AUTHORITIES.set(authorities).is_ok(),
+        "authorities were added before"
+    );
+    Ok(count)
+}
+
+/// The authorities that `trust_authorities` added, in PEM format.
+pub fn extra_authorities() -> Option<&'static [u8]> {
+    EXTRA_AUTHORITIES.get().map(|a| a.pem.as_slice())
+}
+
+/// Every HTTPS client starts here, so that all of them trust the same authorities.
+pub fn http_client() -> reqwest::ClientBuilder {
+    let extra = EXTRA_AUTHORITIES.get().map(|a| a.certificates.as_slice());
+    let builder = reqwest::Client::builder();
+    extra
+        .unwrap_or_default()
+        .iter()
+        .cloned()
+        .fold(builder, reqwest::ClientBuilder::add_root_certificate)
+}
+
+/// A client for a server that the operator set up, on their own network or elsewhere, and whether it
+/// is on their own. It connects only to the addresses that the name in `base_url` has now.
+pub async fn client_for(
+    base_url: &str,
+    timeout: Duration,
+) -> anyhow::Result<(reqwest::Client, bool)> {
+    let url = reqwest::Url::parse(base_url)
+        .with_context(|| format!("'{base_url}' is not an address of a server"))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "'{base_url}' does not start with http:// or https://"
+    );
+    let host = url.host_str().unwrap_or_default();
+    let name = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if name.is_empty() || is_metadata_host(name) {
+        bail!("Gantry does not connect to '{host}' (SSRF policy)");
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let lookup = tokio::net::lookup_host((name, port));
+    let found: Vec<SocketAddr> = tokio::time::timeout(Duration::from_secs(5), lookup)
+        .await
+        .with_context(|| format!("the name '{host}' could not be looked up in time"))?
+        .with_context(|| format!("the name '{host}' could not be looked up"))?
+        .collect();
+    ensure!(!found.is_empty(), "the name '{host}' has no address");
+    check_resolved(host, &found).map_err(|why| anyhow::anyhow!("{why} (SSRF policy)"))?;
+    let is_own = found.iter().all(|addr| is_own_network(addr.ip()));
+    let client = http_client()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve_to_addrs(host, &found)
+        .build()?;
+    Ok((client, is_own))
 }
 
 /// Looks names up as usual, and refuses any that lead to an address that is never a server
@@ -246,5 +342,48 @@ mod tests {
             .await
             .unwrap();
         assert!(local.next().unwrap().ip().is_loopback());
+    }
+
+    #[test]
+    fn private_addresses_are_the_own_network() {
+        for raw in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "::1",
+            "fd12:3456::1",
+            "::ffff:10.0.0.5",
+        ] {
+            assert!(is_own_network(ip(raw)), "{raw}");
+        }
+        for raw in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.64.0.1",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+            "fd00:ec2::254",
+        ] {
+            assert!(!is_own_network(ip(raw)), "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_connects_to_servers_and_to_nothing_else() {
+        let ask = |url: &'static str| client_for(url, Duration::from_secs(1));
+        assert!(ask("http://127.0.0.1:1").await.unwrap().1);
+        assert!(ask("https://10.0.0.5/api").await.unwrap().1);
+        assert!(!ask("https://1.1.1.1").await.unwrap().1);
+        for refused in [
+            "ftp://10.0.0.5",
+            "http://169.254.169.254/",
+            "http://metadata.google.internal./",
+            "http://[fd00:ec2::254]/",
+            "http://[::ffff:169.254.169.254]/",
+            "10.0.0.5",
+        ] {
+            assert!(ask(refused).await.is_err(), "{refused}");
+        }
     }
 }

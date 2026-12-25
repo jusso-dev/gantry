@@ -101,7 +101,7 @@ Detailed in [06-cdr-siem-ecosystem.md](research/06-cdr-siem-ecosystem.md), Gantr
 
 | Capability | Inspiration | Gantry Implementation | Runtime Requirement |
 |---|---|---|---|
-| **Content Disarm & Reconstruction (CDR)** | **DocBleach** + **Dangerzone** | `gantry-services::cdr` (`CdrSanitizer`, `protect_bytes`) + `/api/v4/file/disarm/{sha256}/` + MCP `disarm_file` | **None** (pure Rust). The Dangerzone pixel hook (`GANTRY_DANGERZONE_CMD`) exists in the code but is not reachable from the running server |
+| **Content Disarm & Reconstruction (CDR)** | **DocBleach** + **Dangerzone** | `gantry-services::cdr` (`CdrSanitizer`, `protect_bytes`) + `/api/v4/file/disarm/{sha256}/` + MCP `disarm_file` | **None** (pure Rust) |
 | **Fast-Path Bulk/Email/Network Ingress** | **Target Strelka** | `gantry-core::ingress` (`GantryEngine::scan_ingress`, `StrelkaScanEvent`, `PersistMode`) + `POST /api/v4/ingest/` | **None** |
 | **Local AV Daemon Client** | **ClamAV (`clamd`)** | `gantry-services::clamav` (`ClamAvService`, async TCP `zINSTREAM\0`) | Optional `clamd` (`GANTRY_CLAMD_ADDR`) |
 | **Multi-AV & Sandbox Connectors** | **MetaDefender Cloud**, **VirusTotal**, **CAPEv2** | `gantry-services::external_intel` (`MetaDefender`, `VirusTotal`, `CapeSandbox`) with strict `TLP:RED` guardrail | Optional API keys / CAPEv2 URL |
@@ -256,7 +256,6 @@ Inspired by **DocBleach** and **Dangerzone**, Gantry provides both pipeline-inte
 - **OOXML (`ooxml-cdr`):** Rebuilds ZIP containers from scratch with zip-slip and zip-bomb guardrails (max 2,048 entries, 128 MiB uncompressed, 100x ratio cap), stripping VBA (`vbaProject.bin`, `vbaData.xml`), Excel 4.0 XLM macro/dialog sheets, ActiveX controls, embedded OLE objects, external `customXml`/data connections, `TargetMode="External"` relationships, Word DDE fields, and dangerous Excel formulas, while downgrading macro-enabled `[Content_Types].xml` entries and extensions (`.docm`→`.docx`, `.xlsm`→`.xlsx`, `.pptm`→`.pptx`).
 - **PDF (`pdf-cdr`):** Strips leading polyglot bytes before `%PDF-`, normalizes `#XX` hex-escaped PDF names, removes active keys/actions (`/JS`, `/JavaScript`, `/OpenAction`, `/AA`, `/Launch`, `/XFA`, `/EmbeddedFiles`, `/RichMedia`, etc.) in non-stream segments, and runs a multi-round verification sweep asserting zero surviving active tokens.
 - **HTML & SVG (`html-svg-cdr`):** Multi-pass stripping (defeating nested-tag reconstruction bypasses) of `<script>`, `<iframe>`, `<object>`, `<embed>`, `<applet>`, `<foreignObject>`, XML DTD entity subsets (`<!DOCTYPE ... [ ... ]>`), inline `on*` DOM event handlers, and `javascript:`/`vbscript:` URIs.
-- **Dangerzone Pixel-CDR Hook (not active):** A `GANTRY_DANGERZONE_CMD` hook exists in `disarm_bytes()`, but no server, pipeline or API path calls that function (only tests do), so setting the variable has no effect in a running Gantry.
 
 ### 5.6 Strelka-Inspired Fast-Path Ingress (`gantry-core::ingress`)
 

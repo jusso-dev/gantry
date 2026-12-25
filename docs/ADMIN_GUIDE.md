@@ -491,7 +491,7 @@ For automated pipeline callers invoking `POST /api/v4/transfer/submit`:
 
 - **Idempotency (`Idempotency-Key`):** Send `-H "Idempotency-Key: <uuid>"` (up to 128 ASCII chars, 24h TTL). Retrying the identical request returns the cached result with `X-Idempotency-Replayed: true`; reusing the same key with a different payload returns `409 Conflict`.
 - **Signed Webhook Callbacks (`callback_url`):**
-  1. Set `GANTRY_CALLBACK_ALLOWED_HOSTS=soar.agency.gov.au,workflow.agency.gov.au` (required — callbacks **fail closed** if unset; only `https://` URLs resolving to globally routable DNS-pinned IPs are accepted).
+  1. Set `GANTRY_CALLBACK_ALLOWED_HOSTS=soar.agency.gov.au,workflow.agency.gov.au` (required — callbacks **fail closed** if unset; only `https://` URLs are accepted; the hosts can be on your own network).
   2. Set `--callback-secret` / `GANTRY_CALLBACK_SECRET=<32+ byte random secret>`.
   3. Gantry signs every callback with two headers:
      - `X-Gantry-Timestamp`: Unix epoch seconds
@@ -669,7 +669,7 @@ Report the spill through your agency's incident process before you start. It may
 | **CDR rejects large/complex documents with Item ID `9006` under `--cdr-sandbox`** | The isolated `gantry --cdr-worker` hit the Linux 512 MiB `RLIMIT_AS` memory cap or `timeout_secs + 5s` CPU cap and failed closed. | Raise `sys.timeout_secs` / `sys.max_input_bytes` / `sys.max_stream_bytes` in the CDR policy (`/manage/policies`), or inspect worker logs with `RUST_LOG=gantry_server::cdr_sandbox=debug`. |
 | **`500` errors or missing files after somebody submits malware** | Antivirus software on the host quarantines or blocks the samples that Gantry stores in its data folder. | Exclude the data folder (`--data-dir`) from real-time and scheduled scans on the host, or set `GANTRY_ENCRYPT_AT_REST=true`, so that files stored from then on are not recognised. |
 | **`429 API rate limit exceeded`** | A single client IP exceeded `GANTRY_API_RATE_LIMIT_RPM` (default `600` req/min). Behind a reverse proxy, every client shares one budget unless `GANTRY_TRUSTED_PROXIES` names the proxy. | Check `X-RateLimit-Remaining` and `Retry-After` headers; raise `--api-rate-limit-rpm` (or set `0` to disable and rate limit at the proxy) for high-volume ingest gateways. |
-| **Transfer webhook callbacks fail with `GANTRY_CALLBACK_ALLOWED_HOSTS` error** | Outbound callbacks fail closed unless target hostnames are explicitly whitelisted and resolve to globally routable HTTPS IPs. | Set `GANTRY_CALLBACK_ALLOWED_HOSTS=host1.example.org,host2.example.org` and `GANTRY_CALLBACK_SECRET=<secret>` in Gantry's environment. |
+| **Transfer webhook callbacks fail with `GANTRY_CALLBACK_ALLOWED_HOSTS` error** | Outbound callbacks fail closed unless the target host is listed and uses `https://`. If its certificate is from your own authority, set `GANTRY_EXTRA_CA_FILE` too. | Set `GANTRY_CALLBACK_ALLOWED_HOSTS=host1.example.org,host2.example.org` and `GANTRY_CALLBACK_SECRET=<secret>` in Gantry's environment. |
 | **Locked-out `admin` account (lost password or lost MFA device)** | `GANTRY_ADMIN_PASSWORD` only seeds a brand-new database; it does not overwrite an existing `admin` row. | 1. Make a backup (`--backup`) and stop Gantry.<br>2. Start Gantry briefly bound **only to `127.0.0.1:8080`** with `GANTRY_NO_AUTH=true` (never on `0.0.0.0`!).<br>3. Rotate the `admin` password via `POST /api/v4/user/admin` (and reset MFA via `DELETE /api/v4/user/admin/mfa` if locked out of TOTP).<br>4. Immediately restart Gantry with `GANTRY_NO_AUTH=false` and verify normal login. |
 
 ---

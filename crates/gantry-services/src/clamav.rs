@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::external_intel::is_tlp_red;
-use crate::net_guard::{is_metadata_host, is_special_purpose};
+use crate::net_guard::{is_metadata_host, is_never_a_server, is_own_network};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
@@ -54,18 +54,6 @@ fn extract_host_from_tcp_addr(addr: &str) -> &str {
     }
 }
 
-/// True for addresses on this host or a private network (RFC 1918, IPv6 unique local). A restricted
-/// file sent there stays inside the operator's network.
-fn is_private_network_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.is_loopback() || v4.is_private(),
-            None => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
-        },
-    }
-}
-
 fn validate_clamd_target_static(addr: &str) -> anyhow::Result<String> {
     let target = normalize_tcp_addr(addr);
     if target.is_empty() {
@@ -80,7 +68,7 @@ fn validate_clamd_target_static(addr: &str) -> anyhow::Result<String> {
         bail!("clamd target host '{host}' is blocked by SSRF policy");
     }
     if let Ok(ip) = host_clean.parse::<IpAddr>() {
-        if is_special_purpose(ip) {
+        if is_never_a_server(ip) {
             bail!("clamd target IP '{ip}' is blocked by SSRF policy");
         }
     }
@@ -99,7 +87,7 @@ async fn resolve_validated_clamd_addrs(addr: &str) -> anyhow::Result<Vec<SocketA
         bail!("clamd host '{target}' resolved to no addresses");
     }
     for sa in &addrs {
-        if is_special_purpose(sa.ip()) {
+        if is_never_a_server(sa.ip()) {
             bail!(
                 "clamd host '{target}' resolved to IP '{}' which is blocked by SSRF policy",
                 sa.ip()
@@ -501,7 +489,7 @@ impl GantryService for ClamAvService {
         // A host name is resolved when the scan runs, which reports the same problem then.
         let is_public = normalize_tcp_addr(&addr)
             .parse::<std::net::SocketAddr>()
-            .is_ok_and(|a| !is_private_network_ip(a.ip()));
+            .is_ok_and(|a| !is_own_network(a.ip()));
         if is_public && is_tlp_red(classification) {
             return Some(ScanEngineAvailability::Withheld(
                 "clamd outside the private network may not receive files at this classification"
@@ -529,7 +517,7 @@ impl GantryService for ClamAvService {
         let resolved = resolve_validated_clamd_addrs(&addr).await;
         let leaves_network = resolved
             .as_ref()
-            .is_ok_and(|addrs| !addrs.iter().all(|a| is_private_network_ip(a.ip())));
+            .is_ok_and(|addrs| !addrs.iter().all(|a| is_own_network(a.ip())));
         if leaves_network && is_tlp_red(&req.file_info.classification) {
             if fail_closed {
                 return Ok(clamav_fail_closed_output(
@@ -634,7 +622,7 @@ mod hardening_tests {
             "fd12:3456::1",
             "::ffff:10.0.0.5",
         ] {
-            assert!(is_private_network_ip(ip.parse().unwrap()), "{ip}");
+            assert!(is_own_network(ip.parse().unwrap()), "{ip}");
         }
         for ip in [
             "8.8.8.8",
@@ -642,7 +630,7 @@ mod hardening_tests {
             "2001:4860:4860::8888",
             "::ffff:8.8.8.8",
         ] {
-            assert!(!is_private_network_ip(ip.parse().unwrap()), "{ip}");
+            assert!(!is_own_network(ip.parse().unwrap()), "{ip}");
         }
     }
 

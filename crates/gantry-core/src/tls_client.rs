@@ -8,10 +8,12 @@ use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
+use gantry_services::net_guard::extra_authorities;
+
 use crate::error::{CoreError, CoreResult};
 
-/// A connector that accepts only certificates from the authorities in `ca_pem`, or from the public
-/// ones if there is none.
+/// A connector that accepts only certificates from the authorities in `ca_pem`. If there are none,
+/// from those that everything else in Gantry trusts.
 pub(crate) fn tls_connector(ca_pem: Option<&str>) -> CoreResult<TlsConnector> {
     let mut roots = RootCertStore::empty();
     match ca_pem.map(str::trim).filter(|pem| !pem.is_empty()) {
@@ -30,7 +32,11 @@ pub(crate) fn tls_connector(ca_pem: Option<&str>) -> CoreResult<TlsConnector> {
                 ));
             }
         }
-        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        None => {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let extra = CertificateDer::pem_slice_iter(extra_authorities().unwrap_or_default());
+            roots.add_parsable_certificates(extra.flatten());
+        }
     }
     let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()

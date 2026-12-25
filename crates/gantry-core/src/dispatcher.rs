@@ -770,6 +770,7 @@ impl Dispatcher {
                             let incomplete_reason = note(gantry_services::SCAN_INCOMPLETE_KEY);
                             let mut unavailable_reason =
                                 note(gantry_services::SCAN_UNAVAILABLE_KEY);
+                            let is_final = note(gantry_services::RESULT_NOT_FINAL_KEY).is_none();
                             if !exec.temp_data_updates.is_empty() {
                                 let td = Arc::make_mut(&mut file_temp_data);
                                 for (k, v) in &exec.temp_data_updates {
@@ -1119,6 +1120,7 @@ impl Dispatcher {
                                 || (exec.sections.is_empty() && is_online_engine(&exec.spec.name))
                                 || exec.cache_key_blocked
                                 || list_gen_changed
+                                || !is_final
                                 || truncated
                                 || final_c12n != submission.classification;
                             let effective_params_hash = if must_salt {
@@ -3086,8 +3088,8 @@ fn never_cached(service: &str) -> bool {
     .any(|s| s.eq_ignore_ascii_case(service))
 }
 
-/// Online reputation services return an empty result when they are rate-limited or unreachable, so
-/// an empty result is not worth reusing.
+/// What an online reputation service does not know now, it may know later, so an empty result is not
+/// worth reusing.
 fn is_online_engine(service: &str) -> bool {
     [
         "MetaDefender",

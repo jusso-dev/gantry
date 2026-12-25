@@ -2505,7 +2505,7 @@ pub async fn av_test(
                     const EICAR_SHA256: &str =
                         "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
                     let url = format!("https://www.virustotal.com/api/v3/files/{EICAR_SHA256}");
-                    match reqwest::Client::builder()
+                    match gantry_services::net_guard::http_client()
                         .timeout(std::time::Duration::from_secs(10))
                         .redirect(reqwest::redirect::Policy::none())
                         .build()

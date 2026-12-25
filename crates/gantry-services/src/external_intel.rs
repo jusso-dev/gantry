@@ -10,7 +10,9 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::net_guard::{is_metadata_host, is_non_global, is_special_purpose};
+use crate::net_guard::{
+    client_for, http_client, is_metadata_host, is_non_global, is_special_purpose,
+};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
@@ -160,7 +162,7 @@ pub(crate) async fn build_pinned_http_client(
         bail!("external endpoint host '{raw_host}' is not permitted");
     }
 
-    let mut builder = reqwest::Client::builder()
+    let mut builder = http_client()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
@@ -208,7 +210,41 @@ async fn build_http_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
     build_pinned_http_client(base_url, HTTP_TIMEOUT, false).await
 }
 
-async fn read_json_bounded(mut resp: reqwest::Response) -> Option<Value> {
+/// Ask a service about a file. `None` means that it does not know the file. Every other failure is
+/// an error, because "not known to be bad" and "not asked" are not the same.
+async fn ask(service: &str, request: reqwest::RequestBuilder) -> anyhow::Result<Option<Value>> {
+    let response = request
+        .send()
+        .await
+        .map_err(|err| anyhow!("{service} could not be asked: {}", root_cause(&err)))?;
+    match response.status().as_u16() {
+        404 => Ok(None),
+        200..=299 => match read_json_bounded(response).await {
+            Some(answer) => Ok(Some(answer)),
+            None => bail!("{service} sent an answer that is too large or not JSON"),
+        },
+        status @ (401 | 403) => bail!("{service} does not accept the API key (HTTP {status})"),
+        429 => bail!(
+            "{service} answers no more questions for now, because its limit is reached (HTTP 429)"
+        ),
+        status => bail!("{service} answered with an error (HTTP {status})"),
+    }
+}
+
+/// What went wrong with a request, without its address.
+fn root_cause(err: &reqwest::Error) -> String {
+    let mut cause: &dyn std::error::Error = err;
+    while let Some(deeper) = cause.source() {
+        cause = deeper;
+    }
+    if err.is_timeout() {
+        "it did not answer in time".to_string()
+    } else {
+        cause.to_string()
+    }
+}
+
+pub(crate) async fn read_json_bounded(mut resp: reqwest::Response) -> Option<Value> {
     if let Some(cl) = resp.content_length() {
         if cl > MAX_HTTP_RESPONSE_BYTES as u64 {
             tracing::warn!(
@@ -398,25 +434,11 @@ impl GantryService for MetaDefenderService {
         let client = build_http_client(&base_url).await?;
         let url = format!("{base_url}/v4/hash/{}", req.sha256);
 
-        let resp = match client
+        let request = client
             .get(&url)
             .header("apikey", &api_key)
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::debug!(error = %err, "MetaDefender lookup failed; skipping gracefully");
-                return Ok(ServiceOutput::default());
-            }
-        };
-
-        if !resp.status().is_success() {
-            return Ok(ServiceOutput::default());
-        }
-
-        let Some(body) = read_json_bounded(resp).await else {
+            .header(ACCEPT, "application/json");
+        let Some(body) = ask("MetaDefender", request).await? else {
             return Ok(ServiceOutput::default());
         };
 
@@ -659,25 +681,11 @@ impl GantryService for VirusTotalService {
         let client = build_http_client(&base_url).await?;
         let url = format!("{base_url}/api/v3/files/{}", req.sha256);
 
-        let resp = match client
+        let request = client
             .get(&url)
             .header("x-apikey", &api_key)
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::debug!(error = %err, "VirusTotal lookup failed; skipping gracefully");
-                return Ok(ServiceOutput::default());
-            }
-        };
-
-        if !resp.status().is_success() {
-            return Ok(ServiceOutput::default());
-        }
-
-        let Some(body) = read_json_bounded(resp).await else {
+            .header(ACCEPT, "application/json");
+        let Some(body) = ask("VirusTotal", request).await? else {
             return Ok(ServiceOutput::default());
         };
 
@@ -942,6 +950,36 @@ fn extract_cape_task_id_from_create(val: &Value) -> Option<u64> {
         .or_else(|| val.get("task_id").and_then(Value::as_u64))
 }
 
+/// What CAPE says is wrong. It answers with HTTP 200 in that case too.
+fn cape_error(answer: &Value) -> Option<String> {
+    if answer.get("error").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let why = answer.get("error_value").and_then(Value::as_str);
+    Some(
+        why.unwrap_or("it did not say why")
+            .chars()
+            .take(200)
+            .collect(),
+    )
+}
+
+/// CAPE has the file, but no report yet.
+fn cape_pending(task_id: u64, status: &str) -> ServiceOutput {
+    let mut kv = BTreeMap::new();
+    kv.insert("status", serde_json::json!(status));
+    kv.insert("task_id", serde_json::json!(task_id));
+    let mut out = ResultBuilder::new();
+    out.add_section(
+        SectionBuilder::new(format!("CAPE is running this file (task #{task_id})"))
+            .text("There is no report yet. Submit the file again later to see it.")
+            .key_value(&kv),
+    );
+    // So that the next submission asks again.
+    out.add_temp_data(crate::RESULT_NOT_FINAL_KEY, serde_json::json!(true));
+    out.build()
+}
+
 fn parse_nested_processtree(items: &[Value]) -> Vec<ProcessTreeNode> {
     let mut nodes: Vec<Option<ProcessTreeNode>> = Vec::new();
     let mut parents: Vec<Option<usize>> = Vec::new();
@@ -1204,7 +1242,8 @@ impl GantryService for CapeSandboxService {
             return Ok(ServiceOutput::default());
         };
 
-        if is_tlp_red(&req.file_info.classification) {
+        let (client, is_own_network) = client_for(&base_url, HTTP_TIMEOUT).await?;
+        if !is_own_network && is_tlp_red(&req.file_info.classification) {
             return Ok(tlp_red_blocked_output(
                 CAPE_SERVICE_NAME,
                 &req.file_info.classification,
@@ -1213,95 +1252,50 @@ impl GantryService for CapeSandboxService {
 
         let token = self.resolve_token(req);
         let submit_on_miss = self.resolve_submit_on_miss(req);
-        let client = build_http_client(&base_url).await?;
         let headers = Self::auth_headers(token.as_deref());
+        let get = |path: String| {
+            client
+                .get(format!("{base_url}/apiv2/tasks/{path}"))
+                .headers(headers.clone())
+        };
 
         // Step 1: Search existing tasks by SHA-256
-        let search_url = format!("{base_url}/apiv2/tasks/search/sha256/{}/", req.sha256);
-        let search_resp = match client
-            .get(&search_url)
-            .headers(headers.clone())
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                tracing::debug!(error = %err, "CAPEv2 search failed; skipping gracefully");
-                return Ok(ServiceOutput::default());
+        let search = get(format!("search/sha256/{}/", req.sha256));
+        let found = ask("CAPE", search).await?;
+        if let Some(why) = found.as_ref().and_then(cape_error) {
+            // Some versions say it this way when they do not know the file.
+            if !why.to_ascii_lowercase().contains("not found") {
+                bail!("CAPE answered with an error: {why}");
             }
-        };
-
-        let task_id = if search_resp.status().is_success() {
-            read_json_bounded(search_resp)
-                .await
-                .and_then(|v| extract_cape_task_id_from_search(&v))
-        } else {
-            None
-        };
+        }
+        let task_id = found.and_then(|v| extract_cape_task_id_from_search(&v));
 
         let Some(task_id) = task_id else {
             // Optional submission on miss
-            if submit_on_miss {
-                let create_url = format!("{base_url}/apiv2/tasks/create/file/");
-                let part = reqwest::multipart::Part::bytes(req.file_bytes.as_ref().clone())
-                    .file_name(req.file_name.clone());
-                let form = reqwest::multipart::Form::new().part("file", part);
-                if let Ok(r) = client
-                    .post(&create_url)
-                    .headers(headers)
-                    .multipart(form)
-                    .send()
-                    .await
-                {
-                    if r.status().is_success() {
-                        if let Some(v) = read_json_bounded(r).await {
-                            if let Some(new_id) = extract_cape_task_id_from_create(&v) {
-                                let mut kv = BTreeMap::new();
-                                kv.insert("status", serde_json::json!("submitted"));
-                                kv.insert("task_id", serde_json::json!(new_id));
-                                kv.insert("sha256", serde_json::json!(req.sha256));
-                                let mut out = ResultBuilder::new();
-                                out.add_section(
-                                    SectionBuilder::new(format!(
-                                        "CAPEv2 Sandbox Task Submitted (#{new_id})"
-                                    ))
-                                    .key_value(&kv),
-                                );
-                                return Ok(out.build());
-                            }
-                        }
-                    }
-                }
+            if !submit_on_miss {
+                return Ok(ServiceOutput::default());
             }
-            return Ok(ServiceOutput::default());
+            let part = reqwest::multipart::Part::bytes(req.file_bytes.as_ref().clone())
+                .file_name(req.file_name.clone());
+            let create = client
+                .post(format!("{base_url}/apiv2/tasks/create/file/"))
+                .headers(headers)
+                .multipart(reqwest::multipart::Form::new().part("file", part));
+            let created = ask("CAPE", create).await?.unwrap_or_default();
+            let Some(task_id) = extract_cape_task_id_from_create(&created) else {
+                let why = cape_error(&created).unwrap_or_default();
+                bail!("CAPE did not take the file. {why}");
+            };
+            return Ok(cape_pending(task_id, "submitted"));
         };
 
         // Step 2: Fetch full JSON report
-        let report_url = format!("{base_url}/apiv2/tasks/get/report/{task_id}/json/");
-        let mut report_resp = match client
-            .get(&report_url)
-            .headers(headers.clone())
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(_) => return Ok(ServiceOutput::default()),
-        };
-
-        if report_resp.status().as_u16() == 404 {
-            let fallback_url = format!("{base_url}/apiv2/tasks/get/report/{task_id}/");
-            report_resp = match client.get(&fallback_url).headers(headers).send().await {
-                Ok(r) => r,
-                Err(_) => return Ok(ServiceOutput::default()),
-            };
+        let mut report = ask("CAPE", get(format!("get/report/{task_id}/json/"))).await?;
+        if report.is_none() {
+            report = ask("CAPE", get(format!("get/report/{task_id}/"))).await?;
         }
-
-        if !report_resp.status().is_success() {
-            return Ok(ServiceOutput::default());
-        }
-
-        let Some(report) = read_json_bounded(report_resp).await else {
-            return Ok(ServiceOutput::default());
+        let Some(report) = report.filter(|v| cape_error(v).is_none()) else {
+            return Ok(cape_pending(task_id, "running"));
         };
 
         let malscore = report

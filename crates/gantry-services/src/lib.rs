@@ -51,6 +51,9 @@ pub const SCAN_INCOMPLETE_KEY: &str = "scan_incomplete";
 /// answer. Scanning the file again later may succeed.
 pub const SCAN_UNAVAILABLE_KEY: &str = "scan_unavailable";
 
+/// `temp_data` key a service sets when it expects to know more later. The result is not reused.
+pub const RESULT_NOT_FINAL_KEY: &str = "result_not_final";
+
 pub use binary_inspector::BinaryInspectorService;
 pub use cdr::{
     apply_image_watermark, apply_pdf_watermark, decode_encoded_words, disarm_bytes,
@@ -2025,10 +2028,12 @@ endobj\n\
             .any(|s| s.tags.contains_key("attribution.family")));
         assert_eq!(cape_hits.load(Ordering::SeqCst), 2);
 
-        // TLP:RED blocks CAPEv2 outbound calls too
+        // A CAPE server on the own network may have TLP:RED files, and one outside may not.
         let out_cape_red = cape_svc.execute(&req_red).await.unwrap();
-        assert_eq!(out_cape_red.total_score(), 0);
-        assert_eq!(cape_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(out_cape_red.total_score(), 800);
+        let outside = CapeSandboxService::with_config("https://9.9.9.9", None, true);
+        let out_cape_red = outside.execute(&req_red).await.unwrap();
+        assert!(out_cape_red.sections[0].title_text.contains("Blocked"));
 
         // 4. Unconfigured external services gracefully return empty output with zero errors
         let empty_md = MetaDefenderService::new()

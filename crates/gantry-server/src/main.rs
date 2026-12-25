@@ -263,6 +263,13 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             None
         }
     };
+    if let Some(path) = &cfg.extra_ca_file {
+        let count = std::fs::read(path)
+            .map_err(Into::into)
+            .and_then(gantry_services::net_guard::trust_authorities)
+            .with_context(|| format!("--extra-ca-file {} cannot be used", path.display()))?;
+        info!("{count} more certificate authorities are trusted");
+    }
     let preset = Preset::from_name(&cfg.classification_preset).ok_or_else(|| {
         anyhow::anyhow!(
             "unknown GANTRY_CLASSIFICATION_PRESET '{}'; expected one of: tlp, au_pspf_ism",

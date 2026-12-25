@@ -231,7 +231,7 @@ All built-in services are native (in-process); none is an "external worker" in t
 | 15 | `VirusTotal` | SECONDARY | `.*` | `empty` | 20 | Hash lookup against VirusTotal v3. | Yes: `VT-1`, `VT-2` | `GANTRY_VT_API_KEY` (or service param `api_key`) |
 | 16 | `CapeSandbox` | SECONDARY | `.*` | `empty` | 120 | Looks up (optionally submits) the file in a CAPEv2 sandbox and maps its `malscore`. | Yes: `CAPE-1`, `CAPE-2` | `GANTRY_CAPE_URL` (or service param `url`) |
 | 17 | `MicrosoftDefenderCloud` | SECONDARY | `.*` | `empty\|metadata/.*` | 20 | Hash lookup against the Microsoft Defender for Endpoint API plus tenant prevalence. | Yes: `MDE-CLOUD-1..3` | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID`, `GANTRY_MDE_CLIENT_SECRET` |
-| 18 | `CdrSanitizer` | POST | `document/office/.*\|document/odt/.*\|document/pdf\|document/rtf\|document/email\|text/csv\|code/html\|image/svg.*\|image/jpeg\|image/png\|image/gif\|image/bmp\|image/webp\|archive/zip\|archive/apk\|archive/jar` | `empty\|metadata/.*` | 60 | Content disarm and reconstruction under the built-in `default` CDR policy; scores what it had to remove. | Yes: `CDR-1..3` | Optional `GANTRY_DANGERZONE_CMD` (not used by the pipeline service, see section 9.4) |
+| 18 | `CdrSanitizer` | POST | `document/office/.*\|document/odt/.*\|document/pdf\|document/rtf\|document/email\|text/csv\|code/html\|image/svg.*\|image/jpeg\|image/png\|image/gif\|image/bmp\|image/webp\|archive/zip\|archive/apk\|archive/jar` | `empty\|metadata/.*` | 60 | Content disarm and reconstruction under the built-in `default` CDR policy; scores what it had to remove. | Yes: `CDR-1..3` |4) |
 
 Notes:
 
@@ -697,8 +697,6 @@ The engines emit many item codes that are not in the catalogue. Each is recorded
 
 Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) are reached in the pipeline only when the file type passes `CdrSanitizer`'s `accepts` regex (for example OLE2 Office files as `document/office/ole`, EPUB as `archive/zip`) or when the file is nested inside an archive or e-mail that CDR rebuilds recursively. A standalone `.ics`, `.json` or `.txt` file is not sent to `CdrSanitizer` at all.
 
-`CDR-PIXEL` is produced only by the optional Dangerzone hook (`GANTRY_DANGERZONE_CMD`) inside `disarm_bytes()`. The `CdrSanitizer` service calls `protect_bytes()` directly, so the hook does not affect pipeline scoring.
-
 | Code | Item ID(s) recorded | Scores as |
 | --- | --- | --- |
 | `ARCH-BOMB` | 9003 | CDR-1 (fallback) |
@@ -726,7 +724,6 @@ Some engines (OLE2, EPUB, iCalendar, vCard, XML, JSON, plain text and Markdown) 
 | `ARCH-UNSUPPORTED-DROPPED` | 5004 | CDR-1 (fallback) |
 | `ARCH-ZIPBOMB` | 5005, 9003 | CDR-1 |
 | `ARCH-ZIPSLIP` | 5001, 5002 | CDR-1 |
-| `CDR-PIXEL` | none; produced only by the optional `GANTRY_DANGERZONE_CMD` hook in `disarm_bytes()`, not by the `CdrSanitizer` service path | CDR-1 |
 | `CSV-ENCODING` | 6005 | CDR-1 (fallback) |
 | `CSV-MALFORMED` | 6005 | CDR-1 (fallback) |
 | `CSV-NUL` | 6005 | CDR-1 (fallback) |
@@ -903,7 +900,7 @@ Sources: `clamav.rs`, `icap_av.rs`, `metadefender_core.rs`, `mde.rs`, `external_
 
 - **Not configured:** returns an empty result. No section, no score, no error. The result list simply has no entry for that engine.
 - **Unreachable or HTTP error:** by default (fail-open) also an empty result, except where noted below.
-- **Restricted classification:** cloud connectors (`MetaDefender`, `VirusTotal`, `CapeSandbox`, `MicrosoftDefenderCloud`) do not send anything when the file's classification is restricted for egress, and instead emit a section titled "... Outbound Lookup Blocked ..." with no score. On-premises connectors do the same only when the target is not loopback (`ClamAV`) or not a private address (`IcapMultiAv`, `MetaDefenderCore`). See section 12.2 for what "restricted" means.
+- **Restricted classification:** cloud connectors (`MetaDefender`, `VirusTotal`, `MicrosoftDefenderCloud`) do not send anything when the file's classification is restricted for egress, and instead emit a section titled "... Outbound Lookup Blocked ..." with no score. Connectors to something that you run yourself (`ClamAV`, `IcapMultiAv`, `MetaDefenderCore`, `CapeSandbox`) do the same only when it is not on a private or loopback address. See section 12.2 for what "restricted" means.
 - **Hash-only lookups** (`MetaDefender`, `VirusTotal`, `MicrosoftDefenderCloud`, `CapeSandbox` without `submit_on_miss`) return nothing for files the service has never seen.
 
 ### 11.2 Engine details

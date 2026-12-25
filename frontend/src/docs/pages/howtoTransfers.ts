@@ -683,7 +683,7 @@ export const PAGES: DocPage[] = [
               cells: [
                 'Callback URL (optional)',
                 'Empty',
-                '`callback_url`. Must be `https://`, no credentials, not `localhost`, `*.local`, `*.internal`, metadata or non-global IP, and the host must be in `GANTRY_CALLBACK_ALLOWED_HOSTS` (refused if unset). High-to-low callbacks fire only after the final review.',
+                '`callback_url`. Must be `https://`, no credentials, not this machine or a cloud metadata service, and the host must be in `GANTRY_CALLBACK_ALLOWED_HOSTS` (refused if unset). It can be on your own network. High-to-low callbacks fire only after the final review.',
               ],
             },
             { cells: ['Retention purpose', '`Cross-domain operational exchange`', '`retention_purpose`, sent if not blank.'] },

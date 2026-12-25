@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::external_intel::is_tlp_red;
-use crate::net_guard::{is_metadata_host, is_special_purpose};
+use crate::net_guard::{is_metadata_host, is_never_a_server, is_own_network};
 use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
@@ -94,13 +94,6 @@ fn env_bool(key: &str) -> Option<bool> {
             "1" | "true" | "yes" | "on"
         )
     })
-}
-
-fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-        IpAddr::V6(v6) => v6.is_loopback(),
-    }
 }
 
 /// Parse `GANTRY_ICAP_AV_ENDPOINTS` comma-separated entries.
@@ -195,7 +188,7 @@ async fn resolve_validated_icap_addr(ep: &IcapAvEndpoint) -> anyhow::Result<(Soc
         bail!("ICAP host '{}' resolved to no addresses", ep.host);
     }
     for addr in &addrs {
-        if is_special_purpose(addr.ip()) {
+        if is_never_a_server(addr.ip()) {
             bail!(
                 "ICAP host '{}' resolved to blocked link-local/metadata IP {}",
                 ep.host,
@@ -203,7 +196,7 @@ async fn resolve_validated_icap_addr(ep: &IcapAvEndpoint) -> anyhow::Result<(Soc
             );
         }
     }
-    let all_private = addrs.iter().all(|a| is_private_or_loopback_ip(a.ip()));
+    let all_private = addrs.iter().all(|a| is_own_network(a.ip()));
     Ok((addrs[0], all_private))
 }
 
@@ -698,7 +691,7 @@ impl GantryService for IcapMultiAvService {
             eps.iter().any(|ep| {
                 ep.host
                     .parse::<IpAddr>()
-                    .is_ok_and(|ip| !is_private_or_loopback_ip(ip))
+                    .is_ok_and(|ip| !is_own_network(ip))
             })
         });
         if is_public && is_tlp_red(classification) {

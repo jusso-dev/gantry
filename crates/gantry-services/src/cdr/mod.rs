@@ -32,9 +32,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::io::Read;
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -70,7 +68,7 @@ pub struct DisarmedElement {
     pub severity: String,
 }
 
-/// Legacy/compact result of running Gantry's pure-Rust CDR sanitizer (or optional Dangerzone CLI hook).
+/// Legacy/compact result of running Gantry's pure-Rust CDR sanitizer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CdrReport {
     pub supported: bool,
@@ -405,115 +403,6 @@ impl ReportCollector {
             archive_manifest,
         }
     }
-}
-
-/// Optional Dangerzone pixel-rendering CLI hook (`GANTRY_DANGERZONE_CMD`).
-fn try_dangerzone_cli(bytes: &[u8], filename: &str, policy: &CdrPolicy) -> Option<CdrReport> {
-    let cmd = std::env::var("GANTRY_DANGERZONE_CMD").ok()?;
-    let cmd_trimmed = cmd.trim();
-    if cmd_trimmed.is_empty() {
-        return None;
-    }
-
-    let binary_path = resolve_executable(cmd_trimmed)?;
-    let temp_dir = tempfile::Builder::new()
-        .prefix("gantry-dz-")
-        .tempdir()
-        .ok()?;
-    let work_dir = temp_dir.path();
-
-    let safe_base = sanitize_filename_component(filename);
-    let in_path = work_dir.join(&safe_base);
-    let stem = Path::new(&safe_base)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("document");
-    let out_name = format!("{stem}.safe.pdf");
-    let out_path = work_dir.join(&out_name);
-
-    std::fs::write(&in_path, bytes).ok()?;
-    let mut child = Command::new(&binary_path)
-        .arg(&in_path)
-        .arg("--output-filename")
-        .arg(&out_path)
-        .spawn()
-        .ok()?;
-
-    let timeout = Duration::from_secs(policy.sys.timeout_secs.max(1));
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    };
-    if !status.success() {
-        return None;
-    }
-
-    let max_out = policy.sys.max_input_bytes;
-    let meta = std::fs::metadata(&out_path).ok()?;
-    if meta.len() > max_out as u64 {
-        return None;
-    }
-    let file = std::fs::File::open(&out_path).ok()?;
-    let mut pdf_bytes = Vec::new();
-    file.take((max_out as u64).saturating_add(1))
-        .read_to_end(&mut pdf_bytes)
-        .ok()?;
-    if pdf_bytes.len() > max_out || !pdf_bytes.starts_with(b"%PDF-") {
-        return None;
-    }
-
-    Some(CdrReport {
-        supported: true,
-        modified: true,
-        disallowed: false,
-        engine: "dangerzone-cli".to_string(),
-        sanitized_filename: out_name,
-        mime: "application/pdf".to_string(),
-        original_size: bytes.len(),
-        sanitized_size: pdf_bytes.len(),
-        disarmed_items: vec![DisarmedElement {
-            code: "CDR-PIXEL".to_string(),
-            location: safe_base,
-            description: "Document flattened to raw pixels and reconstructed as a clean PDF via Dangerzone CLI.".to_string(),
-            severity: "medium".to_string(),
-        }],
-        sanitized_bytes: pdf_bytes,
-    })
-}
-
-fn resolve_executable(cmd: &str) -> Option<PathBuf> {
-    let p = Path::new(cmd);
-    if p.components().count() > 1 {
-        return if p.is_file() {
-            Some(p.to_path_buf())
-        } else {
-            None
-        };
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(cmd);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 /// Text with everything but plain letters, digits, `-`, `_`, `.`, and `~` as `%` and two digits, as
@@ -2046,30 +1935,9 @@ fn clean_with_matching_engine(
 }
 
 /// Disarm active content in supported document, image, web, and archive formats using pure-Rust
-/// structural CDR with the default enterprise policy (plus optional `GANTRY_DANGERZONE_CMD` hook).
+/// structural CDR with the default enterprise policy.
 pub fn disarm_bytes(bytes: &[u8], file_type: &str, filename: &str) -> CdrReport {
     let policy = CdrPolicy::preset_default();
-    let safe_name = sanitize_filename_component(filename);
-    let lower_name = safe_name.to_ascii_lowercase();
-
-    let is_zip = looks_like_zip(bytes);
-    let is_ooxml_candidate = is_zip && ooxml::zip_contains_content_types(bytes);
-
-    let is_pdf = file_type == "document/pdf"
-        || lower_name.ends_with(".pdf")
-        || pdf::find_pdf_header(bytes).is_some();
-
-    if !bytes.is_empty()
-        && bytes.len() <= policy.sys.max_input_bytes
-        && (is_ooxml_candidate || is_pdf)
-        && file_name::engine_suits_name("pdf-cdr", "application/pdf", filename)
-        && std::env::var_os("GANTRY_DANGERZONE_CMD").is_some()
-    {
-        if let Some(dz_report) = try_dangerzone_cli(bytes, &safe_name, &policy) {
-            return dz_report;
-        }
-    }
-
     let (analysis, out_bytes) = protect_bytes(bytes, file_type, filename, &policy);
 
     let mut disarmed_items = Vec::with_capacity(
@@ -2354,7 +2222,6 @@ impl GantryService for CdrSanitizerService {
                 | "PDF-ENCRYPTED"
                 | "SVG-XXE"
                 | "SVG-FOREIGNOBJECT"
-                | "CDR-PIXEL"
                 | "IMG-TRAILING"
                 | "IMG-CORRUPT"
                 | "IMG-DIMLIMIT"

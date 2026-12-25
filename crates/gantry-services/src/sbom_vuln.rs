@@ -2950,7 +2950,7 @@ async fn query_osv(
     if asked.is_empty() {
         return Ok(Vec::new());
     }
-    let client = reqwest::Client::builder()
+    let client = crate::net_guard::http_client()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;

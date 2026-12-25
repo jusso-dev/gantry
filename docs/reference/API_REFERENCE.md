@@ -5228,7 +5228,7 @@ Empty or whitespace-only values are ignored.
 | `target_classification` | string | no | same as `classification` | Normalised. Not clearance-checked against the caller at submit. |
 | `urgent` | bool | no | `false` | In multipart, accepts `true/1/yes/on` or `false/0/no/off`. Anything else is ignored. Forces a `manual_hold`. |
 | `urgent_justification` | string | no | — | |
-| `callback_url` | string | no | — | Must pass `validate_callback_url`: `https://` only, no embedded credentials, no whitespace or control characters, no localhost, `.local` or `.internal` hosts, no trailing dot, and other SSRF rules. |
+| `callback_url` | string | no | — | Must pass `validate_callback_url`: `https://` only, no embedded credentials, no whitespace or control characters, not this machine or a cloud metadata service, no trailing dot, and the host has to be in `GANTRY_CALLBACK_ALLOWED_HOSTS`. It can be on your own network. |
 | `retention_days` | u32 | no | none (no expiry) | Clamped to 1..3650. Sets `expires_at`. |
 | `retention_purpose` | string | no | — | |
 | `run_scan` | bool | no | scan if the effective payload is ≤ 10 MiB | Multipart also accepts `scan_threat` as an alias. If `false`, or the payload is over 10 MiB, the scan is skipped and the item is held with `manual_hold`. |

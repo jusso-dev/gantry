@@ -14,7 +14,6 @@
 //! - API tokens are redacted on read views and encrypted at rest in SQLite via `AtRestCipher`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
@@ -32,10 +31,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::external_intel::is_tlp_red;
-use crate::net_guard::{is_metadata_host, is_never_a_server};
+use crate::net_guard::client_for;
 
 const TIP_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
-const TIP_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STIX_OBJECTS_HARD_CAP: usize = 50_000;
 const MAX_TIP_ERRORS: usize = 50;
@@ -237,51 +235,9 @@ pub struct TipPushResult {
 // 1. SSRF-Hardened HTTP Client (On-Prem RFC1918 Allowed, Metadata Blocked)
 // ============================================================================
 
-/// Validate a TIP URL and build a DNS-pinned `reqwest::Client` that blocks cloud metadata and
-/// link-local addresses, disables redirects, and always enforces TLS verification.
+/// A client for a threat intelligence platform, which can be on the operator's own network.
 pub async fn build_tip_http_client(base_url: &str) -> anyhow::Result<reqwest::Client> {
-    let parsed = reqwest::Url::parse(base_url.trim())
-        .map_err(|e| anyhow!("Invalid TIP URL '{base_url}': {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        bail!("TIP URL scheme '{}' is not allowed", parsed.scheme());
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow!("TIP URL missing host"))?;
-    let host_clean = host
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if is_metadata_host(&host_clean) {
-        bail!("TIP host '{host}' is blocked by SSRF policy");
-    }
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| anyhow!("TIP URL missing port"))?;
-
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        TIP_DNS_TIMEOUT,
-        tokio::net::lookup_host((host_clean.as_str(), port)),
-    )
-    .await
-    .map_err(|_| anyhow!("Timed out resolving TIP host '{host}'"))?
-    .map_err(|e| anyhow!("Failed resolving TIP host '{host}': {e}"))?
-    .collect();
-    if addrs.is_empty() {
-        bail!("TIP host '{host}' resolved to no IP addresses");
-    }
-    for sa in &addrs {
-        if is_never_a_server(sa.ip()) {
-            bail!("TIP resolved IP '{}' is blocked by SSRF policy", sa.ip());
-        }
-    }
-
-    reqwest::Client::builder()
-        .timeout(TIP_HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, &addrs)
-        .build()
-        .map_err(|e| anyhow!("Failed building TIP HTTP client: {e}"))
+    Ok(client_for(base_url.trim(), TIP_HTTP_TIMEOUT).await?.0)
 }
 
 async fn read_bounded_json(resp: reqwest::Response) -> anyhow::Result<Value> {

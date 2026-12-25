@@ -6,6 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use gantry_markings::ClassificationEngine;
 use gantry_models::transfer::{DirectionalEvalResult, DirectionalPolicy, TransferDirection};
+use gantry_services::net_guard::{http_client, is_metadata_host, is_never_a_server};
 use reqwest::redirect::Policy as RedirectPolicy;
 use tracing::{debug, warn};
 use vstd::prelude::*;
@@ -811,6 +812,18 @@ fn redact_callback_url(parsed: &reqwest::Url) -> String {
     }
 }
 
+/// Whether nothing is ever posted to `ip`: this machine, cloud metadata services, and addresses that
+/// are no servers. Private addresses are fine, because an administrator has to list each host.
+fn is_no_callback_address(ip: IpAddr) -> bool {
+    let is_this_machine = match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    };
+    is_this_machine || is_never_a_server(ip)
+}
+
 /// Validate a transfer callback URL against strict HTTPS-only, SSRF, trailing-dot rejection,
 /// and mandatory `GANTRY_CALLBACK_ALLOWED_HOSTS` allowlist rules (Council C2 & F-0ae7ec4120).
 pub fn validate_callback_url(callback_url: &str) -> Result<(reqwest::Url, String, u16)> {
@@ -838,23 +851,12 @@ pub fn validate_callback_url(callback_url: &str) -> Result<(reqwest::Url, String
         bail!("transfer callback host '{raw_host}' must not have a trailing dot");
     }
     let host = raw_host.to_ascii_lowercase();
-    if host.is_empty()
-        || host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-        || host == "metadata"
-        || host == "metadata.goog"
-        || host.ends_with(".metadata.goog")
-        || host == "instance-data"
-    {
-        bail!("transfer callback host '{host}' is forbidden");
-    }
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = bare_host.parse::<IpAddr>() {
-        if is_forbidden_callback_ip(ip) {
-            bail!("transfer callback IP '{ip}' is forbidden (non-global address)");
-        }
+    let is_this_machine = bare_host == "localhost"
+        || bare_host.ends_with(".localhost")
+        || bare_host.parse().is_ok_and(is_no_callback_address);
+    if host.is_empty() || is_this_machine || is_metadata_host(bare_host) {
+        bail!("transfer callback host '{host}' is forbidden");
     }
     // Enforce admin-managed callback host allowlist (fail closed unless configured).
     let allowlist = std::env::var("GANTRY_CALLBACK_ALLOWED_HOSTS").unwrap_or_default();
@@ -887,8 +889,7 @@ pub async fn deliver_status_callback(
     let (parsed, host, port) = validate_callback_url(callback_url)?;
     let safe_url = redact_callback_url(&parsed);
 
-    // Resolve DNS once with a bounded timeout, verify every returned IP is globally routable,
-    // and pin all validated addresses in reqwest with `.no_proxy()` so neither DNS rebinding nor
+    // Resolve DNS once with a bounded timeout, verify every returned IP, and pin all validated addresses in reqwest with `.no_proxy()` so neither DNS rebinding nor
     // ambient proxy env vars can pivot to an internal/non-global endpoint.
     let resolved: Vec<SocketAddr> = tokio::time::timeout(
         Duration::from_secs(5),
@@ -902,9 +903,9 @@ pub async fn deliver_status_callback(
         bail!("callback host '{host}' resolved to no IP addresses");
     }
     for addr in &resolved {
-        if is_forbidden_callback_ip(addr.ip()) {
+        if is_no_callback_address(addr.ip()) {
             bail!(
-                "callback host '{host}' resolved to forbidden non-global IP '{}'",
+                "callback host '{host}' leads to {}, which gets no callbacks",
                 addr.ip()
             );
         }
@@ -913,7 +914,7 @@ pub async fn deliver_status_callback(
     let body =
         serde_json::to_vec(payload).context("failed to serialize status callback payload")?;
 
-    let client = reqwest::Client::builder()
+    let client = http_client()
         .timeout(Duration::from_secs(CALLBACK_TIMEOUT_SECS))
         .no_proxy()
         .redirect(RedirectPolicy::none())

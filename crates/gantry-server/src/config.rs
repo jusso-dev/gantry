@@ -28,6 +28,11 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_TLS_CLIENT_CA")]
     pub tls_client_ca: Option<PathBuf>,
 
+    /// PEM file with certificate authorities to trust as well as the public ones, for example that of
+    /// your organisation. It counts wherever Gantry connects to with TLS.
+    #[arg(long, env = "GANTRY_EXTRA_CA_FILE")]
+    pub extra_ca_file: Option<PathBuf>,
+
     /// Enable AES-256-GCM application-level encryption at rest for SQLite secrets (`user_mfa`,
     /// `siem_sinks`, `sso_providers`, `tip_connectors`) and sharded filestore blobs (ISM-0459 / ISM-1080).
     #[arg(long, env = "GANTRY_ENCRYPT_AT_REST", default_value_t = false)]
