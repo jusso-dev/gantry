@@ -18,6 +18,7 @@ pub mod master_key;
 mod policies;
 pub mod response;
 pub mod routes;
+mod scanners;
 pub mod seccomp;
 pub mod smtp_gateway;
 pub mod state;

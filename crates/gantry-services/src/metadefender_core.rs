@@ -23,6 +23,7 @@ use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     ScanEngineAvailability, SectionBuilder, ServiceOutput, ServiceRequest,
 };
+use crate::settings;
 
 const SERVICE_NAME: &str = "MetaDefenderCore";
 const SERVICE_VERSION: &str = "0.1.0";
@@ -70,27 +71,6 @@ pub struct MetaDefenderCoreHealthSnapshot {
     pub engines: Vec<MetaDefenderCoreEngineInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-}
-
-fn non_empty_env(keys: &[&str]) -> Option<String> {
-    for k in keys {
-        if let Ok(v) = std::env::var(k) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn env_bool(key: &str) -> Option<bool> {
-    std::env::var(key).ok().map(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 async fn read_json_bounded(resp: reqwest::Response) -> anyhow::Result<Value> {
@@ -298,7 +278,7 @@ impl MetaDefenderCoreService {
                 return Some(trimmed.to_string());
             }
         }
-        non_empty_env(&["GANTRY_METADEFENDER_CORE_URL"])
+        settings::text(&["GANTRY_METADEFENDER_CORE_URL"])
             .map(|u| u.trim_end_matches('/').to_string())
     }
 
@@ -309,7 +289,7 @@ impl MetaDefenderCoreService {
                 return Some(trimmed.to_string());
             }
         }
-        non_empty_env(&["GANTRY_METADEFENDER_CORE_API_KEY"])
+        settings::text(&["GANTRY_METADEFENDER_CORE_API_KEY"])
     }
 
     fn resolve_rule(&self, req: &ServiceRequest) -> Option<String> {
@@ -318,7 +298,7 @@ impl MetaDefenderCoreService {
                 return Some(r.trim().to_string());
             }
         }
-        if let Some(r) = non_empty_env(&["GANTRY_METADEFENDER_CORE_RULE"]) {
+        if let Some(r) = settings::text(&["GANTRY_METADEFENDER_CORE_RULE"]) {
             return Some(r);
         }
         req.param_str("rule")
@@ -331,7 +311,7 @@ impl MetaDefenderCoreService {
         if let Some(m) = self.min_consensus {
             return m.max(1);
         }
-        if let Some(raw) = non_empty_env(&["GANTRY_METADEFENDER_CORE_MIN_CONSENSUS"]) {
+        if let Some(raw) = settings::text(&["GANTRY_METADEFENDER_CORE_MIN_CONSENSUS"]) {
             if let Ok(parsed) = raw.parse::<u32>() {
                 return parsed.max(1);
             }
@@ -350,7 +330,7 @@ impl MetaDefenderCoreService {
         if let Some(fc) = self.fail_closed {
             return fc;
         }
-        if let Some(fc) = env_bool("GANTRY_METADEFENDER_CORE_FAIL_CLOSED") {
+        if let Some(fc) = settings::switch("GANTRY_METADEFENDER_CORE_FAIL_CLOSED") {
             return fc;
         }
         req.param_bool("fail_closed", false)

@@ -395,13 +395,8 @@ impl ClamAvService {
         if let Some(fc) = self.fail_closed {
             return fc;
         }
-        if let Ok(v) = std::env::var("GANTRY_CLAMAV_FAIL_CLOSED") {
-            if matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            ) {
-                return true;
-            }
+        if crate::settings::switch("GANTRY_CLAMAV_FAIL_CLOSED") == Some(true) {
+            return true;
         }
         req.param_bool("fail_closed", false)
     }

@@ -7,6 +7,7 @@ use gantry_core::GantryEngine;
 use gantry_models::SubmissionParams;
 use gantry_server::{backup, master_key};
 use gantry_store::{blob_key_id, AtRestCipher, BlobStore, DataDirLock, Storage, UserMfaRecord};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 fn open(dir: &Path) -> Storage {
@@ -45,6 +46,20 @@ async fn is_readable(dir: &Path, texts: &[&str]) {
     storage.db.verify_or_store_master_key(false).unwrap();
     let mfa = storage.db.get_user_mfa("jo").unwrap().unwrap();
     assert_eq!(mfa.secret_b32, "JBSWY3DPEHPK3PXP");
+    let service = storage.db.get_service("VirusTotal").unwrap().unwrap();
+    let param = service.submission_params.iter();
+    let param = param
+        .filter(|p| p.name == "api_key")
+        .map(|p| p.value.clone());
+    assert_eq!(param.collect::<Vec<_>>(), [json!("CANARY-1")]);
+    assert_eq!(service.config["api_key"], "CANARY-2");
+    assert_eq!(service.config["base_url"], "https://vt.test");
+    let policy = storage
+        .db
+        .get_directional_policy("external-exchange")
+        .unwrap()
+        .unwrap();
+    assert_eq!(policy.decryption_passwords, ["CANARY-3"]);
     for text in texts {
         let content = storage.filestore.get(&sha256(text)).await.unwrap().unwrap();
         assert_eq!(content, text.as_bytes());
@@ -71,14 +86,36 @@ async fn everything_is_encrypted_with_the_new_key_even_after_an_interruption() {
         last_used_step: None,
         recovery_hashes: Vec::new(),
     };
-    open(dir).db.put_user_mfa(&mfa).unwrap();
+    let db = open(dir).db;
+    db.put_user_mfa(&mfa).unwrap();
+    // Secrets among other settings, one in each place where they can be.
+    let mut service = db.get_service("VirusTotal").unwrap().unwrap();
+    let param = service.submission_params.iter_mut();
+    param
+        .filter(|p| p.name == "api_key")
+        .for_each(|p| p.value = json!("CANARY-1"));
+    service
+        .config
+        .insert("api_key".to_string(), json!("CANARY-2"));
+    service
+        .config
+        .insert("base_url".to_string(), json!("https://vt.test"));
+    db.put_service(&service).unwrap();
+    let mut policy = db
+        .get_directional_policy("external-exchange")
+        .unwrap()
+        .unwrap();
+    policy.decryption_passwords = vec!["CANARY-3".to_string()];
+    db.put_directional_policy(&policy).unwrap();
+    drop(db);
     let backups = other.path().join("backups");
     let (unencrypted, _) = backup::create(dir, &backups).unwrap();
 
     // Turned on, for new files and old ones.
     let first_key = other.path().join("first.key");
     let (done, _) = master_key::change(dir, &first_key).unwrap();
-    assert!(done.files >= 2 && done.secrets == 1, "{done:?}");
+    assert!(done.files >= 2 && done.secrets == 4, "{done:?}");
+    assert!(!has_canary(dir));
     let first = key_id(dir);
     scan(dir, texts[2]).await;
     is_readable(dir, &texts).await;
@@ -136,10 +173,53 @@ async fn everything_is_encrypted_with_the_new_key_even_after_an_interruption() {
         }
         is_readable(&target, texts).await;
     }
+    assert!(!has_canary(dir));
+
+    // Without the key, the secrets are lost, but not the settings that they belong to.
+    let lost = other.path().join("lost");
+    backup::restore(&newest, &lost).unwrap();
+    let storage =
+        Storage::open_with_cipher(&lost, Default::default(), Some(AtRestCipher::generate()))
+            .unwrap();
+    storage.db.verify_or_store_master_key(false).unwrap_err();
+    storage.db.verify_or_store_master_key(true).unwrap();
+    let service = storage.db.get_service("VirusTotal").unwrap().unwrap();
+    assert_eq!(service.config["api_key"], "");
+    assert_eq!(service.config["base_url"], "https://vt.test");
+    let policies = storage.db.list_directional_policies().unwrap();
+    assert!(policies.len() >= 3 && policies.iter().all(|p| p.decryption_passwords.is_empty()));
+
     // Nothing is left to do.
     let (done, next) = master_key::change(dir, &new_key).unwrap();
     assert_eq!((done.files, done.secrets), (0, 0));
     assert!(next.contains("the same as before"), "{next}");
+}
+
+#[test]
+fn secrets_that_were_stored_in_the_clear_are_encrypted_at_the_next_start() {
+    let data = tempfile::tempdir().unwrap();
+    let storage = open(data.path());
+    let engine = GantryEngine::with_defaults(storage.clone());
+    engine.bootstrap().unwrap();
+    let mut service = storage.db.get_service("CapeSandbox").unwrap().unwrap();
+    service.config.insert("token".to_string(), json!("CANARY"));
+    storage.db.put_service(&service).unwrap();
+    drop((engine, storage));
+    assert!(has_canary(data.path()));
+
+    let key = Some(AtRestCipher::generate());
+    let storage = Storage::open_with_cipher(data.path(), Default::default(), key).unwrap();
+    storage.db.verify_or_store_master_key(false).unwrap();
+    assert!(!has_canary(data.path()));
+    let service = storage.db.get_service("CapeSandbox").unwrap().unwrap();
+    assert_eq!(service.config["token"], "CANARY");
+}
+
+/// Whether a secret can be read in the database file.
+fn has_canary(dir: &Path) -> bool {
+    let files = ["gantry.db", "gantry.db-wal"].map(|name| fs::read(dir.join(name)));
+    let mut files = files.into_iter().flatten();
+    files.any(|file| file.windows(6).any(|w| w == b"CANARY"))
 }
 
 /// Backups are named after the second.

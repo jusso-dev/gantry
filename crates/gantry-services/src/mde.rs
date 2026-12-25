@@ -746,15 +746,7 @@ struct MdeCloudConfig {
 
 /// Return whether `GANTRY_MDE_LOCAL_FAIL_CLOSED` is enabled in the environment.
 pub fn mde_local_fail_closed() -> bool {
-    std::env::var("GANTRY_MDE_LOCAL_FAIL_CLOSED")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    crate::settings::switch("GANTRY_MDE_LOCAL_FAIL_CLOSED").unwrap_or(false)
 }
 
 /// Summary of Microsoft Defender Cloud configuration status (secrets never exposed).

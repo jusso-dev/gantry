@@ -2908,8 +2908,7 @@ pub async fn add_configured_advisories(report: &mut SbomVulnReport, classificati
         Err(error) => report.warnings.push(error.to_string()),
     }
 
-    let is_allowed =
-        std::env::var("GANTRY_OSV_ONLINE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let is_allowed = crate::settings::switch("GANTRY_OSV_ONLINE") == Some(true);
     if is_allowed {
         add_online_advisories(OSV_URL, report, classification).await;
     }

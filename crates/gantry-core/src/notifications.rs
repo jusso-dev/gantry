@@ -9,6 +9,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use gantry_markings::{au_pspf_ism_config, ClassificationEngine};
 use gantry_models::QuarantineReason;
+use gantry_services::settings;
 use serde::{Deserialize, Serialize};
 
 use crate::directional::{deliver_status_callback, validate_callback_url};
@@ -167,17 +168,11 @@ pub fn spawn_transfer_notification(
 
 /// The mail server from `GANTRY_NOTIFY_SMTP_ADDR`, encrypted with `GANTRY_NOTIFY_SMTP_TLS`.
 fn notification_mail_server() -> Option<anyhow::Result<MailServer>> {
-    let setting = |name: &str| {
-        let value = std::env::var(name).ok()?.trim().to_string();
-        (!value.is_empty()).then_some(value)
-    };
-    let address = setting("GANTRY_NOTIFY_SMTP_ADDR")?;
-    let wants_tls = setting("GANTRY_NOTIFY_SMTP_TLS")
-        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-    if !wants_tls {
+    let address = settings::text(&["GANTRY_NOTIFY_SMTP_ADDR"])?;
+    if settings::switch("GANTRY_NOTIFY_SMTP_TLS") != Some(true) {
         return Some(Ok(MailServer::plain(address)));
     }
-    let ca = setting("GANTRY_NOTIFY_SMTP_CA");
+    let ca = settings::text(&["GANTRY_NOTIFY_SMTP_CA"]);
     Some(MailServer::encrypted_with(
         address,
         ca.as_ref().map(Path::new),

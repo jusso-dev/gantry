@@ -1211,6 +1211,59 @@ impl Datastore {
         }
     }
 
+    /// `document` as it is stored in `table`, with its secrets encrypted.
+    fn seal_document(
+        &self,
+        table: &str,
+        id: &str,
+        document: &impl serde::Serialize,
+    ) -> StoreResult<String> {
+        let mut document = serde_json::to_value(document)?;
+        if let Some(cipher) = &self.cipher {
+            seal_secrets(cipher, table, id, &mut document)?;
+        }
+        Ok(document.to_string())
+    }
+
+    /// Read a document that `seal_document` made. A secret that cannot be read is left empty,
+    /// because the rest of the document is still of use.
+    fn open_document<T: serde::de::DeserializeOwned>(
+        &self,
+        table: &str,
+        id: &str,
+        stored: &str,
+    ) -> StoreResult<T> {
+        let mut document = serde_json::from_str(stored)?;
+        for secret in secrets_in(table, &mut document) {
+            let text = secret.as_str().unwrap_or_default();
+            if is_encrypted_string(text) {
+                let context = format!("{table}:{id}");
+                let opened = self.decrypt_secret_col(&context, text);
+                *secret = opened
+                    .inspect_err(|err| tracing::warn!("a secret of {context} is lost: {err}"))
+                    .unwrap_or_default()
+                    .into();
+            }
+        }
+        Ok(serde_json::from_value(document)?)
+    }
+
+    /// Encrypt secrets that were stored before encryption was turned on, or by an older version.
+    fn seal_all_documents(&self) -> StoreResult<()> {
+        let Some(cipher) = &self.cipher else {
+            return Ok(());
+        };
+        let changed = self.in_transaction(|tx| {
+            change_documents(tx, |table, id, document| {
+                seal_secrets(cipher, table, id, document)
+            })
+        })?;
+        if changed > 0 {
+            self.empty_write_ahead_log();
+        }
+        Ok(())
+    }
+
     /// Open an in-memory SQLite database (pool size 1 so all queries share the same DB).
     pub fn in_memory() -> StoreResult<Self> {
         let manager = SqliteConnectionManager::memory().with_init(|conn| {
@@ -1416,7 +1469,8 @@ impl Datastore {
         if used.as_deref() != active {
             Self::write_meta(&conn, "master_key_id", Some(active.unwrap_or("")))?;
         }
-        Ok(())
+        drop(conn);
+        self.seal_all_documents()
     }
 
     /// Persist the active classification preset in `system_meta` on first initialization and
@@ -2720,7 +2774,7 @@ impl Datastore {
 
     pub fn put_service(&self, service: &ServiceSpec) -> StoreResult<()> {
         let conn = self.conn()?;
-        let data = serde_json::to_string(service)?;
+        let data = self.seal_document("services", &service.name, service)?;
         conn.execute(
             "INSERT INTO services (
                 name, stage, category, enabled, is_external, version, data
@@ -2754,18 +2808,19 @@ impl Datastore {
                 |row| row.get(0),
             )
             .optional()?;
-        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+        data.map(|d| self.open_document("services", name, &d))
+            .transpose()
     }
 
     pub fn list_services(&self) -> StoreResult<Vec<ServiceSpec>> {
         let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT data FROM services ORDER BY name ASC")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(serde_json::from_str(&r?)?);
-        }
-        Ok(out)
+        let mut stmt = conn.prepare("SELECT name, data FROM services ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (name, data) = row?;
+            self.open_document("services", &name, &data)
+        })
+        .collect()
     }
 
     pub fn delete_service(&self, name: &str) -> StoreResult<bool> {
@@ -4913,14 +4968,22 @@ impl Datastore {
 
     pub fn list_directional_policies(&self) -> StoreResult<Vec<DirectionalPolicy>> {
         let conn = self.conn()?;
-        let mut stmt = conn
-            .prepare("SELECT data FROM directional_policies ORDER BY is_builtin DESC, name ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(serde_json::from_str(&r?)?);
-        }
-        Ok(out)
+        let mut stmt = conn.prepare(
+            "SELECT name, data FROM directional_policies ORDER BY is_builtin DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (name, data) = row?;
+            self.open_directional_policy(&name, &data)
+        })
+        .collect()
+    }
+
+    fn open_directional_policy(&self, name: &str, stored: &str) -> StoreResult<DirectionalPolicy> {
+        let mut policy: DirectionalPolicy =
+            self.open_document("directional_policies", name, stored)?;
+        policy.decryption_passwords.retain(|p| !p.is_empty());
+        Ok(policy)
     }
 
     pub fn get_directional_policy(&self, name: &str) -> StoreResult<Option<DirectionalPolicy>> {
@@ -4932,7 +4995,8 @@ impl Datastore {
                 |r| r.get(0),
             )
             .optional()?;
-        data.map(|d| Ok(serde_json::from_str(&d)?)).transpose()
+        data.map(|d| self.open_directional_policy(name, &d))
+            .transpose()
     }
 
     pub fn put_directional_policy(&self, policy: &DirectionalPolicy) -> StoreResult<()> {
@@ -4943,7 +5007,7 @@ impl Datastore {
             ));
         }
         let conn = self.conn()?;
-        let data = serde_json::to_string(policy)?;
+        let data = self.seal_document("directional_policies", trimmed, policy)?;
         conn.execute(
             "INSERT INTO directional_policies (name, is_builtin, updated_at, data)
              VALUES (?1, ?2, ?3, ?4)
@@ -8142,6 +8206,51 @@ impl Datastore {
 // Internal Helpers
 // ============================================================================
 
+/// Encrypt the secrets in `document` that are not encrypted. Returns how many there were.
+fn seal_secrets(
+    cipher: &AtRestCipher,
+    table: &str,
+    id: &str,
+    document: &mut serde_json::Value,
+) -> StoreResult<u64> {
+    let mut count = 0;
+    for secret in secrets_in(table, document) {
+        let text = secret.as_str().unwrap_or_default();
+        if !is_encrypted_string(text) {
+            *secret = cipher
+                .encrypt_string(&format!("{table}:{id}"), text)?
+                .into();
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Let `change` work on every document that can have secrets, and store those that it changed.
+/// Returns how many secrets it says that it changed.
+pub(crate) fn change_documents(
+    tx: &rusqlite::Transaction<'_>,
+    mut change: impl FnMut(&str, &str, &mut serde_json::Value) -> StoreResult<u64>,
+) -> StoreResult<u64> {
+    let mut total = 0;
+    for table in DOCUMENTS_WITH_SECRETS {
+        let mut select = tx.prepare(&format!("SELECT name, data FROM {table}"))?;
+        let rows = select
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (id, stored) in rows {
+            let mut document = serde_json::from_str(&stored)?;
+            let changed = change(table, &id, &mut document)?;
+            if changed > 0 {
+                let update = format!("UPDATE {table} SET data = ?1 WHERE name = ?2");
+                tx.execute(&update, params![document.to_string(), id])?;
+                total += changed;
+            }
+        }
+    }
+    Ok(total)
+}
+
 /// A column that is encrypted at rest. `context` and the key of the row are part of what is
 /// authenticated, so that a value cannot be moved to another row.
 pub(crate) struct SecretColumn {
@@ -8177,6 +8286,48 @@ pub(crate) const SECRET_COLUMNS: [SecretColumn; 4] = [
         context: "tip_connector",
     },
 ];
+
+/// Tables whose documents have secrets among other things. Only the secrets are encrypted, so that
+/// losing the key does not lose the rest.
+pub(crate) const DOCUMENTS_WITH_SECRETS: [&str; 2] = ["services", "directional_policies"];
+
+/// The secrets in a document from `table`: API keys of services, and passwords for locked files.
+pub(crate) fn secrets_in<'a>(
+    table: &str,
+    document: &'a mut serde_json::Value,
+) -> Vec<&'a mut serde_json::Value> {
+    use gantry_models::is_secret_name;
+    use serde_json::Value;
+    let Some(document) = document.as_object_mut() else {
+        return Vec::new();
+    };
+    let mut found: Vec<&mut Value> = Vec::new();
+    for (key, value) in document {
+        match (table, key.as_str(), value) {
+            ("directional_policies", "decryption_passwords", Value::Array(passwords)) => {
+                found.extend(passwords);
+            }
+            ("services", "config", Value::Object(config)) => {
+                let secret = config.iter_mut().filter(|(name, _)| is_secret_name(name));
+                found.extend(secret.map(|(_, value)| value));
+            }
+            ("services", "submission_params", Value::Array(params)) => {
+                for param in params.iter_mut().filter_map(Value::as_object_mut) {
+                    let name = param.get("name").and_then(Value::as_str);
+                    if name.is_some_and(is_secret_name) {
+                        let values = param.iter_mut();
+                        let values =
+                            values.filter(|(key, _)| ["value", "default"].contains(&key.as_str()));
+                        found.extend(values.map(|(_, value)| value));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found.retain(|value| value.as_str().is_some_and(|text| !text.is_empty()));
+    found
+}
 
 pub(crate) const RESTORE_MASTER_KEY: &str = "Restore that key. If it is lost for good, start once \
     with --accept-new-master-key; what was encrypted with it then stays unreadable";

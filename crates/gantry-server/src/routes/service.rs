@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
 use axum::Json;
-use gantry_models::{ServiceParam, ServiceSpec, ServiceStage};
+use gantry_models::{is_secret_name, ServiceParam, ServiceSpec, ServiceStage};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -13,19 +13,6 @@ use crate::response::{ok, ApiJson};
 use crate::state::AppState;
 
 const REDACTED_VALUE: &str = "[REDACTED]";
-
-fn is_sensitive_param_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("api_key")
-        || lower.contains("apikey")
-        || lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("credential")
-        || lower.contains("private_key")
-        || lower.contains("auth_header")
-}
 
 /// Redact `ServiceSpec.config` values and hidden/sensitive `submission_params` for non-admin
 /// callers (`F-0ac26612e1`, `F-ecab9c10fb`).
@@ -38,7 +25,7 @@ pub(crate) fn redact_service_spec_for_caller(spec: &mut ServiceSpec, is_admin: b
     }
     spec.submission_params.retain(|p| !p.hide);
     for p in &mut spec.submission_params {
-        if is_sensitive_param_name(&p.name) {
+        if is_secret_name(&p.name) {
             p.value = Value::String(REDACTED_VALUE.to_string());
             p.default = Value::String(REDACTED_VALUE.to_string());
             p.list.clear();
@@ -111,6 +98,23 @@ fn validate_config_value_ssrf(key: &str, val: &Value) -> ApiResult<()> {
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+fn validate_setting(service: &str, key: &str, value: &Value) -> ApiResult<()> {
+    if service != "IcapMultiAv" || key != "endpoints" {
+        return validate_config_value_ssrf(key, value);
+    }
+    // These are ICAP servers, for example `one=icap://10.0.0.10:1344/scan`.
+    match value {
+        Value::Null => Ok(()),
+        Value::String(list) if list.trim().is_empty() => Ok(()),
+        Value::String(list) => gantry_services::parse_icap_av_endpoints(list)
+            .map(drop)
+            .map_err(|err| ApiError::BadRequest(format!("'endpoints' cannot be used: {err}"))),
+        _ => Err(ApiError::BadRequest(
+            "'endpoints' has to be text, with a comma between the addresses".to_string(),
+        )),
     }
 }
 
@@ -268,14 +272,14 @@ pub async fn update_service(
     }
     if let Some(config) = patch.config {
         for (k, v) in &config {
-            validate_config_value_ssrf(k, v)?;
+            validate_setting(&spec.name, k, v)?;
         }
         spec.config = config;
     }
     if let Some(params) = patch.submission_params {
         for p in &params {
-            validate_config_value_ssrf(&p.name, &p.value)?;
-            validate_config_value_ssrf(&p.name, &p.default)?;
+            validate_setting(&spec.name, &p.name, &p.value)?;
+            validate_setting(&spec.name, &p.name, &p.default)?;
         }
         spec.submission_params = params;
     }

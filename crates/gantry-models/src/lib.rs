@@ -53,7 +53,8 @@ pub use result::{
     SectionHeuristic,
 };
 pub use service::{
-    ServiceConfig, ServiceParam, ServiceParamType, ServiceSpec, ServiceStage, ServiceStats,
+    is_secret_name, ServiceConfig, ServiceParam, ServiceParamType, ServiceSpec, ServiceStage,
+    ServiceStats,
 };
 pub use submission::{
     FileTreeNode, ServiceSelection, Submission, SubmissionFile, SubmissionFull, SubmissionParams,

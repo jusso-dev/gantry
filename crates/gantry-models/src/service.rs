@@ -68,6 +68,24 @@ pub struct ServiceParam {
     pub hide: bool,
 }
 
+/// Whether a setting called `name` is a secret, such as an API key.
+pub fn is_secret_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "credential",
+        "private_key",
+        "auth_header",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
 /// Runtime execution metrics for a service.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ServiceStats {

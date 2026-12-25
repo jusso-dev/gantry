@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The audit log can be sent to a SIEM.** Tick **Also send the audit log** when adding a sink, or set `GANTRY_SIEM_AUDIT_EVENTS=true` for those set up through the environment. File names stay in Gantry. Each entry has its hash, so the copy shows if Gantry's own log is altered.
 
 ### Security
+- **API keys that were entered on the Services page, and passwords for locked files in transfer policies, were stored unencrypted** even with encryption at rest on. They are encrypted now; those that are there already, at the next start. Older backups still have them in the clear, so consider replacing the keys.
+- A mistyped switch such as `GANTRY_CLAMAV_FAIL_CLOSED=ture` stops Gantry at start-up. It left the protection off without a word.
 - **A file sent without a marking counted as unrestricted** when it came through ingest, a transfer, or the Submit page. Everybody could see it, and a transfer to a lower system passed for one between equals. It now gets the default marking of whoever sent it, which is their clearance unless they have another, as for other submissions through the API. If you have an integration that sends no marking, let it send one: files with a restricted marking are not looked up at outside services or reported to a SIEM.
 - A badlist or safelist entry with a hash that cannot be right, such as one with a missing digit, is refused. It never matched anything, and nothing said so.
 - Passwords need at least 8 characters, also when `GANTRY_ISM_PASSWORD_POLICY` is off. Before, an administrator could give somebody a password of one letter.
@@ -102,6 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **The Services page refused addresses of ICAP scanners,** so they could only be set up through the environment.
+- The status of the scanners takes settings from the Services page into account. A scanner that was set up there was shown as "not configured", and its fail-closed setting as off.
+- The test of ClamAV fails if it does not detect the EICAR test file. It passed with a remark, so broken signatures went unnoticed. The tests of VirusTotal and MetaDefender use the configured address.
 - **A CAPE sandbox on a private network can be used.** Only loopback and public addresses were allowed, although CAPE is something that people run themselves. On a private network, it also gets files with restricted markings.
 - **Webhooks for transfers can go to hosts on a private network** if an administrator lists them in `GANTRY_CALLBACK_ALLOWED_HOSTS`.
 - **VirusTotal, MetaDefender, and CAPE say when they could not be asked.** An expired key, a used-up limit, or an outage looked the same as "nothing found".

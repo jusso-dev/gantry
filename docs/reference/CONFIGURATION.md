@@ -66,9 +66,9 @@ Write switches such as `--require-mfa` as `--require-mfa` or `--require-mfa=true
 
 An empty `GANTRY_*` variable counts as not set, because Compose files and orchestrators pass on unset variables that way.
 
-### Boolean integration variables
+### Switches of integrations
 
-Integration variables (not server flags) parse booleans themselves and do not share one rule. The accepted "true" values are listed per variable. Unless noted, any other value means `false`.
+Settings such as `GANTRY_CLAMAV_FAIL_CLOSED` take the same values, and Gantry does not start if one of them says anything else.
 
 ---
 
@@ -390,9 +390,11 @@ When a key is active, new writes of these values are encrypted:
 | SSO/OIDC provider records | `sso_providers` table |
 | SIEM sink configurations | `siem_sinks` table |
 | Threat intelligence platform connectors | `tip_connectors` table |
+| API keys, tokens, and other secrets of services | In `services`; the other settings are not encrypted |
+| Passwords for locked files in transfer policies | In `directional_policies` |
 | File content | `filestore/` blobs (`GNTE1` envelope bound to the file's SHA-256) |
 
-- What was stored before encryption was turned on stays readable and is not encrypted by itself. `--change-master-key` encrypts it.
+- What was stored before encryption was turned on stays readable. Secrets of services and transfer policies are encrypted at the next start. `--change-master-key` encrypts everything else.
 
 ### Changing the master key
 
@@ -403,7 +405,7 @@ systemctl start gantry
 ```
 
 - **The file has the new key** (64 hexadecimal characters, or Base64 of 32 bytes; mode `0600`). If there is no such file, Gantry makes a new key and writes it there.
-- **Everything is encrypted again:** stored files, second factors, and the settings of SIEM sinks, single sign-on, and threat intelligence connectors. What was not encrypted before is encrypted as well. To encrypt older data with the key that you have, name that key: `--change-master-key /var/lib/gantry/gantry.master.key`.
+- **Everything in the table above is encrypted again.** What was not encrypted before is encrypted as well. To encrypt older data with the key that you have, name that key: `--change-master-key /var/lib/gantry/gantry.master.key`.
 - **Gantry has to be stopped,** and the command checks that. Every stored file is read and written once, so the time depends on the disk.
 - **An interruption does no harm.** Run the same command again, and it goes on where it stopped. Until it has finished, Gantry does not start.
 - If the key is in the data directory, Gantry uses the new one from then on. The previous one is kept next to it as `gantry.master.key.<id>`. If you give the key with `GANTRY_MASTER_KEY` or `GANTRY_MASTER_KEY_FILE`, change that before you start Gantry.
@@ -634,7 +636,7 @@ Source: `crates/gantry-core/src/directional.rs` (`validate_callback_url`, `deliv
 
 ## 12. Local and on-premises antivirus engines
 
-Each engine is a Gantry service. Service-level settings (enabled, timeout, `fail_closed` and other parameters) can also be set under **Services** (`/manage/services`) or `PUT /api/v4/service/{name}`. Unless noted, environment variables are read each time a file is scanned. `GET /api/v4/av/health` reports ClamAV, MetaDefender Core and ICAP multi-AV status from the same variables; `GET /api/v4/system/mde` reports Microsoft Defender.
+Each engine is a Gantry service. Service-level settings (enabled, timeout, `fail_closed` and other parameters) can also be set under **Services** (`/manage/services`) or `PUT /api/v4/service/{name}`. Unless noted, environment variables are read each time a file is scanned. `GET /api/v4/av/health` reports ClamAV, MetaDefender Core and ICAP multi-AV as they are set up, from the environment or the page; `GET /api/v4/system/mde` reports Microsoft Defender.
 
 The fail-closed settings below decide how an outage is scored. They do not decide whether a file is released: transfers, shares, connectors, the email gateway, diode ingest and ICAP hold or block a file whenever a configured engine gives no verdict.
 
@@ -648,9 +650,9 @@ Source: `crates/gantry-services/src/clamav.rs`.
 | :--- | :--- | :--- | :--- |
 | `GANTRY_CLAMD_ADDR` | `host:port`, optionally prefixed `tcp://` or `clamd://` | Unset (service does nothing) | `clamd` TCP address. |
 | `CLAMD_ADDR` | Same | Unset | Alias, used only if `GANTRY_CLAMD_ADDR` is unset or empty. |
-| `GANTRY_CLAMAV_FAIL_CLOSED` | `1`, `true`, `yes`, `on` (case-insensitive) | Unset | Treat an unreachable `clamd` as a blocking detection (`CLAMAV-2`). |
+| `GANTRY_CLAMAV_FAIL_CLOSED` | `true` or `false` | Unset | Treat an unreachable `clamd` as a blocking detection (`CLAMAV-2`). |
 
-- Precedence for fail-closed: the environment variable can only switch it **on**. Any other value falls through to the service parameter `fail_closed` (default `false`).
+- Fail-closed is on if the environment variable or the service parameter `fail_closed` says so.
 - Cloud metadata hosts and link-local IPs are refused.
 - Restricted files are not sent to a non-loopback `clamd`.
 - Example: `GANTRY_CLAMD_ADDR=127.0.0.1:3310`, `GANTRY_CLAMAV_FAIL_CLOSED=true`
@@ -665,7 +667,7 @@ Source: `crates/gantry-services/src/metadefender_core.rs`.
 | `GANTRY_METADEFENDER_CORE_API_KEY` | String | Unset | API key. |
 | `GANTRY_METADEFENDER_CORE_RULE` | Workflow rule name | Unset | Workflow rule sent with scans. |
 | `GANTRY_METADEFENDER_CORE_MIN_CONSENSUS` | Unsigned integer, minimum 1 | `1` | Number of engines that must detect for a blocking result (`MDCORE-1`). |
-| `GANTRY_METADEFENDER_CORE_FAIL_CLOSED` | `1`, `true`, `yes`, `on` = true; any other value = false | Unset | Treat an unreachable appliance as blocking (`MDCORE-3`). |
+| `GANTRY_METADEFENDER_CORE_FAIL_CLOSED` | `true` or `false` | Unset | Treat an unreachable appliance as blocking (`MDCORE-3`). |
 
 - Precedence: environment variable first, then the service parameter (`rule`, `min_consensus`, `fail_closed`). Unlike ClamAV, `GANTRY_METADEFENDER_CORE_FAIL_CLOSED=false` overrides a service parameter of `true`.
 - An unparseable `MIN_CONSENSUS` falls through to the service parameter.
@@ -681,7 +683,7 @@ Source: `crates/gantry-services/src/icap_av.rs`.
 | Environment variable | Type / values | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `GANTRY_ICAP_AV_ENDPOINTS` | Comma-separated endpoints (see below) | Unset (service does nothing) | ICAP AV servers scanned in parallel. |
-| `GANTRY_ICAP_AV_FAIL_CLOSED` | `1`, `true`, `yes`, `on` = true; other values = false | Unset | Any unreachable engine, or invalid configuration, produces a blocking result (`ICAPAV-3`). |
+| `GANTRY_ICAP_AV_FAIL_CLOSED` | `true` or `false` | Unset | Any unreachable engine, or invalid configuration, produces a blocking result (`ICAPAV-3`). |
 | `GANTRY_ICAP_AV_MIN_CONSENSUS` | Unsigned integer, minimum 1 | `1` | Engines that must detect for a blocking result (`ICAPAV-1`). |
 
 Endpoint formats: `name=icap://host:port/path`, `icap://host:port/path`, or `host:port/path`. The port defaults to `1344` and the path to `/avscan`. Unnamed entries are called `icap-av-1`, `icap-av-2`, and so on. IPv6 uses `[addr]:port`. Entries containing `@` or `\` are rejected.
@@ -697,7 +699,7 @@ Source: `crates/gantry-services/src/mde.rs`.
 | Environment variable | Type / values | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `GANTRY_MDE_LOCAL_CMD` | Path to `mdatp`, or to `MpCmdRun.exe` | Unset (service does nothing) | Local Defender command line. |
-| `GANTRY_MDE_LOCAL_FAIL_CLOSED` | `1`, `true`, `yes` (not `on`) | Unset (`false`) | Treat a failed scan as blocking. |
+| `GANTRY_MDE_LOCAL_FAIL_CLOSED` | `true` or `false` | Unset (`false`) | Treat a failed scan as blocking. |
 | `GANTRY_MDE_LOCAL_TIMEOUT_SECS` | Unsigned integer, clamped to 5 to 300 | `30` | Scan timeout. |
 
 - Configured only from these environment variables, never from per-submission parameters.
@@ -777,7 +779,7 @@ Source: `crates/gantry-services/src/sbom_vuln.rs`, `crates/gantry-services/src/c
 | Environment variable | Type / values | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `GANTRY_OSV_BUNDLE_PATH` | Path to an OSV JSON file (object or array) | Unset | Offline vulnerability advisories. |
-| `GANTRY_OSV_ONLINE` | `true` (case-insensitive) only | Unset (`false`) | Allow online lookups at `https://api.osv.dev` (`/v1/querybatch` and `/v1/vulns/<id>`). |
+| `GANTRY_OSV_ONLINE` | `true` or `false` | Unset (`false`) | Allow online lookups at `https://api.osv.dev` (`/v1/querybatch` and `/v1/vulns/<id>`). |
 
 ### `GANTRY_OSV_BUNDLE_PATH`
 
@@ -789,7 +791,6 @@ Source: `crates/gantry-services/src/sbom_vuln.rs`, `crates/gantry-services/src/c
 
 ### `GANTRY_OSV_ONLINE`
 
-- Only the exact value `true` (any case) enables it. `1` or `yes` do not.
 - Up to 100 components per lookup, and up to 200 advisories. Everything but Windows programs is asked about. Skipped for restricted classifications. Runs in the server process, outside the sandbox.
 - Do not set in air-gapped deployments.
 
@@ -811,8 +812,8 @@ Environment sink IDs: `env-cef-syslog`, `env-splunk-hec`, `env-sentinel-webhook`
 | Environment variable | Type / values | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `GANTRY_SIEM_MIN_SCORE` | Signed integer | `0` | Minimum score for events from environment sinks. |
-| `GANTRY_SIEM_AUDIT_EVENTS` | `1`, `true`, `yes` | Unset (`false`) | Also send audit log entries to environment sinks, except Defender. See below. |
-| `GANTRY_SIEM_ALLOW_RESTRICTED` | `1`, `true`, `yes` | Unset (`false`) | Allow export of restricted classifications. Read for every event. |
+| `GANTRY_SIEM_AUDIT_EVENTS` | `true` or `false` | Unset (`false`) | Also send audit log entries to environment sinks, except Defender. See below. |
+| `GANTRY_SIEM_ALLOW_RESTRICTED` | `true` or `false` | Unset (`false`) | Allow export of restricted classifications. Read for every event. |
 | `GANTRY_SINK_HOSTNAME` | String | Falls back to `HOSTNAME`, then `gantry` | Source host name in events. Non-printable characters removed, maximum 255 characters. |
 
 `GANTRY_SIEM_ALLOW_RESTRICTED`: by default events are dropped if their classification is empty, unparseable, or restricted under the active preset (TLP: `TLP:AMBER+STRICT` and above; PSPF: `PROTECTED` and above, or any caveat or dissemination group). Setting it sends everything.
@@ -872,7 +873,7 @@ Pushes SHA-256 indicators to Defender for files that meet the minimum score. Onl
 
 | Environment variable | Type / values | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `GANTRY_MDE_INDICATOR_PUSH` | `1`, `true`, `yes` | Unset (`false`) | Enables the sink. |
+| `GANTRY_MDE_INDICATOR_PUSH` | `true` or `false` | Unset (`false`) | Enables the sink. |
 | `GANTRY_MDE_TENANT_ID`, `GANTRY_MDE_CLIENT_ID` | See §13 | Unset | Required. If missing, a warning is logged and the sink is not created. |
 | `GANTRY_MDE_CLIENT_SECRET` | See §13 | Unset | Read when sending, not at start-up. |
 | `GANTRY_MDE_API_URL`, `GANTRY_MDE_TOKEN_URL` | See §13 | See §13 | API and token endpoints. |

@@ -27,6 +27,7 @@ pub mod safelist_badlist;
 pub mod sbom_vuln;
 pub mod script_doc;
 pub mod sdk;
+pub mod settings;
 mod shortcuts;
 pub mod threat_feeds;
 pub mod tip;

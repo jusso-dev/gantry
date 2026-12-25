@@ -16,6 +16,7 @@ use gantry_models::{
 };
 use gantry_services::external_intel::{is_restricted_for_egress, is_tlp_red};
 use gantry_services::net_guard::{http_client, is_metadata_host, is_special_purpose};
+use gantry_services::settings;
 use gantry_store::{AuditLogEntry, Datastore, EventHub, SiemSinkRow};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -2255,8 +2256,7 @@ impl SinkManager {
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .unwrap_or(0);
-        let audit_events = std::env::var("GANTRY_SIEM_AUDIT_EVENTS")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let audit_events = settings::switch("GANTRY_SIEM_AUDIT_EVENTS") == Some(true);
 
         // 1. CEF Syslog sink (environment-provisioned; does not overwrite persisted SQLite sinks)
         if let Ok(addr) = std::env::var("GANTRY_SYSLOG_ADDR") {
@@ -2404,11 +2404,7 @@ impl SinkManager {
         }
 
         // 5. Microsoft Defender for Endpoint Threat Indicators sink (closed-loop hash push)
-        let mde_push_enabled = std::env::var("GANTRY_MDE_INDICATOR_PUSH")
-            .ok()
-            .is_some_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            });
+        let mde_push_enabled = settings::switch("GANTRY_MDE_INDICATOR_PUSH") == Some(true);
         if mde_push_enabled && mgr.get_status("env-mde-indicators").is_none() {
             let tenant_id = std::env::var("GANTRY_MDE_TENANT_ID")
                 .ok()
@@ -4137,10 +4133,7 @@ fn is_restricted_for_siem_export(
     classification: &str,
     markings: Option<&ClassificationEngine>,
 ) -> bool {
-    if std::env::var("GANTRY_SIEM_ALLOW_RESTRICTED")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-    {
+    if settings::switch("GANTRY_SIEM_ALLOW_RESTRICTED") == Some(true) {
         return false;
     }
     let trimmed = classification.trim();

@@ -87,15 +87,6 @@ pub struct IcapAvHealthSnapshot {
     pub engines: Vec<IcapAvEngineHealth>,
 }
 
-fn env_bool(key: &str) -> Option<bool> {
-    std::env::var(key).ok().map(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
 /// Parse `GANTRY_ICAP_AV_ENDPOINTS` comma-separated entries.
 ///
 /// Accepted formats per entry:
@@ -719,7 +710,7 @@ impl GantryService for IcapMultiAvService {
         let fail_closed = setting("fail_closed")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-            || env_bool("GANTRY_ICAP_AV_FAIL_CLOSED").unwrap_or(false);
+            || crate::settings::switch("GANTRY_ICAP_AV_FAIL_CLOSED").unwrap_or(false);
 
         let min_consensus = setting("min_consensus")
             .and_then(|v| v.as_u64())

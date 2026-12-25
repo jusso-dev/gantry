@@ -17,6 +17,7 @@ use crate::sdk::{
     heuristic_def, param_def, section_heuristic, service_spec, GantryService, ResultBuilder,
     SectionBuilder, ServiceOutput, ServiceRequest,
 };
+use crate::settings;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -275,18 +276,6 @@ pub(crate) async fn read_json_bounded(mut resp: reqwest::Response) -> Option<Val
     serde_json::from_slice(&buf).ok()
 }
 
-fn non_empty_env(keys: &[&str]) -> Option<String> {
-    for k in keys {
-        if let Ok(v) = std::env::var(k) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
 // ============================================================================
 // 1. OPSWAT MetaDefender Cloud v4 Hash Lookup Service
 // ============================================================================
@@ -332,7 +321,7 @@ impl MetaDefenderService {
             }
         }
         if let Some(k) =
-            non_empty_env(&["GANTRY_METADEFENDER_API_KEY", "GANTRY_METADEFENDER_APIKEY"])
+            settings::text(&["GANTRY_METADEFENDER_API_KEY", "GANTRY_METADEFENDER_APIKEY"])
         {
             return Some(k);
         }
@@ -348,7 +337,7 @@ impl MetaDefenderService {
         self.api_key
             .as_deref()
             .is_some_and(|k| !k.trim().is_empty())
-            || non_empty_env(&["GANTRY_METADEFENDER_API_KEY", "GANTRY_METADEFENDER_APIKEY"])
+            || settings::text(&["GANTRY_METADEFENDER_API_KEY", "GANTRY_METADEFENDER_APIKEY"])
                 .is_some()
     }
 
@@ -358,7 +347,7 @@ impl MetaDefenderService {
                 return u.trim().trim_end_matches('/').to_string();
             }
         }
-        if let Some(u) = non_empty_env(&["GANTRY_METADEFENDER_URL"]) {
+        if let Some(u) = settings::text(&["GANTRY_METADEFENDER_URL"]) {
             return u.trim_end_matches('/').to_string();
         }
         if !self.has_server_api_key() {
@@ -581,7 +570,7 @@ impl VirusTotalService {
                 return Some(k.trim().to_string());
             }
         }
-        if let Some(k) = non_empty_env(&["GANTRY_VT_API_KEY", "GANTRY_VT_APIKEY"]) {
+        if let Some(k) = settings::text(&["GANTRY_VT_API_KEY", "GANTRY_VT_APIKEY"]) {
             return Some(k);
         }
         if let Some(k) = req.param_str("api_key") {
@@ -596,7 +585,7 @@ impl VirusTotalService {
         self.api_key
             .as_deref()
             .is_some_and(|k| !k.trim().is_empty())
-            || non_empty_env(&["GANTRY_VT_API_KEY", "GANTRY_VT_APIKEY"]).is_some()
+            || settings::text(&["GANTRY_VT_API_KEY", "GANTRY_VT_APIKEY"]).is_some()
     }
 
     fn resolve_base_url(&self, req: &ServiceRequest) -> String {
@@ -605,7 +594,7 @@ impl VirusTotalService {
                 return u.trim().trim_end_matches('/').to_string();
             }
         }
-        if let Some(u) = non_empty_env(&["GANTRY_VT_URL"]) {
+        if let Some(u) = settings::text(&["GANTRY_VT_URL"]) {
             return u.trim_end_matches('/').to_string();
         }
         if !self.has_server_api_key() {
@@ -857,7 +846,7 @@ impl CapeSandboxService {
 
     fn has_server_token(&self) -> bool {
         self.token.as_deref().is_some_and(|t| !t.trim().is_empty())
-            || non_empty_env(&["GANTRY_CAPE_TOKEN"]).is_some()
+            || settings::text(&["GANTRY_CAPE_TOKEN"]).is_some()
     }
 
     fn resolve_url(&self, req: &ServiceRequest) -> Option<String> {
@@ -866,7 +855,7 @@ impl CapeSandboxService {
                 return Some(u.trim().trim_end_matches('/').to_string());
             }
         }
-        if let Some(u) = non_empty_env(&["GANTRY_CAPE_URL"]) {
+        if let Some(u) = settings::text(&["GANTRY_CAPE_URL"]) {
             return Some(u.trim_end_matches('/').to_string());
         }
         if !self.has_server_token() {
@@ -885,7 +874,7 @@ impl CapeSandboxService {
                 return Some(t.trim().to_string());
             }
         }
-        if let Some(t) = non_empty_env(&["GANTRY_CAPE_TOKEN"]) {
+        if let Some(t) = settings::text(&["GANTRY_CAPE_TOKEN"]) {
             return Some(t);
         }
         if let Some(t) = req.param_str("token") {

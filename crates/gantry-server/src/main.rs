@@ -263,6 +263,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             None
         }
     };
+    gantry_services::settings::check()?;
     if let Some(path) = &cfg.extra_ca_file {
         let count = std::fs::read(path)
             .map_err(Into::into)

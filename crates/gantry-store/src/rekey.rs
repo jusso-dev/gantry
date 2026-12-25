@@ -14,7 +14,7 @@ use rusqlite::params;
 use uuid::Uuid;
 
 use crate::crypto::{blob_key_id, encrypted_string_key_id, AtRestCipher};
-use crate::datastore::{Datastore, SecretColumn, SECRET_COLUMNS};
+use crate::datastore::{change_documents, secrets_in, Datastore, SecretColumn, SECRET_COLUMNS};
 use crate::error::{StoreError, StoreResult};
 use crate::filestore::{content_matches_key, is_sha256_hex_bytes};
 
@@ -198,27 +198,55 @@ fn rekey_secrets(
             let update = format!("UPDATE {table} SET {value} = ?1 WHERE {key} = ?2");
             for (id, stored) in rows {
                 let context = format!("{context}:{id}");
-                let secret = match (encrypted_string_key_id(&stored), old) {
-                    (None, _) => Ok(stored.clone()),
-                    (Some(key_id), _) if key_id == new.key_id() => continue,
-                    (Some(_), Some(old)) => old.decrypt_string(&context, &stored),
-                    (Some(key_id), None) => Err(StoreError::Crypto(format!(
-                        "it is encrypted with master key '{key_id}'"
-                    ))),
-                };
-                match secret {
-                    Ok(secret) => {
-                        let encrypted = new.encrypt_string(&context, &secret)?;
+                match rekeyed(&context, &stored, old, new) {
+                    Ok(Some(encrypted)) => {
                         tx.execute(&update, params![encrypted, id])?;
                         done.secrets += 1;
                     }
+                    Ok(None) => {}
                     Err(why) => done.unreadable.push(format!("{context}: {why}")),
                 }
             }
         }
+        change_documents(tx, |table, id, document| {
+            let mut changed = 0;
+            for secret in secrets_in(table, document) {
+                let context = format!("{table}:{id}");
+                match rekeyed(&context, secret.as_str().unwrap_or_default(), old, new) {
+                    Ok(Some(encrypted)) => {
+                        *secret = encrypted.into();
+                        changed += 1;
+                    }
+                    Ok(None) => {}
+                    Err(why) => done.unreadable.push(format!("{context}: {why}")),
+                }
+            }
+            done.secrets += changed;
+            Ok(changed)
+        })?;
         Datastore::write_meta(tx, "master_key_id", Some(new.key_id()))?;
         Datastore::write_meta(tx, UNFINISHED, None)
     })
+}
+
+/// `stored` encrypted with `new`, or `None` if it already is.
+fn rekeyed(
+    context: &str,
+    stored: &str,
+    old: Option<&AtRestCipher>,
+    new: &AtRestCipher,
+) -> StoreResult<Option<String>> {
+    let secret = match (encrypted_string_key_id(stored), old) {
+        (None, _) => stored.to_string(),
+        (Some(key_id), _) if key_id == new.key_id() => return Ok(None),
+        (Some(_), Some(old)) => old.decrypt_string(context, stored)?,
+        (Some(key_id), None) => {
+            return Err(StoreError::Crypto(format!(
+                "it is encrypted with master key '{key_id}'"
+            )))
+        }
+    };
+    new.encrypt_string(context, &secret).map(Some)
 }
 
 /// Write a new file that only its owner can read, down to the disk.

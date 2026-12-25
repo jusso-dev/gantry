@@ -37,6 +37,7 @@ use crate::policies::{
 };
 use crate::response::{ok, ApiJson};
 use crate::routes::transfers::refuse_if_connectors_use;
+use crate::scanners::ScannerSettings;
 use crate::state::AppState;
 
 const DEFAULT_INLINE_SCAN_LIMIT_BYTES: usize = 10 * 1024 * 1024;
@@ -44,7 +45,6 @@ const MAX_FEED_IMPORT_ENTRIES: usize = 10_000;
 const DEFAULT_FEED_IMPORT_ENTRIES: usize = 5_000;
 const MAX_FEED_ERRORS: usize = 50;
 const MAX_IOC_VALUE_LEN: usize = 2048;
-const METADEFENDER_DEFAULT_BASE_URL: &str = "https://api.metadefender.com";
 const METADEFENDER_STATUS_CACHE_KEY: &str = "metadefender:status";
 const METADEFENDER_STATUS_TTL_SECS: i64 = 60;
 const METADEFENDER_STATUS_ERROR_TTL_SECS: i64 = 15;
@@ -155,28 +155,6 @@ fn policy_has_enforce_action(policy: &DlpPolicy) -> bool {
         || is_enforce(policy.gov_id_action)
         || is_enforce(policy.pii_action)
         || policy.custom_rules.iter().any(|r| is_enforce(r.action))
-}
-
-fn resolve_metadefender_api_key() -> Option<String> {
-    for var in ["GANTRY_METADEFENDER_API_KEY", "GANTRY_METADEFENDER_APIKEY"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn resolve_metadefender_base_url() -> String {
-    if let Ok(val) = std::env::var("GANTRY_METADEFENDER_URL") {
-        let trimmed = val.trim().trim_end_matches('/');
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    METADEFENDER_DEFAULT_BASE_URL.to_string()
 }
 
 fn push_capped_error(errors: &mut Vec<String>, msg: String) {
@@ -1392,7 +1370,8 @@ pub async fn metadefender_status(
     State(state): State<AppState>,
     caller: CallerAuth,
 ) -> ApiResult<ApiJson<MetaDefenderStatusSnapshot>> {
-    let Some(api_key) = resolve_metadefender_api_key() else {
+    let scanners = ScannerSettings::of(&state);
+    let Some(api_key) = scanners.cloud_key else {
         return ok(MetaDefenderStatusSnapshot {
             configured: false,
             reachable: false,
@@ -1441,7 +1420,7 @@ pub async fn metadefender_status(
         });
     }
 
-    let base_url = resolve_metadefender_base_url();
+    let base_url = scanners.cloud_url;
     let snapshot = match fetch_metadefender_status(&api_key, &base_url).await {
         Ok(snap) => {
             if let Ok(val) = serde_json::to_value(&snap) {
@@ -1662,7 +1641,8 @@ pub(crate) async fn lookup_ioc_inner(
 
     // 3. Query MetaDefender Cloud v4 if an API key is configured, subject to per-user rate
     //    limiting and sanitized error handling (F-5dcb936ef1).
-    if let Some(api_key) = resolve_metadefender_api_key() {
+    let scanners = ScannerSettings::of(state);
+    if let Some(api_key) = scanners.cloud_key {
         let rl = metadefender_user_rate_limiter().check(&user.username);
         if !rl.allowed {
             return Err(ApiError::TooManyRequests(
@@ -1670,7 +1650,7 @@ pub(crate) async fn lookup_ioc_inner(
             ));
         }
 
-        let base_url = resolve_metadefender_base_url();
+        let base_url = scanners.cloud_url;
         let result = lookup_metadefender_ioc(
             &api_key,
             &base_url,
@@ -1754,25 +1734,9 @@ pub async fn av_health(
             .await
             .unwrap_or(0);
 
-    let clamd_addr = std::env::var("GANTRY_CLAMD_ADDR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("CLAMD_ADDR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
-    let clamd_fail_closed = std::env::var("GANTRY_CLAMAV_FAIL_CLOSED")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false);
-
-    let clamav_snap = match clamd_addr {
+    let scanners = ScannerSettings::of(&state);
+    let clamd_fail_closed = scanners.clamd_fail_closed;
+    let clamav_snap = match scanners.clamd_addr {
         Some(ref addr) => gantry_services::check_clamd_health(addr, clamd_fail_closed).await,
         None => gantry_services::ClamAvHealthSnapshot {
             configured: false,
@@ -1788,32 +1752,14 @@ pub async fn av_health(
         },
     };
 
-    let md_core_url = std::env::var("GANTRY_METADEFENDER_CORE_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let md_core_key = std::env::var("GANTRY_METADEFENDER_CORE_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let md_core_fail_closed = std::env::var("GANTRY_METADEFENDER_CORE_FAIL_CLOSED")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false);
-    let md_core_consensus = std::env::var("GANTRY_METADEFENDER_CORE_MIN_CONSENSUS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(1)
-        .max(1);
+    let md_core_fail_closed = scanners.core_fail_closed;
+    let md_core_consensus = scanners.core_min_consensus;
 
-    let md_core_snap = match md_core_url {
+    let md_core_snap = match scanners.core_url {
         Some(ref url) => {
             gantry_services::check_metadefender_core_health(
                 url,
-                md_core_key.as_deref(),
+                scanners.core_key.as_deref(),
                 md_core_fail_closed,
                 md_core_consensus,
             )
@@ -1835,27 +1781,10 @@ pub async fn av_health(
         },
     };
 
-    let icap_av_raw = std::env::var("GANTRY_ICAP_AV_ENDPOINTS")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let icap_av_fail_closed = std::env::var("GANTRY_ICAP_AV_FAIL_CLOSED")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false);
-    let icap_av_consensus = std::env::var("GANTRY_ICAP_AV_MIN_CONSENSUS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(1)
-        .max(1);
     let icap_av_snap = gantry_services::check_icap_av_health(
-        icap_av_raw.as_deref(),
-        icap_av_fail_closed,
-        icap_av_consensus,
+        scanners.icap_endpoints.as_deref(),
+        scanners.icap_fail_closed,
+        scanners.icap_min_consensus,
     )
     .await;
 
@@ -1872,12 +1801,8 @@ pub async fn av_health(
     let mde_indicator_sinks_count = mde_indicator_sinks.len();
     let mde_indicator_sinks_enabled = mde_indicator_sinks.iter().filter(|s| s.enabled).count();
 
-    let md_cloud_key = std::env::var("GANTRY_METADEFENDER_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let vt_key = std::env::var("GANTRY_VT_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let md_cloud_key = scanners.cloud_key;
+    let vt_key = scanners.virustotal_key;
 
     let any_fail_closed_degraded =
         (clamav_snap.configured && clamav_snap.fail_closed && !clamav_snap.reachable)
@@ -2213,12 +2138,12 @@ pub async fn av_health(
         "icap_multi_av": icap_av_snap,
         "metadefender_cloud": {
             "configured": md_cloud_key.is_some(),
-            "endpoint": "https://api.metadefender.com/v4",
+            "endpoint": format!("{}/v4", scanners.cloud_url),
             "key_hint": md_cloud_key.as_deref().map(redact_secret_hint),
         },
         "virustotal": {
             "configured": vt_key.is_some(),
-            "endpoint": "https://www.virustotal.com/api/v3",
+            "endpoint": format!("{}/api/v3", scanners.virustotal_url),
             "key_hint": vt_key.as_deref().map(redact_secret_hint),
         },
     }))
@@ -2236,6 +2161,7 @@ pub async fn av_test(
     AdminUser(admin): AdminUser,
     Json(req): Json<AvTestRequest>,
 ) -> ApiResult<ApiJson<Value>> {
+    let scanners = ScannerSettings::of(&state);
     let engine = req.engine.trim().to_ascii_lowercase();
     let start = std::time::Instant::now();
 
@@ -2256,38 +2182,28 @@ pub async fn av_test(
                 json!({ "rule_count": rule_count }),
             )
         }
-        "clamav" => {
-            let addr = std::env::var("GANTRY_CLAMD_ADDR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("CLAMD_ADDR")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                });
-            match addr {
-                None => (
-                    false,
-                    false,
-                    "ClamAV is not configured (set GANTRY_CLAMD_ADDR, e.g. clamav:3310)."
-                        .to_string(),
-                    json!({}),
-                ),
-                Some(ref endpoint) => {
-                    let health = gantry_services::check_clamd_health(endpoint, false).await;
-                    if !health.reachable {
-                        (
-                            true,
-                            false,
-                            format!(
-                                "ClamAV at {endpoint} unreachable: {}",
-                                health.error.as_deref().unwrap_or("connection failed")
-                            ),
-                            json!({ "health": health }),
-                        )
-                    } else {
-                        let eicar = build_inert_eicar_bytes();
-                        match gantry_services::scan_clamd_tcp(endpoint, &eicar).await {
+        "clamav" => match scanners.clamd_addr {
+            None => (
+                false,
+                false,
+                "ClamAV is not configured (set GANTRY_CLAMD_ADDR, e.g. clamav:3310).".to_string(),
+                json!({}),
+            ),
+            Some(ref endpoint) => {
+                let health = gantry_services::check_clamd_health(endpoint, false).await;
+                if !health.reachable {
+                    (
+                        true,
+                        false,
+                        format!(
+                            "ClamAV at {endpoint} unreachable: {}",
+                            health.error.as_deref().unwrap_or("connection failed")
+                        ),
+                        json!({ "health": health }),
+                    )
+                } else {
+                    let eicar = build_inert_eicar_bytes();
+                    match gantry_services::scan_clamd_tcp(endpoint, &eicar).await {
                             Ok(gantry_services::ClamScanOutcome::Found(sig)) => (
                                 true,
                                 true,
@@ -2296,8 +2212,8 @@ pub async fn av_test(
                             ),
                             Ok(gantry_services::ClamScanOutcome::Clean) => (
                                 true,
-                                true,
-                                "ClamAV reachable and responded to zINSTREAM probe (note: EICAR returned clean).".to_string(),
+                                false,
+                                "ClamAV answered, but did not detect the EICAR test file. Check its signatures: it may detect nothing.".to_string(),
                                 json!({ "health": health }),
                             ),
                             Ok(gantry_services::ClamScanOutcome::Error(err)) => (
@@ -2313,10 +2229,9 @@ pub async fn av_test(
                                 json!({ "health": health }),
                             ),
                         }
-                    }
                 }
             }
-        }
+        },
         "mde_local" => {
             let cmd = std::env::var("GANTRY_MDE_LOCAL_CMD")
                 .ok()
@@ -2382,48 +2297,38 @@ pub async fn av_test(
                 serde_json::to_value(&res).unwrap_or_else(|_| json!({})),
             )
         }
-        "metadefender_core" => {
-            let url = std::env::var("GANTRY_METADEFENDER_CORE_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            let key = std::env::var("GANTRY_METADEFENDER_CORE_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            match url {
-                None => (
+        "metadefender_core" => match scanners.core_url {
+            None => (
+                false,
+                false,
+                "MetaDefender Core is not configured (set GANTRY_METADEFENDER_CORE_URL)."
+                    .to_string(),
+                json!({}),
+            ),
+            Some(ref endpoint) => {
+                let snap = gantry_services::check_metadefender_core_health(
+                    endpoint,
+                    scanners.core_key.as_deref(),
                     false,
-                    false,
-                    "MetaDefender Core is not configured (set GANTRY_METADEFENDER_CORE_URL)."
-                        .to_string(),
-                    json!({}),
-                ),
-                Some(ref endpoint) => {
-                    let snap = gantry_services::check_metadefender_core_health(
-                        endpoint,
-                        key.as_deref(),
-                        false,
-                        1,
+                    1,
+                )
+                .await;
+                let msg = if snap.reachable {
+                    format!(
+                        "MetaDefender Core reachable at {endpoint} with {}/{} active AV engine(s).",
+                        snap.active_engines, snap.total_engines
                     )
-                    .await;
-                    let msg = if snap.reachable {
-                        format!(
-                            "MetaDefender Core reachable at {endpoint} with {}/{} active AV engine(s).",
-                            snap.active_engines, snap.total_engines
-                        )
-                    } else {
-                        format!(
-                            "MetaDefender Core unreachable at {endpoint}: {}",
-                            snap.error.as_deref().unwrap_or("connection failed")
-                        )
-                    };
-                    (true, snap.reachable, msg, json!({ "health": snap }))
-                }
+                } else {
+                    format!(
+                        "MetaDefender Core unreachable at {endpoint}: {}",
+                        snap.error.as_deref().unwrap_or("connection failed")
+                    )
+                };
+                (true, snap.reachable, msg, json!({ "health": snap }))
             }
-        }
+        },
         "icap_multi_av" => {
-            let raw = std::env::var("GANTRY_ICAP_AV_ENDPOINTS")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
+            let raw = scanners.icap_endpoints;
             if raw.is_none() {
                 (
                     false,
@@ -2441,105 +2346,89 @@ pub async fn av_test(
                 (true, ok_flag, msg, json!({ "health": snap }))
             }
         }
-        "metadefender_cloud" => {
-            let key = std::env::var("GANTRY_METADEFENDER_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            match key {
-                None => (
-                    false,
-                    false,
-                    "MetaDefender Cloud is not configured (set GANTRY_METADEFENDER_API_KEY)."
-                        .to_string(),
-                    json!({}),
-                ),
-                Some(ref api_key) => {
-                    match gantry_services::fetch_metadefender_status(
-                        api_key,
-                        "https://api.metadefender.com",
-                    )
-                    .await
-                    {
-                        Ok(snap) => {
-                            let ok_flag = snap.reachable && snap.error.is_none();
-                            let msg = if ok_flag {
-                                format!(
-                                    "MetaDefender Cloud API key verified (license: {}).",
-                                    snap.license_type
-                                )
-                            } else {
-                                format!(
-                                    "MetaDefender Cloud check failed: {}",
-                                    snap.error.as_deref().unwrap_or("unreachable")
-                                )
-                            };
-                            (
-                                true,
-                                ok_flag,
-                                msg,
-                                serde_json::to_value(&snap).unwrap_or_else(|_| json!({})),
+        "metadefender_cloud" => match scanners.cloud_key {
+            None => (
+                false,
+                false,
+                "MetaDefender Cloud is not configured (set GANTRY_METADEFENDER_API_KEY)."
+                    .to_string(),
+                json!({}),
+            ),
+            Some(ref api_key) => {
+                match gantry_services::fetch_metadefender_status(api_key, &scanners.cloud_url).await
+                {
+                    Ok(snap) => {
+                        let ok_flag = snap.reachable && snap.error.is_none();
+                        let msg = if ok_flag {
+                            format!(
+                                "MetaDefender Cloud API key verified (license: {}).",
+                                snap.license_type
                             )
+                        } else {
+                            format!(
+                                "MetaDefender Cloud check failed: {}",
+                                snap.error.as_deref().unwrap_or("unreachable")
+                            )
+                        };
+                        (
+                            true,
+                            ok_flag,
+                            msg,
+                            serde_json::to_value(&snap).unwrap_or_else(|_| json!({})),
+                        )
+                    }
+                    Err(err) => (
+                        true,
+                        false,
+                        format!("MetaDefender Cloud request failed: {err}"),
+                        json!({}),
+                    ),
+                }
+            }
+        },
+        "virustotal" => match scanners.virustotal_key {
+            None => (
+                false,
+                false,
+                "VirusTotal v3 is not configured (set GANTRY_VT_API_KEY).".to_string(),
+                json!({}),
+            ),
+            Some(ref api_key) => {
+                const EICAR_SHA256: &str =
+                    "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
+                let url = format!("{}/api/v3/files/{EICAR_SHA256}", scanners.virustotal_url);
+                match gantry_services::net_guard::http_client()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                {
+                    Ok(client) => match client.get(&url).header("x-apikey", api_key).send().await {
+                        Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            let ok_flag = code == 200 || code == 404;
+                            let msg = if ok_flag {
+                                format!("VirusTotal v3 API key verified (HTTP {code} on EICAR hash lookup).")
+                            } else {
+                                format!("VirusTotal v3 returned HTTP {code}.")
+                            };
+                            (true, ok_flag, msg, json!({ "http_status": code }))
                         }
                         Err(err) => (
                             true,
                             false,
-                            format!("MetaDefender Cloud request failed: {err}"),
+                            format!("VirusTotal v3 request failed: {err}"),
                             json!({}),
                         ),
-                    }
+                    },
+                    Err(err) => (
+                        true,
+                        false,
+                        format!("Failed to build HTTP client: {err}"),
+                        json!({}),
+                    ),
                 }
             }
-        }
-        "virustotal" => {
-            let key = std::env::var("GANTRY_VT_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            match key {
-                None => (
-                    false,
-                    false,
-                    "VirusTotal v3 is not configured (set GANTRY_VT_API_KEY).".to_string(),
-                    json!({}),
-                ),
-                Some(ref api_key) => {
-                    const EICAR_SHA256: &str =
-                        "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
-                    let url = format!("https://www.virustotal.com/api/v3/files/{EICAR_SHA256}");
-                    match gantry_services::net_guard::http_client()
-                        .timeout(std::time::Duration::from_secs(10))
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                    {
-                        Ok(client) => {
-                            match client.get(&url).header("x-apikey", api_key).send().await {
-                                Ok(resp) => {
-                                    let code = resp.status().as_u16();
-                                    let ok_flag = code == 200 || code == 404;
-                                    let msg = if ok_flag {
-                                        format!("VirusTotal v3 API key verified (HTTP {code} on EICAR hash lookup).")
-                                    } else {
-                                        format!("VirusTotal v3 returned HTTP {code}.")
-                                    };
-                                    (true, ok_flag, msg, json!({ "http_status": code }))
-                                }
-                                Err(err) => (
-                                    true,
-                                    false,
-                                    format!("VirusTotal v3 request failed: {err}"),
-                                    json!({}),
-                                ),
-                            }
-                        }
-                        Err(err) => (
-                            true,
-                            false,
-                            format!("Failed to build HTTP client: {err}"),
-                            json!({}),
-                        ),
-                    }
-                }
-            }
-        }
+        },
         other => {
             return Err(ApiError::BadRequest(format!(
                 "Unknown AV/intel engine '{other}'; expected yara, clamav, mde_local, mde_cloud, metadefender_core, icap_multi_av, metadefender_cloud, or virustotal"
