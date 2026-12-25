@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 
 use super::text_encoding::{cp1252_char, decode_utf16_strict};
 use super::{
-    file_name, is_timed_out, make_item, protect_bytes_with_depth, sanitize_filename_component,
-    sha256_hex, ReportCollector,
+    file_name, is_timed_out, make_item, percent_encoded, protect_bytes_with_depth,
+    sanitize_filename_component, sha256_hex, ReportCollector,
 };
 
 const MAX_MIME_PARTS: usize = 64;
@@ -344,6 +344,24 @@ fn param_name_candidates(params: &[(String, String)], key: &str) -> Vec<String> 
     out
 }
 
+/// A name as a parameter of a header: in quotes, or encoded (RFC 2231) if it has letters beyond
+/// English ones.
+fn name_param(key: &str, name: &str) -> String {
+    if name.is_ascii() {
+        return format!("; {key}=\"{name}\"");
+    }
+    format!("; {key}*=UTF-8''{}", percent_encoded(name))
+}
+
+/// A word without anything that has a meaning in a header.
+fn token(value: &str) -> String {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    value
+        .chars()
+        .map(|c| if is_plain(c) { c } else { '_' })
+        .collect()
+}
+
 /// Distinct attachment names declared by a part, `Content-Disposition` first.
 fn declared_part_names(ct: &[(String, String)], cd: &[(String, String)]) -> Vec<String> {
     let mut names = param_name_candidates(cd, "filename");
@@ -545,12 +563,12 @@ fn walk_mime(
         set_or_replace_header(
             &mut headers,
             "Content-Type",
-            format!("{media_type}; name=\"{name}\""),
+            format!("{media_type}{}", name_param("name", &name)),
         );
         set_or_replace_header(
             &mut headers,
             "Content-Disposition",
-            format!("attachment; filename=\"{name}\""),
+            format!("attachment{}", name_param("filename", &name)),
         );
     }
     set_or_replace_header(
@@ -2051,12 +2069,12 @@ fn process_mime_entity(
         set_or_replace_header(
             &mut kept_headers,
             "Content-Type",
-            format!("{content_type}; name=\"{safe_att_name}\""),
+            format!("{content_type}{}", name_param("name", &safe_att_name)),
         );
         set_or_replace_header(
             &mut kept_headers,
             "Content-Disposition",
-            format!("attachment; filename=\"{safe_att_name}\""),
+            format!("attachment{}", name_param("filename", &safe_att_name)),
         );
         entity_modified = true;
     }
@@ -2073,7 +2091,7 @@ fn process_mime_entity(
         set_or_replace_header(
             &mut kept_headers,
             "Content-Type",
-            format!("{content_type}; name=\"{safe_att_name}\""),
+            format!("{content_type}{}", name_param("name", &safe_att_name)),
         );
         let kind = if disposition.is_empty() {
             "attachment"
@@ -2083,7 +2101,7 @@ fn process_mime_entity(
         set_or_replace_header(
             &mut kept_headers,
             "Content-Disposition",
-            format!("{kind}; filename=\"{safe_att_name}\""),
+            format!("{kind}{}", name_param("filename", &safe_att_name)),
         );
         entity_modified = true;
     }
@@ -2207,12 +2225,15 @@ fn process_mime_entity(
             set_or_replace_header(
                 &mut kept_headers,
                 "Content-Type",
-                format!("text/plain; charset=\"utf-8\"; name=\"{ph_name}\""),
+                format!(
+                    "text/plain; charset=\"utf-8\"{}",
+                    name_param("name", &ph_name)
+                ),
             );
             set_or_replace_header(
                 &mut kept_headers,
                 "Content-Disposition",
-                format!("attachment; filename=\"{ph_name}\""),
+                format!("attachment{}", name_param("filename", &ph_name)),
             );
             set_or_replace_header(
                 &mut kept_headers,
@@ -2294,7 +2315,7 @@ fn process_mime_entity(
             // An invitation is only recognised with its `method` parameter and as an inline part.
             if final_mime == "text/calendar" && !explicit_attachment {
                 let method = get_param(&ct_params, "method")
-                    .map(|m| format!("; method={}", sanitize_filename_component(m)))
+                    .map(|m| format!("; method={}", token(m)))
                     .unwrap_or_default();
                 set_or_replace_header(
                     &mut kept_headers,
@@ -2311,15 +2332,18 @@ fn process_mime_entity(
             }
 
             let ct_val = if is_html_or_svg {
-                format!("{final_mime}; charset=\"utf-8\"; name=\"{final_att_name}\"")
+                format!(
+                    "{final_mime}; charset=\"utf-8\"{}",
+                    name_param("name", &final_att_name)
+                )
             } else {
-                format!("{final_mime}; name=\"{final_att_name}\"")
+                format!("{final_mime}{}", name_param("name", &final_att_name))
             };
             set_or_replace_header(&mut kept_headers, "Content-Type", ct_val);
             set_or_replace_header(
                 &mut kept_headers,
                 "Content-Disposition",
-                format!("{disp_kind}; filename=\"{final_att_name}\""),
+                format!("{disp_kind}{}", name_param("filename", &final_att_name)),
             );
             set_or_replace_header(
                 &mut kept_headers,
@@ -2356,12 +2380,15 @@ fn process_mime_entity(
                 set_or_replace_header(
                     &mut kept_headers,
                     "Content-Type",
-                    format!("text/plain; charset=\"utf-8\"; name=\"{ph_name}\""),
+                    format!(
+                        "text/plain; charset=\"utf-8\"{}",
+                        name_param("name", &ph_name)
+                    ),
                 );
                 set_or_replace_header(
                     &mut kept_headers,
                     "Content-Disposition",
-                    format!("attachment; filename=\"{ph_name}\""),
+                    format!("attachment{}", name_param("filename", &ph_name)),
                 );
                 set_or_replace_header(
                     &mut kept_headers,
@@ -2395,7 +2422,10 @@ fn process_mime_entity(
                 set_or_replace_header(
                     &mut kept_headers,
                     "Content-Type",
-                    format!("{content_type}; charset=\"utf-8\"; name=\"{safe_att_name}\""),
+                    format!(
+                        "{content_type}; charset=\"utf-8\"{}",
+                        name_param("name", &safe_att_name)
+                    ),
                 );
                 set_or_replace_header(
                     &mut kept_headers,
@@ -2817,6 +2847,54 @@ mod tests {
         assert!(rep2.sanitisation_items.is_empty());
         assert!(rep2.issue_items.is_empty());
         assert_eq!(out2.as_deref(), Some(clean.as_slice()));
+    }
+
+    #[test]
+    fn an_attachment_keeps_a_name_in_any_language() {
+        let protect = |eml: &[u8]| {
+            let (sha, mut nested) = (sha256_hex(eml), 0);
+            let policy = CdrPolicy::preset_default();
+            let name = "a.eml";
+            let now = Instant::now();
+            protect_eml(
+                eml,
+                "document/email",
+                name,
+                name,
+                &sha,
+                &policy,
+                0,
+                &mut nested,
+                now,
+            )
+        };
+        for (header, name) in [
+            (
+                "filename*=UTF-8''Caf%C3%A9%20men%C3%BC.html",
+                "Café menü.html",
+            ),
+            ("filename=\"=?utf-8?B?5aCx5ZGKLmh0bWw=?=\"", "報告.html"),
+            (
+                "filename=\"Annual report (1).html\"",
+                "Annual report (1).html",
+            ),
+        ] {
+            let eml = format!(
+                "From: a@example.org\r\nTo: b@example.org\r\nMIME-Version: 1.0\r\n\
+                 Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\
+                 Content-Type: text/html\r\nContent-Disposition: attachment; {header}\r\n\r\n\
+                 <p>Menu</p><script>a()</script>\r\n--B--\r\n"
+            );
+            let (report, clean) = protect(eml.as_bytes());
+            let clean = clean.unwrap_or_else(|| panic!("{:?}", report.issue_items));
+            assert!(clean.is_ascii(), "{header}");
+            let parts = extract_mime_parts(&clean).unwrap();
+            let page = parts.iter().find(|part| part.name == name);
+            let page =
+                page.unwrap_or_else(|| panic!("{header}: {}", String::from_utf8_lossy(&clean)));
+            assert!(!String::from_utf8_lossy(&page.bytes).contains("script"));
+            assert_eq!(protect(&clean).0.outcome, CdrOutcome::Clean, "{header}");
+        }
     }
 
     #[test]

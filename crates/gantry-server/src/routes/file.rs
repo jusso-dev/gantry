@@ -4,8 +4,7 @@ use std::io::{Cursor, Write};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA,
-    X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -17,6 +16,7 @@ use gantry_models::{
     OntologyRecord, ResultSection, User,
 };
 use gantry_services::cdr::{CdrReport, DisarmedElement};
+use gantry_services::safe_name;
 use gantry_store::{redact_analysis_result, BlobStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +26,7 @@ use zip::ZipWriter;
 
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
-use crate::response::{ok, ApiJson};
+use crate::response::{ok, save_as, ApiJson};
 use crate::state::AppState;
 
 const MAX_STRINGS_SCAN_BYTES: usize = 4 * 1024 * 1024;
@@ -463,7 +463,7 @@ pub async fn download_file(
         )?;
     }
 
-    let safe_name = sanitize_download_name(query.name.as_deref().unwrap_or(&sha_lower));
+    let safe_name = safe_name(query.name.as_deref().unwrap_or(&sha_lower), "sample.bin");
 
     if encoding == "cart" {
         let cart_filename = if safe_name.ends_with(".cart") {
@@ -494,10 +494,7 @@ pub async fn download_file(
             CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         );
-        if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{cart_filename}\""))
-        {
-            resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-        }
+        save_as(resp.headers_mut(), &cart_filename, "sample.cart");
         attach_download_security_headers(resp.headers_mut());
         return Ok(resp);
     }
@@ -547,9 +544,7 @@ pub async fn download_file(
         *resp.status_mut() = StatusCode::OK;
         resp.headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
-        if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{zip_filename}\"")) {
-            resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-        }
+        save_as(resp.headers_mut(), &zip_filename, "sample.zip");
         attach_download_security_headers(resp.headers_mut());
         return Ok(resp);
     }
@@ -566,9 +561,7 @@ pub async fn download_file(
         resp.headers_mut().insert(CONTENT_TYPE, ct);
     }
     if safe_inline_mime.is_none() {
-        if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
-            resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-        }
+        save_as(resp.headers_mut(), &safe_name, "sample.bin");
     }
     attach_download_security_headers(resp.headers_mut());
     Ok(resp)
@@ -629,24 +622,6 @@ fn rc4_apply(key: &[u8], data: &mut [u8]) {
         s.swap(i as usize, j as usize);
         let k = s[s[i as usize].wrapping_add(s[j as usize]) as usize];
         *b ^= k;
-    }
-}
-
-fn sanitize_download_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "sample.bin".to_string()
-    } else {
-        cleaned
     }
 }
 
@@ -828,7 +803,7 @@ pub async fn disarm_file(
         return Ok(resp);
     }
 
-    let safe_filename = sanitize_download_name(&report.sanitized_filename);
+    let filename = report.sanitized_filename;
     let disarmed_count = report.disarmed_items.len();
     let engine_header = report.engine;
     let mime = report.mime;
@@ -844,9 +819,7 @@ pub async fn disarm_file(
             HeaderValue::from_static("application/octet-stream"),
         );
     }
-    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_filename}\"")) {
-        resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-    }
+    save_as(resp.headers_mut(), &filename, "sample.bin");
     resp.headers_mut().insert(
         HeaderName::from_static("x-gantry-cdr-outcome"),
         HeaderValue::from_static(cdr_outcome),

@@ -15,6 +15,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use gantry_models::{ConnectorKind, MftEndpointConfig};
 use gantry_services::net_guard::{is_metadata_host, is_never_a_server};
+use gantry_services::with_plain_letters;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -247,7 +248,11 @@ fn sanitize_leaf_filename(raw: &str) -> String {
         .unwrap_or("object.bin")
         .trim();
     const MAX_CHARS: usize = 128;
-    let mut clean: String = leaf
+    // `é` becomes `e`, because not every server takes other letters.
+    let plain = with_plain_letters(leaf);
+    let mut clean: String = plain
+        .as_deref()
+        .unwrap_or(leaf)
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
@@ -2053,6 +2058,7 @@ mod tests {
         assert_eq!((short.len(), short.ends_with("n.csv")), (128, true));
         assert_eq!(sanitize_leaf_filename(&"n".repeat(240)).len(), 128);
         assert_eq!(sanitize_leaf_filename("a/b c.csv"), "b_c.csv");
+        assert_eq!(sanitize_leaf_filename("Résumé.docx"), "Resume.docx");
     }
 
     #[test]

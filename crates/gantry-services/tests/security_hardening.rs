@@ -1473,6 +1473,31 @@ fn a_title_that_a_document_shows_stays_when_its_metadata_goes() {
 }
 
 #[test]
+fn nothing_is_left_of_a_dangerous_formula_and_the_sheet_stays_valid() {
+    let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c r="A1"><f t="shared" ref="A1:A3" si="4">cmd|'/c calc'!B1</f><v>1</v></c><c r="A2"><f t="shared" si="4"/><v>2</v></c><c r="A3"><f t="shared" si="4"></f><v>3</v></c><c r="A4"><f t="shared" si="5"/><v>4</v></c></row></sheetData><conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>cmd|'/c calc'!B1</formula></cfRule><cfRule type="expression" priority="2"><formula>A1&gt;1</formula></cfRule></conditionalFormatting><dataValidations><dataValidation type="list" sqref="B1"><formula1>"yes|no,maybe"</formula1></dataValidation></dataValidations></worksheet>"#;
+    let table = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><tableColumns><tableColumn id="1" name="a"><calculatedColumnFormula>cmd|'/c calc'!B1</calculatedColumnFormula></tableColumn></tableColumns></table>"#;
+    let parts = [
+        ("xl/workbook.xml", "<workbook/>"),
+        ("xl/worksheets/sheet1.xml", sheet),
+        ("xl/tables/table1.xml", table),
+    ];
+    let kind = "document/office/excel";
+    let after = rebuilt_part(&parts, kind, "a.xlsx", "xl/worksheets/sheet1.xml");
+    for kept in [
+        r#"<c r="A1"><v>1</v></c><c r="A2"><v>2</v></c><c r="A3"><v>3</v></c>"#,
+        r#"<c r="A4"><f t="shared" si="5"/><v>4</v></c>"#,
+        "<formula>0</formula>",
+        "<formula>A1&gt;1</formula>",
+        "yes|no,maybe",
+    ] {
+        assert!(after.contains(kept), "{kept}: {after}");
+    }
+    assert!(!after.contains("calc"), "{after}");
+    let after = rebuilt_part(&parts, kind, "a.xlsx", "xl/tables/table1.xml");
+    assert!(after.contains("Formula>0</"), "{after}");
+}
+
+#[test]
 fn a_bar_in_a_text_or_a_sheet_name_does_not_make_a_formula_dangerous() {
     let formulas = [
         ("A1&amp;\" | \"&amp;B1", true),

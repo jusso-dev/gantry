@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- **File names keep their letters.** `Résumé (final).docx` was downloaded as `R_sum___final_.docx`, and attachments in rebuilt emails and the names in rebuild reports were changed in the same way. Only what is dangerous in a name is replaced now. Connectors to other servers still send plain letters, with `e` for `é`.
+- **What is left of a removed formula no longer upsets Excel.** Cells that share a removed formula, and formulas in rules, data validation, table columns, and charts, are now treated like those in cells.
 - **Cleaned Office files with freeform shapes were damaged.** The rebuild took the start of a shape's outline for a tracked change of Word and removed it. That affects presentations, documents, and workbooks with icons, curves, or converted drawings.
 - **Charts disappeared from cleaned OpenDocument files**, and files with a WMF drawing could no longer be opened in LibreOffice. Charts, formulas, and embedded tables are now rebuilt with the document.
 - **Text disappeared from cleaned RTF files:** the words of links, tables of contents, and other fields. They are kept now, without the link.

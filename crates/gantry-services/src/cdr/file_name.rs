@@ -4,6 +4,8 @@
 //! sender declares do not change that. An engine therefore only makes a file safe when it cleans the
 //! format that the name opens as: cleaning `a.bat` as an email leaves every command in it working.
 
+use unicode_normalization::UnicodeNormalization as _;
+
 /// Extensions that no program opens by itself, or that open as plain text. Any engine may clean
 /// these. Server page extensions such as `.php` are here because downloads are often named after
 /// the page that sent them.
@@ -256,6 +258,57 @@ fn extensions(filename: &str) -> Vec<String> {
         .collect()
 }
 
+/// A name for a file that is handed on. Letters of every language, spaces, and most punctuation stay.
+/// Replaced is what Windows does not allow, what looks like a separator, and what cannot be seen.
+pub fn safe_name(raw: &str, fallback: &str) -> String {
+    /// Room for what is added to a name on the way, within the 255 bytes that disks allow.
+    const MAX_BYTES: usize = 200;
+    let is_unsafe = |c: char| {
+        matches!(
+            c,
+            '\\' | '/' | ':' | '*' | '?' | '<' | '>' | '|' | ';'
+            // Slashes, backslashes, and a colon of other kinds.
+                | '\u{2044}' | '\u{2215}' | '\u{2216}' | '\u{29F5}' | '\u{29F8}' | '\u{29F9}'
+                | '\u{FE68}' | '\u{FF0F}' | '\u{FF1A}' | '\u{FF3C}'
+                | '\u{E000}'..='\u{F8FF}'
+                | '\u{FFF0}'..='\u{FFFF}'
+        )
+    };
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let clean: String = leaf
+        .nfc()
+        .filter(|c| !is_unseen(*c))
+        .map(|c| if is_unsafe(c) { '_' } else { c })
+        .collect();
+    let clean = clean.trim().trim_end_matches(['.', ' ']);
+    if clean.trim_matches(['.', ' ', '_']).is_empty() && !clean.contains('_') {
+        return fallback.to_string();
+    }
+    // Windows takes `con.txt` and the like for a device, whatever the extension.
+    let stem = clean.split('.').next().unwrap_or(clean).trim_end();
+    let is_device = matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+    ) || (stem.len() == 4
+        && stem.is_ascii()
+        && matches!(stem[..3].to_ascii_uppercase().as_str(), "COM" | "LPT")
+        && stem.ends_with(|c: char| c.is_ascii_digit()));
+    if is_device {
+        return format!("_{clean}");
+    }
+    if clean.len() <= MAX_BYTES {
+        return clean.to_string();
+    }
+    // The extension decides how the file is checked and opened, so shorten what comes before it.
+    let ext_at = clean.rfind('.').filter(|at| clean.len() - at <= 16);
+    let ext = ext_at.map_or("", |at| &clean[at..]);
+    let mut end = MAX_BYTES - ext.len();
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ext}", &clean[..end])
+}
+
 fn is_unseen(c: char) -> bool {
     c.is_control()
         || matches!(
@@ -378,6 +431,34 @@ pub fn is_known(filename: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_kept_but_for_what_is_dangerous() {
+        for (name, expected) in [
+            (
+                "Résumé – été (final) & more.docx",
+                "Résumé – été (final) & more.docx",
+            ),
+            ("e\u{301}te\u{301}.txt", "été.txt"),
+            ("報告 1.xlsx", "報告 1.xlsx"),
+            ("a/b\\c:d*e?.txt", "c_d_e_.txt"),
+            ("a\u{2215}b\u{FF0F}c.txt", "a_b_c.txt"),
+            ("invoice\u{202E}fdp.exe ", "invoicefdp.exe"),
+            ("a\r\nb\0.txt", "ab.txt"),
+            ("notes.txt. . ", "notes.txt"),
+            ("con.txt", "_con.txt"),
+            ("COM1", "_COM1"),
+            ("console.txt", "console.txt"),
+            (".gitignore", ".gitignore"),
+            ("..", "none"),
+            (" ", "none"),
+            ("", "none"),
+        ] {
+            assert_eq!(safe_name(name, "none"), expected, "{name:?}");
+        }
+        let long = safe_name(&format!("{}.docx", "é".repeat(300)), "none");
+        assert!(long.len() <= 200 && long.ends_with("é.docx"), "{long}");
+    }
 
     #[test]
     fn reads_names_the_way_windows_does() {

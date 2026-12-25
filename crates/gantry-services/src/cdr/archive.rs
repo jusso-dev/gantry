@@ -320,9 +320,8 @@ fn normalise_unsafe_path(raw: &str, seen_lower: &BTreeSet<String>) -> String {
     dedup_archive_path(&base, seen_lower)
 }
 
-/// Output path for a sanitised member. CDR reports an ASCII-only filename, so `報告.txt` and
-/// `計画.txt` would both become `__.txt`. Keep the archive's own (already safe) name unless
-/// sanitising really changed it, for example to a new extension.
+/// Output path for a sanitised member. Keep the archive's own (already safe) name unless sanitising
+/// really changed it, for example to a new extension.
 pub(super) fn output_member_path(
     member_path: &str,
     sanitized_filename: &str,

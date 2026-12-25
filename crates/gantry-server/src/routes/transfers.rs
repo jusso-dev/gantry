@@ -32,6 +32,7 @@ use gantry_models::{
     TransferQuarantineItem, User,
 };
 use gantry_services::dlp::DlpPolicy;
+use gantry_services::safe_name;
 use gantry_store::{
     hash_password, verify_password, BlobStore, Datastore, IdempotencyRecord, OidcStateFull,
     SsoAccount, StoreError, UserMfaRecord,
@@ -52,7 +53,7 @@ use crate::connector_pull::{pull_remote_files, TEMP_PREFIX};
 use crate::enterprise_auth;
 use crate::error::{ApiError, ApiResult};
 use crate::policies;
-use crate::response::{ok, ApiJson};
+use crate::response::{ok, save_as, ApiJson};
 use crate::routes::auth::MaybeClientIp;
 use crate::routes::system::{csv_escape_field, AuditReader};
 use crate::routes::user::{access_was_reduced, revoke_what_they_set_up};
@@ -745,40 +746,14 @@ fn decode_json_bytes(
     }
 }
 
-fn sanitize_download_name(raw: &str) -> String {
-    let base = StdPath::new(raw)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(raw);
-    let cleaned: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('.');
-    if trimmed.is_empty() {
-        "download.bin".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 fn build_download_response(bytes: Vec<u8>, filename: &str) -> Response {
-    let safe_name = sanitize_download_name(filename);
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
-        resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-    }
+    save_as(resp.headers_mut(), filename, "download.bin");
     resp.headers_mut()
         .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     resp.headers_mut().insert(
@@ -3983,7 +3958,7 @@ async fn deliver_approved_connector_item(state: &AppState, item: &TransferQuaran
         let out_name = format!(
             "{}_{}",
             &item.sha256[..8],
-            sanitize_download_name(&item.filename)
+            safe_name(&item.filename, "download.bin")
         );
         deliver_connector_release(state, &conn, &output_dir, &out_name, &bytes).await
     }
@@ -4309,7 +4284,7 @@ async fn sweep_connector_locked(
             .and_then(|n| n.to_str())
             .unwrap_or("file.bin")
             .to_string();
-        let safe_name = sanitize_download_name(&orig_name);
+        let safe_name = safe_name(&orig_name, "download.bin");
         if !is_staging && settled_file_stamp(&path).await.is_none() {
             file_results.push(json!({
                 "filename": orig_name,

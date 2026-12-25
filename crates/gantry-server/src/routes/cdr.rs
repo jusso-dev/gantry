@@ -1,8 +1,7 @@
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA,
-    X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -20,7 +19,7 @@ use serde_json::{json, Value};
 use crate::audit_detail::with_changes;
 use crate::auth::{AdminUser, AuthUser, CallerAuth};
 use crate::error::{ApiError, ApiResult};
-use crate::response::{ok, ApiJson};
+use crate::response::{ok, save_as, ApiJson};
 use crate::state::AppState;
 
 const BUILTIN_POLICY_NAMES: [&str; 3] = ["default", "strict", "permissive"];
@@ -49,24 +48,6 @@ fn parse_policy_action_str(raw: &str) -> ApiResult<PolicyAction> {
         other => Err(ApiError::BadRequest(format!(
             "Invalid CDR policy action '{other}'; expected 'sanitise', 'allow', or 'disallow'"
         ))),
-    }
-}
-
-fn sanitize_download_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "cleaned.bin".to_string()
-    } else {
-        cleaned
     }
 }
 
@@ -952,7 +933,6 @@ pub async fn protect(
                 return Ok(resp);
             };
 
-            let safe_name = sanitize_download_name(&report.sanitized_filename);
             let mut resp = Response::new(Body::from(out_bytes));
             *resp.status_mut() = StatusCode::OK;
 
@@ -962,10 +942,11 @@ pub async fn protect(
                 CONTENT_TYPE,
                 HeaderValue::from_static("application/octet-stream"),
             );
-            if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
-            {
-                resp.headers_mut().insert(CONTENT_DISPOSITION, cd);
-            }
+            save_as(
+                resp.headers_mut(),
+                &report.sanitized_filename,
+                "cleaned.bin",
+            );
             inject_cdr_headers(resp.headers_mut(), &report);
             attach_binary_cdr_security_headers(resp.headers_mut());
             Ok(resp)

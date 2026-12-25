@@ -214,7 +214,7 @@ fn an_attached_message_named_after_its_subject_opens_as_a_message() {
     let (report, out) = protect_bytes(message.as_bytes(), "document/email", "m.eml", &policy);
     let out = out.unwrap_or_else(|| panic!("blocked: {:?}", report.issue_items));
     let text = String::from_utf8(out.clone()).unwrap();
-    assert!(text.contains("Fwd_plan.xlsx.eml"), "{text}");
+    assert!(text.contains("\"Fwd plan.xlsx.eml\""), "{text}");
     let (_, again) = protect_bytes(&out, "document/email", "m.eml", &policy);
     assert_eq!(again.unwrap(), out, "a second pass changes nothing");
 }

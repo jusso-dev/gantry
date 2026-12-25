@@ -350,6 +350,30 @@ fn is_tracked_removal(local: &str) -> bool {
     ) || local.ends_with("prchange")
 }
 
+/// Whether an element of a workbook holds a formula: in a cell, in a rule for formatting or for what
+/// may be entered, in a table, or in a chart.
+fn is_formula_element(local: &str, is_worksheet: bool, path_lower: &str) -> bool {
+    match local {
+        "f" => is_worksheet || path_lower.starts_with("xl/charts/"),
+        "formula" | "formula1" | "formula2" => is_worksheet,
+        "calculatedcolumnformula" | "totalsrowformula" => path_lower.starts_with("xl/tables/"),
+        _ => false,
+    }
+}
+
+/// The number of a formula that several cells share. Only the first of them has the formula itself.
+fn shared_formula(e: &BytesStart<'_>) -> Option<String> {
+    let value = |name: &str| {
+        let attr = e
+            .attributes()
+            .flatten()
+            .find(|attr| attr.key.as_ref() == name)?;
+        let value = attr.normalized_value(quick_xml::XmlVersion::default());
+        Some(value.ok()?.into_owned())
+    };
+    (value("t")? == "shared").then(|| value("si")).flatten()
+}
+
 /// Whether an element of Word marks where text that was moved starts or ends.
 fn is_move_marker(local: &str) -> bool {
     local.starts_with("movefromrange") || local.starts_with("movetorange")
@@ -807,6 +831,8 @@ fn rewrite_ooxml_xml_part(
     let mut in_excel_formula = false;
     let mut formula_open_tag: Option<BytesStart<'static>> = None;
     let mut formula_buf = String::new();
+    // Numbers of shared formulas that were removed.
+    let mut gone: BTreeSet<String> = BTreeSet::new();
     let mut in_defined_name = false;
     let mut defined_name_open_tag: Option<BytesStart<'static>> = None;
     let mut defined_name_buf = String::new();
@@ -1159,7 +1185,7 @@ fn rewrite_ooxml_xml_part(
                     }
                 }
                 // 9. Excel worksheet formula (<f>)
-                else if is_worksheet && local == "f" {
+                else if is_formula_element(&local, is_worksheet, &path_lower) {
                     in_excel_formula = true;
                     formula_open_tag = Some(e.into_owned());
                     formula_buf.clear();
@@ -1203,6 +1229,14 @@ fn rewrite_ooxml_xml_part(
                 }
                 let qname_str = e.name().as_ref().to_string();
                 let local = local_name_lower(&qname_str);
+
+                if is_worksheet
+                    && local == "f"
+                    && shared_formula(&e).is_some_and(|id| gone.contains(&id))
+                {
+                    changed = true;
+                    continue;
+                }
 
                 if local == "ddelink" {
                     if collector.apply(
@@ -1568,8 +1602,15 @@ fn rewrite_ooxml_xml_part(
                     continue;
                 }
 
-                if in_excel_formula && local == "f" {
+                if in_excel_formula && is_formula_element(&local, is_worksheet, &path_lower) {
                     in_excel_formula = false;
+                    let shared = formula_open_tag.as_ref().and_then(shared_formula);
+                    if formula_buf.is_empty() && shared.as_ref().is_some_and(|id| gone.contains(id))
+                    {
+                        formula_open_tag = None;
+                        changed = true;
+                        continue;
+                    }
                     let kind = classify_excel_formula(&formula_buf);
                     let strip_f = if let Some((rule, code)) = kind {
                         collector.apply(
@@ -1584,10 +1625,18 @@ fn rewrite_ooxml_xml_part(
                     } else {
                         false
                     };
-                    if strip_f {
+                    if strip_f && local == "f" {
+                        // The cell keeps its last value. Others that share the formula refer to it.
+                        changed = true;
+                        gone.extend(shared);
+                    } else if strip_f {
+                        // A rule needs something to go by.
                         changed = true;
                         if let Some(open) = formula_open_tag.take() {
                             if writer.write_event(Event::Start(open)).is_err()
+                                || writer
+                                    .write_event(Event::Text(BytesText::new("0")))
+                                    .is_err()
                                 || writer.write_event(Event::End(e.into_owned())).is_err()
                             {
                                 record_malformed_xml(path, "XML writer failure", collector);

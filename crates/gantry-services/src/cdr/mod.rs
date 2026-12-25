@@ -516,26 +516,22 @@ fn resolve_executable(cmd: &str) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn sanitize_filename_component(filename: &str) -> String {
-    let base = Path::new(filename)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file.bin");
-    let clean: String = base
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if clean.is_empty() || clean == "." || clean == ".." {
-        "file.bin".to_string()
-    } else {
-        clean
+/// Text with everything but plain letters, digits, `-`, `_`, `.`, and `~` as `%` and two digits, as
+/// addresses and the names in headers have it.
+pub fn percent_encoded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
     }
+    out
+}
+
+pub(crate) fn sanitize_filename_component(filename: &str) -> String {
+    file_name::safe_name(filename, "file.bin")
 }
 
 pub(crate) fn default_mime_for_type(file_type: &str, filename: &str) -> String {
