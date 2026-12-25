@@ -388,11 +388,14 @@ impl CompiledYaraRuleset {
 
     /// Scan `data` against every compiled rule in this ruleset.
     pub fn scan(&self, data: &[u8]) -> Vec<RuleMatch> {
-        self.scan_with_meta_filtered(data, |_| true)
-            .hits
-            .into_iter()
-            .map(|(hit, _)| hit)
-            .collect()
+        self.scan_and_doubts(data).0
+    }
+
+    /// Like `scan`, and why more rules may match than were found, if so.
+    pub fn scan_and_doubts(&self, data: &[u8]) -> (Vec<RuleMatch>, Vec<String>) {
+        let outcome = self.scan_with_meta_filtered(data, |_| true);
+        let hits = outcome.hits.into_iter().map(|(hit, _)| hit).collect();
+        (hits, outcome.truncation_reasons)
     }
 
     fn scan_with_meta_filtered<F>(&self, data: &[u8], allow_rule: F) -> ScanOutcome

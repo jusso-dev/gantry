@@ -986,6 +986,7 @@ impl SinkEvent {
             "directional_policy.",
             "dlp_policy.",
             "gatekeeper_profile.",
+            "hunt.",
             "intel.",
             "lookback.",
             "safelist.",

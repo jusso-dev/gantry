@@ -1,7 +1,7 @@
 use axum::extract::{Path, State};
 use chrono::Utc;
 use gantry_models::{SearchResult, Signature, SignatureStatus, Stats};
-use gantry_services::{check_rules, parse_yara_rules};
+use gantry_services::{check_rules, parse_yara_rules, YaraRule};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -111,31 +111,41 @@ async fn validate_signature_body(sig_type: &str, data: &str) -> ApiResult<()> {
         )));
     }
     if sig_type.eq_ignore_ascii_case("yara") {
-        let data_owned = data.to_string();
-        let rules = tokio::task::spawn_blocking(move || parse_yara_rules(&data_owned))
-            .await
-            .map_err(|e| ApiError::Internal(format!("YARA validation task panicked: {e}")))?
-            .map_err(|e| ApiError::BadRequest(format!("Invalid YARA signature syntax: {e}")))?;
-        if rules.is_empty() {
-            return Err(ApiError::BadRequest(
-                "YARA signature must define at least one `rule` block".to_string(),
-            ));
-        }
-        if rules.len() > MAX_SIGNATURE_RULES {
-            return Err(ApiError::BadRequest(format!(
-                "YARA signature exceeds maximum of {MAX_SIGNATURE_RULES} rules per signature"
-            )));
-        }
-        check_rules(&rules)
-            .map_err(|e| ApiError::BadRequest(format!("Unsupported YARA rule: {e}")))?;
-        let total_strings: usize = rules.iter().map(|r| r.strings.len()).sum();
-        if total_strings > MAX_SIGNATURE_STRINGS_TOTAL {
-            return Err(ApiError::BadRequest(format!(
-                "YARA signature exceeds maximum of {MAX_SIGNATURE_STRINGS_TOTAL} string definitions"
-            )));
-        }
+        checked_yara(data).await?;
     }
     Ok(())
+}
+
+/// The rules in `data`, unless they have a mistake, or there are too many.
+pub(crate) async fn checked_yara(data: &str) -> ApiResult<Vec<YaraRule>> {
+    if data.len() > MAX_SIGNATURE_BYTES {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "Signature body exceeds maximum size of {MAX_SIGNATURE_BYTES} bytes"
+        )));
+    }
+    let data = data.to_string();
+    let rules = tokio::task::spawn_blocking(move || parse_yara_rules(&data))
+        .await
+        .map_err(|e| ApiError::Internal(format!("YARA validation task panicked: {e}")))?
+        .map_err(|e| ApiError::BadRequest(format!("Invalid YARA signature syntax: {e}")))?;
+    if rules.is_empty() {
+        return Err(ApiError::BadRequest(
+            "YARA signature must define at least one `rule` block".to_string(),
+        ));
+    }
+    if rules.len() > MAX_SIGNATURE_RULES {
+        return Err(ApiError::BadRequest(format!(
+            "YARA signature exceeds maximum of {MAX_SIGNATURE_RULES} rules per signature"
+        )));
+    }
+    check_rules(&rules).map_err(|e| ApiError::BadRequest(format!("Unsupported YARA rule: {e}")))?;
+    let total_strings: usize = rules.iter().map(|r| r.strings.len()).sum();
+    if total_strings > MAX_SIGNATURE_STRINGS_TOTAL {
+        return Err(ApiError::BadRequest(format!(
+            "YARA signature exceeds maximum of {MAX_SIGNATURE_STRINGS_TOTAL} string definitions"
+        )));
+    }
+    Ok(rules)
 }
 
 /// `POST /api/v4/signature` (Admin only — `F-8431f71aab`)

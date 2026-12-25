@@ -17,7 +17,7 @@ use crate::error::ApiError;
 use crate::icap::{IcapMetrics, IcapStatus, IcapUploadPolicy};
 use crate::look_back::DEFAULT_LOOK_BACK_DAYS;
 use crate::smtp_gateway::{SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus};
-use crate::storage_scan::RunningScans;
+use crate::turns::Turns;
 
 /// Default session cookie duration in seconds (24 hours).
 pub const DEFAULT_SESSION_DURATION_SECS: i64 = 86_400;
@@ -108,7 +108,8 @@ pub struct AppState {
     pub argon2_semaphore: Arc<Semaphore>,
     pub ws_semaphore: Arc<Semaphore>,
     pub packing_semaphore: Arc<Semaphore>,
-    pub storage_scans: RunningScans,
+    pub storage_scans: Turns,
+    pub hunts: Turns,
     /// How long to remember which files went out.
     pub look_back_days: u32,
 }
@@ -168,7 +169,8 @@ impl AppState {
             argon2_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2_JOBS)),
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CONNECTIONS)),
             packing_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PACKING_JOBS)),
-            storage_scans: RunningScans::default(),
+            storage_scans: Turns::default(),
+            hunts: Turns::default(),
             look_back_days: DEFAULT_LOOK_BACK_DAYS,
         }
     }

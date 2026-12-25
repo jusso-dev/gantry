@@ -1407,6 +1407,7 @@ impl Datastore {
         let mut conn = self.conn()?;
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute_batch(crate::storage_scans::TABLES)?;
+        conn.execute_batch(crate::hunts::TABLES)?;
         migrate_access_lvl_columns(&mut conn)?;
         migrate_oidc_states_columns(&mut conn)?;
         migrate_sessions_last_active(&mut conn)?;

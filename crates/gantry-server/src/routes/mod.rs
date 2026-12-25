@@ -4,6 +4,7 @@ pub mod cdr;
 pub mod file;
 pub mod gatekeeper;
 pub mod heuristic;
+pub mod hunt;
 pub mod ingest;
 pub mod lists;
 pub mod look_back;
@@ -114,6 +115,13 @@ pub fn api_router() -> Router<AppState> {
             get(tip::export_submission_stix),
         )
         .route("/api/v4/intel/stix/alert/{id}", get(tip::export_alert_stix))
+        // Searches with YARA rules through stored files
+        .route("/api/v4/hunt", get(hunt::list_hunts).post(hunt::start_hunt))
+        .route(
+            "/api/v4/hunt/{id}",
+            get(hunt::get_hunt).delete(hunt::delete_hunt),
+        )
+        .route("/api/v4/hunt/{id}/stop", post(hunt::stop_hunt))
         // Files that went out and turned out to be malicious later
         .route("/api/v4/look-back", get(look_back::list_findings))
         .route("/api/v4/look-back/open", get(look_back::count_open))

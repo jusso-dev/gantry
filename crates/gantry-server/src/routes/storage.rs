@@ -17,7 +17,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::request::{Json, Query};
 use crate::response::{ok, ApiJson};
 use crate::state::AppState;
-use crate::storage_scan::{start, try_out, Turn};
+use crate::storage_scan::{start, try_out};
+use crate::turns::Turn;
 
 const MAX_INTERVAL_MINUTES: u32 = 90 * 24 * 60;
 const MAX_RESCAN_DAYS: u32 = 3650;

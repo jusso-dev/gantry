@@ -9,6 +9,7 @@ pub mod detection;
 pub mod events;
 pub mod file;
 pub mod gatekeeper;
+pub mod hunt;
 pub mod lists;
 pub mod look_back;
 pub mod ontology;
@@ -42,6 +43,7 @@ pub use gatekeeper::{
     GatekeeperProfile, GatekeeperStageOutcome, IocReputationResult, MetaDefenderQuotaBucket,
     MetaDefenderStatusSnapshot, ThreatFeedKind, ThreatFeedSyncSummary, TrueTypeCheckResult,
 };
+pub use hunt::{Hunt, HuntMatch, HuntRule, HuntString};
 pub use lists::{
     BadlistEntry, ListEntryType, ListFileInfo, ListHashes, ListSource, SafelistEntry,
     SignatureEntry, TagEntry,

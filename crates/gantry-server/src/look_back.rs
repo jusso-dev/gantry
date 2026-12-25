@@ -290,6 +290,7 @@ fn tell(state: &AppState, found: &[LookBackFinding]) -> StoreResult<()> {
         let (all, _) = deliveries(state.db(), &finding.outer_sha256, &finding.sha256)?;
         about.push((finding, receivers(&all)));
     }
+    about.sort_by_key(|(_, receivers)| receivers.first().map(|r| r.received));
     let event = json!({
         "event": "lookback.finding",
         "timestamp": Utc::now(),

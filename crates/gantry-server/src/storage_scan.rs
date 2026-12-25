@@ -1,9 +1,7 @@
 //! Scans files where they are stored, in buckets and containers, and writes on each file what came
 //! out. Finds malware, and files whose marking is higher than the store may hold.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -24,6 +22,7 @@ use tracing::{info, warn};
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use crate::turns::Turn;
 
 /// How often to look whether a store is due.
 const TICK: Duration = Duration::from_secs(20);
@@ -42,64 +41,6 @@ const MAX_DETAIL_CHARS: usize = 400;
 const VERDICT_TAG: &str = "gantry-verdict";
 const TIME_TAG: &str = "gantry-scanned";
 const ACTOR: &str = "storage-scan";
-
-/// The scans that run at the moment, and how to stop each.
-#[derive(Clone, Default)]
-pub struct RunningScans(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
-
-impl RunningScans {
-    fn all(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn has(&self, id: &str) -> bool {
-        self.all().contains_key(id)
-    }
-
-    /// Ask a scan to stop once the files that it is busy with are done. `false` if it does not run.
-    pub(crate) fn stop(&self, id: &str) -> bool {
-        let all = self.all();
-        let stop = all.get(id);
-        stop.is_some_and(|stop| {
-            stop.store(true, Ordering::Relaxed);
-            true
-        })
-    }
-}
-
-/// A scan that runs, until this is dropped.
-pub(crate) struct Turn {
-    running: RunningScans,
-    id: String,
-    stop: Arc<AtomicBool>,
-}
-
-impl Turn {
-    /// `None` if the store is being scanned, or its settings are just being changed.
-    pub(crate) fn take(running: &RunningScans, id: &str) -> Option<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut all = running.all();
-        if all.contains_key(id) {
-            return None;
-        }
-        all.insert(id.to_string(), Arc::clone(&stop));
-        Some(Self {
-            running: running.clone(),
-            id: id.to_string(),
-            stop,
-        })
-    }
-
-    fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        self.running.all().remove(&self.id);
-    }
-}
 
 /// Begin a run over a store, or go on with one that was interrupted. With `is_full`, files that did
 /// not change are scanned again too.

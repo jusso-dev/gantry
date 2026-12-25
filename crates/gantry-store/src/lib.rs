@@ -6,6 +6,7 @@ pub mod datastore;
 pub mod error;
 pub mod events;
 pub mod filestore;
+mod hunts;
 mod look_back;
 pub mod query;
 mod query_dates;
@@ -36,6 +37,7 @@ pub use datastore::{
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;
 pub use filestore::{BlobStore, LocalFileStore};
+pub use hunts::StoredFile;
 pub use look_back::LookBackMatch;
 pub use query::{
     compile_ast, compile_query, compile_sort, parse_query, CompareOp, CompiledQuery, FieldDef,
@@ -164,6 +166,7 @@ impl Storage {
                 self.filestore.defer_delete(sha256);
             }
         }
+        self.db.forget_hunts(now)?;
         self.db.empty_write_ahead_log();
         Ok(report)
     }

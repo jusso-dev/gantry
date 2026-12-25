@@ -11,6 +11,7 @@ pub mod connector_scheduler;
 pub mod enterprise_auth;
 pub mod error;
 pub mod health;
+pub mod hunt;
 pub mod icap;
 mod icap_names;
 mod icap_text;
@@ -28,6 +29,7 @@ pub mod static_files;
 pub mod storage_scan;
 pub mod tip_sync;
 pub mod tls;
+pub mod turns;
 
 use std::time::Duration;
 
