@@ -6,16 +6,16 @@ use anyhow::Context;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use clap::Parser;
-use gantry_core::{EngineConfig, GantryEngine};
+use gantry_core::{EngineConfig, GantryEngine, MailServer};
 use gantry_markings::ClassificationEngine;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
 use gantry_server::backup;
 use gantry_server::{
     build_router, cdr_sandbox, connector_scheduler, load_http_tls_acceptor, load_icap_tls_acceptor,
-    run_healthcheck, seccomp, serve_icap_with_options, serve_smtp_gateway,
+    load_smtp_tls_acceptor, run_healthcheck, seccomp, serve_icap_with_options, serve_smtp_gateway,
     spawn_connector_scheduler, AppState, IcapMetrics, IcapOptions, IcapRuntimeConfig,
     IcapUploadPolicy, RustlsTcpListener, ServerConfig, SmtpGatewayConfig, SmtpGatewayMetrics,
-    TlsPeerAddr, TrustedProxies,
+    SmtpTls, TlsPeerAddr, TrustedProxies,
 };
 use gantry_services::cdr::{CdrExecutionRunner, CdrSanitizerService};
 use gantry_services::{
@@ -37,6 +37,58 @@ fn bind_addr_is_loopback(bind: &str) -> bool {
     }
     let lower = bind.trim().to_ascii_lowercase();
     lower.starts_with("localhost:") || lower.starts_with("127.") || lower.starts_with("[::1]:")
+}
+
+/// The classification of where files go, or the lowest one if it is not set.
+fn target_classification(
+    engine: &GantryEngine,
+    setting: &Option<String>,
+) -> anyhow::Result<String> {
+    let markings = engine.markings();
+    match setting.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Ok(markings.normalize_classification(raw, true)?),
+        _ => Ok(markings.unrestricted().to_string()),
+    }
+}
+
+/// The mail server that the mail gateway passes mail on to.
+fn smtp_upstream(cfg: &ServerConfig) -> anyhow::Result<MailServer> {
+    let address = cfg.smtp_upstream.as_deref().map_or("", str::trim);
+    anyhow::ensure!(
+        !address.is_empty(),
+        "--smtp-bind requires --smtp-upstream; without it accepted mail could not be delivered"
+    );
+    if cfg.smtp_upstream_tls {
+        return MailServer::encrypted_with(address, cfg.smtp_upstream_ca.as_deref())
+            .context("--smtp-upstream-tls cannot be used");
+    }
+    anyhow::ensure!(
+        cfg.smtp_upstream_ca.is_none(),
+        "--smtp-upstream-ca needs --smtp-upstream-tls"
+    );
+    if !bind_addr_is_loopback(address) {
+        warn!("mail is passed on to {address} without encryption. Set GANTRY_SMTP_UPSTREAM_TLS=true unless the network in between is protected");
+    }
+    Ok(MailServer::plain(address))
+}
+
+/// The encryption that the mail gateway offers to senders.
+fn smtp_tls(cfg: &ServerConfig) -> anyhow::Result<Option<SmtpTls>> {
+    match (&cfg.smtp_tls_cert, &cfg.smtp_tls_key) {
+        (Some(cert), Some(key)) => Ok(Some(SmtpTls {
+            acceptor: load_smtp_tls_acceptor(cert, key)
+                .context("the certificate of the mail gateway cannot be used")?,
+            required: cfg.smtp_require_tls,
+        })),
+        (None, None) => {
+            anyhow::ensure!(
+                !cfg.smtp_require_tls,
+                "--smtp-require-tls needs --smtp-tls-cert and --smtp-tls-key"
+            );
+            Ok(None)
+        }
+        _ => anyhow::bail!("--smtp-tls-cert and --smtp-tls-key must be given together"),
+    }
 }
 
 fn write_bootstrap_password_file(path: &std::path::Path, password: &str) -> anyhow::Result<()> {
@@ -388,13 +440,8 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 if engine.db().get_directional_policy(name)?.is_none() {
                     anyhow::bail!("configured --icap-upload-policy '{name}' does not exist");
                 }
-                let target = match cfg.icap_upload_classification.as_deref().map(str::trim) {
-                    Some(raw) if !raw.is_empty() => engine
-                        .markings()
-                        .normalize_classification(raw, true)
-                        .context("invalid --icap-upload-classification")?,
-                    _ => engine.markings().unrestricted().to_string(),
-                };
+                let target = target_classification(&engine, &cfg.icap_upload_classification)
+                    .context("invalid --icap-upload-classification")?;
                 Some(IcapUploadPolicy {
                     policy: name.to_string(),
                     target_classification: target,
@@ -473,22 +520,18 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     };
 
     let smtp_metrics = Arc::new(SmtpGatewayMetrics::new());
+    let mut smtp_running = None;
     let smtp_handle = if let Some(smtp_bind) = cfg
         .smtp_bind
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let smtp_upstream = cfg
-            .smtp_upstream
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if smtp_upstream.is_none() {
-            anyhow::bail!(
-                "--smtp-bind requires --smtp-upstream; without it accepted mail could not be delivered"
-            );
-        }
+        let smtp_upstream = smtp_upstream(&cfg)?;
+        let smtp_tls = smtp_tls(&cfg)?;
+        let smtp_classification = target_classification(&engine, &cfg.smtp_classification)
+            .context("invalid --smtp-classification")?;
+        info!("mail that is marked higher than {smtp_classification} is held; see GANTRY_SMTP_CLASSIFICATION");
         let smtp_policy_exists = engine
             .storage()
             .db
@@ -522,13 +565,15 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         let mut smtp_shutdown_rx = shutdown_tx.subscribe();
         let smtp_metrics = smtp_metrics.clone();
         let smtp_cfg = SmtpGatewayConfig {
-            upstream: smtp_upstream.map(str::to_string),
+            upstream: Some(smtp_upstream),
+            tls: smtp_tls,
             directional_policy: cfg.smtp_policy.clone(),
             gatekeeper_profile: "email-gateway".to_string(),
-            target_classification: String::new(),
+            target_classification: smtp_classification,
             cdr_sandbox: cfg.cdr_sandbox,
             allowed_recipient_domains,
         };
+        smtp_running = Some((smtp_bind.to_string(), smtp_cfg.clone()));
         let smtp_engine = engine.clone();
         Some(tokio::spawn(async move {
             let shutdown_fut = async move {
@@ -601,10 +646,8 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     .with_defence_auth_policy(cfg.require_mfa, cfg.ism_password_policy)
     .with_session_idle_minutes(cfg.session_idle_minutes)
     .with_trusted_proxies(trusted_proxies);
-    if smtp_handle.is_some() {
-        let trimmed = |value: &Option<String>| value.as_deref().map(|v| v.trim().to_string());
-        let bind = trimmed(&cfg.smtp_bind).unwrap_or_default();
-        state = state.with_smtp_gateway(bind, trimmed(&cfg.smtp_upstream), smtp_metrics);
+    if let Some((bind, config)) = smtp_running {
+        state = state.with_smtp_gateway(bind, config, smtp_metrics);
     }
     let app = build_router(state.clone());
 

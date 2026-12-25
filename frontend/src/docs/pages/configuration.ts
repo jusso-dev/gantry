@@ -619,14 +619,23 @@ GANTRY_ICAP_TLS_KEY=/etc/gantry/tls/icaps-privkey.pem`,
           ['`--smtp-bind`', '`GANTRY_SMTP_BIND`', 'Socket address', 'Unset (gateway off)', 'Address for the SMTP relay listener.'],
           ['`--smtp-upstream`', '`GANTRY_SMTP_UPSTREAM`', '`host:port`', 'Unset', 'Smart host to which clean or rebuilt messages are forwarded.'],
           ['`--smtp-policy`', '`GANTRY_SMTP_POLICY`', 'Directional transfer policy name', '`external-exchange`', 'Directional policy applied to each message.'],
+          ['`--smtp-allowed-domains`', '`GANTRY_SMTP_ALLOWED_DOMAINS`', 'Comma-separated domains', '(any)', 'Recipient domains the gateway accepts.'],
+          ['`--smtp-classification`', '`GANTRY_SMTP_CLASSIFICATION`', 'Classification', 'Lowest level', 'Highest classification of mail that the mail server may get. Mail and attachments that are marked higher are held.'],
+          ['`--smtp-upstream-tls`', '`GANTRY_SMTP_UPSTREAM_TLS`', 'Boolean', '`false`', 'Pass mail on only encrypted (STARTTLS), and only if the mail server shows a certificate for its host name from a trusted authority.'],
+          ['`--smtp-upstream-ca`', '`GANTRY_SMTP_UPSTREAM_CA`', 'Path to PEM', 'Public authorities', 'Authorities to trust for `--smtp-upstream-tls`, instead of the public ones.'],
+          ['`--smtp-tls-cert`', '`GANTRY_SMTP_TLS_CERT`', 'Path to PEM', 'Unset (no encryption offered)', 'Certificate chain with which the gateway offers STARTTLS to senders.'],
+          ['`--smtp-tls-key`', '`GANTRY_SMTP_TLS_KEY`', 'Path to PEM', 'Unset', 'Private key for `--smtp-tls-cert`.'],
+          ['`--smtp-require-tls`', '`GANTRY_SMTP_REQUIRE_TLS`', 'Boolean', '`false`', 'Refuse mail on connections that are not encrypted (`530 5.7.0`). Needs `--smtp-tls-cert`.'],
         ]),
         bullets: [
           'The gateway starts only if `--smtp-bind` is non-empty. Each message and attachment goes through decryption, marking detection, Deep CDR and the Gatekeeper DLP pipeline. Messages that fail policy are quarantined in the transfer queue, audited, and rejected with `550 5.7.1`.',
           '`--smtp-upstream` is required with `--smtp-bind`; Gantry refuses to start without it.',
           'Set `--smtp-allowed-domains` (`GANTRY_SMTP_ALLOWED_DOMAINS`) to the recipient domains you accept mail for. When unset, the gateway relays to any domain.',
-          'Forwarding uses plain SMTP (`EHLO gantry.local`) with a 15-second connect timeout. There is no STARTTLS or SMTP AUTH support on either the listening or the forwarding side.',
+          'Set `--smtp-classification` to what your mail system is approved for, for example `PROTECTED`. Without it, everything that is marked higher than the lowest level is held, which includes `OFFICIAL: Sensitive`. Caveats that the transfer policy blocks are held in any case.',
+          'With a certificate, senders can use STARTTLS; with `--smtp-require-tls` they have to. With `--smtp-upstream-tls`, mail is only passed on encrypted. If the mail server does not offer STARTTLS or its certificate is not right, senders get `451` and try again later: mail is never sent unencrypted instead. There is no SMTPS (port 465) and no SMTP AUTH. Certificates are read at start-up.',
+          'Each message gets a `Received` header with the name and address of the sender\'s server. A message that has passed through more than 50 mail servers is refused with `554 5.4.6`, because it is going in circles.',
           'The Gatekeeper profile is fixed to `email-gateway`. If it is missing from the database the built-in profile is used; its CDR policy is the profile’s `cdr_policy_name`.',
-          'Fixed limits: 64 concurrent connections, 25 MiB per message, 100 recipients, 60-second I/O timeout. CDR runs under `--cdr-sandbox`. The container image does not `EXPOSE` an SMTP port; publish one yourself.',
+          'Fixed limits: 64 concurrent connections, 25 MiB per message, 100 recipients, 60-second I/O timeout, 10 minutes for one message to arrive, and 300 commands without a message. CDR runs under `--cdr-sandbox`. The container image does not `EXPOSE` an SMTP port; publish one yourself.',
         ],
         callout: {
           tone: 'warn',
@@ -638,7 +647,12 @@ GANTRY_ICAP_TLS_KEY=/etc/gantry/tls/icaps-privkey.pem`,
           language: 'bash',
           content: `GANTRY_SMTP_BIND=0.0.0.0:2525
 GANTRY_SMTP_UPSTREAM=exchange-relay.corp.internal:25
-GANTRY_SMTP_POLICY=external-exchange`,
+GANTRY_SMTP_UPSTREAM_TLS=true
+GANTRY_SMTP_UPSTREAM_CA=/etc/gantry/tls/agency-ca.pem
+GANTRY_SMTP_TLS_CERT=/etc/gantry/tls/mail-fullchain.pem
+GANTRY_SMTP_TLS_KEY=/etc/gantry/tls/mail-privkey.pem
+GANTRY_SMTP_ALLOWED_DOMAINS=agency.gov.au
+GANTRY_SMTP_CLASSIFICATION=PROTECTED`,
         },
       },
       {
@@ -650,13 +664,15 @@ GANTRY_SMTP_POLICY=external-exchange`,
           ['(none)', '`GANTRY_NOTIFY_WEBHOOK_URL`', 'HTTPS URL', 'Unset', 'Extra webhook that receives every transfer notification.'],
           ['(none)', '`GANTRY_NOTIFY_SMTP_ADDR`', '`host:port`', 'Unset', 'SMTP server for transfer notification emails.'],
           ['(none)', '`GANTRY_NOTIFY_SMTP_FROM`', 'Email address', '`gantry-notifications@localhost`', 'Sender address for notification emails.'],
+          ['(none)', '`GANTRY_NOTIFY_SMTP_TLS`', 'Boolean', '`false`', 'Send notification emails only encrypted (STARTTLS), and only if the server shows a certificate for its host name from a trusted authority.'],
+          ['(none)', '`GANTRY_NOTIFY_SMTP_CA`', 'Path to PEM', 'Public authorities', 'Authorities to trust for `GANTRY_NOTIFY_SMTP_TLS`, instead of the public ones.'],
         ]),
         bullets: [
           '`GANTRY_CALLBACK_SECRET`: when set, each webhook carries `X-Gantry-Timestamp` and `X-Gantry-Signature-256`, an HMAC-SHA256 over `<timestamp>.<body>`. Applies to per-transfer `callback_url` values and to `GANTRY_NOTIFY_WEBHOOK_URL`.',
           '`GANTRY_CALLBACK_ALLOWED_HOSTS`: read each time a callback URL is validated. Entries are trimmed, lower-cased and stripped of a trailing dot; the URL host must match one exactly (no wildcards). If unset or empty, every callback fails: `transfer callbacks require GANTRY_CALLBACK_ALLOWED_HOSTS to be configured by an administrator`.',
           'Other callback checks always apply: `https://` only, no credentials or trailing-dot host, not `localhost`, `*.localhost`, `*.local`, `*.internal` or a cloud metadata name, and every resolved IP must be globally routable. Delivery pins the resolved addresses, ignores proxy variables and does not follow redirects.',
           '`GANTRY_NOTIFY_WEBHOOK_URL`: read each time a notification is sent (on submission and on quarantine review). Its host must be in `GANTRY_CALLBACK_ALLOWED_HOSTS`. Invalid URLs are dropped silently (a delivery failure is logged as a warning).',
-          '`GANTRY_NOTIFY_SMTP_ADDR` / `GANTRY_NOTIFY_SMTP_FROM`: email is sent only if the address is set and the recipient has an email address (the submitter on submission; the original submitter on review). Plain SMTP with `EHLO gantry.local` and 10-second timeouts; no TLS or authentication.',
+          '`GANTRY_NOTIFY_SMTP_ADDR` / `GANTRY_NOTIFY_SMTP_FROM`: email is sent only if the address is set and the recipient has an email address (the submitter on submission; the original submitter on review). The email names the file and its marking, so set `GANTRY_NOTIFY_SMTP_TLS=true` unless the network to the mail server is protected. There is no SMTP AUTH.',
         ],
         code: {
           label: 'Signed callbacks to an internal SOAR platform',

@@ -762,6 +762,18 @@ export function StatusPage() {
                 Listens on <span className="font-mono">{smtp.bind}</span> and passes mail on to{' '}
                 <span className="font-mono">{smtp.upstream}</span>. Counts are since the last start.
               </p>
+              <p className="text-xs text-[var(--color-muted)] mt-0.5">
+                {
+                  {
+                    required: 'Senders have to encrypt.',
+                    offered: 'Senders can encrypt, but do not have to.',
+                    off: 'Mail arrives unencrypted.',
+                  }[smtp.tls]
+                }{' '}
+                {smtp.upstream_tls
+                  ? 'Mail is only passed on encrypted.'
+                  : 'Mail is passed on unencrypted.'}
+              </p>
             </div>
           </div>
           <dl className="grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[var(--color-rule)]">

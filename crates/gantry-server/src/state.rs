@@ -15,7 +15,7 @@ use crate::client_ip::TrustedProxies;
 use crate::enterprise_auth::{ApiRateLimiter, OidcDiscoveryCache};
 use crate::error::ApiError;
 use crate::icap::{IcapMetrics, IcapStatus, IcapUploadPolicy};
-use crate::smtp_gateway::{SmtpGatewayMetrics, SmtpGatewayStatus};
+use crate::smtp_gateway::{SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus};
 
 /// Default session cookie duration in seconds (24 hours).
 pub const DEFAULT_SESSION_DURATION_SECS: i64 = 86_400;
@@ -86,7 +86,7 @@ pub struct AppState {
     pub session_idle_secs: i64,
     pub icap_metrics: Arc<IcapMetrics>,
     /// Address, mail server, and counters of the mail gateway, if it runs.
-    smtp_gateway: Option<(String, Option<String>, Arc<SmtpGatewayMetrics>)>,
+    smtp_gateway: Option<(String, SmtpGatewayConfig, Arc<SmtpGatewayMetrics>)>,
     pub icap_config: IcapRuntimeConfig,
     pub cors_origins: Vec<String>,
     pub trusted_proxies: Arc<TrustedProxies>,
@@ -266,23 +266,21 @@ impl AppState {
         self
     }
 
-    /// The mail gateway runs here, listening on `bind` and passing mail on to `upstream`.
+    /// The mail gateway runs here, listening on `bind`.
     pub fn with_smtp_gateway(
         mut self,
         bind: String,
-        upstream: Option<String>,
+        config: SmtpGatewayConfig,
         metrics: Arc<SmtpGatewayMetrics>,
     ) -> Self {
-        self.smtp_gateway = Some((bind, upstream, metrics));
+        self.smtp_gateway = Some((bind, config, metrics));
         self
     }
 
     pub fn smtp_status(&self) -> SmtpGatewayStatus {
         match &self.smtp_gateway {
-            Some((bind, upstream, metrics)) => {
-                metrics.snapshot(true, Some(bind.clone()), upstream.clone())
-            }
-            None => SmtpGatewayMetrics::new().snapshot(false, None, None),
+            Some((bind, config, metrics)) => metrics.snapshot(Some((bind, config))),
+            None => SmtpGatewayMetrics::new().snapshot(None),
         }
     }
 

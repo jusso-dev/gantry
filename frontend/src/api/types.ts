@@ -823,6 +823,10 @@ export interface SmtpStatus {
   enabled: boolean;
   bind: string | null;
   upstream: string | null;
+  /** Whether senders encrypt. */
+  tls: 'required' | 'offered' | 'off';
+  /** Whether mail is only passed on encrypted. */
+  upstream_tls: boolean;
   messages_total: number;
   /** Includes those that had something removed. */
   messages_forwarded: number;

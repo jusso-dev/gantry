@@ -34,6 +34,7 @@ ed25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
+webpki-roots = { workspace = true }
 quick-xml = { workspace = true }
 zip = { workspace = true }
 lopdf = { workspace = true }

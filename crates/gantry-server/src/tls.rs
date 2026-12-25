@@ -1,5 +1,5 @@
-//! Native HTTP TLS 1.3 / mTLS listener for Axum (`ISM-1139` / `ISM-1446`) and built-in
-//! zero-dependency container healthcheck probe (`gantry --healthcheck`).
+//! TLS for everything that Gantry listens on, the HTTPS listener for Axum (`ISM-1139` /
+//! `ISM-1446`), and the built-in health check (`gantry --healthcheck`).
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -17,17 +17,32 @@ use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tracing::warn;
 
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Load PEM server certificate chain, private key, and optional client CA bundle for native
-/// HTTP TLS 1.3 / optional mutual TLS (mTLS) client-certificate authentication.
+/// TLS for the web server, with client certificates (mTLS) if `client_ca_path` is given.
 pub fn load_http_tls_acceptor(
     cert_path: &Path,
     key_path: &Path,
     client_ca_path: Option<&Path>,
 ) -> anyhow::Result<TlsAcceptor> {
+    load_tls_acceptor(cert_path, key_path, client_ca_path, &[b"http/1.1"])
+}
+
+/// TLS for the mail gateway (STARTTLS).
+pub fn load_smtp_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<TlsAcceptor> {
+    load_tls_acceptor(cert_path, key_path, None, &[])
+}
+
+/// TLS with the PEM certificate chain and private key at these paths. `protocols` are offered with
+/// ALPN.
+pub(crate) fn load_tls_acceptor(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_path: Option<&Path>,
+    protocols: &[&[u8]],
+) -> anyhow::Result<TlsAcceptor> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
-        .with_context(|| format!("Failed opening HTTP TLS cert '{}'", cert_path.display()))?
+        .with_context(|| format!("Failed opening TLS cert '{}'", cert_path.display()))?
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("Invalid PEM certificate in '{}'", cert_path.display()))?;
     if certs.is_empty() {
@@ -39,10 +54,7 @@ pub fn load_http_tls_acceptor(
             anyhow::anyhow!("No private key found in '{}'", key_path.display())
         }
         PemError::Io(io_err) => {
-            anyhow::anyhow!(
-                "Failed reading HTTP TLS key '{}': {io_err}",
-                key_path.display()
-            )
+            anyhow::anyhow!("Failed reading TLS key '{}': {io_err}", key_path.display())
         }
         e => anyhow::anyhow!("Invalid PEM private key in '{}': {e}", key_path.display()),
     })?;
@@ -50,7 +62,7 @@ pub fn load_http_tls_acceptor(
     let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow::anyhow!("Failed configuring HTTP TLS protocol versions: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("Failed configuring TLS protocol versions: {e}"))?;
 
     let mut server_cfg = if let Some(ca_path) = client_ca_path {
         let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
@@ -72,15 +84,15 @@ pub fn load_http_tls_acceptor(
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
-            .map_err(|e| anyhow::anyhow!("Failed building mTLS rustls ServerConfig: {e}"))?
+            .map_err(|e| anyhow::anyhow!("Failed building mTLS configuration: {e}"))?
     } else {
         builder
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .map_err(|e| anyhow::anyhow!("Failed building HTTP TLS rustls ServerConfig: {e}"))?
+            .map_err(|e| anyhow::anyhow!("Failed building TLS configuration: {e}"))?
     };
 
-    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    server_cfg.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 

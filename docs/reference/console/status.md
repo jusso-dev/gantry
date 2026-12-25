@@ -79,7 +79,7 @@ Header **Collection inventory** with `{n} collections`. One tile per key in `cou
 
 ### Mail gateway
 
-Only shown if the gateway runs (`--smtp-bind`). Its address and mail server, and since the last start: **Delivered unchanged**, **Delivered, something removed**, **Held**, and **Errors**.
+Only shown if the gateway runs (`--smtp-bind`). Its address and mail server, whether mail arrives and is passed on encrypted, and since the last start: **Delivered unchanged**, **Delivered, something removed**, **Held**, and **Errors**.
 
 ### SIEM / Sentinel output sinks
 

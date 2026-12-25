@@ -15,8 +15,6 @@ use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem, Dir
 use gantry_services::cdr::file_name;
 use gantry_services::dlp::{scan_bytes_dlp, DlpPolicy};
 use gantry_services::picture_text::FileTimer;
-use rustls_pki_types::pem::{Error as PemError, PemObject};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -180,44 +178,9 @@ pub struct IcapTlsConfig {
     pub key_path: PathBuf,
 }
 
-/// Load a PEM certificate chain and private key into a `tokio_rustls::TlsAcceptor` for ICAPS.
+/// TLS for ICAPS with the PEM certificate chain and private key at these paths.
 pub fn load_icap_tls_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<TlsAcceptor> {
-    let cert_file = std::fs::File::open(cert_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed opening ICAPS TLS cert '{}': {e}",
-            cert_path.display()
-        )
-    })?;
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(cert_file)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            anyhow::anyhow!("Invalid PEM certificate in '{}': {e}", cert_path.display())
-        })?;
-    if certs.is_empty() {
-        anyhow::bail!("No PEM certificates found in '{}'", cert_path.display());
-    }
-
-    let key_file = std::fs::File::open(key_path).map_err(|e| {
-        anyhow::anyhow!(
-            "Failed opening ICAPS TLS private key '{}': {e}",
-            key_path.display()
-        )
-    })?;
-    let key = PrivateKeyDer::from_pem_reader(key_file).map_err(|e| match e {
-        PemError::NoItemsFound => {
-            anyhow::anyhow!("No private key found in '{}'", key_path.display())
-        }
-        e => anyhow::anyhow!("Invalid PEM private key in '{}': {e}", key_path.display()),
-    })?;
-
-    let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
-    let server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow::anyhow!("Failed configuring TLS protocol versions: {e}"))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| anyhow::anyhow!("Failed building ICAPS rustls ServerConfig: {e}"))?;
-    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+    crate::tls::load_tls_acceptor(cert_path, key_path, None, &[])
 }
 
 /// Which rules outbound files must satisfy, and where they are going.

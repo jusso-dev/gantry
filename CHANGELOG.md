@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The mail gateway can encrypt.** Senders can use STARTTLS when it has a certificate, or have to with `GANTRY_SMTP_REQUIRE_TLS`. With `GANTRY_SMTP_UPSTREAM_TLS`, mail is passed on only encrypted and only to a server with a trusted certificate. Notification emails have the same setting (`GANTRY_NOTIFY_SMTP_TLS`). The status page shows what is on.
+- **`GANTRY_SMTP_CLASSIFICATION`: which mail the mail system behind the gateway may get.** Before, everything marked higher than the lowest level was held, so no agency could receive mail marked OFFICIAL: Sensitive through Gantry.
 - **Back up, check, and restore with one command each:** `gantry --backup`, `--verify-backup`, and `--restore`. Gantry can keep running during a backup. Stored files that are already in the last backup are not copied again, so an hourly backup is cheap. A backup says which master key it needs, and never contains one.
 - Submissions and alerts can be exported as STIX 2.1 from their pages.
 - **The mail gateway shows what it does:** how many messages it delivered, changed, and held, on the status page, in `/metrics`, and at `GET /api/v4/system/smtp`.
@@ -97,6 +99,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Profiles and connectors can no longer name a policy that does not exist,** and a profile or policy that a connector uses cannot be deleted. A DLP policy that is turned off is reported as skipped, not as passed.
 
 ### Fixed
+- The mail gateway adds a `Received` header, as mail servers must, and refuses messages that go in circles between it and the mail server. They would have gone around for ever.
+- A mail server that insists on encryption no longer makes the gateway refuse mail for good. The sender keeps the message and tries again.
+- A held email is recorded with its own marking. It was recorded with the lowest one, next to the marking that was found.
 - **The backup guide copied things in the wrong order.** It copied the stored files before the database, so a file that arrived in between was in the database of the backup, but its content was not. If you use those scripts, change to `gantry --backup` and make a new backup.
 - **The policies page made up settings if it could not load them,** and saving then replaced the real policy. It now says that they could not be loaded.
 - **Editing a watched folder dropped its retention period,** and a connector or provider whose ID has capitals was saved as a second one.

@@ -1140,6 +1140,7 @@ dependencies = [
  "tracing",
  "uuid",
  "vstd",
+ "webpki-roots",
  "zeroize",
  "zip",
 ]

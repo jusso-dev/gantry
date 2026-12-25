@@ -666,6 +666,8 @@ Report the spill through your agency's incident process before you start. It may
 | `--data-dir` | `GANTRY_DATA_DIR` | `./data` | Storage directory for `gantry.db`, `filestore/`, and `transfers/` |
 | `--admin-password` | `GANTRY_ADMIN_PASSWORD` | *(unset)* | Seeds the `admin` user on an empty datastore only. Unset on loopback: random password in `<data_dir>/bootstrap-admin-password.txt`. Unset or `gantry-admin` on a non-loopback bind: start-up refused |
 | `--smtp-allowed-domains` | `GANTRY_SMTP_ALLOWED_DOMAINS` | *(any)* | Comma-separated recipient domains the SMTP gateway accepts. Set it unless only trusted hosts can reach the listener |
+| `--smtp-classification` | `GANTRY_SMTP_CLASSIFICATION` | *(lowest level)* | Highest classification of mail that the mail system behind the gateway may get. Mail that is marked higher is held |
+| `--smtp-upstream-tls` | `GANTRY_SMTP_UPSTREAM_TLS` | `false` | Pass mail on only encrypted, to a server with a trusted certificate. For incoming mail, see `--smtp-tls-cert` in the [configuration reference](reference/CONFIGURATION.md#10-built-in-smtp-email-gateway) |
 | `--no-auth` | `GANTRY_NO_AUTH` | `false` | Local single-user lab mode (**never enable in production**) |
 | `--classification-preset` | `GANTRY_CLASSIFICATION_PRESET` | `tlp` | Classification scheme: `tlp` (TLP 2.0) or `au_pspf_ism` (`au-pspf-ism`) |
 | `--cdr-sandbox` | `GANTRY_CDR_SANDBOX` | `true` | Isolate Deep CDR (`--cdr-worker`) and all 5 untrusted triage parsers (`--parser-worker`) with Linux `seccomp-bpf` + `setrlimit` + cleared env |

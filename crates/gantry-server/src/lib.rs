@@ -47,10 +47,12 @@ pub use icap::{
     IcapStatus, IcapTlsConfig, IcapUploadPolicy,
 };
 pub use smtp_gateway::{
-    serve_smtp_gateway, SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus,
+    serve_smtp_gateway, SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus, SmtpTls,
 };
 pub use state::{AppState, IcapRuntimeConfig};
-pub use tls::{load_http_tls_acceptor, run_healthcheck, RustlsTcpListener, TlsPeerAddr};
+pub use tls::{
+    load_http_tls_acceptor, load_smtp_tls_acceptor, run_healthcheck, RustlsTcpListener, TlsPeerAddr,
+};
 
 /// Maximum accepted HTTP request body / multipart upload size (100 MiB) on file-upload routes.
 pub const MAX_BODY_SIZE_BYTES: usize = 100 * 1024 * 1024;

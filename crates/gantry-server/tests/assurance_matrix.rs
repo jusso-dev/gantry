@@ -717,7 +717,7 @@ impl Gantry {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 self.address = listener.local_addr().unwrap().to_string();
                 let config = SmtpGatewayConfig {
-                    upstream: Some(upstream),
+                    upstream: Some(gantry_core::MailServer::plain(upstream)),
                     directional_policy: POLICY.to_string(),
                     target_classification: "OFFICIAL".to_string(),
                     cdr_sandbox: false,

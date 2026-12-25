@@ -13,14 +13,14 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use gantry_core::{
     attempt_controlled_decryption, evaluate_gatekeeper_with_cdr, inspect_email_text_markings,
     inspect_file_markings_and_keywords, inspect_rebuilt_file, DecryptOutcome, GantryEngine,
-    ReleaseScan, ReleaseScanRequest, ScanScope,
+    MailServer, MailStream, ReleaseScan, ReleaseScanRequest, ScanScope, SmtpClient, SmtpRefusal,
 };
 use gantry_models::{
     DirectionalPolicy, GatekeeperAction, GatekeeperProfile, QuarantineReason, QuarantineStatus,
@@ -32,15 +32,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::cdr_sandbox::protect_bytes_with_isolation;
 use crate::policies;
 use crate::routes::transfers::apply_content_reasons;
+use crate::tls::TLS_HANDSHAKE_TIMEOUT;
 
 const MAX_SMTP_CONNECTIONS: usize = 64;
 const SMTP_SCAN_TIMEOUT_SECS: u64 = 60;
@@ -48,17 +49,35 @@ const MAX_SMTP_MESSAGE_BYTES: usize = 25 * 1024 * 1024;
 const MAX_SMTP_COMMAND_BYTES: usize = 4096;
 const MAX_SMTP_RECIPIENTS: usize = 100;
 const SMTP_IO_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the mail server may take over a finished message. RFC 5321 (4.5.3.2.6) asks for ten
-/// minutes, because giving up on a server that then accepts it means the message is sent again. The
-/// sender is waiting for Gantry in the same way, so some of that is left for scanning.
-const UPSTREAM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(7 * 60);
+/// How long one message may take to arrive, so that a sender who trickles does not keep a connection.
+const SMTP_MESSAGE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Commands that a connection may send without getting a message through.
+const MAX_IDLE_COMMANDS: usize = 300;
+/// A message that passed through this many mail servers is going in circles (RFC 5321, 6.3).
+const MAX_HOPS: usize = 50;
+
+/// Encryption of incoming mail (STARTTLS).
+#[derive(Clone)]
+pub struct SmtpTls {
+    pub acceptor: TlsAcceptor,
+    /// Refuse mail on connections that are not encrypted.
+    pub required: bool,
+}
+
+impl std::fmt::Debug for SmtpTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SmtpTls {{ required: {} }}", self.required)
+    }
+}
 
 /// Runtime configuration for the native SMTP email gateway relay.
 #[derive(Debug, Clone)]
 pub struct SmtpGatewayConfig {
-    pub upstream: Option<String>,
+    pub upstream: Option<MailServer>,
+    pub tls: Option<SmtpTls>,
     pub directional_policy: String,
     pub gatekeeper_profile: String,
+    /// The highest marking of mail that the mail server may get. Empty is the lowest level.
     pub target_classification: String,
     pub cdr_sandbox: bool,
     /// Recipient domains this gateway accepts mail for. Empty accepts any domain.
@@ -69,6 +88,7 @@ impl Default for SmtpGatewayConfig {
     fn default() -> Self {
         Self {
             upstream: None,
+            tls: None,
             directional_policy: "external-exchange".to_string(),
             gatekeeper_profile: "email-gateway".to_string(),
             target_classification: String::new(),
@@ -93,6 +113,10 @@ pub struct SmtpGatewayStatus {
     pub enabled: bool,
     pub bind: Option<String>,
     pub upstream: Option<String>,
+    /// Whether senders can (`offered`) or have to (`required`) encrypt, or cannot (`off`).
+    pub tls: String,
+    /// Whether mail is only passed on encrypted.
+    pub upstream_tls: bool,
     pub messages_total: u64,
     pub messages_forwarded: u64,
     pub messages_sanitised: u64,
@@ -105,16 +129,21 @@ impl SmtpGatewayMetrics {
         Self::default()
     }
 
-    pub fn snapshot(
-        &self,
-        enabled: bool,
-        bind: Option<String>,
-        upstream: Option<String>,
-    ) -> SmtpGatewayStatus {
+    /// What the gateway does with `config` on `bind`. Without them, it is not running.
+    pub fn snapshot(&self, running: Option<(&str, &SmtpGatewayConfig)>) -> SmtpGatewayStatus {
+        let config = running.map(|(_, config)| config);
+        let upstream = config.and_then(|c| c.upstream.as_ref());
+        let tls = match config.and_then(|c| c.tls.as_ref()) {
+            Some(tls) if tls.required => "required",
+            Some(_) => "offered",
+            None => "off",
+        };
         SmtpGatewayStatus {
-            enabled,
-            bind,
-            upstream,
+            enabled: running.is_some(),
+            bind: running.map(|(bind, _)| bind.to_string()),
+            upstream: upstream.map(|u| u.address().to_string()),
+            tls: tls.to_string(),
+            upstream_tls: upstream.is_some_and(MailServer::is_encrypted),
             messages_total: self.messages_total.load(Ordering::Relaxed),
             messages_forwarded: self.messages_forwarded.load(Ordering::Relaxed),
             messages_sanitised: self.messages_sanitised.load(Ordering::Relaxed),
@@ -141,7 +170,8 @@ where
 
     info!(
         bind = %local_addr,
-        upstream = ?config.upstream,
+        upstream = config.upstream.as_ref().map(MailServer::address),
+        upstream_encrypted = config.upstream.as_ref().is_some_and(MailServer::is_encrypted),
         policy = %config.directional_policy,
         profile = %config.gatekeeper_profile,
         "Gantry native SMTP Email Gateway listening"
@@ -236,6 +266,34 @@ async fn read_line_bounded<R: AsyncBufReadExt + Unpin>(
     Ok(line)
 }
 
+/// What a client may call itself in `EHLO`, as far as it can go into a header.
+fn announced_name(argument: &str) -> String {
+    let name: String = argument
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
+        .take(255)
+        .collect();
+    if name.is_empty() {
+        "unknown".to_string()
+    } else {
+        name
+    }
+}
+
+/// How many mail servers a message says that it passed through.
+fn hops(message: &[u8]) -> usize {
+    message
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .take_while(|line| !line.is_empty())
+        .filter(|line| {
+            line.get(..9)
+                .is_some_and(|start| start.eq_ignore_ascii_case(b"received:"))
+        })
+        .count()
+}
+
 fn recipient_allowed(config: &SmtpGatewayConfig, addr: &str) -> bool {
     config.allowed_recipient_domains.is_empty()
         || addr.rsplit_once('@').is_some_and(|(_, domain)| {
@@ -247,56 +305,121 @@ fn recipient_allowed(config: &SmtpGatewayConfig, addr: &str) -> bool {
 }
 
 async fn handle_smtp_session(
-    stream: TcpStream,
+    tcp: TcpStream,
     engine: GantryEngine,
     metrics: Arc<SmtpGatewayMetrics>,
     config: Arc<SmtpGatewayConfig>,
 ) -> Result<()> {
-    let (r, mut w) = stream.into_split();
-    let mut reader = BufReader::new(r);
-    w.write_all(b"220 gantry.local ESMTP Gantry Email CDR Gateway\r\n")
+    let peer = tcp.peer_addr()?.ip().to_canonical();
+    let mut stream: BufReader<Box<dyn MailStream>> = BufReader::new(Box::new(tcp));
+    stream
+        .write_all(b"220 gantry.local ESMTP Gantry Email CDR Gateway\r\n")
         .await?;
-    w.flush().await?;
+    stream.flush().await?;
 
     let mut mail_from: Option<String> = None;
     let mut rcpt_to: Vec<String> = Vec::new();
-    let mut asking: Option<Upstream> = None;
+    let mut asking: Option<SmtpClient> = None;
+    let mut client_name = "unknown".to_string();
+    let mut protocol = "SMTP";
+    let mut is_encrypted = false;
+    let mut idle_commands = 0;
 
     loop {
-        let raw_line = read_line_bounded(&mut reader, MAX_SMTP_COMMAND_BYTES).await?;
+        let raw_line = read_line_bounded(&mut stream, MAX_SMTP_COMMAND_BYTES).await?;
         if raw_line.is_empty() {
             return Ok(());
         }
-        let Ok(line) = std::str::from_utf8(&raw_line) else {
-            w.write_all(b"500 5.5.2 Command is not valid UTF-8\r\n")
+        idle_commands += 1;
+        if idle_commands > MAX_IDLE_COMMANDS {
+            stream
+                .write_all(b"421 4.7.0 Too many commands without a message\r\n")
                 .await?;
-            w.flush().await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+        let Ok(line) = std::str::from_utf8(&raw_line) else {
+            stream
+                .write_all(b"500 5.5.2 Command is not valid UTF-8\r\n")
+                .await?;
+            stream.flush().await?;
             continue;
         };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         let upper = trimmed.to_ascii_uppercase();
 
         if upper.starts_with("EHLO ") || upper == "EHLO" {
-            w.write_all(
+            client_name = announced_name(&trimmed[4..]);
+            protocol = if is_encrypted { "ESMTPS" } else { "ESMTP" };
+            mail_from = None;
+            rcpt_to.clear();
+            stop_asking(&mut asking).await;
+            let starttls = match &config.tls {
+                Some(_) if !is_encrypted => "250-STARTTLS\r\n",
+                _ => "",
+            };
+            stream.write_all(
                 format!(
-                    "250-gantry.local\r\n250-SIZE {MAX_SMTP_MESSAGE_BYTES}\r\n250-8BITMIME\r\n250 OK\r\n"
+                    "250-gantry.local\r\n250-SIZE {MAX_SMTP_MESSAGE_BYTES}\r\n250-8BITMIME\r\n{starttls}250 OK\r\n"
                 )
                 .as_bytes(),
             )
             .await?;
         } else if upper.starts_with("HELO ") || upper == "HELO" {
-            w.write_all(b"250 gantry.local\r\n").await?;
+            client_name = announced_name(&trimmed[4..]);
+            mail_from = None;
+            rcpt_to.clear();
+            stop_asking(&mut asking).await;
+            stream.write_all(b"250 gantry.local\r\n").await?;
+        } else if upper == "STARTTLS" && config.tls.is_some() {
+            if is_encrypted {
+                stream
+                    .write_all(b"503 5.5.1 The connection is already encrypted\r\n")
+                    .await?;
+            } else if !stream.buffer().is_empty() {
+                // Commands that came along in the clear could be from somebody in between, and
+                // would be taken for encrypted ones.
+                stream
+                    .write_all(b"501 5.5.4 Wait for the reply to STARTTLS\r\n")
+                    .await?;
+                stream.flush().await?;
+                return Ok(());
+            } else if let Some(tls) = &config.tls {
+                stream
+                    .write_all(b"220 2.0.0 Ready to start TLS\r\n")
+                    .await?;
+                stream.flush().await?;
+                let handshake = tls.acceptor.accept(stream.into_inner());
+                let encrypted = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake)
+                    .await
+                    .context("the TLS handshake took too long")?
+                    .context("the TLS handshake failed")?;
+                stream = BufReader::new(Box::new(encrypted));
+                is_encrypted = true;
+                // Nothing that was said before counts any more (RFC 3207, 4.2).
+                mail_from = None;
+                rcpt_to.clear();
+                stop_asking(&mut asking).await;
+                continue;
+            }
         } else if upper.starts_with("MAIL FROM:") {
             mail_from = None;
             rcpt_to.clear();
             stop_asking(&mut asking).await;
-            if announced_size(&upper).is_some_and(|size| size > MAX_SMTP_MESSAGE_BYTES as u64) {
+            if !is_encrypted && config.tls.as_ref().is_some_and(|tls| tls.required) {
+                stream
+                    .write_all(b"530 5.7.0 Must issue a STARTTLS command first\r\n")
+                    .await?;
+            } else if announced_size(&upper)
+                .is_some_and(|size| size > MAX_SMTP_MESSAGE_BYTES as u64)
+            {
                 // Before the sender transfers all of it for nothing.
-                w.write_all(b"552 5.3.4 Message exceeds the maximum size\r\n")
+                stream
+                    .write_all(b"552 5.3.4 Message exceeds the maximum size\r\n")
                     .await?;
             } else {
                 mail_from = Some(extract_envelope_addr(&trimmed[10..]));
-                w.write_all(b"250 2.1.0 Sender OK\r\n").await?;
+                stream.write_all(b"250 2.1.0 Sender OK\r\n").await?;
             }
         } else if upper.starts_with("RCPT TO:") {
             let addr = extract_envelope_addr(&trimmed[8..]);
@@ -317,12 +440,18 @@ async fn handle_smtp_session(
                         rcpt_to.push(addr);
                         b"250 2.1.5 Recipient OK\r\n"
                     }
-                    Err(err) => match err.downcast_ref::<UpstreamRejected>() {
-                        Some(refusal) if (500..600).contains(&refusal.code) => {
+                    Err(err) => match err.downcast_ref::<SmtpRefusal>() {
+                        Some(refusal) if refusal.is_final() && refusal.stage == "MAIL FROM" => {
+                            b"550 5.7.1 The mail server does not accept mail from this sender\r\n"
+                        }
+                        Some(refusal) if refusal.is_final() => {
                             b"550 5.1.1 The mail server does not accept mail for this recipient\r\n"
                         }
                         _ => {
-                            warn!(error = %err, "could not check a recipient with the mail server");
+                            warn!(
+                                error = format!("{err:#}"),
+                                "could not check a recipient with the mail server"
+                            );
                             b"451 4.4.1 The mail server cannot take mail for this recipient now\r\n"
                         }
                     },
@@ -330,40 +459,47 @@ async fn handle_smtp_session(
             } else {
                 b"503 5.5.1 Need MAIL command first\r\n"
             };
-            w.write_all(reply).await?;
+            stream.write_all(reply).await?;
         } else if upper == "RSET" {
             mail_from = None;
             rcpt_to.clear();
             stop_asking(&mut asking).await;
-            w.write_all(b"250 2.0.0 Reset OK\r\n").await?;
+            stream.write_all(b"250 2.0.0 Reset OK\r\n").await?;
         } else if upper == "NOOP" {
-            w.write_all(b"250 2.0.0 OK\r\n").await?;
+            stream.write_all(b"250 2.0.0 OK\r\n").await?;
         } else if upper == "QUIT" {
-            w.write_all(b"221 2.0.0 Bye\r\n").await?;
-            w.flush().await?;
+            stream.write_all(b"221 2.0.0 Bye\r\n").await?;
+            stream.flush().await?;
             return Ok(());
         } else if upper == "DATA" {
             let Some(sender) = mail_from.clone() else {
-                w.write_all(b"503 5.5.1 Need MAIL command first\r\n")
+                stream
+                    .write_all(b"503 5.5.1 Need MAIL command first\r\n")
                     .await?;
-                w.flush().await?;
+                stream.flush().await?;
                 continue;
             };
             if rcpt_to.is_empty() {
-                w.write_all(b"503 5.5.1 Need RCPT command first\r\n")
+                stream
+                    .write_all(b"503 5.5.1 Need RCPT command first\r\n")
                     .await?;
-                w.flush().await?;
+                stream.flush().await?;
                 continue;
             }
             stop_asking(&mut asking).await;
-            w.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+            stream
+                .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
                 .await?;
-            w.flush().await?;
+            stream.flush().await?;
 
             let mut raw_msg = Vec::new();
             let mut oversized = false;
+            let started = Instant::now();
             loop {
-                let data_line = read_line_bounded(&mut reader, MAX_SMTP_MESSAGE_BYTES + 2).await?;
+                if started.elapsed() > SMTP_MESSAGE_TIMEOUT {
+                    bail!("the message took too long to arrive");
+                }
+                let data_line = read_line_bounded(&mut stream, MAX_SMTP_MESSAGE_BYTES + 2).await?;
                 if data_line.is_empty() {
                     return Ok(());
                 }
@@ -374,9 +510,10 @@ async fn handle_smtp_session(
                 // smuggling forges a second message. RFC 5321 forbids it, so end the session.
                 if !data_line.ends_with(b"\r\n") {
                     metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    w.write_all(b"550 5.5.2 Bare <LF> is not permitted in message data\r\n")
+                    stream
+                        .write_all(b"550 5.5.2 Bare <LF> is not permitted in message data\r\n")
                         .await?;
-                    w.flush().await?;
+                    stream.flush().await?;
                     return Ok(());
                 }
                 // RFC 5321 §4.5.2 dot-unstuffing
@@ -394,16 +531,35 @@ async fn handle_smtp_session(
 
             if oversized {
                 metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                w.write_all(b"552 5.3.4 Message exceeds maximum permitted size\r\n")
+                stream
+                    .write_all(b"552 5.3.4 Message exceeds maximum permitted size\r\n")
                     .await?;
-                w.flush().await?;
+                stream.flush().await?;
                 mail_from = None;
                 rcpt_to.clear();
                 continue;
             }
 
+            idle_commands = 0;
             metrics.messages_total.fetch_add(1, Ordering::Relaxed);
-            match process_and_relay_message(&engine, &config, &sender, &rcpt_to, &raw_msg).await {
+            if hops(&raw_msg) > MAX_HOPS {
+                metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                warn!(peer = %peer, "a message is going in circles; does the mail server send it back to Gantry?");
+                stream
+                    .write_all(b"554 5.4.6 Too many hops, the message is going in circles\r\n")
+                    .await?;
+                stream.flush().await?;
+                mail_from = None;
+                rcpt_to.clear();
+                continue;
+            }
+            let trace = format!(
+                "Received: from {client_name} ([{peer}])\r\n\tby gantry.local with {protocol}; {}\r\n",
+                Utc::now().to_rfc2822()
+            );
+            match process_and_relay_message(&engine, &config, &sender, &rcpt_to, &trace, &raw_msg)
+                .await
+            {
                 Ok(MessageOutcome::Forwarded {
                     sanitised,
                     attachments_scanned,
@@ -415,7 +571,7 @@ async fn handle_smtp_session(
                     let msg = format!(
                         "250 2.0.0 OK (Gantry scanned {attachments_scanned} attachment(s), sanitised={sanitised})\r\n"
                     );
-                    w.write_all(msg.as_bytes()).await?;
+                    stream.write_all(msg.as_bytes()).await?;
                 }
                 Ok(MessageOutcome::Quarantined {
                     quarantine_id,
@@ -430,30 +586,32 @@ async fn handle_smtp_session(
                     let msg = format!(
                         "550 5.7.1 Message quarantined by Gantry Email Gateway (id={quarantine_id}): {safe_summary}\r\n"
                     );
-                    w.write_all(msg.as_bytes()).await?;
+                    stream.write_all(msg.as_bytes()).await?;
                 }
                 Err(err) => {
                     metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    warn!(error = %err, "SMTP gateway processing error");
+                    warn!(error = format!("{err:#}"), "SMTP gateway processing error");
                     // Pass a permanent upstream refusal on as permanent, so the sender gets a
                     // bounce now instead of retrying for days.
-                    let reply: &[u8] = match err.downcast_ref::<UpstreamRejected>() {
-                        Some(rej) if (500..600).contains(&rej.code) => {
+                    let reply: &[u8] = match err.downcast_ref::<SmtpRefusal>() {
+                        Some(refusal) if refusal.is_final() => {
                             b"554 5.0.0 Message permanently refused by the downstream mail server\r\n"
                         }
                         _ => {
                             b"451 4.3.0 Temporary local error in Gantry Email Gateway (fail closed)\r\n"
                         }
                     };
-                    w.write_all(reply).await?;
+                    stream.write_all(reply).await?;
                 }
             }
             mail_from = None;
             rcpt_to.clear();
         } else {
-            w.write_all(b"500 5.5.2 Command not recognized\r\n").await?;
+            stream
+                .write_all(b"500 5.5.2 Command not recognized\r\n")
+                .await?;
         }
-        w.flush().await?;
+        stream.flush().await?;
     }
 }
 
@@ -467,21 +625,6 @@ enum MessageOutcome {
         summary: String,
     },
 }
-
-/// The downstream server answered with an error status.
-#[derive(Debug)]
-struct UpstreamRejected {
-    stage: &'static str,
-    code: u16,
-}
-
-impl std::fmt::Display for UpstreamRejected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Upstream SMTP rejected {} ({})", self.stage, self.code)
-    }
-}
-
-impl std::error::Error for UpstreamRejected {}
 
 async fn scan_part(
     engine: &GantryEngine,
@@ -537,6 +680,7 @@ async fn process_and_relay_message(
     config: &SmtpGatewayConfig,
     sender: &str,
     recipients: &[String],
+    trace: &str,
     raw_msg: &[u8],
 ) -> Result<MessageOutcome> {
     let storage = engine.storage();
@@ -580,17 +724,23 @@ async fn process_and_relay_message(
             .normalize_classification(&config.target_classification, true)
             .unwrap_or_else(|_| storage.markings.unrestricted().to_string())
     };
-    let declared_cls = storage.markings.unrestricted().to_string();
+    // Nobody declares a classification for an email, so there is none that its marking can exceed.
+    let any_cls = storage.markings.restricted().to_string();
 
     // 1. Inspect the headers and message text for protective markings, dirty words, and caveats.
     //    Attachments are inspected in step 2, once any that are encrypted have been opened.
     let eml_report = inspect_email_text_markings(
         raw_msg,
-        &declared_cls,
+        &any_cls,
         &target_cls,
         &dir_policy,
         &storage.markings,
     );
+    let message_cls = eml_report
+        .highest_detected_marking
+        .as_deref()
+        .and_then(|m| storage.markings.normalize_classification(m, true).ok())
+        .unwrap_or_else(|| storage.markings.unrestricted().to_string());
     if !eml_report.hold_reasons.is_empty() || eml_report.block_recommended {
         let mut reasons = Vec::new();
         let mut details = Vec::new();
@@ -610,7 +760,7 @@ async fn process_and_relay_message(
             raw_msg,
             &dir_policy,
             &profile,
-            &declared_cls,
+            &message_cls,
             &target_cls,
             eml_report.highest_detected_marking.clone(),
             reasons,
@@ -643,7 +793,7 @@ async fn process_and_relay_message(
                 raw_msg,
                 &dir_policy,
                 &profile,
-                &declared_cls,
+                &message_cls,
                 &target_cls,
                 None,
                 vec![QuarantineReason::CdrDisallowed],
@@ -698,7 +848,7 @@ async fn process_and_relay_message(
         };
         let mut att_report = {
             let (bytes, name) = (eff_bytes.clone(), att_name.clone());
-            let (declared, target) = (declared_cls.clone(), target_cls.clone());
+            let (declared, target) = (any_cls.clone(), target_cls.clone());
             let (policy, markings) = (dir_policy.clone(), storage.markings.clone());
             tokio::task::spawn_blocking(move || {
                 inspect_file_markings_and_keywords(
@@ -722,7 +872,7 @@ async fn process_and_relay_message(
                 ReleaseScan::not_run(format!("'{att_name}' is locked and was not scanned"))
             }
             None => {
-                let scan = scan_part(engine, &att_name, eff_bytes.clone(), &declared_cls).await;
+                let scan = scan_part(engine, &att_name, eff_bytes.clone(), &message_cls).await;
                 scanned.push((sha, att_name.clone(), scan.clone()));
                 scan
             }
@@ -777,7 +927,7 @@ async fn process_and_relay_message(
             .filter(|rebuilt| *rebuilt != eff_bytes)
         {
             let name = att_name.clone();
-            let (declared, target) = (declared_cls.clone(), target_cls.clone());
+            let (declared, target) = (any_cls.clone(), target_cls.clone());
             let (policy, markings) = (dir_policy.clone(), storage.markings.clone());
             att_report = tokio::task::spawn_blocking(move || {
                 inspect_rebuilt_file(
@@ -837,7 +987,7 @@ async fn process_and_relay_message(
                 &att_bytes,
                 &dir_policy,
                 &profile,
-                &declared_cls,
+                &message_cls,
                 &target_cls,
                 att_report.highest_detected_marking.clone(),
                 reasons,
@@ -870,7 +1020,7 @@ async fn process_and_relay_message(
     let body = replace_mime_leaves(raw_msg, &replacements)
         .map_err(|e| anyhow::anyhow!("failed rebuilding sanitised message: {e}"))?;
     let mut rebuilt_msg = format!(
-        "X-Gantry-Gateway: scanned; outcome={}; attachments={attachments_scanned}\r\n",
+        "{trace}X-Gantry-Gateway: scanned; outcome={}; attachments={attachments_scanned}\r\n",
         if any_sanitised { "sanitised" } else { "clean" }
     )
     .into_bytes();
@@ -880,7 +1030,7 @@ async fn process_and_relay_message(
     //    Without one, a `250` would tell the sender that mail we are about to drop was delivered.
     let upstream = config
         .upstream
-        .as_deref()
+        .as_ref()
         .context("no SMTP upstream is configured, so the message cannot be delivered")?;
     storage
         .db
@@ -898,7 +1048,8 @@ async fn process_and_relay_message(
             "recipients": recipients,
             "attachments_scanned": attachments_scanned,
             "sanitised": any_sanitised,
-            "upstream": config.upstream,
+            "upstream": upstream.address(),
+            "upstream_encrypted": upstream.is_encrypted(),
             "malware_scan": scanned
                 .iter()
                 .map(|(sha, name, scan)| {
@@ -923,7 +1074,7 @@ async fn quarantine_smtp_message(
     bytes: &[u8],
     dir_policy: &DirectionalPolicy,
     profile: &GatekeeperProfile,
-    declared_cls: &str,
+    message_cls: &str,
     target_cls: &str,
     highest_detected_marking: Option<String>,
     reasons: Vec<QuarantineReason>,
@@ -944,7 +1095,7 @@ async fn quarantine_smtp_message(
         file_type: "email/attachment".to_string(),
         source_domain: format!("SMTP:{sender}"),
         target_domain: format!("SMTP:{}", recipients.join(",")),
-        classification: declared_cls.to_string(),
+        classification: message_cls.to_string(),
         target_classification: target_cls.to_string(),
         highest_detected_marking,
         direction: TransferDirection::ExternalIngress,
@@ -991,117 +1142,14 @@ async fn quarantine_smtp_message(
     Ok(qid)
 }
 
-/// A conversation with the mail server behind Gantry.
-struct Upstream {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
-}
-
-impl Upstream {
-    async fn connect(address: &str) -> Result<Self> {
-        let stream = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(address))
-            .await
-            .context("upstream SMTP connect timeout")?
-            .with_context(|| format!("failed connecting to upstream SMTP '{address}'"))?;
-        let (reader, writer) = stream.into_split();
-        let mut upstream = Self {
-            reader: BufReader::new(reader),
-            writer,
-        };
-        let code = upstream.reply(SMTP_IO_TIMEOUT).await?;
-        if code != 220 {
-            bail!("Upstream SMTP greeting rejected ({code})");
-        }
-        upstream
-            .command("EHLO", "EHLO gantry.local", &[250])
-            .await?;
-        Ok(upstream)
-    }
-
-    /// Read a whole reply and return its code.
-    async fn reply(&mut self, wait: Duration) -> Result<u16> {
-        loop {
-            let mut line = String::new();
-            let read = tokio::time::timeout(wait, self.reader.read_line(&mut line))
-                .await
-                .context("upstream SMTP reply timeout")??;
-            if read == 0 {
-                bail!("Upstream SMTP server closed connection unexpectedly");
-            }
-            // Every line but the last has a hyphen after the code.
-            if line.as_bytes().get(3) != Some(&b'-') {
-                return Ok(line.get(..3).and_then(|c| c.parse().ok()).unwrap_or(0));
-            }
-        }
-    }
-
-    async fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        // In pieces, so that a large message has as long as it needs while it is getting through.
-        for piece in bytes.chunks(64 * 1024) {
-            tokio::time::timeout(SMTP_IO_TIMEOUT, self.writer.write_all(piece))
-                .await
-                .context("upstream SMTP server stopped reading")??;
-        }
-        Ok(self.writer.flush().await?)
-    }
-
-    async fn command(&mut self, stage: &'static str, line: &str, accepted: &[u16]) -> Result<()> {
-        self.write(format!("{line}\r\n").as_bytes()).await?;
-        let code = self.reply(SMTP_IO_TIMEOUT).await?;
-        if !accepted.contains(&code) {
-            bail!(UpstreamRejected { stage, code });
-        }
-        Ok(())
-    }
-
-    async fn sender(&mut self, address: &str) -> Result<()> {
-        let line = format!("MAIL FROM:<{address}>");
-        self.command("MAIL FROM", &line, &[250]).await
-    }
-
-    async fn recipient(&mut self, address: &str) -> Result<()> {
-        let line = format!("RCPT TO:<{address}>");
-        self.command("RCPT TO", &line, &[250, 251]).await
-    }
-
-    /// Send the message itself, with RFC 5321 dot-stuffing, on bytes so 8-bit content is passed on
-    /// unchanged.
-    async fn message(&mut self, message: &[u8]) -> Result<()> {
-        self.command("DATA", "DATA", &[354]).await?;
-        let content = message.strip_suffix(b"\n").unwrap_or(message);
-        let mut stuffed = Vec::with_capacity(message.len() + 64);
-        for line in content.split(|&b| b == b'\n') {
-            if line.starts_with(b".") {
-                stuffed.push(b'.');
-            }
-            stuffed.extend_from_slice(line.strip_suffix(b"\r").unwrap_or(line));
-            stuffed.extend_from_slice(b"\r\n");
-        }
-        stuffed.extend_from_slice(b".\r\n");
-        self.write(&stuffed).await?;
-        let code = self.reply(UPSTREAM_ACCEPT_TIMEOUT).await?;
-        if code != 250 {
-            bail!(UpstreamRejected {
-                stage: "message body",
-                code
-            });
-        }
-        Ok(())
-    }
-
-    async fn quit(mut self) {
-        let _ = self.write(b"QUIT\r\n").await;
-    }
-}
-
 /// Forward a clean or rebuilt message to the mail server behind Gantry (Exchange or Postfix, say).
 async fn forward_smtp_message(
-    address: &str,
+    server: &MailServer,
     sender: &str,
     recipients: &[String],
     message: &[u8],
 ) -> Result<()> {
-    let mut upstream = Upstream::connect(address).await?;
+    let mut upstream = server.connect().await?;
     upstream.sender(sender).await?;
     for recipient in recipients {
         upstream.recipient(recipient).await?;
@@ -1117,15 +1165,15 @@ async fn forward_smtp_message(
 /// A message can only be answered as a whole. If a recipient were refused after the others had been
 /// accepted, nobody would get it, so the sender has to hear about each one when naming them.
 async fn ask_about_recipient(
-    asking: &mut Option<Upstream>,
-    address: &str,
+    asking: &mut Option<SmtpClient>,
+    server: &MailServer,
     sender: &str,
     recipient: &str,
 ) -> Result<()> {
     let mut upstream = match asking.take() {
         Some(upstream) => upstream,
         None => {
-            let mut upstream = Upstream::connect(address).await?;
+            let mut upstream = server.connect().await?;
             upstream.sender(sender).await?;
             upstream
         }
@@ -1133,7 +1181,7 @@ async fn ask_about_recipient(
     let answer = upstream.recipient(recipient).await;
     let still_talking = match &answer {
         Ok(()) => true,
-        Err(err) => err.is::<UpstreamRejected>(),
+        Err(err) => err.is::<SmtpRefusal>(),
     };
     if still_talking {
         *asking = Some(upstream);
@@ -1141,7 +1189,7 @@ async fn ask_about_recipient(
     answer
 }
 
-async fn stop_asking(asking: &mut Option<Upstream>) {
+async fn stop_asking(asking: &mut Option<SmtpClient>) {
     if let Some(upstream) = asking.take() {
         upstream.quit().await;
     }
@@ -1262,7 +1310,7 @@ mod tests {
         let (tx_stop, rx_stop) = tokio::sync::oneshot::channel::<()>();
 
         let gw_cfg = SmtpGatewayConfig {
-            upstream: Some(upstream_addr),
+            upstream: Some(MailServer::plain(upstream_addr)),
             directional_policy: "external-exchange".to_string(),
             gatekeeper_profile: "email-gateway".to_string(),
             target_classification: "OFFICIAL".to_string(),
@@ -1345,12 +1393,21 @@ mod tests {
     }
 
     async fn gateway(upstream: Option<String>, domains: &[&str]) -> (String, tempfile::TempDir) {
+        gateway_for(upstream, domains, "").await
+    }
+
+    async fn gateway_for(
+        upstream: Option<String>,
+        domains: &[&str],
+        target: &str,
+    ) -> (String, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let engine = test_engine(dir.path());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let cfg = SmtpGatewayConfig {
-            upstream,
+            upstream: upstream.map(MailServer::plain),
+            target_classification: target.to_string(),
             cdr_sandbox: false,
             allowed_recipient_domains: domains.iter().map(|d| d.to_string()).collect(),
             ..SmtpGatewayConfig::default()
@@ -1441,6 +1498,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn marked_mail_goes_to_a_mail_system_that_may_have_it() {
+        let (upstream, delivered) = start_mock_upstream_exchange().await;
+        for (target, marking, expected) in [
+            ("", "OFFICIAL", Ok(())),
+            (
+                "",
+                "OFFICIAL:Sensitive",
+                Err("exceeds target domain classification 'OFFICIAL'"),
+            ),
+            ("PROTECTED", "OFFICIAL:Sensitive", Ok(())),
+            ("PROTECTED", "PROTECTED", Ok(())),
+            (
+                "PROTECTED",
+                "SECRET",
+                Err("exceeds target domain classification 'PROTECTED'"),
+            ),
+            ("PROTECTED", "PROTECTED, CAVEAT=RI:AUSTEO", Err("AUSTEO")),
+        ] {
+            let (addr, dir) = gateway_for(Some(upstream.clone()), &[], target).await;
+            let text = marking.split(',').next().unwrap();
+            let note = STANDARD.encode(format!("{text}\nMinutes of the meeting"));
+            let mail = format!(
+                "X-Protective-Marking: VER=2018.4, NS=gov.au, SEC={marking}, ORIGIN=a@x.test\r\n{HEAD}\
+                 Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\r\nHello\r\n--B\r\n\
+                 Content-Type: text/plain; name=note.txt\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+                 {note}\r\n--B--"
+            );
+            let reply = send_raw_smtp(&addr, "a@x.test", "b@y.test", &mail).await;
+            let arrived = delivered.lock().await.pop();
+            match expected {
+                Ok(()) => {
+                    assert!(reply.starts_with("250 "), "{target} {marking}: {reply}");
+                    assert!(arrived.is_some());
+                }
+                Err(why) => {
+                    assert!(
+                        reply.starts_with("550 5.7.1"),
+                        "{target} {marking}: {reply}"
+                    );
+                    assert!(reply.contains(why), "{target} {marking}: {reply}");
+                    assert!(arrived.is_none());
+                    let store =
+                        gantry_store::Datastore::open(dir.path().join("gantry.db")).unwrap();
+                    let held = store.list_quarantine_items(None, 10).unwrap().remove(0);
+                    let markings = ClassificationEngine::new(au_pspf_ism_config()).unwrap();
+                    let marked = markings.normalize_classification(text, true).unwrap();
+                    assert_eq!(held.classification, marked);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mail_that_goes_in_circles_is_refused() {
+        let (upstream, delivered) = start_mock_upstream_exchange().await;
+        let (addr, _dir) = gateway(Some(upstream), &[]).await;
+        for (hops, expected) in [(50, "250 "), (51, "554 5.4.6")] {
+            let trace = "Received: from a by b; Thu, 1 Jan 2026 00:00:00 +0000\r\n".repeat(hops);
+            // What the text says does not count.
+            let message = format!("{trace}{HEAD}\r\nReceived: yes\r\n");
+            let reply = send_raw_smtp(&addr, "a@x.test", "b@y.test", &message).await;
+            assert!(reply.starts_with(expected), "{hops}: {reply}");
+        }
+        assert_eq!(delivered.lock().await.len(), 1);
+        assert_eq!(announced_name(" ex.test\r\nX: (a) "), "ex.testX:a");
+        assert_eq!(announced_name(" ()"), "unknown");
+    }
+
+    #[tokio::test]
     async fn a_refused_recipient_does_not_stop_the_others_from_getting_the_message() {
         let (upstream, delivered) = start_mock_upstream_exchange().await;
         let (addr, _dir) = gateway(Some(upstream), &[]).await;
@@ -1499,7 +1625,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let config = SmtpGatewayConfig {
-            upstream: Some(upstream),
+            upstream: Some(MailServer::plain(upstream)),
             target_classification: "OFFICIAL".to_string(),
             cdr_sandbox: false,
             ..Default::default()
@@ -1612,7 +1738,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let config = SmtpGatewayConfig {
-            upstream: Some(upstream),
+            upstream: Some(MailServer::plain(upstream)),
             target_classification: "OFFICIAL".to_string(),
             cdr_sandbox: false,
             ..Default::default()
@@ -1714,11 +1840,14 @@ mod tests {
         let reply = send_raw_smtp(&addr, "p@external.example", "a@agency.gov.au", &clean).await;
         assert!(reply.starts_with("250 "), "{reply}");
         let message = delivered.lock().await.pop().unwrap();
-        let (stamp, rest) = message.split_once("\r\n").unwrap();
-        assert_eq!(
-            stamp,
-            "X-Gantry-Gateway: scanned; outcome=clean; attachments=0"
+        let (stamps, rest) = message.split_once("attachments=0\r\n").unwrap();
+        assert!(
+            stamps.starts_with(
+                "Received: from client.test ([127.0.0.1])\r\n\tby gantry.local with ESMTP; "
+            ),
+            "{stamps}"
         );
+        assert!(stamps.ends_with("\r\nX-Gantry-Gateway: scanned; outcome=clean; "));
         assert_eq!(rest.trim_end(), clean);
     }
 
@@ -1736,7 +1865,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let config = SmtpGatewayConfig {
-            upstream: Some(upstream),
+            upstream: Some(MailServer::plain(upstream)),
             target_classification: "OFFICIAL".to_string(),
             cdr_sandbox: false,
             ..Default::default()
@@ -1808,7 +1937,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let config = SmtpGatewayConfig {
-            upstream: Some(upstream),
+            upstream: Some(MailServer::plain(upstream)),
             target_classification: "OFFICIAL".to_string(),
             cdr_sandbox: false,
             ..Default::default()

@@ -209,7 +209,10 @@ async fn the_mail_gateway_shows_what_it_does() {
     let quiet = gantry_server::build_router(state.clone());
     let state = state.with_smtp_gateway(
         "0.0.0.0:2525".to_string(),
-        Some("mail:25".to_string()),
+        gantry_server::SmtpGatewayConfig {
+            upstream: Some(gantry_core::MailServer::plain("mail:25")),
+            ..Default::default()
+        },
         metrics,
     );
     let app = gantry_server::build_router(state);
@@ -222,6 +225,10 @@ async fn the_mail_gateway_shows_what_it_does() {
     let status = reply(&get(&app, "/api/v4/system/smtp").await);
     assert_eq!(status["messages_forwarded"], 5);
     assert_eq!(status["upstream"], "mail:25");
+    assert_eq!(
+        (&status["tls"], &status["upstream_tls"]),
+        (&"off".into(), &false.into())
+    );
     let shown = get(&app, "/metrics").await;
     assert!(
         shown.contains("gantry_smtp_messages_total{result=\"unchanged\"} 3"),

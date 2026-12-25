@@ -803,7 +803,7 @@ fn system_and_cdr_paths() -> Value {
                 "summary": "Mail gateway status and counters",
                 "responses": {
                     "200": {
-                        "description": "`enabled`, `bind`, `upstream`, `messages_total`, `messages_forwarded`, `messages_sanitised` (those of the forwarded ones that had something removed), `messages_quarantined`, and `errors_total`, wrapped in `ApiEnvelope`"
+                        "description": "`enabled`, `bind`, `upstream`, `tls` (`required`, `offered`, or `off`), `upstream_tls`, `messages_total`, `messages_forwarded`, `messages_sanitised` (those of the forwarded ones that had something removed), `messages_quarantined`, and `errors_total`, wrapped in `ApiEnvelope`"
                     }
                 }
             }

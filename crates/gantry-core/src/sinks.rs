@@ -19,20 +19,19 @@ use gantry_services::net_guard::{is_metadata_host, is_special_purpose};
 use gantry_store::{AuditLogEntry, Datastore, EventHub, SiemSinkRow};
 use parking_lot::{Mutex, RwLock};
 use reqwest::header::{HeaderName, HeaderValue};
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, ServerName};
+use rustls_pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::directional::is_forbidden_callback_ip;
 use crate::error::{CoreError, CoreResult};
 use crate::ingress::StrelkaScanEvent;
+use crate::tls_client::tls_connector;
 
 const REDACTED_SECRET: &str = "[REDACTED]";
 const DEFAULT_ELASTIC_INDEX: &str = "logs-gantry.triage-default";
@@ -3898,43 +3897,13 @@ async fn send_cef_syslog(
         }
         SyslogProtocol::Tls => {
             let io_timeout = Duration::from_secs(DEFAULT_SINK_HTTP_TIMEOUT_SECS);
-            let mut root_store = tokio_rustls::rustls::RootCertStore::empty();
-            if let Some(pem) = ca_cert_pem.map(str::trim).filter(|s| !s.is_empty()) {
-                let mut loaded = 0usize;
-                for cert_res in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-                    let cert = cert_res.map_err(|e| {
-                        CoreError::InvalidInput(format!("invalid syslog TLS ca_cert_pem: {e}"))
-                    })?;
-                    root_store.add(cert).map_err(|e| {
-                        CoreError::InvalidInput(format!("failed adding syslog CA cert: {e}"))
-                    })?;
-                    loaded += 1;
-                }
-                if loaded == 0 {
-                    return Err(CoreError::InvalidInput(
-                        "syslog TLS ca_cert_pem contained no valid X.509 certificates".to_string(),
-                    ));
-                }
-            }
-            if root_store.is_empty() {
+            if ca_cert_pem.is_none_or(|pem| pem.trim().is_empty()) {
                 return Err(CoreError::InvalidInput(
                     "cef_syslog TLS protocol requires 'ca_cert_pem' to verify the syslog collector certificate"
                         .to_string(),
                 ));
             }
-
-            let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
-            let tls_cfg =
-                tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-                    .with_safe_default_protocol_versions()
-                    .map_err(|e| {
-                        CoreError::Internal(format!(
-                            "failed configuring TLS protocol versions for syslog: {e}"
-                        ))
-                    })?
-                    .with_root_certificates(root_store)
-                    .with_no_client_auth();
-            let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let connector = tls_connector(ca_cert_pem)?;
             let sni_raw = tls_server_name
                 .map(str::trim)
                 .filter(|s| !s.is_empty())

@@ -20,7 +20,9 @@ pub mod registry;
 pub mod release_scan;
 pub mod signing;
 pub mod sinks;
+pub mod smtp_client;
 pub mod structured_data;
+mod tls_client;
 pub mod workflow;
 
 pub use adapters::{StoreListLookup, StoreSignatureProvider};
@@ -83,6 +85,7 @@ pub use sinks::{
     MdeIndicatorAction, SiemDlqReplaySummary, SinkConfig, SinkEvent, SinkHandle, SinkKind,
     SinkManager, SinkStatus, SyslogProtocol, DEFAULT_MDE_MIN_SCORE,
 };
+pub use smtp_client::{MailServer, MailStream, SmtpClient, SmtpRefusal};
 pub use structured_data::{
     sanitize_structured_data, validate_structured_data, CsvColumnType, StructuredSanitizeResult,
     StructuredSchemaKind, StructuredSchemaRule, StructuredValidationResult,

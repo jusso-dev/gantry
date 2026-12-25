@@ -2,6 +2,7 @@
 //! for submitters and approvers across the cross-domain transfer lifecycle
 //! (`received`, `held`, `rejected`, `released`, `failed`).
 
+use std::path::Path;
 use std::sync::OnceLock;
 
 use base64::Engine as _;
@@ -9,10 +10,9 @@ use chrono::{DateTime, Utc};
 use gantry_markings::{au_pspf_ism_config, ClassificationEngine};
 use gantry_models::QuarantineReason;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 
 use crate::directional::{deliver_status_callback, validate_callback_url};
+use crate::smtp_client::MailServer;
 
 /// Lifecycle notification stage for a transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,17 +132,14 @@ pub fn spawn_transfer_notification(
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| validate_callback_url(s).is_ok());
-    let smtp_addr = std::env::var("GANTRY_NOTIFY_SMTP_ADDR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let mail_server = notification_mail_server();
     let smtp_from = std::env::var("GANTRY_NOTIFY_SMTP_FROM")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "gantry-notifications@localhost".to_string());
 
-    if webhook.is_none() && (smtp_addr.is_none() || recipient_email.is_none()) {
+    if webhook.is_none() && (mail_server.is_none() || recipient_email.is_none()) {
         return;
     }
 
@@ -154,54 +151,41 @@ pub fn spawn_transfer_notification(
                 tracing::warn!(error = %err, "transfer notification webhook delivery failed");
             }
         }
-        if let (Some(addr), Some(to_email)) = (smtp_addr, recipient_email) {
-            if let Err(err) = send_smtp_notification(&addr, &smtp_from, &to_email, &payload).await {
-                tracing::warn!(smtp = %addr, to = %to_email, error = %err, "transfer notification email delivery failed");
+        if let (Some(server), Some(to_email)) = (mail_server, recipient_email) {
+            let sent = match server {
+                Ok(server) => {
+                    send_smtp_notification(&server, &smtp_from, &to_email, &payload).await
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = sent {
+                tracing::warn!(to = %to_email, error = format!("{err:#}"), "transfer notification email delivery failed");
             }
         }
     });
 }
 
-async fn read_smtp_reply(
-    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-) -> anyhow::Result<(u16, String)> {
-    let mut last_line = String::new();
-    loop {
-        last_line.clear();
-        let n = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            reader.read_line(&mut last_line),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("SMTP read timeout"))??;
-        if n == 0 {
-            anyhow::bail!("SMTP server closed connection unexpectedly");
-        }
-        let bytes = last_line.as_bytes();
-        if bytes.len() >= 4 && bytes[3] == b'-' {
-            continue;
-        }
-        break;
+/// The mail server from `GANTRY_NOTIFY_SMTP_ADDR`, encrypted with `GANTRY_NOTIFY_SMTP_TLS`.
+fn notification_mail_server() -> Option<anyhow::Result<MailServer>> {
+    let setting = |name: &str| {
+        let value = std::env::var(name).ok()?.trim().to_string();
+        (!value.is_empty()).then_some(value)
+    };
+    let address = setting("GANTRY_NOTIFY_SMTP_ADDR")?;
+    let wants_tls = setting("GANTRY_NOTIFY_SMTP_TLS")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    if !wants_tls {
+        return Some(Ok(MailServer::plain(address)));
     }
-    let code: u16 = last_line.get(..3).and_then(|s| s.parse().ok()).unwrap_or(0);
-    Ok((code, last_line))
+    let ca = setting("GANTRY_NOTIFY_SMTP_CA");
+    Some(MailServer::encrypted_with(
+        address,
+        ca.as_ref().map(Path::new),
+    ))
 }
 
 fn sanitize_smtp_single_line(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_control()).take(512).collect()
-}
-
-fn dot_stuff_smtp_body(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 32);
-    for line in raw.replace("\r\n", "\n").split('\n') {
-        let clean = line.trim_end_matches('\r');
-        if clean.starts_with('.') {
-            out.push('.');
-        }
-        out.push_str(clean);
-        out.push_str("\r\n");
-    }
-    out
 }
 
 /// `classification` as the Australian Government's Email Protective Marking Standard writes it, for
@@ -310,7 +294,7 @@ fn notification_message(from: &str, to: &str, payload: &TransferNotificationPayl
         line(&payload.summary),
     );
     let (encoding, body) = if body.is_ascii() && body.lines().all(|l| l.len() < 990) {
-        ("7bit", dot_stuff_smtp_body(&body))
+        ("7bit", body.replace('\n', "\r\n") + "\r\n")
     } else {
         let encoded = base64::engine::general_purpose::STANDARD.encode(body.replace('\n', "\r\n"));
         let mut lines = String::with_capacity(encoded.len() + encoded.len() / 38 + 2);
@@ -343,7 +327,7 @@ fn notification_message(from: &str, to: &str, payload: &TransferNotificationPayl
          MIME-Version: 1.0\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\
          Content-Transfer-Encoding: {encoding}\r\n\r\n\
-         {body}.\r\n",
+         {body}",
         Utc::now().to_rfc2822(),
         uuid::Uuid::new_v4().simple(),
     )
@@ -365,54 +349,22 @@ fn mailbox(raw: &str) -> anyhow::Result<&str> {
     Ok(address)
 }
 
-/// Minimal async SMTP client (RFC 5321) that tells people about a transfer through an internal
-/// relay or Exchange smart host.
+/// Tell somebody about a transfer by email.
 pub async fn send_smtp_notification(
-    smtp_addr: &str,
+    server: &MailServer,
     from_addr: &str,
     to_addr: &str,
     payload: &TransferNotificationPayload,
 ) -> anyhow::Result<()> {
     let from = mailbox(from_addr)?;
     let to = mailbox(to_addr)?;
-    let stream = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        TcpStream::connect(smtp_addr),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("SMTP connect timeout to {smtp_addr}"))??;
-
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-
-    let (code, line) = read_smtp_reply(&mut reader).await?;
-    if code >= 400 {
-        anyhow::bail!("SMTP greeting rejected: {line}");
-    }
-
-    for cmd in [
-        "EHLO gantry.local\r\n".to_string(),
-        format!("MAIL FROM:<{from}>\r\n"),
-        format!("RCPT TO:<{to}>\r\n"),
-        "DATA\r\n".to_string(),
-    ] {
-        write_half.write_all(cmd.as_bytes()).await?;
-        write_half.flush().await?;
-        let (c, l) = read_smtp_reply(&mut reader).await?;
-        if c >= 400 {
-            anyhow::bail!("SMTP command rejected ({c}): {l}");
-        }
-    }
-
-    let msg = notification_message(from, to, payload);
-    write_half.write_all(msg.as_bytes()).await?;
-    write_half.flush().await?;
-    let (c, l) = read_smtp_reply(&mut reader).await?;
-    if c >= 400 {
-        anyhow::bail!("SMTP DATA rejected ({c}): {l}");
-    }
-    let _ = write_half.write_all(b"QUIT\r\n").await;
-    let _ = write_half.flush().await;
+    let mut client = server.connect().await?;
+    client.sender(from).await?;
+    client.recipient(to).await?;
+    client
+        .message(notification_message(from, to, payload).as_bytes())
+        .await?;
+    client.quit().await;
     Ok(())
 }
 

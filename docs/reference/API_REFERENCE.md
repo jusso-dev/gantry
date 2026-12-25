@@ -6770,7 +6770,7 @@ curl -fsS https://gantry.example/metrics
 #### `GET /api/v4/system/smtp`
 **Auth:** `AuthUser`.
 **Purpose:** Whether the mail gateway runs, and what became of the mail since the last start.
-**Response:** `{ enabled, bind, upstream, messages_total, messages_forwarded, messages_sanitised, messages_quarantined, errors_total }`. `messages_sanitised` counts those of the forwarded messages that had something removed.
+**Response:** `{ enabled, bind, upstream, tls, upstream_tls, messages_total, messages_forwarded, messages_sanitised, messages_quarantined, errors_total }`. `tls` is `required`, `offered`, or `off` and says whether senders encrypt; `upstream_tls` says whether mail is only passed on encrypted. `messages_sanitised` counts those of the forwarded messages that had something removed.
 
 #### `GET /api/v4/system/icap`
 **Auth:** `AuthUser`.
@@ -8094,7 +8094,7 @@ That is 95 + 43 = 138, which accounts for every router path.
 
 ## 15. ICAP server and SMTP email gateway
 
-These are not HTTP routes; they listen on their own sockets and are off unless configured. Key points: the ICAP server ignores the service path (only the method and `?policy=` matter); neither listener has a default port; with no `GANTRY_SMTP_UPSTREAM` the SMTP gateway accepts mail with 250 and discards it; SMTP counters are not exposed by any endpoint or `/metrics`.
+These are not HTTP routes; they listen on their own sockets and are off unless configured. Key points: the ICAP server ignores the service path (only the method and `?policy=` matter); neither listener has a default port; the SMTP gateway needs `GANTRY_SMTP_UPSTREAM`, and its counters are at `GET /api/v4/system/smtp` and in `/metrics`.
 
 ---
 
@@ -8404,129 +8404,65 @@ printf 'OPTIONS icaps://127.0.0.1:11344/ ICAP/1.0\r\nHost: 127.0.0.1\r\nEncapsul
 
 ### SMTP email gateway
 
-Source: `crates/gantry-server/src/smtp_gateway.rs`. Started from `main.rs:367-414`. Configured in `config.rs:95-105`.
-
-#### Configuration and startup
-
-| Flag | Environment variable | Default | Meaning |
-| --- | --- | --- | --- |
-| `--smtp-bind` | `GANTRY_SMTP_BIND` | *(unset: gateway disabled)* | Listener address, e.g. `0.0.0.0:2525`. Trimmed; an empty value counts as unset. |
-| `--smtp-upstream` | `GANTRY_SMTP_UPSTREAM` | *(unset)* | Smart host `host:port` that receives clean or rebuilt mail. Trimmed; empty counts as unset. |
-| `--smtp-policy` | `GANTRY_SMTP_POLICY` | `external-exchange` | Name of the directional (transfer) policy. |
-| `--cdr-sandbox` | `GANTRY_CDR_SANDBOX` | `true` | Runs attachment CDR in the isolated worker. |
-
-Fixed in `main.rs:379-389`, with no flag to change them:
-- Gatekeeper profile `email-gateway`.
-- Target classification empty, which resolves to the classification engine's unrestricted level.
-
-At startup no policy or upstream is validated. Only the bind is checked, and a bind failure is fatal. Shutdown follows the ICAP pattern (`main.rs:541-544`).
+Source: `crates/gantry-server/src/smtp_gateway.rs`. All settings are in [the configuration reference](CONFIGURATION.md#10-built-in-smtp-email-gateway).
 
 #### Transport and limits
 
-| Aspect | Behaviour | Source |
-| --- | --- | --- |
-| Transport | Plain TCP only. **No STARTTLS, no SMTPS, no AUTH.** | — |
-| Concurrency | 64 connections. Over the limit the server sends `421 4.7.0 Too many concurrent connections` and closes, with no greeting. `errors_total` is not incremented. | `:43, 155-162` |
-| Command timeout | 60 s per command line (`SMTP_IO_TIMEOUT`). On expiry the session ends silently with no reply. | `:46, 217-219` |
-| DATA line timeout | 60 s per line. | `:278-281` |
-| Command line length | No limit (`read_line`). | `:217` |
-| Message size | 25 MiB = 26,214,400 bytes after dot-unstuffing. | `:44` |
-| Recipients | 100 per transaction. | `:45` |
-| Upstream timeouts | 15 s to connect and 15 s for each reply. | `:843, 868` |
+| Aspect | Behaviour |
+| --- | --- |
+| Encryption | STARTTLS if the gateway has a certificate. No SMTPS, no AUTH. |
+| Concurrency | 64 connections. Over the limit the server sends `421 4.7.0 Too many concurrent connections` and closes. |
+| Timeouts | 60 s for each command or line of a message, 10 s for the TLS handshake, 10 minutes for a whole message. On expiry the session ends without a reply. |
+| Commands | At most 4,096 bytes each, and 300 without a message (`421 4.7.0`). |
+| Message size | 25 MiB (26,214,400 bytes) after dot-unstuffing. |
+| Recipients | 100 per message. |
+| Mail server | 15 s to connect, 60 s for each reply, 7 minutes to accept a message. |
 
 #### Commands and replies
 
-Commands are matched without regard to case on the trimmed line. Every reply ends in CRLF.
+Commands are matched without regard to case. Every reply ends in CRLF.
 
 | Command | Reply | Notes |
 | --- | --- | --- |
 | *(on connect)* | `220 gantry.local ESMTP Gantry Email CDR Gateway` | |
-| `EHLO [x]` | `250-gantry.local` / `250-SIZE 26214400` / `250-8BITMIME` / `250 OK` | The argument is ignored. EHLO is not required before MAIL. |
-| `HELO [x]` | `250 gantry.local` | |
-| `MAIL FROM:<addr> [params]` | `250 2.1.0 Sender OK` | Text inside `<>` is used, or else the first token. Control characters are removed and the address is cut to 256 characters. Parameters such as `SIZE=` and `BODY=` are ignored. Existing recipients are cleared. |
-| `RCPT TO:<addr>` | `250 2.1.5 Recipient OK` / `452 4.5.3 Too many recipients` | Accepted even if MAIL has not been sent. Addresses are parsed the same way. |
-| `DATA` | `503 5.5.1 Need MAIL command first` / `503 5.5.1 Need RCPT command first` / `354 End data with <CR><LF>.<CR><LF>` | Must be exactly `DATA`. |
-| `RSET` | `250 2.0.0 Reset OK` | Must be exact. |
-| `NOOP` | `250 2.0.0 OK` | Must be exact; `NOOP x` gets 500. |
-| `QUIT` | `221 2.0.0 Bye` | Then closes. |
-| anything else (`STARTTLS`, `AUTH`, `VRFY`, `EXPN`, `HELP`, `BDAT`, …) | `500 5.5.2 Command not recognized` | |
+| `EHLO name` | `250-gantry.local` / `250-SIZE 26214400` / `250-8BITMIME` / `250-STARTTLS` / `250 OK` | `STARTTLS` only if there is a certificate and the connection is not encrypted yet. Starts over. The name goes into the `Received` header. |
+| `HELO name` | `250 gantry.local` | Starts over. |
+| `STARTTLS` | `220 2.0.0 Ready to start TLS` / `503 5.5.1 The connection is already encrypted` / `501 5.5.4 Wait for the reply to STARTTLS` | `501`, and the end of the session, if more was sent in the clear after the command. Afterwards nothing from before counts. |
+| `MAIL FROM:<addr> [params]` | `250 2.1.0 Sender OK` / `530 5.7.0 Must issue a STARTTLS command first` / `552 5.3.4 Message exceeds the maximum size` | `530` with `GANTRY_SMTP_REQUIRE_TLS`. `552` if `SIZE=` is too large. |
+| `RCPT TO:<addr>` | `250 2.1.5 Recipient OK` / `452 4.5.3 Too many recipients` / `503 5.5.1 Need MAIL command first` | The mail server is asked about each recipient. |
+| | `550 5.7.1 Relaying to this recipient domain is not permitted` | Not in `GANTRY_SMTP_ALLOWED_DOMAINS`. |
+| | `550 5.1.1 The mail server does not accept mail for this recipient` / `550 5.7.1 The mail server does not accept mail from this sender` | |
+| | `451 4.4.1 The mail server cannot take mail for this recipient now` | It cannot be reached, or not with the encryption that is required. |
+| `DATA` | `354 End data with <CR><LF>.<CR><LF>` / `503 5.5.1 Need MAIL command first` / `503 5.5.1 Need RCPT command first` | |
+| `RSET`, `NOOP`, `QUIT` | `250 2.0.0 Reset OK`, `250 2.0.0 OK`, `221 2.0.0 Bye` | |
+| anything else (`AUTH`, `VRFY`, `EXPN`, `BDAT`, …) | `500 5.5.2 Command not recognized` | |
 
-After the end of DATA (`.\r\n` or `.\n`, with leading-dot unstuffing per RFC 5321 §4.5.2):
+After the end of the message:
 
 | Result | Reply |
 | --- | --- |
-| Too large (the rest of DATA is read and discarded) | `552 5.3.4 Message exceeds maximum permitted size` |
-| Forwarded or accepted | `250 2.0.0 OK (Gantry scanned <n> attachment(s), sanitised=<true\|false>)` |
-| Quarantined | `550 5.7.1 Message quarantined by Gantry Email Gateway (id=<qid>): <summary>` (summary has control characters removed and is cut to 180 characters) |
-| Any processing or upstream error | `451 4.3.0 Temporary local error in Gantry Email Gateway (fail closed)` |
-
-The MAIL and RCPT state is reset after every DATA outcome.
+| Delivered to the mail server | `250 2.0.0 OK (Gantry scanned <n> attachment(s), sanitised=<true\|false>)` |
+| Held | `550 5.7.1 Message quarantined by Gantry Email Gateway (id=<qid>): <summary>` |
+| Refused for good by the mail server | `554 5.0.0 Message permanently refused by the downstream mail server` |
+| Passed through more than 50 mail servers | `554 5.4.6 Too many hops, the message is going in circles` |
+| Too large | `552 5.3.4 Message exceeds maximum permitted size` |
+| A line that ends in a bare line feed | `550 5.5.2 Bare <LF> is not permitted in message data`, and the session ends |
+| Any other error, such as a virus scanner that is down | `451 4.3.0 Temporary local error in Gantry Email Gateway (fail closed)` |
 
 #### Message processing
 
-From `process_and_relay_message`, `:442-763`.
+1. **Policies.** The transfer policy is `GANTRY_SMTP_POLICY`; the Gatekeeper profile is `email-gateway`, which names the CDR and DLP policies. If one of them does not exist, the reply is `451`.
+2. **Headers and text.** They are checked for protective markings, Purview labels, dirty words, and caveats. A marking higher than `GANTRY_SMTP_CLASSIFICATION` (default: the lowest level), or anything else that the policy holds, holds the **whole message**.
+3. **Parts.** A message that is not valid MIME is held. Every part at any depth, also message text and HTML, is decrypted if a password of the policy fits, checked for markings, scanned for malware without outside lookups, and run through Gatekeeper with CDR. The first part that is not allowed is held, and the message is refused.
+4. **Rebuild.** Parts that changed are replaced. A message in which nothing changed is passed on exactly as it came. `Received` and `X-Gantry-Gateway: scanned; outcome=<sanitised|clean>; attachments=<n>` are added at the top.
+5. **Delivery.** To the mail server in `GANTRY_SMTP_UPSTREAM`. With `GANTRY_SMTP_UPSTREAM_TLS`, only after STARTTLS and with a certificate for its host name from a trusted authority.
+6. **Audit log.** `smtp.gateway.forward` with the sender, the recipients, the mail server, whether the connection to it was encrypted, and the result of the malware scan. If the audit log cannot be written to, no mail is delivered.
 
-1. **Resolve policies.**
-   - The directional policy is looked up in the datastore by `GANTRY_SMTP_POLICY`. If that fails, the built-in of that name is used. If that fails too, the message is deferred with `451`.
-   - The Gatekeeper profile `email-gateway` is resolved the same way.
-   - The CDR policy is `profile.cdr_policy_name` from the datastore, or else `CdrPolicy::default()` (`preset_default`).
-   - The DLP policy is `profile.dlp_policy_name`, or else the default.
-   - A datastore error gives 451.
-2. **Whole-message inspection.** `inspect_file_markings_and_keywords` runs over the raw message as `message.eml`, checking protective markings, MIP, dirty words and caveats. The declared classification is unrestricted, and so is the target. If there is any hold reason or a block is recommended, the **entire raw message** is quarantined with reason `MarkingMismatch` and the reply is 550.
-3. **Attachment pass**, only when the top-level headers declare a `boundary=` of at most 128 characters:
-   - The body is split on `--<boundary>`. Only **top-level** parts whose headers contain `filename=` or `name=` count as attachments. Other parts, including nested `multipart/*` containers and the attachments inside them, are copied unchanged.
-   - Base64 parts (detected by `Content-Transfer-Encoding` containing `base64`) are decoded, falling back to the raw bytes if decoding fails. Other encodings, including quoted-printable, are inspected **raw**.
-   - For each attachment, in order:
-     - controlled decryption using the directional policy's `decryption_passwords`;
-     - marking and keyword inspection;
-     - Gatekeeper evaluation with CDR (`evaluate_gatekeeper_with_cdr` through the sandbox when `cdr_sandbox`, otherwise `evaluate_gatekeeper` in `spawn_blocking`).
-   - The attachment is **blocked** if decryption failed closed, there are hold reasons, a block is recommended, or the Gatekeeper decision is not allowed.
-     - Quarantine reasons are taken from `EncryptedArchive`, `RmsProtected`, `MarkingMismatch`, `DirtyWordMatch`, `CaveatBlocked` and `CdrDisallowed`.
-     - Only the offending attachment (its original encoded-then-decoded bytes, before decryption) is quarantined.
-     - Processing stops at the first blocked attachment and the reply is 550.
-   - Otherwise the part headers are written back unchanged and followed by the Gatekeeper output bytes, re-encoded as base64 wrapped at 76 columns, or written as lossy UTF-8 text for parts that were not base64.
-   - The message counts as sanitised if the Gatekeeper reported `sanitized` or the bytes changed.
-4. **Header stamp.** A header is added at the **top** of the message:
-   - multipart: `X-Gantry-Gateway: scanned; outcome=<sanitised|clean>; attachments=<n>`
-   - single-part with a header/body separator: `X-Gantry-Gateway: scanned; outcome=clean; attachments=0`
-   - no header/body separator at all: the message is forwarded unchanged with no stamp.
-5. **Relay.** Only if `GANTRY_SMTP_UPSTREAM` is set (`forward_smtp_message`, `:862-933`):
-   - plain TCP, waits for `220`;
-   - `EHLO gantry.local` → expects `250`;
-   - `MAIL FROM:<sender>` → `250`;
-   - `RCPT TO:<rcpt>` for each recipient → `250` or `251`;
-   - `DATA` → `354`;
-   - line endings normalised to CRLF, leading dots stuffed, end with `.\r\n` → expects `250`;
-   - `QUIT` (the reply is not awaited).
+#### Held messages
 
-   Any other reply code, or a timeout, gives 451 to the client. **If no upstream is set, the message is accepted with 250 and then discarded.**
-6. **Audit log.** `smtp.gateway.forward` is recorded with actor `smtp:<sender>`, target set to the comma-joined recipients, and outcome `sanitised` or `clean`. Details include `sender`, `recipients`, `attachments_scanned`, `sanitised` and `upstream`. Audit write errors are ignored.
+They go into the transfer quarantine (`/api/v4/transfer/quarantine*`) with `source_domain` `SMTP:<sender>`, `target_domain` `SMTP:<recipients>`, `submitter` `smtp:<sender>`, and the marking of the message as `classification`. `status` is `rejected` if the policy says so, otherwise `pending_review`. The audit log records `smtp.gateway.quarantine`.
 
-#### Quarantine record
-
-From `quarantine_smtp_message`, `:766-836`.
-- The quarantined bytes are stored in the content-addressed filestore under their SHA-256.
-- A `TransferQuarantineItem` is created with:
-  - `id`: `tx-` followed by 16 hex characters;
-  - `file_type`: `email/attachment` (also used for whole-message quarantine);
-  - `direction`: `ExternalIngress`;
-  - `source_domain`: `SMTP:<sender>`;
-  - `target_domain`: `SMTP:<rcpt1,rcpt2…>`;
-  - `submitter`: `smtp:<sender>`;
-  - `status`: `rejected` if a block was recommended, otherwise `pending_review`;
-  - `retention_purpose`: `SMTP Email Gateway Quarantine`;
-  - `required_approvals`: the directional policy's value, clamped to between 1 and `MAX_REQUIRED_APPROVALS`;
-  - `gatekeeper_summary`: `{"source":"smtp_gateway"}`.
-- These items go into the same transfer quarantine queue served by `/api/v4/transfer/quarantine*`.
-- The audit log records `smtp.gateway.quarantine` with the quarantine id, the status, and details `filename`, `recipients` and `reasons`.
-
-#### Metrics and status
-
-- `SmtpGatewayMetrics` counts `messages_total`, `messages_forwarded`, `messages_sanitised`, `messages_quarantined` and `errors_total` (`:71-78`).
-  - `messages_total` excludes messages rejected for size (those go up in `errors_total`).
-  - `messages_forwarded` includes messages accepted with no upstream configured.
-- **No API endpoint or Prometheus metric exposes these counters.** The metrics object is created locally in `main.rs:378` and never attached to `AppState`. `SmtpGatewayStatus` (`:80-90`) is defined and exported, but nothing serves it.
-- SMTP verdicts are **not** sent to SIEM sinks.
+Counters are at [`GET /api/v4/system/smtp`](#get-apiv4systemsmtp) and in `/metrics`. Results are not sent to SIEM sinks.
 
 #### Example session
 
@@ -8579,7 +8515,6 @@ S: 550 5.7.1 Message quarantined by Gantry Email Gateway (id=tx-<16 hex>): <firs
 C: QUIT
 S: 221 2.0.0 Bye
 ```
-The two outcomes match the module test at `smtp_gateway.rs:1020-1117`. That test sets the target classification to `OFFICIAL`; the production startup leaves it empty, which means unrestricted.
 
 ---
 

@@ -135,9 +135,36 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_SMTP_UPSTREAM")]
     pub smtp_upstream: Option<String>,
 
+    /// Pass mail on to `--smtp-upstream` only encrypted (STARTTLS), and only if it shows a
+    /// certificate for its host name from an authority that is trusted.
+    #[arg(long, env = "GANTRY_SMTP_UPSTREAM_TLS", default_value_t = false)]
+    pub smtp_upstream_tls: bool,
+
+    /// PEM file with the authorities to trust for `--smtp-upstream-tls`, instead of the public ones.
+    #[arg(long, env = "GANTRY_SMTP_UPSTREAM_CA")]
+    pub smtp_upstream_ca: Option<PathBuf>,
+
+    /// PEM certificate chain with which the SMTP gateway offers encryption (STARTTLS) to senders.
+    #[arg(long, env = "GANTRY_SMTP_TLS_CERT")]
+    pub smtp_tls_cert: Option<PathBuf>,
+
+    /// PEM private key for `--smtp-tls-cert`.
+    #[arg(long, env = "GANTRY_SMTP_TLS_KEY")]
+    pub smtp_tls_key: Option<PathBuf>,
+
+    /// Refuse mail from senders that do not encrypt. Needs `--smtp-tls-cert`.
+    #[arg(long, env = "GANTRY_SMTP_REQUIRE_TLS", default_value_t = false)]
+    pub smtp_require_tls: bool,
+
     /// Directional policy applied by the native SMTP Email Gateway (default: `external-exchange`).
     #[arg(long, env = "GANTRY_SMTP_POLICY", default_value = "external-exchange")]
     pub smtp_policy: String,
+
+    /// Highest classification of mail that `--smtp-upstream` may get. Mail and attachments that are
+    /// marked higher are held. Defaults to the lowest level.
+    #[arg(long, env = "GANTRY_SMTP_CLASSIFICATION")]
+    pub smtp_classification: Option<String>,
+
     /// Comma-separated recipient domains the SMTP gateway accepts mail for. When unset it relays
     /// to any domain, so set it unless only trusted hosts can reach the listener.
     #[arg(long, env = "GANTRY_SMTP_ALLOWED_DOMAINS")]
