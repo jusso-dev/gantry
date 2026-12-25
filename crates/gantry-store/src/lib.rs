@@ -6,6 +6,7 @@ pub mod datastore;
 pub mod error;
 pub mod events;
 pub mod filestore;
+mod look_back;
 pub mod query;
 mod query_dates;
 mod rekey;
@@ -35,6 +36,7 @@ pub use datastore::{
 pub use error::{StoreError, StoreResult};
 pub use events::EventHub;
 pub use filestore::{BlobStore, LocalFileStore};
+pub use look_back::LookBackMatch;
 pub use query::{
     compile_ast, compile_query, compile_sort, parse_query, CompareOp, CompiledQuery, FieldDef,
     FieldType, QueryAst, SqlValue, TableSchema,

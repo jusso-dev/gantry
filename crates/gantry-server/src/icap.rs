@@ -7,11 +7,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use chrono::Utc;
 use gantry_core::{
     evaluate_directional_transfer, inspect_file_markings_and_keywords, GantryEngine, ReleaseScan,
     ReleaseScanRequest, ScanScope,
 };
-use gantry_models::{CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem, DirectionalPolicy};
+use gantry_models::{
+    CdrAnalysisReport, CdrOutcome, CdrPolicy, CdrReportItem, ContainedFile, DirectionalPolicy,
+    Passage,
+};
 use gantry_services::cdr::file_name;
 use gantry_services::dlp::{scan_bytes_dlp, DlpPolicy};
 use gantry_services::picture_text::FileTimer;
@@ -26,6 +30,7 @@ use tracing::{debug, info, warn};
 
 use crate::icap_names::{has_filename_param, names_for_message, names_for_part, percent_decode};
 use crate::icap_text::{is_markup, RequestText};
+use crate::look_back::note_passage;
 use crate::policies;
 use crate::MAX_BODY_SIZE_BYTES;
 
@@ -678,6 +683,8 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         _ => None,
     };
 
+    let trip = WebTrip::new(engine, parsed, effective_req_hdr.as_deref(), !is_respmod);
+
     // 5. Fail closed on compressed HTTP Content-Encoding (gzip/br/deflate/zstd/etc.) so
     //    compressed payloads cannot evade CDR inspection.
     if let Some(hdr) = target_hdr_bytes {
@@ -752,6 +759,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                     allow_204 && !req_range_stripped,
                     cdr_sandbox,
                     upload.as_ref(),
+                    &trip,
                 )
                 .await;
             }
@@ -818,6 +826,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
                     ),
                     output: None,
                     engines: String::new(),
+                    contents: Vec::new(),
                 }),
                 Ok(None) => {
                     inspect_object(
@@ -842,6 +851,7 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         mut report,
         output: sanitized_opt,
         engines,
+        contents,
     } = match inspected {
         Ok(res) => res,
         Err(err) => {
@@ -866,6 +876,9 @@ async fn handle_mod_request<W: AsyncWriteExt + Unpin>(
         return Ok(());
     }
 
+    if matches!(report.outcome, CdrOutcome::Clean | CdrOutcome::Sanitised) {
+        trip.note(engine, &report, &contents);
+    }
     write_cdr_mod_response(
         writer,
         metrics,
@@ -889,6 +902,76 @@ struct Inspected {
     output: Option<Vec<u8>>,
     /// Malware engines that returned a verdict, for the `X-Gantry-Scan-Engines` header.
     engines: String,
+    /// The hashes of the object and of all that was unpacked from it.
+    contents: Vec<ContainedFile>,
+}
+
+/// Who asked for what on which web site, for the record of files that went through.
+struct WebTrip {
+    site: String,
+    person: String,
+    is_upload: bool,
+    classification: String,
+}
+
+impl WebTrip {
+    fn new(
+        engine: &GantryEngine,
+        request: &ParsedIcapRequest,
+        http: Option<&[u8]>,
+        is_upload: bool,
+    ) -> Self {
+        let site = http.and_then(|h| extract_http_header(h, "host"));
+        let plain = |text: String| text.chars().filter(|c| !c.is_control()).take(256).collect();
+        Self {
+            site: site.map_or_else(|| "an unknown site".to_string(), plain),
+            person: request
+                .person()
+                .or_else(|| request.told("x-client-ip"))
+                .unwrap_or_else(|| "somebody".to_string()),
+            is_upload,
+            classification: engine.markings().unrestricted().to_string(),
+        }
+    }
+
+    /// Remember a file that goes through. What makes up a web page is left out, or there would be
+    /// hundreds for each.
+    fn note(&self, engine: &GantryEngine, report: &CdrAnalysisReport, contents: &[ContainedFile]) {
+        let part_of_a_page = [
+            "text/",
+            "code/html",
+            "code/css",
+            "code/javascript",
+            "code/json",
+        ];
+        let part_of_a_page = |kind: &str| {
+            kind.is_empty()
+                || kind.starts_with("image/")
+                || kind.starts_with("font/")
+                || part_of_a_page.iter().any(|start| kind.starts_with(start))
+        };
+        if !self.is_upload && part_of_a_page(&report.file_type) {
+            return;
+        }
+        let (sender, receiver) = match self.is_upload {
+            true => (&self.person, &self.site),
+            false => (&self.site, &self.person),
+        };
+        let is_changed = report.sanitized_sha256 != report.original_sha256;
+        let passage = Passage {
+            at: Utc::now(),
+            channel: "web".to_string(),
+            sha256: report.original_sha256.clone(),
+            clean_sha256: Some(report.sanitized_sha256.clone())
+                .filter(|clean| is_changed && !clean.is_empty()),
+            name: report.original_filename.clone(),
+            sender: sender.clone(),
+            receiver: receiver.clone(),
+            classification: self.classification.clone(),
+            transfer_id: None,
+        };
+        note_passage(engine.db(), passage, contents);
+    }
 }
 
 /// Disarm and malware-scan one object, turning a detection or a failed scan into a block.
@@ -922,6 +1005,7 @@ async fn inspect_object(
                 ),
                 output: None,
                 engines: String::new(),
+                contents: Vec::new(),
             });
         }
     }
@@ -938,10 +1022,12 @@ async fn inspect_object(
             report,
             output,
             engines: String::new(),
+            contents: Vec::new(),
         });
     }
 
     let (disarmed, mut scan) = tokio::join!(disarm, scan_object(engine, body, filename));
+    let contents = std::mem::take(&mut scan.contents);
     let (report, output) = disarmed?;
     let threshold = engine.config().alert_threshold;
     let rejected = matches!(
@@ -972,12 +1058,14 @@ async fn inspect_object(
             ),
             output: None,
             engines: String::new(),
+            contents: Vec::new(),
         });
     }
     Ok(Inspected {
         engines: scan.completed_engines().join(", "),
         report,
         output,
+        contents,
     })
 }
 
@@ -1030,6 +1118,7 @@ async fn inspect_text(
         ),
         output: None,
         engines: String::new(),
+        contents: Vec::new(),
     };
 
     if let Some(rules) = upload {
@@ -1097,6 +1186,7 @@ async fn inspect_text(
         ),
         output: None,
         engines,
+        contents: Vec::new(),
     })
 }
 
@@ -1121,22 +1211,7 @@ impl UploadRules {
             .get_directional_policy(&settings.policy)?
             .ok_or_else(|| anyhow::anyhow!("transfer policy '{}' not found", settings.policy))?;
         let dlp = policies::dlp_policy(engine.db(), "default")?;
-        let header = |name: &str| {
-            let value = request.headers.get(name)?;
-            Some(
-                value
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(256)
-                    .collect(),
-            )
-        };
-        let (client_ip, user): (Option<String>, Option<String>) =
-            // Squid sends the user as `X-Client-Username`; most other proxies do not.
-            (
-                header("x-client-ip"),
-                header("x-authenticated-user").or_else(|| header("x-client-username")),
-            );
+        let (client_ip, user) = (request.told("x-client-ip"), request.person());
         Ok(Self {
             policy,
             dlp,
@@ -1249,6 +1324,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
     allow_204: bool,
     cdr_sandbox: bool,
     upload: Option<&UploadRules>,
+    trip: &WebTrip,
 ) -> anyhow::Result<()> {
     let Some(boundary) = extract_multipart_boundary(content_type_header) else {
         let report = build_icap_disallowed_report(
@@ -1288,6 +1364,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
     let mut last_result_code = 0u16;
     let mut scan_engines = String::new();
     let mut form_text = RequestText::default();
+    let mut files: Vec<(CdrAnalysisReport, Vec<ContainedFile>)> = Vec::new();
 
     for part in &mut parts {
         // Reject non-identity Content-Transfer-Encoding inside multipart parts (fail closed).
@@ -1375,6 +1452,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             mut report,
             output: sanitized_opt,
             engines,
+            contents,
         } = match inspected {
             Ok(res) => res,
             Err(err) => {
@@ -1400,6 +1478,7 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
             return Ok(());
         }
 
+        files.push((report.clone(), contents));
         match report.outcome {
             CdrOutcome::Clean => {
                 last_engine = report.engine;
@@ -1452,6 +1531,9 @@ async fn handle_reqmod_multipart<W: AsyncWriteExt + Unpin>(
         }
     }
 
+    for (report, contents) in &files {
+        trip.note(engine, report, contents);
+    }
     if any_sanitised {
         let reassembled = reassemble_multipart_parts(&parts, &boundary);
         let mut agg_report = build_icap_clean_or_sanitised_report(
@@ -1949,6 +2031,19 @@ struct ParsedIcapRequest {
 }
 
 impl ParsedIcapRequest {
+    /// What the proxy says in one of its headers.
+    fn told(&self, name: &str) -> Option<String> {
+        let value = self.headers.get(name)?;
+        let plain = value.chars().filter(|c| !c.is_control());
+        Some(plain.take(256).collect())
+    }
+
+    /// Squid sends the user as `X-Client-Username`; most other proxies do not.
+    fn person(&self) -> Option<String> {
+        self.told("x-authenticated-user")
+            .or_else(|| self.told("x-client-username"))
+    }
+
     fn allow_204(&self) -> bool {
         self.headers.get("allow").is_some_and(|val| {
             val.split(',')

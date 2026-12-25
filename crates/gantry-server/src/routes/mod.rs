@@ -6,6 +6,7 @@ pub mod gatekeeper;
 pub mod heuristic;
 pub mod ingest;
 pub mod lists;
+pub mod look_back;
 pub mod mcp;
 pub mod openapi;
 pub mod search;
@@ -113,6 +114,10 @@ pub fn api_router() -> Router<AppState> {
             get(tip::export_submission_stix),
         )
         .route("/api/v4/intel/stix/alert/{id}", get(tip::export_alert_stix))
+        // Files that went out and turned out to be malicious later
+        .route("/api/v4/look-back", get(look_back::list_findings))
+        .route("/api/v4/look-back/ask", post(look_back::ask))
+        .route("/api/v4/look-back/{id}", post(look_back::close_finding))
         // Stores in the cloud whose files are scanned where they are
         .route(
             "/api/v4/storage",

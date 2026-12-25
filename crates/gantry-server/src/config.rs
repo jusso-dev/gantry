@@ -67,6 +67,11 @@ pub struct ServerConfig {
     #[arg(long, env = "GANTRY_TRUSTED_PROXIES")]
     pub trusted_proxies: Option<String>,
 
+    /// Days to remember which files went out through transfers, mail, the web gateway, and shares, so
+    /// that people can be told if one turns out to be malicious later (`0` remembers nothing).
+    #[arg(long, env = "GANTRY_LOOK_BACK_DAYS", default_value_t = crate::look_back::DEFAULT_LOOK_BACK_DAYS)]
+    pub look_back_days: u32,
+
     /// Minutes without activity before a person is signed out of the console (ISM-0428). A page
     /// refreshing itself does not count as activity. `0` sets no limit.
     #[arg(long, env = "GANTRY_SESSION_IDLE_MINUTES", default_value_t = crate::state::DEFAULT_SESSION_IDLE_MINUTES)]

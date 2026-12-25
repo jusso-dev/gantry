@@ -7,13 +7,13 @@ use chrono::{DateTime, Utc};
 use gantry_identify::identify_bytes_with_name;
 use gantry_markings::ClassificationEngine;
 use gantry_models::{
-    generate_sid, AnalysisResult, ResultSection, Submission, SubmissionFile, SubmissionParams,
-    SubmissionState, SubmissionTimes, SubmissionVerdictVotes, Verdict,
+    generate_sid, AnalysisResult, ContainedFile, ResultSection, Submission, SubmissionFile,
+    SubmissionParams, SubmissionState, SubmissionTimes, SubmissionVerdictVotes, Verdict,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::dispatcher::{compute_expiry_ts, file_info_from_ident};
+use crate::dispatcher::{compute_expiry_ts, file_info_from_ident, EphemeralDispatchResult};
 use crate::error::{CoreError, CoreResult};
 use crate::ingester::GantryEngine;
 use crate::release_scan::EngineRun;
@@ -148,6 +148,27 @@ pub struct StrelkaScanEvent {
     #[serde(default)]
     pub classification: String,
     pub metadata: BTreeMap<String, String>,
+    /// The hashes of the file and of all that was unpacked from it.
+    #[serde(skip)]
+    pub contents: Vec<ContainedFile>,
+}
+
+/// The files that a scan saw, without pictures and text that Gantry itself made of them.
+fn contents_of(scan: &EphemeralDispatchResult, name: &str) -> Vec<ContainedFile> {
+    let names: HashMap<&str, &str> = scan
+        .edges
+        .iter()
+        .map(|edge| (edge.sha256.as_str(), edge.name.as_str()))
+        .collect();
+    let files = scan.files.values().filter(|file| !file.is_supplementary);
+    files
+        .map(|file| ContainedFile {
+            sha256: file.sha256.clone(),
+            sha1: file.sha1.clone(),
+            md5: file.md5.clone(),
+            name: names.get(file.sha256.as_str()).unwrap_or(&name).to_string(),
+        })
+        .collect()
 }
 
 impl GantryEngine {
@@ -263,6 +284,7 @@ impl GantryEngine {
         let alert_threshold = self.config().alert_threshold;
 
         let mut failed_set: BTreeSet<String> = BTreeSet::new();
+        let mut contents = Vec::new();
         let (completed, results_map, errors, edges, submission_id, alert_created) = match opts
             .persist
         {
@@ -351,6 +373,7 @@ impl GantryEngine {
                 };
 
                 failed_set.extend(ephemeral.errors.values().map(|e| e.service_name.clone()));
+                contents = contents_of(&ephemeral, &file_snapshot.name);
                 (
                     ephemeral.submission,
                     ephemeral.results,
@@ -490,6 +513,7 @@ impl GantryEngine {
             alert_created,
             classification: completed.classification,
             metadata,
+            contents,
         })
     }
 

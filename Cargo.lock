@@ -1243,6 +1243,7 @@ dependencies = [
  "libc",
  "lopdf",
  "lzma-rs",
+ "md-5",
  "mime_guess",
  "rand 0.10.5",
  "regex",

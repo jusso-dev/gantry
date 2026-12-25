@@ -15,6 +15,7 @@ use crate::client_ip::TrustedProxies;
 use crate::enterprise_auth::{ApiRateLimiter, OidcDiscoveryCache};
 use crate::error::ApiError;
 use crate::icap::{IcapMetrics, IcapStatus, IcapUploadPolicy};
+use crate::look_back::DEFAULT_LOOK_BACK_DAYS;
 use crate::smtp_gateway::{SmtpGatewayConfig, SmtpGatewayMetrics, SmtpGatewayStatus};
 use crate::storage_scan::RunningScans;
 
@@ -108,6 +109,8 @@ pub struct AppState {
     pub ws_semaphore: Arc<Semaphore>,
     pub packing_semaphore: Arc<Semaphore>,
     pub storage_scans: RunningScans,
+    /// How long to remember which files went out.
+    pub look_back_days: u32,
 }
 
 fn data_dir_of(engine: &GantryEngine) -> PathBuf {
@@ -166,6 +169,7 @@ impl AppState {
             ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CONNECTIONS)),
             packing_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PACKING_JOBS)),
             storage_scans: RunningScans::default(),
+            look_back_days: DEFAULT_LOOK_BACK_DAYS,
         }
     }
 
@@ -191,6 +195,11 @@ impl AppState {
 
     pub fn with_trusted_proxies(mut self, proxies: TrustedProxies) -> Self {
         self.trusted_proxies = Arc::new(proxies);
+        self
+    }
+
+    pub fn with_look_back_days(mut self, days: u32) -> Self {
+        self.look_back_days = days;
         self
     }
 

@@ -7,7 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gantry_models::{
-    AnalysisError, AnalysisResult, ErrorType, GatekeeperAction, GatekeeperDecision, Submission,
+    AnalysisError, AnalysisResult, ContainedFile, ErrorType, GatekeeperAction, GatekeeperDecision,
+    Submission,
 };
 use gantry_services::ScanEngineAvailability;
 use serde::{Deserialize, Serialize};
@@ -121,6 +122,9 @@ pub struct ReleaseScan {
     /// The scan failed for reasons unrelated to the file, so trying again later may succeed.
     #[serde(skip)]
     pub retryable: bool,
+    /// The hashes of the file and of all that was unpacked from it.
+    #[serde(skip)]
+    pub contents: Vec<ContainedFile>,
 }
 
 impl ReleaseScan {
@@ -133,6 +137,7 @@ impl ReleaseScan {
             engines: Vec::new(),
             hold_reason: Some(reason.into()),
             retryable: false,
+            contents: Vec::new(),
         }
     }
 
@@ -159,6 +164,7 @@ impl ReleaseScan {
             engines: scan.engines.clone(),
             retryable: !scan.complete && scan.outage,
             hold_reason,
+            contents: event.contents.clone(),
         }
     }
 

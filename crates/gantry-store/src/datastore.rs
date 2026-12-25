@@ -1414,6 +1414,7 @@ impl Datastore {
         migrate_quarantine_cleaned_up(&conn)?;
         migrate_audit_log_hash_chain(&mut conn)?;
         migrate_diode_channel_directions(&mut conn)?;
+        crate::look_back::prepare(&mut conn)?;
         // Invalidate any legacy unhashed session tokens that are not 64-char SHA-256 hex digests.
         conn.execute("DELETE FROM sessions WHERE length(token) != 64", [])?;
         backfill_api_keys_table(&mut conn)?;
@@ -8376,7 +8377,7 @@ pub(crate) fn fmt_dt(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
-fn parse_dt(s: &str) -> StoreResult<DateTime<Utc>> {
+pub(crate) fn parse_dt(s: &str) -> StoreResult<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|e| StoreError::InvalidQuery(format!("invalid stored timestamp {s:?}: {e}")))

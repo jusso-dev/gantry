@@ -1175,6 +1175,7 @@ dependencies = [
  "gantry-store",
  "hex",
  "lopdf",
+ "md-5",
  "parking_lot 0.13.0",
  "quick-xml",
  "rand 0.10.5",

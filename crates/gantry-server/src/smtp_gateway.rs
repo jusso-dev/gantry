@@ -10,6 +10,7 @@
 //!   caveat, dirty word, un-decryptable archive) are quarantined in Gantry's SQLite transfer
 //!   queue, recorded in the tamper-evident audit chain, and rejected with `550 5.7.1` (fail closed).
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,8 +24,8 @@ use gantry_core::{
     MailServer, MailStream, ReleaseScan, ReleaseScanRequest, ScanScope, SmtpClient, SmtpRefusal,
 };
 use gantry_models::{
-    DirectionalPolicy, GatekeeperAction, GatekeeperProfile, QuarantineReason, QuarantineStatus,
-    TransferDirection, TransferQuarantineItem,
+    DirectionalPolicy, GatekeeperAction, GatekeeperProfile, Passage, QuarantineReason,
+    QuarantineStatus, TransferDirection, TransferQuarantineItem,
 };
 use gantry_services::cdr::{collect_mime_leaves, replace_mime_leaves, LeafReplacement};
 use gantry_store::{BlobStore, Storage};
@@ -39,6 +40,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::cdr_sandbox::protect_bytes_with_isolation;
+use crate::look_back::note_passage;
 use crate::policies;
 use crate::routes::transfers::apply_content_reasons;
 use crate::tls::TLS_HANDSHAKE_TIMEOUT;
@@ -813,6 +815,8 @@ async fn process_and_relay_message(
     let mut replacements: std::collections::BTreeMap<usize, LeafReplacement> =
         std::collections::BTreeMap::new();
     let mut scanned: Vec<(String, String, ReleaseScan)> = Vec::new();
+    let mut names_of_files: HashSet<String> = HashSet::new();
+    let mut cleaned: HashMap<String, String> = HashMap::new();
     for (idx, leaf) in leaves.into_iter().enumerate() {
         if leaf.bytes.is_empty() {
             continue;
@@ -1002,7 +1006,15 @@ async fn process_and_relay_message(
             });
         }
 
+        let original = hex::encode(Sha256::digest(&eff_bytes));
         let rebuilt = gk_eval.output_bytes.unwrap_or(eff_bytes);
+        if !leaf.is_body_text {
+            names_of_files.insert(att_name.clone());
+            let now = hex::encode(Sha256::digest(&rebuilt));
+            if now != original {
+                cleaned.insert(original, now);
+            }
+        }
         any_sanitised |= gk_eval.decision.sanitized || rebuilt != att_bytes;
         if rebuilt != att_bytes {
             let renamed = gk_eval.cdr_report.filter(|_| !leaf.is_body_text);
@@ -1038,6 +1050,24 @@ async fn process_and_relay_message(
         .context("the audit log cannot be written to, so no mail is delivered")?;
     forward_smtp_message(upstream, sender, recipients, &rebuilt_msg).await?;
 
+    for (sha, name, scan) in &scanned {
+        // The text of the mail itself is no file.
+        if !names_of_files.contains(name) {
+            continue;
+        }
+        let passage = Passage {
+            at: Utc::now(),
+            channel: "mail".to_string(),
+            sha256: sha.clone(),
+            clean_sha256: cleaned.get(sha).cloned(),
+            name: name.clone(),
+            sender: sender.to_string(),
+            receiver: recipients.join(", "),
+            classification: message_cls.clone(),
+            transfer_id: None,
+        };
+        note_passage(&storage.db, passage, &scan.contents);
+    }
     let _ = storage.db.append_audit_log(
         &format!("smtp:{sender}"),
         "smtp.gateway.forward",
@@ -1650,6 +1680,17 @@ mod tests {
         let reply = send(clean.clone()).await;
         assert!(reply.starts_with("250 "), "{reply}");
         assert_eq!(delivered.lock().await.len(), 1);
+
+        // What went out is remembered, in case it turns out to be malicious. The text of a mail is not.
+        let hash = hex::encode(Sha256::digest("<html><body><p>Figures</p></body></html>"));
+        let (passages, times) = engine.db().passages_of(&hash, 10).unwrap();
+        assert_eq!((times, engine.db().passages_on_record().unwrap().0), (1, 1));
+        let passage = &passages[0];
+        assert_eq!(
+            (passage.channel.as_str(), passage.name.as_str()),
+            ("mail", "figures.html")
+        );
+        assert_eq!(passage.receiver, "a@agency.gov.au");
 
         // Unnamed, and inside a nested multipart.
         let eicar = STANDARD

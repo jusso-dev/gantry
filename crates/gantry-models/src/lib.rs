@@ -10,6 +10,7 @@ pub mod events;
 pub mod file;
 pub mod gatekeeper;
 pub mod lists;
+pub mod look_back;
 pub mod ontology;
 pub mod result;
 pub mod service;
@@ -45,6 +46,7 @@ pub use lists::{
     BadlistEntry, ListEntryType, ListFileInfo, ListHashes, ListSource, SafelistEntry,
     SignatureEntry, TagEntry,
 };
+pub use look_back::{ContainedFile, LookBackFinding, LookBackReason, Passage};
 pub use ontology::{
     OntologyFile, OntologyHeuristic, OntologyNetwork, OntologyProcess, OntologyRecord,
     OntologyResults, OntologyService, OntologySubmission,

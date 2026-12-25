@@ -27,8 +27,8 @@ use gantry_core::{
 use gantry_models::{
     check_separation_of_duties, ApiEnvelope, ApprovalDecision, CdrOutcome, CdrPolicy,
     DirectionalEvalResult, DirectionalPolicy, DirectoryConfig, ExternalShare, GatekeeperProfile,
-    MfaStatusResponse, ProcessingResultCode, QuarantineReason, QuarantineStatus, ShareMode,
-    ShareUploadedFile, SsoProviderConfig, TransferConnector, TransferDirection,
+    MfaStatusResponse, Passage, ProcessingResultCode, QuarantineReason, QuarantineStatus,
+    ShareMode, ShareUploadedFile, SsoProviderConfig, TransferConnector, TransferDirection,
     TransferQuarantineItem, User,
 };
 use gantry_services::dlp::DlpPolicy;
@@ -52,6 +52,7 @@ use crate::client_ip::ClientIp;
 use crate::connector_pull::{pull_remote_files, TEMP_PREFIX};
 use crate::enterprise_auth;
 use crate::error::{ApiError, ApiResult};
+use crate::look_back::{note_contents, note_passage};
 use crate::policies;
 use crate::request::{check_size, file_in_json, Json, OtherBody, Query, Upload};
 use crate::response::{ok, save_as, ApiJson};
@@ -1751,6 +1752,7 @@ pub async fn submit_transfer(
         quarantine_file_rel: None,
     };
 
+    note_contents(&state, &item.sha256, &scan);
     state.db().put_quarantine_item(&item)?;
     let tx_sink_ev = gantry_core::SinkEvent::from_transfer(
         "transfer_submit",
@@ -3274,6 +3276,7 @@ async fn receive_share_upload(
             gatekeeper_summary: gatekeeper_summary_json(&gk_eval, &scan, was_decrypted),
             quarantine_file_rel: None,
         };
+        note_contents(&state, &q_item.sha256, &scan);
         state.db().put_quarantine_item(&q_item)?;
         quarantine_id = Some(q_item.id);
     }
@@ -3404,6 +3407,22 @@ pub async fn public_share_download(
             "use_count": share.use_count,
         }),
     )?;
+
+    note_passage(
+        state.db(),
+        Passage {
+            at: Utc::now(),
+            channel: "share".to_string(),
+            sha256: sha,
+            clean_sha256: None,
+            name: download_name.clone(),
+            sender: share.created_by.clone(),
+            receiver: share.entity_name.clone(),
+            classification: share.classification.clone(),
+            transfer_id: None,
+        },
+        &[],
+    );
 
     Ok(build_download_response(bytes, &download_name))
 }
@@ -4317,6 +4336,7 @@ async fn sweep_connector_locked(
                 gatekeeper_summary: gatekeeper_summary_json(&gk_eval, &scan, was_decrypted),
                 quarantine_file_rel: None,
             };
+            note_contents(state, &rel_item.sha256, &scan);
             state.db().put_quarantine_item(&rel_item)?;
             let _ = state.db().append_audit_log(
                 &connector_actor,
@@ -4422,6 +4442,7 @@ async fn sweep_connector_locked(
                 gatekeeper_summary: gatekeeper_summary_json(&gk_eval, &scan, was_decrypted),
                 quarantine_file_rel: Some(q_rel),
             };
+            note_contents(state, &q_item.sha256, &scan);
             if let Err(err) = state.db().put_quarantine_item(&q_item) {
                 let _ = tokio::fs::remove_file(quarantine_dir.join(&q_filename)).await;
                 file_results.push(json!({

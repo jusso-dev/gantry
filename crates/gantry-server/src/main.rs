@@ -8,7 +8,9 @@ use base64::Engine as _;
 use gantry_core::{EngineConfig, GantryEngine, MailServer};
 use gantry_markings::Preset;
 use gantry_models::{CdrPolicy, API_SERVER_VERSION};
-use gantry_server::{backup, health, master_key, storage_scan, tip_sync, BOOTSTRAP_PASSWORD_FILE};
+use gantry_server::{
+    backup, health, look_back, master_key, storage_scan, tip_sync, BOOTSTRAP_PASSWORD_FILE,
+};
 use gantry_server::{
     build_router, cdr_sandbox, connector_scheduler, load_http_tls_acceptor, load_icap_tls_acceptor,
     load_smtp_tls_acceptor, run_healthcheck, seccomp, serve_icap_with_options, serve_smtp_gateway,
@@ -701,6 +703,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     .with_enterprise_controls(cfg.api_rate_limit_rpm, cfg.callback_secret.clone())
     .with_defence_auth_policy(cfg.require_mfa, cfg.ism_password_policy)
     .with_session_idle_minutes(cfg.session_idle_minutes)
+    .with_look_back_days(cfg.look_back_days)
     .with_trusted_proxies(trusted_proxies);
     if let Some((bind, config)) = smtp_running {
         state = state.with_smtp_gateway(bind, config, smtp_metrics);
@@ -762,6 +765,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
         })
         .ok();
     let tip_handle = tip_sync::spawn_tip_sync(state.clone(), shutdown_tx.subscribe());
+    let look_back_handle = look_back::spawn_look_back(state.clone(), shutdown_tx.subscribe());
     let storage_handle = storage_scan::spawn_storage_scans(state.clone(), shutdown_tx.subscribe());
     let scheduler_handle = spawn_connector_scheduler(
         state,
@@ -815,6 +819,7 @@ async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
     let _ = scheduler_handle.await;
     let _ = tip_handle.await;
     let _ = storage_handle.await;
+    let _ = look_back_handle.await;
 
     info!("Shutting down background housekeeping...");
     engine.stop_housekeeping().await;
