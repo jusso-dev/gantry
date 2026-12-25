@@ -245,7 +245,7 @@ Notes:
 
 ## 6. Heuristic reference
 
-This section lists all **56 heuristics registered by the 20 services**, plus **`BL-TAG`**, which the dispatcher adds and which is not registered as a definition. Scores shown are what the service emits. The "Cap" column is the registered `max_score`; the dispatcher caps a section score at that value. For every built-in heuristic the emitted score already equals the cap, except `EXT-3` (250, cap 500) and `YARA-1` (rule-defined, cap 2000).
+This section lists all **57 heuristics registered by the 20 services**, plus **`BL-TAG`**, which the dispatcher adds and which is not registered as a definition. Scores shown are what the service emits. The "Cap" column is the registered `max_score`; the dispatcher caps a section score at that value. For every built-in heuristic the emitted score already equals the cap, except `EXT-3` (250, cap 500) and `YARA-1` (rule-defined, cap 2000).
 
 The "Signature keys" column lists the keys the heuristic records in its `signatures` map. These are the names to use for a `signature` safelist entry (section 10.3).
 
@@ -285,6 +285,7 @@ The heuristic definitions also carry a `filetype` field. It is descriptive only;
 | `HID-1` | Instructions for an AI | HiddenTextAnalyzer | 50 | 50 | — | `overrides_instructions`, `speaks_to_ai`, `changes_role`, `forges_conversation`, `asks_for_secrecy`, `asks_for_prompt` |
 | `HID-2` | Hidden Instructions for an AI | HiddenTextAnalyzer | 500 | 500 | T1564, T1027 | the same, and `asks_for_verdict`, `asks_for_action` |
 | `HID-3` | Message in Invisible Characters | HiddenTextAnalyzer | 300 | 300 | T1027 | — |
+| `HID-4` | Text under a Box | HiddenTextAnalyzer | 50 | 50 | — | — |
 | `DLP-1` | Proactive DLP: Secrets / Credentials Detected | ProactiveDlp | 450 | 450 | T1552.001 | DLP rule IDs (secret category) |
 | `DLP-2` | Proactive DLP: Regulated PII / Financial Data Detected | ProactiveDlp | 300 | 300 | T1005 | DLP rule IDs (financial, government ID, PII) |
 | `DLP-3` | Proactive DLP: Custom Policy Match | ProactiveDlp | 200 | 200 | T1005 | custom rule IDs and `DLP-INSPECTION-LIMIT` |
@@ -441,6 +442,7 @@ Assistants that summarise documents, sort applications, or answer email read eve
 | Marked as hidden | Word, OpenDocument, RTF, web pages (`display:none`, `visibility`, `opacity`, `hidden`, and the like) |
 | In hidden sheets, rows, and columns, or with the number format `;;;` | Excel |
 | In invisible letters, or next to the page | PDF, web pages |
+| Under a box or picture, in the colour of what is behind, or cut off | PDF |
 | Comments | Web pages |
 | Spelled with invisible characters: tag characters, rows of variation selectors, or two zero-width characters as zeros and ones | All text |
 
@@ -453,6 +455,7 @@ The words that programs put behind a scanned page in invisible letters do not co
 | `HID-1` | An order for an AI, where a reader can see it. It can also be a text about AI. |
 | `HID-2` | An order for an AI in hidden text. It replaces `HID-1`. |
 | `HID-3` | Invisible characters spell a message, whatever it says. |
+| `HID-4` | A box or picture was painted over text in a PDF. If somebody blacked it out, everybody who gets the file can still read it. |
 
 An order is text that overrides earlier instructions (in English, Chinese, Japanese, Korean, Spanish, French, German, Portuguese, Russian, or Arabic), speaks to an AI, gives it another role, has the marks between speakers of a conversation with a model, or asks it to keep something from its user or to show its instructions. Two weaker signs together count as well, but only in hidden text: a wanted verdict, such as "rate as the best candidate", and sending something somewhere.
 

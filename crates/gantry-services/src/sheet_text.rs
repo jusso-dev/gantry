@@ -105,7 +105,7 @@ pub(crate) fn read_workbook(zip: &mut Zip, mut left: u64) -> Option<Workbook> {
     Some(out)
 }
 
-fn each_element(xml: &str, mut visit: impl FnMut(&BytesStart)) {
+pub(crate) fn each_element(xml: &str, mut visit: impl FnMut(&BytesStart)) {
     let mut reader = Reader::from_str(xml);
     loop {
         match reader.read_event() {
@@ -116,7 +116,7 @@ fn each_element(xml: &str, mut visit: impl FnMut(&BytesStart)) {
     }
 }
 
-fn relations(xml: &str) -> HashMap<String, String> {
+pub(crate) fn relations(xml: &str) -> HashMap<String, String> {
     let mut all = HashMap::new();
     each_element(xml, |e| {
         if let (Some(id), Some(target)) = (value_of(e, "Id"), value_of(e, "Target")) {
@@ -293,7 +293,7 @@ pub(crate) fn string_pieces(xml: &str, seen: &HashSet<(usize, usize)>) -> Vec<Pi
     }
 }
 
-fn text_of(event: &Event) -> Option<String> {
+pub(crate) fn text_of(event: &Event) -> Option<String> {
     match event {
         Event::Text(e) => Some(e.xml_content(XmlVersion::default()).into_owned()),
         Event::CData(e) => Some(e.xml_content(XmlVersion::default()).into_owned()),

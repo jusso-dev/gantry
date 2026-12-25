@@ -599,7 +599,7 @@ fn rtf_control_word(source: &str, start: usize) -> (&str, Option<i32>, usize) {
 /// Returns `None` if `source` has neither.
 ///
 /// Attributes and comments are left out, so search `source` as well.
-fn visible_html_text(source: &str, leave_out_hidden: bool) -> Option<String> {
+pub(crate) fn visible_html_text(source: &str, leave_out_hidden: bool) -> Option<String> {
     let bytes = source.as_bytes();
     let is_tag = |i: usize| {
         bytes

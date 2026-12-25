@@ -34,10 +34,11 @@ import { CopyButton } from './CopyButton';
 import { EntropyBar } from './Charts';
 import { Modal } from './Modal';
 import { ResultSectionRenderer } from './ResultSectionRenderer';
+import { SafeText } from './SafeText';
 import { VerdictBadge } from './VerdictBadge';
 import { Field } from './Field';
 
-type InspectorTab = 'results' | 'hex' | 'strings' | 'errors';
+type InspectorTab = 'results' | 'text' | 'hex' | 'strings' | 'errors';
 
 function cdrSeverityTokens(severity: string): { fg: string; bg: string; rule: string } {
   switch (severity.toLowerCase()) {
@@ -514,6 +515,7 @@ export function FileInspector({
         {(
           [
             { id: 'results', label: 'Analysis Results', count: sortedResults.length, icon: Layers },
+            { id: 'text', label: 'Text', icon: FileText },
             { id: 'hex', label: 'Hex Viewer', icon: Binary },
             { id: 'strings', label: 'Strings Viewer', icon: FileCode2 },
             { id: 'errors', label: 'Errors', count: errors.length, icon: AlertTriangle },
@@ -644,6 +646,8 @@ export function FileInspector({
       )}
 
       {/* Tab Content: Strings Viewer */}
+      {tab === 'text' && <SafeText sha256={sha256} />}
+
       {tab === 'strings' && (
         <section className="g-surface overflow-hidden">
           <div className="flex flex-wrap items-center gap-3 px-4 py-2.5 border-b border-[var(--color-rule)] bg-[var(--color-paper-2)] text-xs">

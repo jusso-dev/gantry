@@ -90,7 +90,7 @@ export const PAGES: DocPage[] = [
             {
               cells: [
                 'MCP (Model Context Protocol)',
-                'A JSON-RPC protocol for AI agents. Gantry’s built-in server at `/api/v4/mcp` exposes 23 tools.',
+                'A JSON-RPC protocol for AI agents. Gantry’s built-in server at `/api/v4/mcp` exposes 24 tools.',
               ],
             },
             {

@@ -15,7 +15,7 @@ use crate::ai_instructions::{self, Instruction};
 use crate::cdr::{extract_mime_parts, parse_start_tag, ParsedStartTag};
 use crate::ole2_text::read_ole2;
 use crate::pdf_extras::pdf_notes;
-use crate::pdf_text::{is_hard_to_see, pdf_shown_text};
+use crate::pdf_text::{is_hard_to_see, pdf_seen_text, pdf_shown_text};
 use crate::qr_codes::{attribute, lightness, shortened};
 use crate::sdk::{
     heuristic_def, section_heuristic, service_spec, GantryService, ResultBuilder, SectionBuilder,
@@ -37,6 +37,7 @@ const MAX_REPORTED: usize = 50;
 const WORTH_REPORTING: usize = 12;
 /// Mail programs put instructions for each other in these.
 const COMMENT: &str = "a comment";
+const UNDER_A_BOX: &str = "under a box that was painted over it";
 
 pub struct HiddenTextAnalyzerService;
 
@@ -108,6 +109,16 @@ impl GantryService for HiddenTextAnalyzerService {
                     300,
                     Some(300),
                     &["T1027"],
+                ),
+                heuristic_def(
+                    SERVICE_NAME,
+                    "HID-4",
+                    "Text under a Box",
+                    "Something was painted over text in a PDF, and the text is still in the file. That is how blacking out goes wrong.",
+                    "document/pdf",
+                    50,
+                    Some(50),
+                    &[],
                 ),
             ],
         )
@@ -218,11 +229,35 @@ fn report(bytes: &[u8], file_type: &str) -> ServiceOutput {
         out.add_section(section.table(&rows).heuristic(heuristic));
     }
 
+    let covered: Vec<Row> = parts
+        .iter()
+        .filter(|p| p.how == UNDER_A_BOX)
+        .take(MAX_REPORTED)
+        .map(|part| Row {
+            found_in: part.place.clone(),
+            how: part.how,
+            text: shortened(&part.text.split_whitespace().collect::<Vec<_>>().join(" ")),
+        })
+        .collect();
+    if !covered.is_empty() {
+        let heuristic = section_heuristic(
+            "HID-4",
+            "Text under a Box",
+            50,
+            &[],
+            BTreeMap::new(),
+            "If somebody blacked it out, everybody who gets the file can still read it.",
+        );
+        let section = SectionBuilder::new("Text under a Box");
+        out.add_section(section.table(&covered).heuristic(heuristic));
+    }
+
     let rows: Vec<Row> = parts
         .iter()
         .filter(|p| {
             p.is_hidden
                 && p.how != COMMENT
+                && p.how != UNDER_A_BOX
                 && p.text.chars().filter(|c| c.is_alphanumeric()).count() >= WORTH_REPORTING
         })
         .take(MAX_REPORTED)
@@ -286,13 +321,13 @@ impl Search {
         };
         if bytes.starts_with(b"%PDF-") || file_type == "document/pdf" {
             if let Ok(doc) = lopdf::Document::load_mem(bytes) {
+                let (seen, _) = pdf_seen_text(&doc, MAX_UNPACKED);
+                let how = "white, tiny, invisible, or next to the page";
+                self.add(place, how, true, seen.hidden);
+                self.add(place, UNDER_A_BOX, true, seen.covered);
+                self.add(place, "on a page", false, seen.text);
+                // Letter by letter, and forms that no page shows.
                 let text = pdf_shown_text(&doc, MAX_UNPACKED);
-                self.add(
-                    place,
-                    "white, tiny, invisible, or next to the page",
-                    true,
-                    text.hidden,
-                );
                 self.add(place, "on a page", false, text.pages.joined);
                 self.add(place, "in a form or stamp", false, text.forms.joined);
                 let notes = pdf_notes(&doc);

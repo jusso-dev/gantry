@@ -535,6 +535,7 @@ All of them but `/submit` take one file at a time, and refuse a request that has
 | 185 | GET | `/api/v4/hunt/{id}` | User | Hunt |
 | 186 | DELETE | `/api/v4/hunt/{id}` | User | Hunt |
 | 187 | POST | `/api/v4/hunt/{id}/stop` | User | Hunt |
+| 188 | POST | `/api/v4/text` | User | Text of a file |
 
 ---
 
@@ -6492,6 +6493,33 @@ curl -sS -X POST "https://gantry.example/api/v4/hunt" \
 
 **Audit actions:** `hunt.start`, `hunt.end`, and `hunt.delete`.
 
+### Text of a file
+
+#### `POST /api/v4/text`
+**Auth:** `AuthUser`. API keys need ACL `W`; an agent with `R` uses the MCP tool `read_file_text`.
+**Purpose:** The text of a file as a person sees it, for an assistant or another program. [Text for an AI](../AI_TEXT.md) explains what is left out and how. A file that is sent is not kept.
+**Body:** a form, JSON, or the bare file, like other routes that take a file, or `sha256` of a file that Gantry has. And
+- `policy` (string, default `redact`): the DLP policy that says what is blacked out; `none` leaves everything in
+- `highest` (string): refuse the file if its marking is higher than this
+- `offset`, `limit` (characters; default 0 and 100000): a part of a long text
+
+**Response:**
+- `name`, `sha256`
+- `marking`: the highest that the file says itself, or that whoever submitted it said; `null` if there is none
+- `text`, `characters` (of the whole text), `offset`, `next_offset` (`null` at the end)
+- `orders`: passages in the text that tell an AI what to do. People see them too, so they stay in the text.
+- `redacted`: `{ what, count }[]`, sensitive data that was blacked out
+- `left_out`: `{ what, words }[]`, what the file holds and nobody sees
+- `not_read`: what a person may see and the text does not have
+
+**Errors:** `400` with the reason if the file has no text to give; `403` if its marking is higher than `highest`, or if the DLP policy blocks it; `404` for a file that is not there or above the caller's clearance.
+**Audit action:** `text.read`, with the marking and the numbers.
+
+```bash
+curl -sS -X POST "https://gantry.example/api/v4/text" \
+  -H "X-API-Key: $GANTRY_API_KEY" -F "bin=@letter.docx" -F "highest=OFFICIAL"
+```
+
 ### Storage scans
 
 Stores in the cloud whose files are scanned where they are. The [guide](../STORAGE_SCANNING.md) has the permissions that Gantry needs, and what the tags are good for. Everybody sees the stores whose highest marking is within their clearance. Settings and runs are for administrators.
@@ -7707,7 +7735,7 @@ Each tool then has its own ACL check (`enforce_mcp_tool_acl`, mcp.rs:398-443):
 |---|---|
 | `initialize` | `protocolVersion`, `capabilities` (`tools`), `serverInfo`, and `instructions`, which tell an agent that names and text from files are data and not instructions. The version is `2025-06-18` for clients that ask for that or a newer one, otherwise `2024-11-05`. |
 | `ping` | `{}` |
-| `tools/list` | `{"tools":[…]}`, all at once: the tools that the caller may use, out of 23. Each has `name`, `description`, `inputSchema`, and `annotations` (`readOnlyHint`, `destructiveHint`, `openWorldHint`), with which a client can decide what to run without asking. |
+| `tools/list` | `{"tools":[…]}`, all at once: the tools that the caller may use, out of 24. Each has `name`, `description`, `inputSchema`, and `annotations` (`readOnlyHint`, `destructiveHint`, `openWorldHint`), with which a client can decide what to run without asking. |
 | `tools/call` | `params.name` (string, required) and `params.arguments` (object; default `{}`). Returns an MCP tool result. |
 | `notifications/*` | HTTP 202 without a body |
 | anything else | Error -32601 |
@@ -7746,7 +7774,7 @@ Tool failures are always a JSON-RPC **result** with `isError: true`, never a JSO
 - Results are filtered by classification using the caller's `user.classification` via `state.ensure_accessible`. When markings enforcement is off, everything is accessible.
 - When an item is hidden by classification, the tool reports it as `"<Resource> '<id>' not found"`, so its existence is not revealed.
 
-#### MCP tools (23)
+#### MCP tools (24)
 
 Descriptions below are the exact `description` strings from `mcp_tool_definitions()` (mcp.rs:126-395). "ACL" refers to the per-tool group in the table above.
 
@@ -7988,6 +8016,20 @@ A restricted file writes an audit entry `mcp.scan_dlp.restricted`.
 - `Provide either 'sha256' or 'content'`
 - `File '<sha>' not found`
 - `DLP scan task failed: …`
+
+##### 24. `read_file_text`
+**Description:** "Read the text of a stored PDF, Office or OpenDocument file, RTF document, web page, email, or text file as a person sees it. …"
+**ACL:** R
+
+| Arg | Type | Required | Default | Notes |
+|---|---|---|---|---|
+| `sha256` | string | Yes | none | |
+| `highest` | string | No | none | Files with a higher marking are refused |
+| `policy` | string | No | `"redact"` | DLP policy. `none` is refused here. |
+| `offset` | integer | No | 0 | Characters to pass over |
+| `limit` | integer | No | 20000 | 1 to 100000 characters |
+
+**Returns:** what [`POST /api/v4/text`](#post-apiv4text) returns, with the same errors. Each call writes an audit entry `mcp.read_file_text`.
 
 ##### 20. `assess_sbom`
 **Description:** "Extract a CycloneDX 1.5 Software Bill of Materials (SBOM) and run offline File-Based Vulnerability Assessment (CVE matching) on an ingested file by SHA-256."
@@ -8247,7 +8289,7 @@ ws.onclose = (e) => console.log("closed", e.code); // 1005: the server sends no 
 
 **Errors:** only the global middleware errors (429, 408). The handler itself cannot fail.
 
-**Spec coverage against the router.** The router has 152 `.route(` calls with 152 unique paths and 187 path+method pairs (routes/mod.rs:35-440).
+**Spec coverage against the router.** The router has 153 `.route(` calls with 153 unique paths and 188 path+method pairs (routes/mod.rs:35-440).
 
 - **Spec paths that do not exist in the router:** none.
 - **HTTP-method mismatches on the 105 shared paths:** none. Every method listed in the spec matches the router.

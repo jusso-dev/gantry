@@ -323,6 +323,13 @@ fn transfer_share_and_identity_paths() -> Value {
                 "responses": { "200": { "description": "The finding" }, "404": { "description": "No such finding, or it is above the caller's clearance" } }
             }
         },
+        "/api/v4/text": {
+            "post": {
+                "tags": ["Text"],
+                "summary": "The text of a file as a person sees it, without hidden text and sensitive data, for an assistant",
+                "responses": { "200": { "description": "`text`, and what was left out, blacked out, and not read" }, "400": { "description": "The file has no text to give" }, "403": { "description": "The marking is higher than `highest`, or the DLP policy blocks the file" }, "404": { "description": "No such file, or it is above the caller's clearance" } }
+            }
+        },
         "/api/v4/hunt": {
             "get": {
                 "tags": ["Hunt"],

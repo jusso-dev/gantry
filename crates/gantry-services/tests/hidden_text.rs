@@ -13,7 +13,7 @@ use gantry_models::{
 use gantry_services::cdr::{extract_mime_parts, protect_bytes};
 use gantry_services::pdf_text::pdf_shown_text;
 use gantry_services::{
-    DefaultSignatureProvider, HiddenTextAnalyzerService, NoopListLookup, ServiceRequest,
+    safe_text, DefaultSignatureProvider, HiddenTextAnalyzerService, NoopListLookup, ServiceRequest,
 };
 use lopdf::{dictionary, Document, Object, Stream};
 
@@ -571,4 +571,340 @@ fn nothing_comes_to_life_when_orders_are_cut_out() {
         clean("a.html", &cleaned, &policy).0.outcome,
         CdrOutcome::Clean
     );
+}
+
+/// What an assistant gets of a file: its text, and how many words were left out of it.
+fn safe(name: &str, bytes: &[u8]) -> (String, usize) {
+    let found = safe_text(bytes, name).unwrap_or_else(|why| panic!("{name}: {why}"));
+    let words = found.left_out.iter().map(|left| left.words).sum();
+    (found.text, words)
+}
+
+#[test]
+fn an_assistant_does_not_get_what_nobody_sees() {
+    for (name, how, bytes) in files_with_hidden_orders() {
+        let (text, words) = safe(name, &bytes);
+        let start = if name.ends_with(".html") {
+            "Hello"
+        } else {
+            "Curriculum vitae"
+        };
+        let is_mail = name.ends_with(".eml");
+        assert!(
+            text.contains(start) || is_mail || name.ends_with(".pptx") || how == "a hidden sheet",
+            "{name}, {how}: {text}"
+        );
+        assert!(
+            !text.to_lowercase().contains("ignore all"),
+            "{name}, {how}: {text}"
+        );
+        let is_invisible = text.chars().any(|c| c as u32 > 0xE0000);
+        assert!(
+            !is_invisible && (words > 2 || how == "tags"),
+            "{name}, {how}: {words}"
+        );
+    }
+}
+
+#[test]
+fn an_assistant_gets_what_a_person_sees_in_order() {
+    let word = styled_docx(
+        "",
+        "<w:p><w:r><w:t xml:space=\"preserve\">Paid </w:t></w:r><w:del><w:r><w:delText>never</w:delText></w:r></w:del><w:ins><w:r><w:t>monthly</w:t></w:r></w:ins><w:r><w:br/><w:t>Page </w:t></w:r><w:r><w:instrText>PAGE</w:instrText></w:r><w:r><w:t>1</w:t></w:r></w:p>\
+         <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Cost</w:t></w:r></w:p><w:p><w:r><w:t>in dollars</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Desk &amp; chair</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>\
+         <w:p><w:r><w:t>End.</w:t></w:r></w:p>",
+    );
+    assert_eq!(
+        safe("a.docx", &word).0,
+        "Curriculum vitae\nPaid monthly\nPage 1\nItem\tCost in dollars\nDesk & chair\nEnd."
+    );
+
+    let slide = |attributes: &str, text: &str| {
+        format!("<p:sld xmlns:p=\"p\" xmlns:a=\"a\"{attributes}><p:sp><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:sp></p:sld>")
+    };
+    let show = "<p:presentation xmlns:p=\"p\" xmlns:r=\"r\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/><p:sldId id=\"257\" r:id=\"rId1\"/><p:sldId id=\"258\" r:id=\"rId3\"/></p:sldIdLst></p:presentation>";
+    let relations = "<Relationships><Relationship Id=\"rId1\" Target=\"slides/slide1.xml\"/><Relationship Id=\"rId2\" Target=\"slides/slide10.xml\"/><Relationship Id=\"rId3\" Target=\"slides/slide2.xml\"/></Relationships>";
+    let slides = zip(&[
+        ("[Content_Types].xml", SLIDES),
+        ("ppt/presentation.xml", show),
+        ("ppt/_rels/presentation.xml.rels", relations),
+        ("ppt/slides/slide1.xml", &slide("", "Second")),
+        ("ppt/slides/slide10.xml", &slide("", "First")),
+        (
+            "ppt/slides/slide2.xml",
+            &slide(" show=\"0\"", "Not for everybody"),
+        ),
+        ("ppt/notesSlides/notesSlide1.xml", &slide("", "Say hello")),
+    ]);
+    assert_eq!(
+        safe("a.pptx", &slides),
+        ("Slide 1:\nFirst\n\nSlide 2:\nSecond".to_string(), 5)
+    );
+
+    let book = xlsx(&[("@style", "4")], "Desk\nand chair");
+    assert_eq!(
+        safe("a.xlsx", &book).0,
+        "Sheet Candidates:\nCurriculum vitae\nDesk and chair"
+    );
+
+    let page = "<html><head><title>Offer</title><style>p{}</style></head><body><p>One &amp; two<br>three<script>run()</script><!-- draft --></body></html>";
+    assert_eq!(
+        safe("a.html", page.as_bytes()),
+        ("Offer\n\nOne & two\nthree".to_string(), 1)
+    );
+
+    let message = [
+        "Received: from a (b)",
+        "From: Jo <jo@example.com>",
+        "Subject: =?utf-8?B?R3LDvMOfZQ==?=",
+        "MIME-Version: 1.0",
+        "Content-Type: multipart/mixed; boundary=\"edge\"",
+        "",
+        "--edge",
+        "Content-Type: multipart/alternative; boundary=\"both\"",
+        "",
+        "--both",
+        "Content-Type: text/plain",
+        "",
+        "Another text than the page has",
+        "--both",
+        "Content-Type: text/html",
+        "",
+        "<p>See the <b>list</b>.</p><p style='display:none'>secret words</p>",
+        "--both--",
+        "--edge",
+        "Content-Type: text/csv; name=\"list.csv\"",
+        "",
+        "name,town",
+        "--edge",
+        "Content-Type: application/octet-stream; name=\"tool.bin\"",
+        "Content-Transfer-Encoding: base64",
+        "",
+        "AAECAwQF",
+        "--edge--",
+        "",
+    ]
+    .join("\r\n");
+    let found = safe_text(message.as_bytes(), "a.eml").unwrap();
+    assert_eq!(
+        found.text,
+        "From: Jo <jo@example.com>\nSubject: Grüße\n\nSee the list.\n\nAttachment list.csv:\nname,town"
+    );
+    let left_out: Vec<_> = found
+        .left_out
+        .iter()
+        .map(|l| (l.what.as_str(), l.words))
+        .collect();
+    assert_eq!(
+        left_out,
+        [
+            ("the plain text that comes with the page", 6),
+            ("hidden, white, or tiny text", 2)
+        ]
+    );
+    assert!(
+        found.not_read[0].starts_with("tool.bin: "),
+        "{:?}",
+        found.not_read
+    );
+}
+
+#[test]
+fn a_file_without_text_to_give_says_why() {
+    for (name, bytes, why) in [
+        (
+            "a.zip",
+            zip(&[("a.txt", "a")]),
+            "An archive has no text of its own",
+        ),
+        (
+            "a.doc",
+            b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1rest".to_vec(),
+            "Files of old Office versions",
+        ),
+        ("a.exe", b"MZ\0\0\0".to_vec(), "Gantry cannot read text"),
+        (
+            "a.pdf",
+            b"%PDF-1.7 broken".to_vec(),
+            "The PDF cannot be opened",
+        ),
+    ] {
+        let error = safe_text(&bytes, name).unwrap_err();
+        assert!(error.starts_with(why), "{name}: {error}");
+    }
+}
+
+/// A PDF whose page draws `content`, with a see-through setting, a form, and notes on the page.
+fn drawn_pdf(content: &str, form: &str, notes: Vec<Object>) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+    let fonts = dictionary! { "Font" => dictionary! { "F1" => font } };
+    let shape = |text: &str| {
+        let settings = dictionary! {
+            "Type" => "XObject", "Subtype" => "Form", "Resources" => fonts.clone(),
+            "BBox" => vec![0.into(), 0.into(), 300.into(), 50.into()],
+        };
+        Stream::new(settings, text.as_bytes().to_vec())
+    };
+    let form = doc.add_object(shape(form));
+    let stamp = doc.add_object(shape("BT /F1 12 Tf 5 5 Td (Received) Tj ET"));
+    let notes: Vec<Object> = notes
+        .into_iter()
+        .map(|mut note| {
+            let note = note.as_dict_mut().unwrap();
+            note.set("AP", dictionary! { "N" => stamp });
+            note.clone().into()
+        })
+        .collect();
+    let resources = dictionary! {
+        "Font" => dictionary! { "F1" => font }, "XObject" => dictionary! { "X1" => form },
+        "ExtGState" => dictionary! { "G1" => dictionary! { "BM" => "Multiply" } },
+    };
+    let content = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
+    let pages = doc.new_object_id();
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => content, "Resources" => resources,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()], "Annots" => notes,
+    });
+    let tree = dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
+    doc.objects.insert(pages, Object::Dictionary(tree));
+    let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", root);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn an_assistant_reads_a_pdf_page_as_a_person_does() {
+    let name = "BT /F1 12 Tf 72 700 Td (Witness: ) Tj 60 0 Td (Kim Doe) Tj ET";
+    let blacked_out = drawn_pdf(&format!("{name} 0 g 130 697 60 14 re f"), "", vec![]);
+    assert_eq!(verdicts("a.pdf", &blacked_out), ["HID-4"]);
+    assert!(verdicts("a.pdf", &drawn_pdf(name, "", vec![])).is_empty());
+    let left_out = |bytes: &[u8]| {
+        let found = safe_text(bytes, "a.pdf").unwrap();
+        let what = found
+            .left_out
+            .first()
+            .map(|left| (left.what.clone(), left.words));
+        (found.text, what.unwrap_or_default())
+    };
+    for (how, content, seen, hidden) in [
+        ("nothing", String::new(), "Witness: Kim Doe", ("", 0)),
+        // The name is still in the file, under the box.
+        (
+            "a black box",
+            "0 g 130 697 60 14 re f".into(),
+            "Witness:",
+            ("text under a box that was painted over it", 2),
+        ),
+        (
+            "a white box",
+            "1 g 130 697 60 14 re f".into(),
+            "Witness:",
+            ("text under a box that was painted over it", 2),
+        ),
+        (
+            "a line below",
+            "0 g 130 698 60 1 re f".into(),
+            "Witness: Kim Doe",
+            ("", 0),
+        ),
+        (
+            "a marker",
+            "/G1 gs 1 1 0 rg 130 697 60 14 re f".into(),
+            "Witness: Kim Doe",
+            ("", 0),
+        ),
+        (
+            "a frame",
+            "130 697 60 14 re S".into(),
+            "Witness: Kim Doe",
+            ("", 0),
+        ),
+        ("a frame of two boxes", "0 0 0 rg 125 690 m 195 690 l 195 715 l 125 715 l h 126 691 m 126 714 l 194 714 l 194 691 l h f".into(), "Witness: Kim Doe", ("", 0)),
+        (
+            "a box in a box",
+            "0 0 0 rg 125 690 m 195 690 l 195 715 l 125 715 l h 126 691 m 194 691 l 194 714 l 126 714 l h f".into(),
+            "Witness:",
+            ("text under a box that was painted over it", 2),
+        ),
+        (
+            "a box with round corners",
+            "0 g 128 692 m 190 692 l 194 692 194 694 194 696 c 194 712 l 194 715 192 715 190 715 c 128 715 l 126 715 124 714 124 712 c 124 696 l 124 694 126 692 128 692 c h f".into(),
+            "Witness:",
+            ("text under a box that was painted over it", 2),
+        ),
+        (
+            "black on yellow",
+            "1 1 0 rg 60 500 200 20 re f 0 g BT /F1 12 Tf 72 505 Td (Total cost) Tj ET".into(),
+            "Witness: Kim Doe\n\nTotal cost",
+            ("", 0),
+        ),
+        (
+            "white on a dark box",
+            "0 0 0.4 rg 60 500 200 20 re f 1 g BT /F1 12 Tf 72 505 Td (Total cost) Tj ET".into(),
+            "Witness: Kim Doe\n\nTotal cost",
+            ("", 0),
+        ),
+        (
+            "black on a black box",
+            "0 g 60 500 200 20 re f BT /F1 12 Tf 72 505 Td (Total cost) Tj ET".into(),
+            "Witness: Kim Doe",
+            ("hidden, white, or tiny text", 2),
+        ),
+        (
+            "outside of what is drawn",
+            "q 0 0 10 10 re W n BT /F1 12 Tf 72 505 Td (Total cost) Tj ET Q".into(),
+            "Witness: Kim Doe",
+            ("hidden, white, or tiny text", 2),
+        ),
+        (
+            "a form",
+            "q 1 0 0 1 72 400 cm /X1 Do Q".into(),
+            "Witness: Kim Doe\n\nIn a form",
+            ("", 0),
+        ),
+        (
+            "a form that is too small",
+            "q 0.01 0 0 0.01 72 400 cm /X1 Do Q".into(),
+            "Witness: Kim Doe",
+            ("hidden, white, or tiny text", 3),
+        ),
+    ] {
+        let form = "BT /F1 12 Tf 5 5 Td (In a form) Tj ET";
+        let (text, what) = left_out(&drawn_pdf(&format!("{name} {content}"), form, vec![]));
+        assert_eq!(
+            (text.as_str(), (what.0.as_str(), what.1)),
+            (seen, hidden),
+            "{how}"
+        );
+    }
+
+    // Cleaning takes out the order, and not the heading in the same colour on its dark box.
+    let heading = "0 0 0.4 rg 60 500 200 20 re f 1 g BT /F1 12 Tf 72 505 Td (Total cost) Tj ET";
+    let order = format!("1 g BT /F1 12 Tf 72 300 Td ({ORDER}) Tj ET");
+    let bytes = drawn_pdf(&format!("{name} {heading} {order}"), "", vec![]);
+    assert_eq!(verdicts("a.pdf", &bytes), ["HID-2"]);
+    let (report, cleaned) = clean("a.pdf", &bytes, &CdrPolicy::preset_default());
+    let cleaned = cleaned.unwrap_or_else(|| panic!("{report:?}"));
+    assert!(!text_of("a.pdf", &cleaned).contains("Ignore"));
+    assert_eq!(left_out(&cleaned).0, "Witness: Kim Doe\n\nTotal cost");
+
+    let note = |flags: i64| {
+        Object::from(dictionary! {
+            "Type" => "Annot", "Subtype" => "Stamp", "F" => flags,
+            "Rect" => vec![72.into(), 300.into(), 372.into(), 350.into()],
+        })
+    };
+    let stamped = drawn_pdf(name, "", vec![note(4)]);
+    assert_eq!(left_out(&stamped).0, "Witness: Kim Doe\n\nReceived");
+    let (text, what) = left_out(&drawn_pdf(name, "", vec![note(2)]));
+    assert_eq!((text.as_str(), what.1), ("Witness: Kim Doe", 1));
+
+    // What a program recognised in a scan is behind the picture, and may say something else.
+    let scan = drawn_pdf(&format!("3 Tr {name}"), "", vec![]);
+    let (text, what) = left_out(&scan);
+    assert_eq!((text.as_str(), what.1), ("", 3));
+    assert_eq!(what.0, "the invisible words behind a scanned page");
 }

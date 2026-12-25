@@ -7,8 +7,9 @@ use gantry_fuzz::named_file;
 use gantry_identify::identify_bytes_with_name;
 use gantry_models::{FileInfo, DEFAULT_CLASSIFICATION};
 use gantry_services::{
-    assess_bytes_sbom_vuln, BinaryInspectorService, DefaultSignatureProvider, ExtractService,
-    HiddenTextAnalyzerService, NoopListLookup, QrCodeReaderService, ScriptDocAnalyzerService, ServiceRequest,
+    assess_bytes_sbom_vuln, safe_text, BinaryInspectorService, DefaultSignatureProvider,
+    ExtractService, HiddenTextAnalyzerService, NoopListLookup, QrCodeReaderService,
+    ScriptDocAnalyzerService, ServiceRequest,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -59,5 +60,6 @@ fuzz_target!(|data: &[u8]| {
     let _ = BinaryInspectorService::new().execute_sync(&request);
     let _ = QrCodeReaderService::new().execute_sync(&request);
     let _ = HiddenTextAnalyzerService::new().execute_sync(&request);
+    let _ = safe_text(file, name);
     let _ = assess_bytes_sbom_vuln(file, &ident.file_type, name, &ident.sha256, None);
 });

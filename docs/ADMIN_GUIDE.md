@@ -591,10 +591,10 @@ Open **System → Status** (`/status`) to add, test (`POST /api/v4/system/sinks/
 | **Generic Webhook** | `GANTRY_WEBHOOK_URL`, `GANTRY_WEBHOOK_SECRET` | JSON POST for SOAR, Slack, Teams, or Logic Apps |
 | **Filtering & Guardrail** | `GANTRY_SIEM_MIN_SCORE` (default `0`), `GANTRY_SIEM_AUDIT_EVENTS` (`false`, sends the audit log too), `GANTRY_SIEM_ALLOW_RESTRICTED` (`false`) | Cloud metadata IPs (`169.254.169.254`, etc.) are always blocked |
 
-### 5. Connecting SOC & AI Agents to the Built-in 23-Tool MCP Server
+### 5. Connecting SOC & AI Agents to the Built-in 24-Tool MCP Server
 
-Gantry exposes an authenticated JSON-RPC 2.0 Model Context Protocol (MCP) server at **`POST /api/v4/mcp`** with **23 built-in tools**:
-- **Triage & Intel (12):** `search_submissions`, `search_alerts`, `get_submission`, `get_submission_summary`, `get_file_info`, `hash_lookup`, `submit_content`, `triage_alert`, `list_services`, `search_signatures`, `add_badlist`, `add_safelist`
+Gantry exposes an authenticated JSON-RPC 2.0 Model Context Protocol (MCP) server at **`POST /api/v4/mcp`** with **24 built-in tools**:
+- **Triage & Intel (13):** `search_submissions`, `search_alerts`, `get_submission`, `get_submission_summary`, `get_file_info`, `read_file_text`, `hash_lookup`, `submit_content`, `triage_alert`, `list_services`, `search_signatures`, `add_badlist`, `add_safelist`
 - **CDR & Sinks (5):** `disarm_file`, `list_sinks`, `list_cdr_policies`, `get_cdr_catalogue`, `protect_file`
 - **Gatekeeper, DLP, SBOM & Cross-Domain (6):** `list_gatekeeper_profiles`, `scan_dlp`, `assess_sbom`, `enrich_ioc`, `list_directional_policies`, `list_quarantine`
 

@@ -1141,7 +1141,7 @@ async fn search_services_signatures_lists_mcp_worker_and_embedded_spa() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let tools = mcp_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 24);
 
     let (st, _, mcp_submit) = h
         .json_req(

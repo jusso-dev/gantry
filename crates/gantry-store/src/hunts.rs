@@ -32,6 +32,13 @@ pub struct StoredFile {
 }
 
 impl Datastore {
+    /// What a submitted file was called, the last time that it came in.
+    pub fn name_of_file(&self, sha256: &str) -> StoreResult<Option<String>> {
+        let conn = self.conn()?;
+        let sql = "SELECT name FROM submission_files WHERE sha256 = ?1 ORDER BY rowid DESC LIMIT 1";
+        Ok(conn.query_row(sql, [sha256], |r| r.get(0)).optional()?)
+    }
+
     /// The files that came in with submissions since then, latest first. What was in them is there too.
     pub fn submitted_files(
         &self,

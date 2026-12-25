@@ -189,6 +189,7 @@ A file's score is the sum of every heuristic that fired on it, and the submissio
      - **Badlist** / **Safelist** — *(Administrators only; other users do not see these buttons.)* Click either button, type a short reason, and save to add the file's hashes to Gantry's **Badlist** (always flag as malicious in future scans) or **Safelist** (mark as trusted/benign).
    - **Four inspection tabs**:
      - **Analysis Results**: Collapsible cards for each service (sorted highest score first), including any **Extracted Files** (click a filename to jump straight to it) and **Supplementary Artifacts** you can download.
+     - **Text**: Read what a person sees of the file, without sensitive data, and what an assistant would get.
      - **Hex Viewer**: Inspect raw hexadecimal bytes and ASCII side-by-side in 2 KB chunks using **Previous 2 KB** and **Next 2 KB**.
      - **Strings Viewer**: Search extracted ASCII and UTF-16 strings using **Filter extracted strings…** and adjust **Min length** to cut down noise.
      - **Errors**: View any service timeouts or parser errors for the selected file.

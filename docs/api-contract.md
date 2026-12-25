@@ -151,9 +151,9 @@ All REST API endpoints return the Assemblyline v4 JSON envelope (unless serving 
 - `PUT  /api/v1/service/file/{sha256}/` -> upload extracted/supplementary file
 
 ### Built-in MCP Server (`/api/v4/mcp`)
-- `POST /api/v4/mcp` -> JSON-RPC 2.0 (`initialize`, `ping`, `notifications/*`, `tools/list`, `tools/call`; protocol versions 2025-06-18 and 2024-11-05) with **23 tools**, of which each caller is offered those that they may use, with full auth, API key ACLs, and TLP classification enforcement. An API key needs `R` for the tools that look things up, and `W` for `submit_content` and `triage_alert`.
+- `POST /api/v4/mcp` -> JSON-RPC 2.0 (`initialize`, `ping`, `notifications/*`, `tools/list`, `tools/call`; protocol versions 2025-06-18 and 2024-11-05) with **24 tools**, of which each caller is offered those that they may use, with full auth, API key ACLs, and TLP classification enforcement. An API key needs `R` for the tools that look things up, and `W` for `submit_content` and `triage_alert`.
   - `search_submissions`, `search_alerts`, `get_submission`, `get_submission_summary`
-  - `get_file_info`, `hash_lookup`, `submit_content`, `disarm_file`, `protect_file`
+  - `get_file_info`, `read_file_text`, `hash_lookup`, `submit_content`, `disarm_file`, `protect_file`
   - `list_cdr_policies`, `get_cdr_catalogue`
   - `triage_alert`, `list_services`, `list_sinks` *(Admin)*, `search_signatures`
   - `add_badlist` *(Admin)*, `add_safelist` *(Admin)*

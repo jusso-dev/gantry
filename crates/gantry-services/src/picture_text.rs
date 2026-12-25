@@ -180,7 +180,7 @@ fn start(engine: Option<OcrEngine>, time_per_file: Duration) {
 }
 
 /// Whether words are read. If not, nobody expects to hear that a picture could not be.
-fn is_enabled() -> bool {
+pub(crate) fn is_enabled() -> bool {
     READER.get().is_some()
 }
 

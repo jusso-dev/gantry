@@ -21,6 +21,7 @@ mod policies;
 mod request;
 pub mod response;
 pub mod routes;
+pub mod safe_text;
 mod scanners;
 pub mod seccomp;
 pub mod smtp_gateway;

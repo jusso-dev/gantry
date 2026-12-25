@@ -10,6 +10,7 @@ pub mod lists;
 pub mod look_back;
 pub mod mcp;
 pub mod openapi;
+pub mod safe_text;
 pub mod search;
 pub mod service;
 pub mod signature;
@@ -115,6 +116,8 @@ pub fn api_router() -> Router<AppState> {
             get(tip::export_submission_stix),
         )
         .route("/api/v4/intel/stix/alert/{id}", get(tip::export_alert_stix))
+        // The text of a file for an assistant
+        .route("/api/v4/text", post(safe_text::read_text))
         // Searches with YARA rules through stored files
         .route("/api/v4/hunt", get(hunt::list_hunts).post(hunt::start_hunt))
         .route(

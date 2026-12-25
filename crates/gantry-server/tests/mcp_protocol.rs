@@ -95,7 +95,7 @@ async fn notifications_get_no_answer_and_nonsense_gets_an_error() {
 async fn people_are_offered_the_tools_that_they_may_use() {
     let server = Server::new();
     let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-    for (name, is_admin, count) in [("jo", false, 20), ("boss", true, 23)] {
+    for (name, is_admin, count) in [("jo", false, 21), ("boss", true, 24)] {
         let who = server.person(name, is_admin);
         let (_, reply) = ask(&server, &who, None, list).await;
         let tools = reply["result"]["tools"].as_array().unwrap().clone();

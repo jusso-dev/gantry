@@ -801,6 +801,24 @@ export interface HuntString {
   after: string;
 }
 
+/** What a person sees of a file, as an assistant gets it. */
+export interface TextOfFile {
+  name: string;
+  sha256: string;
+  marking: string | null;
+  text: string;
+  characters: number;
+  offset: number;
+  next_offset: number | null;
+  /** Passages in the text that tell an AI what to do. */
+  orders: string[];
+  redacted: Array<{ what: string; count: number }>;
+  /** What the file holds and nobody sees. */
+  left_out: Array<{ what: string; words: number }>;
+  /** What a person may see and the text does not have. */
+  not_read: string[];
+}
+
 /** How often a file went out, on its own or in others, by what the receivers got of it. */
 export interface WentOut {
   sha256: string;

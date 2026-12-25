@@ -11,7 +11,7 @@ For guided, task-based walkthroughs start with the [User & Analyst Guide](../USE
 | Reference | What it covers |
 | --- | --- |
 | [Configuration Reference](CONFIGURATION.md) | Every command-line flag and environment variable (server, TLS/mTLS, auth, encryption, sandbox, ICAP, SMTP, AV engines, cloud intelligence, SIEM sinks), defaults and constraints, data-directory files, and example production and air-gapped configurations. |
-| [API Reference](API_REFERENCE.md) | Every HTTP endpoint (187 method and path pairs), authentication and role requirements, parameters, responses and errors, plus the MCP tools, WebSocket streams, OpenAPI document, ICAP server and SMTP gateway. |
+| [API Reference](API_REFERENCE.md) | Every HTTP endpoint (188 method and path pairs), authentication and role requirements, parameters, responses and errors, plus the MCP tools, WebSocket streams, OpenAPI document, ICAP server and SMTP gateway. |
 | [Detection and Scoring Reference](DETECTION_REFERENCE.md) | The analysis pipeline, every service and heuristic with its score, built-in YARA rules, DLP rules and presets, the CDR item catalogue, how scores add up to a verdict, and how to diagnose and tune false positives. |
 
 ## Console reference

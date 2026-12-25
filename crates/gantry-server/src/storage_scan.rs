@@ -224,7 +224,8 @@ fn is_known(
 }
 
 /// Purview labels mean what any transfer policy says.
-fn label_policy(state: &AppState) -> Result<DirectionalPolicy> {
+/// A policy that knows the labels of all others.
+pub(crate) fn label_policy(state: &AppState) -> Result<DirectionalPolicy> {
     let mut policy = DirectionalPolicy::preset_bidirectional_controlled();
     policy.enforce_content_marking_match = true;
     for other in state.db().list_directional_policies()? {

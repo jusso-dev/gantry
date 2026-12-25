@@ -91,6 +91,7 @@ Rows, in order: **SHA256** (always), **SHA1**, **MD5**, **SSDEEP** (only when kn
 | Tab | Label (verbatim) | Badge |
 | --- | --- | --- |
 | Results | **Analysis Results** | `(N)` results |
+| Text | **Text** | none |
 | Hex | **Hex Viewer** | none |
 | Strings | **Strings Viewer** | none |
 | Errors | **Errors** | `(N)`, shown red when N > 0 |
@@ -106,6 +107,8 @@ Each result section (`ResultSectionRenderer.tsx`) has a collapsible header showi
 Supported `body_format` values and how they render: `TEXT` (plain text), `MEMORY_DUMP` / `HEX` (monospace block with a **Copy** button), `KEY_VALUE`, `ORDERED_KEY_VALUE`, `TABLE` (columns derived from the row keys, title-cased), `JSON` (expandable tree), `GRAPH_DATA` (colour-map graph, default domain 0–8), `PROCESS_TREE`, `URL` (shown defanged as `hxxp://` / `hxxps://`, never as a clickable link, with a copy button; non-HTTP schemes are flagged "Non-HTTP indicator scheme blocked from navigation"), `TIMELINE`, `IMAGE` (fetched inline from `/api/v4/file/download/<sha256>/?encoding=raw`), `MULTI` (each part rendered with its own format) and `DIVIDER`. Unknown or unparseable bodies render as a preformatted text block. Empty bodies render nothing.
 
 If no results exist for the file: "No service results recorded for this file yet."
+
+**Text.** The text of the file as an assistant gets it: what a person sees, without sensitive data. The lines above it say what was left out and blacked out, what could not be read, and which passages give orders to an AI. **Copy text** copies what is shown. Text over 50,000 characters comes in parts (**Show more**). See [Text for an AI](../../AI_TEXT.md).
 
 **Hex Viewer.** Toolbar: `Offset 0x<8-digit hex>` and, once loaded, ` · Total <size>`; buttons **Previous 2 KB** and **Next 2 KB**. The table has three unlabelled columns: offset (hex), hex bytes, ASCII. Each page fetches 2048 bytes (`FileInspector.tsx:262`). While loading: "Loading hex dump…". With no bytes: "Empty binary or no bytes in range."
 

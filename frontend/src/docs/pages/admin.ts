@@ -232,7 +232,7 @@ icap://<gantry-host>:1344/reqmod?policy=default`,
       },
       {
         id: 'mcp-server',
-        heading: 'Built-in 23-tool MCP server',
+        heading: 'Built-in 24-tool MCP server',
         paragraphs: [
           'Connect MCP-compatible agents to `POST /api/v4/mcp` with a session or an `Authorization: Bearer` API key. Each tool checks the caller’s API key permissions and classification clearance. See the API overview for the tool list.',
         ],

@@ -10,6 +10,7 @@ use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Encoding, Object, ObjectId, Stream};
 
 use crate::hidden_text::Piece;
+use crate::pdf_seen::Seen;
 use crate::pdf_squares::painted_squares;
 use crate::picture_text::InlinePictures;
 
@@ -35,9 +36,6 @@ pub struct PdfText {
     pub pages: ShownText,
     /// Forms, watermarks, stamps, and annotations, which pages draw by reference.
     pub forms: ShownText,
-    /// What a page draws so that nobody sees it: in invisible or white letters, too small to read, or
-    /// next to the page. White letters can also stand on something dark.
-    pub hidden: String,
     /// Whether some of the text could not be read.
     pub incomplete: bool,
     pub inline_pictures: InlinePictures,
@@ -45,11 +43,17 @@ pub struct PdfText {
 
 /// Read the text of every page and form, unpacking at most `max_bytes` of drawing instructions.
 pub fn pdf_shown_text(doc: &Document, max_bytes: usize) -> PdfText {
-    read_document(doc, max_bytes, None).0
+    read_document(doc, max_bytes)
 }
 
-/// What draws each piece of text: a page or a form, and the number of the instruction in it.
-type Drawn = BTreeMap<ObjectId, Vec<Piece>>;
+/// What a person sees of the text on the pages, and what they do not. The flag says whether some of
+/// it could not be read.
+pub(crate) fn pdf_seen_text(doc: &Document, max_bytes: usize) -> (Seen, bool) {
+    let mut reader = Reader::new(doc, max_bytes);
+    let seen = reader.see_pages();
+    let is_incomplete = reader.incomplete || reader.has_many_unread() || seen.is_cut;
+    (seen, is_incomplete)
+}
 
 /// Take instructions that draw text which nobody sees out of a file. `unwanted` picks them, by their
 /// numbers, from all that draw text on the same page or form.
@@ -58,9 +62,9 @@ pub(crate) fn without_hidden_text(
     max_bytes: usize,
     unwanted: impl Fn(&[Piece]) -> Vec<Range<usize>>,
 ) {
-    let (_, drawn) = read_document(doc, max_bytes, Some(Drawn::new()));
+    let drawn = Reader::new(doc, max_bytes).see_pages().drawn;
     let pages: HashSet<ObjectId> = doc.get_pages().into_values().collect();
-    for (id, pieces) in drawn.unwrap_or_default() {
+    for (id, pieces) in drawn {
         let unwanted: HashSet<usize> = unwanted(&pieces).into_iter().flatten().collect();
         if unwanted.is_empty() {
             continue;
@@ -106,7 +110,7 @@ pub(crate) fn without_hidden_text(
 }
 
 /// The drawing instructions of a form.
-fn plain_content(form: &Stream, max_bytes: usize) -> Option<Vec<u8>> {
+pub(crate) fn plain_content(form: &Stream, max_bytes: usize) -> Option<Vec<u8>> {
     match form.decompressed_content_with_limit(max_bytes) {
         Ok(content) => Some(content),
         Err(_) if form.is_compressed() => None,
@@ -114,33 +118,12 @@ fn plain_content(form: &Stream, max_bytes: usize) -> Option<Vec<u8>> {
     }
 }
 
-fn read_document(
-    doc: &Document,
-    max_bytes: usize,
-    drawn: Option<Drawn>,
-) -> (PdfText, Option<Drawn>) {
-    let mut reader = Reader {
-        doc,
-        encodings: HashMap::new(),
-        budget: max_bytes,
-        glyphs: 0,
-        unread_glyphs: 0,
-        unread_word: Vec::new(),
-        incomplete: doc.is_encrypted(),
-        no_fonts: !doc.objects.values().any(declares_font),
-        inline_pictures: InlinePictures::default(),
-        hidden: Hidden::default(),
-        page: None,
-        drawn_by: (0, 0),
-        drawn,
-        invisible: Vec::new(),
-    };
+fn read_document(doc: &Document, max_bytes: usize) -> PdfText {
+    let mut reader = Reader::new(doc, max_bytes);
     let (mut pages, mut forms) = (ShownText::default(), ShownText::default());
     let mut every_font = BTreeMap::new();
     let mut page_streams = HashSet::new();
     for page in doc.get_pages().into_values() {
-        reader.page = page_box(doc, page);
-        reader.drawn_by = page;
         page_streams.extend(doc.get_page_contents(page));
         let fonts = doc.get_page_fonts(page).unwrap_or_default();
         every_font.extend(fonts.iter().map(|(name, font)| (name.clone(), *font)));
@@ -149,8 +132,6 @@ fn read_document(
             Err(_) => reader.incomplete = true,
         }
     }
-    // Where a form goes is up to the page that draws it.
-    reader.page = None;
     for (id, object) in &doc.objects {
         let Object::Stream(stream) = object else {
             continue;
@@ -160,36 +141,22 @@ fn read_document(
             continue;
         }
         let fonts = form_fonts(doc, &stream.dict);
-        reader.drawn_by = *id;
         match plain_content(stream, reader.budget) {
             Some(content) => reader.read(&content, &[&fonts, &every_font], &mut forms),
             None => reader.incomplete = true,
         }
     }
-    let unread = reader.unread_glyphs;
-    // A few unread symbols among readable text are normal. Nothing readable at all is not.
-    let too_many = unread > MAX_UNREAD_GLYPHS && unread * 5 > reader.glyphs;
-    let nothing_read = unread > 0 && unread == reader.glyphs;
-    if let Some(drawn) = reader.drawn.as_mut() {
-        // As it is with the text as a whole.
-        for (id, index) in reader.invisible {
-            if let Some(piece) = drawn.get_mut(&id).and_then(|p| p.get_mut(index)) {
-                piece.is_hidden = reader.hidden.shown_glyphs > 0;
-            }
-        }
-    }
-    let text = PdfText {
+    let has_many_unread = reader.has_many_unread();
+    PdfText {
         pages,
         forms,
-        hidden: reader.hidden.text(),
-        incomplete: reader.incomplete || too_many || nothing_read,
+        incomplete: reader.incomplete || has_many_unread,
         inline_pictures: reader.inline_pictures,
-    };
-    (text, reader.drawn)
+    }
 }
 
 /// The left, bottom, right, and top edge of a page. A page can take them from a group of pages.
-fn page_box(doc: &Document, page: ObjectId) -> Option<[f32; 4]> {
+pub(crate) fn page_box(doc: &Document, page: ObjectId) -> Option<[f32; 4]> {
     let mut dict = doc.get_dictionary(page).ok()?;
     for _ in 0..32 {
         let edges = dict.get_deref(b"CropBox", doc);
@@ -207,85 +174,9 @@ fn page_box(doc: &Document, page: ObjectId) -> Option<[f32; 4]> {
     None
 }
 
-#[derive(Default)]
-struct Hidden {
-    /// Drawn in invisible letters. Programs that recognise the words in a scan put them there that
-    /// way, so this says nothing if the file has no other text.
-    invisible: String,
-    other: String,
-    shown_glyphs: usize,
-}
-
-impl Hidden {
-    fn text(self) -> String {
-        if self.shown_glyphs == 0 {
-            self.other
-        } else {
-            self.other + &self.invisible
-        }
-    }
-}
-
 /// Whether letters disappear on white paper: white ones, and pale ones that are small too.
 pub(crate) fn is_hard_to_see(lightness: f32, points: f32) -> bool {
     lightness > 0.95 || (lightness > 0.6 && points < 6.0)
-}
-
-/// How a page draws letters at the moment, as far as it decides whether anybody sees them.
-#[derive(Clone, Copy)]
-struct Look {
-    /// Scales, turns, and moves what is drawn.
-    matrix: [f32; 6],
-    /// From black, 0, to white, 1.
-    lightness: f32,
-    is_invisible: bool,
-}
-
-impl Look {
-    const PLAIN: Self = Self {
-        matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-        lightness: 0.0,
-        is_invisible: false,
-    };
-
-    fn follow(&mut self, operator: &str, n: &[f32]) {
-        match (operator, n) {
-            ("cm", &[a, b, c, d, e, f]) => {
-                let [ma, mb, mc, md, me, mf] = self.matrix;
-                self.matrix = [
-                    a * ma + b * mc,
-                    a * mb + b * md,
-                    c * ma + d * mc,
-                    c * mb + d * md,
-                    e * ma + f * mc + me,
-                    e * mb + f * md + mf,
-                ];
-            }
-            // Neither filled nor outlined, or only kept as the edge of what is drawn next.
-            ("Tr", &[mode]) => self.is_invisible = mode == 3.0 || mode == 7.0,
-            ("cs", _) => self.lightness = 0.0,
-            // By the darkest part, so that a strong colour counts as dark.
-            ("g" | "rg" | "sc" | "scn", light) if matches!(light.len(), 1 | 3) => {
-                self.lightness = light.iter().copied().fold(1.0, f32::min);
-            }
-            ("k" | "sc" | "scn", ink) if ink.len() == 4 => {
-                self.lightness = 1.0 - ink.iter().copied().fold(0.0, f32::max);
-            }
-            _ => {}
-        }
-    }
-
-    /// Whether letters of the height `em` that start at `at` cannot be seen on `page`.
-    fn hides(&self, at: (f32, f32), em: f32, page: Option<[f32; 4]>) -> bool {
-        const SMALLEST: f32 = 1.5;
-        let [a, b, c, d, e, f] = self.matrix;
-        let height = em * (c * c + d * d).sqrt();
-        let (x, y) = (a * at.0 + c * at.1 + e, b * at.0 + d * at.1 + f);
-        let is_off_page = page.is_some_and(|[left, bottom, right, top]| {
-            x < left - 1.0 || x > right + 1.0 || y < bottom - height || y > top + 1.0
-        });
-        is_hard_to_see(self.lightness, height) || height < SMALLEST || is_off_page
-    }
 }
 
 type Fonts<'a> = BTreeMap<Vec<u8>, &'a Dictionary>;
@@ -303,28 +194,20 @@ fn form_fonts<'a>(doc: &'a Document, form: &'a Dictionary) -> Fonts<'a> {
         .collect()
 }
 
-struct Reader<'a> {
-    doc: &'a Document,
+pub(crate) struct Reader<'a> {
+    pub(crate) doc: &'a Document,
     /// Decoded font tables, keyed by the font's address because fonts are shared between pages.
     encodings: HashMap<*const Dictionary, Option<Encoding<'a>>>,
-    budget: usize,
+    pub(crate) budget: usize,
     glyphs: usize,
     unread_glyphs: usize,
     /// The different glyphs in the unread word being drawn. The same code in another font is another
     /// glyph, so the font's address is part of it.
     unread_word: Vec<(Option<*const Dictionary>, Vec<u8>)>,
-    incomplete: bool,
+    pub(crate) incomplete: bool,
     /// The file declares no font at all, so a viewer can only show its text as plain letters.
     no_fonts: bool,
     inline_pictures: InlinePictures,
-    hidden: Hidden,
-    /// The edges of the page that is being read.
-    page: Option<[f32; 4]>,
-    /// The page or form that is being read.
-    drawn_by: ObjectId,
-    drawn: Option<Drawn>,
-    /// Which pieces are in invisible letters.
-    invisible: Vec<(ObjectId, usize)>,
 }
 
 /// True when `object` declares a font or could select one.
@@ -393,6 +276,27 @@ struct Pen {
 }
 
 impl<'a> Reader<'a> {
+    pub(crate) fn new(doc: &'a Document, max_bytes: usize) -> Self {
+        Self {
+            doc,
+            encodings: HashMap::new(),
+            budget: max_bytes,
+            glyphs: 0,
+            unread_glyphs: 0,
+            unread_word: Vec::new(),
+            incomplete: doc.is_encrypted(),
+            no_fonts: !doc.objects.values().any(declares_font),
+            inline_pictures: InlinePictures::default(),
+        }
+    }
+
+    fn has_many_unread(&self) -> bool {
+        let unread = self.unread_glyphs;
+        // A few unread symbols among readable text are normal. Nothing readable at all is not.
+        let too_many = unread > MAX_UNREAD_GLYPHS && unread * 5 > self.glyphs;
+        too_many || unread > 0 && unread == self.glyphs
+    }
+
     fn read(&mut self, content: &[u8], fonts: &[&Fonts<'a>], out: &mut ShownText) {
         self.budget = self.budget.saturating_sub(content.len());
         let Ok(content) = Content::decode(content) else {
@@ -413,21 +317,11 @@ impl<'a> Reader<'a> {
         };
         let mut pieces: Vec<Stretch> = Vec::new();
         let mut by_position = String::new();
-        let mut look = Look::PLAIN;
-        let mut looks = Vec::new();
-        for (index, operation) in content.operations.iter().enumerate() {
+        for operation in &content.operations {
             let number = |i: usize| {
                 let operand = operation.operands.get(i);
                 operand.and_then(|n| n.as_float().ok()).unwrap_or(0.0)
             };
-            match operation.operator.as_str() {
-                "q" if looks.len() < 256 => looks.push(look),
-                "Q" => look = looks.pop().unwrap_or(look),
-                operator => {
-                    let numbers = operation.operands.iter().filter_map(|n| n.as_float().ok());
-                    look.follow(operator, &numbers.take(6).collect::<Vec<_>>());
-                }
-            }
             match operation.operator.as_str() {
                 "Tf" => {
                     let name = operation.operands.first().and_then(|n| n.as_name().ok());
@@ -475,32 +369,6 @@ impl<'a> Reader<'a> {
                     let from = out.joined.len();
                     self.show(&operation.operands, font, &mut pen, out);
                     let text = &out.joined[from..];
-                    let em = (pen.size * pen.scale).abs();
-                    let is_hidden = look.hides(pen.line, em, self.page);
-                    if let Some(drawn) = self.drawn.as_mut() {
-                        let pieces = drawn.entry(self.drawn_by).or_default();
-                        if look.is_invisible && !is_hidden {
-                            self.invisible.push((self.drawn_by, pieces.len()));
-                        }
-                        let space = if has_moved { " " } else { "" };
-                        pieces.push(Piece {
-                            place: index..index + 1,
-                            text: format!("{text}{space}"),
-                            is_hidden,
-                        });
-                    }
-                    let hidden = if is_hidden {
-                        &mut self.hidden.other
-                    } else if look.is_invisible {
-                        &mut self.hidden.invisible
-                    } else {
-                        self.hidden.shown_glyphs += text.trim().len();
-                        &mut String::new()
-                    };
-                    hidden.push_str(text);
-                    if has_moved {
-                        hidden.push(' ');
-                    }
                     match pieces.last_mut().filter(|_| !has_moved) {
                         Some(piece) => piece.text.push_str(text),
                         None => pieces.push(Stretch {
@@ -555,7 +423,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn decode(&mut self, codes: &[u8], font: Option<&'a Dictionary>) -> String {
+    pub(crate) fn decode(&mut self, codes: &[u8], font: Option<&'a Dictionary>) -> String {
         // This draws nothing, so it does not end a word either.
         if codes.is_empty() {
             return String::new();
@@ -912,7 +780,7 @@ mod tests {
             let page = *doc.get_pages().values().next().unwrap();
             doc.change_page_content(page, content.as_bytes().to_vec())
                 .unwrap();
-            pdf_shown_text(&doc, 1 << 20).hidden.trim().to_string()
+            pdf_seen_text(&doc, 1 << 20).0.hidden.trim().to_string()
         };
         let shown = "BT /F1 12 Tf 72 700 Td (Dear reader) Tj ET ";
         for (how, content) in [
